@@ -26,7 +26,14 @@ It then writes the `list_left` row with `LeftReason::Finished` and keeps the lea
 `clear_leaving_where_unowned` clears, in one write transaction, the leaving row and the fetch misses of every title that has a leaving row and no owned record at all, and returns those titles sorted.
 A storage error on the owned table fails the call and changes nothing, since an owned record left unread would make its title look unowned.
 An owned row that is read but will not deserialise is logged and skipped, as `all_owned` skips it.
+`list_snapshot` reads the `watchlist`, `list_left` and `leaving` tables in one read transaction and returns a `ListSnapshot` of entries, left records and leaving times (sorted as `all_leaving` sorts them).
+It fails on any read error, on an entry or left record that does not decode, and on a leaving key that names no title, where the three `all_*` accessors log and skip.
+The list rules read through it, because a title missing from a partial read would look unlisted (`watchlist.md`).
 `remove_user` deletes the user, their sessions, their entries and their `list_left` rows in one transaction, and returns the titles that started leaving, sorted by type and id.
+The `removed_hashes` table, created by `ensure_schema` with no migration step, maps a lowercased hash to the unix time the reconcile job removed it.
+`mark_hashes_removed` records a batch of hashes at one time, a hash already recorded taking the new time, and `removed_hashes` returns the table as a map (a read failure reads as no removals).
+`prune_removed_hashes_before` drops the rows older than its cutoff and returns how many it dropped.
+The account mirror reads the table so it never adopts a hash from a listing fetched before its removal (`tasks.md`).
 Three more tables hold watch state, title details and fetch misses, created by `ensure_schema` with no migration step.
 The `watch_state` table holds a `TitleWatch` per user and title, keyed by `<user id>|<m|s>|<tmdb id>` like the watchlist (`get_watch`, `all_watch`).
 `merge_watch` applies a batch of `WatchUpdate`s for one user in one write transaction, reading each title's stored state, applying the updates and writing it back, and it removes the row of a title left with no items.

@@ -259,6 +259,10 @@ pub const DIRECT_ADD_USER: &str = "direct_add_user";
 /// [`assign_direct_adds`] does). The safety net reads the lists again after the planned changes, so
 /// a title whose last entry those changes took is leaving and stays off.
 ///
+/// Both reads of the lists go through [`Store::list_snapshot`]. When the first fails it returns the
+/// error and writes nothing; when the second fails it returns the error after the planned changes,
+/// and the safety net writes nothing.
+///
 /// Returns how many changes it passed to the store. The store skips one that no longer matches
 /// (an `Add` for an entry that exists, a `RemoveFinished` for an entry changed since the read).
 /// Does nothing and returns 0 until first-start setup is finished.
@@ -270,15 +274,16 @@ pub async fn maintain_lists(store: &Store, now: u64) -> Result<usize, AppError> 
         .await
         .into_keys()
         .collect();
+    // A title missing from a partial read of the lists would look unlisted, so the lists are read
+    // whole or not at all.
+    let lists = store.list_snapshot().await?;
     let users = store.all_users().await;
-    let entries = store.all_list_entries().await;
-    let left = store.all_left().await;
     let watch = store.all_watch().await;
     let changes = plan_list_changes(
         &ListInputs {
             users: &users,
-            entries: &entries,
-            left: &left,
+            entries: &lists.entries,
+            left: &lists.left,
             watch: &watch,
             in_library: &in_library,
         },
@@ -295,9 +300,10 @@ pub async fn maintain_lists(store: &Store, now: u64) -> Result<usize, AppError> 
 
 /// Adds each of `titles`, the titles the account mirror found new to the library, to the
 /// designated user's list with origin [`EntryOrigin::DirectAdd`], unless the title is already on
-/// any user's list or has a leaving time. A title with a leaving time is one being removed: the
-/// mirror can record a copy of it again from a listing fetched just before the delete, and that
-/// copy must not put it back on a list.
+/// any user's list or has a leaving time. A title with a leaving time is one nobody lists, on its
+/// way out. A completed removal clears the leaving time in the same reconcile run, so a copy the
+/// user adds back after it does go on the list. It reads the lists through
+/// [`Store::list_snapshot`], and when that fails it returns the error and writes nothing.
 ///
 /// The designated user is the user [`DIRECT_ADD_USER`] names, else the admin created first. With
 /// neither, nothing is added and one warning is logged. An entry for a title the user has already
@@ -357,15 +363,14 @@ async fn give_to_designated_user(
     if titles.is_empty() {
         return Ok(0);
     }
-    let listed: BTreeSet<(MediaType, u64)> = store
-        .all_list_entries()
-        .await
+    let lists = store.list_snapshot().await?;
+    let listed: BTreeSet<(MediaType, u64)> = lists
+        .entries
         .into_iter()
         .map(|e| (e.media_type, e.tmdb_id))
         .collect();
-    let leaving: BTreeSet<(MediaType, u64)> = store
-        .all_leaving()
-        .await
+    let leaving: BTreeSet<(MediaType, u64)> = lists
+        .leaving
         .into_iter()
         .map(|(media_type, id, _)| (media_type, id))
         .collect();
@@ -1239,5 +1244,54 @@ mod tests {
             )]
         );
         assert!(store.all_leaving().await.is_empty());
+    }
+
+    /// With a row that does not decode in any one of the three list tables, both functions fail
+    /// and write nothing, though each would otherwise add entries: the owned movie 1 is on no list,
+    /// u1 has started show 2, and movie 3 is leaving.
+    #[tokio::test]
+    async fn an_unreadable_list_table_fails_the_list_rules_and_writes_nothing() {
+        use crate::store::ListTable;
+        for table in [ListTable::Entries, ListTable::Left, ListTable::Leaving] {
+            let store = Store::in_memory();
+            finish_setup(&store).await;
+            store.put_user(admin("admin1", 1)).await.unwrap();
+            store.put_user(user("u1", Some(100))).await.unwrap();
+            own(&store, "h1", MediaType::Movie, 1).await;
+            own(&store, "h2", MediaType::Show, 2).await;
+            record_watch(
+                &store,
+                "u1",
+                MediaType::Show,
+                2,
+                item(1, 1, false, 600, Some(150)),
+            )
+            .await;
+            own(&store, "h3", MediaType::Movie, 3).await;
+            store
+                .set_leaving_if_unlisted(vec![(MediaType::Movie, 3)], 100)
+                .await
+                .unwrap();
+            store.put_undecodable_list_row(table);
+            let before = (
+                store.all_list_entries().await,
+                store.all_left().await,
+                store.all_leaving().await,
+            );
+
+            assert!(maintain_lists(&store, 500).await.is_err(), "{table:?}");
+            let titles = [(MediaType::Movie, 1), (MediaType::Movie, 3)];
+            assert!(
+                assign_direct_adds(&store, &titles, 500).await.is_err(),
+                "{table:?}"
+            );
+
+            let after = (
+                store.all_list_entries().await,
+                store.all_left().await,
+                store.all_leaving().await,
+            );
+            assert_eq!(after, before, "{table:?}");
+        }
     }
 }

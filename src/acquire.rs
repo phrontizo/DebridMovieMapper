@@ -458,9 +458,11 @@ impl AcquisitionEngine {
 
     /// Allow or stop new fetches. While they are stopped, [`Self::acquire`] scrapes and adds
     /// nothing and answers [`AcquireOutcome::TemporarilyUnavailable`], and [`Self::observe`] leaves
-    /// a torrent the provider reports dead in place and fetches no replacement for a copy it
-    /// rejects (it still settles `Pending` copies, deleting the ones it rejects). On by default;
-    /// the scan loop sets it on every tick from whether first-start setup is finished.
+    /// a settled (`Verified`) copy whose torrent the provider reports dead in place and fetches no
+    /// replacement for a copy it rejects (it still settles `Pending` copies, deleting the ones it
+    /// rejects, a dead one included). On by default. The scan loop sets it on every tick whose
+    /// listing comes back, from whether first-start setup is finished, and the reconcile job and
+    /// the episode monitor turn it on once they find setup finished.
     pub fn set_fetching_enabled(&self, on: bool) {
         self.fetching_enabled
             .store(on, std::sync::atomic::Ordering::SeqCst);
@@ -1111,8 +1113,9 @@ impl AcquisitionEngine {
     /// re-scraping. No scraping on the happy path. Returns the lowercased hashes whose listed
     /// torrents it deleted, so the caller can drop them from this tick's listing before anything
     /// shows or adopts them (`torrents` is the listing from before the deletes). While fetching is
-    /// off ([`Self::set_fetching_enabled`]) a torrent the provider reports dead is left in place,
-    /// and a copy it rejects is deleted but not replaced.
+    /// off ([`Self::set_fetching_enabled`]) a `Verified` copy whose torrent the provider reports
+    /// dead is left in place, and a copy it rejects (a dead `Pending` one included) is deleted but
+    /// not replaced.
     pub async fn observe(
         &self,
         torrents: &[crate::rd_client::Torrent],
@@ -1196,9 +1199,11 @@ impl AcquisitionEngine {
                 t.status.as_str(),
                 "magnet_error" | "dead" | "error" | "virus"
             ) {
-                // Reaping a dead torrent deletes a copy that may be the user's, and fetches another:
-                // neither happens until first-start setup is finished.
-                if !self.fetching_enabled() {
+                // Reaping a settled dead copy deletes something that may be the user's, so it waits
+                // for first-start setup. A `Pending` copy is the engine's own fetch still in flight,
+                // and is settled as usual: rejected, deleted, and (while fetching is off) not
+                // replaced.
+                if !self.fetching_enabled() && rec.status == OwnedStatus::Verified {
                     debug!(
                         "observe: tmdb {} hash {} provider status={:?} — left in place until first-start setup is finished",
                         rec.request.tmdb_id, hash, t.status
@@ -2561,6 +2566,57 @@ mod tests {
         }
     }
 
+    /// With fetching disabled, a `Pending` copy whose torrent the provider reports dead is still the
+    /// engine's own fetch to settle: `observe` rejects it, deletes and forgets it, and adds nothing
+    /// in its place.
+    #[tokio::test]
+    async fn with_fetching_disabled_a_dead_pending_copy_is_rejected_and_not_replaced() {
+        let st = store();
+        st.put_owned(
+            "deadhash".into(),
+            OwnedRecord {
+                request: req(),
+                provenance: Provenance::watchlist("u1"),
+                added_at: now_secs(),
+                status: OwnedStatus::Pending,
+                provides: vec![],
+                quality: None,
+            },
+        )
+        .await
+        .unwrap();
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![cand("h1", true)],
+            ..Default::default()
+        });
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            add_magnet: Some(AddMagnetResponse {
+                id: "tid_h1".into(),
+                uri: String::new(),
+            }),
+            deleted: deleted.clone(),
+            added: added.clone(),
+            ..Default::default()
+        });
+        let eng = engine(
+            provider,
+            scraper.clone(),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+        );
+        eng.set_fetching_enabled(false);
+
+        eng.observe(&[dead_torrent("d1", "deadhash")]).await;
+
+        assert_eq!(*deleted.lock().unwrap(), vec!["d1".to_string()]);
+        assert!(st.get_owned("deadhash".into()).await.is_none());
+        assert!(added.lock().unwrap().is_empty());
+        assert_eq!(scraper.call_count(), 0);
+    }
+
     #[tokio::test]
     async fn acquire_skips_a_candidate_owned_under_another_title() {
         // The top candidate is owned + present under a DIFFERENT tmdb id (a misidentified mirror
@@ -2790,7 +2846,14 @@ mod tests {
         let listing = vec![torrent("tid_h1", "h1", "downloaded", 100.0)];
         let tmdb = crate::tmdb_client::TmdbClient::offline().await;
         let info = downloaded_movie("tid_h1", "h1");
-        crate::tasks::record_mirror_owned(&st, &tmdb, &prefs(), &[(info, meta())]).await;
+        crate::tasks::record_mirror_owned(
+            &st,
+            &tmdb,
+            &prefs(),
+            &[(info, meta())],
+            crate::now_unix_secs(),
+        )
+        .await;
         assert!(st.get_owned("h1".into()).await.is_none(), "not mirrored");
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider = MockProvider {
@@ -5025,7 +5088,7 @@ mod tests {
         );
         eng.observe(&[torrent("tid_h1", "h1", "dead", 0.0)]).await;
         let tmdb = crate::tmdb_client::TmdbClient::offline().await;
-        crate::tasks::record_mirror_owned(&st, &tmdb, &prefs(), &[]).await;
+        crate::tasks::record_mirror_owned(&st, &tmdb, &prefs(), &[], crate::now_unix_secs()).await;
         assert_eq!(*deleted.lock().unwrap(), vec!["tid_h1".to_string()]);
         assert!(
             st.get_owned("h1".into()).await.is_some(),

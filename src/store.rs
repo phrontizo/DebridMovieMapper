@@ -128,6 +128,27 @@ const WATCH_STATE_TABLE: BytesTable = TableDefinition::new("watch_state");
 const TITLES_TABLE: BytesTable = TableDefinition::new("titles");
 /// Slots whose fetch found nothing: slot key (`movie_slot` / `episode_slot`) -> serde_json(FetchMiss).
 const FETCH_MISSES_TABLE: BytesTable = TableDefinition::new("fetch_misses");
+/// Hashes the reconcile job removed from the library: lowercased hash -> unix secs of the removal.
+/// The account mirror refuses a hash removed at or after its listing was fetched.
+const REMOVED_HASHES_TABLE: TableDefinition<&str, u64> = TableDefinition::new("removed_hashes");
+
+/// The three list tables, read together by [`Store::list_snapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListSnapshot {
+    pub entries: Vec<ListEntry>,
+    pub left: Vec<LeftRecord>,
+    /// `(type, tmdb id, since)`, sorted by type and id, as [`Store::all_leaving`] returns them.
+    pub leaving: Vec<(crate::vfs::MediaType, u64, u64)>,
+}
+
+/// One of the three list tables, for [`Store::put_undecodable_list_row`].
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ListTable {
+    Entries,
+    Left,
+    Leaving,
+}
 
 /// Key of a `watchlist` or `list_left` row. A user id is 16 hex characters and never has a `|`,
 /// so the first `|` ends the user id and the rest is the `title_key`.
@@ -854,6 +875,7 @@ impl Store {
             write_txn.open_table(WATCH_STATE_TABLE)?; // create if absent
             write_txn.open_table(TITLES_TABLE)?; // create if absent
             write_txn.open_table(FETCH_MISSES_TABLE)?; // create if absent
+            write_txn.open_table(REMOVED_HASHES_TABLE)?; // create if absent
             let mut meta = write_txn.open_table(META_TABLE)?; // create if absent
 
             // Only (re)stamp when the version actually advanced (fresh DB reads version 0, or a
@@ -2281,6 +2303,172 @@ impl Store {
         )
         .await;
         Self::flatten_join(result)
+    }
+
+    /// Record that each of `hashes` was removed from the library at `at`, keyed by its lowercased
+    /// hash, in one write transaction. A hash already recorded takes the new time.
+    pub async fn mark_hashes_removed(&self, hashes: Vec<String>, at: u64) -> Result<(), AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db.begin_write()?;
+            {
+                let mut table = txn.open_table(REMOVED_HASHES_TABLE)?;
+                for hash in &hashes {
+                    table.insert(hash.to_ascii_lowercase().as_str(), at)?;
+                }
+            }
+            txn.commit()?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
+    /// Every removed hash (lowercased) with the time of its removal. A read failure is logged and
+    /// reads as no removals; a row that will not read is logged and skipped.
+    pub async fn removed_hashes(&self) -> HashMap<String, u64> {
+        let db = self.db.clone();
+        let r =
+            tokio::task::spawn_blocking(move || -> Result<HashMap<String, u64>, redb::Error> {
+                let txn = db.begin_read()?;
+                let table = txn.open_table(REMOVED_HASHES_TABLE)?;
+                let mut out = HashMap::new();
+                for row in table.iter()? {
+                    match row {
+                        Ok((k, v)) => {
+                            out.insert(k.value().to_string(), v.value());
+                        }
+                        Err(e) => error!("removed_hashes: row read failed (skipped): {e}"),
+                    }
+                }
+                Ok(out)
+            })
+            .await;
+        match r {
+            Ok(Ok(map)) => map,
+            Ok(Err(e)) => {
+                error!("removed_hashes: {e}");
+                HashMap::new()
+            }
+            Err(e) => {
+                error!("removed_hashes: task failed: {e}");
+                HashMap::new()
+            }
+        }
+    }
+
+    /// Forget every removal recorded before `cutoff`, in one write transaction. Returns how many it
+    /// forgot.
+    pub async fn prune_removed_hashes_before(&self, cutoff: u64) -> Result<usize, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<usize, redb::Error> {
+            let txn = db.begin_write()?;
+            let pruned = {
+                let mut table = txn.open_table(REMOVED_HASHES_TABLE)?;
+                let mut stale = Vec::new();
+                for row in table.iter()? {
+                    let (k, v) = row?;
+                    if v.value() < cutoff {
+                        stale.push(k.value().to_string());
+                    }
+                }
+                for hash in &stale {
+                    table.remove(hash.as_str())?;
+                }
+                stale.len()
+            };
+            txn.commit()?;
+            Ok(pruned)
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
+    /// The three list tables in one read transaction. Fails if any table or any row cannot be read
+    /// or decoded: an entry or left record that is not valid JSON, or a leaving key that names no
+    /// title. A caller that writes lists from what it reads must not act on part of a table.
+    pub async fn list_snapshot(&self) -> Result<ListSnapshot, AppError> {
+        fn db_err(e: impl Into<redb::Error>) -> AppError {
+            AppError::Db(e.into())
+        }
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<ListSnapshot, AppError> {
+            let txn = db.begin_read().map_err(db_err)?;
+            let mut entries = Vec::new();
+            for row in txn
+                .open_table(WATCHLIST_TABLE)
+                .map_err(db_err)?
+                .iter()
+                .map_err(db_err)?
+            {
+                let (k, v) = row.map_err(db_err)?;
+                let entry = serde_json::from_slice::<ListEntry>(v.value()).map_err(|e| {
+                    AppError::Task(format!("watchlist row {} does not decode: {e}", k.value()))
+                })?;
+                entries.push(entry);
+            }
+            let mut left = Vec::new();
+            for row in txn
+                .open_table(LIST_LEFT_TABLE)
+                .map_err(db_err)?
+                .iter()
+                .map_err(db_err)?
+            {
+                let (k, v) = row.map_err(db_err)?;
+                let record = serde_json::from_slice::<LeftRecord>(v.value()).map_err(|e| {
+                    AppError::Task(format!("list_left row {} does not decode: {e}", k.value()))
+                })?;
+                left.push(record);
+            }
+            let mut leaving = Vec::new();
+            for row in txn
+                .open_table(LEAVING_TABLE)
+                .map_err(db_err)?
+                .iter()
+                .map_err(db_err)?
+            {
+                let (k, v) = row.map_err(db_err)?;
+                let (media_type, id) = parse_title_key(k.value()).ok_or_else(|| {
+                    AppError::Task(format!("leaving row {} has a malformed key", k.value()))
+                })?;
+                leaving.push((media_type, id, v.value()));
+            }
+            leaving.sort();
+            Ok(ListSnapshot {
+                entries,
+                left,
+                leaving,
+            })
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Test helper: write a row of `table` that no reader can decode.
+    #[cfg(test)]
+    pub(crate) fn put_undecodable_list_row(&self, table: ListTable) {
+        let txn = self.db.begin_write().unwrap();
+        match table {
+            ListTable::Entries => {
+                txn.open_table(WATCHLIST_TABLE)
+                    .unwrap()
+                    .insert("u9|m|9", b"not a list entry".as_slice())
+                    .unwrap();
+            }
+            ListTable::Left => {
+                txn.open_table(LIST_LEFT_TABLE)
+                    .unwrap()
+                    .insert("u9|m|9", b"not a left record".as_slice())
+                    .unwrap();
+            }
+            ListTable::Leaving => {
+                txn.open_table(LEAVING_TABLE)
+                    .unwrap()
+                    .insert("not a title key", 5)
+                    .unwrap();
+            }
+        }
+        txn.commit().unwrap();
     }
 
     /// Drop a title's leaving clock.
@@ -7310,5 +7498,97 @@ mod tests {
             !Provenance::watchlist("alice").has_manual_entry(),
             "pure watchlist must not report has_manual_entry"
         );
+    }
+}
+
+#[cfg(test)]
+mod removed_and_snapshot_tests {
+    use super::*;
+    use crate::vfs::MediaType;
+    use crate::watchlist::{EntryOrigin, LeftReason};
+
+    /// A removal is kept per lowercased hash with its time, a later removal of the same hash moves
+    /// the time on, and the prune drops the removals before its cutoff (one at the cutoff stays).
+    #[tokio::test]
+    async fn removed_hashes_round_trip_lowercased_and_prune_by_cutoff() {
+        let store = Store::in_memory();
+        store
+            .mark_hashes_removed(vec!["AbC".into(), "def".into()], 100)
+            .await
+            .unwrap();
+        store
+            .mark_hashes_removed(vec!["ghi".into()], 200)
+            .await
+            .unwrap();
+        let expected: HashMap<String, u64> = [("abc", 100), ("def", 100), ("ghi", 200)]
+            .into_iter()
+            .map(|(h, at)| (h.to_string(), at))
+            .collect();
+        assert_eq!(store.removed_hashes().await, expected);
+
+        store
+            .mark_hashes_removed(vec!["ABC".into()], 300)
+            .await
+            .unwrap();
+        assert_eq!(store.removed_hashes().await.get("abc"), Some(&300));
+
+        assert_eq!(store.prune_removed_hashes_before(200).await.unwrap(), 1);
+        let expected: HashMap<String, u64> = [("abc", 300), ("ghi", 200)]
+            .into_iter()
+            .map(|(h, at)| (h.to_string(), at))
+            .collect();
+        assert_eq!(store.removed_hashes().await, expected);
+    }
+
+    /// A store with one entry (u1, movie 1) and one that left (u1, movie 2), so movie 2 is leaving.
+    async fn lists_in_use() -> Store {
+        let store = Store::in_memory();
+        let entry = |id| ListEntry {
+            user_id: "u1".into(),
+            media_type: MediaType::Movie,
+            tmdb_id: id,
+            added_at: 10,
+            origin: EntryOrigin::Ui,
+            keep_forever: false,
+            counts_from: None,
+        };
+        store
+            .apply_list_changes(
+                vec![ListChange::Add(entry(1)), ListChange::Add(entry(2))],
+                10,
+            )
+            .await
+            .unwrap();
+        store
+            .apply_list_changes(
+                vec![ListChange::Remove {
+                    user_id: "u1".into(),
+                    media_type: MediaType::Movie,
+                    tmdb_id: 2,
+                    reason: LeftReason::Removed,
+                }],
+                20,
+            )
+            .await
+            .unwrap();
+        store
+    }
+
+    /// The snapshot holds what the three list accessors read. One row of any of the three tables
+    /// that does not decode fails the whole snapshot.
+    #[tokio::test]
+    async fn list_snapshot_fails_on_an_undecodable_row_in_any_list_table() {
+        let store = lists_in_use().await;
+        let snapshot = store.list_snapshot().await.unwrap();
+        assert_eq!(snapshot.entries, store.all_list_entries().await);
+        assert_eq!(snapshot.left, store.all_left().await);
+        assert_eq!(snapshot.leaving, vec![(MediaType::Movie, 2, 20)]);
+        assert_eq!((snapshot.entries.len(), snapshot.left.len()), (1, 1));
+
+        for table in [ListTable::Entries, ListTable::Left, ListTable::Leaving] {
+            let store = lists_in_use().await;
+            store.put_undecodable_list_row(table);
+            assert!(store.list_snapshot().await.is_err(), "{table:?}");
+        }
     }
 }

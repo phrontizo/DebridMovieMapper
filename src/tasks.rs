@@ -139,6 +139,9 @@ async fn resolve_metadata_unless_tmdb_down(
 /// isn't re-tried constantly, short enough to bound the table and let a later better release through.
 const BLACKLIST_TTL_SECS: u64 = 30 * 86_400;
 
+/// How long a removal is kept for the account mirror (`Store::removed_hashes`): one day.
+const REMOVED_HASH_TTL_SECS: u64 = 86_400;
+
 /// How many wholesale-empty provider listings in a row it takes, while torrents were known, before
 /// the scan loop accepts that the account really is empty.
 const EMPTY_LISTINGS_BEFORE_TRUSTED: u32 = 3;
@@ -461,6 +464,16 @@ async fn scan_tick(
         if cursors > 0 {
             info!("Pruned {cursors} upgrade-cursor row(s) for titles no longer owned");
         }
+        // A removal matters to the mirror only against a listing fetched before it, which no tick
+        // still works from a day later.
+        match store
+            .prune_removed_hashes_before(now.saturating_sub(REMOVED_HASH_TTL_SECS))
+            .await
+        {
+            Ok(n) if n > 0 => info!("Pruned {n} removed-hash row(s) older than a day"),
+            Ok(_) => {}
+            Err(e) => warn!("Could not prune the removed hashes: {e}"),
+        }
     }
     state.tick = state.tick.saturating_add(1);
     // Consume repair replacements (new_id → old_id) before the listing: `prune_health_status` keeps
@@ -487,6 +500,9 @@ async fn scan_tick(
         .collect();
 
     info!("Refreshing torrent list...");
+    // Taken before the provider is asked: the mirror refuses a hash removed at or after this time,
+    // since this listing may predate its delete.
+    let listing_at = crate::now_unix_secs();
     let torrents = match provider.get_torrents().await {
         Ok(torrents) => torrents,
         Err(e) => {
@@ -832,8 +848,14 @@ async fn scan_tick(
     // manual class), so the reconciler sees the user's pre-existing library (no duplicate
     // re-acquire; season-pack episodes count owned). A title it brings into the library goes on
     // the designated user's list (once setup is finished, and unless it is listed or leaving).
-    let new_titles =
-        record_mirror_owned(store, tmdb_client, &config.acquisition.prefs, &current_data).await;
+    let new_titles = record_mirror_owned(
+        store,
+        tmdb_client,
+        &config.acquisition.prefs,
+        &current_data,
+        listing_at,
+    )
+    .await;
     if !new_titles.is_empty() {
         if let Err(e) =
             crate::watchlist::assign_direct_adds(store, &new_titles, crate::now_unix_secs()).await
@@ -1636,6 +1658,9 @@ pub(crate) fn multi_feature_hashes<'a>(
 /// would otherwise cost every new title a full retry budget, inline in the scan loop); the records
 /// it skips get an empty id, filled by the daily [`backfill_missing_imdb_ids`].
 ///
+/// Nor does it adopt a hash the reconcile job removed at or after `listing_at`, the time the scan
+/// tick asked for the listing behind `current_data`: that listing may predate the delete.
+///
 /// Returns the titles this pass brought into the library, in the order it first recorded each: a
 /// title it wrote a new record for that had no owned record in the pass's snapshot. A title with
 /// several new copies is reported once, and a new copy of a title already owned is not reported.
@@ -1644,6 +1669,7 @@ pub(crate) async fn record_mirror_owned(
     tmdb: &TmdbClient,
     prefs: &crate::config::QualityPrefs,
     current_data: &[(crate::rd_client::TorrentInfo, MediaMetadata)],
+    listing_at: u64,
 ) -> Vec<(MediaType, u64)> {
     let mut new_titles = Vec::new();
     let now = crate::now_unix_secs();
@@ -1676,6 +1702,16 @@ pub(crate) async fn record_mirror_owned(
     let mut known_titles: std::collections::HashSet<(MediaType, u64)> = all_owned
         .iter()
         .map(|(_, rec)| (media_type_of(rec.request.kind), rec.request.tmdb_id))
+        .collect();
+    // Hashes the reconcile job removed at or after `listing_at`: the listing may predate the
+    // delete, so a torrent it shows may already be gone. Read after the owned snapshot, so a removal
+    // whose record is missing from the snapshot was recorded here first.
+    let removed_since_listing: std::collections::HashSet<String> = store
+        .removed_hashes()
+        .await
+        .into_iter()
+        .filter(|(_, at)| *at >= listing_at)
+        .map(|(hash, _)| hash)
         .collect();
     // Hashes the engine has REJECTED (wrong title / bad audio / corrupt / multi-pack / dead). Never
     // re-adopt one as a mirror copy: a torrent that `observe`/upgrade-staging rejected (and
@@ -1801,6 +1837,15 @@ pub(crate) async fn record_mirror_owned(
         }
         // Engine-rejected → never re-adopt (see `blacklisted` above).
         if blacklisted.contains(&hash) {
+            continue;
+        }
+        // Removed since this listing was fetched → not adopted from it (see `removed_since_listing`).
+        // A later listing, fetched after the removal, adopts it if the torrent is really there.
+        if removed_since_listing.contains(&hash) {
+            debug!(
+                "mirror: {} ({}) was removed after this listing was fetched; not recording it from it",
+                hash, metadata.title
+            );
             continue;
         }
         // An upgrade candidate or an acquisition being added (or cut off mid-add) → never adopt
@@ -2837,8 +2882,10 @@ pub(crate) async fn listing_is_suspect(store: &Store, torrents: &[Torrent]) -> b
 /// Execute a `Remove`: delete every torrent of each owned hash from the provider (matched
 /// case-insensitively in `torrents` — a same-hash duplicate is deleted too, or the next scan would
 /// re-mirror it as a new copy of the title being removed) and drop its `owned` record,
-/// authoritative identification and selection slots. Errors are logged, not fatal.
-/// NO TMDB — unit-testable.
+/// authoritative identification and selection slots. Each hash it forgets is recorded as removed
+/// now (`Store::mark_hashes_removed`), so the account mirror does not adopt it from a listing
+/// fetched before the delete; a hash whose removal is deferred or fails is not recorded. Errors are
+/// logged, not fatal. NO TMDB — unit-testable.
 async fn execute_remove(
     provider: &Arc<dyn DebridProvider>,
     torrents: &[Torrent],
@@ -2894,6 +2941,17 @@ async fn execute_remove(
                 hash, tmdb_id, e
             );
             continue;
+        }
+        // The account mirror refuses this hash from a listing fetched before now, which may still
+        // hold the torrent just deleted.
+        if let Err(e) = store
+            .mark_hashes_removed(vec![hash.clone()], crate::now_unix_secs())
+            .await
+        {
+            warn!(
+                "reconcile: recording the removal of {} (tmdb {}) failed: {}",
+                hash, tmdb_id, e
+            );
         }
         removed += 1;
     }
@@ -3004,8 +3062,12 @@ async fn start_leaving_if_unlisted_after_fetch(
 /// and is retried on a later run.
 ///
 /// The run first clears the leaving time and fetch misses of each title whose removal is complete
-/// ([`Store::clear_leaving_where_unowned`]); when that fails, the run ends there. Removals run
-/// before any fetch and are not paced. Fetches go in [`crate::fetch_pacing::ui_first`] order, and a
+/// ([`Store::clear_leaving_where_unowned`]); when that fails, the run ends there. Once it finds setup
+/// finished it turns the engine's fetching on ([`AcquisitionEngine::set_fetching_enabled`]), since
+/// the scan tick may not have yet. Removals run before any fetch and are not paced, and after them
+/// the clear runs again, so a title removed in this run loses its leaving time and fetch misses in
+/// the same run (a failure there is logged at warn and the run goes on). Fetches go in
+/// [`crate::fetch_pacing::ui_first`] order, and a
 /// [`crate::fetch_pacing::FetchPacer`] admits at most `run.fetch_budget` of them, none whose last
 /// search found nothing too recently. A fetch that records a copy of a title on no list starts it
 /// leaving ([`start_leaving_if_unlisted_after_fetch`]).
@@ -3022,6 +3084,8 @@ pub async fn reconcile_wanted(
         debug!("reconcile: first-start setup is not finished; nothing is fetched or removed");
         return;
     }
+    // Setup is finished, so the engine may fetch, even before a scan tick has seen it.
+    engine.set_fetching_enabled(true);
     let torrents = match provider.get_torrents().await {
         Ok(t) => t,
         Err(e) => {
@@ -3075,6 +3139,7 @@ pub async fn reconcile_wanted(
     let (removals, mut acquires): (Vec<ReconcileOp>, Vec<ReconcileOp>) = ops
         .into_iter()
         .partition(|o| matches!(o, ReconcileOp::Remove { .. }));
+    let had_removals = !removals.is_empty();
     for op in removals {
         let ReconcileOp::Remove {
             media_type,
@@ -3101,6 +3166,21 @@ pub async fn reconcile_wanted(
             &hashes,
         )
         .await
+    }
+    // A title whose removal completed above has no owned record left: clear its leaving time and
+    // fetch misses now, so a copy the user adds back before the next run is not removed with it.
+    if had_removals {
+        match store.clear_leaving_where_unowned().await {
+            Ok(cleared) if !cleared.is_empty() => debug!(
+                "reconcile: {} title(s) removed this run no longer leaving",
+                cleared.len()
+            ),
+            Ok(_) => {}
+            Err(e) => warn!(
+                "reconcile: clearing the leaving times of the titles removed this run failed ({}); the next run clears them",
+                e
+            ),
+        }
     }
     crate::fetch_pacing::ui_first(&mut acquires, |o| match o {
         ReconcileOp::Acquire { ui_added_at, .. } => *ui_added_at,
@@ -3528,7 +3608,8 @@ async fn take_finished_listers_off(
 /// show's fetch cannot be built (no IMDB id, or TMDB failed), the rest of its episodes wait for the
 /// next run, since each would fail the same way. A fetch that records a copy of a show on no list
 /// starts it leaving ([`start_leaving_if_unlisted_after_fetch`]). Until first-start setup is
-/// finished it returns at once.
+/// finished it returns at once. Once it finds setup finished it turns the engine's fetching on
+/// ([`AcquisitionEngine::set_fetching_enabled`]), since the scan tick may not have yet.
 pub async fn monitor_episodes(
     engine: &AcquisitionEngine,
     provider: &Arc<dyn DebridProvider>,
@@ -3545,6 +3626,8 @@ pub async fn monitor_episodes(
         debug!("monitor_episodes: first-start setup is not finished; nothing is fetched");
         return;
     }
+    // Setup is finished, so the engine may fetch, even before a scan tick has seen it.
+    engine.set_fetching_enabled(true);
     let today = chrono::Utc::now().date_naive();
     // NOTE: when the episode monitor and the reconcile job fire on overlapping ticks, each
     // independently fetches get_torrents() AND rebuilds the owned/lister groupings. They are
@@ -4624,7 +4707,7 @@ mod tests {
         )];
         let tmdb = TmdbClient::offline().await; // never called: the hash is already owned
         let prefs = crate::config::AcquisitionConfig::default().prefs;
-        record_mirror_owned(&store, &tmdb, &prefs, &data).await;
+        record_mirror_owned(&store, &tmdb, &prefs, &data, crate::now_unix_secs()).await;
         let q = store
             .get_owned("mir".into())
             .await
@@ -4693,7 +4776,7 @@ mod tests {
         ];
         let tmdb = TmdbClient::offline().await;
         let prefs = crate::config::AcquisitionConfig::default().prefs;
-        record_mirror_owned(&store, &tmdb, &prefs, &data).await;
+        record_mirror_owned(&store, &tmdb, &prefs, &data, crate::now_unix_secs()).await;
         for h in ["film", "pack", "old"] {
             assert!(
                 store.get_owned(h.into()).await.is_none(),
@@ -4780,7 +4863,7 @@ mod tests {
             .collect();
         let tmdb = TmdbClient::offline().await; // never called: every hash is already owned
         let prefs = crate::config::AcquisitionConfig::default().prefs;
-        record_mirror_owned(&store, &tmdb, &prefs, &data).await;
+        record_mirror_owned(&store, &tmdb, &prefs, &data, crate::now_unix_secs()).await;
         let provides = |h: &str| {
             let store = store.clone();
             let h = h.to_string();
@@ -4830,7 +4913,14 @@ mod tests {
         };
         let tmdb = TmdbClient::offline().await; // never called: the hash is already owned
         let prefs = crate::config::AcquisitionConfig::default().prefs;
-        record_mirror_owned(&store, &tmdb, &prefs, &[(info, show)]).await;
+        record_mirror_owned(
+            &store,
+            &tmdb,
+            &prefs,
+            &[(info, show)],
+            crate::now_unix_secs(),
+        )
+        .await;
         assert_eq!(
             store.get_owned("hnxm".into()).await.unwrap().provides,
             vec![(2, 5), (2, 6)]
@@ -5038,7 +5128,7 @@ mod tests {
         let prefs = crate::config::AcquisitionConfig::default().prefs;
         let owned = [mirror_movie("old3", 3), mirror_movie("m2", 2)];
         assert_eq!(
-            record_mirror_owned(&store, &tmdb, &prefs, &owned).await,
+            record_mirror_owned(&store, &tmdb, &prefs, &owned, crate::now_unix_secs()).await,
             vec![(MediaType::Movie, 3), (MediaType::Movie, 2)]
         );
 
@@ -5049,11 +5139,36 @@ mod tests {
             mirror_movie("new3", 3),
             mirror_movie("old3", 3),
         ];
-        let new = record_mirror_owned(&store, &tmdb, &prefs, &current).await;
+        let new =
+            record_mirror_owned(&store, &tmdb, &prefs, &current, crate::now_unix_secs()).await;
 
         assert_eq!(new, vec![(MediaType::Movie, 1), (MediaType::Show, 2)]);
         for hash in ["a1", "b1", "s2", "new3"] {
             assert!(store.get_owned(hash.into()).await.is_some(), "{hash}");
+        }
+    }
+
+    /// The mirror does not adopt a hash removed at or after the time its listing was fetched: that
+    /// listing may predate the delete. A listing fetched after the removal adopts the hash.
+    #[tokio::test]
+    async fn the_mirror_does_not_adopt_a_hash_removed_since_its_listing_was_fetched() {
+        let tmdb = TmdbClient::offline().await;
+        let prefs = crate::config::AcquisitionConfig::default().prefs;
+        for (listing_at, adopted) in [(499, false), (500, false), (501, true)] {
+            let store = mirror_test_store();
+            store
+                .mark_hashes_removed(vec!["AAA".into()], 500)
+                .await
+                .unwrap();
+            let new =
+                record_mirror_owned(&store, &tmdb, &prefs, &[mirror_movie("aaa", 1)], listing_at)
+                    .await;
+            assert_eq!(
+                store.get_owned("aaa".into()).await.is_some(),
+                adopted,
+                "{listing_at}"
+            );
+            assert_eq!(new.is_empty(), !adopted, "{listing_at}");
         }
     }
 
@@ -5079,7 +5194,7 @@ mod tests {
             mirror_movie("ccc", 604),
         ];
 
-        record_mirror_owned(&store, &tmdb, &prefs, &current).await;
+        record_mirror_owned(&store, &tmdb, &prefs, &current, crate::now_unix_secs()).await;
 
         assert_eq!(
             server.hits("/movie/603/external_ids"),
@@ -5094,7 +5209,7 @@ mod tests {
 
         // The failure was not cached: the next pass asks again (and fills a newly mirrored copy).
         let current = vec![mirror_movie("ddd", 603)];
-        record_mirror_owned(&store, &tmdb, &prefs, &current).await;
+        record_mirror_owned(&store, &tmdb, &prefs, &current, crate::now_unix_secs()).await;
         assert_eq!(server.hits("/movie/603/external_ids"), 20);
     }
 
@@ -5111,7 +5226,7 @@ mod tests {
         let store = mirror_test_store();
         let prefs = crate::config::AcquisitionConfig::default().prefs;
         let current = vec![mirror_movie("aaa", 605), mirror_movie("bbb", 606)];
-        record_mirror_owned(&store, &tmdb, &prefs, &current).await;
+        record_mirror_owned(&store, &tmdb, &prefs, &current, crate::now_unix_secs()).await;
         assert_eq!(
             store.get_owned("aaa".into()).await.unwrap().request.imdb_id,
             ""
@@ -5148,7 +5263,7 @@ mod tests {
             mirror_movie("ddd", 604),
         ];
 
-        record_mirror_owned(&store, &tmdb, &prefs, &current).await;
+        record_mirror_owned(&store, &tmdb, &prefs, &current, crate::now_unix_secs()).await;
 
         assert_eq!(server.hits("/movie/603/external_ids"), 1);
         assert_eq!(server.hits("/movie/604/external_ids"), 1);
@@ -5390,7 +5505,14 @@ mod tests {
         );
 
         let prefs = crate::config::AcquisitionConfig::default().prefs;
-        record_mirror_owned(&store, &tmdb, &prefs, &[movie, pack, eng]).await;
+        record_mirror_owned(
+            &store,
+            &tmdb,
+            &prefs,
+            &[movie, pack, eng],
+            crate::now_unix_secs(),
+        )
+        .await;
 
         let m = store
             .get_owned("moviehash".into())
@@ -5461,7 +5583,7 @@ mod tests {
             },
         );
         let prefs = crate::config::AcquisitionConfig::default().prefs;
-        record_mirror_owned(&store, &tmdb, &prefs, &[rejected]).await;
+        record_mirror_owned(&store, &tmdb, &prefs, &[rejected], crate::now_unix_secs()).await;
         assert!(
             store.get_owned("badhash".into()).await.is_none(),
             "a blacklisted (engine-rejected) hash must never be re-adopted as a mirror copy"
@@ -5532,7 +5654,7 @@ mod tests {
 
         let prefs = crate::config::AcquisitionConfig::default().prefs;
         // No present torrents — the reaper runs over the owned table regardless of current_data.
-        record_mirror_owned(&store, &tmdb, &prefs, &[]).await;
+        record_mirror_owned(&store, &tmdb, &prefs, &[], crate::now_unix_secs()).await;
 
         assert!(
             store.get_owned("phantom".into()).await.is_none(),
@@ -5594,7 +5716,7 @@ mod tests {
             .unwrap();
 
         let prefs = crate::config::AcquisitionConfig::default().prefs;
-        record_mirror_owned(&store, &tmdb, &prefs, &[]).await;
+        record_mirror_owned(&store, &tmdb, &prefs, &[], crate::now_unix_secs()).await;
 
         assert!(store.get_owned("staged".into()).await.is_some());
         assert!(store.get_owned("pending".into()).await.is_some());
@@ -5643,7 +5765,7 @@ mod tests {
             "observe keeps the record when the delete fails"
         );
         let prefs = crate::config::AcquisitionConfig::default().prefs;
-        record_mirror_owned(&store, &tmdb, &prefs, &[]).await;
+        record_mirror_owned(&store, &tmdb, &prefs, &[], crate::now_unix_secs()).await;
         assert!(
             store.get_owned("hdead".into()).await.is_some(),
             "the dead copy is left to observe's delete retry"
@@ -5666,6 +5788,7 @@ mod tests {
             &tmdb,
             &prefs,
             &[mirror_movie("HSTAGING", 603), mirror_movie("hother", 604)],
+            crate::now_unix_secs(),
         )
         .await;
         assert!(store.get_owned("hstaging".into()).await.is_none());
@@ -9325,49 +9448,55 @@ mod reconcile_wanted_tests {
         assert!(store.all_fetch_misses().await.is_empty());
     }
 
-    /// The removal itself keeps the title's leaving time and fetch misses. While a copy of the
-    /// title is owned (here the scan loop records the deleted copy again), the next run keeps
-    /// them and removes the title again. The first run that finds no owned record clears them.
+    /// A removal that completes clears the title's leaving time and fetch misses in the same run,
+    /// and records the removed hash. One deferred because the library is being read, or one whose
+    /// delete fails, keeps the owned record, the leaving time and the misses, and records nothing.
     #[tokio::test]
-    async fn a_removal_keeps_the_leaving_time_until_a_later_run_finds_nothing_owned() {
-        let store = mem_store();
-        let copy = || owned_record(1396, MediaKind::Series, mirror());
-        store.put_owned("aaa".into(), copy()).await.unwrap();
-        leaving(&store, (MediaType::Show, 1396), 1_000).await;
-        let miss = crate::store::episode_slot(1396, 1, 1);
-        store.record_fetch_miss(miss.clone(), 900).await.unwrap();
-        identify(&store, &[("t1", "AAA")]).await;
-        let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
-            torrents: vec![torrent("t1", "AAA")],
-            deleted: deleted.clone(),
-            ..Default::default()
-        });
-        let rig = ReconcileRig::new(&store, provider, &[]).await;
-        let due = 1_000 + 604_800;
+    async fn a_completed_removal_clears_the_leaving_time_in_the_same_run() {
+        for case in ["completed", "deferred", "failed"] {
+            let store = mem_store();
+            store
+                .put_owned(
+                    "aaa".into(),
+                    owned_record(1396, MediaKind::Series, mirror()),
+                )
+                .await
+                .unwrap();
+            leaving(&store, (MediaType::Show, 1396), 1_000).await;
+            let miss = crate::store::episode_slot(1396, 1, 1);
+            store.record_fetch_miss(miss.clone(), 900).await.unwrap();
+            identify(&store, &[("t1", "AAA")]).await;
+            let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+                torrents: vec![torrent("t1", "AAA")],
+                deleted: deleted.clone(),
+                fail_delete: case == "failed",
+                ..Default::default()
+            });
+            let rig = ReconcileRig::new(&store, provider, &[]).await;
+            if case == "deferred" {
+                rig.idle.touch("aaa").await;
+            }
 
-        rig.run(&store, due, 60).await;
-        assert_eq!(deleted.lock().unwrap().len(), 1, "removed");
-        assert!(store.get_owned("aaa".into()).await.is_none());
-        assert_eq!(
-            store.all_leaving().await,
-            vec![(MediaType::Show, 1396, 1_000)],
-            "the removal does not clear the leaving time"
-        );
-        assert!(store.all_fetch_misses().await.contains_key(&miss));
+            rig.run(&store, 1_000 + 604_800, 60).await;
 
-        store.put_owned("aaa".into(), copy()).await.unwrap();
-        rig.run(&store, due + 1, 60).await;
-        assert_eq!(deleted.lock().unwrap().len(), 2, "removed again");
-        assert_eq!(
-            store.all_leaving().await,
-            vec![(MediaType::Show, 1396, 1_000)]
-        );
-
-        rig.run(&store, due + 2, 60).await;
-        assert!(store.all_leaving().await.is_empty());
-        assert!(store.all_fetch_misses().await.is_empty());
-        assert_eq!(deleted.lock().unwrap().len(), 2, "nothing left to remove");
+            if case == "completed" {
+                assert_eq!(*deleted.lock().unwrap(), vec!["t1".to_string()]);
+                assert!(store.get_owned("aaa".into()).await.is_none());
+                assert!(store.all_leaving().await.is_empty());
+                assert!(store.all_fetch_misses().await.is_empty());
+                assert!(store.removed_hashes().await.contains_key("aaa"));
+            } else {
+                assert!(store.get_owned("aaa".into()).await.is_some(), "{case}");
+                assert_eq!(
+                    store.all_leaving().await,
+                    vec![(MediaType::Show, 1396, 1_000)],
+                    "{case}"
+                );
+                assert!(store.all_fetch_misses().await.contains_key(&miss), "{case}");
+                assert!(store.removed_hashes().await.is_empty(), "{case}");
+            }
+        }
     }
 
     /// The start-of-run clear is one write transaction. When it fails, the run ends there: it
@@ -9588,6 +9717,86 @@ mod reconcile_wanted_tests {
         );
         assert_eq!(*deleted.lock().unwrap(), vec!["t30".to_string()]);
         assert!(store.get_owned("h30".into()).await.is_none());
+    }
+
+    /// Before the first scan tick after setup, the engine's fetching is still off. The watchlist
+    /// jobs turn it on themselves once they find setup finished: with it off, one reconcile run
+    /// fetches the listed movie, and one episode-monitor run fetches the listed show's episode.
+    /// Before setup, neither job turns it on.
+    #[tokio::test]
+    async fn the_watchlist_jobs_turn_fetching_on_once_setup_is_finished() {
+        use crate::acquire::AcquireOutcome;
+        use crate::trakt_client::test_http::{spawn, Reply};
+        let server = spawn(vec![
+            (
+                "/movie/10?api_key=k",
+                Reply::json(r#"{"title":"Some Title","release_date":"2020-01-01","original_language":"en","spoken_languages":[]}"#),
+            ),
+            (
+                "/tv/20?api_key=k",
+                Reply::json(r#"{"name":"Some Show","seasons":[{"season_number":1}]}"#),
+            ),
+            (
+                "/tv/20/season/1?api_key=k",
+                Reply::json(r#"{"episodes":[{"episode_number":1,"air_date":"2020-01-01"}]}"#),
+            ),
+        ])
+        .await;
+        let tmdb =
+            Arc::new(TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap());
+        let store = mem_store();
+        list_movie(&store, 10, EntryOrigin::Ui, 5).await;
+        list(&store, "u1", MediaType::Show, 20, EntryOrigin::Ui, 5).await;
+        store
+            .put_title(MediaType::Show, 20, title_with_imdb("tt00000020"))
+            .await
+            .unwrap();
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
+        let scraper = Arc::new(crate::scraper::MockScraper::default());
+        let engine = super::test_support::engine_before_setup(
+            provider.clone(),
+            store.clone(),
+            scraper.clone(),
+            None,
+            tmdb.clone(),
+        );
+        engine.set_fetching_enabled(false);
+
+        reconcile_and_monitor(&engine, &provider, &tmdb, &store).await;
+        let probe = owned_record(1, MediaKind::Movie, mirror()).request;
+        assert_eq!(
+            engine.acquire(probe, mirror()).await,
+            AcquireOutcome::TemporarilyUnavailable,
+            "neither job turned fetching on before setup"
+        );
+        assert_eq!(scraper.call_count(), 0);
+
+        super::test_support::finish_setup(&store).await;
+        let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
+        let run = ReconcileRun {
+            now: 10_000_000,
+            removal_delay_secs: 604_800,
+            fetch_budget: 60,
+        };
+        reconcile_wanted(
+            &engine,
+            &provider,
+            &tmdb,
+            &store,
+            &idle,
+            Duration::from_secs(300),
+            run,
+        )
+        .await;
+        assert_eq!(scraper.asked(), vec!["tt00000010".to_string()]);
+
+        engine.set_fetching_enabled(false);
+        let assumed = AssumedCoverage::default();
+        monitor_episodes(&engine, &provider, &tmdb, &store, &assumed, run.now, 60).await;
+        assert_eq!(
+            scraper.asked(),
+            vec!["tt00000010".to_string(), "tt00000020".to_string()]
+        );
     }
 
     /// A blank IMDB id in the title record is no id: with no owned copy, none is stored.
@@ -12611,5 +12820,178 @@ mod scan_tick_tests {
             };
             assert_eq!(entries, expected, "{setup}");
         }
+    }
+
+    /// A provider whose first listing runs `removal` before it returns `inner`'s listing, as the
+    /// reconcile job can while a scan tick's listing is under way, so that listing predates the
+    /// removal.
+    struct RemovalDuringListing {
+        inner: MockProvider,
+        removal: tokio::sync::Mutex<
+            Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+        >,
+    }
+    impl std::fmt::Debug for RemovalDuringListing {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("RemovalDuringListing")
+                .finish_non_exhaustive()
+        }
+    }
+    #[async_trait::async_trait]
+    impl DebridProvider for RemovalDuringListing {
+        fn name(&self) -> &'static str {
+            "removal-during-listing"
+        }
+        async fn get_torrents(&self) -> Result<Vec<Torrent>, reqwest::Error> {
+            let removal = self.removal.lock().await.take();
+            if let Some(removal) = removal {
+                removal.await;
+            }
+            self.inner.get_torrents().await
+        }
+        async fn get_torrent_info(&self, id: &str) -> Result<TorrentInfo, reqwest::Error> {
+            self.inner.get_torrent_info(id).await
+        }
+        async fn add_magnet(
+            &self,
+            magnet: &str,
+        ) -> Result<crate::rd_client::AddMagnetResponse, reqwest::Error> {
+            self.inner.add_magnet(magnet).await
+        }
+        async fn select_files(&self, t: &str, f: &str) -> Result<(), reqwest::Error> {
+            self.inner.select_files(t, f).await
+        }
+        async fn delete_torrent(&self, id: &str) -> Result<(), reqwest::Error> {
+            self.inner.delete_torrent(id).await
+        }
+        async fn resolve_url(
+            &self,
+            l: &crate::provider::FileLocator,
+        ) -> Result<String, crate::error::AppError> {
+            self.inner.resolve_url(l).await
+        }
+        async fn invalidate(&self, l: &crate::provider::FileLocator) {
+            self.inner.invalidate(l).await
+        }
+    }
+
+    /// One reconcile run now, over a provider that lists `t7` and records its deletes in `deleted`.
+    async fn reconcile_now(store: &Store, tmdb: Arc<TmdbClient>, deleted: Arc<Mutex<Vec<String>>>) {
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: vec![listed("t7", "h7")],
+            deleted,
+            ..Default::default()
+        });
+        let engine = super::test_support::test_engine(
+            provider.clone(),
+            store.clone(),
+            Arc::new(crate::scraper::MockScraper::default()),
+            None,
+            tmdb.clone(),
+        )
+        .await;
+        let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
+        let run = ReconcileRun {
+            now: crate::now_unix_secs(),
+            removal_delay_secs: 604_800,
+            fetch_budget: 60,
+        };
+        reconcile_wanted(
+            &engine,
+            &provider,
+            &tmdb,
+            store,
+            &idle,
+            Duration::from_secs(300),
+            run,
+        )
+        .await;
+    }
+
+    /// Film 7 is on no list and past its delay. The reconcile job removes it while a scan tick's
+    /// listing is under way, so that tick works from a listing that still holds the deleted
+    /// torrent: it records nothing for the film. The user then adds the same torrent back. The
+    /// next tick, whose listing was fetched after the removal, records it and puts the film on the
+    /// designated user's list, and the next reconcile run keeps it.
+    #[tokio::test]
+    async fn a_title_added_back_after_its_removal_is_kept_and_its_ghost_is_not_recorded() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        store
+            .put_user(crate::users::UserRecord {
+                id: "admin1".into(),
+                name: "admin1".into(),
+                role: crate::users::Role::Admin,
+                password_hash: None,
+                jellyfin_user_id: None,
+                jellyfin_username: None,
+                created_at: 1,
+                tracking_since: None,
+            })
+            .await
+            .unwrap();
+        store
+            .put_owned("h7".into(), movie_record(7, OwnedStatus::Verified, 1080))
+            .await
+            .unwrap();
+        store
+            .set_leaving_if_unlisted(vec![(MediaType::Movie, 7)], 0)
+            .await
+            .unwrap();
+        let film = info("t7", "h7", &[("Film.Seven.2001.mkv", 1)]);
+        store
+            .put_matches(vec![("t7".into(), film.clone(), movie_meta(7))])
+            .await
+            .unwrap();
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let tmdb = Arc::new(TmdbClient::offline().await);
+        let removal = {
+            let (store, tmdb, deleted) = (store.clone(), tmdb.clone(), deleted.clone());
+            Box::pin(async move { reconcile_now(&store, tmdb, deleted).await })
+        };
+        let provider: Arc<dyn DebridProvider> = Arc::new(RemovalDuringListing {
+            inner: MockProvider {
+                torrents: vec![listed("t7", "h7")],
+                ..Default::default()
+            },
+            removal: tokio::sync::Mutex::new(Some(removal)),
+        });
+        let app = super::test_support::test_app(store.clone(), provider, None, false).await;
+        let seen = HashMap::from([("t7".to_string(), (film, movie_meta(7)))]);
+        let mut state = ScanState::new(seen, 60);
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert_eq!(*deleted.lock().unwrap(), vec!["t7".to_string()], "removed");
+        assert!(
+            store.get_owned("h7".into()).await.is_none(),
+            "the ghost is not recorded"
+        );
+        assert!(store.all_list_entries().await.is_empty());
+        assert!(store.all_leaving().await.is_empty(), "cleared on removal");
+
+        let removed_at = store.removed_hashes().await["h7"];
+        while crate::now_unix_secs() <= removed_at {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert!(store.get_owned("h7".into()).await.is_some(), "added back");
+        let entries: Vec<_> = store
+            .all_list_entries()
+            .await
+            .into_iter()
+            .map(|e| (e.user_id, e.tmdb_id, e.origin))
+            .collect();
+        assert_eq!(
+            entries,
+            vec![(
+                "admin1".to_string(),
+                7,
+                crate::watchlist::EntryOrigin::DirectAdd
+            )]
+        );
+
+        reconcile_now(&store, tmdb, deleted.clone()).await;
+        assert_eq!(*deleted.lock().unwrap(), vec!["t7".to_string()], "kept");
+        assert!(store.get_owned("h7".into()).await.is_some());
     }
 }

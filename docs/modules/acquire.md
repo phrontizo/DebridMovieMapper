@@ -56,7 +56,10 @@ So a download that took longer than a day gets at least one back-off re-probe af
 A Transient probe also drops the provider's cached CDN URL (`invalidate`).
 
 `set_fetching_enabled` turns the engine's fetching on or off, and it is on when the engine is built.
-`tasks::scan_tick` sets it on every tick, right before `observe`, from whether first-start setup is finished (`Store::setup_finished_at`), and nothing else sets it.
+`tasks::scan_tick` sets it right before `observe` on every tick whose listing comes back, from whether first-start setup is finished (`Store::setup_finished_at`).
+`reconcile_wanted` and `monitor_episodes` turn it on once their own check finds setup finished, so they can fetch before the next scan tick has seen it.
+Nothing else sets it.
 While it is off, `acquire` scrapes and adds nothing and returns `TemporarilyUnavailable`.
-`observe` then leaves an owned torrent the provider reports as `magnet_error`, `dead`, `error` or `virus` in place, record and all.
-It still settles `Pending` copies, and `fail_and_reacquire` still deletes, blacklists and forgets a copy it rejects, but it looks up no languages and fetches no replacement.
+`observe` then leaves a `Verified` copy whose torrent the provider reports as `magnet_error`, `dead`, `error` or `virus` in place, record and all.
+It still settles `Pending` copies, a dead one included, which it rejects as after setup.
+`fail_and_reacquire` still deletes, blacklists and forgets a copy it rejects, but it looks up no languages and fetches no replacement.

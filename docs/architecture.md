@@ -52,13 +52,14 @@ The database records when first-start setup was finished (`Store::setup_finished
 Until it is, the service fetches nothing and removes nothing from the library, so nothing leaves before an admin has finished setup.
 `watchlist::maintain_lists`, `watchlist::assign_direct_adds`, `reconcile_wanted`, `monitor_episodes` and `run_upgrade_once` return at once.
 The scan tick reads the record on every tick.
-While setup is not finished, it turns the engine's fetching off right before `observe` (`AcquisitionEngine::set_fetching_enabled`), so `acquire` adds nothing and `observe` reaps no dead torrent.
+While setup is not finished, it turns the engine's fetching off right before `observe` (`AcquisitionEngine::set_fetching_enabled`), so `acquire` adds nothing and `observe` reaps no dead `Verified` copy.
 It also skips the same-hash duplicate deletion and runs `dedup_owned` as a dry run whatever `DEDUP_REMOVE_DUPLICATES` says.
 Two things still delete, because they only finish work the engine had already begun.
-`observe` settles acquisitions that were in flight, deleting a copy it rejects without replacing it.
+`observe` settles acquisitions that were in flight, deleting a copy it rejects (a dead one included) without replacing it.
 The staging sweep deletes torrents the engine added and never recorded.
 The scan, identification, the VFS, WebDAV, repair on read, the account mirror with its reapers and backfills, the selection repoint, the daily title refresh and session pruning, and the Jellyfin read run as normal.
-The first tick after setup is finished turns fetching back on, and from then on every job runs as it did before the gate existed.
+Once setup is finished, the reconcile job and the episode monitor turn fetching back on at the start of their next run, and the next scan tick whose listing comes back does too.
+From then on every job runs as it did before the gate existed.
 
 ## On-demand (synchronous, during WebDAV file reads)
 
@@ -82,7 +83,7 @@ The first tick after setup is finished turns fetching back on, and from then on 
 ## Persistence
 
 Embedded `redb` database (`metadata.db`), created automatically on first run.
-Some tables can be rebuilt: `matches` (the TMDB identification cache), `blacklist` (TTL'd; losing it only lets rejected releases be tried again), `upgrade_checks` (the upgrade cursor), `wanted` (the last Trakt sync's result, which no job writes or reads any more) and `staging` (open staging intents of upgrade candidates and acquisitions; losing it only forgets adds cut off before they were checked or recorded, which the account mirror may then adopt).
+Some tables can be rebuilt: `matches` (the TMDB identification cache), `blacklist` (TTL'd; losing it only lets rejected releases be tried again), `upgrade_checks` (the upgrade cursor), `wanted` (the last Trakt sync's result, which no job writes or reads any more), `staging` (open staging intents of upgrade candidates and acquisitions; losing it only forgets adds cut off before they were checked or recorded, which the account mirror may then adopt) and `removed_hashes` (the reconcile job's removals of the last day; losing it only lets the mirror adopt a deleted copy from a listing fetched before its removal).
 The rest are authoritative and exist nowhere else: `owned_hashes` (provenance, `provides`, quality), `authoritative_ids`, `selection` and `trakt_tokens`.
 Deleting the file loses every Trakt enrolment, the watchlists, the leaving times and the provenance: every copy is re-adopted as an empty-provenance mirror record, and with no list and no leaving time the watchlist jobs then fetch and remove nothing.
 Managed selections fall back to the VFS default.

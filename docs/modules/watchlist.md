@@ -31,13 +31,16 @@ Two functions apply the rules to the store.
 It then runs the safety net, which reads the entries and leaving times again and gives every owned title that is on no list and has no leaving time to the designated user.
 Because of that second read, a title whose last entry the planned changes took is leaving, and the safety net leaves it off.
 `assign_direct_adds` takes the titles the account mirror found new to the library and gives each to the designated user with origin `DirectAdd`, unless it is already on any user's list or has a leaving time.
-A title with a leaving time is being removed, and the mirror can record a copy of it again from a listing fetched just before the delete, so such a title is never put on a list here.
+A title with a leaving time is one nobody lists, on its way out, so it is never put on a list here.
+A completed removal clears the leaving time in the same reconcile run, so a copy the user adds back afterwards does go on the list.
 Starting to watch is a separate rule: `plan_list_changes` puts a title a user starts on their list whether or not it is leaving, and the entry cancels the removal.
 The designated user is the user whose id the `ui_settings` key `DIRECT_ADD_USER` (`direct_add_user`) holds.
 When the key is absent, or names a user who no longer exists, it is the admin with the earliest `created_at` (the lower id on a tie).
 With no admin, nothing is added and one warning is logged per call.
 Each entry is built with `new_entry`, already finished when that user's stored watch state says so: `movie_finished` with no `counts_from` for a movie, and `show_probably_finished` with the title record for a show.
 A missing watch state or title record counts as not finished.
+Both read the entries, left records and leaving times through `Store::list_snapshot`, the safety net's second read included.
+When a read fails, because a table or a row cannot be read or decoded, the function returns the error and writes nothing more, so an unreadable list never makes titles look unlisted.
 Both functions return how many changes they passed to the store, which skips one that no longer matches.
 Both do nothing and return 0 until first-start setup is finished (`Store::setup_finished_at`).
 The reconcile job runs `maintain_lists` before it reconciles, the Jellyfin job runs it after each sync, and the scan tick passes the mirror's new titles to `assign_direct_adds`.

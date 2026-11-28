@@ -201,11 +201,13 @@ pub(crate) fn upgrade_first_run_delay(app: &AppState) -> Duration {
 
 /// One run of the reconcile job at `now`: the list rules ([`maintain_lists`]) first, so a title a
 /// user has started or finished is on or off their list before `reconcile_wanted` decides what to
-/// fetch and remove. A failed list write is logged and the reconcile runs all the same. Both do
-/// nothing until first-start setup is finished.
+/// fetch and remove. When the list rules fail (an unreadable list or a failed write), the run ends
+/// there and is logged at warn: an entry the rules could not write may be the one that would have
+/// kept a title from removal. Both do nothing until first-start setup is finished.
 pub(crate) async fn reconcile_job(app: &AppState, now: u64) {
     if let Err(e) = maintain_lists(&app.store, now).await {
-        tracing::warn!("Watchlist maintenance before the reconcile failed: {e}");
+        tracing::warn!("Watchlist maintenance failed ({e}); skipping this reconcile run");
+        return;
     }
     reconcile_wanted(
         app.engine.as_ref(),
@@ -988,104 +990,119 @@ mod tests {
             .unwrap();
     }
 
-    /// The reconcile job applies the list rules before it reconciles. A leaving movie whose
-    /// removal delay has passed stays when a user has started watching it, because the run puts it
-    /// on their list first. With nobody watching it, the same run removes it.
-    #[tokio::test]
-    async fn the_reconcile_job_applies_the_list_rules_before_it_removes() {
+    /// An app whose store has setup finished and holds movie 10, owned as `h1` (listed as `t1` and
+    /// identified), on no list and leaving since 0, so a reconcile run at 10 000 000 removes it.
+    /// User u1 is tracked since 1, and has started the movie when `started`. Returns the app, its
+    /// store and the torrent ids the provider deletes.
+    async fn leaving_movie_app(
+        started: bool,
+    ) -> (
+        crate::app_state::AppState,
+        crate::store::Store,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
         use crate::provider::MockProvider;
         use crate::rd_client::{Torrent, TorrentFile, TorrentInfo};
         use crate::scraper::MediaKind;
         use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Provenance};
         use crate::vfs::{MediaMetadata, MediaType};
         use crate::watch_state::{ItemWatch, WatchUpdate};
-        use crate::watchlist::EntryOrigin;
-        for started in [true, false] {
-            let mut app = make_test_app();
-            let store = app.store.clone();
-            crate::tasks::test_support::finish_setup(&store).await;
-            let meta = MediaMetadata {
-                title: "Film".into(),
-                year: None,
+        let mut app = make_test_app();
+        let store = app.store.clone();
+        crate::tasks::test_support::finish_setup(&store).await;
+        let meta = MediaMetadata {
+            title: "Film".into(),
+            year: None,
+            media_type: MediaType::Movie,
+            external_id: Some("tmdb:10".into()),
+        };
+        let request = AcquireRequest {
+            imdb_id: "tt0000010".into(),
+            tmdb_id: 10,
+            kind: MediaKind::Movie,
+            season: None,
+            episode: None,
+            original_language: None,
+            spoken_languages: None,
+            metadata: meta.clone(),
+        };
+        let copy = OwnedRecord {
+            request,
+            provenance: Provenance { entries: vec![] },
+            added_at: 1,
+            status: OwnedStatus::Verified,
+            provides: vec![],
+            quality: None,
+        };
+        store.put_owned("h1".into(), copy).await.unwrap();
+        store
+            .set_leaving_if_unlisted(vec![(MediaType::Movie, 10)], 0)
+            .await
+            .unwrap();
+        let info = TorrentInfo {
+            id: "t1".into(),
+            hash: "h1".into(),
+            files: vec![TorrentFile {
+                id: 0,
+                path: "Film.mkv".into(),
+                bytes: 800_000_000,
+                selected: 1,
+            }],
+            ..Default::default()
+        };
+        store
+            .put_matches(vec![("t1".into(), info, meta)])
+            .await
+            .unwrap();
+        store
+            .put_user(crate::users::UserRecord {
+                id: "u1".into(),
+                name: "u1".into(),
+                role: crate::users::Role::User,
+                password_hash: None,
+                jellyfin_user_id: Some("jf1".into()),
+                jellyfin_username: None,
+                created_at: 1,
+                tracking_since: Some(1),
+            })
+            .await
+            .unwrap();
+        if started {
+            let update = WatchUpdate {
                 media_type: MediaType::Movie,
-                external_id: Some("tmdb:10".into()),
-            };
-            let request = AcquireRequest {
-                imdb_id: "tt0000010".into(),
                 tmdb_id: 10,
-                kind: MediaKind::Movie,
-                season: None,
-                episode: None,
-                original_language: None,
-                spoken_languages: None,
-                metadata: meta.clone(),
+                item: ItemWatch {
+                    season: 0,
+                    episode: 0,
+                    played: false,
+                    position_secs: 600,
+                    last_played_at: Some(100),
+                },
             };
-            let copy = OwnedRecord {
-                request,
-                provenance: Provenance { entries: vec![] },
-                added_at: 1,
-                status: OwnedStatus::Verified,
-                provides: vec![],
-                quality: None,
-            };
-            store.put_owned("h1".into(), copy).await.unwrap();
-            store
-                .set_leaving_if_unlisted(vec![(MediaType::Movie, 10)], 0)
-                .await
-                .unwrap();
-            let info = TorrentInfo {
+            store.merge_watch("u1".into(), vec![update]).await.unwrap();
+        }
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        app.provider = Arc::new(MockProvider {
+            torrents: vec![Torrent {
                 id: "t1".into(),
                 hash: "h1".into(),
-                files: vec![TorrentFile {
-                    id: 0,
-                    path: "Film.mkv".into(),
-                    bytes: 800_000_000,
-                    selected: 1,
-                }],
+                status: "downloaded".into(),
                 ..Default::default()
-            };
-            store
-                .put_matches(vec![("t1".into(), info, meta)])
-                .await
-                .unwrap();
-            store
-                .put_user(crate::users::UserRecord {
-                    id: "u1".into(),
-                    name: "u1".into(),
-                    role: crate::users::Role::User,
-                    password_hash: None,
-                    jellyfin_user_id: Some("jf1".into()),
-                    jellyfin_username: None,
-                    created_at: 1,
-                    tracking_since: Some(1),
-                })
-                .await
-                .unwrap();
-            if started {
-                let update = WatchUpdate {
-                    media_type: MediaType::Movie,
-                    tmdb_id: 10,
-                    item: ItemWatch {
-                        season: 0,
-                        episode: 0,
-                        played: false,
-                        position_secs: 600,
-                        last_played_at: Some(100),
-                    },
-                };
-                store.merge_watch("u1".into(), vec![update]).await.unwrap();
-            }
-            let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
-            app.provider = Arc::new(MockProvider {
-                torrents: vec![Torrent {
-                    id: "t1".into(),
-                    hash: "h1".into(),
-                    status: "downloaded".into(),
-                    ..Default::default()
-                }],
-                deleted: deleted.clone(),
-                ..Default::default()
-            });
+            }],
+            deleted: deleted.clone(),
+            ..Default::default()
+        });
+        (app, store, deleted)
+    }
+
+    /// The reconcile job applies the list rules before it reconciles. A leaving movie whose
+    /// removal delay has passed stays when a user has started watching it, because the run puts it
+    /// on their list first. With nobody watching it, the same run removes it.
+    #[tokio::test]
+    async fn the_reconcile_job_applies_the_list_rules_before_it_removes() {
+        use crate::watchlist::EntryOrigin;
+        for started in [true, false] {
+            let (app, store, deleted) = leaving_movie_app(started).await;
 
             reconcile_job(&app, 10_000_000).await;
 
@@ -1106,6 +1123,22 @@ mod tests {
                 assert_eq!(*deleted.lock().unwrap(), vec!["t1".to_string()]);
                 assert!(entries.is_empty());
             }
+        }
+    }
+
+    /// When the list rules fail (here a list row that does not decode), the reconcile job ends the
+    /// run: the leaving movie past its delay is not removed. The started movie whose entry the
+    /// failed run did not write would otherwise have been removed too.
+    #[tokio::test]
+    async fn the_reconcile_job_ends_when_the_list_rules_fail() {
+        for started in [false, true] {
+            let (app, store, deleted) = leaving_movie_app(started).await;
+            store.put_undecodable_list_row(crate::store::ListTable::Entries);
+
+            reconcile_job(&app, 10_000_000).await;
+
+            assert!(deleted.lock().unwrap().is_empty(), "{started}");
+            assert!(store.get_owned("h1".into()).await.is_some(), "{started}");
         }
     }
 
