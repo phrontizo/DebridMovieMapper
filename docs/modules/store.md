@@ -14,3 +14,11 @@ The `sessions` table holds `SessionRecord`s keyed by session token (`put_session
 The `ui_settings` table holds string values keyed by setting name (`ui_setting`, `set_ui_setting`).
 `setup_finished_at` reads the `meta` key of the same name and returns `None` while it is absent or 0.
 `title_key` (public) is the `<m|s>|<tmdb_id>` key that identifies a title, the former `upgrade_check_key`.
+Three more tables hold the watchlists, created by `ensure_schema` with no migration step.
+The `watchlist` table holds `ListEntry`s keyed by `<user id>|<m|s>|<tmdb id>` (`all_list_entries`).
+The `list_left` table holds a `LeftRecord` for each entry that left, under the same key (`all_left`).
+The `leaving` table maps a `title_key` to the time its last entry left, and a title has a row exactly while no user lists it (`all_leaving`).
+`apply_list_changes` applies a batch of `ListChange`s in one write transaction and keeps that rule for every title it touches: a new entry clears the row, and removing the last entry writes one holding the call's `now`.
+An `Add` also deletes that user's `list_left` row for the title, a `Remove` of an existing entry writes one, and a `Remove` or `SetKeep` of an entry that does not exist changes nothing.
+`set_leaving_if_unlisted` starts the clock for titles nobody lists and keeps an older clock, and `clear_leaving` drops one.
+`remove_user` deletes the user, their sessions, their entries and their `list_left` rows in one transaction, and returns the titles that started leaving, sorted by type and id.

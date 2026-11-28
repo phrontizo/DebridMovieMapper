@@ -39,6 +39,7 @@ pub mod upgrade;
 pub mod users;
 pub mod vfs;
 pub mod wanted;
+pub mod watchlist;
 
 #[cfg(test)]
 mod tests {
