@@ -1,6 +1,8 @@
 //! Record types for per-user watchlist entries, the record of entries that left, and the changes
 //! the store applies to them.
 
+use crate::error::AppError;
+use crate::store::Store;
 use crate::titles::TitleRecord;
 use crate::tmdb_client::ShowStatus;
 use crate::users::UserRecord;
@@ -8,6 +10,7 @@ use crate::vfs::MediaType;
 use crate::wanted::is_regular_episode;
 use crate::watch_state::{TitleWatch, MOVIE_ITEM};
 use std::collections::{BTreeMap, BTreeSet};
+use tracing::{info, warn};
 
 /// How an entry got onto a user's list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -244,6 +247,158 @@ pub fn plan_list_changes(inp: &ListInputs<'_>, now: u64) -> Vec<ListChange> {
         );
     }
     changes.into_values().collect()
+}
+
+/// The `ui_settings` key whose value is the id of the user who gets titles added to the library
+/// directly.
+pub const DIRECT_ADD_USER: &str = "direct_add_user";
+
+/// Applies the list rules at `now`: the changes [`plan_list_changes`] makes from the stored users,
+/// entries, left records and watch state over the owned titles, then the safety net, which gives
+/// every owned title that is on no list and has no leaving time to the designated user (as
+/// [`assign_direct_adds`] does). The safety net reads the lists again after the planned changes, so
+/// a title whose last entry those changes took is leaving and stays off.
+///
+/// Returns how many changes it passed to the store. The store skips one that no longer matches
+/// (an `Add` for an entry that exists, a `RemoveFinished` for an entry changed since the read).
+/// Does nothing and returns 0 until first-start setup is finished.
+pub async fn maintain_lists(store: &Store, now: u64) -> Result<usize, AppError> {
+    if store.setup_finished_at().await.is_none() {
+        return Ok(0);
+    }
+    let in_library: BTreeSet<(MediaType, u64)> = crate::tasks::group_owned_by_tmdb(store)
+        .await
+        .into_keys()
+        .collect();
+    let users = store.all_users().await;
+    let entries = store.all_list_entries().await;
+    let left = store.all_left().await;
+    let watch = store.all_watch().await;
+    let changes = plan_list_changes(
+        &ListInputs {
+            users: &users,
+            entries: &entries,
+            left: &left,
+            watch: &watch,
+            in_library: &in_library,
+        },
+        now,
+    );
+    let planned = changes.len();
+    if planned > 0 {
+        store.apply_list_changes(changes, now).await?;
+    }
+    let titles: Vec<(MediaType, u64)> = in_library.into_iter().collect();
+    let given = give_to_designated_user(store, &titles, now).await?;
+    Ok(planned + given)
+}
+
+/// Adds each of `titles`, the titles the account mirror found new to the library, to the
+/// designated user's list with origin [`EntryOrigin::DirectAdd`], unless the title is already on
+/// any user's list or has a leaving time. A title with a leaving time is one being removed: the
+/// mirror can record a copy of it again from a listing fetched just before the delete, and that
+/// copy must not put it back on a list.
+///
+/// The designated user is the user [`DIRECT_ADD_USER`] names, else the admin created first. With
+/// neither, nothing is added and one warning is logged. An entry for a title the user has already
+/// finished (by their stored watch state) counts watching from `now` ([`new_entry`]). Returns how
+/// many entries it passed to the store. Does nothing and returns 0 until first-start setup is
+/// finished.
+pub async fn assign_direct_adds(
+    store: &Store,
+    titles: &[(MediaType, u64)],
+    now: u64,
+) -> Result<usize, AppError> {
+    if store.setup_finished_at().await.is_none() {
+        return Ok(0);
+    }
+    give_to_designated_user(store, titles, now).await
+}
+
+/// The designated user's id: the user [`DIRECT_ADD_USER`] names while that user exists, else the
+/// admin with the earliest `created_at` (the lower id on a tie). `None` when there is no admin.
+async fn designated_user(store: &Store) -> Option<String> {
+    let users = store.all_users().await;
+    if let Some(id) = store.ui_setting(DIRECT_ADD_USER).await {
+        if users.iter().any(|u| u.id == id) {
+            return Some(id);
+        }
+    }
+    users
+        .iter()
+        .filter(|u| u.role == crate::users::Role::Admin)
+        .min_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)))
+        .map(|u| u.id.clone())
+}
+
+/// Whether `user_id` has already finished the title, by their stored watch state: a played movie,
+/// or a show [`show_probably_finished`] judges done from its title record. With no watch state or
+/// no title record it is not finished.
+async fn already_finished(store: &Store, user_id: &str, media_type: &MediaType, id: u64) -> bool {
+    let watch = store
+        .get_watch(user_id.to_string(), media_type.clone(), id)
+        .await;
+    match media_type {
+        MediaType::Movie => movie_finished(watch.as_ref(), None),
+        MediaType::Show => {
+            let title = store.get_title(MediaType::Show, id).await;
+            show_probably_finished(watch.as_ref(), title.as_ref())
+        }
+    }
+}
+
+/// [`assign_direct_adds`] without the setup check: an entry on the designated user's list for each
+/// of `titles` that no list holds and that has no leaving time.
+async fn give_to_designated_user(
+    store: &Store,
+    titles: &[(MediaType, u64)],
+    now: u64,
+) -> Result<usize, AppError> {
+    if titles.is_empty() {
+        return Ok(0);
+    }
+    let listed: BTreeSet<(MediaType, u64)> = store
+        .all_list_entries()
+        .await
+        .into_iter()
+        .map(|e| (e.media_type, e.tmdb_id))
+        .collect();
+    let leaving: BTreeSet<(MediaType, u64)> = store
+        .all_leaving()
+        .await
+        .into_iter()
+        .map(|(media_type, id, _)| (media_type, id))
+        .collect();
+    let unlisted: BTreeSet<&(MediaType, u64)> = titles
+        .iter()
+        .filter(|t| !listed.contains(*t) && !leaving.contains(*t))
+        .collect();
+    if unlisted.is_empty() {
+        return Ok(0);
+    }
+    let Some(user_id) = designated_user(store).await else {
+        warn!(
+            "watchlist: {} title(s) in the library are on no list, and there is no admin to give them to",
+            unlisted.len()
+        );
+        return Ok(0);
+    };
+    let mut changes = Vec::with_capacity(unlisted.len());
+    for (media_type, id) in unlisted {
+        let finished = already_finished(store, &user_id, media_type, *id).await;
+        changes.push(ListChange::Add(new_entry(
+            &user_id,
+            media_type.clone(),
+            *id,
+            EntryOrigin::DirectAdd,
+            now,
+            finished,
+        )));
+    }
+    let given = changes.len();
+    store.apply_list_changes(changes, now).await?;
+    info!("watchlist: put {given} title(s) that were on no list on {user_id}'s list");
+    Ok(given)
 }
 
 #[cfg(test)]
@@ -701,5 +856,388 @@ mod tests {
         f.in_library(MediaType::Show, 1);
         f.watch("u1", MediaType::Show, 1, item(1, 1, true, 0, None));
         assert!(plan_list_changes(&f.inputs(), 200).is_empty());
+    }
+
+    // ── maintain_lists and direct adds ───────────────────────────────────
+
+    use crate::scraper::MediaKind;
+    use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Provenance};
+    use crate::tasks::test_support::finish_setup;
+    use crate::vfs::MediaMetadata;
+    use crate::watch_state::WatchUpdate;
+
+    /// Record an account-mirror copy of the title under `hash`.
+    async fn own(store: &Store, hash: &str, media_type: MediaType, tmdb_id: u64) {
+        let kind = match media_type {
+            MediaType::Movie => MediaKind::Movie,
+            MediaType::Show => MediaKind::Series,
+        };
+        let request = AcquireRequest {
+            imdb_id: String::new(),
+            tmdb_id,
+            kind,
+            season: None,
+            episode: None,
+            original_language: None,
+            spoken_languages: None,
+            metadata: MediaMetadata {
+                title: "t".into(),
+                year: None,
+                media_type,
+                external_id: Some(format!("tmdb:{tmdb_id}")),
+            },
+        };
+        let rec = OwnedRecord {
+            request,
+            provenance: Provenance { entries: vec![] },
+            added_at: 1,
+            status: OwnedStatus::Verified,
+            provides: vec![],
+            quality: None,
+        };
+        store.put_owned(hash.into(), rec).await.unwrap();
+    }
+
+    fn admin(id: &str, created_at: u64) -> UserRecord {
+        UserRecord {
+            role: Role::Admin,
+            created_at,
+            ..user(id, Some(100))
+        }
+    }
+
+    async fn record_watch(
+        store: &Store,
+        user: &str,
+        media_type: MediaType,
+        id: u64,
+        it: ItemWatch,
+    ) {
+        let update = WatchUpdate {
+            media_type,
+            tmdb_id: id,
+            item: it,
+        };
+        store.merge_watch(user.into(), vec![update]).await.unwrap();
+    }
+
+    /// Put the title on `user`'s list, added in the UI at 120.
+    async fn list(store: &Store, user: &str, media_type: MediaType, id: u64) {
+        let entry = new_entry(user, media_type, id, EntryOrigin::Ui, 120, false);
+        store
+            .apply_list_changes(vec![ListChange::Add(entry)], 120)
+            .await
+            .unwrap();
+    }
+
+    /// Every entry as `(user, type, id, origin)`, sorted.
+    async fn entries(store: &Store) -> Vec<(String, MediaType, u64, EntryOrigin)> {
+        let mut out: Vec<_> = store
+            .all_list_entries()
+            .await
+            .into_iter()
+            .map(|e| (e.user_id, e.media_type, e.tmdb_id, e.origin))
+            .collect();
+        out.sort_by(|a, b| (&a.0, &a.1, a.2).cmp(&(&b.0, &b.1, b.2)));
+        out
+    }
+
+    /// Before setup is finished neither the list rules nor a direct add write anything. Once it
+    /// is, the same store gets both entries: the show its watcher started, and the unlisted movie
+    /// for the designated user.
+    #[tokio::test]
+    async fn nothing_is_maintained_before_setup_is_finished() {
+        let store = Store::in_memory();
+        store.put_user(admin("admin1", 10)).await.unwrap();
+        store.put_user(user("u1", Some(100))).await.unwrap();
+        own(&store, "h1", MediaType::Show, 1).await;
+        record_watch(
+            &store,
+            "u1",
+            MediaType::Show,
+            1,
+            item(1, 1, false, 600, Some(150)),
+        )
+        .await;
+        own(&store, "h2", MediaType::Movie, 2).await;
+
+        assert_eq!(maintain_lists(&store, 500).await.unwrap(), 0);
+        assert_eq!(
+            assign_direct_adds(&store, &[(MediaType::Movie, 2)], 500)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(store.all_list_entries().await.is_empty());
+
+        finish_setup(&store).await;
+        assert_eq!(maintain_lists(&store, 500).await.unwrap(), 2);
+        assert_eq!(
+            entries(&store).await,
+            vec![
+                ("admin1".into(), MediaType::Movie, 2, EntryOrigin::DirectAdd),
+                (
+                    "u1".into(),
+                    MediaType::Show,
+                    1,
+                    EntryOrigin::StartedWatching
+                ),
+            ]
+        );
+    }
+
+    /// The safety net gives an owned, unlisted title with no leaving time to the user the setting
+    /// names (here not the admin created first). A title that is leaving keeps its leaving time.
+    #[tokio::test]
+    async fn an_owned_title_on_no_list_with_no_leaving_time_goes_to_the_designated_user() {
+        let store = Store::in_memory();
+        finish_setup(&store).await;
+        store.put_user(admin("admin0", 1)).await.unwrap();
+        store.put_user(admin("admin1", 5)).await.unwrap();
+        store
+            .set_ui_setting(DIRECT_ADD_USER, "admin1".into())
+            .await
+            .unwrap();
+        own(&store, "h1", MediaType::Movie, 1).await;
+        own(&store, "h2", MediaType::Movie, 2).await;
+        store
+            .set_leaving_if_unlisted(vec![(MediaType::Movie, 2)], 100)
+            .await
+            .unwrap();
+
+        maintain_lists(&store, 500).await.unwrap();
+
+        let e = store.all_list_entries().await;
+        assert_eq!(
+            (e.len(), e[0].tmdb_id, e[0].origin, e[0].user_id.as_str()),
+            (1, 1, EntryOrigin::DirectAdd, "admin1")
+        );
+        assert_eq!(store.all_leaving().await, vec![(MediaType::Movie, 2, 100)]);
+    }
+
+    /// A direct add of a title another user lists changes no list. A title nobody lists does go on
+    /// the designated user's list.
+    #[tokio::test]
+    async fn a_direct_add_of_a_title_someone_lists_changes_no_list() {
+        let store = Store::in_memory();
+        finish_setup(&store).await;
+        store.put_user(admin("admin1", 1)).await.unwrap();
+        store.put_user(user("u2", Some(100))).await.unwrap();
+        list(&store, "u2", MediaType::Movie, 1).await;
+        let before = store.all_list_entries().await;
+
+        assert_eq!(
+            assign_direct_adds(&store, &[(MediaType::Movie, 1)], 500)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(store.all_list_entries().await, before);
+
+        assert_eq!(
+            assign_direct_adds(&store, &[(MediaType::Movie, 3)], 500)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            entries(&store).await,
+            vec![
+                ("admin1".into(), MediaType::Movie, 3, EntryOrigin::DirectAdd),
+                ("u2".into(), MediaType::Movie, 1, EntryOrigin::Ui),
+            ]
+        );
+    }
+
+    /// A title with a leaving time that the mirror reports as new (a copy recorded again from a
+    /// listing fetched just before its removal) goes on no list and keeps its leaving time.
+    #[tokio::test]
+    async fn a_leaving_title_reported_as_new_to_the_library_gets_no_entry() {
+        let store = Store::in_memory();
+        finish_setup(&store).await;
+        store.put_user(admin("admin1", 1)).await.unwrap();
+        own(&store, "h1", MediaType::Movie, 1).await;
+        store
+            .set_leaving_if_unlisted(vec![(MediaType::Movie, 1)], 100)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            assign_direct_adds(&store, &[(MediaType::Movie, 1)], 500)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(store.all_list_entries().await.is_empty());
+        assert_eq!(store.all_leaving().await, vec![(MediaType::Movie, 1, 100)]);
+    }
+
+    /// A finished movie comes off its watcher's list. Taking its last entry starts it leaving, and
+    /// the safety net that runs after does not give it to the designated user. A movie another
+    /// user still lists gets no leaving time.
+    #[tokio::test]
+    async fn a_finished_movie_comes_off_and_starts_leaving_when_no_one_else_lists_it() {
+        let store = Store::in_memory();
+        finish_setup(&store).await;
+        store.put_user(admin("admin1", 1)).await.unwrap();
+        store.put_user(user("u1", Some(100))).await.unwrap();
+        store.put_user(user("u2", Some(100))).await.unwrap();
+        own(&store, "h1", MediaType::Movie, 1).await;
+        own(&store, "h2", MediaType::Movie, 2).await;
+        list(&store, "u1", MediaType::Movie, 1).await;
+        list(&store, "u1", MediaType::Movie, 2).await;
+        list(&store, "u2", MediaType::Movie, 2).await;
+        for id in [1, 2] {
+            record_watch(
+                &store,
+                "u1",
+                MediaType::Movie,
+                id,
+                item(0, 0, true, 0, Some(150)),
+            )
+            .await;
+        }
+
+        assert_eq!(maintain_lists(&store, 500).await.unwrap(), 2);
+
+        assert_eq!(
+            entries(&store).await,
+            vec![("u2".into(), MediaType::Movie, 2, EntryOrigin::Ui)]
+        );
+        assert_eq!(store.all_leaving().await, vec![(MediaType::Movie, 1, 500)]);
+    }
+
+    /// With no setting, or one naming a user who is gone, the admin created first gets the title.
+    /// With no admin at all, nothing is added, and one warning says so.
+    #[tokio::test]
+    async fn without_a_valid_designated_user_the_first_admin_gets_the_title() {
+        for setting in [None, Some("gone")] {
+            let store = Store::in_memory();
+            finish_setup(&store).await;
+            store.put_user(user("u1", Some(100))).await.unwrap();
+            store.put_user(admin("late", 30)).await.unwrap();
+            store.put_user(admin("early", 20)).await.unwrap();
+            if let Some(id) = setting {
+                store
+                    .set_ui_setting(DIRECT_ADD_USER, id.into())
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                assign_direct_adds(&store, &[(MediaType::Movie, 1)], 500)
+                    .await
+                    .unwrap(),
+                1,
+                "{setting:?}"
+            );
+            assert_eq!(
+                entries(&store).await,
+                vec![("early".into(), MediaType::Movie, 1, EntryOrigin::DirectAdd)],
+                "{setting:?}"
+            );
+        }
+
+        let store = Store::in_memory();
+        finish_setup(&store).await;
+        store.put_user(user("u1", Some(100))).await.unwrap();
+        own(&store, "h3", MediaType::Movie, 3).await;
+        let titles = [(MediaType::Movie, 1), (MediaType::Movie, 2)];
+        let (added, logs) = crate::test_log::capture_async(
+            tracing::Level::WARN,
+            assign_direct_adds(&store, &titles, 500),
+        )
+        .await;
+        assert_eq!(added.unwrap(), 0);
+        assert_eq!(logs.matches("WARN").count(), 1, "{logs}");
+        assert_eq!(maintain_lists(&store, 500).await.unwrap(), 0);
+        assert!(store.all_list_entries().await.is_empty());
+    }
+
+    /// A direct add of a title the designated user has already finished counts watching from the
+    /// moment it is added, so the old watch does not take it straight off again.
+    #[tokio::test]
+    async fn a_direct_add_of_a_title_the_user_has_finished_counts_from_now() {
+        let store = Store::in_memory();
+        finish_setup(&store).await;
+        store.put_user(admin("admin1", 1)).await.unwrap();
+        record_watch(
+            &store,
+            "admin1",
+            MediaType::Movie,
+            1,
+            item(0, 0, true, 0, Some(150)),
+        )
+        .await;
+        for e in [1, 2] {
+            record_watch(
+                &store,
+                "admin1",
+                MediaType::Show,
+                3,
+                item(1, e, true, 0, Some(150)),
+            )
+            .await;
+        }
+        store
+            .put_title(MediaType::Show, 3, title(Some(ShowStatus::Ended), Some(2)))
+            .await
+            .unwrap();
+        let titles = [
+            (MediaType::Movie, 1),
+            (MediaType::Movie, 2),
+            (MediaType::Show, 3),
+        ];
+
+        assert_eq!(assign_direct_adds(&store, &titles, 500).await.unwrap(), 3);
+
+        let counts_from: Vec<_> = store
+            .all_list_entries()
+            .await
+            .into_iter()
+            .map(|e| (e.media_type, e.tmdb_id, e.counts_from))
+            .collect();
+        assert_eq!(
+            counts_from,
+            vec![
+                (MediaType::Movie, 1, Some(500)),
+                (MediaType::Movie, 2, None),
+                (MediaType::Show, 3, Some(500)),
+            ]
+        );
+    }
+
+    /// Starting to watch a title that is leaving puts it back on the watcher's list and cancels
+    /// its removal: the leaving-time rule covers only titles new to the library.
+    #[tokio::test]
+    async fn starting_a_leaving_title_puts_it_back_on_the_list() {
+        let store = Store::in_memory();
+        finish_setup(&store).await;
+        store.put_user(user("u1", Some(100))).await.unwrap();
+        own(&store, "h1", MediaType::Show, 1).await;
+        store
+            .set_leaving_if_unlisted(vec![(MediaType::Show, 1)], 200)
+            .await
+            .unwrap();
+        record_watch(
+            &store,
+            "u1",
+            MediaType::Show,
+            1,
+            item(1, 1, false, 600, Some(300)),
+        )
+        .await;
+
+        assert_eq!(maintain_lists(&store, 500).await.unwrap(), 1);
+
+        assert_eq!(
+            entries(&store).await,
+            vec![(
+                "u1".into(),
+                MediaType::Show,
+                1,
+                EntryOrigin::StartedWatching
+            )]
+        );
+        assert!(store.all_leaving().await.is_empty());
     }
 }

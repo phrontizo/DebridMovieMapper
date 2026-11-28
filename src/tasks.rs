@@ -417,8 +417,12 @@ fn drop_hashes(torrents: Vec<Torrent>, hashes: &std::collections::HashSet<String
 }
 
 /// One scan tick: list the provider, resolve pending acquisitions (`observe`), and — on a trusted
-/// listing — sweep abandoned staging intents, identify new torrents, rebuild the VFS, mirror, dedup,
-/// repoint selections and run the daily maintenance.
+/// listing — sweep abandoned staging intents, identify new torrents, rebuild the VFS, mirror (and
+/// put the titles new to the library on the designated user's list), dedup, repoint selections and
+/// run the daily maintenance. Until first-start setup is finished the tick fetches nothing and
+/// removes nothing from the library: the engine's fetching is off, and the same-hash duplicate
+/// deletion and dedup's removals are skipped. The staging sweep, and `observe`'s deletion of a
+/// `Pending` copy it rejects, still run.
 async fn scan_tick(
     app: &AppState,
     state: &mut ScanState,
@@ -513,6 +517,12 @@ async fn scan_tick(
         warn!("No torrents found in {} account.", provider.name());
     }
 
+    // Until first-start setup is finished nothing is fetched and nothing is removed from the
+    // library: the engine starts no fetch (so `observe` reaps no dead torrent and replaces nothing
+    // it rejects), and the same-hash duplicates and dedup's redundant copies stay. Read on every
+    // tick, so the tick after setup finishes runs as before.
+    let setup_finished = store.setup_finished_at().await.is_some();
+    engine.set_fetching_enabled(setup_finished);
     // The hashes whose listed torrents `observe` deleted (a rejected or dead release), dropped from
     // the listing below so this tick never shows, mirrors or dedups them.
     let observed_deleted = engine.observe(&torrents).await;
@@ -576,10 +586,15 @@ async fn scan_tick(
     // is never urgent, so defer its removal while any stream is active rather than risk
     // deleting a torrent id a playback read is still resolving against. The duplicate is
     // re-detected and removed on a later idle tick; `deduped_torrents` already hides it
-    // from the VFS this tick regardless.
+    // from the VFS this tick regardless. Until first-start setup is finished it is kept.
     if !duplicate_ids.is_empty() {
         let idle_window = Duration::from_secs(config.upgrade.idle_secs);
-        if app.read_activity.all_idle(idle_window).await {
+        if !setup_finished {
+            debug!(
+                "scan: first-start setup is not finished; keeping {} duplicate torrent(s)",
+                duplicate_ids.len()
+            );
+        } else if app.read_activity.all_idle(idle_window).await {
             for dup_id in duplicate_ids {
                 info!("scan: deleting duplicate torrent {}", dup_id);
                 let rd = provider.clone();
@@ -815,12 +830,25 @@ async fn scan_tick(
     // Account-mirror: record every identified present torrent the engine doesn't already
     // track as an owned record (empty provenance — owned + upgradeable, not a protected
     // manual class), so the reconciler sees the user's pre-existing library (no duplicate
-    // re-acquire; season-pack episodes count owned).
-    record_mirror_owned(store, tmdb_client, &config.acquisition.prefs, &current_data).await;
+    // re-acquire; season-pack episodes count owned). A title it brings into the library goes on
+    // the designated user's list (once setup is finished, and unless it is listed or leaving).
+    let new_titles =
+        record_mirror_owned(store, tmdb_client, &config.acquisition.prefs, &current_data).await;
+    if !new_titles.is_empty() {
+        if let Err(e) =
+            crate::watchlist::assign_direct_adds(store, &new_titles, crate::now_unix_secs()).await
+        {
+            warn!(
+                "scan: putting {} title(s) new to the library on a list failed: {}",
+                new_titles.len(),
+                e
+            );
+        }
+    }
 
     // Duplicate-dedup: now the whole library is owned, plan + (if enabled, idle-gated)
     // remove redundant duplicate torrents. Dry-run (log only) unless
-    // DEDUP_REMOVE_DUPLICATES is set.
+    // DEDUP_REMOVE_DUPLICATES is set and first-start setup is finished.
     // The torrents the instant repair hides (Broken/Failed): never served, so dedup never keeps
     // one in place of a playable copy and the repoint never moves a slot onto one.
     let hidden_ids = repair_manager.hidden_torrent_ids().await;
@@ -830,6 +858,7 @@ async fn scan_tick(
         &hidden_ids,
         &multi_feature_hashes(current_data.iter().map(|(info, _)| info)),
         &current_data,
+        config.dedup_remove_duplicates && setup_finished,
     )
     .await;
 
@@ -1606,12 +1635,17 @@ pub(crate) fn multi_feature_hashes<'a>(
 /// The IMDB lookup stops for the rest of a pass at the first transient TMDB failure (a TMDB outage
 /// would otherwise cost every new title a full retry budget, inline in the scan loop); the records
 /// it skips get an empty id, filled by the daily [`backfill_missing_imdb_ids`].
+///
+/// Returns the titles this pass brought into the library, in the order it first recorded each: a
+/// title it wrote a new record for that had no owned record in the pass's snapshot. A title with
+/// several new copies is reported once, and a new copy of a title already owned is not reported.
 pub(crate) async fn record_mirror_owned(
     store: &Store,
     tmdb: &TmdbClient,
     prefs: &crate::config::QualityPrefs,
     current_data: &[(crate::rd_client::TorrentInfo, MediaMetadata)],
-) {
+) -> Vec<(MediaType, u64)> {
+    let mut new_titles = Vec::new();
     let now = crate::now_unix_secs();
     // Resolve each title's IMDB id at most once per pass (many torrents can share a tmdb_id).
     let mut imdb_cache: HashMap<(MediaType, u64), String> = HashMap::new();
@@ -1636,6 +1670,12 @@ pub(crate) async fn record_mirror_owned(
     let owned: std::collections::HashSet<String> = all_owned
         .iter()
         .map(|(h, _)| h.to_ascii_lowercase())
+        .collect();
+    // The titles in the library when the pass began, and then also those it has reported, so a
+    // title is reported at most once and never for another copy of something already owned.
+    let mut known_titles: std::collections::HashSet<(MediaType, u64)> = all_owned
+        .iter()
+        .map(|(_, rec)| (media_type_of(rec.request.kind), rec.request.tmdb_id))
         .collect();
     // Hashes the engine has REJECTED (wrong title / bad audio / corrupt / multi-pack / dead). Never
     // re-adopt one as a mirror copy: a torrent that `observe`/upgrade-staging rejected (and
@@ -1858,7 +1898,12 @@ pub(crate) async fn record_mirror_owned(
         // check-and-insert in one transaction, so the mirror can never clobber real provenance with an
         // empty one (which would silently relabel an engine-acquired copy as one added directly).
         match store.put_owned_if_absent(hash.clone(), rec).await {
-            Ok(true) => recorded += 1,
+            Ok(true) => {
+                recorded += 1;
+                if known_titles.insert((media_type.clone(), tmdb_id)) {
+                    new_titles.push((media_type, tmdb_id));
+                }
+            }
             Ok(false) => {} // a record already exists for this hash — leave it intact
             Err(e) => warn!("mirror: failed to record owned {}: {}", hash, e),
         }
@@ -1869,6 +1914,7 @@ pub(crate) async fn record_mirror_owned(
             recorded
         );
     }
+    new_titles
 }
 
 /// The provenance an acquisition records: one `Watchlist` entry per user who lists the title, in
@@ -2405,9 +2451,10 @@ pub(crate) fn fresh_dedup_groups(
 }
 
 /// Run the duplicate-dedup pass over the current owned set + provider listing. Computes a
-/// [`plan_dedup`] and either logs it (dry-run) or executes removals. Destructive removal is gated on
-/// `config.dedup_remove_duplicates` (default `false` = dry-run, so the plan can be reviewed first)
-/// AND on the library being idle (`upgrade.idle_secs`), so a removal never interrupts an active
+/// [`plan_dedup`] and either logs it (dry-run) or executes removals. Destructive removal needs
+/// `removing` (the scan tick passes `DEDUP_REMOVE_DUPLICATES`, default `false` = dry-run so the plan
+/// can be reviewed first, and only once first-start setup is finished) AND an idle library
+/// (`upgrade.idle_secs`), so a removal never interrupts an active
 /// stream — a redundant torrent being read is left until the next idle pass. Execution: delete each
 /// redundant torrent from the provider, drop its owned record and authoritative identification,
 /// and clear any `selection` slot that pointed at it (the VFS re-derives the slot from the kept
@@ -2433,6 +2480,7 @@ pub(crate) async fn dedup_owned(
     hidden_ids: &std::collections::HashSet<String>,
     collections: &std::collections::HashSet<String>,
     current: &[(crate::rd_client::TorrentInfo, MediaMetadata)],
+    removing: bool,
 ) {
     // The hashes this tick identified with an emittable video file: the copies the VFS serves, and
     // the only ones whose files `plan_dedup` can judge (a multi-film collection, a code-less file,
@@ -2495,7 +2543,6 @@ pub(crate) async fn dedup_owned(
         return;
     }
     let total: usize = plans.iter().map(|p| p.remove.len()).sum();
-    let removing = app.config.dedup_remove_duplicates;
     info!(
         "dedup: {} title(s) with duplicates, {} redundant torrent(s) — {}",
         plans.len(),
@@ -2504,6 +2551,8 @@ pub(crate) async fn dedup_owned(
             // NOT "REMOVING": removal is still idle-gated below, so it may be deferred this tick. The
             // "dedup: removed N" line at the end reports what was actually deleted.
             "removal enabled (idle-gated)"
+        } else if app.config.dedup_remove_duplicates {
+            "DRY RUN until first-start setup is finished"
         } else {
             "DRY RUN (set DEDUP_REMOVE_DUPLICATES=true to remove)"
         }
@@ -2950,8 +2999,9 @@ async fn start_leaving_if_unlisted_after_fetch(
 /// The reconcile job: fetch the listed movies the library lacks or has lost (recording each
 /// lister in the provenance), and remove every copy of a title nobody has listed for
 /// `run.removal_delay_secs`. Idempotent — re-derives every decision from the store + provider
-/// listing each call. A listing that cannot be fetched ends the run without action; a removal
-/// waits for an idle library (`execute_remove`) and is retried on a later run.
+/// listing each call. Until first-start setup is finished it returns at once. A listing that cannot
+/// be fetched ends the run without action; a removal waits for an idle library (`execute_remove`)
+/// and is retried on a later run.
 ///
 /// The run first clears the leaving time and fetch misses of each title whose removal is complete
 /// ([`Store::clear_leaving_where_unowned`]); when that fails, the run ends there. Removals run
@@ -2968,6 +3018,10 @@ pub async fn reconcile_wanted(
     idle_window: Duration,
     run: ReconcileRun,
 ) {
+    if store.setup_finished_at().await.is_none() {
+        debug!("reconcile: first-start setup is not finished; nothing is fetched or removed");
+        return;
+    }
     let torrents = match provider.get_torrents().await {
         Ok(t) => t,
         Err(e) => {
@@ -3473,7 +3527,8 @@ async fn take_finished_listers_off(
 /// at most `fetch_budget` searches, none whose last search found nothing too recently. When a
 /// show's fetch cannot be built (no IMDB id, or TMDB failed), the rest of its episodes wait for the
 /// next run, since each would fail the same way. A fetch that records a copy of a show on no list
-/// starts it leaving ([`start_leaving_if_unlisted_after_fetch`]).
+/// starts it leaving ([`start_leaving_if_unlisted_after_fetch`]). Until first-start setup is
+/// finished it returns at once.
 pub async fn monitor_episodes(
     engine: &AcquisitionEngine,
     provider: &Arc<dyn DebridProvider>,
@@ -3486,6 +3541,10 @@ pub async fn monitor_episodes(
     use crate::wanted::Action;
     use std::collections::HashSet;
 
+    if store.setup_finished_at().await.is_none() {
+        debug!("monitor_episodes: first-start setup is not finished; nothing is fetched");
+        return;
+    }
     let today = chrono::Utc::now().date_naive();
     // NOTE: when the episode monitor and the reconcile job fire on overlapping ticks, each
     // independently fetches get_torrents() AND rebuilds the owned/lister groupings. They are
@@ -3680,7 +3739,7 @@ pub async fn monitor_episodes(
 /// The acquisition engine and `AppState` the tests below build, with one set of defaults, so a new
 /// engine argument or `AppState` field is added in one place.
 #[cfg(test)]
-mod test_support {
+pub(crate) mod test_support {
     use crate::acquire::{AcquisitionEngine, TitleValidator};
     use crate::app_state::AppState;
     use crate::provider::DebridProvider;
@@ -3689,10 +3748,28 @@ mod test_support {
     use std::sync::Arc;
     use std::time::Duration;
 
+    /// Mark first-start setup finished in `store`, so the jobs the setup gate holds back run.
+    pub(crate) async fn finish_setup(store: &Store) {
+        store.mark_setup_finished(1).await.unwrap();
+    }
+
+    /// [`engine_before_setup`] over a `store` whose first-start setup is finished, as the jobs it
+    /// drives expect outside the tests of the setup gate.
+    pub(super) async fn test_engine(
+        provider: Arc<dyn DebridProvider>,
+        store: Store,
+        scraper: Arc<dyn crate::scraper::Scraper>,
+        validator: Option<Arc<dyn TitleValidator>>,
+        tmdb: Arc<TmdbClient>,
+    ) -> AcquisitionEngine {
+        finish_setup(&store).await;
+        engine_before_setup(provider, store, scraper, validator, tmdb)
+    }
+
     /// An acquisition engine over `provider` and `store`: `scraper`, `validator` (by default the real
     /// title check against `tmdb`), an HTTP prober, the default acquisition prefs, 5 add attempts, a
-    /// 30 min stall timeout and a 10 min dead timeout.
-    pub(super) fn test_engine(
+    /// 30 min stall timeout and a 10 min dead timeout. It leaves `store`'s setup as it is.
+    pub(super) fn engine_before_setup(
         provider: Arc<dyn DebridProvider>,
         store: Store,
         scraper: Arc<dyn crate::scraper::Scraper>,
@@ -3714,11 +3791,22 @@ mod test_support {
         )
     }
 
+    /// [`app_before_setup`] over a `store` whose first-start setup is finished.
+    pub(super) async fn test_app(
+        store: Store,
+        provider: Arc<dyn DebridProvider>,
+        validator: Option<Arc<dyn TitleValidator>>,
+        remove_dupes: bool,
+    ) -> AppState {
+        finish_setup(&store).await;
+        app_before_setup(store, provider, validator, remove_dupes).await
+    }
+
     /// An `AppState` over `provider` and `store` with offline stand-ins for TMDB and the scraper (no
     /// test built on it reaches a live service), an already-idle read tracker, `validator` checking
     /// titles for `observe` (by default the real check against the offline TMDB), and
-    /// `DEDUP_REMOVE_DUPLICATES` set to `remove_dupes`.
-    pub(super) async fn test_app(
+    /// `DEDUP_REMOVE_DUPLICATES` set to `remove_dupes`. It leaves `store`'s setup as it is.
+    pub(super) async fn app_before_setup(
         store: Store,
         provider: Arc<dyn DebridProvider>,
         validator: Option<Arc<dyn TitleValidator>>,
@@ -3737,7 +3825,7 @@ mod test_support {
         let tmdb = Arc::new(TmdbClient::offline().await);
         let scraper: Arc<dyn crate::scraper::Scraper> =
             Arc::new(crate::scraper::MockScraper::default());
-        let engine = Arc::new(test_engine(
+        let engine = Arc::new(engine_before_setup(
             provider.clone(),
             store.clone(),
             scraper.clone(),
@@ -4932,6 +5020,43 @@ mod tests {
         )
     }
 
+    /// A present, identified one-episode torrent of show `tmdb_id` for the account-mirror tests.
+    fn mirror_show(hash: &str, tmdb_id: u64) -> (crate::rd_client::TorrentInfo, MediaMetadata) {
+        let (mut info, mut meta) = mirror_movie(hash, tmdb_id);
+        info.files[0].path = "Some.Show.S01E01.mkv".into();
+        meta.media_type = MediaType::Show;
+        (info, meta)
+    }
+
+    /// The mirror reports each title that one of its new records brought into the library, once
+    /// however many new copies it has. A new copy of a title already owned is recorded but not
+    /// reported, and a show is new even while a movie with its id is owned.
+    #[tokio::test]
+    async fn the_mirror_reports_a_title_once_however_many_new_copies_it_has() {
+        let tmdb = TmdbClient::offline().await;
+        let store = mirror_test_store();
+        let prefs = crate::config::AcquisitionConfig::default().prefs;
+        let owned = [mirror_movie("old3", 3), mirror_movie("m2", 2)];
+        assert_eq!(
+            record_mirror_owned(&store, &tmdb, &prefs, &owned).await,
+            vec![(MediaType::Movie, 3), (MediaType::Movie, 2)]
+        );
+
+        let current = vec![
+            mirror_movie("a1", 1),
+            mirror_movie("b1", 1),
+            mirror_show("s2", 2),
+            mirror_movie("new3", 3),
+            mirror_movie("old3", 3),
+        ];
+        let new = record_mirror_owned(&store, &tmdb, &prefs, &current).await;
+
+        assert_eq!(new, vec![(MediaType::Movie, 1), (MediaType::Show, 2)]);
+        for hash in ["a1", "b1", "s2", "new3"] {
+            assert!(store.get_owned(hash.into()).await.is_some(), "{hash}");
+        }
+    }
+
     /// A TRANSIENT TMDB failure (here a 503 on every attempt) stops the pass asking TMDB (one retry
     /// budget per pass, however many new titles a TMDB outage meets) without poisoning the
     /// per-title IMDB cache: the next pass asks again. Every record is written with an empty id for
@@ -5510,7 +5635,8 @@ mod tests {
             Arc::new(crate::scraper::MockScraper::default()),
             None,
             tmdb.clone(),
-        );
+        )
+        .await;
         engine.observe(&listing).await;
         assert!(
             store.get_owned("hdead".into()).await.is_some(),
@@ -8888,7 +9014,8 @@ mod reconcile_wanted_tests {
             Arc::new(crate::scraper::MockScraper::default()),
             None,
             tmdb.clone(),
-        );
+        )
+        .await;
 
         let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
         reconcile_wanted(
@@ -8943,7 +9070,8 @@ mod reconcile_wanted_tests {
             Arc::new(crate::scraper::MockScraper::default()),
             None,
             tmdb.clone(),
-        );
+        )
+        .await;
         let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
         let run = |now: u64| {
             reconcile_wanted(
@@ -9033,7 +9161,8 @@ mod reconcile_wanted_tests {
             }),
             None,
             tmdb.clone(),
-        );
+        )
+        .await;
         let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
         reconcile_wanted(
             &engine,
@@ -9095,7 +9224,8 @@ mod reconcile_wanted_tests {
                 scraper.clone(),
                 None,
                 tmdb.clone(),
-            );
+            )
+            .await;
             Self {
                 tmdb,
                 provider,
@@ -9325,7 +9455,8 @@ mod reconcile_wanted_tests {
                 scraper,
                 None,
                 tmdb.clone(),
-            );
+            )
+            .await;
             let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
 
             reconcile_wanted(
@@ -9354,6 +9485,109 @@ mod reconcile_wanted_tests {
             };
             assert_eq!(store.all_leaving().await, expected, "{removed_meanwhile}");
         }
+    }
+
+    /// One reconcile run and one episode-monitor run at 10 000 000, with a seven-day delay.
+    async fn reconcile_and_monitor(
+        engine: &AcquisitionEngine,
+        provider: &Arc<dyn DebridProvider>,
+        tmdb: &TmdbClient,
+        store: &Store,
+    ) {
+        let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
+        let run = ReconcileRun {
+            now: 10_000_000,
+            removal_delay_secs: 604_800,
+            fetch_budget: 60,
+        };
+        reconcile_wanted(
+            engine,
+            provider,
+            tmdb,
+            store,
+            &idle,
+            Duration::from_secs(300),
+            run,
+        )
+        .await;
+        let assumed = AssumedCoverage::default();
+        monitor_episodes(engine, provider, tmdb, store, &assumed, run.now, 60).await;
+    }
+
+    /// Until setup is finished, neither the reconcile job nor the episode monitor lists the
+    /// provider, asks TMDB, searches or deletes: the listed movie and the listed show the library
+    /// lacks are not fetched, and the unlisted movie long past its delay stays. Once setup is
+    /// finished, the same runs fetch both and remove the movie.
+    #[tokio::test]
+    async fn before_setup_the_jobs_remove_and_fetch_nothing() {
+        use crate::trakt_client::test_http::{spawn, Reply};
+        use std::sync::atomic::Ordering;
+        let server = spawn(vec![
+            (
+                "/movie/10?api_key=k",
+                Reply::json(r#"{"title":"Some Title","release_date":"2020-01-01","original_language":"en","spoken_languages":[]}"#),
+            ),
+            (
+                "/tv/20?api_key=k",
+                Reply::json(r#"{"name":"Some Show","seasons":[{"season_number":1}]}"#),
+            ),
+            (
+                "/tv/20/season/1?api_key=k",
+                Reply::json(r#"{"episodes":[{"episode_number":1,"air_date":"2020-01-01"}]}"#),
+            ),
+        ])
+        .await;
+        let tmdb =
+            Arc::new(TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap());
+        let store = mem_store();
+        list_movie(&store, 10, EntryOrigin::Ui, 5).await;
+        list(&store, "u1", MediaType::Show, 20, EntryOrigin::Ui, 5).await;
+        store
+            .put_title(MediaType::Show, 20, title_with_imdb("tt00000020"))
+            .await
+            .unwrap();
+        store
+            .put_owned("h30".into(), owned_record(30, MediaKind::Movie, mirror()))
+            .await
+            .unwrap();
+        leaving(&store, (MediaType::Movie, 30), 0).await;
+        identify(&store, &[("t30", "h30")]).await;
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let listings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: vec![torrent("t30", "h30")],
+            deleted: deleted.clone(),
+            get_torrents_calls: listings.clone(),
+            ..Default::default()
+        });
+        let scraper = Arc::new(crate::scraper::MockScraper::default());
+        let engine = super::test_support::engine_before_setup(
+            provider.clone(),
+            store.clone(),
+            scraper.clone(),
+            None,
+            tmdb.clone(),
+        );
+
+        reconcile_and_monitor(&engine, &provider, &tmdb, &store).await;
+        assert_eq!(scraper.call_count(), 0);
+        assert!(deleted.lock().unwrap().is_empty());
+        assert_eq!(
+            listings.load(Ordering::SeqCst),
+            0,
+            "the provider is not listed"
+        );
+        assert!(server.requests().is_empty(), "{:?}", server.requests());
+        assert!(store.get_owned("h30".into()).await.is_some());
+
+        super::test_support::finish_setup(&store).await;
+        reconcile_and_monitor(&engine, &provider, &tmdb, &store).await;
+        assert_eq!(
+            scraper.asked(),
+            vec!["tt00000010".to_string(), "tt00000020".to_string()]
+        );
+        assert_eq!(*deleted.lock().unwrap(), vec!["t30".to_string()]);
+        assert!(store.get_owned("h30".into()).await.is_none());
     }
 
     /// A blank IMDB id in the title record is no id: with no owned copy, none is stored.
@@ -9645,7 +9879,8 @@ mod monitor_episodes_tests {
             Arc::new(crate::scraper::MockScraper::default()),
             None,
             tmdb.clone(),
-        );
+        )
+        .await;
 
         monitor_episodes(
             &engine,
@@ -9692,7 +9927,8 @@ mod monitor_episodes_tests {
             Arc::new(crate::scraper::MockScraper::default()),
             None,
             tmdb.clone(),
-        );
+        )
+        .await;
         monitor_episodes(
             &engine,
             &provider,
@@ -9775,7 +10011,8 @@ mod monitor_episodes_tests {
             scraper,
             None,
             tmdb.clone(),
-        );
+        )
+        .await;
         let assumed = AssumedCoverage::default();
         let run = || monitor_episodes(&engine, &provider, &tmdb, &store, &assumed, 100, 60);
 
@@ -9857,7 +10094,8 @@ mod monitor_episodes_tests {
             }),
             None,
             tmdb.clone(),
-        );
+        )
+        .await;
         monitor_episodes(
             &engine,
             &provider,
@@ -9920,7 +10158,8 @@ mod monitor_episodes_tests {
                 scraper.clone(),
                 None,
                 tmdb.clone(),
-            );
+            )
+            .await;
             Self {
                 server,
                 tmdb,
@@ -10367,7 +10606,8 @@ mod monitor_episodes_tests {
             scraper,
             None,
             tmdb.clone(),
-        );
+        )
+        .await;
         monitor_episodes(
             &engine,
             &provider,
@@ -10604,6 +10844,7 @@ mod dedup_owned_tests {
                 &std::collections::HashSet::new(),
                 &multi_feature_hashes(current.iter().map(|(i, _)| i)),
                 &current,
+                app.config.dedup_remove_duplicates,
             )
             .await;
             if case == "both" {
@@ -10680,6 +10921,7 @@ mod dedup_owned_tests {
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
             &servable(&torrents),
+            app.config.dedup_remove_duplicates,
         )
         .await;
         assert_eq!(
@@ -10798,6 +11040,7 @@ mod dedup_owned_tests {
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
             &servable(&torrents),
+            app.config.dedup_remove_duplicates,
         )
         .await;
         assert!(store.get_owned("worse".into()).await.is_none(), "deduped");
@@ -10854,6 +11097,7 @@ mod dedup_owned_tests {
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
             &servable(&torrents),
+            app.config.dedup_remove_duplicates,
         )
         .await;
         let mut ids = deleted.lock().unwrap().clone();
@@ -10885,6 +11129,7 @@ mod dedup_owned_tests {
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
             &servable(&torrents),
+            app.config.dedup_remove_duplicates,
         )
         .await;
         assert!(
@@ -10926,6 +11171,7 @@ mod dedup_owned_tests {
                 &hidden,
                 &std::collections::HashSet::new(),
                 &servable(&torrents),
+                app.config.dedup_remove_duplicates,
             )
             .await;
             if case == "servable" {
@@ -10953,6 +11199,7 @@ mod dedup_owned_tests {
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
             &servable(&torrents),
+            app.config.dedup_remove_duplicates,
         )
         .await;
         assert!(
@@ -10979,6 +11226,7 @@ mod dedup_owned_tests {
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
             &servable(&torrents),
+            app.config.dedup_remove_duplicates,
         )
         .await;
         assert!(
@@ -10998,6 +11246,7 @@ mod dedup_owned_tests {
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
             &servable(&torrents),
+            app.config.dedup_remove_duplicates,
         )
         .await;
         assert!(
@@ -11043,6 +11292,7 @@ mod dedup_owned_tests {
                 &std::collections::HashSet::new(),
                 &std::collections::HashSet::new(),
                 &servable(&torrents),
+                app.config.dedup_remove_duplicates,
             )
             .await;
             if fresh {
@@ -12175,6 +12425,191 @@ mod scan_tick_tests {
             // nothing.
             done(scan_tick(&app, &mut state, &mut shutdown).await);
             assert_eq!(store.get_owned("hblip".into()).await.is_some(), back);
+        }
+    }
+
+    // ── the setup gate ───────────────────────────────────────────────────
+
+    /// The work a tick does that the setup gate holds back, in `store`: a torrent the provider
+    /// reports dead (`tdead`, an owned copy of film 5), a same-hash duplicate (`tdup2` lists
+    /// `tdup1`'s hash again) and a copy dedup removes (`tworse`, film 1 at 720p beside the 2160p
+    /// `tbest`). Returns the provider, the ids it deletes, and the scan state that identifies them.
+    async fn held_back_work(
+        store: &Store,
+    ) -> (Arc<dyn DebridProvider>, Arc<Mutex<Vec<String>>>, ScanState) {
+        let feature = crate::acquire::FEATURE_MIN_BYTES;
+        for (hash, tmdb, resolution) in [("hdead", 5, 1080), ("hbest", 1, 2160), ("hworse", 1, 720)]
+        {
+            store
+                .put_owned(
+                    hash.into(),
+                    movie_record(tmdb, OwnedStatus::Verified, resolution),
+                )
+                .await
+                .unwrap();
+        }
+        let seen = HashMap::from([
+            (
+                "tbest".to_string(),
+                (
+                    info("tbest", "hbest", &[("Film.One.2160p.mkv", feature)]),
+                    movie_meta(1),
+                ),
+            ),
+            (
+                "tworse".to_string(),
+                (
+                    info("tworse", "hworse", &[("Film.One.720p.mkv", feature)]),
+                    movie_meta(1),
+                ),
+            ),
+            (
+                "tdup1".to_string(),
+                (
+                    info("tdup1", "hdup", &[("Film.Two.mkv", feature)]),
+                    movie_meta(2),
+                ),
+            ),
+        ]);
+        let dead = Torrent {
+            status: "dead".into(),
+            ..listed("tdead", "hdead")
+        };
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: vec![
+                listed("tbest", "hbest"),
+                listed("tworse", "hworse"),
+                listed("tdup1", "hdup"),
+                listed("tdup2", "hdup"),
+                dead,
+            ],
+            deleted: deleted.clone(),
+            ..Default::default()
+        });
+        (provider, deleted, ScanState::new(seen, 60))
+    }
+
+    /// The ids deleted so far, sorted, once the same-hash deletion the tick spawned has had its
+    /// chance to run.
+    async fn deleted_after_spawns(deleted: &Mutex<Vec<String>>) -> Vec<String> {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        let mut ids = deleted.lock().unwrap().clone();
+        ids.sort();
+        ids
+    }
+
+    /// Before setup is finished, a tick with `DEDUP_REMOVE_DUPLICATES` on deletes neither the
+    /// same-hash duplicate nor the copy dedup finds redundant. The tick after setup deletes both.
+    #[tokio::test]
+    async fn before_setup_the_scan_tick_deletes_no_duplicate_even_with_dedup_on() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let (provider, deleted, mut state) = held_back_work(&store).await;
+        let app = super::test_support::app_before_setup(store.clone(), provider, None, true).await;
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert_eq!(deleted_after_spawns(&deleted).await, Vec::<String>::new());
+        assert!(store.get_owned("hworse".into()).await.is_some());
+
+        super::test_support::finish_setup(&store).await;
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        let ids = deleted_after_spawns(&deleted).await;
+        assert!(ids.contains(&"tdup2".to_string()), "{ids:?}");
+        assert!(ids.contains(&"tworse".to_string()), "{ids:?}");
+        assert!(store.get_owned("hworse".into()).await.is_none());
+    }
+
+    /// Before setup is finished, `observe` leaves the dead torrent and its record in place, and the
+    /// same-hash duplicate is not deleted. The tick after setup reaps the dead torrent and deletes
+    /// the duplicate.
+    #[tokio::test]
+    async fn before_setup_the_scan_tick_reaps_no_dead_torrent_and_after_setup_it_does() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let (provider, deleted, mut state) = held_back_work(&store).await;
+        let app = super::test_support::app_before_setup(store.clone(), provider, None, false).await;
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert_eq!(deleted_after_spawns(&deleted).await, Vec::<String>::new());
+        assert!(store.get_owned("hdead".into()).await.is_some());
+
+        super::test_support::finish_setup(&store).await;
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert_eq!(
+            deleted_after_spawns(&deleted).await,
+            vec!["tdead".to_string(), "tdup2".to_string()]
+        );
+        assert!(store.get_owned("hdead".into()).await.is_none());
+    }
+
+    /// Before setup is finished the account mirror still records a new torrent and the VFS shows
+    /// it, and no list changes. Once setup is finished, a title new to the library goes on the
+    /// designated user's list (here the only admin).
+    #[tokio::test]
+    async fn before_setup_the_mirror_records_and_the_vfs_updates() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        for setup in [false, true] {
+            let store = Store::in_memory();
+            store
+                .put_user(crate::users::UserRecord {
+                    id: "admin1".into(),
+                    name: "admin1".into(),
+                    role: crate::users::Role::Admin,
+                    password_hash: None,
+                    jellyfin_user_id: None,
+                    jellyfin_username: None,
+                    created_at: 1,
+                    tracking_since: None,
+                })
+                .await
+                .unwrap();
+            let seen = HashMap::from([(
+                "tnew".to_string(),
+                (
+                    info("tnew", "hnew", &[("Film.Nine.2001.mkv", 1)]),
+                    movie_meta(9),
+                ),
+            )]);
+            let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+                torrents: vec![listed("tnew", "hnew")],
+                ..Default::default()
+            });
+            let app = if setup {
+                super::test_support::test_app(store.clone(), provider, None, false).await
+            } else {
+                super::test_support::app_before_setup(store.clone(), provider, None, false).await
+            };
+            let mut state = ScanState::new(seen, 60);
+
+            done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+            assert!(store.get_owned("hnew".into()).await.is_some(), "{setup}");
+            let vfs = app.vfs.read().await;
+            let movies = crate::vfs::test_support::dir(&vfs.root, "Movies");
+            assert!(
+                movies.keys().any(|k| k.contains("[tmdbid-9]")),
+                "{setup}: {:?}",
+                movies.keys().collect::<Vec<_>>()
+            );
+            let entries: Vec<_> = store
+                .all_list_entries()
+                .await
+                .into_iter()
+                .map(|e| (e.user_id, e.tmdb_id, e.origin))
+                .collect();
+            let expected = if setup {
+                vec![(
+                    "admin1".to_string(),
+                    9,
+                    crate::watchlist::EntryOrigin::DirectAdd,
+                )]
+            } else {
+                vec![]
+            };
+            assert_eq!(entries, expected, "{setup}");
         }
     }
 }

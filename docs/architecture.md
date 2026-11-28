@@ -12,6 +12,7 @@ A title on no list is leaving, and `REMOVAL_DELAY_SECS` (a week by default) afte
 A title with no leaving time, such as one in a database where nobody has a list yet, is never removed.
 The account mirror, dedup, the best-copy selection repoint and the daily upgrade engine run over everything already in the account.
 `observe` also still deletes and blacklists any owned torrent Real-Debrid reports as `magnet_error`/`dead`/`error`/`virus` (mirror and `Manual` records included, provided the record has an IMDB id) and replaces it with a freshly scraped release when the record names a movie or an episode.
+None of these fetches or removals happen before first-start setup is finished (see the setup gate below).
 
 The project is structured as both a binary (`main.rs`) and a library (`mapper.rs` as lib root).
 
@@ -24,19 +25,19 @@ The scan loop instead runs under `supervise` with its own internal cadence and s
 
 - **Scan loop** = `run_scan_loop` (behaviour-preserving): it loads the persisted matches, pre-populates the VFS from them (in the episode naming the previous process served, `prepopulate_vfs`) and then calls `scan_tick` every `SCAN_INTERVAL_SECS` (the tests drive `scan_tick` directly).
   On a prune tick the blacklist and `upgrade_checks` cursor prune runs first.
-  One tick then fetches one provider listing (a re-acquisition `observe` triggers fetches its own) and runs, in order: acquisition verification (`engine.observe`), the staging sweep (`upgrade::sweep_staging_intents`), the same-hash duplicate deletion (`dedup_torrents_by_hash`), the re-fetch of cached identifications that list no video file (`refresh_fileless_infos`: 5 min after a torrent is first noticed, then hourly, at most 10 per tick), identification of new torrents via TMDB + `update_vfs`, `record_mirror_owned`, `dedup_owned`, `selection::repoint_to_better_copies`, and the daily maintenance (the mirror reaper and `backfill_missing_imdb_ids`).
+  One tick then fetches one provider listing (a re-acquisition `observe` triggers fetches its own) and runs, in order: acquisition verification (`engine.observe`), the staging sweep (`upgrade::sweep_staging_intents`), the same-hash duplicate deletion (`dedup_torrents_by_hash`), the re-fetch of cached identifications that list no video file (`refresh_fileless_infos`: 5 min after a torrent is first noticed, then hourly, at most 10 per tick), identification of new torrents via TMDB + `update_vfs`, `record_mirror_owned` (whose titles new to the library go to `watchlist::assign_direct_adds`), `dedup_owned`, `selection::repoint_to_better_copies`, and the daily maintenance (the mirror reaper and `backfill_missing_imdb_ids`).
   A suspect empty listing stops the tick after `observe`.
   See `docs/modules/tasks.md`.
   Implemented in `tasks.rs`.
-- **Reconcile job** = `reconcile_wanted` (every `WATCHLIST_SYNC_INTERVAL_SECS`, or at once on a nudge).
-  It fetches listed movies and removes every copy of a title nobody has listed for `REMOVAL_DELAY_SECS`, once the library is idle.
+- **Reconcile job** = `scheduler::reconcile_job` (every `WATCHLIST_SYNC_INTERVAL_SECS`, or at once on a nudge).
+  It applies the list rules (`watchlist::maintain_lists`), then `reconcile_wanted` fetches listed movies and removes every copy of a title nobody has listed for `REMOVAL_DELAY_SECS`, once the library is idle.
 - **Episode monitor** = `monitor_episodes` (every `EPISODE_CHECK_INTERVAL_SECS`, or at once on a nudge).
   It fetches the aired episodes of listed shows, and takes a show off the list of each user who has finished it.
   It removes no library content.
   Each run of either job starts at most `FETCH_BUDGET_PER_RUN` searches, titles added in the UI first.
-- **Jellyfin watch sync** = `jellyfin_sync::sync_all` (every `JELLYFIN_SYNC_INTERVAL_SECS`).
+- **Jellyfin watch sync** = `jellyfin_sync::sync_and_maintain_lists` (every `JELLYFIN_SYNC_INTERVAL_SECS`).
   Spawned only when a Jellyfin client is configured.
-  It stores each linked user's watch state.
+  It stores each linked user's watch state, then applies the list rules (`watchlist::maintain_lists`).
   Implemented in `jellyfin_sync.rs`.
 - **Upgrade job** = `run_upgrade_once` (every `UPGRADE_INTERVAL_SECS`, default 86400s/daily, the first pass once the `UPGRADE_IDLE_SECS` start-up grace is over; gated on `UPGRADE_INTERVAL_SECS > 0`): re-scores every eligible owned title (not a `Manual` one, nor one whose representative record is still `Pending`; a title with no owned copy left in the provider listing is skipped with its cursor stamped and takes no budget slot, and a title with a copy being read is skipped for that pass with its cursor unchanged; see `docs/modules/upgrade.md`) (copies of unknown or unchecked quality first; `UPGRADE_BUDGET_PER_TICK` caps it) — including **unknown-quality** copies (no recorded quality, or an untagged resolution/source tier), which rank lowest and are replaced by any known-quality cached within-ceiling release that passes the probe, at or above the copy's resolution when that is tagged (a known resolution stays a floor) — stages meaningfully-better CACHED releases (trying ranked candidates in order until one is usable — in-tick fall-through, like the pack/consolidation paths), and performs a swap of the `selection` (held back while a player reads a copy it changes) + prune of the superseded torrents (for a movie, every within-ceiling owned copy of the film, `upgrade::supersede_hashes`, and an over-ceiling one too only with `ALLOW_RESOLUTION_DOWNGRADE` on; for shows: per singleton episode, and per episode served from a within-ceiling multi-episode pack); also consolidates scattered per-episode torrents into full-season cached packs (no quality regression).
   Disable by setting `UPGRADE_INTERVAL_SECS=0`.
@@ -44,6 +45,20 @@ The scan loop instead runs under `supervise` with its own internal cadence and s
 
 The scan loop, the reconcile job and the episode monitor always run; the upgrade job runs unless `UPGRADE_INTERVAL_SECS=0`, and the Jellyfin watch sync when a Jellyfin client is configured.
 The local-network Trakt enrolment routes (`/trakt/accounts`) are still served on the existing WebDAV listener, but no job reads from Trakt.
+
+## The setup gate
+
+The database records when first-start setup was finished (`Store::setup_finished_at`).
+Until it is, the service fetches nothing and removes nothing from the library, so nothing leaves before an admin has finished setup.
+`watchlist::maintain_lists`, `watchlist::assign_direct_adds`, `reconcile_wanted`, `monitor_episodes` and `run_upgrade_once` return at once.
+The scan tick reads the record on every tick.
+While setup is not finished, it turns the engine's fetching off right before `observe` (`AcquisitionEngine::set_fetching_enabled`), so `acquire` adds nothing and `observe` reaps no dead torrent.
+It also skips the same-hash duplicate deletion and runs `dedup_owned` as a dry run whatever `DEDUP_REMOVE_DUPLICATES` says.
+Two things still delete, because they only finish work the engine had already begun.
+`observe` settles acquisitions that were in flight, deleting a copy it rejects without replacing it.
+The staging sweep deletes torrents the engine added and never recorded.
+The scan, identification, the VFS, WebDAV, repair on read, the account mirror with its reapers and backfills, the selection repoint, the daily title refresh and session pruning, and the Jellyfin read run as normal.
+The first tick after setup is finished turns fetching back on, and from then on every job runs as it did before the gate existed.
 
 ## On-demand (synchronous, during WebDAV file reads)
 

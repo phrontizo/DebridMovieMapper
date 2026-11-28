@@ -10,7 +10,7 @@ The record types for per-user watchlists.
 The store applies it only while the stored entry still has those values and is not kept forever.
 `Store::apply_list_changes` applies a batch of them (see `store.md`).
 
-The rest of the module is pure rules over data.
+The list rules are pure functions over data.
 They take no store, no network and no clock.
 `started_watching` is true when the newest watch time is strictly later than both `tracking_since` and the title's last `left_at`.
 A watch with no activity time is never "started".
@@ -25,3 +25,19 @@ An add needs a tracked user, no entry yet, and a start that is later than the la
 A movie the user has already finished gets no entry, and shows are never removed here because the episode monitor holds the aired set.
 A movie entry is removed when it is finished and not kept forever, with a `RemoveFinished` built from that entry.
 Watch rows for unknown users are ignored, and the changes come back sorted by user id, media type and TMDB id.
+
+Two functions apply the rules to the store.
+`maintain_lists` reads the users, entries, left records and watch state, and applies what `plan_list_changes` returns over the owned titles (`tasks::group_owned_by_tmdb`).
+It then runs the safety net, which reads the entries and leaving times again and gives every owned title that is on no list and has no leaving time to the designated user.
+Because of that second read, a title whose last entry the planned changes took is leaving, and the safety net leaves it off.
+`assign_direct_adds` takes the titles the account mirror found new to the library and gives each to the designated user with origin `DirectAdd`, unless it is already on any user's list or has a leaving time.
+A title with a leaving time is being removed, and the mirror can record a copy of it again from a listing fetched just before the delete, so such a title is never put on a list here.
+Starting to watch is a separate rule: `plan_list_changes` puts a title a user starts on their list whether or not it is leaving, and the entry cancels the removal.
+The designated user is the user whose id the `ui_settings` key `DIRECT_ADD_USER` (`direct_add_user`) holds.
+When the key is absent, or names a user who no longer exists, it is the admin with the earliest `created_at` (the lower id on a tie).
+With no admin, nothing is added and one warning is logged per call.
+Each entry is built with `new_entry`, already finished when that user's stored watch state says so: `movie_finished` with no `counts_from` for a movie, and `show_probably_finished` with the title record for a show.
+A missing watch state or title record counts as not finished.
+Both functions return how many changes they passed to the store, which skips one that no longer matches.
+Both do nothing and return 0 until first-start setup is finished (`Store::setup_finished_at`).
+The reconcile job runs `maintain_lists` before it reconciles, the Jellyfin job runs it after each sync, and the scan tick passes the mirror's new titles to `assign_direct_adds`.

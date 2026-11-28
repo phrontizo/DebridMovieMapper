@@ -270,6 +270,8 @@ pub struct AcquisitionEngine {
     /// endpoint persistently errors) is still reaped + re-scraped instead of stranding Pending forever.
     /// In-memory (best-effort), pruned to live listing ids each tick like `progress`.
     info_fail_since: Arc<Mutex<HashMap<String, Instant>>>,
+    /// Whether the engine may start a fetch (see [`Self::set_fetching_enabled`]). On by default.
+    fetching_enabled: std::sync::atomic::AtomicBool,
 }
 
 /// Whether `rec`, an owned record of the requested title, already supplies `req`. A movie copy
@@ -450,15 +452,40 @@ impl AcquisitionEngine {
             verify_attempts: Arc::new(Mutex::new(HashMap::new())),
             validate_fails: Arc::new(Mutex::new(HashMap::new())),
             info_fail_since: Arc::new(Mutex::new(HashMap::new())),
+            fetching_enabled: std::sync::atomic::AtomicBool::new(true),
         }
+    }
+
+    /// Allow or stop new fetches. While they are stopped, [`Self::acquire`] scrapes and adds
+    /// nothing and answers [`AcquireOutcome::TemporarilyUnavailable`], and [`Self::observe`] leaves
+    /// a torrent the provider reports dead in place and fetches no replacement for a copy it
+    /// rejects (it still settles `Pending` copies, deleting the ones it rejects). On by default;
+    /// the scan loop sets it on every tick from whether first-start setup is finished.
+    pub fn set_fetching_enabled(&self, on: bool) {
+        self.fetching_enabled
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn fetching_enabled(&self) -> bool {
+        self.fetching_enabled
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Optimistically acquire `req`: scrape, rank, add the best non-blacklisted candidate, record
     /// it `Pending`, and return without validating or probing it (beyond a best-effort
     /// `select_files` for an already-cached add); that is `observe`'s job once the torrent's files
     /// resolve. A slow-to-seed release is therefore no longer judged or deleted prematurely.
-    /// `provenance` is recorded and preserved across `observe`'s re-acquire (sticky).
+    /// `provenance` is recorded and preserved across `observe`'s re-acquire (sticky). While
+    /// fetching is off ([`Self::set_fetching_enabled`]) it does none of this and answers
+    /// `TemporarilyUnavailable`.
     pub async fn acquire(&self, req: AcquireRequest, provenance: Provenance) -> AcquireOutcome {
+        if !self.fetching_enabled() {
+            debug!(
+                "acquire: tmdb {} — fetching is off until first-start setup is finished",
+                req.tmdb_id
+            );
+            return AcquireOutcome::TemporarilyUnavailable;
+        }
         // A show is acquired one episode at a time. A request naming none (an account-mirror season
         // pack's record) would scrape S1E1 — the scraper's default — whatever season it held, and
         // every candidate added could only end in EpisodeMissing → blacklist → delete → next.
@@ -1083,7 +1110,9 @@ impl AcquisitionEngine {
     /// selection), reaps genuinely-dead/never-resolving ones after `dead_timeout`, and recovers by
     /// re-scraping. No scraping on the happy path. Returns the lowercased hashes whose listed
     /// torrents it deleted, so the caller can drop them from this tick's listing before anything
-    /// shows or adopts them (`torrents` is the listing from before the deletes).
+    /// shows or adopts them (`torrents` is the listing from before the deletes). While fetching is
+    /// off ([`Self::set_fetching_enabled`]) a torrent the provider reports dead is left in place,
+    /// and a copy it rejects is deleted but not replaced.
     pub async fn observe(
         &self,
         torrents: &[crate::rd_client::Torrent],
@@ -1167,6 +1196,15 @@ impl AcquisitionEngine {
                 t.status.as_str(),
                 "magnet_error" | "dead" | "error" | "virus"
             ) {
+                // Reaping a dead torrent deletes a copy that may be the user's, and fetches another:
+                // neither happens until first-start setup is finished.
+                if !self.fetching_enabled() {
+                    debug!(
+                        "observe: tmdb {} hash {} provider status={:?} — left in place until first-start setup is finished",
+                        rec.request.tmdb_id, hash, t.status
+                    );
+                    continue;
+                }
                 // A record with no IMDB id (e.g. a mirror torrent whose id didn't resolve) can't be
                 // re-scraped, so don't delete-without-replace — leave it for on-read repair (dav_fs).
                 if rec.request.imdb_id.trim().is_empty() {
@@ -1619,7 +1657,8 @@ impl AcquisitionEngine {
 
     /// Reject the owned `hash`: delete it from the provider under every listing id in
     /// `torrent_ids` (empty = absent from the listing, nothing to delete), then blacklist it, drop
-    /// its records and re-acquire `req` with the failed record's (sticky) `provenance`. Returns
+    /// its records and re-acquire `req` with the failed record's (sticky) `provenance` (unless
+    /// fetching is off, see [`Self::set_fetching_enabled`]). Returns
     /// `false` when a delete failed: then nothing else happens, and the state that led to the
     /// rejection (the stall timer, the info-failure timer, the probe back-off) is kept, so the next
     /// `observe` that sees the hash in that state rejects it again and retries the delete.
@@ -1695,6 +1734,13 @@ impl AcquisitionEngine {
         if requests_no_episode(req) {
             debug!(
                 "observe: tmdb {} reaped {} names no episode; leaving re-acquisition to monitor_episodes",
+                req.tmdb_id, hash
+            );
+            return true;
+        }
+        if !self.fetching_enabled() {
+            debug!(
+                "observe: tmdb {} reaped {}; no replacement is fetched until first-start setup is finished",
                 req.tmdb_id, hash
             );
             return true;
@@ -2384,6 +2430,135 @@ mod tests {
         let out = eng.acquire(req(), Provenance::watchlist("alice")).await;
         assert_eq!(out, AcquireOutcome::TemporarilyUnavailable);
         assert!(added.lock().unwrap().is_empty());
+    }
+
+    fn dead_torrent(id: &str, hash: &str) -> crate::rd_client::Torrent {
+        torrent(id, hash, "dead", 0.0)
+    }
+
+    /// With fetching disabled, `acquire` answers `TemporarilyUnavailable` without scraping or
+    /// adding, and `observe` leaves an owned torrent the provider reports dead, record and all.
+    /// Enabled again, the same `observe` reaps it and searches for a replacement.
+    #[tokio::test]
+    async fn with_fetching_disabled_acquire_adds_nothing_and_observe_leaves_a_dead_torrent() {
+        let st = store();
+        st.put_owned(
+            "deadhash".into(),
+            OwnedRecord {
+                request: req(),
+                provenance: Provenance::watchlist("u1"),
+                added_at: 1,
+                status: OwnedStatus::Verified,
+                provides: vec![],
+                quality: None,
+            },
+        )
+        .await
+        .unwrap();
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![cand("h1", true)],
+            ..Default::default()
+        });
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            add_magnet: Some(AddMagnetResponse {
+                id: "tid_h1".into(),
+                uri: String::new(),
+            }),
+            deleted: deleted.clone(),
+            added: added.clone(),
+            ..Default::default()
+        });
+        let eng = engine(
+            provider,
+            scraper.clone(),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+        );
+
+        eng.set_fetching_enabled(false);
+        assert_eq!(
+            eng.acquire(req(), Provenance::watchlist("u1")).await,
+            AcquireOutcome::TemporarilyUnavailable
+        );
+        eng.observe(&[dead_torrent("d1", "deadhash")]).await;
+        assert!(deleted.lock().unwrap().is_empty());
+        assert!(added.lock().unwrap().is_empty());
+        assert_eq!(scraper.call_count(), 0);
+        assert!(st.get_owned("deadhash".into()).await.is_some());
+
+        eng.set_fetching_enabled(true);
+        eng.observe(&[dead_torrent("d1", "deadhash")]).await;
+        assert_eq!(*deleted.lock().unwrap(), vec!["d1".to_string()]);
+        assert!(st.get_owned("deadhash".into()).await.is_none());
+        assert_eq!(scraper.call_count(), 1, "a replacement is searched for");
+    }
+
+    /// With fetching disabled, `observe` still settles a `Pending` copy: one that never resolved
+    /// a video file past the dead timeout is deleted and forgotten, and no replacement is searched
+    /// for. With fetching enabled the same rejection searches for one.
+    #[tokio::test]
+    async fn with_fetching_disabled_a_rejected_copy_is_deleted_and_not_replaced() {
+        for fetching in [false, true] {
+            let st = store();
+            st.put_owned(
+                "hbad".into(),
+                OwnedRecord {
+                    request: req(),
+                    provenance: Provenance::watchlist("u1"),
+                    added_at: 1,
+                    status: OwnedStatus::Pending,
+                    provides: vec![],
+                    quality: None,
+                },
+            )
+            .await
+            .unwrap();
+            let scraper = Arc::new(MockScraper {
+                candidates: vec![cand("h1", true)],
+                ..Default::default()
+            });
+            let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let listing = vec![torrent("tbad", "hbad", "downloaded", 100.0)];
+            let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+                torrents: listing.clone(),
+                torrent_info: Some(TI {
+                    id: "tbad".into(),
+                    hash: "hbad".into(),
+                    status: "downloaded".into(),
+                    files: vec![TorrentFile {
+                        id: 0,
+                        path: "readme.txt".into(),
+                        bytes: 10,
+                        selected: 1,
+                    }],
+                    ..Default::default()
+                }),
+                deleted: deleted.clone(),
+                ..Default::default()
+            });
+            let eng = engine_dead(
+                provider,
+                scraper.clone(),
+                Arc::new(OkValidator(true)),
+                Arc::new(CannedProber(Ok(vec![]))),
+                st.clone(),
+                60,
+            );
+            eng.set_fetching_enabled(fetching);
+
+            eng.observe(&listing).await;
+
+            assert_eq!(
+                *deleted.lock().unwrap(),
+                vec!["tbad".to_string()],
+                "{fetching}"
+            );
+            assert!(st.get_owned("hbad".into()).await.is_none(), "{fetching}");
+            assert_eq!(scraper.call_count(), usize::from(fetching), "{fetching}");
+        }
     }
 
     #[tokio::test]

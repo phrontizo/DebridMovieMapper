@@ -1,7 +1,7 @@
 # `jellyfin_sync.rs`
 
 Copies each linked user's Jellyfin watch state into the store.
-Nothing reads the stored state yet.
+The list rules (`watchlist::maintain_lists`) and the watchlist jobs read the stored state.
 
 `titles_of_item` maps a Jellyfin item to the titles and `(season, episode)` items it stands for.
 It first tries the item's path.
@@ -28,3 +28,8 @@ A title Jellyfin no longer reports keeps its stored state.
 A user whose read fails counts as failed and none of their state changes.
 It returns a `SyncOutcome` of `synced` and `failed` counts.
 Log lines name a user by id and give counts, never a title, a path or an item name.
+
+`sync_and_maintain_lists` is the body of the Jellyfin job: `sync_all`, then `watchlist::maintain_lists` over the stored state.
+A user whose read failed keeps their previous state, so no list changes on the strength of a failed read.
+A failed list write is logged at warn, and the sync's outcome is returned all the same.
+Before first-start setup is finished the sync still stores watch state, and `maintain_lists` changes nothing.

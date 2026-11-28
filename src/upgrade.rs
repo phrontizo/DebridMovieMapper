@@ -77,7 +77,7 @@ struct PassTitle {
 /// Each title (movie or show) is one budget unit. Titles holding a copy that needs attention (see
 /// [`needs_attention`]) go first, then the rest, each least-recently-checked first; by default
 /// (`UPGRADE_BUDGET_PER_TICK` unset) every title is visited, and a budget caps the pass as
-/// [`upgrade_batch`] describes.
+/// [`upgrade_batch`] describes. Until first-start setup is finished the pass returns at once.
 pub async fn run_upgrade_once(app: &AppState) {
     run_upgrade_once_with(
         app,
@@ -101,6 +101,12 @@ where
     A: Fn(u64) -> AFut,
     AFut: Future<Output = crate::tasks::AiredEpisodes>,
 {
+    // A swap deletes the copies it replaces, so nothing is upgraded until an admin has finished
+    // first-start setup.
+    if app.store.setup_finished_at().await.is_none() {
+        debug!("upgrade: first-start setup is not finished; skipping the pass");
+        return;
+    }
     let budget = app.config.upgrade.budget_per_tick.map(|b| b as usize);
     let idle_window = Duration::from_secs(app.config.upgrade.idle_secs);
 
@@ -4160,8 +4166,12 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::RwLock;
 
-    fn mem_store() -> Store {
-        Store::in_memory()
+    /// A fresh store on which first-start setup is finished, as every upgrade pass outside the
+    /// setup-gate test expects.
+    async fn mem_store() -> Store {
+        let store = Store::in_memory();
+        crate::tasks::test_support::finish_setup(&store).await;
+        store
     }
 
     /// A provider listing holding a `downloaded` torrent `t<hash>` for each of `hashes`: the upgrade
@@ -4450,7 +4460,7 @@ mod tests {
         // Consolidation must see the CURRENT show membership, not a stale
         // tick-start snapshot. The helper reflects live store state and excludes a movie sharing
         // the numeric tmdb id.
-        let store = mem_store();
+        let store = mem_store().await;
         let series_req = |tmdb: u64| AcquireRequest {
             imdb_id: "tt9".into(),
             tmdb_id: tmdb,
@@ -4539,7 +4549,7 @@ mod tests {
         // The staged REMUX can't be title-checked (TMDB outage / rejected key): it must be deleted
         // like any rejected stage but NOT blacklisted, and the title deferred (cursor unchanged), so a
         // TMDB blip during the daily pass doesn't block a good upgrade for the blacklist TTL.
-        let store = mem_store();
+        let store = mem_store().await;
         let hold = OwnedRecord {
             request: movie_req(),
             provenance: Provenance::watchlist("a"),
@@ -4607,7 +4617,7 @@ mod tests {
 
     #[tokio::test]
     async fn idle_movie_with_cached_better_release_is_staged_swapped_and_old_pruned() {
-        let store = mem_store();
+        let store = mem_store().await;
         // Owned: cached WEB 1080p movie, Verified, with a movie selection pointing at it.
         put_movie_copy(&store, 27205, "tt1", "hold").await;
 
@@ -4679,7 +4689,7 @@ mod tests {
         let prov = Provenance::watchlist("a");
         // Cut off while the probe runs: the candidate is in the account, unchecked and unowned, and
         // its intent (with the id the add returned) says so.
-        let store = mem_store();
+        let store = mem_store().await;
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let app = app_with_prober(
             Arc::new(MockScraper::default()),
@@ -4708,7 +4718,7 @@ mod tests {
             )]
         );
         // A staging that runs to completion records the candidate and leaves no intent.
-        let store = mem_store();
+        let store = mem_store().await;
         let app = app_with(
             Arc::new(MockScraper::default()),
             hnew_staging_provider(deleted.clone(), false),
@@ -4726,7 +4736,7 @@ mod tests {
         let cand = release::parse(&remux_candidate());
         let prov = Provenance::watchlist("a");
         for fail_delete in [false, true] {
-            let store = mem_store();
+            let store = mem_store().await;
             let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
             // An unverifiable `Accept` rejects the candidate: its torrent is deleted.
             let app = app_with_prober(
@@ -4750,7 +4760,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_staging_add_leaves_no_intent() {
-        let store = mem_store();
+        let store = mem_store().await;
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
             fail_add_magnet_hashes: ["hnew".to_string()].into_iter().collect(),
             ..Default::default()
@@ -4770,7 +4780,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_staging_sweep_deletes_abandoned_candidates_and_keeps_live_ones() {
-        let store = mem_store();
+        let store = mem_store().await;
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let listing = vec![
             Torrent {
@@ -4901,7 +4911,7 @@ mod tests {
         };
 
         // (1) Cut off before the add returned (no id), opened just now: kept.
-        let store = mem_store();
+        let store = mem_store().await;
         store
             .claim_staging_intent("hnoid".into(), now)
             .await
@@ -4918,7 +4928,7 @@ mod tests {
         assert!(open(store).await.is_empty());
 
         // (2) The delete by id fails, opened just now: kept.
-        let store = mem_store();
+        let store = mem_store().await;
         store
             .claim_staging_intent("hfail".into(), now)
             .await
@@ -4951,7 +4961,7 @@ mod tests {
         assert!(open(store).await.is_empty());
 
         // (3) No id, older than the listing lag: closed.
-        let store = mem_store();
+        let store = mem_store().await;
         store
             .claim_staging_intent("hold".into(), 100)
             .await
@@ -4980,7 +4990,7 @@ mod tests {
             ..Default::default()
         };
         for stamp in [0, u64::MAX / 2] {
-            let store = mem_store();
+            let store = mem_store().await;
             store
                 .claim_staging_intent("hlive".into(), stamp)
                 .await
@@ -4993,7 +5003,7 @@ mod tests {
         }
 
         // Still open an hour later (monotonic): abandoned, so its torrent goes.
-        let store = mem_store();
+        let store = mem_store().await;
         store.claim_staging_intent("hlive".into(), 0).await.unwrap();
         tokio::time::advance(Duration::from_secs(STAGING_ABANDONED_AFTER_SECS - 1)).await;
         assert!(sweep_staging_intents(&store, &provider, &listing, 0)
@@ -5011,7 +5021,7 @@ mod tests {
 
         // Left by an earlier process: swept at once, whatever its timestamp.
         deleted.lock().unwrap().clear();
-        let store = mem_store();
+        let store = mem_store().await;
         store
             .claim_staging_intent("hlive".into(), u64::MAX / 2)
             .await
@@ -5031,7 +5041,7 @@ mod tests {
     /// first pass back until the grace is over — `scheduler::upgrade_first_run_delay`.)
     #[tokio::test]
     async fn upgrade_tick_defers_during_the_startup_grace() {
-        let store = mem_store();
+        let store = mem_store().await;
         store
             .put_owned(
                 "hold".into(),
@@ -5074,7 +5084,7 @@ mod tests {
         // effective-score-penalised), so the REMUX is an Upgrade — and the prune-all would DELETE
         // the 2160p copy as collateral, a corrective downgrade the contract reserves for
         // ALLOW_RESOLUTION_DOWNGRADE. With the flag OFF, the 2160p copy must be KEPT.
-        let store = mem_store();
+        let store = mem_store().await;
         store
             .put_owned(
                 "hold".into(),
@@ -5179,7 +5189,7 @@ mod tests {
         // ceiling. Adopting the within-ceiling REMUX would repoint the served slot from 2160p down
         // to 1080p, an un-opted corrective downgrade. With ALLOW_RESOLUTION_DOWNGRADE off the swap
         // must be skipped entirely (no new copy adopted, both copies kept, selection unchanged).
-        let store = mem_store();
+        let store = mem_store().await;
         for (hash, tier, res, score) in [
             ("hold", 3_000i64, 1080u16, 10i64),
             ("h2160", 8_000, 2160, 1_008_000),
@@ -5277,7 +5287,7 @@ mod tests {
         // id. The representative used to gate upgrade eligibility is the first hash, so the old code
         // skipped the whole title ("no imdb id") and it was PERMANENTLY un-upgradeable. The fix
         // resolves the scrape id from ANY owned copy, so the upgrade proceeds.
-        let store = mem_store();
+        let store = mem_store().await;
         let web_q = || Some(q1080_web_scored(10));
         store
             .put_owned(
@@ -5405,7 +5415,7 @@ mod tests {
         // must ROLL BACK the freshly-staged candidate (delete it + drop its records) and DEFER — never
         // prune (which would treat the still-present old torrent as gone) and never leave an orphaned
         // present-but-untracked torrent (re-adopted as a duplicate). Cursor stays unstamped.
-        let store = mem_store();
+        let store = mem_store().await;
         put_movie_copy(&store, 27205, "tt1", "hold").await;
         let scraper = Arc::new(MockScraper {
             candidates: vec![remux_candidate()],
@@ -5453,7 +5463,7 @@ mod tests {
         // old owned record must be KEPT (not dropped) so the still-present torrent stays tracked:
         // a present-but-untracked old torrent would be re-adopted by record_mirror_owned as a
         // DUPLICATE. Nothing retries the delete.
-        let store = mem_store();
+        let store = mem_store().await;
         put_movie_copy(&store, 27205, "tt1", "hold").await;
         let scraper = Arc::new(MockScraper {
             candidates: vec![remux_candidate()],
@@ -5543,7 +5553,7 @@ mod tests {
         // staged candidate (delete + drop records) and DEFER — never prune the old torrent out from
         // under the new read. (Distinct from `active_movie_is_not_pruned`, where the copy is read
         // before the title is reached and nothing is ever staged.)
-        let store = mem_store();
+        let store = mem_store().await;
         put_movie_copy(&store, 27205, "tt1", "hold").await;
         let scraper: Arc<dyn Scraper> = Arc::new(MockScraper {
             candidates: vec![remux_candidate()],
@@ -5595,7 +5605,7 @@ mod tests {
     async fn swap_with_staged_record(
         staged_owned: bool,
     ) -> (Store, AppState, Arc<std::sync::Mutex<Vec<String>>>) {
-        let store = mem_store();
+        let store = mem_store().await;
         let rec = |q: i64| OwnedRecord {
             request: movie_req(),
             provenance: Provenance::watchlist("a"),
@@ -5717,7 +5727,7 @@ mod tests {
     #[tokio::test]
     async fn prune_behind_staged_deletes_an_unlisted_adopted_copy_by_its_add_id() {
         for fail_delete in [false, true] {
-            let store = mem_store();
+            let store = mem_store().await;
             for h in ["hpack", "hy1", "hgone"] {
                 store
                     .put_owned(h.into(), ep_record(1, 1, q1080_web()))
@@ -5879,7 +5889,7 @@ mod tests {
 
     #[tokio::test]
     async fn rd_lifecycle_movie_upgrade_selects_before_cached_gate() {
-        let store = mem_store();
+        let store = mem_store().await;
         put_movie_copy(&store, 27205, "tt1", "hold").await;
 
         let scraper = Arc::new(MockScraper {
@@ -5909,7 +5919,7 @@ mod tests {
     /// returned, never recorded, and the owned copy and its slot are kept.
     #[tokio::test(start_paused = true)]
     async fn a_movie_candidate_that_is_not_cached_is_discarded() {
-        let store = mem_store();
+        let store = mem_store().await;
         let hold = put_movie_copy(&store, 27205, "tt1", "hold").await;
         let mut info = remux_info();
         info.status = "downloading".into();
@@ -5943,7 +5953,7 @@ mod tests {
 
     #[tokio::test]
     async fn upgrade_blocked_when_probe_rejects() {
-        let store = mem_store();
+        let store = mem_store().await;
         // Owned: cached WEB 1080p movie, Verified, with a selection pointing at it.
         put_movie_copy(&store, 27205, "tt1", "hold").await;
 
@@ -6032,7 +6042,7 @@ mod tests {
         Arc<std::sync::Mutex<Vec<String>>>,
         Arc<std::sync::Mutex<Vec<String>>>,
     ) {
-        let store = mem_store();
+        let store = mem_store().await;
         store
             .put_owned(
                 "hold".into(),
@@ -6204,7 +6214,7 @@ mod tests {
         // A `fi`-original film whose dialogue is mostly English: TMDB original_language `fi`, but
         // English is a listed spoken language. Under the default AUDIO_LANGUAGE=original an `eng`-audio upgrade candidate must
         // PASS the staging probe (and be adopted), not be blacklisted BadAudio.
-        let store = mem_store();
+        let store = mem_store().await;
         let fi_film = AcquireRequest {
             original_language: Some("fi".into()),
             spoken_languages: Some(vec!["en".into(), "fi".into(), "es".into()]),
@@ -6343,7 +6353,7 @@ mod tests {
         // with each record's OWN request, so all of them must be backfilled — with ONE fetch. A mirror
         // record (no `original_language` either) also gains TMDB's original language, so its staging
         // probe checks `original ∪ spoken`, not the spoken list alone.
-        let store = mem_store();
+        let store = mem_store().await;
         let mut fresh = legacy_episode(1, 1);
         fresh.request.spoken_languages = Some(vec!["en".into()]);
         store.put_owned("ha".into(), fresh).await.unwrap();
@@ -6414,7 +6424,7 @@ mod tests {
     async fn language_backfill_fills_the_in_hand_representative() {
         // The movie path stages with the in-hand representative `rec`, so a fetch must update it too
         // (spoken list, and the original language when it was unknown).
-        let store = mem_store();
+        let store = mem_store().await;
         let mut legacy = legacy_episode(1, 1);
         legacy.request = AcquireRequest {
             original_language: None,
@@ -6445,7 +6455,7 @@ mod tests {
     #[tokio::test]
     async fn language_backfill_skips_the_fetch_when_every_record_is_fetched() {
         // `Some(..)` (even empty) on every record means TMDB was already consulted: no fetch at all.
-        let store = mem_store();
+        let store = mem_store().await;
         let mut a = legacy_episode(1, 1);
         a.request.spoken_languages = Some(vec![]);
         let mut b = legacy_episode(1, 2);
@@ -6478,7 +6488,7 @@ mod tests {
         // Deferred (cursor unchanged → retried next tick), nothing is written, and later titles
         // that also need a backfill are deferred this tick WITHOUT another (slow, retrying) fetch.
         // A title that needs no backfill is unaffected.
-        let store = mem_store();
+        let store = mem_store().await;
         store
             .put_owned("hb".into(), legacy_episode(1, 2))
             .await
@@ -6530,7 +6540,7 @@ mod tests {
         // A rejected TMDB_API_KEY (401/403) fails every request until the key is fixed, so it is no
         // verdict about the title: defer it (cursor unchanged) and don't fetch again this tick.
         for status in [401, 403] {
-            let store = mem_store();
+            let store = mem_store().await;
             store
                 .put_owned("hb".into(), legacy_episode(1, 2))
                 .await
@@ -6565,7 +6575,7 @@ mod tests {
         // the title at the head of the round-robin forever, blocking all its upgrades. Proceed with the
         // recorded languages (the pre-backfill rule), write nothing, and keep TMDB usable for the
         // rest of the tick.
-        let store = mem_store();
+        let store = mem_store().await;
         store
             .put_owned("hb".into(), legacy_episode(1, 2))
             .await
@@ -6648,7 +6658,7 @@ mod tests {
     async fn upgrade_tick_backfills_a_legacy_title_before_its_staging_probe() {
         // Wiring: `run_upgrade_once` must backfill a legacy title BEFORE dispatch. Without it, the
         // staging probe checks `fi` alone and blacklists the English upgrade as BadAudio.
-        let store = mem_store();
+        let store = mem_store().await;
         let calls = Arc::new(AtomicUsize::new(0));
         let app = legacy_fi_film_app(&store).await;
 
@@ -6687,7 +6697,7 @@ mod tests {
     async fn upgrade_tick_defers_a_legacy_title_when_tmdb_is_unavailable() {
         // A transient TMDB failure during the backfill defers the title: nothing is staged or probed
         // (so nothing is blacklisted under the original-only rule) and its cursor stays unstamped.
-        let store = mem_store();
+        let store = mem_store().await;
         let calls = Arc::new(AtomicUsize::new(0));
         let app = legacy_fi_film_app(&store).await;
 
@@ -6735,7 +6745,7 @@ mod tests {
     /// TMDB names its languages the same upgrade goes through.
     #[tokio::test]
     async fn upgrade_tick_skips_a_title_whose_audio_cannot_be_checked() {
-        let store = mem_store();
+        let store = mem_store().await;
         let calls = Arc::new(AtomicUsize::new(0));
         let app = mirror_film_without_languages_app(&store).await;
         run_upgrade_once_with(
@@ -6758,7 +6768,7 @@ mod tests {
         );
 
         // Control: TMDB names the original language, and the upgrade is adopted.
-        let store = mem_store();
+        let store = mem_store().await;
         let app = mirror_film_without_languages_app(&store).await;
         run_upgrade_once_with(
             &app,
@@ -6782,7 +6792,7 @@ mod tests {
     /// (the request carries no language at all) is not adopted, like an unverifiable `Accept`.
     #[tokio::test]
     async fn staging_never_adopts_a_pass_that_checked_no_audio() {
-        let store = mem_store();
+        let store = mem_store().await;
         let app = mirror_film_without_languages_app(&store).await;
         let mut req = movie_req();
         req.original_language = None;
@@ -6805,7 +6815,7 @@ mod tests {
         );
 
         // With a language to check, the same candidate is adopted.
-        let store = mem_store();
+        let store = mem_store().await;
         let app = mirror_film_without_languages_app(&store).await;
         let r = stage_and_verify(
             &app,
@@ -6820,7 +6830,7 @@ mod tests {
 
     #[tokio::test]
     async fn active_movie_is_not_pruned() {
-        let store = mem_store();
+        let store = mem_store().await;
         put_movie_copy(&store, 27205, "tt1", "hold").await;
         let scraper = Arc::new(MockScraper {
             candidates: vec![remux_candidate()],
@@ -6911,7 +6921,7 @@ mod tests {
     /// defer it.
     #[tokio::test]
     async fn a_read_of_another_torrent_does_not_hold_back_a_movie_swap() {
-        let store = mem_store();
+        let store = mem_store().await;
         let old = put_movie_copy(&store, 27205, "tt1", "hold").await;
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider = remux_staging_provider(vec![old], deleted.clone());
@@ -6968,7 +6978,7 @@ mod tests {
     /// record lacks a quality: the heal must not wait for an unrelated `quality: None` record.
     #[tokio::test]
     async fn upgrade_tick_heals_an_untagged_mirror_quality_when_every_record_has_one() {
-        let store = mem_store();
+        let store = mem_store().await;
         let copy = put_movie_copy(&store, 27205, "tt1", "hmir").await;
         let mut rec = store.get_owned("hmir".into()).await.unwrap();
         rec.provenance = mirror();
@@ -7029,7 +7039,7 @@ mod tests {
     /// service fetched.
     #[tokio::test]
     async fn a_movie_upgrade_that_supersedes_a_mirror_copy_stays_a_mirror_record() {
-        let store = mem_store();
+        let store = mem_store().await;
         let engine = put_movie_copy(&store, 27205, "tt1", "hold").await;
         let mirror_copy = put_movie_copy(&store, 27205, "tt1", "hmirror").await;
         make_mirror(&store, "hmirror").await;
@@ -7065,7 +7075,7 @@ mod tests {
     /// until it settles instead of having the download pruned by a swap.
     #[tokio::test]
     async fn a_movie_with_a_pending_copy_is_left_to_observe() {
-        let store = mem_store();
+        let store = mem_store().await;
         let settled = put_movie_copy(&store, 27205, "tt1", "hold").await;
         let mut pending = store.get_owned("hold".into()).await.unwrap();
         pending.status = OwnedStatus::Pending;
@@ -7109,7 +7119,7 @@ mod tests {
     #[tokio::test]
     async fn a_mirrored_multi_film_collection_is_never_upgraded() {
         for second_selected in [1, 0] {
-            let store = mem_store();
+            let store = mem_store().await;
             let old = put_movie_copy(&store, 27205, "tt1", "hold").await;
             make_mirror(&store, "hold").await;
             store
@@ -7173,7 +7183,7 @@ mod tests {
     /// and the pass carries on with the other titles instead of stopping.
     #[tokio::test]
     async fn a_title_being_read_is_skipped_and_the_pass_moves_on() {
-        let store = mem_store();
+        let store = mem_store().await;
         let watched = put_movie_copy(&store, 27205, "tt1", "hwatched").await;
         let other = put_movie_copy(&store, 27206, "tt2", "hother").await;
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -7213,7 +7223,7 @@ mod tests {
         // handler defers (here: a transient scrape failure). The cursor must stay unstamped so the
         // title is reconsidered next tick, not skipped for a full cursor wrap. (Before the
         // Deferred/NoChange split this stamped the cursor.)
-        let store = mem_store();
+        let store = mem_store().await;
         store
             .put_owned(
                 "hold".into(),
@@ -7246,7 +7256,7 @@ mod tests {
     async fn no_meaningful_upgrade_stamps_the_cursor() {
         // A genuine "no upgrade exists" outcome (no copy read, scraper offers only a same-quality
         // release) IS evaluated to completion → the cursor advances so the budget rotates onward.
-        let store = mem_store();
+        let store = mem_store().await;
         store
             .put_owned(
                 "hold".into(),
@@ -7298,7 +7308,7 @@ mod tests {
         // same-quality release (genuine no-upgrade), so the evaluated title advances its cursor
         // (→ now_secs(), far above the seeded epochs) without staging anything — isolating the
         // round-robin selection.
-        let store = mem_store();
+        let store = mem_store().await;
         let ids = [101u64, 202, 303];
         for &id in &ids {
             let mut req = movie_req();
@@ -7394,7 +7404,7 @@ mod tests {
         // MOST recently. With a budget of 2, half of it (1) goes to titles needing attention, so 303 is
         // visited this tick, and the other slot goes to the stalest remaining title (101). The scrape
         // finds nothing, so each visited title is evaluated to completion and its cursor advances.
-        let store = mem_store();
+        let store = mem_store().await;
         for (id, resolution) in [(101u64, 1080u16), (202, 1080), (303, 0)] {
             let mut req = movie_req();
             req.tmdb_id = id;
@@ -7456,7 +7466,7 @@ mod tests {
 
     #[tokio::test]
     async fn with_no_budget_every_title_is_visited() {
-        let store = mem_store();
+        let store = mem_store().await;
         for id in [101u64, 202, 303] {
             let mut req = movie_req();
             req.tmdb_id = id;
@@ -7587,7 +7597,7 @@ mod tests {
     /// copy (only the gated corrective downgrade ever trades resolution down).
     #[tokio::test]
     async fn best_owned_quality_keeps_an_unknown_copys_resolution_as_a_floor() {
-        let store = mem_store();
+        let store = mem_store().await;
         let rec = |resolution: u16, tier: i64, score: i64| OwnedRecord {
             request: movie_req(),
             provenance: Provenance::watchlist("a"),
@@ -7651,7 +7661,7 @@ mod tests {
 
     #[tokio::test]
     async fn best_owned_quality_picks_best_copy_known_before_unknown() {
-        let store = mem_store();
+        let store = mem_store().await;
         let rec = |tier: i64, score: i64| OwnedRecord {
             request: movie_req(),
             provenance: Provenance::watchlist("a"),
@@ -7740,7 +7750,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_meaningful_upgrade_is_a_noop() {
-        let store = mem_store();
+        let store = mem_store().await;
         // Owned: cached WEB 1080p movie, Verified, with a selection.
         put_movie_copy(&store, 27205, "tt1", "hold").await;
 
@@ -7776,7 +7786,7 @@ mod tests {
 
     #[tokio::test]
     async fn above_ceiling_cached_release_is_not_staged() {
-        let store = mem_store();
+        let store = mem_store().await;
         // Owned: cached WEB 1080p movie, Verified, with a selection.
         put_movie_copy(&store, 27205, "tt1", "hold").await;
 
@@ -7850,7 +7860,7 @@ mod tests {
     /// [`harness_with_owned_movie_2160_and_1080_candidate`] with `cand` (resolving to `file`) as the
     /// within-ceiling replacement.
     async fn harness_with_owned_movie_2160_and(cand: RawCandidate, file: &str) -> DowngradeHarness {
-        let store = mem_store();
+        let store = mem_store().await;
         let owned_2160_hash = "h2160".to_string();
         store
             .put_owned(
@@ -8006,7 +8016,7 @@ mod tests {
         cand: RawCandidate,
         file: &str,
     ) -> (AppState, Arc<std::sync::Mutex<Vec<String>>>, OwnedRecord) {
-        let store = mem_store();
+        let store = mem_store().await;
         let rec = |q: QualitySummary| OwnedRecord {
             request: movie_req(),
             provenance: Provenance::watchlist("a"),
@@ -8220,7 +8230,7 @@ mod tests {
         // REMUX) resolves to a MULTI-FEATURE pack (rejected + blacklisted); the next (1080p WEB) is a
         // clean single movie. The engine must fall through and adopt the WEB release THIS tick.
         const TMDB: u64 = 550;
-        let store = mem_store();
+        let store = mem_store().await;
         let owned_hash = "own720".to_string();
         store
             .put_owned(
@@ -8373,7 +8383,7 @@ mod tests {
         fail_top_info: bool,
     ) -> (AppState, String) {
         const TMDB: u64 = 550;
-        let store = mem_store();
+        let store = mem_store().await;
         let owned_hash = "own720".to_string();
         store
             .put_owned(
@@ -8544,7 +8554,7 @@ mod tests {
         // in-ceiling 1080p candidates → rank_changes rates both as Downgrade; the loop breaks on the
         // first (gated), logging one preview, and makes NO change / stages nothing.
         const TMDB: u64 = 603;
-        let store = mem_store();
+        let store = mem_store().await;
         let owned = "own2160".to_string();
         store
             .put_owned(
@@ -8760,7 +8770,7 @@ mod tests {
                 unverified: false,
             }),
         ] {
-            let store = mem_store();
+            let store = mem_store().await;
             store
                 .put_owned(
                     "hold".into(),
@@ -8836,7 +8846,7 @@ mod tests {
     #[tokio::test]
     async fn over_ceiling_movie_without_quality_stays_under_corrective_downgrade_rules() {
         for allow_downgrade in [false, true] {
-            let store = mem_store();
+            let store = mem_store().await;
             store
                 .put_owned(
                     "hold".into(),
@@ -9110,7 +9120,7 @@ mod tests {
         let app = app_with(
             Arc::new(MockScraper::default()),
             Arc::new(MockProvider::default()),
-            mem_store(),
+            mem_store().await,
         );
         let raw = |hash: &str, name: &str| RawCandidate {
             name: "Torrentio\n1080p".into(),
@@ -9170,7 +9180,7 @@ mod tests {
         let app = app_with(
             Arc::new(MockScraper::default()),
             Arc::new(MockProvider::default()),
-            mem_store(),
+            mem_store().await,
         );
         let baseline = q1080_web_scored(10);
         let raws = vec![
@@ -9210,7 +9220,7 @@ mod tests {
         let app = app_with(
             Arc::new(MockScraper::default()),
             Arc::new(MockProvider::default()),
-            mem_store(),
+            mem_store().await,
         );
         let cand = |hash: &str, tag: &str, flag: &str| RawCandidate {
             name: "Torrentio\n1080p".into(),
@@ -9444,7 +9454,7 @@ mod tests {
 
     #[tokio::test]
     async fn idle_show_with_cached_full_season_pack_consolidates_repoints_and_prunes() {
-        let store = mem_store();
+        let store = mem_store().await;
         seed_two_scattered_episodes(&store).await;
 
         let scraper = Arc::new(MockScraper {
@@ -9533,7 +9543,7 @@ mod tests {
         // A "complete series" pack (covers >1 season) must be rejected as a consolidation target — it
         // would leave its other seasons recorded-owned but un-repointed/un-pruned. The staged pack is
         // dropped and the scattered episodes keep their selection untouched.
-        let store = mem_store();
+        let store = mem_store().await;
         seed_two_scattered_episodes(&store).await;
         let scraper = Arc::new(MockScraper {
             candidates: vec![season_pack_candidate()],
@@ -9611,7 +9621,7 @@ mod tests {
         // pack (rejected), the next (1080p BluRay) is a clean full-season pack. Consolidation must
         // fall through IN-TICK and adopt the second — the same in-tick fall-through the movie and
         // per-episode paths have; every other consolidate test seeds only ONE candidate.
-        let store = mem_store();
+        let store = mem_store().await;
         seed_two_scattered_episodes(&store).await; // e1=S01E01, e2=S01E02 (q1080_web)
 
         // Both are 1080p HEVC cached (so the HEVC bonus can't flip the ranking); REMUX outscores
@@ -9767,7 +9777,7 @@ mod tests {
     async fn show_consolidation_drops_staged_pack_when_listing_unavailable() {
         // The pack stages, but the provider listing (fetched for the prune) is UNAVAILABLE → the
         // staged pack is dropped and the operation deferred, leaving the per-episode content intact.
-        let store = mem_store();
+        let store = mem_store().await;
         seed_two_scattered_episodes(&store).await;
         let scraper = Arc::new(MockScraper {
             candidates: vec![season_pack_candidate()],
@@ -9831,7 +9841,7 @@ mod tests {
     /// A read of another title's torrent doesn't hold consolidation back.
     #[tokio::test]
     async fn show_consolidation_ignores_a_read_of_another_title() {
-        let store = mem_store();
+        let store = mem_store().await;
         seed_two_scattered_episodes(&store).await;
         let scraper = Arc::new(MockScraper {
             candidates: vec![season_pack_candidate()],
@@ -9879,7 +9889,7 @@ mod tests {
         // that the post-stage read check would only roll back), and per-episode content stays
         // intact. Mirrors the movie / per-episode / pack-correction paths, which all check the
         // copies they change before staging.
-        let store = mem_store();
+        let store = mem_store().await;
         seed_two_scattered_episodes(&store).await;
         let scraper = Arc::new(MockScraper {
             candidates: vec![season_pack_candidate()],
@@ -10224,7 +10234,7 @@ mod tests {
         // covering the season and short-circuits it. So nothing is deleted (no re-consolidation churn),
         // both scattered singletons persist (recovery is the duplicate-dedup pass's job, not
         // consolidation's), and — critically — no selection slot resolves to a deleted/absent hash.
-        let store = mem_store();
+        let store = mem_store().await;
         // The residue a partial repoint leaves: two scattered singletons still owned + the pack owned.
         seed_two_scattered_episodes(&store).await;
         let pack = OwnedRecord {
@@ -10425,7 +10435,7 @@ mod tests {
     /// another title, or an unidentified manual add) and the add returns that EXISTING id, as TorBox's
     /// `createtorrent` does for a present infohash.
     async fn show_harness_singleton_720_ep_with(cand_in_account: bool) -> ShowUpgradeHarness {
-        show_harness_singleton_720_ep_in(mem_store(), cand_in_account).await
+        show_harness_singleton_720_ep_in(mem_store().await, cand_in_account).await
     }
 
     /// [`show_harness_singleton_720_ep_with`] on `store`.
@@ -10514,7 +10524,7 @@ mod tests {
     /// acquired before the ceiling was lowered, or mirrored pre-existing); a cached within-ceiling
     /// 1080p REMUX S01E01 is scrape-available as the corrective replacement.
     async fn show_harness_singleton_2160_ep() -> ShowUpgradeHarness {
-        let store = mem_store();
+        let store = mem_store().await;
         let old_hash = "e2160".to_string();
         store
             .put_owned(old_hash.clone(), ep_record(1, 1, q2160_remux()))
@@ -10588,7 +10598,7 @@ mod tests {
         // S01E01 is owned as an over-ceiling 2160p singleton (the baseline: known quality) and from
         // a 1080p pack with an untagged source, which the slot serves. With corrective downgrade on
         // and only a 720p single cached, moving the slot would trade the served 1080p down.
-        let store = mem_store();
+        let store = mem_store().await;
         store
             .put_owned("e2160".into(), ep_record(1, 1, q2160_remux()))
             .await
@@ -10690,7 +10700,7 @@ mod tests {
     /// scraper offers only an OVER-ceiling 2160p pack candidate — no within-ceiling replacement
     /// exists, so `release::score`'s hard ceiling filter excludes it entirely.
     async fn show_harness_pack_2160_no_candidate() -> ShowUpgradeHarness {
-        let store = mem_store();
+        let store = mem_store().await;
         let pack_hash = "pack2160".to_string();
         let rec = OwnedRecord {
             request: AcquireRequest {
@@ -10796,7 +10806,7 @@ mod tests {
         cand_in_account: bool,
         description: &str,
     ) -> ShowUpgradeHarness {
-        show_harness_pack_2160_in(mem_store(), cand_in_account, description).await
+        show_harness_pack_2160_in(mem_store().await, cand_in_account, description).await
     }
 
     /// [`show_harness_pack_2160_with`] on `store`.
@@ -10973,7 +10983,7 @@ mod tests {
     /// is not staged, and neither title's cursor is stamped, so both are reconsidered next pass.
     #[tokio::test]
     async fn a_busy_provider_ends_the_upgrade_pass() {
-        let store = mem_store();
+        let store = mem_store().await;
         let listing = vec![
             put_movie_copy(&store, 27205, "tt1", "hold").await,
             put_movie_copy(&store, 27206, "tt2", "hold2").await,
@@ -11011,7 +11021,7 @@ mod tests {
     /// episode is staged and consolidation adds no pack.
     #[tokio::test]
     async fn a_busy_provider_ends_a_show_visit() {
-        let store = mem_store();
+        let store = mem_store().await;
         seed_two_scattered_episodes(&store).await;
         let single = RawCandidate {
             name: "Torrentio\n1080p".into(),
@@ -11057,7 +11067,7 @@ mod tests {
     /// `observe` does, so a film whose file name names no title is identified by its folder.
     #[tokio::test]
     async fn movie_staging_title_checks_the_whole_path_and_the_torrent_name() {
-        let store = mem_store();
+        let store = mem_store().await;
         put_movie_copy(&store, 27205, "tt1", "hold").await;
         let mut info = staged_movie_info("hnew", "M.2020.1080p.REMUX/x9f3a.mkv");
         info.filename = "M.2020.1080p.REMUX".into();
@@ -11093,7 +11103,7 @@ mod tests {
     /// path and the torrent name.
     #[tokio::test]
     async fn consolidation_adopts_a_codeless_pack_under_an_explicit_season() {
-        let store = mem_store();
+        let store = mem_store().await;
         seed_two_scattered_episodes(&store).await;
         let name = "S.2019.S01.1080p.BluRay";
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -11213,7 +11223,7 @@ mod tests {
         // The replacement pack holds E1–E4. Only the slots the old pack served move (E1, E3); E2
         // keeps its better single; and the replacement's `provides` lists E4 too, so
         // `monitor_episodes` never acquires a duplicate of it.
-        let store = mem_store();
+        let store = mem_store().await;
         let pack = OwnedRecord {
             provides: vec![(1, 1), (1, 2), (1, 3)],
             ..ep_record(1, 1, q2160_remux())
@@ -11372,7 +11382,7 @@ mod tests {
         // Russian (name + 🇷🇺). It passes the tier/resolution gate and, with untagged audio, the
         // probe — but adopting it would delete the English singles, and (a2) would never split it
         // back (the singles are a lower tier). Nothing is staged.
-        let store = mem_store();
+        let store = mem_store().await;
         seed_two_scattered_episodes(&store).await;
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let added = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -11434,7 +11444,7 @@ mod tests {
         // it. `b720`'s visit must then baseline on B — what the slot now serves — so C (1080p BluRay
         // x264: same rank as B, lower score), which beats only `b720`, is never staged and the slot
         // stays on B.
-        let store = mem_store();
+        let store = mem_store().await;
         store
             .put_owned("a1080".into(), ep_record(1, 1, q1080_web()))
             .await
@@ -11626,7 +11636,7 @@ mod tests {
         // would repoint the slot 2160p→1080p — a corrective downgrade with ALLOW_RESOLUTION_DOWNGRADE
         // OFF. The guard must keep the slot on the pack when the flag is off, and only allow the swap
         // when it is on.
-        let store = mem_store();
+        let store = mem_store().await;
         let single_hash = "e720".to_string();
         let pack_hash = "pack2160".to_string();
         store
@@ -12020,7 +12030,7 @@ mod tests {
     /// staged, and consolidation returns `Busy` so the pass ends.
     #[tokio::test]
     async fn a_busy_provider_stops_consolidation() {
-        let store = mem_store();
+        let store = mem_store().await;
         seed_two_scattered_episodes(&store).await;
         let mut second = season_pack_candidate();
         second.description = "S.2019.S01.1080p.WEB-DL.x265\nRD+".into();
@@ -12148,7 +12158,7 @@ mod tests {
     async fn consolidation_rejects_unverifiable_pack() {
         // Consolidation adopts only a probe `Pass`: a full-season pack whose tracks can't be checked
         // is dropped and the scattered (checked) episodes keep their selections.
-        let store = mem_store();
+        let store = mem_store().await;
         seed_two_scattered_episodes(&store).await;
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -12487,7 +12497,7 @@ mod tests {
     /// adopt the good one within the same tick.
     #[tokio::test]
     async fn episode_upgrade_falls_through_missing_episode_to_next_candidate() {
-        let store = mem_store();
+        let store = mem_store().await;
         let old = "eold720".to_string();
         store
             .put_owned(old.clone(), ep_record(1, 1, q720_web()))
@@ -12602,7 +12612,7 @@ mod tests {
         // truncating the pack's real episode set, hiding its other episodes (re-acquired as
         // duplicate singletons) and reintroducing the season-pack churn `provides` prevents. The
         // pack is left to the consolidation path; the per-episode slot must stay unchanged.
-        let store = mem_store();
+        let store = mem_store().await;
         let old = "eold720".to_string();
         store
             .put_owned(old.clone(), ep_record(1, 5, q720_web()))
@@ -12710,7 +12720,7 @@ mod tests {
         // cursor left unstamped, reconsidered next tick), not swallow it and log a false
         // "swapped". Force the deferral deterministically via a listing-fetch failure (fetched
         // only after staging).
-        let store = mem_store();
+        let store = mem_store().await;
         let old = "e1old720".to_string();
         store
             .put_owned(old.clone(), ep_record(1, 1, q720_web()))
@@ -12807,7 +12817,7 @@ mod tests {
         // correct_over_ceiling_packs once discarded apply_upgrade's result the same way. On a
         // post-staging Deferred it must return true (propagate the defer, leave the cursor unstamped
         // and the over-ceiling pack intact for a retry) rather than log a false "pack corrected".
-        let store = mem_store();
+        let store = mem_store().await;
         let pack_hash = "pack2160".to_string();
         let rec = OwnedRecord {
             request: AcquireRequest {
@@ -13217,7 +13227,7 @@ mod tests {
         offers: Vec<(u32, RawCandidate)>,
         opts: PackOpts,
     ) -> PackFixture {
-        let store = mem_store();
+        let store = mem_store().await;
         let mut torrents = Vec::new();
         let mut group_hashes = Vec::new();
         for (e, q) in singles {
@@ -13454,7 +13464,7 @@ mod tests {
     #[tokio::test]
     async fn consolidation_keeps_a_superseded_pack_holding_a_file_with_no_episode_code() {
         for codeless in [true, false] {
-            let store = mem_store();
+            let store = mem_store().await;
             let opack = OwnedRecord {
                 provides: vec![(1, 1), (1, 2)],
                 ..ep_record(1, 1, q1080_web())
@@ -13595,7 +13605,7 @@ mod tests {
         description: &str,
         paths: &[&str],
     ) -> (AppState, Arc<std::sync::Mutex<Vec<String>>>) {
-        let store = mem_store();
+        let store = mem_store().await;
         store
             .put_owned("e720".into(), ep_record(1, 1, q720_web()))
             .await
@@ -14094,7 +14104,7 @@ mod tests {
         // serves nothing and P2 still holds E2–E4 → P1 is pruned. Then E2 moves off P2, and P2 must
         // be KEPT — it is now the only holder of E3/E4. A tick-start snapshot would still count the
         // already-pruned P1 as coverage and delete P2 too, losing E3/E4.
-        let store = mem_store();
+        let store = mem_store().await;
         for (h, e) in [("p1", 1u32), ("p2", 2)] {
             let rec = OwnedRecord {
                 provides: PACK_E1_E4.to_vec(),
@@ -14456,7 +14466,7 @@ mod tests {
     /// cursor stamped), not deferred on every pass like a failed lookup.
     #[tokio::test]
     async fn a_show_with_no_aired_episode_is_evaluated_not_deferred() {
-        let store = mem_store();
+        let store = mem_store().await;
         seed_two_scattered_episodes(&store).await;
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
             torrents: show_listing(),
@@ -15002,7 +15012,7 @@ mod tests {
             raw(&rus) > raw(&eng),
             "fixture: raw order puts Russian first"
         );
-        let store = mem_store();
+        let store = mem_store().await;
         seed_two_scattered_episodes(&store).await;
         let pack = |h: &str| TorrentInfo {
             id: h.into(),
@@ -15215,7 +15225,7 @@ mod tests {
     #[tokio::test]
     async fn staging_defers_on_a_suspect_empty_listing() {
         for cached in [true, false] {
-            let store = mem_store();
+            let store = mem_store().await;
             if cached {
                 store
                     .put_matches(vec![(
@@ -15298,7 +15308,7 @@ mod tests {
     /// user's torrent never deleted, and the title's cursor is left unstamped.
     #[tokio::test]
     async fn a_suspect_listing_before_staging_never_deletes_a_present_torrent() {
-        let store = mem_store();
+        let store = mem_store().await;
         let hold = put_movie_copy(&store, 27205, "tt1", "hold").await;
         let present = Torrent {
             id: "tnew".into(),
@@ -15402,7 +15412,7 @@ mod tests {
 
     #[tokio::test]
     async fn consolidation_never_stages_a_pack_already_in_the_account() {
-        let store = mem_store();
+        let store = mem_store().await;
         seed_two_scattered_episodes(&store).await;
         let mut torrents = show_listing();
         torrents.push(Torrent {
@@ -15550,7 +15560,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_movie_swap_survives_a_404_on_the_staged_lookup() {
-        let store = mem_store();
+        let store = mem_store().await;
         let old = put_movie_copy(&store, 27205, "tt1", "hold").await;
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider = remux_staging_provider(vec![old], deleted.clone());
@@ -15597,7 +15607,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn consolidation_survives_a_404_on_the_staged_lookup() {
-        let store = mem_store();
+        let store = mem_store().await;
         seed_two_scattered_episodes(&store).await;
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
             torrents: show_listing(),
@@ -15650,7 +15660,7 @@ mod tests {
     /// does not read as one the service fetched.
     #[tokio::test]
     async fn upgrading_a_mirror_episode_in_a_mixed_show_keeps_it_a_mirror_record() {
-        let store = mem_store();
+        let store = mem_store().await;
         let h = show_harness_singleton_720_ep_in(store.clone(), false).await;
         make_mirror(&store, "e720").await;
         store
@@ -15693,7 +15703,7 @@ mod tests {
     #[tokio::test]
     async fn correcting_a_mirror_pack_records_the_replacement_as_a_mirror_record() {
         for mirror_pack in [true, false] {
-            let store = mem_store();
+            let store = mem_store().await;
             let mut h = show_harness_pack_2160_in(
                 store.clone(),
                 false,
@@ -15778,7 +15788,7 @@ mod tests {
     #[tokio::test]
     async fn consolidating_mirror_singles_records_the_pack_as_a_mirror_record() {
         for (e1_mirror, want_empty) in [(true, true), (false, false)] {
-            let store = mem_store();
+            let store = mem_store().await;
             seed_two_scattered_episodes(&store).await;
             if e1_mirror {
                 make_mirror(&store, "e1").await;
@@ -15830,7 +15840,7 @@ mod tests {
     /// the download. It is left alone.
     #[tokio::test]
     async fn a_pending_singleton_is_never_replaced() {
-        let store = mem_store();
+        let store = mem_store().await;
         store
             .put_owned("a1".into(), ep_record(1, 1, q1080_web()))
             .await
@@ -15900,7 +15910,7 @@ mod tests {
     /// counted as scatter nor pruned by a consolidation.
     #[tokio::test]
     async fn a_season_with_a_pending_record_is_not_consolidated() {
-        let store = mem_store();
+        let store = mem_store().await;
         seed_two_scattered_episodes(&store).await;
         let mut e2 = store.get_owned("e2".into()).await.unwrap();
         e2.status = OwnedStatus::Pending;
@@ -15943,7 +15953,7 @@ mod tests {
     /// staged as a consolidation pack (it could only be added, polled and deleted again).
     #[tokio::test]
     async fn consolidation_never_stages_a_single_episode_stream() {
-        let store = mem_store();
+        let store = mem_store().await;
         seed_two_scattered_episodes(&store).await;
         let single = RawCandidate {
             name: "Torrentio\n1080p".into(),
@@ -16099,7 +16109,7 @@ mod tests {
     /// later visits: its files never change, and the season's aired set only grows.
     #[tokio::test]
     async fn a_partial_pack_is_staged_at_most_once() {
-        let store = mem_store();
+        let store = mem_store().await;
         seed_two_scattered_episodes(&store).await;
         let added = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -16146,7 +16156,7 @@ mod tests {
     /// and stages nothing.
     #[tokio::test]
     async fn consolidation_with_an_empty_aired_set_defers() {
-        let store = mem_store();
+        let store = mem_store().await;
         seed_two_scattered_episodes(&store).await;
         let added = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -16219,7 +16229,7 @@ mod tests {
     /// its copy).
     #[tokio::test]
     async fn consolidation_after_an_episode_swap_sees_the_upgraded_episode() {
-        let store = mem_store();
+        let store = mem_store().await;
         let mut q720 = q720_web();
         q720.score = 0;
         store
@@ -16340,7 +16350,7 @@ mod tests {
     async fn fold_after_adoption_app(
         upgrade_e2: bool,
     ) -> (AppState, Store, Arc<std::sync::Mutex<Vec<String>>>) {
-        let store = mem_store();
+        let store = mem_store().await;
         let mut q720 = q720_web();
         q720.score = 0;
         let e2_q = if upgrade_e2 {
@@ -16524,7 +16534,7 @@ mod tests {
     #[tokio::test]
     async fn the_upgrade_pass_leaves_a_title_whose_copies_left_the_account() {
         for listed in [false, true] {
-            let store = mem_store();
+            let store = mem_store().await;
             store
                 .put_owned(
                     "hold".into(),
@@ -16587,7 +16597,7 @@ mod tests {
     /// the best release on offer. Its record is left for the reaper and the reconciler.
     #[tokio::test]
     async fn the_upgrade_pass_never_adds_back_a_copy_that_left_the_account() {
-        let store = mem_store();
+        let store = mem_store().await;
         // `hgone` (a REMUX) was deleted from the account; `hold` (WEB) is still there.
         for (hash, q) in [
             ("hold", q1080_web()),
@@ -16646,7 +16656,7 @@ mod tests {
         );
 
         // A better release that was never owned upgrades the present copy and prunes only it.
-        let store = mem_store();
+        let store = mem_store().await;
         for (hash, q) in [("hold", q1080_web()), ("hgone", q1080_web())] {
             store
                 .put_owned(
@@ -16716,7 +16726,7 @@ mod tests {
     #[tokio::test]
     async fn the_upgrade_pass_does_nothing_on_a_suspect_or_failed_listing() {
         for fail in [false, true] {
-            let store = mem_store();
+            let store = mem_store().await;
             store
                 .put_owned(
                     "hold".into(),
@@ -16824,7 +16834,7 @@ mod tests {
     /// slot and the gone copy's record are left as they were, and the title counts as visited.
     #[tokio::test]
     async fn a_movie_copy_deleted_during_the_pass_is_not_upgraded_back() {
-        let store = mem_store();
+        let store = mem_store().await;
         put_movie_copy(&store, 27205, "tt1", "hold").await;
         let (mut app, added, deleted) = unknown_movie_app(&store, vec![remux_candidate()]);
         app.provider = DeletedDuringPass::wrap(app.provider.clone(), &["hold"]);
@@ -16934,7 +16944,7 @@ mod tests {
     #[tokio::test]
     async fn consolidation_leaves_a_season_whose_copies_left_the_account_during_staging() {
         for gone in [&["e1", "e2"][..], &["e1"][..]] {
-            let store = mem_store();
+            let store = mem_store().await;
             seed_two_scattered_episodes(&store).await;
             let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
             let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -17004,7 +17014,7 @@ mod tests {
 
     #[tokio::test]
     async fn rank_changes_skips_a_candidate_owned_under_another_title() {
-        let store = mem_store();
+        let store = mem_store().await;
         own_under_another_title(&store, "hnew").await;
         let (app, ..) = unknown_movie_app(&store, vec![]);
         let ranked = rank_changes(
@@ -17035,7 +17045,7 @@ mod tests {
 
     #[tokio::test]
     async fn consolidation_never_stages_a_pack_owned_under_another_title() {
-        let store = mem_store();
+        let store = mem_store().await;
         seed_two_scattered_episodes(&store).await;
         let other = own_under_another_title(&store, "hpack").await;
         let added = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -17100,6 +17110,26 @@ mod tests {
     }
 
     /// An app over `store` whose account lists `listed`, scraping nothing, with `budget`.
+    /// Until first-start setup is finished the pass does nothing at all: not even the provider
+    /// listing is fetched. Once it is finished, the same app's pass lists the provider.
+    #[tokio::test]
+    async fn the_upgrade_pass_does_nothing_before_setup_is_finished() {
+        let store = Store::in_memory();
+        let listings = Arc::new(AtomicUsize::new(0));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            get_torrents_calls: listings.clone(),
+            ..Default::default()
+        });
+        let app = app_with(Arc::new(MockScraper::default()), provider, store.clone());
+
+        run_upgrade_once(&app).await;
+        assert_eq!(listings.load(Ordering::SeqCst), 0);
+
+        crate::tasks::test_support::finish_setup(&store).await;
+        run_upgrade_once(&app).await;
+        assert_eq!(listings.load(Ordering::SeqCst), 1);
+    }
+
     fn budget_app(store: &Store, listed: &[&str], budget: u32) -> AppState {
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
             torrents: listing_of(listed),
@@ -17118,7 +17148,7 @@ mod tests {
     /// (and holds a copy of unknown quality).
     #[tokio::test]
     async fn a_title_with_no_copy_left_takes_no_budget_slot() {
-        let store = mem_store();
+        let store = mem_store().await;
         let unknown = QualitySummary {
             resolution: 0,
             ..q1080_web()
@@ -17150,7 +17180,7 @@ mod tests {
     /// is of unknown quality, not to a title whose only unknown copy is gone.
     #[tokio::test]
     async fn an_absent_copy_does_not_lift_a_title_into_the_attention_share() {
-        let store = mem_store();
+        let store = mem_store().await;
         let unknown = QualitySummary {
             resolution: 0,
             ..q1080_web()

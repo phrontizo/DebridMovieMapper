@@ -1,14 +1,16 @@
 //! Background-job scheduler: cooperating jobs over a shared [`AppState`].
 //!
 //! - **Scan task** = `run_scan_loop`, supervised (restarted after a panic), running
-//!   `tasks::scan_tick` every `SCAN_INTERVAL_SECS`; see `scan_tick` for its steps. Two of them run
-//!   on every trusted listing whatever the operator flags say, and can delete torrents: the
-//!   staging sweep (`upgrade::sweep_staging_intents`) and the same-hash duplicate deletion
-//!   (`tasks::dedup_torrents_by_hash`, idle-gated). `observe` deletes rejected acquisitions and
-//!   dead torrents, and `dedup_owned` deletes redundant copies only with `DEDUP_REMOVE_DUPLICATES`.
-//! - **Reconcile task** = `reconcile_wanted`: fetches listed movies and removes every copy of a
-//!   title nobody has listed for `REMOVAL_DELAY_SECS`. Cadence: `WATCHLIST_SYNC_INTERVAL_SECS`,
-//!   or at once on a nudge (`AppState::reconcile_nudge`, [`periodic_or_nudged`]).
+//!   `tasks::scan_tick` every `SCAN_INTERVAL_SECS`; see `scan_tick` for its steps. The staging
+//!   sweep (`upgrade::sweep_staging_intents`) runs on every trusted listing whatever the operator
+//!   flags say, and can delete torrents. Once first-start setup is finished, so does the same-hash
+//!   duplicate deletion (`tasks::dedup_torrents_by_hash`, idle-gated). `observe` deletes rejected
+//!   acquisitions and, once setup is finished, dead torrents, and `dedup_owned` deletes redundant
+//!   copies only with `DEDUP_REMOVE_DUPLICATES` and setup finished.
+//! - **Reconcile task** = [`reconcile_job`]: applies the list rules (`watchlist::maintain_lists`),
+//!   then `reconcile_wanted` fetches listed movies and removes every copy of a title nobody has
+//!   listed for `REMOVAL_DELAY_SECS`. Cadence: `WATCHLIST_SYNC_INTERVAL_SECS`, or at once on a
+//!   nudge (`AppState::reconcile_nudge`, [`periodic_or_nudged`]).
 //! - **Episode monitor task** = `monitor_episodes`: fetches the episodes of listed shows.
 //!   Cadence: `EPISODE_CHECK_INTERVAL_SECS`, or at once on the same nudge.
 //! - **Upgrade task** (SP3) = `run_upgrade_once` (daily quality-upgrade + full-season consolidation).
@@ -16,16 +18,21 @@
 //!   `UPGRADE_INTERVAL_SECS`; the first pass waits out the read-activity start-up grace
 //!   ([`upgrade_first_run_delay`]), during which it could do nothing.
 //!
-//! - **Jellyfin watch sync task** = `jellyfin_sync::sync_all`. Spawned ONLY when a Jellyfin client is
-//!   configured. Cadence: `JELLYFIN_SYNC_INTERVAL_SECS`.
+//! - **Jellyfin watch sync task** = `jellyfin_sync::sync_and_maintain_lists`: `sync_all`, then the
+//!   list rules. Spawned ONLY when a Jellyfin client is configured. Cadence:
+//!   `JELLYFIN_SYNC_INTERVAL_SECS`.
 //!
 //! The scan, reconcile and episode monitor tasks always run; the upgrade task runs unless
-//! `UPGRADE_INTERVAL_SECS=0`, and the Jellyfin task when a Jellyfin client is configured.
+//! `UPGRADE_INTERVAL_SECS=0`, and the Jellyfin task when a Jellyfin client is configured. Until
+//! first-start setup is finished, the list rules, the reconcile, the episode monitor and the
+//! upgrade pass return at once, and the scan loop fetches and removes nothing (see
+//! `tasks::scan_tick`).
 
 use crate::app_state::AppState;
-use crate::jellyfin_sync::sync_all;
+use crate::jellyfin_sync::sync_and_maintain_lists;
 use crate::tasks::{monitor_episodes, reconcile_wanted, run_scan_loop, ReconcileRun};
 use crate::upgrade::run_upgrade_once;
+use crate::watchlist::maintain_lists;
 use std::time::Duration;
 use tokio::sync::watch;
 use tracing::info;
@@ -192,6 +199,30 @@ pub(crate) fn upgrade_first_run_delay(app: &AppState) -> Duration {
         .startup_grace_remaining(Duration::from_secs(app.config.upgrade.idle_secs))
 }
 
+/// One run of the reconcile job at `now`: the list rules ([`maintain_lists`]) first, so a title a
+/// user has started or finished is on or off their list before `reconcile_wanted` decides what to
+/// fetch and remove. A failed list write is logged and the reconcile runs all the same. Both do
+/// nothing until first-start setup is finished.
+pub(crate) async fn reconcile_job(app: &AppState, now: u64) {
+    if let Err(e) = maintain_lists(&app.store, now).await {
+        tracing::warn!("Watchlist maintenance before the reconcile failed: {e}");
+    }
+    reconcile_wanted(
+        app.engine.as_ref(),
+        &app.provider,
+        &app.tmdb_client,
+        &app.store,
+        &app.read_activity,
+        Duration::from_secs(app.config.upgrade.idle_secs),
+        ReconcileRun {
+            now,
+            removal_delay_secs: app.config.watchlist.removal_delay_secs,
+            fetch_budget: app.config.watchlist.fetch_budget_per_run,
+        },
+    )
+    .await;
+}
+
 /// Backoff before restarting a panicked scan loop — long enough to avoid a tight respawn storm on a
 /// deterministic panic, short enough that the library refreshes again promptly.
 const SCAN_RESTART_BACKOFF: Duration = Duration::from_secs(5);
@@ -272,22 +303,7 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
         shutdown.clone(),
         move || {
             let app = reconcile_app.clone();
-            async move {
-                reconcile_wanted(
-                    app.engine.as_ref(),
-                    &app.provider,
-                    &app.tmdb_client,
-                    &app.store,
-                    &app.read_activity,
-                    Duration::from_secs(app.config.upgrade.idle_secs),
-                    ReconcileRun {
-                        now: crate::now_unix_secs(),
-                        removal_delay_secs: app.config.watchlist.removal_delay_secs,
-                        fetch_budget: app.config.watchlist.fetch_budget_per_run,
-                    },
-                )
-                .await;
-            }
+            async move { reconcile_job(&app, crate::now_unix_secs()).await }
         },
     )));
 
@@ -330,7 +346,8 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
                     let Some(jellyfin) = app.jellyfin_client.as_ref() else {
                         return;
                     };
-                    let outcome = sync_all(&app.store, jellyfin, crate::now_unix_secs()).await;
+                    let outcome =
+                        sync_and_maintain_lists(&app.store, jellyfin, crate::now_unix_secs()).await;
                     if outcome.failed > 0 {
                         tracing::warn!(
                             "Jellyfin watch sync: {} users synced, {} failed",
@@ -969,6 +986,127 @@ mod tests {
             .await
             .expect("shutdown while waiting ends the schedule at once")
             .unwrap();
+    }
+
+    /// The reconcile job applies the list rules before it reconciles. A leaving movie whose
+    /// removal delay has passed stays when a user has started watching it, because the run puts it
+    /// on their list first. With nobody watching it, the same run removes it.
+    #[tokio::test]
+    async fn the_reconcile_job_applies_the_list_rules_before_it_removes() {
+        use crate::provider::MockProvider;
+        use crate::rd_client::{Torrent, TorrentFile, TorrentInfo};
+        use crate::scraper::MediaKind;
+        use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Provenance};
+        use crate::vfs::{MediaMetadata, MediaType};
+        use crate::watch_state::{ItemWatch, WatchUpdate};
+        use crate::watchlist::EntryOrigin;
+        for started in [true, false] {
+            let mut app = make_test_app();
+            let store = app.store.clone();
+            crate::tasks::test_support::finish_setup(&store).await;
+            let meta = MediaMetadata {
+                title: "Film".into(),
+                year: None,
+                media_type: MediaType::Movie,
+                external_id: Some("tmdb:10".into()),
+            };
+            let request = AcquireRequest {
+                imdb_id: "tt0000010".into(),
+                tmdb_id: 10,
+                kind: MediaKind::Movie,
+                season: None,
+                episode: None,
+                original_language: None,
+                spoken_languages: None,
+                metadata: meta.clone(),
+            };
+            let copy = OwnedRecord {
+                request,
+                provenance: Provenance { entries: vec![] },
+                added_at: 1,
+                status: OwnedStatus::Verified,
+                provides: vec![],
+                quality: None,
+            };
+            store.put_owned("h1".into(), copy).await.unwrap();
+            store
+                .set_leaving_if_unlisted(vec![(MediaType::Movie, 10)], 0)
+                .await
+                .unwrap();
+            let info = TorrentInfo {
+                id: "t1".into(),
+                hash: "h1".into(),
+                files: vec![TorrentFile {
+                    id: 0,
+                    path: "Film.mkv".into(),
+                    bytes: 800_000_000,
+                    selected: 1,
+                }],
+                ..Default::default()
+            };
+            store
+                .put_matches(vec![("t1".into(), info, meta)])
+                .await
+                .unwrap();
+            store
+                .put_user(crate::users::UserRecord {
+                    id: "u1".into(),
+                    name: "u1".into(),
+                    role: crate::users::Role::User,
+                    password_hash: None,
+                    jellyfin_user_id: Some("jf1".into()),
+                    jellyfin_username: None,
+                    created_at: 1,
+                    tracking_since: Some(1),
+                })
+                .await
+                .unwrap();
+            if started {
+                let update = WatchUpdate {
+                    media_type: MediaType::Movie,
+                    tmdb_id: 10,
+                    item: ItemWatch {
+                        season: 0,
+                        episode: 0,
+                        played: false,
+                        position_secs: 600,
+                        last_played_at: Some(100),
+                    },
+                };
+                store.merge_watch("u1".into(), vec![update]).await.unwrap();
+            }
+            let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+            app.provider = Arc::new(MockProvider {
+                torrents: vec![Torrent {
+                    id: "t1".into(),
+                    hash: "h1".into(),
+                    status: "downloaded".into(),
+                    ..Default::default()
+                }],
+                deleted: deleted.clone(),
+                ..Default::default()
+            });
+
+            reconcile_job(&app, 10_000_000).await;
+
+            let entries: Vec<_> = store
+                .all_list_entries()
+                .await
+                .into_iter()
+                .map(|e| (e.user_id, e.tmdb_id, e.origin))
+                .collect();
+            if started {
+                assert!(deleted.lock().unwrap().is_empty());
+                assert!(store.get_owned("h1".into()).await.is_some());
+                assert_eq!(
+                    entries,
+                    vec![("u1".to_string(), 10, EntryOrigin::StartedWatching)]
+                );
+            } else {
+                assert_eq!(*deleted.lock().unwrap(), vec!["t1".to_string()]);
+                assert!(entries.is_empty());
+            }
+        }
     }
 
     /// A shutdown signalled MID-tick cancels the in-flight job promptly, rather than waiting for a

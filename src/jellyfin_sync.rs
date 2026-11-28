@@ -211,6 +211,22 @@ pub async fn sync_all(store: &Store, jellyfin: &JellyfinClient, now: u64) -> Syn
     outcome
 }
 
+/// The Jellyfin job: [`sync_all`], then the list rules over the stored watch state
+/// ([`crate::watchlist::maintain_lists`], which does nothing until first-start setup is finished).
+/// A user whose read failed keeps their previous state, so no list changes on the strength of a
+/// failed read. A failed list write is logged and the outcome of the sync is returned all the same.
+pub async fn sync_and_maintain_lists(
+    store: &Store,
+    jellyfin: &JellyfinClient,
+    now: u64,
+) -> SyncOutcome {
+    let outcome = sync_all(store, jellyfin, now).await;
+    if let Err(e) = crate::watchlist::maintain_lists(store, now).await {
+        warn!("Watchlist maintenance after the Jellyfin sync failed: {e}");
+    }
+    outcome
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,6 +639,78 @@ mod tests {
             }
         );
         assert_eq!(store.all_watch().await, before);
+    }
+
+    /// The Jellyfin job stores what it read and then applies the list rules: once setup is
+    /// finished, a library movie a linked user has started goes on their list. Before setup the
+    /// watch state is stored all the same, and no list changes.
+    #[tokio::test]
+    async fn a_sync_puts_a_started_library_movie_on_the_users_list_once_setup_is_finished() {
+        use crate::scraper::MediaKind;
+        use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Provenance};
+        use crate::vfs::MediaMetadata;
+        use crate::watchlist::EntryOrigin;
+        for setup in [false, true] {
+            let store = Store::in_memory();
+            if setup {
+                crate::tasks::test_support::finish_setup(&store).await;
+            }
+            let mut linked = user("u1", Some("jf1"));
+            linked.tracking_since = Some(1);
+            store.put_user(linked).await.unwrap();
+            let request = AcquireRequest {
+                imdb_id: String::new(),
+                tmdb_id: 45745,
+                kind: MediaKind::Movie,
+                season: None,
+                episode: None,
+                original_language: None,
+                spoken_languages: None,
+                metadata: MediaMetadata {
+                    title: "Sintel".into(),
+                    year: None,
+                    media_type: MediaType::Movie,
+                    external_id: Some("tmdb:45745".into()),
+                },
+            };
+            let copy = OwnedRecord {
+                request,
+                provenance: Provenance { entries: vec![] },
+                added_at: 1,
+                status: OwnedStatus::Verified,
+                provides: vec![],
+                quality: None,
+            };
+            store.put_owned("h1".into(), copy).await.unwrap();
+            // Ten minutes into the film, not played to the end.
+            let server = jellyfin_with(vec![movie_json(45745, false, 6_000_000_000)], false).await;
+
+            let outcome = sync_and_maintain_lists(&store, &client(&server), 2000).await;
+
+            assert_eq!(
+                outcome,
+                SyncOutcome {
+                    synced: 1,
+                    failed: 0
+                }
+            );
+            assert!(store
+                .get_watch("u1".into(), MediaType::Movie, 45745)
+                .await
+                .is_some());
+            let entries: Vec<_> = store
+                .all_list_entries()
+                .await
+                .into_iter()
+                .map(|e| (e.user_id, e.tmdb_id, e.origin))
+                .collect();
+            let expected = if setup {
+                vec![("u1".to_string(), 45745, EntryOrigin::StartedWatching)]
+            } else {
+                vec![]
+            };
+            assert_eq!(entries, expected, "{setup}");
+        }
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@
 
 Daily quality-upgrade/downgrade + full-season consolidation engine (SP3).
 `run_upgrade_once` visits every owned title each pass, except a title with `Manual` provenance (never auto-managed, M-1, its mirror and engine copies included) and a title whose representative owned record (its lexicographically-first hash) is not yet `Verified`; that title waits, all its copies included, until the record settles.
+Until first-start setup is finished (`Store::setup_finished_at`), `run_upgrade_once` returns at once, before the quality backfill and before it lists the provider, because a swap deletes the copies it replaces.
 It takes one provider listing per pass, before it builds the queue, and does nothing on a failed or suspect one (`tasks::listing_is_suspect`).
 Only owned copies in that listing, or `Pending` ones, count as a title's.
 A title with none is stamped (no scrape or TMDB call) and left out of the queue, so it takes no `UPGRADE_BUDGET_PER_TICK` slot and isn't counted in the `visiting N of M` log line.
