@@ -23,9 +23,11 @@ pub enum AppError {
     #[error("Upstream API rate limit exceeded")]
     RateLimited,
 
-    /// An upstream API answered successfully but incoherently (e.g. a Trakt list read whose
-    /// pagination headers changed between pages, or a page body that is not a JSON array). Surfaced
-    /// as an error so a caller never acts on a silently truncated/partial read.
+    /// An upstream API gave an answer the caller can't use: a status it doesn't expect (a Jellyfin
+    /// read or sign-in, a Trakt device-token poll's 5xx), or a successful answer that is incoherent
+    /// (e.g. a Trakt list read whose pagination headers changed between pages, or a page body that
+    /// is not a JSON array). Surfaced as an error so a caller never acts on a silently
+    /// truncated/partial read.
     #[error("Unexpected upstream response: {0}")]
     Upstream(String),
 }

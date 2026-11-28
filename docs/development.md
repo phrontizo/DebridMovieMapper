@@ -45,6 +45,9 @@ cargo test --lib -- --ignored
 # (INTEGRATION_TEST_LIMIT, read only by integration_test, caps the torrents identified per account)
 INTEGRATION_TEST_LIMIT=10 cargo test --test integration_test -- --ignored
 
+# Read-only live test of the Jellyfin reads (JELLYFIN_URL and JELLYFIN_API_KEY; not part of the gate)
+cargo test --test jellyfin_live_test -- --ignored --show-output
+
 # Acquisition is triggered by Trakt sync + the reconciler (the temporary --acquire CLI was
 # removed in SP2). Configure TRAKT_CLIENT_ID/TRAKT_CLIENT_SECRET and enrol accounts at
 # /trakt/accounts to drive acquisition. Without Trakt nothing is acquired from watchlists or watch
@@ -163,6 +166,13 @@ Do not commit if any test fails.
 
 **Additional integration test files** (all `#[ignore]`, require API tokens): `test_all_rd_torrents.rs`, `test_short_titles.rs`, `test_media_generation.rs`, `video_player_simulation.rs`, `trakt_smoke_test.rs`, `sp1_live_test.rs` (live Torrentio scraper smoke, incl. `scraper_live_through_http_proxy` which validates `SCRAPER_PROXY_URL` against a real proxy — negative control + positive case, the latter skipped when the proxy isn't routable).
 These are supplementary and not part of the pre-commit gate.
+`jellyfin_live_test.rs` checks `JellyfinClient`'s reads against the Jellyfin server in `JELLYFIN_URL`, with the key in `JELLYFIN_API_KEY`, and skips when either is unset or blank.
+It is read-only: it sends only `GET /Users` and `GET /Items` and never signs in, so `authenticate` is covered by the loopback tests alone.
+It lists the users and reads the first user's movies and episodes.
+It checks that it read as many items as the server's `TotalRecordCount`, none of them twice, and that `user_item` agrees with the listing for one movie and one episode.
+The server may be someone's home server, so the test prints counts only: users, and per kind how many items carry a TMDB id, a path, a path under `JELLYFIN_RCLONE_MOUNT_PATH`, a played mark, a resume position and a last-played time.
+It never prints a name, a title, an id, a path, a date or the server's address, and its failure messages leave out the URL a request error would carry.
+It is not part of the pre-commit gate.
 `cargo test --lib -- --ignored` runs the 10 live-TMDB identification regression tests in `src/identification.rs` (short-title disambiguation, collection-prefix stripping; the absolute-episode pack check is the offline `a_dash_coded_season_pack_is_identified_by_its_show_name`).
 They are read-only and need only `TMDB_API_KEY` (they panic without it rather than skip); run them when changing `identification.rs`.
 They load `.env` through `crate::config::load_dotenv()`, so a `.env` it can't load fails them.

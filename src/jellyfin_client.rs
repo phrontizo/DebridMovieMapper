@@ -1,7 +1,12 @@
+use crate::error::AppError;
 use crate::vfs::{UpdateType, VfsChange};
-use reqwest::header::HeaderValue;
+use reqwest::header::{HeaderValue, AUTHORIZATION};
+use reqwest::StatusCode;
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use std::collections::HashMap;
 use std::time::Duration;
-use tracing::info;
+use tracing::{debug, info, warn};
 
 // Total number of send attempts (the loop is `0..MAX_SEND_ATTEMPTS`), NOT 1 + N retries — i.e. 10
 // sends, matching the "attempt N/10" log text.
@@ -292,10 +297,462 @@ impl JellyfinClient {
     }
 }
 
+/// A Jellyfin account, as `GET /Users` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JellyfinUser {
+    pub id: String,
+    pub name: String,
+}
+
+/// The kinds of item whose watch state the service reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JellyfinKind {
+    Movie,
+    Episode,
+}
+
+/// A movie or an episode on the Jellyfin server, with one user's watch state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JellyfinItem {
+    /// Jellyfin's item id.
+    pub id: String,
+    pub kind: JellyfinKind,
+    /// The file's path as Jellyfin sees it.
+    pub path: Option<String>,
+    /// A movie's own TMDB id; for an episode, its series' TMDB id.
+    pub tmdb_id: Option<u64>,
+    /// An episode's season number (`ParentIndexNumber`). None for a movie.
+    pub season: Option<u32>,
+    /// An episode's number in its season (`IndexNumber`). None for a movie.
+    pub episode: Option<u32>,
+    pub played: bool,
+    /// The resume position in whole seconds (`PlaybackPositionTicks` / 10,000,000).
+    pub position_secs: u64,
+    /// `LastPlayedDate` as unix seconds.
+    pub last_played_at: Option<u64>,
+}
+
+/// How many times a read or a sign-in is retried after a transport failure, a 429 or a 5xx, so it
+/// is sent at most four times.
+const READ_RETRIES: u32 = 3;
+/// The pause before each of those retries.
+const READ_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Items asked for per page of an `/Items` listing.
+const PAGE_LIMIT: usize = 1000;
+/// Jellyfin counts a playback position in ticks of 100 ns.
+const TICKS_PER_SEC: i64 = 10_000_000;
+/// The `Authorization` value a sign-in sends. Jellyfin opens a session for the user it signs in,
+/// and it needs a client, a device, a device id and a version for that. The API key is not sent,
+/// since a sign-in does not need it.
+const SIGN_IN_AUTHORIZATION: &str = concat!(
+    "MediaBrowser Client=\"DebridMovieMapper\", Device=\"DebridMovieMapper\", ",
+    "DeviceId=\"debridmoviemapper\", Version=\"",
+    env!("CARGO_PKG_VERSION"),
+    "\""
+);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct WireUser {
+    id: String,
+    name: String,
+}
+
+/// One page of an `/Items` listing.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct WirePage<T> {
+    items: Vec<T>,
+    total_record_count: usize,
+}
+
+#[derive(Deserialize)]
+struct WireProviderIds {
+    #[serde(rename = "Tmdb")]
+    tmdb: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct WireItem {
+    id: String,
+    #[serde(rename = "Type")]
+    kind: String,
+    path: Option<String>,
+    provider_ids: Option<WireProviderIds>,
+    series_id: Option<String>,
+    parent_index_number: Option<i64>,
+    index_number: Option<i64>,
+    user_data: Option<WireUserData>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase")]
+struct WireUserData {
+    #[serde(default)]
+    played: bool,
+    #[serde(default)]
+    playback_position_ticks: i64,
+    last_played_date: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct WireSeries {
+    id: String,
+    provider_ids: Option<WireProviderIds>,
+}
+
+/// The answer to `POST /Users/AuthenticateByName`, of which only the user's id is read. The
+/// access token beside it is never parsed, so no error message can quote it.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct WireSignIn {
+    user: WireSignedInUser,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct WireSignedInUser {
+    id: String,
+}
+
+/// A TMDB id from an item's provider ids, which Jellyfin sends as a string.
+fn tmdb_id_of(ids: Option<&WireProviderIds>) -> Option<u64> {
+    ids?.tmdb
+        .as_deref()?
+        .trim()
+        .parse()
+        .ok()
+        .filter(|&id| id > 0)
+}
+
+/// Each series' TMDB id, by series id. A series without one is left out.
+fn series_tmdb_ids(series: Vec<WireSeries>) -> HashMap<String, u64> {
+    series
+        .into_iter()
+        .filter_map(|s| Some((s.id, tmdb_id_of(s.provider_ids.as_ref())?)))
+        .collect()
+}
+
+/// A `LastPlayedDate` (RFC 3339; Jellyfin sends UTC with up to 7 fractional digits) as unix
+/// seconds, without the fraction. None for text that is no date, and for a date before 1970,
+/// which includes Jellyfin's empty date (.NET's `DateTime.MinValue`).
+fn unix_secs(date: &str) -> Option<u64> {
+    let time = chrono::DateTime::parse_from_rfc3339(date).ok()?;
+    u64::try_from(time.timestamp()).ok()
+}
+
+/// Whether two item ids name the same item. Jellyfin writes an id as 32 hex digits, and a GUID
+/// from elsewhere can carry dashes or capitals.
+fn same_id(a: &str, b: &str) -> bool {
+    fn digits(id: &str) -> impl Iterator<Item = char> + '_ {
+        id.chars()
+            .filter(|c| *c != '-')
+            .map(|c| c.to_ascii_lowercase())
+    }
+    digits(a).eq(digits(b))
+}
+
+/// What kind of item `wire` is, or None for anything other than a movie or an episode.
+fn kind_of(wire: &WireItem) -> Option<JellyfinKind> {
+    match wire.kind.as_str() {
+        "Movie" => Some(JellyfinKind::Movie),
+        "Episode" => Some(JellyfinKind::Episode),
+        _ => None,
+    }
+}
+
+/// The item `wire` describes, or None for anything other than a movie or an episode.
+/// `series_tmdb` maps a series id to that series' TMDB id.
+fn item_from_wire(wire: WireItem, series_tmdb: &HashMap<String, u64>) -> Option<JellyfinItem> {
+    let kind = kind_of(&wire)?;
+    let number = |n: Option<i64>| n.and_then(|n| u32::try_from(n).ok());
+    let (tmdb_id, season, episode) = match kind {
+        JellyfinKind::Movie => (tmdb_id_of(wire.provider_ids.as_ref()), None, None),
+        // An episode's own Tmdb provider id names the episode in TMDB, not the show.
+        JellyfinKind::Episode => (
+            wire.series_id
+                .as_ref()
+                .and_then(|id| series_tmdb.get(id).copied()),
+            number(wire.parent_index_number),
+            number(wire.index_number),
+        ),
+    };
+    let user_data = wire.user_data.unwrap_or_default();
+    let last_played_at = user_data.last_played_date.as_deref().and_then(|date| {
+        let secs = unix_secs(date);
+        if secs.is_none() {
+            debug!(
+                "Jellyfin item {} has a LastPlayedDate that is not a time after 1970: {date:?}",
+                wire.id
+            );
+        }
+        secs
+    });
+    Some(JellyfinItem {
+        id: wire.id,
+        kind,
+        path: wire.path,
+        tmdb_id,
+        season,
+        episode,
+        played: user_data.played,
+        position_secs: u64::try_from(user_data.playback_position_ticks / TICKS_PER_SEC)
+            .unwrap_or(0),
+        last_played_at,
+    })
+}
+
+/// Whether a retry can help with an answer of `status`: a 429 or any 5xx.
+fn retryable(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+/// Why one send of a read or a sign-in failed in a way a retry can help.
+enum Transient {
+    Status(StatusCode),
+    Transport(reqwest::Error),
+}
+
+impl JellyfinClient {
+    /// `JELLYFIN_RCLONE_MOUNT_PATH`, without a trailing slash: where Jellyfin sees this service's
+    /// library.
+    pub fn mount_path(&self) -> &str {
+        &self.mount_path
+    }
+
+    /// Send the request `build` makes and read the whole answer. A transport failure (one while
+    /// the body is read included), a 429 and a 5xx are retried [`READ_RETRIES`] times,
+    /// [`READ_RETRY_DELAY`] apart; any other answer is returned with its status for the caller
+    /// to judge. `what` names the request in logs and errors, and nothing else about the request
+    /// is logged, so a sign-in's password never is. Errors carry no URL.
+    async fn exchange(
+        &self,
+        what: &str,
+        build: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<(StatusCode, bytes::Bytes), AppError> {
+        let mut retries = 0;
+        loop {
+            let failure = match build().send().await {
+                Ok(resp) if retryable(resp.status()) => Transient::Status(resp.status()),
+                Ok(resp) => {
+                    let status = resp.status();
+                    match resp.bytes().await {
+                        Ok(body) => return Ok((status, body)),
+                        Err(e) => Transient::Transport(e.without_url()),
+                    }
+                }
+                // A request that cannot be built will not build on a retry either.
+                Err(e) if e.is_builder() => return Err(AppError::Http(e.without_url())),
+                Err(e) => Transient::Transport(e.without_url()),
+            };
+            if retries == READ_RETRIES {
+                return Err(match failure {
+                    Transient::Status(status) => {
+                        AppError::Upstream(format!("Jellyfin {what}: status {status}"))
+                    }
+                    Transient::Transport(e) => AppError::Http(e),
+                });
+            }
+            retries += 1;
+            let why = match &failure {
+                Transient::Status(status) => format!("status {status}"),
+                Transient::Transport(e) => error_chain(e),
+            };
+            warn!(
+                "Jellyfin {what} failed ({why}); retry {retries}/{READ_RETRIES} in {}s",
+                READ_RETRY_DELAY.as_secs()
+            );
+            tokio::time::sleep(READ_RETRY_DELAY).await;
+        }
+    }
+
+    /// GET `path` with `query` and the API key, and parse a 2xx answer as `T`.
+    async fn get_json<T: DeserializeOwned>(
+        &self,
+        what: &str,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<T, AppError> {
+        let url = format!("{}{path}", self.url);
+        let (status, body) = self
+            .exchange(what, || {
+                self.http
+                    .get(&url)
+                    .header(AUTHORIZATION, self.auth_header.clone())
+                    .query(query)
+            })
+            .await?;
+        if !status.is_success() {
+            return Err(AppError::Upstream(format!(
+                "Jellyfin {what}: status {status}"
+            )));
+        }
+        serde_json::from_slice(&body)
+            .map_err(|e| AppError::Upstream(format!("Jellyfin {what}: unreadable answer ({e})")))
+    }
+
+    /// Every item of the `/Items` listing `query` selects, [`PAGE_LIMIT`] at a time, until the
+    /// items read reach the listing's `TotalRecordCount` or a page comes back empty. A page that
+    /// fails fails the whole listing.
+    async fn listing<T: DeserializeOwned>(
+        &self,
+        what: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Vec<T>, AppError> {
+        let limit = PAGE_LIMIT.to_string();
+        let mut items = Vec::new();
+        loop {
+            let start = items.len().to_string();
+            let mut page_query = query.to_vec();
+            page_query.extend([("startIndex", start.as_str()), ("limit", limit.as_str())]);
+            let page: WirePage<T> = self
+                .get_json(&format!("{what} from {start}"), "/Items", &page_query)
+                .await?;
+            let read = page.items.len();
+            items.extend(page.items);
+            if read == 0 || items.len() >= page.total_record_count {
+                return Ok(items);
+            }
+        }
+    }
+
+    /// The TMDB id of every series on the server, by series id. The listing names no user, so it
+    /// covers every series a user's items can belong to.
+    async fn all_series_tmdb_ids(&self) -> Result<HashMap<String, u64>, AppError> {
+        let series: Vec<WireSeries> = self
+            .listing(
+                "series listing",
+                &[
+                    ("recursive", "true"),
+                    ("includeItemTypes", "Series"),
+                    ("fields", "ProviderIds"),
+                    ("enableImages", "false"),
+                ],
+            )
+            .await?;
+        Ok(series_tmdb_ids(series))
+    }
+
+    /// Every account on the Jellyfin server.
+    pub async fn users(&self) -> Result<Vec<JellyfinUser>, AppError> {
+        let users: Vec<WireUser> = self.get_json("user list", "/Users", &[]).await?;
+        Ok(users
+            .into_iter()
+            .map(|u| JellyfinUser {
+                id: u.id,
+                name: u.name,
+            })
+            .collect())
+    }
+
+    /// Check a Jellyfin user name and password. `Ok(Some(user id))` when they are right,
+    /// `Ok(None)` when Jellyfin refuses them (401, or 403 for a disabled or locked account), and
+    /// `Err` when Jellyfin cannot be reached or gives any other answer.
+    pub async fn authenticate(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<Option<String>, AppError> {
+        let url = format!("{}/Users/AuthenticateByName", self.url);
+        let credentials = serde_json::json!({ "Username": username, "Pw": password });
+        let (status, body) = self
+            .exchange("sign-in", || {
+                self.http
+                    .post(&url)
+                    .header(
+                        AUTHORIZATION,
+                        HeaderValue::from_static(SIGN_IN_AUTHORIZATION),
+                    )
+                    .json(&credentials)
+            })
+            .await?;
+        match status {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Ok(None),
+            status if status.is_success() => {
+                let signed_in: WireSignIn = serde_json::from_slice(&body).map_err(|e| {
+                    AppError::Upstream(format!("Jellyfin sign-in: unreadable answer ({e})"))
+                })?;
+                Ok(Some(signed_in.user.id))
+            }
+            status => Err(AppError::Upstream(format!(
+                "Jellyfin sign-in: status {status}"
+            ))),
+        }
+    }
+
+    /// Every movie and episode the server holds, with `user_id`'s watch state. A failure on any
+    /// page of the item listing or the series listing fails the whole read.
+    pub async fn user_items(&self, user_id: &str) -> Result<Vec<JellyfinItem>, AppError> {
+        let items: Vec<WireItem> = self
+            .listing(
+                "item listing",
+                &[
+                    ("userId", user_id),
+                    ("recursive", "true"),
+                    ("includeItemTypes", "Movie,Episode"),
+                    ("fields", "ProviderIds,Path"),
+                    ("enableUserData", "true"),
+                    ("enableImages", "false"),
+                ],
+            )
+            .await?;
+        let series = self.all_series_tmdb_ids().await?;
+        Ok(items
+            .into_iter()
+            .filter_map(|item| item_from_wire(item, &series))
+            .collect())
+    }
+
+    /// One movie or episode with `user_id`'s watch state, or `Ok(None)` when Jellyfin holds no
+    /// movie or episode with that id.
+    pub async fn user_item(
+        &self,
+        user_id: &str,
+        item_id: &str,
+    ) -> Result<Option<JellyfinItem>, AppError> {
+        let page: WirePage<WireItem> = self
+            .get_json(
+                "item lookup",
+                "/Items",
+                &[
+                    ("userId", user_id),
+                    ("ids", item_id),
+                    ("fields", "ProviderIds,Path"),
+                    ("enableUserData", "true"),
+                    ("enableImages", "false"),
+                ],
+            )
+            .await?;
+        let Some(item) = page.items.into_iter().find(|i| same_id(&i.id, item_id)) else {
+            return Ok(None);
+        };
+        let mut series = HashMap::new();
+        if let (Some(JellyfinKind::Episode), Some(series_id)) =
+            (kind_of(&item), item.series_id.as_deref())
+        {
+            let page: WirePage<WireSeries> = self
+                .get_json(
+                    "series lookup",
+                    "/Items",
+                    &[
+                        ("ids", series_id),
+                        ("fields", "ProviderIds"),
+                        ("enableImages", "false"),
+                    ],
+                )
+                .await?;
+            series = series_tmdb_ids(page.items);
+        }
+        Ok(item_from_wire(item, &series))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_loopback::{serve, Loopback, Step};
+    use crate::test_loopback::{serve, serve_fn, Loopback, Reply, Step};
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
 
@@ -812,5 +1269,567 @@ mod tests {
             2,
             "a dropped connection then a 200 = two requests"
         );
+    }
+
+    // Reads: the user list, one user's items and the sign-in. The fixtures under
+    // `tests/fixtures/jellyfin/` keep the shape of real Jellyfin 10.11 answers, with invented ids,
+    // titles and paths, and only the fields the parser reads.
+
+    const ITEMS_PAGE: &str = include_str!("../tests/fixtures/jellyfin/items_page.json");
+    const SERIES: &str = include_str!("../tests/fixtures/jellyfin/series.json");
+    const SINTEL_ID: &str = "5e1f0c0a9b8d4c6e8f7a6b5c4d3e2f10";
+    const S01E02_ID: &str = "c3d2e1f0a9b84c7d8e6f5a4b3c2d1e0f";
+    const S01E03_ID: &str = "0f1e2d3c4b5a49687f6e5d4c3b2a1908";
+    const SERIES_ID: &str = "9a8b7c6d5e4f40312a1b0c9d8e7f6a5b";
+    const NO_ITEMS: &str = r#"{"Items":[],"TotalRecordCount":0}"#;
+    const ONE_USER: &str = r#"[{"Name":"alice","ServerId":"srv","Id":"jf1","HasPassword":true,"Policy":{"IsAdministrator":false}}]"#;
+
+    fn client_for(base: &str) -> JellyfinClient {
+        JellyfinClient::new(
+            base.to_string(),
+            "test-key".to_string(),
+            "/media".to_string(),
+        )
+        .unwrap()
+    }
+
+    /// The path of `request`'s request line, without its query.
+    fn request_path(request: &str) -> &str {
+        let target = request.split(' ').nth(1).unwrap_or_default();
+        target.split('?').next().unwrap_or_default()
+    }
+
+    /// The decoded value of the query parameter `name` in `request`'s request line.
+    fn query_param(request: &str, name: &str) -> Option<String> {
+        let target = request.split(' ').nth(1)?;
+        let (_, query) = target.split_once('?')?;
+        query.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == name).then(|| urlencoding::decode(value).unwrap().into_owned())
+        })
+    }
+
+    /// The `Authorization` header of a request head.
+    fn authorization_of(head: &str) -> Option<String> {
+        head.split("\r\n").skip(1).find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("authorization")
+                .then(|| value.trim().to_string())
+        })
+    }
+
+    /// The fixture page's items in `range`, as one page of the listing. Its TotalRecordCount stays 3.
+    fn fixture_page(range: std::ops::Range<usize>) -> String {
+        let mut page: serde_json::Value = serde_json::from_str(ITEMS_PAGE).unwrap();
+        let items = page["Items"].as_array().unwrap()[range].to_vec();
+        page["Items"] = serde_json::Value::Array(items);
+        page.to_string()
+    }
+
+    /// A fake Jellyfin that lists the fixture's three items in two pages (startIndex 0 gets two
+    /// and startIndex 2 the third) and the fixture's one series. The second page answers
+    /// `second_page_status`, with an empty body unless it is 200.
+    async fn listing_server(second_page_status: u16) -> Loopback {
+        serve_fn(move |req| {
+            if request_path(req) != "/Items" {
+                return Reply::json(404, "{}");
+            }
+            if query_param(req, "includeItemTypes").as_deref() == Some("Series") {
+                return Reply::json(200, SERIES);
+            }
+            match query_param(req, "startIndex").as_deref() {
+                Some("0") => Reply::json(200, fixture_page(0..2)),
+                Some("2") if second_page_status == 200 => Reply::json(200, fixture_page(2..3)),
+                Some("2") => Reply::json(second_page_status, ""),
+                _ => Reply::json(404, "{}"),
+            }
+        })
+        .await
+    }
+
+    fn sintel() -> JellyfinItem {
+        JellyfinItem {
+            id: SINTEL_ID.to_string(),
+            kind: JellyfinKind::Movie,
+            path: Some("/media/Movies/Sintel [tmdbid-45745]/Sintel.mkv".to_string()),
+            tmdb_id: Some(45745),
+            season: None,
+            episode: None,
+            played: true,
+            position_secs: 0,
+            last_played_at: Some(1_794_000_000),
+        }
+    }
+
+    fn s01e02() -> JellyfinItem {
+        JellyfinItem {
+            id: S01E02_ID.to_string(),
+            kind: JellyfinKind::Episode,
+            path: Some(
+                "/media/Shows/Game of Thrones [tmdbid-1399]/Season 01/Game of Thrones (2011) - S01E02.mkv"
+                    .to_string(),
+            ),
+            tmdb_id: Some(1399),
+            season: Some(1),
+            episode: Some(2),
+            played: false,
+            position_secs: 600,
+            last_played_at: Some(1_795_000_000),
+        }
+    }
+
+    fn s01e03() -> JellyfinItem {
+        JellyfinItem {
+            id: S01E03_ID.to_string(),
+            kind: JellyfinKind::Episode,
+            path: Some(
+                "/media/Shows/Game of Thrones [tmdbid-1399]/Season 01/Game of Thrones (2011) - S01E03.mkv"
+                    .to_string(),
+            ),
+            tmdb_id: Some(1399),
+            season: Some(1),
+            episode: Some(3),
+            played: false,
+            position_secs: 0,
+            last_played_at: None,
+        }
+    }
+
+    #[test]
+    fn mount_path_is_the_setting_without_a_trailing_slash() {
+        let client = JellyfinClient::new(
+            "http://jellyfin:8096".to_string(),
+            "k".to_string(),
+            "/media/".to_string(),
+        )
+        .unwrap();
+        assert_eq!(client.mount_path(), "/media");
+    }
+
+    #[tokio::test]
+    async fn users_lists_each_jellyfin_account_with_the_api_key() {
+        let server = serve_fn(|req| {
+            if req.starts_with("GET /Users ") {
+                Reply::json(
+                    200,
+                    r#"[{"Name":"alice","Id":"jf1","Policy":{}},{"Name":"bob","Id":"jf2","Policy":{}}]"#,
+                )
+            } else {
+                Reply::json(404, "{}")
+            }
+        })
+        .await;
+        let users = client_for(&server.base).users().await.unwrap();
+        assert_eq!(
+            users,
+            vec![
+                JellyfinUser {
+                    id: "jf1".to_string(),
+                    name: "alice".to_string()
+                },
+                JellyfinUser {
+                    id: "jf2".to_string(),
+                    name: "bob".to_string()
+                },
+            ]
+        );
+        assert_eq!(
+            authorization_of(&server.heads()[0]).as_deref(),
+            Some("MediaBrowser Token=\"test-key\"")
+        );
+    }
+
+    #[tokio::test]
+    async fn user_items_follows_every_page_and_maps_user_data() {
+        // serve_fn answers startIndex=0 with 2 items and TotalRecordCount 3, startIndex=2 with the
+        // third, and the Series listing with one series whose ProviderIds.Tmdb is "1399".
+        let server = listing_server(200).await;
+        let client = client_for(&server.base);
+        let items = client.user_items("u1").await.unwrap();
+        assert_eq!(items.len(), 3);
+        let ep = items
+            .iter()
+            .find(|i| i.kind == JellyfinKind::Episode)
+            .unwrap();
+        assert_eq!(
+            (ep.tmdb_id, ep.season, ep.episode),
+            (Some(1399), Some(1), Some(2))
+        );
+        assert_eq!(ep.position_secs, 600); // PlaybackPositionTicks 6_000_000_000
+        assert_eq!(ep.last_played_at, Some(1_795_000_000)); // from LastPlayedDate
+    }
+
+    #[tokio::test]
+    async fn user_items_reads_every_field_of_every_item_in_order() {
+        // The movie keeps its own TMDB id, both episodes take the series' id, and the unplayed
+        // episode with no LastPlayedDate has no time.
+        let server = listing_server(200).await;
+        let items = client_for(&server.base).user_items("u1").await.unwrap();
+        assert_eq!(items, vec![sintel(), s01e02(), s01e03()]);
+    }
+
+    #[tokio::test]
+    async fn user_items_asks_for_one_users_movies_and_episodes_a_page_at_a_time() {
+        let server = listing_server(200).await;
+        client_for(&server.base).user_items("u1").await.unwrap();
+        let heads = server.heads();
+        let pages: Vec<&String> = heads
+            .iter()
+            .filter(|h| query_param(h, "includeItemTypes").as_deref() == Some("Movie,Episode"))
+            .collect();
+        assert_eq!(pages.len(), 2, "{heads:#?}");
+        for (head, start) in pages.iter().zip(["0", "2"]) {
+            assert!(head.starts_with("GET /Items?"), "{head}");
+            for (name, value) in [
+                ("userId", "u1"),
+                ("recursive", "true"),
+                ("fields", "ProviderIds,Path"),
+                ("enableUserData", "true"),
+                ("enableImages", "false"),
+                ("limit", "1000"),
+                ("startIndex", start),
+            ] {
+                assert_eq!(
+                    query_param(head, name).as_deref(),
+                    Some(value),
+                    "{name} in {head}"
+                );
+            }
+            assert_eq!(
+                authorization_of(head).as_deref(),
+                Some("MediaBrowser Token=\"test-key\"")
+            );
+        }
+        // The series listing covers every series on the server, so it names no user.
+        let series: Vec<&String> = heads
+            .iter()
+            .filter(|h| query_param(h, "includeItemTypes").as_deref() == Some("Series"))
+            .collect();
+        assert_eq!(series.len(), 1, "{heads:#?}");
+        assert_eq!(
+            query_param(series[0], "fields").as_deref(),
+            Some("ProviderIds")
+        );
+        assert_eq!(query_param(series[0], "recursive").as_deref(), Some("true"));
+        assert_eq!(query_param(series[0], "userId"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn user_items_fails_as_a_whole_when_a_page_fails() {
+        // startIndex=0 answers 200, startIndex=2 answers 500.
+        let server = listing_server(500).await;
+        let client = client_for(&server.base);
+        assert!(client.user_items("u1").await.is_err());
+        let starts: Vec<String> = server
+            .heads()
+            .iter()
+            .filter_map(|h| query_param(h, "startIndex"))
+            .collect();
+        assert!(
+            starts.first().map(String::as_str) == Some("0") && starts.contains(&"2".to_string()),
+            "the first page was read and the second one failed: {starts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn user_item_reads_one_item_with_its_series_tmdb_id() {
+        let server = serve_fn(|req| match query_param(req, "ids").as_deref() {
+            Some(S01E02_ID) => Reply::json(200, fixture_page(1..2)),
+            Some(SINTEL_ID) => Reply::json(200, fixture_page(0..1)),
+            Some(SERIES_ID) => Reply::json(200, SERIES),
+            _ => Reply::json(200, NO_ITEMS),
+        })
+        .await;
+        let client = client_for(&server.base);
+        assert_eq!(
+            client.user_item("u1", S01E02_ID).await.unwrap(),
+            Some(s01e02())
+        );
+        assert_eq!(
+            client.user_item("u1", SINTEL_ID).await.unwrap(),
+            Some(sintel())
+        );
+        assert_eq!(
+            client
+                .user_item("u1", "00000000000000000000000000000000")
+                .await
+                .unwrap(),
+            None,
+            "an id Jellyfin does not hold reads as None"
+        );
+        let heads = server.heads();
+        let lookup = heads
+            .iter()
+            .find(|h| query_param(h, "ids").as_deref() == Some(S01E02_ID))
+            .unwrap();
+        assert!(lookup.starts_with("GET /Items?"), "{lookup}");
+        for (name, value) in [
+            ("userId", "u1"),
+            ("fields", "ProviderIds,Path"),
+            ("enableUserData", "true"),
+        ] {
+            assert_eq!(
+                query_param(lookup, name).as_deref(),
+                Some(value),
+                "{name} in {lookup}"
+            );
+        }
+        // Only the episode needs its series looked up.
+        let series_lookups = heads
+            .iter()
+            .filter(|h| query_param(h, "ids").as_deref() == Some(SERIES_ID))
+            .count();
+        assert_eq!(series_lookups, 1, "{heads:#?}");
+    }
+
+    #[test]
+    fn item_ids_compare_without_dashes_or_case() {
+        // Jellyfin writes an id without dashes, while a GUID elsewhere can carry them.
+        assert!(same_id(S01E02_ID, "C3D2E1F0-A9B8-4C7D-8E6F-5A4B3C2D1E0F"));
+        assert!(!same_id(S01E02_ID, S01E03_ID));
+    }
+
+    fn wire(json: &str) -> WireItem {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn an_episode_takes_its_series_tmdb_id_never_its_own() {
+        // An episode's own Tmdb provider id, which some metadata sets, names the episode in TMDB,
+        // not the show.
+        let series = HashMap::from([(SERIES_ID.to_string(), 1399)]);
+        let own_id = wire(&format!(
+            r#"{{"Id":"e1","Type":"Episode","SeriesId":"{SERIES_ID}","ProviderIds":{{"Tmdb":"63056"}},"ParentIndexNumber":1,"IndexNumber":1}}"#
+        ));
+        assert_eq!(item_from_wire(own_id, &series).unwrap().tmdb_id, Some(1399));
+        let unknown_series = wire(
+            r#"{"Id":"e2","Type":"Episode","SeriesId":"ffff","ProviderIds":{"Tmdb":"63056"}}"#,
+        );
+        assert_eq!(
+            item_from_wire(unknown_series, &series).unwrap().tmdb_id,
+            None
+        );
+    }
+
+    #[test]
+    fn only_movies_and_episodes_are_read_and_missing_user_data_reads_unwatched() {
+        let series = HashMap::new();
+        assert_eq!(
+            item_from_wire(wire(r#"{"Id":"s1","Type":"Season"}"#), &series),
+            None
+        );
+        let bare = item_from_wire(wire(r#"{"Id":"m1","Type":"Movie"}"#), &series).unwrap();
+        assert_eq!(
+            (
+                bare.played,
+                bare.position_secs,
+                bare.last_played_at,
+                bare.tmdb_id,
+                bare.path
+            ),
+            (false, 0, None, None, None)
+        );
+        // A date that does not parse leaves the rest of the item as it was.
+        let undated = item_from_wire(
+            wire(
+                r#"{"Id":"m2","Type":"Movie","ProviderIds":{"Tmdb":"45745"},"UserData":{"Played":true,"PlaybackPositionTicks":0,"LastPlayedDate":"yesterday"}}"#,
+            ),
+            &series,
+        )
+        .unwrap();
+        assert_eq!(
+            (undated.played, undated.tmdb_id, undated.last_played_at),
+            (true, Some(45745), None)
+        );
+    }
+
+    #[test]
+    fn last_played_dates_read_in_every_format_jellyfin_sends() {
+        // Jellyfin 10.11 sent 2 to 7 fractional digits; the fraction is dropped.
+        for date in [
+            "2026-11-18T11:06:40Z",
+            "2026-11-18T11:06:40.51Z",
+            "2026-11-18T11:06:40.517Z",
+            "2026-11-18T11:06:40.517000Z",
+            "2026-11-18T11:06:40.5170000Z",
+        ] {
+            assert_eq!(unix_secs(date), Some(1_795_000_000), "{date}");
+        }
+        // Jellyfin's empty date (.NET's DateTime.MinValue) and text that is no date read as None.
+        assert_eq!(unix_secs("0001-01-01T00:00:00.0000000Z"), None);
+        assert_eq!(unix_secs("yesterday"), None);
+        assert_eq!(unix_secs(""), None);
+    }
+
+    /// A fake Jellyfin sign-in: alice with the password "right" signs in as `jf1`, the account
+    /// "disabled" is refused with a 403, and anything else gets a 401.
+    async fn sign_in_server() -> Loopback {
+        serve_fn(|req| {
+            if !req.starts_with("POST /Users/AuthenticateByName ") {
+                return Reply::json(404, "{}");
+            }
+            let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+            let creds: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let unauthorised = |status| Reply {
+                status,
+                headers: Vec::new(),
+                body: "Error processing request.".to_string(),
+            };
+            match (creds["Username"].as_str(), creds["Pw"].as_str()) {
+                (Some("alice"), Some("right")) => Reply::json(
+                    200,
+                    r#"{"User":{"Name":"alice","ServerId":"srv","Id":"jf1"},"SessionInfo":{},"AccessToken":"0123456789abcdef","ServerId":"srv"}"#,
+                ),
+                (Some("disabled"), _) => unauthorised(403),
+                _ => unauthorised(401),
+            }
+        })
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn authenticate_tells_a_wrong_password_from_an_unreachable_server() {
+        let server = sign_in_server().await;
+        let ok_client = client_for(&server.base);
+        let dead_client = client_for("http://127.0.0.1:9");
+        assert_eq!(
+            ok_client.authenticate("alice", "right").await.unwrap(),
+            Some("jf1".to_string())
+        );
+        assert_eq!(
+            ok_client.authenticate("alice", "wrong").await.unwrap(),
+            None
+        ); // 401
+        assert!(dead_client.authenticate("alice", "right").await.is_err()); // http://127.0.0.1:9
+    }
+
+    #[tokio::test]
+    async fn authenticate_reads_a_refused_account_as_wrong_credentials() {
+        // Jellyfin answers 403 for a disabled account, or one locked after too many failed
+        // sign-ins: the server is up and has refused the credentials.
+        let server = sign_in_server().await;
+        assert_eq!(
+            client_for(&server.base)
+                .authenticate("disabled", "right")
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn authenticate_sends_the_credentials_with_a_client_identity_and_no_api_key() {
+        // Jellyfin opens a session for the user it signs in, and that needs a client, a device and
+        // a version. The admin key is not needed for a sign-in and is not sent.
+        let server = sign_in_server().await;
+        client_for(&server.base)
+            .authenticate("alice", "right")
+            .await
+            .unwrap();
+        let requests = server.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        let (head, body) = requests[0].split_once("\r\n\r\n").unwrap();
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"Username": "alice", "Pw": "right"})
+        );
+        let auth = authorization_of(head).expect("an Authorization header");
+        for part in [
+            "MediaBrowser ",
+            "Client=\"DebridMovieMapper\"",
+            "Device=\"DebridMovieMapper\"",
+            "DeviceId=\"debridmoviemapper\"",
+            &format!("Version=\"{}\"", env!("CARGO_PKG_VERSION")),
+        ] {
+            assert!(auth.contains(part), "{part} in {auth}");
+        }
+        assert!(
+            !auth.contains("Token") && !auth.contains("test-key"),
+            "{auth}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_password_is_never_logged() {
+        // Capture logs with test_log; authenticate with password "s3cret-pw" against a 500 server.
+        let server = serve(Vec::new(), Some(Step::status(500))).await;
+        let client = client_for(&server.base);
+        let (result, captured) = crate::test_log::capture_async(
+            tracing::Level::TRACE,
+            client.authenticate("alice", "s3cret-pw"),
+        )
+        .await;
+        let err = result.expect_err("a 500 is an error");
+        assert!(
+            captured.contains("Jellyfin sign-in"),
+            "the retries are logged: {captured}"
+        );
+        assert!(!captured.contains("s3cret-pw"));
+        assert!(!format!("{err} {err:?}").contains("s3cret-pw"));
+        assert!(
+            server
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains("s3cret-pw")),
+            "the password reached the server, so the logs had the chance to carry it"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_rides_out_transient_failures() {
+        // A 503, a 429 and a connection dropped mid-request are each retried, and the fourth send
+        // succeeds.
+        use std::sync::atomic::Ordering;
+        let server = serve(
+            vec![Step::status(503), Step::status(429), Step::DropAfterRead],
+            Some(Step::json(200, ONE_USER)),
+        )
+        .await;
+        let users = client_for(&server.base).users().await.unwrap();
+        assert_eq!(
+            users,
+            vec![JellyfinUser {
+                id: "jf1".to_string(),
+                name: "alice".to_string()
+            }]
+        );
+        assert_eq!(server.connections.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_gives_up_after_three_retries_two_seconds_apart() {
+        use std::sync::atomic::Ordering;
+        assert_eq!(
+            (READ_RETRIES, READ_RETRY_DELAY),
+            (3, Duration::from_secs(2))
+        );
+        let server = serve(Vec::new(), Some(Step::status(502))).await;
+        let start = tokio::time::Instant::now();
+        let err = client_for(&server.base).users().await.unwrap_err();
+        assert!(err.to_string().contains("502"), "{err}");
+        assert_eq!(
+            server.connections.load(Ordering::SeqCst),
+            4,
+            "one send and three retries"
+        );
+        let waited = start.elapsed();
+        assert!(
+            waited >= Duration::from_secs(6) && waited < Duration::from_secs(30),
+            "three 2 s pauses and no timeout: {waited:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_is_not_retried_on_a_client_error() {
+        // A 404 (an unknown user id, say) will not change on a retry.
+        use std::sync::atomic::Ordering;
+        let server = serve(Vec::new(), Some(Step::status(404))).await;
+        let err = client_for(&server.base).users().await.unwrap_err();
+        assert!(err.to_string().contains("404"), "{err}");
+        assert_eq!(server.connections.load(Ordering::SeqCst), 1);
     }
 }

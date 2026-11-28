@@ -1,8 +1,51 @@
 # `jellyfin_client.rs`
 
-Optional Jellyfin notification client.
-Notifies Jellyfin of changed paths via `POST /Library/Media/Updated`, authenticating with `Authorization: MediaBrowser Token="<key>"` (newer Jellyfin releases disable the legacy `X-Emby-Token` header by default; 10.x accepts the same scheme).
-`new()` rejects a key containing `"`, `\` or `,`, which would break the quoted parameter.
+Optional Jellyfin client.
+It notifies Jellyfin of changed paths, lists Jellyfin's users, reads every movie and episode with one user's watch state, and checks a user's Jellyfin password.
+Nothing calls the reads or the password check yet.
+`new()` rejects a key containing `"`, `\` or `,`, which would break the quoted `Token` parameter.
 `from_env` delegates to the pure `from_values`, so the trim and blank-as-unset handling is tested without mutating the process environment.
+`mount_path()` returns `JELLYFIN_RCLONE_MOUNT_PATH` without its trailing slash.
+
+## Notifications
+
+Notifies Jellyfin of changed paths via `POST /Library/Media/Updated`, authenticating with `Authorization: MediaBrowser Token="<key>"` (newer Jellyfin releases disable the legacy `X-Emby-Token` header by default; 10.x accepts the same scheme).
 A send that fails to connect, times out, or loses its connection after the request was sent (a reset, or a close before any response, as when Jellyfin restarts mid-request) is retried every 5 s, up to 10 sends; a 502/503/504 or 429 is retried the same way, and any other status or error gives up.
-Each transient error is logged with its cause chain (`error_chain`: the error and its `source()` chain, since reqwest's Display names only the kind and URL), so a DNS failure, a refused port and a TLS error read differently, and the give-up line names the last cause
+Each transient error is logged with its cause chain (`error_chain`: the error and its `source()` chain, since reqwest's Display names only the kind and URL), so a DNS failure, a refused port and a TLS error read differently, and the give-up line names the last cause.
+
+## Reads
+
+The routes and fields below were checked against Jellyfin 10.11.11, except the sign-in.
+`users()` is `GET /Users` with the API key, and returns each account's `Id` and `Name`.
+
+`user_items(user_id)` pages through `GET /Items?userId=…&recursive=true&includeItemTypes=Movie,Episode&fields=ProviderIds,Path&enableUserData=true&enableImages=false`, asking for 1,000 items at a time.
+It stops when the items read reach the answer's `TotalRecordCount`, or when a page comes back empty.
+`enableImages=false` leaves out the image tags, which cuts a 1,000-item page from about 1.8 MB to 1.1 MB.
+It then pages the same way through `GET /Items?recursive=true&includeItemTypes=Series&fields=ProviderIds`, which names no user, to map each episode's `SeriesId` to its series' TMDB id.
+A failure on any page of either listing fails the whole read, so a caller never acts on part of the library.
+Only movies and episodes are read, and an item of any other `Type` is skipped.
+
+Each `JellyfinItem` is read from these fields:
+
+- `tmdb_id`: a movie's own `ProviderIds.Tmdb`, which Jellyfin sends as a string. An episode takes its series' id and never its own `ProviderIds.Tmdb`, which would name the episode in TMDB.
+- `season` and `episode`: an episode's `ParentIndexNumber` and `IndexNumber`. A movie has neither. A file holding several episodes reports its first one in `IndexNumber`, and `IndexNumberEnd`, its last, is not read.
+- `played`: `UserData.Played`. An item with no `UserData` reads as unplayed, with no position and no time.
+- `position_secs`: `UserData.PlaybackPositionTicks` divided by 10,000,000.
+- `last_played_at`: `UserData.LastPlayedDate` in unix seconds. Jellyfin writes it in UTC with 2 to 7 fractional digits, and the fraction is dropped. A date that does not parse, or falls before 1970 (Jellyfin's empty date), gives `None` and a debug line that names the item's id and never its title.
+
+`user_item(user_id, item_id)` is `GET /Items?userId=…&ids=…` with the same fields, plus `GET /Items?ids=<SeriesId>&fields=ProviderIds` for an episode's series.
+It returns `Ok(None)` when the answer holds no movie or episode with that id, compared without dashes or case.
+An unknown user id gets a 404 from Jellyfin, which is an error.
+
+`authenticate(username, password)` posts `{"Username","Pw"}` to `/Users/AuthenticateByName`.
+Jellyfin opens a session for the user it signs in and needs a client identity for that, so the request sends `Authorization: MediaBrowser Client="DebridMovieMapper", Device="DebridMovieMapper", DeviceId="debridmoviemapper", Version="<crate version>"` and no API key.
+A 2xx gives `Ok(Some(User.Id))`, and a 401, or a 403 for a disabled or locked account, gives `Ok(None)`.
+Any other status, or no answer at all, is an error.
+The access token in a successful answer is never parsed.
+The sign-in is tested only against the loopback server, so its 401 and 403 handling is unverified against a real Jellyfin.
+
+Every read and the sign-in retry a transport failure (one while the body is read included), a 429 and any 5xx three times, 2 s apart, so a request is sent at most four times.
+Any other status is not retried.
+Each retry is logged at warn level with the request's name (`user list`, `item listing from 2000`, `sign-in` and so on) and the cause, and nothing else about the request, so the password never reaches a log.
+A status that fails the request is an `AppError::Upstream` such as "Jellyfin item listing from 2000: status 500 Internal Server Error", and a transport failure is an `AppError::Http`; neither carries the URL.
+`tests/jellyfin_live_test.rs` runs the reads against a real server (`docs/development.md`).

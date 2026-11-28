@@ -1,0 +1,43 @@
+{
+  "Items": [
+    {
+      "Id": "5e1f0c0a9b8d4c6e8f7a6b5c4d3e2f10",
+      "Type": "Movie",
+      "Path": "/media/Movies/Sintel [tmdbid-45745]/Sintel.mkv",
+      "ProviderIds": {
+        "Tmdb": "45745"
+      },
+      "UserData": {
+        "PlaybackPositionTicks": 0,
+        "Played": true,
+        "LastPlayedDate": "2026-11-06T21:20:00.12Z"
+      }
+    },
+    {
+      "Id": "c3d2e1f0a9b84c7d8e6f5a4b3c2d1e0f",
+      "Type": "Episode",
+      "Path": "/media/Shows/Game of Thrones [tmdbid-1399]/Season 01/Game of Thrones (2011) - S01E02.mkv",
+      "SeriesId": "9a8b7c6d5e4f40312a1b0c9d8e7f6a5b",
+      "ParentIndexNumber": 1,
+      "IndexNumber": 2,
+      "UserData": {
+        "PlaybackPositionTicks": 6000000000,
+        "Played": false,
+        "LastPlayedDate": "2026-11-18T11:06:40.5170000Z"
+      }
+    },
+    {
+      "Id": "0f1e2d3c4b5a49687f6e5d4c3b2a1908",
+      "Type": "Episode",
+      "Path": "/media/Shows/Game of Thrones [tmdbid-1399]/Season 01/Game of Thrones (2011) - S01E03.mkv",
+      "SeriesId": "9a8b7c6d5e4f40312a1b0c9d8e7f6a5b",
+      "ParentIndexNumber": 1,
+      "IndexNumber": 3,
+      "UserData": {
+        "PlaybackPositionTicks": 0,
+        "Played": false
+      }
+    }
+  ],
+  "TotalRecordCount": 3
+}
