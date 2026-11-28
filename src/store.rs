@@ -205,6 +205,9 @@ fn apply_list_changes_in(
             match change {
                 ListChange::Add(entry) => {
                     let key = list_key(&entry.user_id, &entry.media_type, entry.tmdb_id);
+                    if entries.get(key.as_str()).map_err(db_err)?.is_some() {
+                        continue;
+                    }
                     let bytes = serde_json::to_vec(&entry).map_err(json_err)?;
                     entries
                         .insert(key.as_str(), bytes.as_slice())
@@ -2044,20 +2047,35 @@ impl Store {
         let db = self.db.clone();
         let r = tokio::task::spawn_blocking(move || -> Vec<(crate::vfs::MediaType, u64, u64)> {
             let mut out = Vec::new();
-            let Ok(txn) = db.begin_read() else {
-                error!("all_leaving: begin_read failed");
-                return out;
+            let txn = match db.begin_read() {
+                Ok(t) => t,
+                Err(e) => {
+                    error!("all_leaving: begin_read failed: {e}");
+                    return out;
+                }
             };
-            let Ok(table) = txn.open_table(LEAVING_TABLE) else {
-                error!("all_leaving: open_table failed");
-                return out;
+            let table = match txn.open_table(LEAVING_TABLE) {
+                Ok(t) => t,
+                Err(e) => {
+                    error!("all_leaving: open_table failed: {e}");
+                    return out;
+                }
             };
-            let Ok(iter) = table.iter() else {
-                error!("all_leaving: iter failed");
-                return out;
+            let iter = match table.iter() {
+                Ok(i) => i,
+                Err(e) => {
+                    error!("all_leaving: iter failed: {e}");
+                    return out;
+                }
             };
-            for row in iter.flatten() {
-                let (k, v) = row;
+            for row in iter {
+                let (k, v) = match row {
+                    Ok(kv) => kv,
+                    Err(e) => {
+                        error!("all_leaving: row read failed (skipped): {e}");
+                        continue;
+                    }
+                };
                 match parse_title_key(k.value()) {
                     Some((mt, id)) => out.push((mt, id, v.value())),
                     None => error!("leaving row {} has a malformed key (skipped)", k.value()),
@@ -5259,7 +5277,13 @@ mod tests {
         .await
         .unwrap();
         st.apply_list_changes(
-            vec![remove("u1", MediaType::Movie, 2, LeftReason::Removed)],
+            vec![ListChange::Add(entry_fixture("u1", MediaType::Movie, 3))],
+            120,
+        )
+        .await
+        .unwrap();
+        st.apply_list_changes(
+            vec![remove("u1", MediaType::Movie, 3, LeftReason::Removed)],
             150,
         )
         .await
@@ -5273,7 +5297,29 @@ mod tests {
         assert!(st.get_session("tok2".into()).await.is_some());
         assert_eq!(st.all_list_entries().await.len(), 1);
         assert!(st.all_left().await.is_empty(), "u1's left rows are gone");
-        assert_eq!(st.all_leaving().await, vec![(MediaType::Movie, 1, 200)]);
+        assert_eq!(
+            st.all_leaving().await,
+            vec![(MediaType::Movie, 1, 200), (MediaType::Movie, 3, 150)]
+        );
+    }
+
+    #[tokio::test]
+    async fn adding_an_entry_that_exists_keeps_the_first_one() {
+        let st = Store::in_memory();
+        let mut first = entry_fixture("u1", MediaType::Movie, 7);
+        first.added_at = 100;
+        first.keep_forever = true;
+        st.apply_list_changes(vec![ListChange::Add(first.clone())], 100)
+            .await
+            .unwrap();
+        let mut again = entry_fixture("u1", MediaType::Movie, 7);
+        again.added_at = 200;
+        again.keep_forever = false;
+        st.apply_list_changes(vec![ListChange::Add(again)], 200)
+            .await
+            .unwrap();
+        assert_eq!(st.all_list_entries().await, vec![first]);
+        assert!(st.all_leaving().await.is_empty());
     }
 
     #[tokio::test]
