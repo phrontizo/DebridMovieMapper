@@ -1,8 +1,14 @@
 # `wanted.rs`
 
-PURE reconcile-core (zero I/O): `reconcile_title` + lifecycle predicates (`wants`, `user_finished`, Trigger A `trigger_a_finished`, Trigger B `trigger_b_abandoned`; the private `removable` is the removal predicate `reconcile_title` applies, and the test-only `should_remove` wraps it; `abandoned_removable` is its Trigger B half (no manual provenance + `trigger_b_abandoned`), which `removable` reuses and `tasks::plan_reconcile_ops` applies to shows); types `TitleView`/`Owned`/`Action`.
-`Owned` carries `owned_episodes` (every episode the group owns) and `covered_episodes` (those a present or `Pending` copy supplies): only covered episodes count as available, while a manual show restores a lapsed, watched episode from `owned_episodes`.
-**Specials (`SPECIALS_SEASON` = 0) are outside the regular run** (`is_regular_episode`): `user_finished`'s "every aired episode watched" ignores season-0 aired entries and the Show acquire set never includes one — consistent with both sources it joins (TMDB's aired set already drops season 0 via `parse_season_numbers`; Trakt's watched history omits it and `show_progress` uses `specials=false`), so a fully-watched show is never blocked by a special Trakt never reports, and catch-up never chases one.
-`monitor_episodes`' removal guard treats an aired set with no regular episode as empty.
-A show Trakt reports the user behind on (`WatchedState::Show.trakt_behind`, set by `sync_trakt_user`'s `mark_trakt_behind` for every catch-up show in `behind`, including one assumed behind because `show_progress` failed or there was no Trakt id, and by `build_wanted` for every show in `/sync/playback`) is never finished (`user_finished` is false), so Trigger A needs TMDB and Trakt to agree.
-With `REMOVE_FINISHED_SHOWS` off, a catch-up show is never finish-removed even when TMDB lacks an episode Trakt counts as aired
+The pure reconcile core of the watchlist lifecycle: no store, no network, no clock and no async.
+The caller passes one `TitleView` per title and the time, and `reconcile_title` returns its `Action`s: `AcquireMovie`, `AcquireEpisode` or `Remove`.
+A `TitleView` holds the title's listers, its owned group (`Owned`), its aired episodes, its leaving time and whether it is exempt from removal.
+A `Lister` is one user whose list holds the title: the user id, the episodes that user watched to the end from the entry's `counts_from` on, the entry's keep-forever mark, and the time it was added when it was added in the UI.
+A title nobody lists is removed once it is owned, not exempt, and `removal_due`, that is `REMOVAL_DELAY_SECS` after its leaving time.
+A title with no leaving time is never removed, and neither is a title with a lister, whatever its leaving time says.
+`Remove` names one representative hash; the caller removes every copy of the title, whoever added it.
+A listed movie is fetched when the library has no copy of it or no copy is present.
+A listed show gets every aired regular episode that no present or `Pending` copy covers, except one every lister has watched.
+When any lister keeps the title forever, an episode the library owned is fetched even if every lister has watched it.
+`Owned` carries `owned_episodes` (every episode the group owns) and `covered_episodes` (those a present or `Pending` copy supplies), and only covered episodes count as available.
+Specials (`SPECIALS_SEASON` = 0) are outside the regular run (`is_regular_episode`): they are never fetched, and `watchlist::show_finished` ignores them.

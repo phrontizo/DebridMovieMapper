@@ -6,12 +6,11 @@ DebridMovieMapper is a Rust async service that bridges a debrid service — **Re
 It fetches torrents from the configured debrid account, identifies them via TMDB metadata, and exposes a WebDAV endpoint serving proxied media files (the actual `.mkv`/`.mp4` bytes are fetched from the provider's CDN on demand).
 Exactly one provider is active per deployment, selected at startup by which token is set (`RD_API_TOKEN` or `TORBOX_API_KEY`).
 
-Optionally, the library can be **driven by users' Trakt accounts** (SP2): when Trakt sync is configured, each enrolled user's watchlist and in-progress titles auto-acquire content, and a reconciler lifecycle-removes it.
-A title acquired from a watchlist is removed once it is un-watchlisted and nobody wants it (Trigger B; Trakt drops watched items from the watchlist).
-A title wanted only as in-progress is removed (Trigger A) only when every in-progress wanter has finished it and it is still wanted, which in practice means a show folded back in by the `REMOVE_FINISHED_SHOWS` finish-cleanup.
-A title still in `/sync/playback` never reads as finished, since the user is partway through it (a paused re-watch included).
-Trakt drops a finished title from `/sync/playback`, so an in-progress-only movie, or a show with `REMOVE_FINISHED_SHOWS` off, is kept after it is finished.
-Without Trakt nothing is acquired from watchlists or watch history, but the account mirror, dedup, the best-copy selection repoint and the daily upgrade engine still run over everything already in the account.
+The users' watchlists, kept in the service's own database, decide what the library holds.
+A listed movie the library lacks is fetched, and a listed show gets every aired regular episode that some listing user has not watched.
+A title on no list is leaving, and `REMOVAL_DELAY_SECS` (a week by default) after it left its last list the reconcile job removes every copy of it, whoever added it, unless one copy holds several films.
+A title with no leaving time, such as one in a database where nobody has a list yet, is never removed.
+The account mirror, dedup, the best-copy selection repoint and the daily upgrade engine run over everything already in the account.
 `observe` also still deletes and blacklists any owned torrent Real-Debrid reports as `magnet_error`/`dead`/`error`/`virus` (mirror and `Manual` records included, provided the record has an IMDB id) and replaces it with a freshly scraped release when the record names a movie or an episode.
 
 The project is structured as both a binary (`main.rs`) and a library (`mapper.rs` as lib root).
@@ -19,7 +18,9 @@ The project is structured as both a binary (`main.rs`) and a library (`mapper.rs
 ## Background tasks (the scheduler model, SP2)
 
 `main.rs` spawns `scheduler::run`, which spins up cooperating independent jobs over the shared `AppState`.
-The Trakt/episode/upgrade jobs are each driven by the `scheduler::periodic` primitive (run immediately, then `interval` after each tick completes — a fixed-DELAY cadence — until shutdown; the upgrade job uses `periodic_after`, whose first run waits out the read-activity start-up grace); the scan loop instead runs under `supervise` with its own internal cadence and shutdown-aware awaits:
+The periodic jobs are driven by the `scheduler::periodic` primitive (run immediately, then `interval` after each tick completes, a fixed-delay cadence, until shutdown).
+The reconcile job and the episode monitor use `periodic_or_nudged`, which also runs the job at once when `AppState::reconcile_nudge` changes, and the upgrade job uses `periodic_after`, whose first run waits out the read-activity start-up grace.
+The scan loop instead runs under `supervise` with its own internal cadence and shutdown-aware awaits:
 
 - **Scan loop** = `run_scan_loop` (behaviour-preserving): it loads the persisted matches, pre-populates the VFS from them (in the episode naming the previous process served, `prepopulate_vfs`) and then calls `scan_tick` every `SCAN_INTERVAL_SECS` (the tests drive `scan_tick` directly).
   On a prune tick the blacklist and `upgrade_checks` cursor prune runs first.
@@ -27,10 +28,10 @@ The Trakt/episode/upgrade jobs are each driven by the `scheduler::periodic` prim
   A suspect empty listing stops the tick after `observe`.
   See `docs/modules/tasks.md`.
   Implemented in `tasks.rs`.
-- **Trakt cycle** = `sync_trakt` then `reconcile_wanted` (sequentially, so the reconciler sees the just-synced wanted set), every `TRAKT_SYNC_INTERVAL_SECS`.
-  Spawned **only** when Trakt is configured.
-- **Episode monitor** = `monitor_episodes` (every `TRAKT_EPISODE_CHECK_INTERVAL_SECS`).
-  Spawned only when Trakt is configured.
+- **Reconcile job** = `reconcile_wanted` (every `WATCHLIST_SYNC_INTERVAL_SECS`, or at once on a nudge).
+  It fetches listed movies and removes every copy of a title nobody has listed for `REMOVAL_DELAY_SECS`, once the library is idle.
+- **Episode monitor** = `monitor_episodes` (every `EPISODE_CHECK_INTERVAL_SECS`, or at once on a nudge).
+  It fetches the aired episodes of listed shows and removes nothing.
 - **Jellyfin watch sync** = `jellyfin_sync::sync_all` (every `JELLYFIN_SYNC_INTERVAL_SECS`).
   Spawned only when a Jellyfin client is configured.
   It stores each linked user's watch state.
@@ -39,9 +40,8 @@ The Trakt/episode/upgrade jobs are each driven by the `scheduler::periodic` prim
   Disable by setting `UPGRADE_INTERVAL_SECS=0`.
   Implemented in `upgrade.rs`.
 
-The Trakt cycle + episode monitor are gated on `scheduler::trakt_jobs_enabled` (a Trakt client **and** `config.trakt` both present); otherwise only the scan loop and (unless `UPGRADE_INTERVAL_SECS=0`) the upgrade job run.
-Nothing is acquired from Trakt then, but both still act on everything already in the account (mirror, dedup, selection repoint, same-hash duplicate deletion, upgrade swaps and prunes, and `observe`'s dead-status reap, which replaces the release when its record names a movie or an episode).
-The local-network Trakt enrolment routes (`/trakt/accounts`) are served on the existing WebDAV listener.
+The scan loop, the reconcile job and the episode monitor always run; the upgrade job runs unless `UPGRADE_INTERVAL_SECS=0`, and the Jellyfin watch sync when a Jellyfin client is configured.
+The local-network Trakt enrolment routes (`/trakt/accounts`) are still served on the existing WebDAV listener, but no job reads from Trakt.
 
 ## On-demand (synchronous, during WebDAV file reads)
 
@@ -65,9 +65,10 @@ The local-network Trakt enrolment routes (`/trakt/accounts`) are served on the e
 ## Persistence
 
 Embedded `redb` database (`metadata.db`), created automatically on first run.
-Some tables can be rebuilt: `matches` (the TMDB identification cache), `blacklist` (TTL'd; losing it only lets rejected releases be tried again), `upgrade_checks` (the upgrade cursor), `wanted` (rebuilt by the next Trakt sync) and `staging` (open staging intents of upgrade candidates and acquisitions; losing it only forgets adds cut off before they were checked or recorded, which the account mirror may then adopt).
+Some tables can be rebuilt: `matches` (the TMDB identification cache), `blacklist` (TTL'd; losing it only lets rejected releases be tried again), `upgrade_checks` (the upgrade cursor), `wanted` (the last Trakt sync's result, which no job writes or reads any more) and `staging` (open staging intents of upgrade candidates and acquisitions; losing it only forgets adds cut off before they were checked or recorded, which the account mirror may then adopt).
 The rest are authoritative and exist nowhere else: `owned_hashes` (provenance, `provides`, quality), `authoritative_ids`, `selection` and `trakt_tokens`.
-Deleting the file loses every Trakt enrolment and the lifecycle provenance: engine copies are re-adopted as empty-provenance mirror records that the Trigger A/B lifecycle won't remove, and managed selections fall back to the VFS default.
+Deleting the file loses every Trakt enrolment, the watchlists, the leaving times and the provenance: every copy is re-adopted as an empty-provenance mirror record, and with no list and no leaving time the watchlist jobs then fetch and remove nothing.
+Managed selections fall back to the VFS default.
 All `redb` access goes through `store.rs` (the `Store` type); modules never open transactions inline.
 
 ## Static linking / scratch Docker image

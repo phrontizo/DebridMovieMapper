@@ -2043,10 +2043,10 @@ async fn prune_owned_hash_in(
 /// The provenance a staged replacement inherits: that of the copies it SUPERSEDES (prunes, or takes
 /// slots from), never the whole title group's. EMPTY (account-mirror semantics) as soon as one
 /// superseded copy is a mirror record (empty provenance): upgrading a copy the user added
-/// themselves must not hand its replacement a Trakt provenance, which `tasks::removal_hashes` would
-/// count as engine-acquired and Trigger B would then delete (the old mirror copy is pruned by the
-/// swap, so the user's content would be gone). Otherwise the merge of the superseded copies'
-/// provenance, so a watchlist acquisition keeps its lifecycle. Nothing superseded (every copy raced
+/// themselves must not hand its replacement a watchlist provenance, or the user's own content
+/// (the old mirror copy is pruned by the swap) would read as a copy the service fetched.
+/// Otherwise the merge of the superseded copies' provenance, so a watchlist acquisition keeps
+/// its record of who it was fetched for. Nothing superseded (every copy raced
 /// away) folds to EMPTY as well — a plain mirror, NOT `manual()` (which would permanently mislabel
 /// an engine-staged copy as a protected manual add). NB: it builds `entries: []` explicitly, since
 /// `Provenance::default()` == `manual()`.
@@ -4441,6 +4441,7 @@ mod tests {
             engine,
             trakt_client: None,
             read_activity: Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
+            reconcile_nudge: tokio::sync::watch::channel(0).0,
         }
     }
 
@@ -6939,6 +6940,25 @@ mod tests {
         store.put_owned(hash.into(), rec).await.unwrap();
     }
 
+    /// The hashes of a title's owned records that carry a provenance (copies the service fetched),
+    /// in hash order; account-mirror records (empty provenance) are left out.
+    async fn engine_hashes(store: &Store, media_type: MediaType, tmdb_id: u64) -> Vec<String> {
+        store
+            .all_owned()
+            .await
+            .into_iter()
+            .filter(|(_, r)| {
+                r.request.tmdb_id == tmdb_id
+                    && matches!(
+                        (&r.request.kind, &media_type),
+                        (MediaKind::Movie, MediaType::Movie) | (MediaKind::Series, MediaType::Show)
+                    )
+                    && !r.provenance.entries.is_empty()
+            })
+            .map(|(h, _)| h.to_ascii_lowercase())
+            .collect()
+    }
+
     /// The upgrade tick heals an account-mirror record whose recorded quality leaves an axis
     /// untagged that its file name now tags (`tasks::backfill_owned_quality`), even when no owned
     /// record lacks a quality: the heal must not wait for an unrelated `quality: None` record.
@@ -7001,8 +7021,8 @@ mod tests {
 
     /// A film owned both as an engine copy and as the user's own (mirror) copy: the swap prunes
     /// both, so the upgrade inherits the mirror copy's EMPTY provenance. Handing it the engine
-    /// copy's watchlist provenance would let Trigger B delete it once the watchlist is abandoned,
-    /// with the user's own copy already pruned.
+    /// copy's watchlist provenance would make the user's own copy, once pruned, read as one the
+    /// service fetched.
     #[tokio::test]
     async fn a_movie_upgrade_that_supersedes_a_mirror_copy_stays_a_mirror_record() {
         let store = mem_store();
@@ -7028,12 +7048,11 @@ mod tests {
             "the upgrade of a mirror copy stays a mirror record, got {:?}",
             rec.provenance
         );
-        let groups = crate::tasks::group_owned_by_tmdb(&store).await;
         assert!(
-            !groups[&(MediaType::Movie, 27205)]
-                .engine_hashes
+            !engine_hashes(&store, MediaType::Movie, 27205)
+                .await
                 .contains(&"hnew".to_string()),
-            "so Trigger B never targets it"
+            "so it does not read as a copy the service fetched"
         );
     }
 
@@ -15577,8 +15596,8 @@ mod tests {
 
     /// A show the user already held part of (a mirror singleton, empty provenance) with the rest
     /// acquired for a watchlist: upgrading the mirror episode gives the replacement the MIRROR
-    /// copy's provenance, not the group's watchlist one — or Trigger B would delete it when the
-    /// show is un-watchlisted, the user's own copy being already pruned.
+    /// copy's provenance, not the group's watchlist one, so the user's own episode, once pruned,
+    /// does not read as one the service fetched.
     #[tokio::test]
     async fn upgrading_a_mirror_episode_in_a_mixed_show_keeps_it_a_mirror_record() {
         let store = mem_store();
@@ -15608,20 +15627,19 @@ mod tests {
             store.get_owned("e720".into()).await.is_none(),
             "mirror copy pruned"
         );
-        let groups = crate::tasks::group_owned_by_tmdb(&store).await;
-        let g = &groups[&(MediaType::Show, SHOW_TMDB)];
-        assert!(!g.engine_hashes.contains(&h.cand_1080_hash));
+        let engine = engine_hashes(&store, MediaType::Show, SHOW_TMDB).await;
+        assert!(!engine.contains(&h.cand_1080_hash));
         assert_eq!(
-            g.engine_hashes,
+            engine,
             vec!["e2".to_string()],
             "the watchlist episode stays engine-acquired"
         );
     }
 
     /// Over-ceiling pack correction in a show whose other season was acquired for a watchlist: the
-    /// replacement of the user's own (mirror) pack is a mirror record too, or Trigger B would delete
-    /// the user's only copy of that season (the old pack is pruned) once the show is
-    /// un-watchlisted. A watchlist pack's replacement keeps the watchlist provenance.
+    /// replacement of the user's own (mirror) pack is a mirror record too, so the user's only copy
+    /// of that season (the old pack is pruned) does not read as one the service fetched. A
+    /// watchlist pack's replacement keeps the watchlist provenance.
     #[tokio::test]
     async fn correcting_a_mirror_pack_records_the_replacement_as_a_mirror_record() {
         for mirror_pack in [true, false] {
@@ -15664,14 +15682,13 @@ mod tests {
                 .get_owned("hpack1080".into())
                 .await
                 .expect("the 1080p pack is adopted");
-            let groups = crate::tasks::group_owned_by_tmdb(&store).await;
-            let g = &groups[&(MediaType::Show, SHOW_TMDB)];
+            let engine = engine_hashes(&store, MediaType::Show, SHOW_TMDB).await;
             if mirror_pack {
                 assert!(new.provenance.entries.is_empty(), "{:?}", new.provenance);
-                assert_eq!(g.engine_hashes, vec!["s2e1".to_string()]);
+                assert_eq!(engine, vec!["s2e1".to_string()]);
             } else {
                 assert_eq!(new.provenance, Provenance::watchlist("a"));
-                assert!(g.engine_hashes.contains(&"hpack1080".to_string()));
+                assert!(engine.contains(&"hpack1080".to_string()));
             }
         }
     }
@@ -15698,19 +15715,10 @@ mod tests {
             "{:?}",
             single.provenance
         );
-        let groups = crate::tasks::group_owned_by_tmdb(&f.store).await;
-        let g = &groups[&(MediaType::Show, SHOW_TMDB)];
-        assert!(
-            !g.engine_hashes.contains(&"hy4".to_string()),
-            "{:?}",
-            g.engine_hashes
-        );
+        let engine = engine_hashes(&f.store, MediaType::Show, SHOW_TMDB).await;
+        assert!(!engine.contains(&"hy4".to_string()), "{:?}", engine);
         for e in 1..=3u32 {
-            assert!(
-                g.engine_hashes.contains(&format!("s{e}")),
-                "{:?}",
-                g.engine_hashes
-            );
+            assert!(engine.contains(&format!("s{e}")), "{:?}", engine);
         }
     }
 

@@ -6,11 +6,10 @@ use crate::provider::DebridProvider;
 use crate::rd_client::Torrent;
 use crate::repair::RepairManager;
 use crate::scraper::MediaKind;
-use crate::store::{
-    AcquireRequest, OwnedRecord, OwnedStatus, Provenance, ProvenanceEntry, Store, WantedRecord,
-};
+use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Provenance, ProvenanceEntry, Store};
 use crate::tmdb_client::TmdbClient;
 use crate::vfs::{DebridVfs, MediaMetadata, MediaType};
+use crate::wanted::Lister;
 use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -855,10 +854,10 @@ async fn scan_tick(
 
     // Daily: reap dangling account-mirror owned records whose hash has left the provider
     // listing entirely. Without this, a `Verified` empty-provenance mirror record for a
-    // deleted/lapsed torrent is never cleaned (dedup/observe/Trigger-A/B all ignore an
-    // absent mirror record), so the `owned` table grows unbounded over the deployment's
-    // lifetime — slowing every O(all_owned) hot path (same rationale as the blacklist /
-    // upgrade-cursor prunes above). Store-only cleanup: the torrent is already gone, so
+    // deleted/lapsed torrent is never cleaned (dedup and observe ignore an absent mirror record,
+    // and the lifecycle removes only a title nobody lists), so the `owned` table grows unbounded
+    // over the deployment's lifetime — slowing every O(all_owned) hot path (same rationale as the
+    // blacklist / upgrade-cursor prunes above). Store-only cleanup: the torrent is already gone, so
     // there is nothing to delete and no active stream to interrupt. The first trusted listing on
     // or after the prune tick (`maintenance_due`) notes the absent records; the next trusted
     // listing reaps those still absent, so one listing that happens to miss a present torrent
@@ -1092,720 +1091,7 @@ async fn update_vfs(
     changes
 }
 
-// ── Trakt → wanted sync (SP2) ────────────────────────────────────────────────
-
-/// Refresh a token this many seconds before it expires, so a sync never races the expiry. It must
-/// stay well below Trakt's access-token lifetime (24 h since March 2025): a buffer as long as the
-/// lifetime made every sync refresh, rotating the single-use refresh token ~96 times a day, and a
-/// rotation lost to a failed write or the shutdown drain leaves the account needing re-enrolment.
-/// A short buffer is safe at any `TRAKT_SYNC_INTERVAL_SECS`: the check runs before every sync's
-/// reads, and the refresh token outlives its access token, so a token that expires between ticks
-/// is simply refreshed on the next one.
-const REFRESH_BUFFER_SECS: u64 = 3_600;
-
-/// Combine a user's Trakt reads into their materialised wanted-set rows. PURE and deterministic:
-/// it aggregates per `(media_type, tmdb_id)` across `watchlist` (sets `sources.watchlist`) and
-/// `in_progress` (sets `sources.in_progress`) — the `media_type` comes from the item — and is keyed
-/// by a `BTreeMap` so the output is sorted movies first, then by `tmdb_id`. Per title: a movie's
-/// `watched_state` reflects `watched.movies`; a show's reflects the matching
-/// `WatchedShow.watched_episodes` (else empty) and `show_status` is taken from the map (`None` when
-/// absent). `media_type` and the `WatchedState` variant always agree.
-/// A title in `in_progress` (`/sync/playback`) is one the user is partway through, so it is never
-/// written as finished: a movie as not watched, a show as `trakt_behind`. Trakt drops a title from
-/// `/sync/playback` once it has been watched through, so the only playback title the watch history
-/// reads as finished is a paused re-watch. Trigger A would delete it from under the viewer and then
-/// refuse to re-acquire it while the pause lasts. A paused re-watch of a show also has its watched
-/// set cut at the pause: a re-watch begun without resetting Trakt progress has every episode
-/// watched, so the catch-up skip set would otherwise acquire none of it, not even an episode lapsed
-/// since. A pause ([`crate::trakt_client::TraktItem::paused`]) is a re-watch position only when its
-/// episode had been watched BEFORE it was paused (its `last_watched_at`,
-/// [`crate::trakt_client::WatchedShow::episode_watched_at`], is earlier than its `paused_at`): the
-/// earliest such pause and every later episode then leave the watched set, so the re-watch
-/// acquires from the pause on. Any other pause (an episode never watched, as in a first watch
-/// stopped during the credits and never scrobbled, or one watched after it was paused) leaves the
-/// watched set as it is, so a first watch with an abandoned pause acquires only its unwatched
-/// episodes, never the ones watched since.
-/// `catchup_cutoff`: a Unix timestamp (seconds) bounding the **catch-up** source — a show you've
-/// watched is auto-wanted (so the reconciler acquires every aired episode you haven't watched,
-/// including ones that aired before your last watch) only if you last watched it at/after this
-/// instant. `None` = all-time (every watched show qualifies the lookback gate).
-/// `catchup_behind`: the shows to fold into the catch-up wanted-set. `sync_trakt_user` passes the
-/// within-lookback watched shows Trakt reports behind (≥1 unwatched aired episode) or that it could
-/// not ask about (a failed `show_progress`, no Trakt id: assumed behind), plus, when
-/// `REMOVE_FINISHED_SHOWS` is on, the caught-up finished+ended owned shows ([`shows_to_fold`]).
-/// `Some(set)` ⇒ a within-lookback watched show outside the set is NOT wanted, so fully-watched
-/// shows don't bloat the wanted-set. `None` ⇒ fall back to lookback-only (the pure path). Either
-/// way the reconciler still filters which episodes to acquire with TMDB air dates.
-pub(crate) fn build_wanted(
-    user: &str,
-    watchlist: &[crate::trakt_client::TraktItem],
-    in_progress: &[crate::trakt_client::TraktItem],
-    watched: &crate::trakt_client::WatchedData,
-    show_status: &std::collections::HashMap<u64, crate::tmdb_client::ShowStatus>,
-    catchup_cutoff: Option<i64>,
-    catchup_behind: Option<&std::collections::HashSet<u64>>,
-) -> Vec<crate::store::WantedRecord> {
-    use crate::store::{WantedRecord, WantedSources, WatchedState};
-    use crate::vfs::MediaType;
-
-    /// Per-tmdb_id aggregation of which sources want a title.
-    struct Agg {
-        media_type: MediaType,
-        watchlist: bool,
-        in_progress: bool,
-        /// In the user's `/sync/playback`: partway through it (see the doc above).
-        playback: bool,
-        /// A playback show's pauses ([`crate::trakt_client::TraktItem::paused`]).
-        paused: Vec<((u32, u32), i64)>,
-        /// First non-empty IMDB id seen for this title across its source rows.
-        imdb_id: Option<String>,
-    }
-    // Keyed by (media_type, tmdb_id): TMDB movie and TV id-spaces are independent, so a movie and a
-    // show that share a numeric id must NOT be merged into one record. BTreeMap keeps the output
-    // deterministically sorted (movies before shows, then by tmdb_id).
-    let mut agg: std::collections::BTreeMap<(MediaType, u64), Agg> =
-        std::collections::BTreeMap::new();
-    for item in watchlist {
-        let a = agg
-            .entry((item.media_type.clone(), item.tmdb_id))
-            .or_insert_with(|| Agg {
-                media_type: item.media_type.clone(),
-                watchlist: false,
-                in_progress: false,
-                playback: false,
-                paused: Vec::new(),
-                imdb_id: None,
-            });
-        a.watchlist = true;
-        if a.imdb_id.is_none() {
-            a.imdb_id = item.imdb_id.clone();
-        }
-    }
-    for item in in_progress {
-        let a = agg
-            .entry((item.media_type.clone(), item.tmdb_id))
-            .or_insert_with(|| Agg {
-                media_type: item.media_type.clone(),
-                watchlist: false,
-                in_progress: false,
-                playback: false,
-                paused: Vec::new(),
-                imdb_id: None,
-            });
-        a.in_progress = true;
-        a.playback = true;
-        a.paused.extend(item.paused.iter().copied());
-        if a.imdb_id.is_none() {
-            a.imdb_id = item.imdb_id.clone();
-        }
-    }
-    // Catch-up source: a show you've watched (within the lookback window) is treated as in-progress
-    // so the reconciler acquires the aired episodes you haven't watched (including ones that aired
-    // before your last watch). Movies are not caught up (a watched movie isn't "behind"). Which
-    // episodes to acquire is decided later in the reconciler with TMDB air dates; here we only
-    // widen the wanted-set (`sync_trakt_user` then marks the shows Trakt reports behind, see
-    // `mark_trakt_behind`).
-    for show in &watched.shows {
-        let within_lookback = match catchup_cutoff {
-            None => true,
-            Some(cutoff) => show.last_watched_at.is_some_and(|ts| ts >= cutoff),
-        };
-        if !within_lookback {
-            continue;
-        }
-        // Precise "behind?" gate: when a behind-set is supplied, a within-lookback watched show is
-        // caught up to acquire only if it has ≥1 unwatched aired episode. Without it (pure path /
-        // progress unavailable) fall back to lookback-only.
-        let behind = catchup_behind.is_none_or(|b| b.contains(&show.tmdb_id));
-        if !behind {
-            continue;
-        }
-        let a = agg
-            .entry((MediaType::Show, show.tmdb_id))
-            .or_insert_with(|| Agg {
-                media_type: MediaType::Show,
-                watchlist: false,
-                in_progress: false,
-                playback: false,
-                paused: Vec::new(),
-                imdb_id: None,
-            });
-        // Carry Trakt's IMDB id so a catch-up-ONLY show (not watchlisted/in-progress, so no
-        // TraktItem supplied one) is still scrapable — TMDB's IMDB mapping is incomplete for some
-        // titles (e.g. TVDB-only shows), and without this the show resolves to no IMDB id and is
-        // silently skipped by the acquire path.
-        if a.imdb_id.is_none() {
-            a.imdb_id = show.imdb_id.clone();
-        }
-        // A watchlisted show already wants its whole run, so catch-up is redundant there — only
-        // mark shows that aren't already on the watchlist.
-        if !a.watchlist {
-            a.in_progress = true;
-        }
-    }
-
-    // Index the watched shows by tmdb_id once so the per-entry lookup below is O(1), not a linear
-    // scan per show (which made the final map O(shows²)).
-    let watched_by_id: std::collections::HashMap<u64, &_> =
-        watched.shows.iter().map(|s| (s.tmdb_id, s)).collect();
-    // Same for watched movies — a `Vec::contains` per aggregated movie was O(movies × watched_movies);
-    // index into a set once so the membership test below is O(1).
-    let watched_movie_ids: std::collections::HashSet<u64> =
-        watched.movies.iter().copied().collect();
-
-    agg.into_iter()
-        .map(|((_mt, tmdb_id), a)| {
-            let (watched_state, status) = match a.media_type {
-                MediaType::Movie => (
-                    WatchedState::Movie {
-                        watched: !a.playback && watched_movie_ids.contains(&tmdb_id),
-                    },
-                    None,
-                ),
-                MediaType::Show => {
-                    // A paused re-watch resumes at its earliest pause on an episode watched before
-                    // it was paused: that episode and every later one are not counted as watched,
-                    // so the catch-up skip set lets it acquire from the pause on. Any other pause
-                    // (an unwatched episode: an abandoned first-watch pause) changes nothing.
-                    let watched_episodes = watched_by_id
-                        .get(&tmdb_id)
-                        .map(|s| {
-                            let watched_at: HashMap<(u32, u32), i64> =
-                                s.episode_watched_at.iter().copied().collect();
-                            let resume = a
-                                .paused
-                                .iter()
-                                .filter(|(episode, paused_at)| {
-                                    watched_at.get(episode).is_some_and(|at| at < paused_at)
-                                })
-                                .map(|(episode, _)| *episode)
-                                .min();
-                            s.watched_episodes
-                                .iter()
-                                .copied()
-                                .filter(|e| resume.is_none_or(|p| *e < p))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    (
-                        WatchedState::Show {
-                            watched_episodes,
-                            // `mark_trakt_behind` adds the catch-up shows Trakt reports behind.
-                            trakt_behind: a.playback,
-                        },
-                        show_status.get(&tmdb_id).copied(),
-                    )
-                }
-            };
-            WantedRecord {
-                user: user.to_string(),
-                tmdb_id,
-                media_type: a.media_type,
-                sources: WantedSources {
-                    watchlist: a.watchlist,
-                    in_progress: a.in_progress,
-                },
-                watched_state,
-                show_status: status,
-                imdb_id: a.imdb_id,
-            }
-        })
-        .collect()
-}
-
-/// Record Trakt's verdict on the catch-up shows in `wanted`: every show in `behind` (Trakt's own
-/// per-show progress reported an unwatched aired episode, or the sync couldn't ask — `show_progress`
-/// failed, no Trakt id — and assumed one) gets `trakt_behind`, so `wanted::user_finished` never
-/// reads it as finished on TMDB's aired set alone (TMDB can lack an episode Trakt counts as aired).
-/// A show the `REMOVE_FINISHED_SHOWS` finish-cleanup folds in is not in `behind` (Trakt reported it
-/// caught up), nor is a watchlist or playback show (never asked). `build_wanted` already marks a
-/// playback show behind (the user is partway through it), and a watchlisted show is never
-/// finished anyway. PURE.
-fn mark_trakt_behind(
-    wanted: &mut [crate::store::WantedRecord],
-    behind: &std::collections::HashSet<u64>,
-) {
-    for r in wanted
-        .iter_mut()
-        .filter(|r| r.media_type == MediaType::Show && behind.contains(&r.tmdb_id))
-    {
-        if let crate::store::WatchedState::Show { trakt_behind, .. } = &mut r.watched_state {
-            *trakt_behind = true;
-        }
-    }
-}
-
-/// The subset of caught-up, owned shows that are **Ended** (`ShowStatus::Ended`) — the finish-cleanup
-/// candidates. An unknown/absent status is treated conservatively as not-Ended (never finish-removed
-/// on a TMDB hiccup), as is any Returning/in-production show (it may still get more episodes). PURE.
-fn finished_ended_candidates(
-    caught_up_owned: &std::collections::HashSet<u64>,
-    statuses: &std::collections::HashMap<u64, crate::tmdb_client::ShowStatus>,
-) -> std::collections::HashSet<u64> {
-    caught_up_owned
-        .iter()
-        .copied()
-        .filter(|id| statuses.get(id) == Some(&crate::tmdb_client::ShowStatus::Ended))
-        .collect()
-}
-
-/// The shows to fold into the wanted-set: always the `behind` (catch-up) shows; plus the
-/// `finished_ended` owned shows ONLY when finish-removal is enabled (otherwise they're preview-only
-/// and must NOT be folded, so nothing is removed). PURE.
-fn shows_to_fold(
-    behind: &std::collections::HashSet<u64>,
-    finished_ended: &std::collections::HashSet<u64>,
-    remove_finished_shows: bool,
-) -> std::collections::HashSet<u64> {
-    let mut fold = behind.clone();
-    if remove_finished_shows {
-        fold.extend(finished_ended.iter().copied());
-    }
-    fold
-}
-
-/// Outcome of one `sync_trakt` pass: how many accounts were enrolled and how many synced without
-/// error. Consumed by the scheduler to decide whether the freshly-materialised `wanted` set is
-/// trustworthy enough to drive removals this cycle (see `removals_trustworthy`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SyncSummary {
-    pub enrolled: usize,
-    pub succeeded: usize,
-}
-
-impl SyncSummary {
-    /// Whether Trigger-A/B removals may fire against this cycle's `wanted` set. Removal decisions are
-    /// cross-user (a title is removed only when NO user wants it), so an untrustworthy `wanted` set can
-    /// delete engine-acquired content that a successful sync would re-confirm. The set is trustworthy
-    /// iff there are no enrolled accounts (an empty `wanted` set is then authoritative — nobody to want
-    /// anything) OR at least one account synced successfully this cycle. The dangerous case it guards:
-    /// the first tick after the v4→v5 migration CLEARS `wanted` while every account's sync fails (Trakt
-    /// unreachable), leaving an empty set that would otherwise Trigger-B-remove owned watchlist content.
-    pub fn removals_trustworthy(&self) -> bool {
-        self.enrolled == 0 || self.succeeded > 0
-    }
-}
-
-/// For every enrolled Trakt user, refresh near-expiry tokens, pull their Trakt reads + per-show
-/// TMDB status, and rewrite their `wanted` rows. A user whose sync fails (a non-transient token
-/// refresh failure, or any Trakt read failure) is `warn!`ed and flagged for re-enrolment
-/// (`needs_reenrolment = true`); a transient refresh failure (429/5xx/transport/incoherent answer)
-/// only skips the user this cycle, unflagged. Because `sync_trakt_user` performs all of its `wanted`
-/// writes only after every fetch has succeeded, either way that user's existing `wanted` rows are
-/// left untouched.
-pub async fn sync_trakt(
-    trakt: &std::sync::Arc<dyn crate::trakt_client::TraktClient>,
-    tmdb: &crate::tmdb_client::TmdbClient,
-    store: &crate::store::Store,
-    catchup_lookback_secs: Option<u64>,
-    remove_finished_shows: bool,
-) -> SyncSummary {
-    // The owned SHOW library is one shared household library, identical for every enrolled user, so
-    // read it ONCE per sync cycle rather than re-scanning `all_owned()` inside each `sync_trakt_user`
-    // (the catch-up finish-cleanup gate only needs the set of owned show tmdb ids). A view that is at
-    // most one cycle stale is fine — finish-cleanup self-corrects next sync.
-    let owned_show_ids: std::collections::HashSet<u64> = store
-        .all_owned()
-        .await
-        .into_iter()
-        .filter(|(_, r)| matches!(r.request.kind, MediaKind::Series))
-        .map(|(_, r)| r.request.tmdb_id)
-        .collect();
-
-    // Read the whole `wanted` table ONCE and bucket by user, rather than re-scanning it inside every
-    // `sync_trakt_user` (an O(users × total_wanted_rows) N+1 — mirrors the `owned_show_ids` hoist
-    // above). Only `sync_trakt` writes `wanted`, and it runs sequentially, so a per-user prune set
-    // read here is identical to reading it at the user's turn.
-    let mut existing_wanted_by_user: std::collections::HashMap<
-        String,
-        Vec<(crate::vfs::MediaType, u64)>,
-    > = std::collections::HashMap::new();
-    for r in store.all_wanted().await {
-        existing_wanted_by_user
-            .entry(r.user.clone())
-            .or_default()
-            .push((r.media_type.clone(), r.tmdb_id));
-    }
-
-    let mut summary = SyncSummary::default();
-    for (slug, tokens) in store.all_trakt_tokens().await {
-        summary.enrolled += 1;
-        let outcome = sync_trakt_user(
-            trakt,
-            tmdb,
-            store,
-            &slug,
-            tokens.clone(),
-            catchup_lookback_secs,
-            remove_finished_shows,
-            &owned_show_ids,
-            existing_wanted_by_user
-                .get(&slug)
-                .map(|v| v.as_slice())
-                .unwrap_or(&[]),
-        )
-        .await;
-        match outcome {
-            // Only a genuine materialisation counts toward `succeeded` (→ `removals_trustworthy`).
-            Ok(UserSync::Synced) => summary.succeeded += 1,
-            // A concurrent token rotation won the refresh CAS, a transient refresh failure
-            // (429/5xx/transport/incoherent answer, `trakt_client::refresh_error_is_transient`), or
-            // the account was removed mid-cycle: nothing was materialised, so it is neither a failure
-            // (don't flag) nor a confirmation (don't count) — leaving an unconfirmed `wanted` set out
-            // of the trustworthy tally.
-            Ok(UserSync::Skipped) => {}
-            Err(e) => {
-                warn!(
-                    "Trakt sync failed for {}: {}; flagging account for re-enrolment",
-                    slug, e
-                );
-                // A successful refresh inside sync_trakt_user persists a fresh (single-use) token before a
-                // later read can fail; re-read so we don't clobber it with the stale pre-refresh snapshot.
-                // If the account is GONE (the operator clicked "Remove" on the enrolment page since this
-                // pass snapshotted the token list), do NOT resurrect it from the stale snapshot — skip.
-                let Some(current) = store.get_trakt_tokens(slug.clone()).await else {
-                    continue;
-                };
-                // Flip ONLY the flag via the same refresh-keyed compare-and-swap the refresh paths use
-                // (`update_trakt_tokens_if_refresh_matches`). A blind `put_trakt_tokens` here would
-                // resurrect an account removed — or clobber a token rotated by a concurrent `/refresh` —
-                // in the get→write window; the CAS makes both a no-op. Setting the flag never rotates
-                // `refresh`, so keying on `current.refresh` is safe.
-                if let Err(pe) = store
-                    .update_trakt_tokens_if_refresh_matches(
-                        slug.clone(),
-                        current.refresh.clone(),
-                        |c| {
-                            c.needs_reenrolment = true;
-                        },
-                    )
-                    .await
-                {
-                    error!("Failed to persist re-enrolment flag for account: {}", pe);
-                }
-            }
-        }
-    }
-    summary
-}
-
-/// Outcome of syncing one Trakt user (distinct from an `Err`, which flags the account).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UserSync {
-    /// The user's `wanted` set was materialised (pruned + written) this cycle — a genuine
-    /// confirmation, so `removals_trustworthy` may rely on it.
-    Synced,
-    /// Nothing was materialised this cycle: a concurrent token rotation won the refresh CAS, a
-    /// transient refresh failure (429/5xx/transport/incoherent answer,
-    /// `trakt_client::refresh_error_is_transient`), or the account was removed mid-cycle. A benign
-    /// no-op — it must NOT count as a confirmed sync, or an unconfirmed (possibly stale/empty)
-    /// `wanted` set could be treated as trustworthy for removals.
-    Skipped,
-}
-
-/// Sync one user. Returns `Err` (so `sync_trakt` flags the account) on a non-transient token-refresh
-/// failure (e.g. a 4xx `invalid_grant`) or any Trakt-read failure; a TMDB hiccup is tolerated (it is
-/// not a de-auth). All `wanted` writes happen only after every Trakt fetch has succeeded, so an early
-/// error leaves `wanted` intact. Returns `Ok(UserSync::Synced)` when the `wanted` set was
-/// materialised, or `Ok(UserSync::Skipped)` when a concurrent token rotation, a transient refresh
-/// failure or a mid-cycle removal made it a no-op (not counted as a sync).
-///
-/// NOTE: store-write errors (`replace_user_wanted_if_enrolled`/the token CAS) also propagate as
-/// `Err` and therefore trigger `needs_reenrolment`; this is intentional and self-healing — the
-/// flag is cleared on the next successful sync.
-#[allow(clippy::too_many_arguments)] // shared handles + per-user state + per-cycle inputs; one caller
-async fn sync_trakt_user(
-    trakt: &std::sync::Arc<dyn crate::trakt_client::TraktClient>,
-    tmdb: &crate::tmdb_client::TmdbClient,
-    store: &crate::store::Store,
-    slug: &str,
-    mut tokens: crate::store::TraktTokens,
-    catchup_lookback_secs: Option<u64>,
-    remove_finished_shows: bool,
-    owned_show_ids: &std::collections::HashSet<u64>,
-    existing_wanted: &[(crate::vfs::MediaType, u64)],
-) -> Result<UserSync, crate::error::AppError> {
-    use crate::store::TraktTokens;
-    use crate::vfs::MediaType;
-
-    // Refresh if at/near expiry, persisting the fresh tokens before using them.
-    let now = crate::now_unix_secs();
-    if tokens.expires_at <= now + REFRESH_BUFFER_SECS {
-        let r = match trakt.refresh(&tokens.refresh).await {
-            Ok(r) => r,
-            Err(e) => {
-                // Mirror `enrolment::refresh_account`: if a concurrent refresh (another `/refresh`
-                // POST, or an overlapping sync) already rotated the single-use refresh token since
-                // we snapshotted it, Trakt invalidated OUR token on that other success — so this
-                // failure is a false alarm, not a de-auth. Skip this cycle (the rotated token is used
-                // next time) rather than propagating, which would wrongly flag the healthy account
-                // for re-enrolment. A genuine refresh failure (token unchanged) still propagates, and
-                // a later READ failure still flags — the guard is scoped to the refresh cause only.
-                if let Some(stored) = store.get_trakt_tokens(slug.to_string()).await {
-                    if stored.refresh != tokens.refresh {
-                        info!(
-                            "trakt: refresh for '{}' failed on a since-rotated token (concurrent refresh) — skipping this cycle",
-                            slug
-                        );
-                        return Ok(UserSync::Skipped);
-                    }
-                }
-                // A throttle, 5xx or transport failure is transient, not a de-auth: skip this cycle
-                // (no flag, `wanted` untouched, not counted as a confirmed sync) and refresh again
-                // next time. If Trakt did rotate the token before failing, that refresh gets a 4xx
-                // `invalid_grant` and flags the account then.
-                if crate::trakt_client::refresh_error_is_transient(&e) {
-                    info!(
-                        "trakt: refresh for '{}' failed transiently ({}) — skipping this cycle",
-                        slug, e
-                    );
-                    return Ok(UserSync::Skipped);
-                }
-                return Err(e);
-            }
-        };
-        // Match `enrolment::refresh_account`: keep the existing refresh token if Trakt returns an
-        // empty one (don't blank a still-valid token and force re-enrolment), and use
-        // `saturating_add` for the expiry so a pathological `created_at + expires_in` can't overflow.
-        let refresh = if r.refresh_token.is_empty() {
-            tokens.refresh.clone()
-        } else {
-            r.refresh_token
-        };
-        let new_tokens = TraktTokens {
-            access: r.access_token,
-            refresh,
-            // Share `enrolment::token_expires_at` so a refresh response that omits `created_at`
-            // (parsed to `0`) falls back to the wall clock instead of stamping expiry
-            // `expires_in` after the 1970 epoch — which would read as permanently expired and force a
-            // single-use-token refresh on every sync tick (refresh churn against the rate limiter).
-            expires_at: crate::enrolment::token_expires_at(r.created_at, r.expires_in),
-            username: tokens.username.clone(),
-            needs_reenrolment: false,
-        };
-        // Persist via the store-level compare-and-swap keyed on the refresh token we just used, so the
-        // read → compare → write is atomic (mirrors `enrolment::refresh_account`). If the account was
-        // removed during the refresh window, or a concurrent refresh (a `/refresh` POST) already
-        // rotated the single-use token, the CAS skips the write — do NOT resurrect/clobber it; skip the
-        // rest of this user's sync (the stored token is used next cycle).
-        let nt = new_tokens.clone();
-        let applied = store
-            .update_trakt_tokens_if_refresh_matches(
-                slug.to_string(),
-                tokens.refresh.clone(),
-                move |current| {
-                    *current = nt;
-                },
-            )
-            .await?;
-        if !applied {
-            return Ok(UserSync::Skipped);
-        }
-        tokens = new_tokens;
-    }
-
-    // Pull reads. Any error propagates → the account is flagged by `sync_trakt`.
-    let watchlist = trakt.watchlist(&tokens.access).await?;
-    let in_progress = trakt.in_progress(&tokens.access).await?;
-    let watched = trakt.watched(&tokens.access).await?;
-
-    // Shows already wanted via watchlist/in-progress are wanted regardless of catch-up progress.
-    let wl_ip_shows: std::collections::HashSet<u64> = watchlist
-        .iter()
-        .chain(in_progress.iter())
-        .filter(|i| i.media_type == MediaType::Show)
-        .map(|i| i.tmdb_id)
-        .collect();
-
-    // Precise catch-up gate: for each watched show within the lookback window that isn't already
-    // wanted, ask Trakt whether the user has an unwatched *aired* episode (`show_progress`). Only
-    // genuinely-behind shows enter `behind` (and so the catch-up wanted-set) — a fully-watched show
-    // no longer bloats the set or drives a fruitless reconcile each cycle. On a missing Trakt id or a
-    // progress error we conservatively include the show (degrade to the old lookback-only behaviour
-    // rather than silently dropping a possibly-behind title; it self-corrects next sync).
-    let catchup_cutoff: Option<i64> = catchup_lookback_secs.map(|s| now.saturating_sub(s) as i64);
-    let mut behind: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    // Owned, caught-up (per Trakt progress) shows — finish-cleanup candidates IF they're Ended.
-    let mut caught_up_owned: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    for show in &watched.shows {
-        let within = match catchup_cutoff {
-            None => true,
-            Some(c) => show.last_watched_at.is_some_and(|ts| ts >= c),
-        };
-        if !within || wl_ip_shows.contains(&show.tmdb_id) {
-            continue;
-        }
-        let is_behind = match show.trakt_id {
-            Some(tid) => match trakt.show_progress(&tokens.access, tid).await {
-                Ok(p) => {
-                    debug!(
-                        "trakt: {} catch-up tmdb {} progress {}/{} behind={}",
-                        slug, show.tmdb_id, p.completed, p.aired, p.behind
-                    );
-                    p.behind
-                }
-                Err(e) => {
-                    warn!(
-                        "trakt: {} show_progress(tmdb {}, trakt {}) failed: {}; treating as behind",
-                        slug, show.tmdb_id, tid, e
-                    );
-                    true
-                }
-            },
-            None => {
-                debug!(
-                    "trakt: {} catch-up tmdb {} has no Trakt id; treating as behind",
-                    slug, show.tmdb_id
-                );
-                true
-            }
-        };
-        if is_behind {
-            behind.insert(show.tmdb_id);
-        } else if owned_show_ids.contains(&show.tmdb_id) {
-            // Caught up (all aired watched) AND owned → a finish-cleanup candidate if it's Ended.
-            // `owned_show_ids` (the shared household show library) is computed ONCE per sync cycle
-            // by the caller rather than re-scanning `all_owned()` for every enrolled user.
-            caught_up_owned.insert(show.tmdb_id);
-        }
-    }
-
-    // Per-show TMDB status for shows that will be wanted (watchlist/in-progress + behind catch-up)
-    // PLUS the caught-up-owned shows (so we can tell which are Ended → finish-cleanup candidates). A
-    // TMDB failure must NOT fail the whole sync — skip that show (→ show_status None, treated
-    // conservatively as not-Ended, so it's never finish-removed on an unknown status).
-    let mut show_ids: std::collections::HashSet<u64> = wl_ip_shows.clone();
-    show_ids.extend(behind.iter().copied());
-    show_ids.extend(caught_up_owned.iter().copied());
-    let mut statuses: std::collections::HashMap<u64, crate::tmdb_client::ShowStatus> =
-        std::collections::HashMap::new();
-    for tmdb_id in show_ids {
-        match tmdb.show_status(tmdb_id).await {
-            Ok(s) => {
-                statuses.insert(tmdb_id, s);
-            }
-            Err(e) => warn!(
-                "TMDB show_status({}) failed for {}: {}; treating status as unknown",
-                tmdb_id, slug, e
-            ),
-        }
-    }
-
-    // Finish-cleanup candidates = caught-up (per Trakt's OWN progress signal) + owned + ENDED. These
-    // aren't "behind" for acquisition, but folding them into the wanted-set lets the episode
-    // monitor's (`monitor_episodes`) Trigger-A finish removal fire on its next run (every
-    // TRAKT_EPISODE_CHECK_INTERVAL_SECS, idle-gated; the Trakt cycle's `reconcile_wanted` does only
-    // Trigger B for shows). Trigger A / the Show acquire-guard are decided by `user_finished`
-    // over the TMDB aired set, so the fold removes the show AND the acquire path acquires nothing ONLY
-    // when TMDB and Trakt agree on the aired episodes. If TMDB lists an aired episode that Trakt's
-    // watched set lacks (specials/numbering drift), the TMDB-authoritative reconcile instead treats
-    // the show as not-fully-watched: it is NOT removed and catch-up acquires that genuinely-unwatched
-    // episode — internally consistent, not a phantom acquire. The opposite drift (Trakt counts an
-    // aired episode TMDB lacks) puts the show in `behind`, as does a failed progress check; such a
-    // show is marked `trakt_behind` below, which keeps `user_finished` false, so it is never
-    // finish-removed either. Gated on `remove_finished_shows`: when OFF we only LOG the candidates (a
-    // preview) and do NOT fold them, so nothing is removed.
-    let finished_ended = finished_ended_candidates(&caught_up_owned, &statuses);
-    if !finished_ended.is_empty() {
-        // Folding a show in only hands it to the episode monitor: its removal is idle-gated and
-        // happens only if TMDB's aired set agrees it is finished (`execute_remove` logs it).
-        info!(
-            "trakt: {} — {} finished+ended owned show(s) {}",
-            slug,
-            finished_ended.len(),
-            if remove_finished_shows {
-                "handed to the episode monitor for finish removal (idle-gated; kept if TMDB lists an aired episode Trakt has not marked watched)"
-            } else {
-                "would be removed (preview — set REMOVE_FINISHED_SHOWS=true to remove)"
-            }
-        );
-        debug!(
-            "trakt: {} finished+ended owned tmdb ids: {:?}",
-            slug, finished_ended
-        );
-    }
-
-    // Shows to fold into the wanted-set: always the behind (catch-up) shows; plus the finished+ended
-    // owned shows ONLY when removal is enabled.
-    let fold = shows_to_fold(&behind, &finished_ended, remove_finished_shows);
-
-    // Build the user's new wanted-set and write it: prune rows no longer wanted, then upsert.
-    let mut new = build_wanted(
-        slug,
-        &watchlist,
-        &in_progress,
-        &watched,
-        &statuses,
-        catchup_cutoff,
-        Some(&fold),
-    );
-    mark_trakt_behind(&mut new, &behind);
-    debug!(
-        "trakt: {} — watchlist={} in_progress={} → {} wanted titles; in_progress=[{}]; wanted_shows={:?}",
-        slug,
-        watchlist.len(),
-        in_progress.len(),
-        new.len(),
-        in_progress
-            .iter()
-            .map(|i| format!("{:?}:{}", i.media_type, i.tmdb_id))
-            .collect::<Vec<_>>()
-            .join(", "),
-        new.iter()
-            .filter(|r| r.media_type == MediaType::Show)
-            .map(|r| r.tmdb_id)
-            .collect::<Vec<_>>()
-    );
-    // Prune rows no longer wanted, keyed by (media_type, tmdb_id) so a movie and a show that share
-    // a numeric id are tracked independently. `existing_wanted` is this user's slice of the
-    // once-per-cycle `all_wanted` snapshot taken by `sync_trakt` (no per-user re-scan).
-    let new_keys: std::collections::HashSet<(MediaType, u64)> = new
-        .iter()
-        .map(|r| (r.media_type.clone(), r.tmdb_id))
-        .collect();
-    let stale: Vec<(MediaType, u64)> = existing_wanted
-        .iter()
-        .filter(|k| !new_keys.contains(k))
-        .cloned()
-        .collect();
-    // An account removed mid-cycle (the operator clicked "Remove" on /trakt/accounts since
-    // `sync_trakt` snapshotted the token list) has already had its tokens AND its `wanted` rows
-    // deleted (`enrolment::remove_account`). Our in-memory access token is still valid — removing
-    // locally does not revoke it at Trakt — and no refresh may have run this cycle, so the refresh
-    // CAS never fired. Writing anyway would RESURRECT the pruned rows as permanent orphans: the only
-    // pruner of `wanted` is this function, which never processes a tokenless slug again, so each
-    // resurrected row pins its title as wanted forever and blocks Trigger-B cleanup — exactly the
-    // leak `remove_account` exists to prevent. The store checks for the token row and writes the
-    // whole set in ONE transaction, so a removal can't land between the check and the writes.
-    if !store
-        .replace_user_wanted_if_enrolled(slug.to_string(), stale, new)
-        .await?
-    {
-        debug!("trakt: {slug} — account removed mid-cycle; skipping wanted writes");
-        return Ok(UserSync::Skipped);
-    }
-
-    // Clear a stale re-enrolment flag now that this sync has succeeded, via the same refresh-keyed
-    // compare-and-swap the refresh paths use (`update_trakt_tokens_if_refresh_matches`). This branch
-    // runs only when NO refresh occurred this cycle (a refresh already clears the flag and leaves
-    // `tokens.needs_reenrolment == false`), so `tokens` is the pre-sync snapshot; a concurrent
-    // `/refresh`/enrolment may have rotated access/refresh during this user's read window. The CAS
-    // writes only while the stored refresh still equals the snapshot's, so it can neither clobber a
-    // freshly-rotated token nor resurrect a concurrently-removed account (a plain get-then-put
-    // would race in the get→write window). Clearing the flag never rotates `refresh`, so keying on
-    // `tokens.refresh` is safe.
-    if tokens.needs_reenrolment {
-        store
-            .update_trakt_tokens_if_refresh_matches(slug.to_string(), tokens.refresh.clone(), |c| {
-                c.needs_reenrolment = false;
-            })
-            .await?;
-    }
-
-    Ok(UserSync::Synced)
-}
-
-// ── reconcile_wanted (SP2) ───────────────────────────────────────────────────
+// ── account mirror, dedup and the watchlist lifecycle ───────────────────────
 
 /// Map the scraper's `MediaKind` to the VFS `MediaType` (explicit Movie↔Movie / Series↔Show).
 fn media_type_of(kind: MediaKind) -> MediaType {
@@ -2289,8 +1575,8 @@ pub(crate) fn multi_feature_hashes<'a>(
 ///
 /// There is **no protected "manual" class**: a mirrored torrent is recorded with **empty
 /// provenance** (no `Manual` entry), so it is owned exactly like an engine-acquired title — eligible
-/// for the daily quality-upgrade / consolidation path — while still being kept (empty provenance +
-/// no Trakt wanter means neither removal trigger fires). The IMDB id is resolved from TMDB so the
+/// for the daily quality-upgrade / consolidation path, and kept or removed by the watchlist
+/// lifecycle like any other copy of its title. The IMDB id is resolved from TMDB so the
 /// upgrade engine (IMDB-keyed) can actually re-scrape it; a per-title cache avoids repeat lookups in
 /// a pass. A resolution failure is non-fatal — the record is still written, but with an empty
 /// `imdb_id` it is then kept yet NOT upgrade/re-acquire-eligible (both need an IMDB id) until the
@@ -2354,8 +1640,8 @@ pub(crate) async fn record_mirror_owned(
     // Hashes the engine has REJECTED (wrong title / bad audio / corrupt / multi-pack / dead). Never
     // re-adopt one as a mirror copy: a torrent that `observe`/upgrade-staging rejected (and
     // blacklisted) but couldn't immediately delete — or that a concurrent scan caught mid-staging —
-    // must not be resurrected as a `Verified` empty-provenance record (which removal triggers can't
-    // reclaim). Loaded once per tick; hash-scoped so it catches a wrong-title re-identification too.
+    // must not be resurrected as a `Verified` empty-provenance record of a release the engine
+    // rejected. Loaded once per tick; hash-scoped so it catches a wrong-title re-identification too.
     let blacklisted: std::collections::HashSet<String> = store.all_blacklisted_hashes().await;
     // Consistency reaper for a narrow race: a scan adopting a torrent that upgrade staging then
     // rejects, deletes and blacklists (the blacklisting gates: WrongTitle / MoviePack /
@@ -2421,7 +1707,7 @@ pub(crate) async fn record_mirror_owned(
     }
     // A mirror record of a torrent whose cached info lists no video file is dropped, store-only:
     // nothing can be played from it, yet its listed hash read as an owned, available copy, so the
-    // reconciler never re-acquired a wanted movie, and `acquire` answered every episode of a wanted
+    // reconciler never re-acquired a listed movie, and `acquire` answered every episode of a listed
     // show with it (`monitor_episodes` then stopped asking). Earlier builds adopted such a torrent
     // (a lapsed TorBox entry, or one first seen with `files: null`); the loop below no longer does,
     // and adopts it with real `provides` and quality once its files are back. Only a record that
@@ -2553,9 +1839,8 @@ pub(crate) async fn record_mirror_owned(
                 spoken_languages: None,
                 metadata: metadata.clone(),
             },
-            // Empty provenance: owned + upgradeable, NOT a protected manual class. No Trakt wanter
-            // and no watchlist provenance means neither removal trigger fires, so the user's
-            // pre-existing library is kept while still following the normal upgrade path.
+            // Empty provenance: owned + upgradeable, NOT a protected manual class. It marks a copy
+            // added to the library directly; the lifecycle keeps or removes it with its title.
             provenance: Provenance { entries: vec![] },
             added_at: now,
             status: OwnedStatus::Verified,
@@ -2571,7 +1856,7 @@ pub(crate) async fn record_mirror_owned(
         // provenance-bearing record for this hash since the snapshot was taken. A check-then-blind-
         // `put_owned` leaves a race window between the two transactions; `put_owned_if_absent` does the
         // check-and-insert in one transaction, so the mirror can never clobber real provenance with an
-        // empty one (which would silently make an engine-acquired title an un-removable mirror copy).
+        // empty one (which would silently relabel an engine-acquired copy as one added directly).
         match store.put_owned_if_absent(hash.clone(), rec).await {
             Ok(true) => recorded += 1,
             Ok(false) => {} // a record already exists for this hash — leave it intact
@@ -2586,35 +1871,25 @@ pub(crate) async fn record_mirror_owned(
     }
 }
 
-/// The provenance to record AT ACQUIRE TIME: one entry per (user, source) that currently wants
-/// the title. PURE and deterministic — de-duplicated, never includes `Manual` (manual origins are
-/// account-mirror adds, not Trakt-driven acquisitions, so they are never derived from a wanted-set).
-pub(crate) fn provenance_from_wanted(wanted: &[WantedRecord]) -> Provenance {
+/// The provenance an acquisition records: one `Watchlist` entry per user who lists the title, in
+/// the listers' order. It never holds `Manual`. The lifecycle does not read provenance; it tells a
+/// copy the service fetched from one added to the library directly.
+pub(crate) fn provenance_from_listers(listers: &[Lister]) -> Provenance {
     let mut prov = Provenance {
         entries: Vec::new(),
     };
-    for r in wanted {
-        if r.sources.watchlist {
-            let e = ProvenanceEntry::Watchlist {
-                user: r.user.clone(),
-            };
-            if !prov.entries.contains(&e) {
-                prov.entries.push(e);
-            }
-        }
-        if r.sources.in_progress {
-            let e = ProvenanceEntry::InProgress {
-                user: r.user.clone(),
-            };
-            if !prov.entries.contains(&e) {
-                prov.entries.push(e);
-            }
+    for l in listers {
+        let e = ProvenanceEntry::Watchlist {
+            user: l.user_id.clone(),
+        };
+        if !prov.entries.contains(&e) {
+            prov.entries.push(e);
         }
     }
     prov
 }
 
-/// One reconcile decision, derived purely from the store + provider listing. Executed by
+/// One reconcile decision, derived from the store and the provider listing. Executed by
 /// `execute_acquire` / `execute_remove`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReconcileOp {
@@ -2624,38 +1899,49 @@ pub(crate) enum ReconcileOp {
         season: Option<u32>,
         episode: Option<u32>,
         provenance: Provenance,
-        /// IMDB id Trakt supplied for this title (preferred over re-deriving from TMDB).
+        /// The title's stored IMDB id (preferred over asking TMDB's `external_ids` again).
         imdb_id: Option<String>,
+        /// The oldest `added_at` among the listers who added the title in the UI.
+        ui_added_at: Option<u64>,
     },
+    /// Remove every copy of the title.
     Remove {
+        media_type: MediaType,
         tmdb_id: u64,
         hashes: Vec<String>,
     },
 }
 
-/// The IMDB id Trakt supplied for a title (first non-empty across its wanted rows). Preferred over
-/// re-deriving from TMDB, whose `external_ids` are incomplete for some titles (e.g. a TVDB-only
-/// show), which would otherwise leave the title permanently unacquirable.
-fn imdb_hint_from_wanted(wanted: &[WantedRecord]) -> Option<String> {
-    wanted
-        .iter()
-        .find_map(|r| r.imdb_id.clone().filter(|s| !s.trim().is_empty()))
+/// The IMDB id to fetch a title with: its `titles` record's, else the first non-empty
+/// `request.imdb_id` of its owned group. `None` leaves it to TMDB's `external_ids`
+/// ([`build_acquire_request`]), which are incomplete for some titles (e.g. a TVDB-only show).
+async fn stored_imdb_id(
+    store: &Store,
+    media_type: MediaType,
+    tmdb_id: u64,
+    owned_group: Option<&OwnedGroup>,
+) -> Option<String> {
+    store
+        .get_title(media_type, tmdb_id)
+        .await
+        .and_then(|t| t.imdb_id)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| owned_group.and_then(|g| g.imdb_id.clone()))
 }
 
-/// Pick the IMDB id to scrape with: Trakt's (preferred — present whenever Trakt knows the title)
-/// else TMDB's `external_ids` (can be missing for TVDB-only titles). `None` ⇒ no IMDB id anywhere,
-/// so the title is unacquirable via the IMDB-keyed scraper and is skipped (not an error).
-fn choose_imdb(trakt_hint: Option<String>, tmdb_external: Option<String>) -> Option<String> {
-    trakt_hint
-        .filter(|s| !s.trim().is_empty())
+/// Pick the IMDB id to scrape with: the stored one (`hint`, preferred) else TMDB's `external_ids`
+/// (can be missing for TVDB-only titles). `None` ⇒ no IMDB id anywhere, so the title is
+/// unacquirable via the IMDB-keyed scraper and is skipped (not an error).
+fn choose_imdb(hint: Option<String>, tmdb_external: Option<String>) -> Option<String> {
+    hint.filter(|s| !s.trim().is_empty())
         .or_else(|| tmdb_external.filter(|s| !s.trim().is_empty()))
 }
 
-/// Build the `AcquireRequest` for `tmdb_id`: resolve the IMDB id (preferring Trakt's `imdb_hint`
-/// over TMDB's `external_ids`) and (title, year, original + spoken languages) from TMDB. Returns
-/// `Ok(None)` when no IMDB id exists anywhere — the title can't be scraped (Torrentio is
-/// IMDB-keyed) and is skipped quietly. Any TMDB failure → `Err` (the caller logs and skips). Tested
-/// offline against a loopback TMDB (`monitor_episodes_tests`).
+/// Build the `AcquireRequest` for `tmdb_id`: resolve the IMDB id (preferring the stored
+/// `imdb_hint` over TMDB's `external_ids`) and (title, year, original + spoken languages) from
+/// TMDB. Returns `Ok(None)` when no IMDB id exists anywhere — the title can't be scraped
+/// (Torrentio is IMDB-keyed) and is skipped quietly. Any TMDB failure → `Err` (the caller logs and
+/// skips). Tested offline against a loopback TMDB (`monitor_episodes_tests`).
 async fn build_acquire_request(
     tmdb: &TmdbClient,
     tmdb_id: u64,
@@ -2665,10 +1951,10 @@ async fn build_acquire_request(
     imdb_hint: Option<String>,
 ) -> Result<Option<AcquireRequest>, AppError> {
     let media_type = media_type_of(kind);
-    // Only hit TMDB's external_ids when Trakt didn't already give us a USABLE IMDB id. Gate on
-    // non-emptiness (not mere `Some`-ness) so a `Some("")`/whitespace hint doesn't suppress the
-    // TMDB fallback and then get filtered to `None` by `choose_imdb` — which would silently skip a
-    // title TMDB could have resolved. This matches `choose_imdb`'s own non-empty filter.
+    // Only hit TMDB's external_ids when no USABLE IMDB id is stored. Gate on non-emptiness (not
+    // mere `Some`-ness) so a `Some("")`/whitespace hint doesn't suppress the TMDB fallback and then
+    // get filtered to `None` by `choose_imdb` — which would silently skip a title TMDB could have
+    // resolved. This matches `choose_imdb`'s own non-empty filter.
     let has_usable_hint = imdb_hint.as_deref().is_some_and(|s| !s.trim().is_empty());
     let tmdb_external = if has_usable_hint {
         None
@@ -2702,23 +1988,17 @@ async fn build_acquire_request(
 /// merged provenance across those hashes, the union of owned `(season, episode)` pairs, and the
 /// `media_type` taken from the records' requests. Built by [`group_owned_by_tmdb`].
 pub(crate) struct OwnedGroup {
+    /// Every copy of the title, engine-acquired and account-mirror alike, in hash order. A
+    /// removal takes all of them.
     pub hashes: Vec<String>,
-    /// The subset of `hashes` that are ENGINE-acquired — i.e. their owned record carries at least
-    /// one provenance entry (Trakt watchlist/in-progress, or Manual). Account-mirror records (the
-    /// user's pre-existing library) are recorded with EMPTY provenance and are therefore excluded.
-    /// Trigger **B** (abandoned watchlist) removal targets ONLY these hashes, so a pre-existing mirror
-    /// copy that happens to share a `tmdb_id` with a watchlist-acquired episode is never deleted when
-    /// the watchlist is abandoned. Trigger **A** finish-removal likewise targets only these hashes —
-    /// the FULL set (incl. mirror copies) is reclaimed in exactly ONE case: a **show** finish-cleanup
-    /// when `REMOVE_FINISHED_SHOWS` is on (see [`removal_hashes`]). `hashes` (the full set) is also
-    /// used for availability, the dedup pass, and `owned_episodes`.
-    pub engine_hashes: Vec<String>,
     pub provenance: Provenance,
     pub owned_episodes: Vec<(u32, u32)>,
     pub media_type: MediaType,
     /// Per record: what it supplies, so `monitor_episodes` can count an episode as covered only
     /// while a record that supplies it is present or still `Pending` (see `plan_episode_actions`).
     pub coverage: Vec<RecordCoverage>,
+    /// The first non-empty `request.imdb_id` among the group's records, in hash order.
+    pub imdb_id: Option<String>,
 }
 
 /// One owned record's share of an [`OwnedGroup`].
@@ -2747,21 +2027,19 @@ pub(crate) async fn group_owned_by_tmdb(
             .entry((mt.clone(), rec.request.tmdb_id))
             .or_insert_with(|| OwnedGroup {
                 hashes: Vec::new(),
-                engine_hashes: Vec::new(),
                 provenance: Provenance {
                     entries: Vec::new(),
                 },
                 owned_episodes: Vec::new(),
                 media_type: mt.clone(),
                 coverage: Vec::new(),
+                imdb_id: None,
             });
         let lc = hash.to_ascii_lowercase();
-        // An owned record with NO provenance entries is an account-mirror (pre-existing) record;
-        // only records with provenance are engine-acquired and thus lifecycle-removable.
-        if !rec.provenance.entries.is_empty() {
-            group.engine_hashes.push(lc.clone());
-        }
         group.provenance.merge(&rec.provenance);
+        if group.imdb_id.is_none() && !rec.request.imdb_id.trim().is_empty() {
+            group.imdb_id = Some(rec.request.imdb_id.clone());
+        }
         // SP3: prefer the recorded `provides` (a pack supplies many episodes); fall back to the
         // request's single (season, episode) for pre-SP3 records that have no `provides` yet.
         let episodes: Vec<(u32, u32)> = if rec.provides.is_empty() {
@@ -2785,38 +2063,6 @@ pub(crate) async fn group_owned_by_tmdb(
         g.owned_episodes.dedup();
     }
     owned_by
-}
-
-/// The owned hashes to delete for a lifecycle removal, per the trigger reason. Pre-existing
-/// account-mirror copies (empty provenance — the user's own library, in `hashes` but NOT
-/// `engine_hashes`) are **protected by default** and reclaimed in exactly one Trigger-A case:
-/// - `Finished` (Trigger A) **for a show with `REMOVE_FINISHED_SHOWS` on**: the FULL set — this is
-///   the opt-in "remove a fully-watched ended show, incl. ones already in the library" cleanup, which
-///   folds such shows into the wanted-set so this trigger fires; the mirror copy IS the thing to
-///   reclaim, so a blanket `engine_hashes` here would make it a no-op.
-/// - `Finished` otherwise (a **movie**, which `REMOVE_FINISHED_SHOWS` never folds; or a **show with
-///   the flag off**): only the engine-acquired hashes. The sync never writes a title still in Trakt
-///   `/sync/playback` as finished (`build_wanted`), so this is a backstop: whatever reads as
-///   finished there must NOT delete the user's pre-existing library, content the engine never
-///   acquired.
-/// - `Abandoned` (Trigger B): only the engine-acquired hashes — un-watchlisting a Trakt title must
-///   never delete content the user added to their debrid account themselves (the mirror "kept"
-///   guarantee). A mirror copy of an earlier season survives abandonment of a later-season watchlist.
-fn removal_hashes(
-    g: &OwnedGroup,
-    reason: crate::wanted::RemoveReason,
-    remove_finished_shows: bool,
-) -> Vec<String> {
-    match reason {
-        crate::wanted::RemoveReason::Finished
-            if g.media_type == MediaType::Show && remove_finished_shows =>
-        {
-            g.hashes.clone()
-        }
-        crate::wanted::RemoveReason::Finished | crate::wanted::RemoveReason::Abandoned => {
-            g.engine_hashes.clone()
-        }
-    }
 }
 
 /// One title's deduplication decision: keep these owned hashes, remove these redundant ones.
@@ -2858,10 +2104,9 @@ pub(crate) struct DedupPlan {
 /// copy of that episode redundant. A copy whose files are known but carry no file for an episode
 /// doesn't cover it; one missing from `files` is judged by its record. Provenance is NOT a keep
 /// axis: a pre-existing account-mirror copy (empty provenance) competes on quality like any engine
-/// copy ("the whole point is to upgrade everything"). Consequence (accepted): when a mirror copy
-/// loses to a better ENGINE copy, the title's survival then rests on that engine copy, which the
-/// Trakt lifecycle (Trigger A/B, [`removal_hashes`]) may later remove — the lifecycle's own mirror
-/// protection is unchanged and applies only to copies that are still mirror records.
+/// copy ("the whole point is to upgrade everything"). The watchlist lifecycle removes every copy
+/// of a title nobody lists, mirror and engine alike, so which copy survives dedup changes nothing
+/// there.
 /// `MAX_RESOLUTION` plays no part: a copy above it is never ranked down for it, so dedup never
 /// trades resolution down (a corrective downgrade is the upgrade engine's job, under
 /// `ALLOW_RESOLUTION_DOWNGRADE`). A `Manual`-provenance copy is never removed (invariant M-1), and
@@ -3331,37 +2576,78 @@ pub(crate) async fn dedup_owned(
     info!("dedup: removed {} redundant torrent(s)", removed);
 }
 
-/// Group every wanted record by its `tmdb_id` into a `BTreeMap`. Shared by
-/// `plan_reconcile_ops` and `monitor_episodes` so the wanted-grouping lives in one place.
-pub(crate) async fn group_wanted_by_tmdb(
+/// Every title on a watchlist, with its listers sorted by user id. A lister's watched episodes are
+/// that user's stored watch state of the title, filtered by the entry's `counts_from`; a user with
+/// no watch state for it has watched nothing. Shared by `plan_reconcile_ops` and
+/// `monitor_episodes`.
+pub(crate) async fn group_listers_by_title(
     store: &Store,
-) -> std::collections::BTreeMap<(MediaType, u64), Vec<WantedRecord>> {
-    use std::collections::BTreeMap;
-    let mut wanted_by: BTreeMap<(MediaType, u64), Vec<WantedRecord>> = BTreeMap::new();
-    for r in store.all_wanted().await {
-        wanted_by
-            .entry((r.media_type.clone(), r.tmdb_id))
+) -> std::collections::BTreeMap<(MediaType, u64), Vec<Lister>> {
+    let watch: HashMap<(String, MediaType, u64), crate::watch_state::TitleWatch> = store
+        .all_watch()
+        .await
+        .into_iter()
+        .map(|(user, mt, id, w)| ((user, mt, id), w))
+        .collect();
+    let mut by_title: std::collections::BTreeMap<(MediaType, u64), Vec<Lister>> =
+        std::collections::BTreeMap::new();
+    for e in store.all_list_entries().await {
+        let watched_episodes = watch
+            .get(&(e.user_id.clone(), e.media_type.clone(), e.tmdb_id))
+            .map(|w| w.watched(e.counts_from))
+            .unwrap_or_default();
+        by_title
+            .entry((e.media_type.clone(), e.tmdb_id))
             .or_default()
-            .push(r);
+            .push(Lister {
+                user_id: e.user_id,
+                watched_episodes,
+                keep_forever: e.keep_forever,
+                ui_added_at: (e.origin == crate::watchlist::EntryOrigin::Ui).then_some(e.added_at),
+            });
     }
-    wanted_by
+    for listers in by_title.values_mut() {
+        listers.sort_by(|a, b| a.user_id.cmp(&b.user_id));
+    }
+    by_title
 }
 
-/// The pure, unit-testable decision layer: diff the combined `wanted` set against owned content
-/// (present in `torrents` = available) and return the `ReconcileOp`s. NO TMDB, NO engine.
+/// The decision layer of the reconcile job: run `wanted::reconcile_title` over every listed or
+/// owned title (present in `torrents` = available) and return the `ReconcileOp`s. NO TMDB, NO
+/// engine.
 ///
-/// Movies are fully reconciled (acquire / re-acquire / Trigger-A + Trigger-B removal) via
-/// `wanted::reconcile_title`. Shows get ONLY Trigger-B removal here (abandoned watchlist, no air
-/// dates needed); show-episode acquisition and Trigger-A finish removal are `monitor_episodes`'.
-pub(crate) async fn plan_reconcile_ops(store: &Store, torrents: &[Torrent]) -> Vec<ReconcileOp> {
-    use crate::wanted::{abandoned_removable, reconcile_title, Action, Owned, TitleView};
+/// Movies are fetched and fetched again here, and movies and shows alike are removed: a title
+/// nobody lists is removed `removal_delay_secs` after its leaving time (`Store::all_leaving`),
+/// every copy of it (`OwnedGroup::hashes`), unless one of its copies is a multi-film collection
+/// (`multi_feature_hashes` of the persisted identifications). Show episodes are
+/// `monitor_episodes`'.
+pub(crate) async fn plan_reconcile_ops(
+    store: &Store,
+    torrents: &[Torrent],
+    now: u64,
+    removal_delay_secs: u64,
+) -> Vec<ReconcileOp> {
+    use crate::wanted::{reconcile_title, Action, Owned, TitleView};
     use std::collections::{BTreeSet, HashSet};
 
-    // Group wanted rows by tmdb_id.
-    let wanted_by = group_wanted_by_tmdb(store).await;
-
-    // Group owned records by tmdb_id (shared helper — same grouping monitor_episodes uses).
+    let listers_by = group_listers_by_title(store).await;
     let owned_by = group_owned_by_tmdb(store).await;
+    let leaving: HashMap<(MediaType, u64), u64> = store
+        .all_leaving()
+        .await
+        .into_iter()
+        .map(|(mt, id, since)| ((mt, id), since))
+        .collect();
+    // A multi-film collection is recorded as ONE film's copy, yet holds others: removing that film
+    // would delete them too, so its whole title is exempt (as dedup and the upgrade engine skip
+    // such a torrent). Only a title with a leaving time can be removed, so with none there is
+    // nothing to exempt and the identifications aren't read.
+    let collections = if leaving.is_empty() {
+        HashSet::new()
+    } else {
+        let matches = store.load_all_matches().await;
+        multi_feature_hashes(matches.values().map(|(info, _)| info))
+    };
 
     // Presence in the provider listing = available; an absent owned hash is lapsed/lost.
     let present: HashSet<String> = torrents
@@ -3378,98 +2664,67 @@ pub(crate) async fn plan_reconcile_ops(store: &Store, torrents: &[Torrent]) -> V
         );
     }
 
-    // Titles are keyed by (media_type, tmdb_id), so each title has a single unambiguous media_type
-    // (no movie/show id collision possible) — taken straight from the key.
     let mut keys: BTreeSet<(MediaType, u64)> = BTreeSet::new();
-    keys.extend(wanted_by.keys().cloned());
+    keys.extend(listers_by.keys().cloned());
     keys.extend(owned_by.keys().cloned());
 
     let mut ops = Vec::new();
     for key in keys {
         let (media_type, tmdb_id) = key.clone();
-        let wanted = wanted_by.get(&key).cloned().unwrap_or_default();
+        let listers = listers_by.get(&key).map(Vec::as_slice).unwrap_or_default();
         let owned_group = owned_by.get(&key);
 
-        // available = ANY owned hash for this title is present in the listing.
-        let available = owned_group
-            .map(|g| listing_suspect || g.hashes.iter().any(|h| present.contains(h)))
-            .unwrap_or(false);
-
-        match media_type {
-            MediaType::Movie => {
-                let view = TitleView {
-                    tmdb_id,
-                    media_type: MediaType::Movie,
-                    wanted: wanted.clone(),
-                    owned: owned_group.map(|g| Owned {
-                        hash: g.hashes.first().cloned().unwrap_or_default(),
-                        provenance: g.provenance.clone(),
-                        available,
-                        owned_episodes: Vec::new(),
-                        covered_episodes: Vec::new(),
-                    }),
-                    aired_episodes: Vec::new(),
-                };
-                for action in reconcile_title(&view) {
-                    match action {
-                        Action::AcquireMovie { tmdb_id } => {
-                            let mut prov = provenance_from_wanted(&wanted);
-                            // Preserve existing provenance (esp. Manual) on a lapsed re-acquire so a
-                            // manually-owned title can't have its Manual origin — and thus its
-                            // never-auto-remove guard — silently erased.
-                            if let Some(g) = owned_group {
-                                prov.merge(&g.provenance);
-                            }
-                            ops.push(ReconcileOp::Acquire {
-                                tmdb_id,
-                                kind: MediaKind::Movie,
-                                season: None,
-                                episode: None,
-                                provenance: prov,
-                                imdb_id: imdb_hint_from_wanted(&wanted),
-                            });
-                        }
-                        // Both triggers remove only engine-acquired hashes for a movie (a movie
-                        // mirror copy is never reclaimed — see `removal_hashes`). (The Action's
-                        // `hash` is just a representative.)
-                        Action::Remove {
-                            tmdb_id, reason, ..
-                        } => {
-                            if let Some(g) = owned_group {
-                                // Movies are never folded by `REMOVE_FINISHED_SHOWS`, so a movie
-                                // mirror copy is never finish-reclaimed (pass `false`): a removal
-                                // must not delete the user's pre-existing library. `removal_hashes`
-                                // enforces this via the group's media_type.
-                                let hashes = removal_hashes(g, reason, false);
-                                // A mirror-only movie resolves to zero hashes: don't emit a no-op
-                                // Remove every tick (it would only churn an empty op through
-                                // `execute_remove`).
-                                if !hashes.is_empty() {
-                                    ops.push(ReconcileOp::Remove { tmdb_id, hashes });
-                                }
-                            }
-                        }
-                        Action::AcquireEpisode { .. } => {} // movies never produce this
+        // available = ANY owned hash for this title is present in the listing. Show episodes are
+        // the monitor's, so a show's view carries no aired episodes and plans no fetch here.
+        let view = TitleView {
+            tmdb_id,
+            media_type: media_type.clone(),
+            listers: listers.to_vec(),
+            owned: owned_group.map(|g| Owned {
+                hash: g.hashes.first().cloned().unwrap_or_default(),
+                available: listing_suspect || g.hashes.iter().any(|h| present.contains(h)),
+                owned_episodes: Vec::new(),
+                covered_episodes: Vec::new(),
+            }),
+            aired_episodes: Vec::new(),
+            leaving_since: leaving.get(&key).copied(),
+            exempt_from_removal: owned_group
+                .is_some_and(|g| g.hashes.iter().any(|h| collections.contains(h))),
+        };
+        for action in reconcile_title(&view, now, removal_delay_secs) {
+            match action {
+                Action::AcquireMovie { tmdb_id } => {
+                    // Every lister, plus whatever the group already records (so a lapsed copy
+                    // fetched again keeps its provenance).
+                    let mut provenance = provenance_from_listers(listers);
+                    if let Some(g) = owned_group {
+                        provenance.merge(&g.provenance);
+                    }
+                    ops.push(ReconcileOp::Acquire {
+                        tmdb_id,
+                        kind: MediaKind::Movie,
+                        season: None,
+                        episode: None,
+                        provenance,
+                        imdb_id: stored_imdb_id(store, MediaType::Movie, tmdb_id, owned_group)
+                            .await,
+                        ui_added_at: listers.iter().filter_map(|l| l.ui_added_at).min(),
+                    });
+                }
+                // Every copy of the title, whoever added it (`hash` is a representative).
+                Action::Remove { tmdb_id, .. } => {
+                    if let Some(g) = owned_group {
+                        let mut hashes = g.hashes.clone();
+                        hashes.sort();
+                        hashes.dedup();
+                        ops.push(ReconcileOp::Remove {
+                            media_type: media_type.clone(),
+                            tmdb_id,
+                            hashes,
+                        });
                     }
                 }
-            }
-            MediaType::Show => {
-                // Shows: REMOVAL via Trigger B only here (abandoned watchlist; no air dates).
-                if let Some(g) = owned_group {
-                    if abandoned_removable(&wanted, &g.provenance) {
-                        // Only the engine-acquired hashes — a pre-existing mirror copy of an earlier
-                        // season must survive abandonment of a watchlist that acquired later episodes.
-                        // Route through `removal_hashes` (single source of truth for trigger→hashes)
-                        // and skip a no-op empty removal.
-                        let hashes =
-                            removal_hashes(g, crate::wanted::RemoveReason::Abandoned, false);
-                        if !hashes.is_empty() {
-                            ops.push(ReconcileOp::Remove { tmdb_id, hashes });
-                        }
-                    }
-                }
-                // monitor_episodes handles show-episode acquire + Trigger-A finish removal
-                // (air-date dependent).
+                Action::AcquireEpisode { .. } => {} // no aired episodes in this view
             }
         }
     }
@@ -3490,8 +2745,8 @@ pub(crate) async fn listing_is_suspect(store: &Store, torrents: &[Torrent]) -> b
 
 /// Execute a `Remove`: delete every torrent of each owned hash from the provider (matched
 /// case-insensitively in `torrents` — a same-hash duplicate is deleted too, or the next scan would
-/// re-mirror it as an empty-provenance copy the lifecycle never removes) and drop its `owned`
-/// record, authoritative identification and selection slots. Errors are logged, not fatal.
+/// re-mirror it as a new copy of the title being removed) and drop its `owned` record,
+/// authoritative identification and selection slots. Errors are logged, not fatal.
 /// NO TMDB — unit-testable.
 async fn execute_remove(
     provider: &Arc<dyn DebridProvider>,
@@ -3502,15 +2757,13 @@ async fn execute_remove(
     tmdb_id: u64,
     hashes: &[String],
 ) {
-    // A reason-scoped removal can resolve to zero hashes (e.g. a Trigger-A finish on a mirror-only
-    // title that protects every pre-existing copy). Skip early: there is nothing to do, not even the
-    // idle check.
+    // Nothing to remove: skip even the idle check.
     if hashes.is_empty() {
         return;
     }
-    // Idle-gate the destructive removal so a Trakt Trigger-A/B removal never interrupts an active
-    // stream (consistent with dedup/upgrade) — important in a multi-user household where one member
-    // finishing/abandoning a title must not yank it out from under another who is watching it.
+    // Idle-gate the destructive removal so a lifecycle removal never interrupts an active stream
+    // (consistent with dedup/upgrade) — important in a multi-user household, where a title one
+    // member is still watching from the library must not be pulled from under them.
     // Library-wide: if anything is being read, defer. The owned record is left intact, so the next
     // reconcile tick re-derives and retries the removal once idle.
     if !read_activity.all_idle(idle_window).await {
@@ -3563,7 +2816,7 @@ async fn execute_remove(
     }
 }
 
-/// Execute an `Acquire`: build the request from TMDB (preferring Trakt's `imdb_hint`), then drive
+/// Execute an `Acquire`: build the request from TMDB (preferring the stored `imdb_hint`), then drive
 /// the acquisition engine (SP3 optimistic-add), recording the supplied provenance. A title with no
 /// IMDB id anywhere is skipped quietly (it can't be scraped). Its request building is tested
 /// offline ([`build_acquire_request`]); the engine drive itself is `acquire.rs`'s. Returns the
@@ -3587,7 +2840,7 @@ async fn execute_acquire(
         }
         Ok(None) => {
             debug!(
-                "reconcile: skip tmdb {} — no IMDB id from Trakt or TMDB (unacquirable via IMDB-keyed scraper)",
+                "reconcile: skip tmdb {} — no IMDB id stored or from TMDB (unacquirable via IMDB-keyed scraper)",
                 tmdb_id
             );
             None
@@ -3602,9 +2855,12 @@ async fn execute_acquire(
     }
 }
 
-/// Reconcile the combined wanted-set against owned-and-available content: acquire missing/lapsed
-/// titles (recording per-user provenance) and remove engine-owned titles per the removal
-/// lifecycle. Idempotent — re-derives every decision from the store + provider listing each call.
+/// The reconcile job: fetch the listed movies the library lacks or has lost (recording each
+/// lister in the provenance), and remove every copy of a title nobody has listed for
+/// `removal_delay_secs`. Idempotent — re-derives every decision from the store + provider listing
+/// each call. A listing that cannot be fetched ends the run without action; a removal waits for an
+/// idle library (`execute_remove`) and is retried on a later run.
+#[allow(clippy::too_many_arguments)] // shared handles + the removal delay and the time of the run
 pub async fn reconcile_wanted(
     engine: &AcquisitionEngine,
     provider: &Arc<dyn DebridProvider>,
@@ -3612,7 +2868,8 @@ pub async fn reconcile_wanted(
     store: &Store,
     read_activity: &Arc<crate::read_activity::ReadActivity>,
     idle_window: Duration,
-    removals_trustworthy: bool,
+    removal_delay_secs: u64,
+    now: u64,
 ) {
     let torrents = match provider.get_torrents().await {
         Ok(t) => t,
@@ -3621,32 +2878,29 @@ pub async fn reconcile_wanted(
             return;
         }
     };
-    let mut ops = plan_reconcile_ops(store, &torrents).await;
-    // Cross-user removals are only safe against a `wanted` set a sync actually confirmed. When no
-    // enrolled account synced this cycle (e.g. the first tick after the v4→v5 migration cleared
-    // `wanted` with Trakt unreachable), drop every Remove so a spuriously-empty set can't delete
-    // engine-acquired content; acquires are unaffected (an empty set produces none). Self-heals once
-    // a sync repopulates the set. Mirrors the get_torrents / empty-listing guards elsewhere.
-    if !removals_trustworthy {
-        let before = ops.len();
-        ops.retain(|o| !matches!(o, ReconcileOp::Remove { .. }));
-        let suppressed = before - ops.len();
-        if suppressed > 0 {
-            warn!(
-                "reconcile: suppressing {} removal(s) this tick — no Trakt account synced successfully, so the `wanted` set is untrustworthy (e.g. just after a schema migration cleared it); removals resume once a sync confirms it",
-                suppressed
-            );
-        }
-    }
+    let ops = plan_reconcile_ops(store, &torrents, now, removal_delay_secs).await;
     if !ops.is_empty() {
         let acquires = ops
             .iter()
             .filter(|o| matches!(o, ReconcileOp::Acquire { .. }))
             .count();
+        let from_ui = ops
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o,
+                    ReconcileOp::Acquire {
+                        ui_added_at: Some(_),
+                        ..
+                    }
+                )
+            })
+            .count();
         debug!(
-            "reconcile: planned {} op(s) — {} acquire, {} remove (over {} provider torrents)",
+            "reconcile: planned {} op(s) — {} acquire ({} added in the UI), {} remove (over {} provider torrents)",
             ops.len(),
             acquires,
+            from_ui,
             ops.len() - acquires,
             torrents.len()
         );
@@ -3657,7 +2911,18 @@ pub async fn reconcile_wanted(
     let mut busy = BusyProvider::default();
     for op in ops {
         match op {
-            ReconcileOp::Remove { tmdb_id, hashes } => {
+            ReconcileOp::Remove {
+                media_type,
+                tmdb_id,
+                hashes,
+            } => {
+                debug!(
+                    "reconcile: {:?} {} is on no list and its removal delay has passed; removing {} cop{}",
+                    media_type,
+                    tmdb_id,
+                    hashes.len(),
+                    if hashes.len() == 1 { "y" } else { "ies" }
+                );
                 execute_remove(
                     provider,
                     &torrents,
@@ -3676,6 +2941,7 @@ pub async fn reconcile_wanted(
                 episode,
                 provenance,
                 imdb_id,
+                ui_added_at: _,
             } => {
                 if busy.skip() {
                     continue;
@@ -3749,9 +3015,9 @@ pub(crate) fn aired_pairs(
 
 /// The aired-episode set for a show, plus whether it could be determined in FULL. `complete` is
 /// `false` if season enumeration failed (→ `pairs` empty) or ANY season's air-date lookup failed
-/// (→ `pairs` is missing that season). An incomplete set must NOT be trusted for removal (Trigger A
-/// goes vacuously true on an empty/partial set), only for best-effort acquisition of the episodes
-/// we DID confirm aired. See `guard_removal_on_incomplete_aired`.
+/// (→ `pairs` is missing that season). An incomplete set is only good for fetching the episodes
+/// it DID confirm aired; it must not be read as the show's whole run (the upgrade engine's season
+/// consolidation checks `complete`).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AiredEpisodes {
     pub pairs: Vec<(u32, u32)>,
@@ -3773,7 +3039,7 @@ pub(crate) async fn aired_episodes(
         Ok(s) => s,
         Err(e) => {
             warn!(
-                "monitor_episodes: show_season_numbers({}) failed: {}; aired set unknown (no removal this tick)",
+                "monitor_episodes: show_season_numbers({}) failed: {}; aired set unknown this tick",
                 tmdb_id, e
             );
             return AiredEpisodes::default(); // pairs empty, complete=false
@@ -3787,7 +3053,7 @@ pub(crate) async fn aired_episodes(
             Err(e) => {
                 complete = false;
                 warn!(
-                    "monitor_episodes: season_air_dates({}, {}) failed: {}; skipping season (no removal this tick)",
+                    "monitor_episodes: season_air_dates({}, {}) failed: {}; skipping season this tick",
                     tmdb_id, season, e
                 );
             }
@@ -3799,30 +3065,6 @@ pub(crate) async fn aired_episodes(
         pairs: out,
         complete,
     }
-}
-
-/// Drop any `Remove` action unless the aired set is BOTH complete AND non-empty: a partial set (a
-/// TMDB lookup failed) OR an empty set must never let Trigger A vacuously fire and delete a
-/// still-wanted show on a transient/quirky external signal ("a failed fetch must NOT cause
-/// removal"). An EMPTY aired set is the subtle case: `aired_episodes` returns `pairs=[], complete=true`
-/// when TMDB reports no non-Specials seasons, or every episode has a null air date — and
-/// `user_finished`'s `aired.iter().all(..)` is then VACUOUSLY true for an Ended show, so without this
-/// guard an in-progress-only Ended show whose TMDB data momentarily looks empty would be removed and
-/// (via the acquire-side symmetry guard) not re-fetched. An Ended show with zero aired episodes is
-/// never genuinely finishable, so refusing removal there is always safe. Acquisition actions are
-/// always kept — acquiring only the episodes we confirmed aired is safe even from a partial set.
-pub(crate) fn guard_removal_on_incomplete_aired(
-    actions: Vec<crate::wanted::Action>,
-    aired_complete: bool,
-    aired_empty: bool,
-) -> Vec<crate::wanted::Action> {
-    if aired_complete && !aired_empty {
-        return actions;
-    }
-    actions
-        .into_iter()
-        .filter(|a| !matches!(a, crate::wanted::Action::Remove { .. }))
-        .collect()
 }
 
 /// The episodes `acquire` found already supplied by a present, settled show copy of unknown coverage
@@ -3909,24 +3151,24 @@ impl AssumedCoverage {
     }
 }
 
-/// Assemble the episode-monitor's per-show action list — PURE (no I/O), so the `TitleView`
-/// assembly, `reconcile_title`, and incomplete-aired removal-guard wiring is unit-testable without a
-/// live TMDB (which `monitor_episodes` otherwise needs to fetch the aired set). `monitor_episodes`
-/// fetches the aired set, calls this, then dispatches the returned actions (acquire episodes /
-/// idle-gated removals).
+/// Assemble the episode monitor's per-show fetch list — PURE (no I/O), so the `TitleView` assembly
+/// and `reconcile_title` are unit-testable without a live TMDB (which `monitor_episodes` otherwise
+/// needs to fetch the aired set). `monitor_episodes` fetches the aired set, calls this, then
+/// fetches the returned episodes. The view has no leaving time, so it never plans a removal.
 ///
 /// Availability is per EPISODE: an episode counts as covered only while a record that supplies it
 /// is present in the listing or still `Pending` (`observe` owns it until it settles, and it may not
-/// be listed yet). An episode whose only copy has left the account is re-acquired even while other
-/// copies of the show are present — nothing else would bring it back (with no file left to read,
-/// on-read repair never fires). `owned_episodes` always lists every owned episode (a manual show
-/// restores a lapsed watched one from it), `covered_episodes` only the covered ones. When no record
-/// of the show is present or pending, the show is lapsed as a whole (`available = false`, nothing
-/// covered). `listing_suspect` (a wholesale-empty listing the scan loop hasn't accepted, see
-/// [`listing_is_suspect`]) instead counts every owned episode as covered and drops removals.
+/// be listed yet). An episode whose only copy has left the library is fetched again even while
+/// other copies of the show are present — nothing else would bring it back (with no file left to
+/// read, on-read repair never fires). `owned_episodes` always lists every owned episode (a kept
+/// show restores a lapsed watched one from it), `covered_episodes` only the covered ones. When no
+/// record of the show is present or pending, the show is lapsed as a whole (`available = false`,
+/// nothing covered). `listing_suspect` (a wholesale-empty listing the scan loop hasn't accepted,
+/// see [`listing_is_suspect`]) instead counts every owned episode as covered. An incomplete aired
+/// set (a TMDB lookup failed) only ever fetches the episodes it holds.
 fn plan_episode_actions(
     tmdb_id: u64,
-    wanted: &[WantedRecord],
+    listers: &[Lister],
     owned_group: Option<&OwnedGroup>,
     present: &std::collections::HashSet<String>,
     aired: &AiredEpisodes,
@@ -3954,7 +3196,6 @@ fn plan_episode_actions(
         };
         Owned {
             hash: g.hashes.first().cloned().unwrap_or_default(),
-            provenance: g.provenance.clone(),
             available,
             owned_episodes: g.owned_episodes.clone(),
             covered_episodes,
@@ -3963,19 +3204,14 @@ fn plan_episode_actions(
     let view = TitleView {
         tmdb_id,
         media_type: MediaType::Show,
-        wanted: wanted.to_vec(),
+        listers: listers.to_vec(),
         owned,
         aired_episodes: aired.pairs.clone(),
+        leaving_since: None,
+        exempt_from_removal: false,
     };
-    // Guard: a TMDB hiccup that left the aired set partial OR empty must not delete a still-wanted
-    // show (an empty `aired` makes Trigger A's "all aired watched" clause vacuously true). "Empty"
-    // means no REGULAR episode: Specials never count toward the finish test (`SPECIALS_SEASON`), so
-    // a specials-only set is just as vacuous. A suspect listing never removes either.
-    guard_removal_on_incomplete_aired(
-        reconcile_title(&view),
-        aired.complete && !listing_suspect,
-        !aired.pairs.iter().any(crate::wanted::is_regular_episode),
-    )
+    // No leaving time: the view can only plan fetches, whatever the clock says.
+    reconcile_title(&view, 0, 0)
 }
 
 /// Filter aired pairs to one season's episode numbers (sorted+deduped). PURE — used by the SP3
@@ -3991,46 +3227,34 @@ pub(crate) fn season_aired(aired: &[(u32, u32)], season: u32) -> Vec<u32> {
     v
 }
 
-/// For each tracked (wanted) SHOW, compute the episodes aired as-of-now from TMDB air dates,
-/// assemble a `TitleView` with those aired episodes, run the SAME pure reconcile-core
-/// (`wanted::reconcile_title`), and execute the resulting ops — acquiring aired-but-not-owned
-/// episodes and removing finished/abandoned shows. This is the air-date-dependent half of show
-/// handling that `reconcile_wanted` leaves out.
-///
-/// SCOPE: `monitor_episodes` does episode acquisition + Trigger-A finish removal (both air-date
-/// dependent, hence here and not in `reconcile_wanted`). It does NOT perform Trigger-B (abandoned-watchlist)
-/// removal: it iterates only titles still in the wanted set, and every persisted `WantedRecord`
-/// has `wants() == true`, so `trigger_b_abandoned` — which requires that NO user wants the title —
-/// is always false for anything reached here. Trigger B (for owned-but-*unwanted* titles whose
-/// wanted rows were pruned) is exclusively `reconcile_wanted`'s, which iterates wanted ∪ owned.
+/// The episode monitor: for each listed SHOW, compute the episodes aired as of now from TMDB air
+/// dates and fetch every one the pure reconcile core (`wanted::reconcile_title`, through
+/// [`plan_episode_actions`]) asks for. It only fetches: a show nobody lists is the reconcile job's
+/// to remove ([`reconcile_wanted`]).
 ///
 /// AVAILABILITY is per episode (see [`plan_episode_actions`]): an episode is covered only while a
 /// record that supplies it is present or still `Pending`, so an episode whose only copy left the
-/// account is re-acquired even while the rest of the show is present. `assumed` carries, from one
+/// library is fetched again even while the rest of the show is present. `assumed` carries, from one
 /// run to the next, the episodes `acquire` answered with a present pack of unknown coverage (see
-/// [`AssumedCoverage`]); they count as covered by that pack.
-#[allow(clippy::too_many_arguments)]
+/// [`AssumedCoverage`]); they count as covered by that pack. A listing that cannot be fetched ends
+/// the run without action.
 pub async fn monitor_episodes(
     engine: &AcquisitionEngine,
     provider: &Arc<dyn DebridProvider>,
     tmdb: &TmdbClient,
     store: &Store,
-    read_activity: &Arc<crate::read_activity::ReadActivity>,
-    idle_window: Duration,
-    remove_finished_shows: bool,
     assumed: &AssumedCoverage,
 ) {
     use crate::wanted::Action;
     use std::collections::HashSet;
 
     let today = chrono::Utc::now().date_naive();
-    // NOTE: when the episode-monitor and Trakt-cycle jobs fire on overlapping ticks, this
-    // and reconcile_wanted each independently fetch get_torrents() AND rebuild the owned/wanted
-    // groupings (group_owned_by_tmdb / group_wanted_by_tmdb). They are separate `periodic` tasks at
-    // different cadences (not one shared tick), so a fix means either merging them or a short-lived
-    // shared snapshot cache — deferred, since the overlap is intermittent and the extra provider
-    // round-trip is absorbed by the rate limiter; correctness is unaffected (each re-derives from a
-    // fresh listing).
+    // NOTE: when the episode monitor and the reconcile job fire on overlapping ticks, each
+    // independently fetches get_torrents() AND rebuilds the owned/lister groupings. They are
+    // separate jobs at different cadences (not one shared tick), so a fix means either merging
+    // them or a short-lived shared snapshot cache — deferred, since the overlap is intermittent and
+    // the extra provider round-trip is absorbed by the rate limiter; correctness is unaffected (each
+    // re-derives from a fresh listing).
     let torrents = match provider.get_torrents().await {
         Ok(t) => t,
         Err(e) => {
@@ -4039,8 +3263,7 @@ pub async fn monitor_episodes(
         }
     };
 
-    // Group wanted rows by (media_type, tmdb_id).
-    let wanted_by = group_wanted_by_tmdb(store).await;
+    let listers_by = group_listers_by_title(store).await;
 
     // Same owned-grouping + availability logic as plan_reconcile_ops (shared helper).
     let mut owned_by = group_owned_by_tmdb(store).await;
@@ -4051,27 +3274,25 @@ pub async fn monitor_episodes(
     let listing_suspect = listing_is_suspect(store, &torrents).await;
     if listing_suspect {
         warn!(
-            "monitor_episodes: the provider listing is empty but the library is not; treating it as suspect (no re-acquire of owned episodes, no removal) this tick"
+            "monitor_episodes: the provider listing is empty but the library is not; treating it as suspect (no re-acquire of owned episodes) this tick"
         );
     }
     assumed.retain_valid(store, &present, listing_suspect).await;
     assumed.apply(&mut owned_by);
 
-    // Only Show titles. (Owned-but-unwanted shows are handled by reconcile_wanted's Trigger-B path;
-    // monitor_episodes is the wanted-set's air-date driver.)
-    let show_count = wanted_by
+    let show_count = listers_by
         .keys()
         .filter(|(mt, _)| *mt == MediaType::Show)
         .count();
     debug!(
-        "monitor_episodes: {} wanted show(s) to check (of {} wanted titles)",
+        "monitor_episodes: {} listed show(s) to check (of {} listed titles)",
         show_count,
-        wanted_by.len()
+        listers_by.len()
     );
     // Once an add finds the provider busy, the run acquires no other episode, of this show or any
-    // other (as in `reconcile_wanted`). Removals still run.
+    // other (as in `reconcile_wanted`).
     let mut busy = BusyProvider::default();
-    for ((media_type, tmdb_id), wanted) in &wanted_by {
+    for ((media_type, tmdb_id), listers) in &listers_by {
         if *media_type != MediaType::Show {
             continue;
         }
@@ -4079,105 +3300,72 @@ pub async fn monitor_episodes(
         let owned_group = owned_by.get(&(MediaType::Show, tmdb_id));
 
         let aired = aired_episodes(tmdb, tmdb_id, today).await;
-        let aired_complete = aired.complete;
-        let aired_count = aired.pairs.len();
-        let owned_eps = owned_group.map(|g| g.owned_episodes.len()).unwrap_or(0);
-
-        // Assemble the TitleView, run reconcile, and apply the incomplete-aired removal guard — all
-        // in the pure `plan_episode_actions` (unit-tested without a live TMDB).
         let actions = plan_episode_actions(
             tmdb_id,
-            wanted,
+            listers,
             owned_group,
             &present,
             &aired,
             listing_suspect,
         );
-        let acquires = actions
-            .iter()
-            .filter(|a| matches!(a, Action::AcquireEpisode { .. }))
-            .count();
         debug!(
-            "monitor_episodes: tmdb {} — aired={} (complete={}), owned_eps={} → {} episode acquire(s), {} remove(s)",
+            "monitor_episodes: tmdb {} — aired={} (complete={}), owned_eps={} → {} episode acquire(s)",
             tmdb_id,
-            aired_count,
-            aired_complete,
-            owned_eps,
-            acquires,
-            actions.len() - acquires
+            aired.pairs.len(),
+            aired.complete,
+            owned_group.map(|g| g.owned_episodes.len()).unwrap_or(0),
+            actions.len()
         );
+        if actions.is_empty() {
+            continue;
+        }
+        // Every lister, plus whatever the group already records (so a lapsed copy fetched again
+        // keeps its provenance).
+        let mut provenance = provenance_from_listers(listers);
+        if let Some(g) = owned_group {
+            provenance.merge(&g.provenance);
+        }
+        let imdb_hint = stored_imdb_id(store, MediaType::Show, tmdb_id, owned_group).await;
         for action in actions {
-            match action {
-                Action::AcquireEpisode {
-                    tmdb_id,
-                    season,
-                    episode,
-                } => {
-                    if busy.skip() {
-                        continue;
-                    }
-                    let mut prov = provenance_from_wanted(wanted);
-                    // Preserve existing provenance (esp. Manual) on re-acquire — exactly like a movie's
-                    // AcquireMovie — so a manually-owned show keeps its never-auto-remove guard.
-                    if let Some(g) = owned_group {
-                        prov.merge(&g.provenance);
-                    }
-                    let outcome = execute_acquire(
-                        engine,
-                        tmdb,
-                        tmdb_id,
-                        MediaKind::Series,
-                        Some(season),
-                        Some(episode),
-                        prov,
-                        imdb_hint_from_wanted(wanted),
-                    )
-                    .await;
-                    busy.note(outcome.as_ref());
-                    // `Acquired` names an owned copy that is present and assumed to supply the
-                    // episode. A settled one whose `provides` is empty covers nothing in the
-                    // grouping, so remember the answer instead of asking again next run.
-                    if let Some(crate::acquire::AcquireOutcome::Acquired(hash)) = outcome {
-                        let unknown_coverage =
-                            store.get_owned(hash.clone()).await.is_some_and(|r| {
-                                r.status == OwnedStatus::Verified && r.provides.is_empty()
-                            });
-                        if unknown_coverage {
-                            debug!(
-                                "monitor_episodes: tmdb {} S{:02}E{:02} counted as supplied by {} (its episodes are unknown)",
-                                tmdb_id, season, episode, hash
-                            );
-                            assumed.note(&hash, (season, episode));
-                        }
-                    }
+            // `plan_episode_actions` plans episode fetches only.
+            let Action::AcquireEpisode {
+                tmdb_id,
+                season,
+                episode,
+            } = action
+            else {
+                continue;
+            };
+            if busy.skip() {
+                continue;
+            }
+            let outcome = execute_acquire(
+                engine,
+                tmdb,
+                tmdb_id,
+                MediaKind::Series,
+                Some(season),
+                Some(episode),
+                provenance.clone(),
+                imdb_hint.clone(),
+            )
+            .await;
+            busy.note(outcome.as_ref());
+            // `Acquired` names an owned copy that is present and assumed to supply the episode. A
+            // settled one whose `provides` is empty covers nothing in the grouping, so remember the
+            // answer instead of asking again next run.
+            if let Some(crate::acquire::AcquireOutcome::Acquired(hash)) = outcome {
+                let unknown_coverage = store
+                    .get_owned(hash.clone())
+                    .await
+                    .is_some_and(|r| r.status == OwnedStatus::Verified && r.provides.is_empty());
+                if unknown_coverage {
+                    debug!(
+                        "monitor_episodes: tmdb {} S{:02}E{:02} counted as supplied by {} (its episodes are unknown)",
+                        tmdb_id, season, episode, hash
+                    );
+                    assumed.note(&hash, (season, episode));
                 }
-                // Trigger A (Finished) reclaims pre-existing mirror copies (empty-provenance records
-                // for a show already in the library) ONLY when `REMOVE_FINISHED_SHOWS` is on — the
-                // opt-in finish-cleanup folds such shows in for exactly this. With the flag off it
-                // removes only the engine-acquired hashes and keeps the user's own library (the sync
-                // marks a playback or catch-up show behind, so nothing it writes reads as finished
-                // then, but a removal must never reach the user's copies). Trigger B (Abandoned)
-                // always keeps mirror copies. (`hash` is a representative.)
-                Action::Remove {
-                    tmdb_id, reason, ..
-                } => {
-                    if let Some(g) = owned_group {
-                        let hashes = removal_hashes(g, reason, remove_finished_shows);
-                        if !hashes.is_empty() {
-                            execute_remove(
-                                provider,
-                                &torrents,
-                                store,
-                                read_activity,
-                                idle_window,
-                                tmdb_id,
-                                &hashes,
-                            )
-                            .await;
-                        }
-                    }
-                }
-                Action::AcquireMovie { .. } => {} // unreachable for a Show
             }
         }
     }
@@ -4264,6 +3452,75 @@ mod test_support {
             engine,
             trakt_client: None,
             read_activity: Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
+            reconcile_nudge: tokio::sync::watch::channel(0).0,
+        }
+    }
+
+    /// Put `tmdb_id` on `user`'s list, added at `added_at` by `origin`, with no keep-forever mark
+    /// and no `counts_from`. Listing a title drops its leaving time.
+    pub(super) async fn list(
+        store: &Store,
+        user: &str,
+        media_type: crate::vfs::MediaType,
+        tmdb_id: u64,
+        origin: crate::watchlist::EntryOrigin,
+        added_at: u64,
+    ) {
+        store
+            .apply_list_changes(
+                vec![crate::watchlist::ListChange::Add(
+                    crate::watchlist::ListEntry {
+                        user_id: user.to_string(),
+                        media_type,
+                        tmdb_id,
+                        added_at,
+                        origin,
+                        keep_forever: false,
+                        counts_from: None,
+                    },
+                )],
+                added_at,
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Record that `user` watched each of `episodes` of show `tmdb_id` to the end at `at`.
+    pub(super) async fn watched(
+        store: &Store,
+        user: &str,
+        tmdb_id: u64,
+        episodes: &[(u32, u32)],
+        at: u64,
+    ) {
+        let updates = episodes
+            .iter()
+            .map(|&(season, episode)| crate::watch_state::WatchUpdate {
+                media_type: crate::vfs::MediaType::Show,
+                tmdb_id,
+                item: crate::watch_state::ItemWatch {
+                    season,
+                    episode,
+                    played: true,
+                    position_secs: 0,
+                    last_played_at: Some(at),
+                },
+            })
+            .collect();
+        store.merge_watch(user.to_string(), updates).await.unwrap();
+    }
+
+    /// A cached title record whose IMDB id is `imdb`.
+    pub(super) fn title_with_imdb(imdb: &str) -> crate::titles::TitleRecord {
+        crate::titles::TitleRecord {
+            title: "Some Title".into(),
+            year: None,
+            status: None,
+            overview: String::new(),
+            poster_path: None,
+            imdb_id: Some(imdb.to_string()),
+            episode_count: None,
+            fetched_at: 0,
         }
     }
 
@@ -4954,8 +4211,8 @@ mod tests {
 
     /// A listed torrent whose cached info lists no video file (a lapsed TorBox entry, or one first
     /// seen with `files: null`) is never mirrored: nothing can be played from it, yet its record
-    /// counted its title as owned and available, so a wanted movie was never re-acquired and every
-    /// episode of a wanted show was answered with it. Such a record an earlier build wrote is
+    /// counted its title as owned and available, so a listed movie was never re-acquired and every
+    /// episode of a listed show was answered with it. Such a record an earlier build wrote is
     /// dropped; an engine record of a fileless torrent, and a mirror record holding anything, are
     /// left alone.
     #[tokio::test]
@@ -5020,33 +4277,27 @@ mod tests {
         for h in ["eng", "known"] {
             assert!(store.get_owned(h.into()).await.is_some(), "{h} is kept");
         }
-        // So a wanted film whose only listed copy is that torrent is acquired.
-        store
-            .put_wanted(WantedRecord {
-                user: "alice".into(),
-                tmdb_id: 603,
-                media_type: MediaType::Movie,
-                sources: crate::store::WantedSources {
-                    watchlist: true,
-                    in_progress: false,
-                },
-                watched_state: crate::store::WatchedState::Movie { watched: false },
-                show_status: None,
-                imdb_id: Some("tt0000603".into()),
-            })
-            .await
-            .unwrap();
+        // So a listed film whose only copy in the listing is that torrent is acquired.
+        super::test_support::list(
+            &store,
+            "alice",
+            MediaType::Movie,
+            603,
+            crate::watchlist::EntryOrigin::Ui,
+            1,
+        )
+        .await;
         let listing = vec![Torrent {
             id: "tfilm".into(),
             hash: "film".into(),
             status: "downloaded".into(),
             ..Default::default()
         }];
-        let ops = plan_reconcile_ops(&store, &listing).await;
+        let ops = plan_reconcile_ops(&store, &listing, 2, 604_800).await;
         assert!(
             ops.iter()
                 .any(|o| matches!(o, ReconcileOp::Acquire { tmdb_id: 603, .. })),
-            "the wanted film is acquired"
+            "the listed film is acquired"
         );
     }
 
@@ -7902,1675 +7153,16 @@ mod tests {
 }
 
 #[cfg(test)]
-mod trakt_sync_tests {
-    use super::*;
-    use crate::store::{Store, TraktTokens, WantedRecord, WantedSources, WatchedState};
-    use crate::tmdb_client::{ShowStatus, TmdbClient};
-    use crate::trakt_client::{
-        MockTrakt, TraktClient, TraktItem, TraktTokenResponse, WatchedData, WatchedShow,
-    };
-    use crate::vfs::MediaType;
-    use std::collections::HashMap;
-    use std::sync::Arc;
-
-    fn mem_store() -> Store {
-        Store::in_memory()
-    }
-
-    fn item(media_type: MediaType, tmdb_id: u64) -> TraktItem {
-        TraktItem {
-            media_type,
-            tmdb_id,
-            imdb_id: None,
-            paused: Vec::new(),
-        }
-    }
-
-    fn item_imdb(media_type: MediaType, tmdb_id: u64, imdb_id: &str) -> TraktItem {
-        TraktItem {
-            media_type,
-            tmdb_id,
-            imdb_id: Some(imdb_id.to_string()),
-            paused: Vec::new(),
-        }
-    }
-
-    fn tokens(access: &str, expires_at: u64, needs_reenrolment: bool) -> TraktTokens {
-        TraktTokens {
-            access: access.to_string(),
-            refresh: "ref".to_string(),
-            expires_at,
-            username: "alice".to_string(),
-            needs_reenrolment,
-        }
-    }
-
-    fn movie_wanted_row(user: &str, tmdb_id: u64) -> WantedRecord {
-        WantedRecord {
-            user: user.to_string(),
-            tmdb_id,
-            media_type: MediaType::Movie,
-            sources: WantedSources {
-                watchlist: true,
-                in_progress: false,
-            },
-            watched_state: WatchedState::Movie { watched: false },
-            show_status: None,
-            imdb_id: None,
-        }
-    }
-
-    // ── build_wanted (pure) ───────────────────────────────────────────────────
-
-    #[test]
-    fn build_wanted_watchlist_movie() {
-        let got = build_wanted(
-            "alice",
-            &[item(MediaType::Movie, 27205)],
-            &[],
-            &WatchedData::default(),
-            &HashMap::new(),
-            None,
-            None,
-        );
-        assert_eq!(
-            got,
-            vec![WantedRecord {
-                user: "alice".to_string(),
-                tmdb_id: 27205,
-                media_type: MediaType::Movie,
-                sources: WantedSources {
-                    watchlist: true,
-                    in_progress: false
-                },
-                watched_state: WatchedState::Movie { watched: false },
-                show_status: None,
-                imdb_id: None,
-            }]
-        );
-    }
-
-    #[test]
-    fn build_wanted_watchlist_show_with_status_and_watched_episodes() {
-        let watched = WatchedData {
-            movies: vec![],
-            shows: vec![WatchedShow {
-                tmdb_id: 1396,
-                trakt_id: None,
-                imdb_id: None,
-                watched_episodes: vec![(1, 1), (1, 2)],
-                episode_watched_at: Vec::new(),
-                last_watched_at: None,
-            }],
-        };
-        let mut status = HashMap::new();
-        status.insert(1396u64, ShowStatus::Ended);
-        let got = build_wanted(
-            "alice",
-            &[item(MediaType::Show, 1396)],
-            &[],
-            &watched,
-            &status,
-            None,
-            None,
-        );
-        assert_eq!(
-            got,
-            vec![WantedRecord {
-                user: "alice".to_string(),
-                tmdb_id: 1396,
-                media_type: MediaType::Show,
-                sources: WantedSources {
-                    watchlist: true,
-                    in_progress: false
-                },
-                watched_state: WatchedState::Show {
-                    watched_episodes: vec![(1, 1), (1, 2)],
-                    trakt_behind: false,
-                },
-                show_status: Some(ShowStatus::Ended),
-                imdb_id: None,
-            }]
-        );
-    }
-
-    #[test]
-    fn build_wanted_movie_and_show_with_same_tmdb_id_are_separate_records() {
-        // A movie and a show that share a numeric TMDB id must NOT be merged into one record.
-        let mut status = HashMap::new();
-        status.insert(1396u64, ShowStatus::Ended);
-        let got = build_wanted(
-            "alice",
-            &[item(MediaType::Movie, 1396)],
-            &[item(MediaType::Show, 1396)],
-            &WatchedData::default(),
-            &status,
-            None,
-            None,
-        );
-        assert_eq!(got.len(), 2, "movie and show must be distinct records");
-        let movie = got
-            .iter()
-            .find(|r| r.media_type == MediaType::Movie)
-            .expect("movie record");
-        let show = got
-            .iter()
-            .find(|r| r.media_type == MediaType::Show)
-            .expect("show record");
-        assert_eq!(movie.tmdb_id, 1396);
-        assert!(movie.sources.watchlist && !movie.sources.in_progress);
-        assert_eq!(show.tmdb_id, 1396);
-        assert!(show.sources.in_progress && !show.sources.watchlist);
-        // Movies sort before shows (Ord by MediaType declaration order).
-        assert_eq!(got[0].media_type, MediaType::Movie);
-        assert_eq!(got[1].media_type, MediaType::Show);
-    }
-
-    #[test]
-    fn build_wanted_title_in_both_sources_sets_both_flags() {
-        let got = build_wanted(
-            "alice",
-            &[item(MediaType::Movie, 100)],
-            &[item(MediaType::Movie, 100)],
-            &WatchedData::default(),
-            &HashMap::new(),
-            None,
-            None,
-        );
-        assert_eq!(got.len(), 1);
-        assert_eq!(
-            got[0].sources,
-            WantedSources {
-                watchlist: true,
-                in_progress: true
-            }
-        );
-    }
-
-    #[test]
-    fn build_wanted_in_progress_only_show_sets_in_progress_and_absent_status_none() {
-        let got = build_wanted(
-            "alice",
-            &[],
-            &[item(MediaType::Show, 200)],
-            &WatchedData::default(),
-            &HashMap::new(),
-            None,
-            None,
-        );
-        assert_eq!(
-            got,
-            vec![WantedRecord {
-                user: "alice".to_string(),
-                tmdb_id: 200,
-                media_type: MediaType::Show,
-                sources: WantedSources {
-                    watchlist: false,
-                    in_progress: true
-                },
-                watched_state: WatchedState::Show {
-                    watched_episodes: vec![],
-                    // In `/sync/playback`: partway through, never read as finished.
-                    trakt_behind: true,
-                },
-                show_status: None,
-                imdb_id: None,
-            }]
-        );
-    }
-
-    #[test]
-    fn build_wanted_carries_imdb_from_trakt_item() {
-        let got = build_wanted(
-            "alice",
-            &[item_imdb(MediaType::Movie, 27205, "tt1375666")],
-            &[],
-            &WatchedData::default(),
-            &HashMap::new(),
-            None,
-            None,
-        );
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].imdb_id, Some("tt1375666".into()));
-    }
-
-    #[test]
-    fn build_wanted_watched_movie_marks_watched() {
-        let watched = WatchedData {
-            movies: vec![27205],
-            shows: vec![],
-        };
-        let got = build_wanted(
-            "alice",
-            &[item(MediaType::Movie, 27205)],
-            &[],
-            &watched,
-            &HashMap::new(),
-            None,
-            None,
-        );
-        assert_eq!(got[0].watched_state, WatchedState::Movie { watched: true });
-    }
-
-    #[test]
-    fn build_wanted_catchup_marks_watched_show_in_progress_and_respects_lookback() {
-        use crate::trakt_client::{WatchedData, WatchedShow};
-        let watched = WatchedData {
-            movies: vec![],
-            shows: vec![WatchedShow {
-                tmdb_id: 1396,
-                trakt_id: Some(1390),
-                imdb_id: None,
-                watched_episodes: vec![(1, 1)],
-                episode_watched_at: Vec::new(),
-                last_watched_at: Some(1_000_000),
-            }],
-        };
-        let mut status = HashMap::new();
-        status.insert(1396u64, ShowStatus::Returning);
-        // all-time (None) + no behind-gate (None) → lookback-only: the watched show is wanted via
-        // catch-up (in_progress, not watchlist)
-        let all = build_wanted("alice", &[], &[], &watched, &status, None, None);
-        assert_eq!(all.len(), 1);
-        assert_eq!(
-            (all[0].tmdb_id, &all[0].media_type),
-            (1396, &MediaType::Show)
-        );
-        assert!(all[0].sources.in_progress && !all[0].sources.watchlist);
-        // cutoff AFTER last_watched_at → excluded (watched too long ago)
-        assert!(
-            build_wanted("alice", &[], &[], &watched, &status, Some(2_000_000), None).is_empty()
-        );
-        // cutoff BEFORE last_watched_at → included
-        assert_eq!(
-            build_wanted("alice", &[], &[], &watched, &status, Some(500_000), None).len(),
-            1
-        );
-    }
-
-    #[test]
-    fn finished_ended_candidates_keeps_only_ended() {
-        use crate::tmdb_client::ShowStatus;
-        let caught_up: std::collections::HashSet<u64> = [1, 2, 3, 4].into_iter().collect();
-        let mut statuses = HashMap::new();
-        statuses.insert(1u64, ShowStatus::Ended);
-        statuses.insert(2u64, ShowStatus::Returning);
-        statuses.insert(3u64, ShowStatus::Other);
-        // 4 has no status (TMDB hiccup) → treated as not-Ended.
-        let got = finished_ended_candidates(&caught_up, &statuses);
-        assert_eq!(got, [1u64].into_iter().collect());
-    }
-
-    #[test]
-    fn shows_to_fold_includes_finished_only_when_enabled() {
-        let behind: std::collections::HashSet<u64> = [10].into_iter().collect();
-        let finished: std::collections::HashSet<u64> = [20].into_iter().collect();
-        // Disabled → only the behind catch-up shows fold (finished-ended are preview-only).
-        assert_eq!(
-            shows_to_fold(&behind, &finished, false),
-            [10u64].into_iter().collect()
-        );
-        // Enabled → finished-ended owned shows also fold (so Trigger-A removes them).
-        assert_eq!(
-            shows_to_fold(&behind, &finished, true),
-            [10u64, 20u64].into_iter().collect()
-        );
-    }
-
-    #[test]
-    fn build_wanted_catchup_only_show_carries_trakt_imdb_id() {
-        use crate::trakt_client::{WatchedData, WatchedShow};
-        // A show that enters the wanted-set ONLY via catch-up (watched + behind, NOT
-        // watchlisted/in-progress, so no TraktItem contributes an IMDB id) must still carry Trakt's
-        // IMDB id — otherwise a TVDB-only show (whose TMDB IMDB mapping is missing) resolves to no
-        // IMDB id and is silently skipped by the acquire path.
-        let watched = WatchedData {
-            movies: vec![],
-            shows: vec![WatchedShow {
-                tmdb_id: 1396,
-                trakt_id: Some(1390),
-                imdb_id: Some("tt0903747".into()),
-                watched_episodes: vec![(1, 1)],
-                episode_watched_at: Vec::new(),
-                last_watched_at: Some(1_000_000),
-            }],
-        };
-        let mut status = HashMap::new();
-        status.insert(1396u64, ShowStatus::Returning);
-        let got = build_wanted("alice", &[], &[], &watched, &status, None, None);
-        assert_eq!(got.len(), 1);
-        assert!(got[0].sources.in_progress && !got[0].sources.watchlist);
-        assert_eq!(
-            got[0].imdb_id.as_deref(),
-            Some("tt0903747"),
-            "a catch-up-only show must carry Trakt's IMDB id so it can be scraped"
-        );
-    }
-
-    #[test]
-    fn build_wanted_catchup_behind_gate_excludes_caught_up_show() {
-        use crate::trakt_client::{WatchedData, WatchedShow};
-        let watched = WatchedData {
-            movies: vec![],
-            shows: vec![WatchedShow {
-                tmdb_id: 1396,
-                trakt_id: Some(1390),
-                imdb_id: None,
-                watched_episodes: vec![(1, 1)],
-                episode_watched_at: Vec::new(),
-                last_watched_at: Some(1_000_000),
-            }],
-        };
-        let status = HashMap::new();
-        // Behind-set EXCLUDES this show (caught up) → not wanted, even within lookback.
-        let empty: std::collections::HashSet<u64> = std::collections::HashSet::new();
-        assert!(build_wanted("alice", &[], &[], &watched, &status, None, Some(&empty)).is_empty());
-        // Behind-set INCLUDES this show → wanted via catch-up.
-        let behind: std::collections::HashSet<u64> = [1396].into_iter().collect();
-        let got = build_wanted("alice", &[], &[], &watched, &status, None, Some(&behind));
-        assert_eq!(got.len(), 1);
-        assert!(got[0].sources.in_progress && !got[0].sources.watchlist);
-    }
-
-    #[test]
-    fn build_wanted_is_sorted_by_tmdb_id() {
-        let wl = vec![
-            item(MediaType::Movie, 30),
-            item(MediaType::Movie, 10),
-            item(MediaType::Movie, 20),
-        ];
-        let got = build_wanted(
-            "alice",
-            &wl,
-            &[],
-            &WatchedData::default(),
-            &HashMap::new(),
-            None,
-            None,
-        );
-        assert_eq!(
-            got.iter().map(|r| r.tmdb_id).collect::<Vec<_>>(),
-            vec![10, 20, 30]
-        );
-    }
-
-    // ── sync_trakt (async, MockTrakt + mem Store) ─────────────────────────────
-
-    #[tokio::test]
-    async fn sync_trakt_success_populates_wanted_and_leaves_flag_false() {
-        let store = mem_store();
-        store
-            .put_trakt_tokens("alice".to_string(), tokens("acc", 9_999_999_999, false))
-            .await
-            .unwrap();
-        let trakt: Arc<dyn TraktClient> = Arc::new(MockTrakt {
-            watchlist: vec![item(MediaType::Movie, 27205)],
-            watched: WatchedData {
-                movies: vec![],
-                shows: vec![],
-            },
-            ..Default::default()
-        });
-        let tmdb = TmdbClient::offline().await;
-
-        sync_trakt(&trakt, &tmdb, &store, None, false).await;
-
-        let w = store
-            .get_wanted("alice".to_string(), MediaType::Movie, 27205)
-            .await
-            .expect("wanted present");
-        assert!(w.sources.watchlist);
-        assert!(
-            !store
-                .get_trakt_tokens("alice".to_string())
-                .await
-                .unwrap()
-                .needs_reenrolment
-        );
-    }
-
-    #[tokio::test]
-    async fn sync_trakt_catchup_excludes_caught_up_includes_behind_show() {
-        use crate::trakt_client::{ShowProgress, WatchedShow};
-        let store = mem_store();
-        store
-            .put_trakt_tokens("alice".to_string(), tokens("acc", 9_999_999_999, false))
-            .await
-            .unwrap();
-        // Two watched shows: tmdb 500 (Trakt 100) is caught up; tmdb 600 (Trakt 200) is behind.
-        let watched = WatchedData {
-            movies: vec![],
-            shows: vec![
-                WatchedShow {
-                    tmdb_id: 500,
-                    trakt_id: Some(100),
-                    imdb_id: None,
-                    watched_episodes: vec![(1, 1)],
-                    episode_watched_at: Vec::new(),
-                    last_watched_at: Some(1_000_000),
-                },
-                WatchedShow {
-                    tmdb_id: 600,
-                    trakt_id: Some(200),
-                    imdb_id: None,
-                    watched_episodes: vec![(1, 1)],
-                    episode_watched_at: Vec::new(),
-                    last_watched_at: Some(1_000_000),
-                },
-            ],
-        };
-        let progress = [
-            (
-                100u64,
-                ShowProgress {
-                    aired: 10,
-                    completed: 10,
-                    behind: false,
-                },
-            ),
-            (
-                200u64,
-                ShowProgress {
-                    aired: 10,
-                    completed: 4,
-                    behind: true,
-                },
-            ),
-        ]
-        .into_iter()
-        .collect();
-        let trakt: Arc<dyn TraktClient> = Arc::new(MockTrakt {
-            watched,
-            progress,
-            ..Default::default()
-        });
-        let tmdb = TmdbClient::offline().await;
-
-        // All-time lookback (None): the gate is purely "behind?".
-        sync_trakt(&trakt, &tmdb, &store, None, false).await;
-
-        assert!(
-            store
-                .get_wanted("alice".to_string(), MediaType::Show, 600)
-                .await
-                .is_some_and(|w| w.sources.in_progress),
-            "the behind show must be caught up (wanted via in_progress)"
-        );
-        assert!(
-            store
-                .get_wanted("alice".to_string(), MediaType::Show, 500)
-                .await
-                .is_none(),
-            "the caught-up show must NOT be wanted (no fruitless catch-up)"
-        );
-    }
-
-    /// Finish cleanup with a real TMDB status: an owned show that Trakt reports caught up and TMDB
-    /// reports `Ended` is folded into the wanted-set only when `REMOVE_FINISHED_SHOWS` is on; a
-    /// `Returning` one never is.
-    #[tokio::test]
-    async fn sync_trakt_folds_a_finished_ended_owned_show_only_when_enabled() {
-        use crate::scraper::MediaKind;
-        use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Provenance};
-        use crate::trakt_client::test_http::{spawn, Reply};
-        use crate::trakt_client::{ShowProgress, WatchedShow};
-        let server = spawn(vec![
-            ("/tv/500?api_key=k", Reply::json(r#"{"status":"Ended"}"#)),
-            (
-                "/tv/501?api_key=k",
-                Reply::json(r#"{"status":"Returning Series"}"#),
-            ),
-        ])
-        .await;
-        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
-        let owned_show = |tmdb_id: u64| OwnedRecord {
-            request: AcquireRequest {
-                imdb_id: format!("tt{tmdb_id}"),
-                tmdb_id,
-                kind: MediaKind::Series,
-                season: None,
-                episode: None,
-                original_language: None,
-                spoken_languages: Some(vec![]),
-                metadata: crate::vfs::MediaMetadata {
-                    title: "Show".into(),
-                    year: None,
-                    media_type: MediaType::Show,
-                    external_id: Some(format!("tmdb:{tmdb_id}")),
-                },
-            },
-            provenance: Provenance::watchlist("alice"),
-            added_at: 1,
-            status: OwnedStatus::Verified,
-            provides: vec![(1, 1)],
-            quality: None,
-        };
-        let watched_show = |tmdb_id: u64, trakt_id: u64| WatchedShow {
-            tmdb_id,
-            trakt_id: Some(trakt_id),
-            imdb_id: None,
-            watched_episodes: vec![(1, 1)],
-            episode_watched_at: Vec::new(),
-            last_watched_at: Some(1_000_000),
-        };
-        let caught_up = ShowProgress {
-            aired: 1,
-            completed: 1,
-            behind: false,
-        };
-        for remove_finished_shows in [false, true] {
-            let store = mem_store();
-            store
-                .put_trakt_tokens("alice".to_string(), tokens("acc", 9_999_999_999, false))
-                .await
-                .unwrap();
-            for id in [500, 501] {
-                store
-                    .put_owned(format!("h{id}"), owned_show(id))
-                    .await
-                    .unwrap();
-            }
-            let trakt: Arc<dyn TraktClient> = Arc::new(MockTrakt {
-                watched: WatchedData {
-                    movies: vec![],
-                    shows: vec![watched_show(500, 100), watched_show(501, 101)],
-                },
-                progress: [(100u64, caught_up.clone()), (101u64, caught_up.clone())]
-                    .into_iter()
-                    .collect(),
-                ..Default::default()
-            });
-
-            sync_trakt(&trakt, &tmdb, &store, None, remove_finished_shows).await;
-
-            let ended = store
-                .get_wanted("alice".to_string(), MediaType::Show, 500)
-                .await;
-            assert_eq!(
-                ended.is_some(),
-                remove_finished_shows,
-                "the Ended show is folded iff REMOVE_FINISHED_SHOWS is on"
-            );
-            if let Some(w) = ended {
-                assert_eq!(w.show_status, Some(ShowStatus::Ended));
-                assert!(
-                    matches!(
-                        w.watched_state,
-                        crate::store::WatchedState::Show {
-                            trakt_behind: false,
-                            ..
-                        }
-                    ),
-                    "Trakt reported it caught up, so the fold may finish-remove it"
-                );
-            }
-            assert!(
-                store
-                    .get_wanted("alice".to_string(), MediaType::Show, 501)
-                    .await
-                    .is_none(),
-                "a Returning show is never a finish-removal candidate"
-            );
-        }
-    }
-
-    /// A watched, owned, Ended show the sync couldn't ask Trakt about (no Trakt id; a failed
-    /// `show_progress` is treated the same) is assumed behind and wanted as catch-up — and its row
-    /// carries that verdict (`trakt_behind`), so Trigger A can't finish-remove it on TMDB's aired set
-    /// alone while `REMOVE_FINISHED_SHOWS` is off. A show Trakt reports behind is marked too.
-    #[tokio::test]
-    async fn sync_trakt_marks_the_shows_it_treats_as_behind() {
-        use crate::trakt_client::test_http::{spawn, Reply};
-        use crate::trakt_client::{ShowProgress, WatchedShow};
-        let server = spawn(vec![
-            ("/tv/700?api_key=k", Reply::json(r#"{"status":"Ended"}"#)),
-            ("/tv/701?api_key=k", Reply::json(r#"{"status":"Ended"}"#)),
-        ])
-        .await;
-        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
-        let store = mem_store();
-        store
-            .put_trakt_tokens("alice".to_string(), tokens("acc", 9_999_999_999, false))
-            .await
-            .unwrap();
-        let watched_show = |tmdb_id: u64, trakt_id: Option<u64>| WatchedShow {
-            tmdb_id,
-            trakt_id,
-            imdb_id: None,
-            watched_episodes: vec![(1, 1)],
-            episode_watched_at: Vec::new(),
-            last_watched_at: Some(1_000_000),
-        };
-        let trakt: Arc<dyn TraktClient> = Arc::new(MockTrakt {
-            watched: WatchedData {
-                movies: vec![],
-                shows: vec![watched_show(700, None), watched_show(701, Some(71))],
-            },
-            progress: [(
-                71u64,
-                ShowProgress {
-                    aired: 2,
-                    completed: 1,
-                    behind: true,
-                },
-            )]
-            .into_iter()
-            .collect(),
-            ..Default::default()
-        });
-
-        sync_trakt(&trakt, &tmdb, &store, None, false).await;
-
-        for id in [700, 701] {
-            let w = store
-                .get_wanted("alice".to_string(), MediaType::Show, id)
-                .await
-                .expect("wanted as catch-up");
-            assert!(w.sources.in_progress);
-            assert!(
-                matches!(
-                    w.watched_state,
-                    crate::store::WatchedState::Show {
-                        trakt_behind: true,
-                        ..
-                    }
-                ),
-                "tmdb {id}: {:?}",
-                w.watched_state
-            );
-            // With every TMDB-aired episode watched it is still not finished.
-            assert!(!crate::wanted::user_finished(&w, &[(1, 1)]));
-        }
-    }
-
-    #[test]
-    fn mark_trakt_behind_marks_only_behind_shows() {
-        let show = |tmdb_id: u64| WantedRecord {
-            user: "alice".into(),
-            tmdb_id,
-            media_type: MediaType::Show,
-            sources: WantedSources {
-                watchlist: false,
-                in_progress: true,
-            },
-            watched_state: WatchedState::Show {
-                watched_episodes: vec![],
-                trakt_behind: false,
-            },
-            show_status: None,
-            imdb_id: None,
-        };
-        let movie = movie_wanted_row("alice", 1);
-        let mut rows = vec![movie.clone(), show(1), show(2)];
-        mark_trakt_behind(&mut rows, &std::collections::HashSet::from([1]));
-        assert_eq!(rows[0], movie, "a movie sharing the id is untouched");
-        assert!(matches!(
-            rows[1].watched_state,
-            WatchedState::Show {
-                trakt_behind: true,
-                ..
-            }
-        ));
-        assert_eq!(rows[2], show(2));
-    }
-
-    #[tokio::test]
-    async fn sync_trakt_refreshes_near_expiry_token() {
-        let store = mem_store();
-        store
-            .put_trakt_tokens("alice".to_string(), tokens("old", 0, false))
-            .await
-            .unwrap();
-        let trakt: Arc<dyn TraktClient> = Arc::new(MockTrakt {
-            token: TraktTokenResponse {
-                access_token: "REFRESHED".into(),
-                refresh_token: "newref".into(),
-                expires_in: 86_400, // Trakt's 24 h access-token lifetime
-                created_at: 1_700_000_000,
-            },
-            watchlist: vec![item(MediaType::Movie, 27205)],
-            watched: WatchedData::default(),
-            ..Default::default()
-        });
-        let tmdb = TmdbClient::offline().await;
-
-        sync_trakt(&trakt, &tmdb, &store, None, false).await;
-
-        let tok = store.get_trakt_tokens("alice".to_string()).await.unwrap();
-        assert_eq!(
-            tok.access, "REFRESHED",
-            "refresh must have run and persisted"
-        );
-        assert!(store
-            .get_wanted("alice".to_string(), MediaType::Movie, 27205)
-            .await
-            .is_some());
-    }
-
-    /// Trakt access tokens have lasted 24 h since March 2025. A token refreshed one sync tick ago
-    /// still has ~23.75 h to run, so the next sync must NOT refresh it again: each refresh rotates
-    /// the single-use refresh token, and a rotation lost to a failed write needs re-enrolment.
-    #[tokio::test]
-    async fn sync_trakt_does_not_refresh_a_freshly_refreshed_24h_token() {
-        let store = mem_store();
-        let expires_at = crate::now_unix_secs() + 86_400 - 900;
-        store
-            .put_trakt_tokens("alice".to_string(), tokens("acc", expires_at, false))
-            .await
-            .unwrap();
-        // A refresh would fail and flag the account, so a clean sync proves none was attempted.
-        let trakt: Arc<dyn TraktClient> = Arc::new(MockTrakt {
-            fail_refresh: true,
-            watchlist: vec![item(MediaType::Movie, 27205)],
-            watched: WatchedData::default(),
-            ..Default::default()
-        });
-        let tmdb = TmdbClient::offline().await;
-
-        let summary = sync_trakt(&trakt, &tmdb, &store, None, false).await;
-
-        assert_eq!(summary.succeeded, 1);
-        let tok = store.get_trakt_tokens("alice".to_string()).await.unwrap();
-        assert!(!tok.needs_reenrolment, "no refresh was attempted");
-        assert_eq!(tok.access, "acc");
-        assert!(store
-            .get_wanted("alice".to_string(), MediaType::Movie, 27205)
-            .await
-            .is_some());
-    }
-
-    #[tokio::test]
-    async fn sync_trakt_refresh_missing_created_at_anchors_expiry_on_wall_clock() {
-        // Regression: a refresh response that omits `created_at` (parsed to `0`) must anchor the
-        // stored expiry on the wall clock via `enrolment::token_expires_at`, NOT `0 + expires_in`
-        // (which lands just after the 1970 epoch → reads as permanently expired → refresh churn
-        // on every sync tick). Mirrors `enrolment`'s two token-write paths.
-        let store = mem_store();
-        store
-            .put_trakt_tokens("alice".to_string(), tokens("old", 0, false))
-            .await
-            .unwrap();
-        let trakt: Arc<dyn TraktClient> = Arc::new(MockTrakt {
-            token: TraktTokenResponse {
-                access_token: "REFRESHED".into(),
-                refresh_token: "newref".into(),
-                expires_in: 7_776_000,
-                created_at: 0, // Trakt omitted it
-            },
-            watchlist: vec![item(MediaType::Movie, 27205)],
-            watched: WatchedData::default(),
-            ..Default::default()
-        });
-        let tmdb = TmdbClient::offline().await;
-
-        let before = crate::now_unix_secs();
-        sync_trakt(&trakt, &tmdb, &store, None, false).await;
-
-        let tok = store.get_trakt_tokens("alice".to_string()).await.unwrap();
-        assert_eq!(
-            tok.access, "REFRESHED",
-            "refresh must have run and persisted"
-        );
-        // Wall-clock-anchored: expiry is roughly `now + expires_in`, far above the epoch-anchored
-        // `0 + expires_in` (7_776_000) the buggy inline calc would have produced.
-        assert!(
-            tok.expires_at >= before.saturating_add(7_776_000),
-            "expiry must anchor on the wall clock (got {}, expected >= {})",
-            tok.expires_at,
-            before.saturating_add(7_776_000)
-        );
-    }
-
-    #[tokio::test]
-    async fn sync_trakt_does_not_resurrect_account_removed_during_refresh() {
-        // A near-expiry token triggers refresh; if the account is removed (a concurrent `/remove` on
-        // the enrolment page) during the refresh network window, sync_trakt_user must NOT resurrect it
-        // by writing the refreshed token back — mirrors the enrolment::refresh_account guard.
-        use crate::error::AppError;
-        use crate::trakt_client::{DeviceCode, DeviceTokenPoll, ShowProgress, TraktUser};
-        struct RemovingTrakt {
-            store: Store,
-        }
-        #[async_trait::async_trait]
-        impl TraktClient for RemovingTrakt {
-            async fn refresh(&self, _rt: &str) -> Result<TraktTokenResponse, AppError> {
-                self.store
-                    .remove_trakt_tokens("alice".into())
-                    .await
-                    .unwrap();
-                Ok(TraktTokenResponse {
-                    access_token: "FRESH".into(),
-                    refresh_token: "NEWREF".into(),
-                    expires_in: 100,
-                    created_at: 2_000,
-                })
-            }
-            async fn device_code(&self) -> Result<DeviceCode, AppError> {
-                unreachable!()
-            }
-            async fn poll_token(&self, _d: &str) -> Result<DeviceTokenPoll, AppError> {
-                unreachable!()
-            }
-            // Reads must NOT run once the post-refresh removed-account guard fires.
-            async fn me(&self, _a: &str) -> Result<TraktUser, AppError> {
-                unreachable!()
-            }
-            async fn watchlist(&self, _a: &str) -> Result<Vec<TraktItem>, AppError> {
-                unreachable!()
-            }
-            async fn in_progress(&self, _a: &str) -> Result<Vec<TraktItem>, AppError> {
-                unreachable!()
-            }
-            async fn watched(&self, _a: &str) -> Result<WatchedData, AppError> {
-                unreachable!()
-            }
-            async fn show_progress(&self, _a: &str, _t: u64) -> Result<ShowProgress, AppError> {
-                unreachable!()
-            }
-        }
-        let store = mem_store();
-        store
-            .put_trakt_tokens("alice".into(), tokens("old", 0, false))
-            .await
-            .unwrap();
-        let trakt: Arc<dyn TraktClient> = Arc::new(RemovingTrakt {
-            store: store.clone(),
-        });
-        let tmdb = TmdbClient::offline().await;
-
-        sync_trakt(&trakt, &tmdb, &store, None, false).await;
-
-        assert!(
-            store.get_trakt_tokens("alice".to_string()).await.is_none(),
-            "an account removed during refresh must not be resurrected"
-        );
-    }
-
-    #[tokio::test]
-    async fn cas_skip_on_concurrent_rotation_is_not_counted_as_a_successful_sync() {
-        // A near-expiry token triggers refresh; a concurrent /refresh rotates the stored (single-use)
-        // refresh token during the network window, so sync_trakt_user's refresh CAS — keyed on our
-        // pre-refresh token — is a no-op and it returns Skipped WITHOUT materialising `wanted`. That
-        // skip must NOT count toward `succeeded`, or `removals_trustworthy()` would treat an
-        // unconfirmed (possibly stale/empty) wanted set as safe to drive removals.
-        use crate::error::AppError;
-        use crate::trakt_client::{DeviceCode, DeviceTokenPoll, ShowProgress, TraktUser};
-        struct RotatingTrakt {
-            store: Store,
-        }
-        #[async_trait::async_trait]
-        impl TraktClient for RotatingTrakt {
-            async fn refresh(&self, _rt: &str) -> Result<TraktTokenResponse, AppError> {
-                // Concurrent refresh rotates the stored refresh token to a DIFFERENT value, so the
-                // caller's CAS (keyed on the original "ref") will find a mismatch and skip.
-                self.store
-                    .put_trakt_tokens(
-                        "alice".into(),
-                        TraktTokens {
-                            access: "OTHER".into(),
-                            refresh: "ROTATED".into(),
-                            expires_at: 9_999_999_999,
-                            username: "alice".into(),
-                            needs_reenrolment: false,
-                        },
-                    )
-                    .await
-                    .unwrap();
-                Ok(TraktTokenResponse {
-                    access_token: "FRESH".into(),
-                    refresh_token: "NEWREF".into(),
-                    expires_in: 100,
-                    created_at: 2_000,
-                })
-            }
-            async fn device_code(&self) -> Result<DeviceCode, AppError> {
-                unreachable!()
-            }
-            async fn poll_token(&self, _d: &str) -> Result<DeviceTokenPoll, AppError> {
-                unreachable!()
-            }
-            async fn me(&self, _a: &str) -> Result<TraktUser, AppError> {
-                unreachable!()
-            }
-            // Reads must NOT run: the CAS-skip returns before pulling reads.
-            async fn watchlist(&self, _a: &str) -> Result<Vec<TraktItem>, AppError> {
-                unreachable!()
-            }
-            async fn in_progress(&self, _a: &str) -> Result<Vec<TraktItem>, AppError> {
-                unreachable!()
-            }
-            async fn watched(&self, _a: &str) -> Result<WatchedData, AppError> {
-                unreachable!()
-            }
-            async fn show_progress(&self, _a: &str, _t: u64) -> Result<ShowProgress, AppError> {
-                unreachable!()
-            }
-        }
-        let store = mem_store();
-        store
-            .put_trakt_tokens("alice".into(), tokens("old", 0, false))
-            .await
-            .unwrap();
-        let trakt: Arc<dyn TraktClient> = Arc::new(RotatingTrakt {
-            store: store.clone(),
-        });
-        let tmdb = TmdbClient::offline().await;
-
-        let summary = sync_trakt(&trakt, &tmdb, &store, None, false).await;
-        assert_eq!(summary.enrolled, 1);
-        assert_eq!(
-            summary.succeeded, 0,
-            "a CAS-skip materialises nothing and must not count as a successful sync"
-        );
-        assert!(
-            !summary.removals_trustworthy(),
-            "an unconfirmed wanted set (only a CAS-skip this cycle) is not trustworthy for removals"
-        );
-    }
-
-    #[tokio::test]
-    async fn account_removed_mid_cycle_is_not_resurrected_by_wanted_writes() {
-        // Token far from expiry → no refresh → the refresh CAS guard never fires. If the operator
-        // removes the account mid-cycle (here: during the watchlist read), the pre-write token
-        // re-check must skip ALL writes — otherwise the just-built wanted rows would be resurrected
-        // as permanent orphans that pin the title forever (nothing re-prunes a tokenless slug).
-        use crate::error::AppError;
-        use crate::trakt_client::{DeviceCode, DeviceTokenPoll, ShowProgress, TraktUser};
-        struct RemoveOnRead {
-            store: Store,
-        }
-        #[async_trait::async_trait]
-        impl TraktClient for RemoveOnRead {
-            async fn watchlist(&self, _a: &str) -> Result<Vec<TraktItem>, AppError> {
-                // The operator clicks "Remove" mid-cycle (deletes tokens + wanted rows).
-                self.store
-                    .remove_trakt_tokens("alice".into())
-                    .await
-                    .unwrap();
-                Ok(vec![item(MediaType::Movie, 42)])
-            }
-            async fn in_progress(&self, _a: &str) -> Result<Vec<TraktItem>, AppError> {
-                Ok(vec![])
-            }
-            async fn watched(&self, _a: &str) -> Result<WatchedData, AppError> {
-                Ok(WatchedData::default())
-            }
-            async fn refresh(&self, _rt: &str) -> Result<TraktTokenResponse, AppError> {
-                unreachable!("token is far from expiry — no refresh")
-            }
-            async fn device_code(&self) -> Result<DeviceCode, AppError> {
-                unreachable!()
-            }
-            async fn poll_token(&self, _d: &str) -> Result<DeviceTokenPoll, AppError> {
-                unreachable!()
-            }
-            async fn me(&self, _a: &str) -> Result<TraktUser, AppError> {
-                unreachable!()
-            }
-            async fn show_progress(&self, _a: &str, _t: u64) -> Result<ShowProgress, AppError> {
-                unreachable!()
-            }
-        }
-        let store = mem_store();
-        store
-            .put_trakt_tokens("alice".into(), tokens("acc", 9_999_999_999, false))
-            .await
-            .unwrap();
-        let trakt: Arc<dyn TraktClient> = Arc::new(RemoveOnRead {
-            store: store.clone(),
-        });
-        let tmdb = TmdbClient::offline().await;
-
-        let summary = sync_trakt(&trakt, &tmdb, &store, None, false).await;
-
-        assert!(
-            store.get_trakt_tokens("alice".to_string()).await.is_none(),
-            "the account must stay removed"
-        );
-        let rows = store.all_wanted().await;
-        assert!(
-            rows.iter().all(|r| r.user != "alice"),
-            "a removed account's wanted rows must not be resurrected (found {rows:?})"
-        );
-        assert_eq!(
-            summary.succeeded, 0,
-            "a mid-cycle removal is a skip, not a confirmed sync"
-        );
-    }
-
-    #[tokio::test]
-    async fn sync_trakt_fetch_error_leaves_wanted_and_flags_account() {
-        let store = mem_store();
-        store
-            .put_trakt_tokens("alice".to_string(), tokens("acc", 9_999_999_999, false))
-            .await
-            .unwrap();
-        let preexisting = movie_wanted_row("alice", 999);
-        store.put_wanted(preexisting.clone()).await.unwrap();
-        let trakt: Arc<dyn TraktClient> = Arc::new(MockTrakt {
-            fail_reads: true,
-            ..Default::default()
-        });
-        let tmdb = TmdbClient::offline().await;
-
-        sync_trakt(&trakt, &tmdb, &store, None, false).await;
-
-        assert_eq!(
-            store
-                .get_wanted("alice".to_string(), MediaType::Movie, 999)
-                .await,
-            Some(preexisting),
-            "a fetch failure must leave existing wanted rows untouched"
-        );
-        assert!(
-            store
-                .get_trakt_tokens("alice".to_string())
-                .await
-                .unwrap()
-                .needs_reenrolment
-        );
-    }
-
-    #[tokio::test]
-    async fn sync_trakt_prunes_stale_wanted() {
-        let store = mem_store();
-        store
-            .put_trakt_tokens("alice".to_string(), tokens("acc", 9_999_999_999, false))
-            .await
-            .unwrap();
-        store
-            .put_wanted(movie_wanted_row("alice", 999))
-            .await
-            .unwrap();
-        let trakt: Arc<dyn TraktClient> = Arc::new(MockTrakt {
-            watchlist: vec![item(MediaType::Movie, 27205)],
-            watched: WatchedData::default(),
-            ..Default::default()
-        });
-        let tmdb = TmdbClient::offline().await;
-
-        sync_trakt(&trakt, &tmdb, &store, None, false).await;
-
-        assert!(
-            store
-                .get_wanted("alice".to_string(), MediaType::Movie, 27205)
-                .await
-                .is_some(),
-            "new title present"
-        );
-        assert!(
-            store
-                .get_wanted("alice".to_string(), MediaType::Movie, 999)
-                .await
-                .is_none(),
-            "stale title pruned"
-        );
-    }
-
-    #[tokio::test]
-    async fn sync_trakt_clears_preexisting_flag_on_success() {
-        let store = mem_store();
-        store
-            .put_trakt_tokens("alice".to_string(), tokens("acc", 9_999_999_999, true))
-            .await
-            .unwrap();
-        let trakt: Arc<dyn TraktClient> = Arc::new(MockTrakt {
-            watchlist: vec![item(MediaType::Movie, 27205)],
-            watched: WatchedData::default(),
-            ..Default::default()
-        });
-        let tmdb = TmdbClient::offline().await;
-
-        sync_trakt(&trakt, &tmdb, &store, None, false).await;
-
-        assert!(
-            !store
-                .get_trakt_tokens("alice".to_string())
-                .await
-                .unwrap()
-                .needs_reenrolment,
-            "a successful sync clears a stale re-enrolment flag"
-        );
-    }
-
-    /// A failure for one user must not affect other users. alice has an expired token and the
-    /// mock refuses to refresh (fail_refresh=true) → she is flagged and gets no wanted rows.
-    /// bob has a future-expiry token (no refresh needed) and the same mock succeeds his reads →
-    /// bob's wanted row is populated and his flag stays false.
-    #[tokio::test]
-    async fn sync_trakt_multi_user_failure_isolates_to_one_account() {
-        let store = mem_store();
-        // alice: expired token — refresh will fail
-        store
-            .put_trakt_tokens(
-                "alice".to_string(),
-                TraktTokens {
-                    access: "alice-acc".to_string(),
-                    refresh: "alice-ref".to_string(),
-                    expires_at: 0,
-                    username: "alice".to_string(),
-                    needs_reenrolment: false,
-                },
-            )
-            .await
-            .unwrap();
-        // bob: fresh token — no refresh needed, reads will succeed
-        store
-            .put_trakt_tokens(
-                "bob".to_string(),
-                TraktTokens {
-                    access: "bob-acc".to_string(),
-                    refresh: "bob-ref".to_string(),
-                    expires_at: 9_999_999_999,
-                    username: "bob".to_string(),
-                    needs_reenrolment: false,
-                },
-            )
-            .await
-            .unwrap();
-
-        let trakt: Arc<dyn TraktClient> = Arc::new(MockTrakt {
-            fail_refresh: true,
-            watchlist: vec![item(MediaType::Movie, 27205)],
-            watched: WatchedData::default(),
-            ..Default::default()
-        });
-        let tmdb = TmdbClient::offline().await;
-
-        sync_trakt(&trakt, &tmdb, &store, None, false).await;
-
-        // alice: refresh failed → flagged, no wanted rows written
-        let alice_tok = store.get_trakt_tokens("alice".to_string()).await.unwrap();
-        assert!(
-            alice_tok.needs_reenrolment,
-            "alice must be flagged after refresh failure"
-        );
-        assert!(
-            store
-                .get_wanted("alice".to_string(), MediaType::Movie, 27205)
-                .await
-                .is_none(),
-            "alice's wanted must be empty — error occurred before any read"
-        );
-
-        // bob: sync succeeded → wanted row present, NOT flagged
-        let bob_tok = store.get_trakt_tokens("bob".to_string()).await.unwrap();
-        assert!(!bob_tok.needs_reenrolment, "bob must NOT be flagged");
-        assert!(
-            store
-                .get_wanted("bob".to_string(), MediaType::Movie, 27205)
-                .await
-                .is_some(),
-            "bob's wanted must be populated"
-        );
-    }
-
-    /// When refresh fails for an expired token, the account is flagged but the stored refresh
-    /// token is preserved (we never blank it) and no wanted rows are written.
-    #[tokio::test]
-    async fn sync_trakt_fail_refresh_flags_account_and_preserves_refresh_token() {
-        let store = mem_store();
-        store
-            .put_trakt_tokens(
-                "alice".to_string(),
-                TraktTokens {
-                    access: "acc".to_string(),
-                    refresh: "original-ref".to_string(),
-                    expires_at: 0,
-                    username: "alice".to_string(),
-                    needs_reenrolment: false,
-                },
-            )
-            .await
-            .unwrap();
-        let trakt: Arc<dyn TraktClient> = Arc::new(MockTrakt {
-            fail_refresh: true,
-            ..Default::default()
-        });
-        let tmdb = TmdbClient::offline().await;
-
-        sync_trakt(&trakt, &tmdb, &store, None, false).await;
-
-        let tok = store.get_trakt_tokens("alice".to_string()).await.unwrap();
-        assert!(tok.needs_reenrolment, "account must be flagged");
-        assert!(!tok.refresh.is_empty(), "refresh token must not be blanked");
-        // No wanted rows: the error occurred before any Trakt read
-        assert!(
-            store
-                .get_wanted("alice".to_string(), MediaType::Movie, 27205)
-                .await
-                .is_none(),
-            "no wanted rows must have been written"
-        );
-    }
-
-    /// A transient refresh failure (here a 503) skips the cycle: the account is not flagged, its
-    /// wanted rows stay as they were, and the cycle does not count as a confirmed sync.
-    #[tokio::test]
-    async fn sync_trakt_transient_refresh_failure_skips_without_flagging() {
-        let store = mem_store();
-        store
-            .put_trakt_tokens(
-                "alice".to_string(),
-                TraktTokens {
-                    access: "acc".to_string(),
-                    refresh: "original-ref".to_string(),
-                    expires_at: 0,
-                    username: "alice".to_string(),
-                    needs_reenrolment: false,
-                },
-            )
-            .await
-            .unwrap();
-        store
-            .put_wanted(movie_wanted_row("alice", 27205))
-            .await
-            .unwrap();
-        let trakt: Arc<dyn TraktClient> = Arc::new(MockTrakt {
-            transient_refresh: true,
-            ..Default::default()
-        });
-        let tmdb = TmdbClient::offline().await;
-
-        let summary = sync_trakt(&trakt, &tmdb, &store, None, false).await;
-
-        let tok = store.get_trakt_tokens("alice".to_string()).await.unwrap();
-        assert!(!tok.needs_reenrolment, "a transient failure must not flag");
-        assert_eq!(tok.refresh, "original-ref");
-        assert!(
-            store
-                .get_wanted("alice".to_string(), MediaType::Movie, 27205)
-                .await
-                .is_some(),
-            "the wanted rows are left intact"
-        );
-        assert_eq!(
-            summary.succeeded, 0,
-            "a skipped cycle is not a confirmed sync"
-        );
-    }
-
-    /// A TraktClient whose `refresh` simulates a CONCURRENT refresh: it rotates the stored token's
-    /// refresh string (as if another `/refresh`/overlapping sync just succeeded, invalidating ours)
-    /// then fails. Mirrors `enrolment::RotatingThenFailingRefresh`.
-    struct RotatingThenFailingRefresh {
-        store: Store,
-    }
-    #[async_trait::async_trait]
-    impl TraktClient for RotatingThenFailingRefresh {
-        async fn device_code(
-            &self,
-        ) -> Result<crate::trakt_client::DeviceCode, crate::error::AppError> {
-            Err(crate::error::AppError::Unavailable)
-        }
-        async fn poll_token(
-            &self,
-            _dc: &str,
-        ) -> Result<crate::trakt_client::DeviceTokenPoll, crate::error::AppError> {
-            Err(crate::error::AppError::Unavailable)
-        }
-        async fn refresh(
-            &self,
-            _refresh_token: &str,
-        ) -> Result<TraktTokenResponse, crate::error::AppError> {
-            if let Some(mut t) = self.store.get_trakt_tokens("alice".into()).await {
-                t.refresh = "ROTATED".into();
-                let _ = self.store.put_trakt_tokens("alice".into(), t).await;
-            }
-            Err(crate::error::AppError::Unavailable)
-        }
-        async fn me(
-            &self,
-            _at: &str,
-        ) -> Result<crate::trakt_client::TraktUser, crate::error::AppError> {
-            Err(crate::error::AppError::Unavailable)
-        }
-        async fn watchlist(&self, _at: &str) -> Result<Vec<TraktItem>, crate::error::AppError> {
-            Err(crate::error::AppError::Unavailable)
-        }
-        async fn in_progress(&self, _at: &str) -> Result<Vec<TraktItem>, crate::error::AppError> {
-            Err(crate::error::AppError::Unavailable)
-        }
-        async fn watched(&self, _at: &str) -> Result<WatchedData, crate::error::AppError> {
-            Err(crate::error::AppError::Unavailable)
-        }
-        async fn show_progress(
-            &self,
-            _at: &str,
-            _trakt_id: u64,
-        ) -> Result<crate::trakt_client::ShowProgress, crate::error::AppError> {
-            Err(crate::error::AppError::Unavailable)
-        }
-    }
-
-    #[tokio::test]
-    async fn sync_trakt_refresh_failure_on_a_concurrently_rotated_token_does_not_flag() {
-        // The sync-side mirror of the enrolment rotation-guard test: a near-expiry token triggers a
-        // refresh; a concurrent refresh rotates the stored token and ours then fails against the
-        // now-stale token. That false alarm must NOT flag the (healthy) account for re-enrolment.
-        let store = mem_store();
-        store
-            .put_trakt_tokens(
-                "alice".to_string(),
-                TraktTokens {
-                    access: "acc".to_string(),
-                    refresh: "original-ref".to_string(),
-                    expires_at: 0, // already expired → refresh path runs
-                    username: "alice".to_string(),
-                    needs_reenrolment: false,
-                },
-            )
-            .await
-            .unwrap();
-        let trakt: Arc<dyn TraktClient> = Arc::new(RotatingThenFailingRefresh {
-            store: store.clone(),
-        });
-        let tmdb = TmdbClient::offline().await;
-
-        sync_trakt(&trakt, &tmdb, &store, None, false).await;
-
-        let tok = store.get_trakt_tokens("alice".to_string()).await.unwrap();
-        assert_eq!(
-            tok.refresh, "ROTATED",
-            "the concurrently-rotated token survives"
-        );
-        assert!(
-            !tok.needs_reenrolment,
-            "a stale-token refresh failure must NOT flag a healthy account"
-        );
-    }
-
-    // ── real Trakt samples, end-to-end (HTTP → client → build_wanted → plan) ──
-
-    const WATCHED_SHOWS_P1: &str =
-        include_str!("../tests/fixtures/trakt/watched_shows_progress_p1.json");
-    const WATCHED_SHOWS_P2: &str =
-        include_str!("../tests/fixtures/trakt/watched_shows_progress_p2.json");
-    const WATCHED_SHOWS_NO_EXTENDED: &str =
-        include_str!("../tests/fixtures/trakt/watched_shows_no_extended.json");
-    const WATCHED_MOVIES_P1: &str = include_str!("../tests/fixtures/trakt/watched_movies_p1.json");
-    const WATCHED_MOVIES_P2: &str = include_str!("../tests/fixtures/trakt/watched_movies_p2.json");
-    const WATCHLIST_MOVIES: &str = include_str!("../tests/fixtures/trakt/watchlist_movies.json");
-
-    fn real_client(base_url: &str) -> Arc<dyn TraktClient> {
-        Arc::new(
-            crate::trakt_client::TraktClientImpl::new(
-                "cid".into(),
-                "secret".into(),
-                reqwest::Client::new(),
-            )
-            .with_base_url(base_url.to_string()),
-        )
-    }
-
-    /// The real samples, end-to-end: `watched()` is fetched through the REAL client from a loopback
-    /// server serving both captured pages (`extended=progress`), then the wanted-set is built as
-    /// `sync_trakt_user` builds it (`build_wanted`, then `mark_trakt_behind`) and planned by the
-    /// episode monitor. Before the fix (plain
-    /// `/sync/watched/shows`, page 1 only) every watched-episode set was empty, so the fully-watched
-    /// Ended show was never finish-removed and catch-up re-acquired episodes already watched.
-    #[tokio::test]
-    async fn real_samples_finish_remove_a_watched_ended_show_and_catch_up_only_unwatched() {
-        use crate::trakt_client::test_http::{spawn, Reply};
-        use crate::wanted::{Action, RemoveReason};
-        use std::collections::HashSet;
-        const MINISERIES: u64 = 911100; // sample: S1E1-4 watched, all 4 aired → caught up
-        const DRAMA: u64 = 911000; // sample: S1E1-8 + S2E1-7 watched, 17 aired → behind
-        const THRILLER: u64 = 910900; // only on page 2 of the sample
-
-        let server = spawn(vec![
-            (
-                "/sync/watched/movies?page=1&limit=100",
-                Reply::page(WATCHED_MOVIES_P1, 1, 2, 5, 100),
-            ),
-            (
-                "/sync/watched/movies?page=2&limit=100",
-                Reply::page(WATCHED_MOVIES_P2, 2, 2, 5, 100),
-            ),
-            (
-                "/sync/watched/shows?extended=progress&page=1&limit=100",
-                Reply::page(WATCHED_SHOWS_P1, 1, 2, 4, 100),
-            ),
-            (
-                "/sync/watched/shows?extended=progress&page=2&limit=100",
-                Reply::page(WATCHED_SHOWS_P2, 2, 2, 4, 100),
-            ),
-        ])
-        .await;
-        let watched = real_client(&server.base_url)
-            .watched("at")
-            .await
-            .expect("watched");
-        assert!(
-            watched.shows.iter().any(|s| s.tmdb_id == THRILLER),
-            "page 2 of the watched shows is read"
-        );
-
-        // As `sync_trakt_user` derives them from Trakt's per-show progress: Example Drama is behind
-        // (catch-up), Example Miniseries is caught up + owned + Ended (a finish-cleanup candidate, folded
-        // because REMOVE_FINISHED_SHOWS is on).
-        let statuses: HashMap<u64, ShowStatus> = [
-            (MINISERIES, ShowStatus::Ended),
-            (DRAMA, ShowStatus::Returning),
-        ]
-        .into_iter()
-        .collect();
-        let behind: HashSet<u64> = [DRAMA].into_iter().collect();
-        let caught_up_owned: HashSet<u64> = [MINISERIES].into_iter().collect();
-        let finished_ended = finished_ended_candidates(&caught_up_owned, &statuses);
-        let fold = shows_to_fold(&behind, &finished_ended, true);
-        let plan = |watched: &WatchedData, tmdb_id: u64, owned: Option<&OwnedGroup>| {
-            let mut wanted_all =
-                build_wanted("alice", &[], &[], watched, &statuses, None, Some(&fold));
-            mark_trakt_behind(&mut wanted_all, &behind);
-            let wanted: Vec<WantedRecord> = wanted_all
-                .into_iter()
-                .filter(|r| r.media_type == MediaType::Show && r.tmdb_id == tmdb_id)
-                .collect();
-            assert_eq!(wanted.len(), 1, "tmdb {tmdb_id} is wanted (folded)");
-            assert!(wanted[0].sources.in_progress && !wanted[0].sources.watchlist);
-            // Only the show Trakt reports behind is marked so, as `sync_trakt_user` writes it.
-            assert!(
-                matches!(
-                    wanted[0].watched_state,
-                    WatchedState::Show { trakt_behind, .. } if trakt_behind == (tmdb_id == DRAMA)
-                ),
-                "tmdb {tmdb_id}: {:?}",
-                wanted[0].watched_state
-            );
-            // TMDB's aired set (season 0 excluded, as `aired_episodes` returns it).
-            let aired = AiredEpisodes {
-                pairs: match tmdb_id {
-                    MINISERIES => (1..=4).map(|e| (1, e)).collect(),
-                    _ => (1..=8)
-                        .map(|e| (1, e))
-                        .chain((1..=9).map(|e| (2, e)))
-                        .collect(),
-                },
-                complete: true,
-            };
-            let present: HashSet<String> = ["hmini".to_string()].into_iter().collect();
-            plan_episode_actions(tmdb_id, &wanted, owned, &present, &aired, false)
-        };
-
-        // Example Miniseries: a pre-existing (account-mirror, EMPTY provenance) copy, present.
-        let miniseries = OwnedGroup {
-            hashes: vec!["hmini".to_string()],
-            engine_hashes: vec![],
-            provenance: Provenance { entries: vec![] },
-            owned_episodes: (1..=4).map(|e| (1, e)).collect(),
-            media_type: MediaType::Show,
-            coverage: vec![RecordCoverage {
-                hash: "hmini".to_string(),
-                pending: false,
-                episodes: (1..=4).map(|e| (1, e)).collect(),
-            }],
-        };
-        assert_eq!(
-            plan(&watched, MINISERIES, Some(&miniseries)),
-            vec![Action::Remove {
-                tmdb_id: MINISERIES,
-                hash: "hmini".to_string(),
-                reason: RemoveReason::Finished
-            }],
-            "a fully-watched Ended in-progress show is now a Trigger-A finish removal"
-        );
-        assert_eq!(
-            removal_hashes(&miniseries, RemoveReason::Finished, true),
-            vec!["hmini".to_string()],
-            "REMOVE_FINISHED_SHOWS reclaims the library copy"
-        );
-        // Example Drama (not owned): catch-up acquires ONLY the two unwatched aired episodes.
-        assert_eq!(
-            plan(&watched, DRAMA, None),
-            vec![
-                Action::AcquireEpisode {
-                    tmdb_id: DRAMA,
-                    season: 2,
-                    episode: 8
-                },
-                Action::AcquireEpisode {
-                    tmdb_id: DRAMA,
-                    season: 2,
-                    episode: 9
-                },
-            ],
-            "catch-up must skip the 15 episodes already watched"
-        );
-
-        // Contrast — the pre-fix read (no `extended`): empty watched sets, so no finish removal and
-        // all 17 Example Drama episodes re-acquired.
-        let old = WatchedData {
-            movies: vec![],
-            shows: crate::trakt_client::parse_watched_shows(
-                &serde_json::from_str(WATCHED_SHOWS_NO_EXTENDED).unwrap(),
-            ),
-        };
-        assert!(plan(&old, MINISERIES, Some(&miniseries)).is_empty());
-        assert_eq!(plan(&old, DRAMA, None).len(), 17);
-    }
-
-    /// Safety: a failure on ANY page fails the whole read, so `sync_trakt` keeps the user's previous
-    /// `wanted` set (exactly as for any other read failure) instead of materialising a truncated one
-    /// — which for the watchlist would read titles beyond page 1 as un-watchlisted (Trigger B).
-    #[tokio::test(start_paused = true)]
-    async fn sync_trakt_a_failed_page_keeps_the_prior_wanted_set() {
-        use crate::trakt_client::test_http::{spawn, Reply};
-        let page2 = r#"[{"type":"movie","movie":{"ids":{"tmdb":11,"imdb":"tt0076759","trakt":1},"title":"Star Wars"}}]"#;
-        let routes = |page2_reply: Reply| {
-            vec![
-                (
-                    "/sync/watchlist/movies?page=1&limit=100",
-                    Reply::page(WATCHLIST_MOVIES, 1, 2, 4, 100),
-                ),
-                ("/sync/watchlist/movies?page=2&limit=100", page2_reply),
-                (
-                    "/sync/watchlist/shows?page=1&limit=100",
-                    Reply::page("[]", 1, 1, 0, 100),
-                ),
-                ("/sync/playback", Reply::json("[]")),
-                (
-                    "/sync/watched/movies?page=1&limit=100",
-                    Reply::page("[]", 1, 1, 0, 100),
-                ),
-                (
-                    "/sync/watched/shows?extended=progress&page=1&limit=100",
-                    Reply::page("[]", 1, 1, 0, 100),
-                ),
-            ]
-        };
-        let store = mem_store();
-        store
-            .put_trakt_tokens("alice".to_string(), tokens("acc", 9_999_999_999, false))
-            .await
-            .unwrap();
-        let preexisting = movie_wanted_row("alice", 999);
-        store.put_wanted(preexisting.clone()).await.unwrap();
-        let tmdb = TmdbClient::offline().await;
-
-        // Page 2 of the watchlist fails persistently (retried, then surfaced).
-        let server = spawn(routes(Reply::status(503))).await;
-        let summary = sync_trakt(&real_client(&server.base_url), &tmdb, &store, None, false).await;
-        assert_eq!(summary.succeeded, 0, "a failed page is a failed sync");
-        assert_eq!(
-            store.all_wanted().await,
-            vec![preexisting],
-            "the prior wanted set must be left untouched — no truncated page-1-only set"
-        );
-        assert!(
-            store
-                .get_trakt_tokens("alice".to_string())
-                .await
-                .unwrap()
-                .needs_reenrolment,
-            "flagged like any other read failure (cleared by the next good sync)"
-        );
-
-        // Positive control: once page 2 answers, every page is read and adopted — the page-2 title
-        // is wanted and the stale row is pruned.
-        let server = spawn(routes(Reply::page(page2, 2, 2, 4, 100))).await;
-        let summary = sync_trakt(&real_client(&server.base_url), &tmdb, &store, None, false).await;
-        assert_eq!(summary.succeeded, 1);
-        let mut ids: Vec<u64> = store
-            .all_wanted()
-            .await
-            .into_iter()
-            .map(|r| r.tmdb_id)
-            .collect();
-        ids.sort_unstable();
-        assert_eq!(ids, vec![11, 911300, 911400, 911700]);
-    }
-}
-
-#[cfg(test)]
 mod reconcile_wanted_tests {
+    use super::test_support::{list, title_with_imdb, watched};
     use super::*;
     use crate::provider::MockProvider;
-    use crate::store::{OwnedRecord, OwnedStatus, WantedSources, WatchedState};
-    use crate::tmdb_client::ShowStatus;
+    use crate::store::{OwnedRecord, OwnedStatus};
+    use crate::watchlist::{EntryOrigin, ListChange, ListEntry};
     use std::sync::Arc;
 
     fn mem_store() -> Store {
         Store::in_memory()
-    }
-
-    fn wanted_movie(
-        user: &str,
-        tmdb_id: u64,
-        watchlist: bool,
-        in_progress: bool,
-        watched: bool,
-    ) -> WantedRecord {
-        WantedRecord {
-            user: user.to_string(),
-            tmdb_id,
-            media_type: MediaType::Movie,
-            sources: WantedSources {
-                watchlist,
-                in_progress,
-            },
-            watched_state: WatchedState::Movie { watched },
-            show_status: None,
-            imdb_id: None,
-        }
-    }
-
-    fn wanted_show(user: &str, tmdb_id: u64, watchlist: bool, in_progress: bool) -> WantedRecord {
-        WantedRecord {
-            user: user.to_string(),
-            tmdb_id,
-            media_type: MediaType::Show,
-            sources: WantedSources {
-                watchlist,
-                in_progress,
-            },
-            watched_state: WatchedState::Show {
-                watched_episodes: vec![],
-                trakt_behind: false,
-            },
-            show_status: Some(ShowStatus::Returning),
-            imdb_id: None,
-        }
     }
 
     fn owned_record(tmdb_id: u64, kind: MediaKind, provenance: Provenance) -> OwnedRecord {
@@ -9598,6 +7190,10 @@ mod reconcile_wanted_tests {
         }
     }
 
+    fn mirror() -> Provenance {
+        Provenance { entries: vec![] }
+    }
+
     fn torrent(id: &str, hash: &str) -> Torrent {
         Torrent {
             id: id.to_string(),
@@ -9607,20 +7203,575 @@ mod reconcile_wanted_tests {
         }
     }
 
-    // ── plan_episode_actions (pure: TitleView assembly + reconcile + incomplete-aired guard) ──
+    /// A lister who has watched `watched`, with no keep-forever mark, not added in the UI.
+    fn lister(user: &str, watched: &[(u32, u32)]) -> Lister {
+        Lister {
+            user_id: user.to_string(),
+            watched_episodes: watched.to_vec(),
+            keep_forever: false,
+            ui_added_at: None,
+        }
+    }
 
-    fn owned_group_show(
-        hashes: &[&str],
-        owned_eps: &[(u32, u32)],
-        provenance: Provenance,
-    ) -> OwnedGroup {
+    /// Start the leaving clock of `title` at `since` (it must be on no list).
+    async fn leaving(store: &Store, title: (MediaType, u64), since: u64) {
+        assert_eq!(
+            store
+                .set_leaving_if_unlisted(vec![title], since)
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    // ── group_listers_by_title / provenance_from_listers ─────────────────────
+
+    /// Each title's listers, sorted by user id: the entry's keep-forever mark, its UI time only
+    /// when it was added in the UI, and the user's watched episodes from the entry's `counts_from`
+    /// on. A movie and a show sharing an id are separate titles, and a user's watch state of one
+    /// is not read for the other.
+    #[tokio::test]
+    async fn group_listers_by_title_reads_the_entries_and_each_users_watch_state() {
+        let store = mem_store();
+        store
+            .apply_list_changes(
+                vec![ListChange::Add(ListEntry {
+                    user_id: "u2".into(),
+                    media_type: MediaType::Show,
+                    tmdb_id: 7,
+                    added_at: 50,
+                    origin: EntryOrigin::Ui,
+                    keep_forever: false,
+                    counts_from: Some(20),
+                })],
+                50,
+            )
+            .await
+            .unwrap();
+        list(&store, "u1", MediaType::Show, 7, EntryOrigin::Setup, 40).await;
+        list(&store, "u1", MediaType::Movie, 7, EntryOrigin::Ui, 30).await;
+        store
+            .apply_list_changes(
+                vec![ListChange::SetKeep {
+                    user_id: "u1".into(),
+                    media_type: MediaType::Show,
+                    tmdb_id: 7,
+                    keep: true,
+                }],
+                60,
+            )
+            .await
+            .unwrap();
+        watched(&store, "u1", 7, &[(1, 2), (1, 1)], 100).await;
+        watched(&store, "u2", 7, &[(1, 1)], 10).await; // before u2's counts_from
+        watched(&store, "u2", 7, &[(1, 2)], 30).await;
+
+        let by = group_listers_by_title(&store).await;
+        assert_eq!(by.len(), 2);
+        assert_eq!(
+            by[&(MediaType::Movie, 7)],
+            vec![Lister {
+                user_id: "u1".into(),
+                watched_episodes: vec![],
+                keep_forever: false,
+                ui_added_at: Some(30),
+            }]
+        );
+        assert_eq!(
+            by[&(MediaType::Show, 7)],
+            vec![
+                Lister {
+                    user_id: "u1".into(),
+                    watched_episodes: vec![(1, 1), (1, 2)],
+                    keep_forever: true,
+                    ui_added_at: None,
+                },
+                Lister {
+                    user_id: "u2".into(),
+                    watched_episodes: vec![(1, 2)],
+                    keep_forever: false,
+                    ui_added_at: Some(50),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn provenance_from_listers_records_one_watchlist_entry_per_lister() {
+        assert!(provenance_from_listers(&[]).entries.is_empty());
+        assert_eq!(
+            provenance_from_listers(&[lister("alice", &[])]),
+            Provenance::watchlist("alice")
+        );
+        assert_eq!(
+            provenance_from_listers(&[lister("alice", &[]), lister("bob", &[(1, 1)])]).entries,
+            vec![
+                ProvenanceEntry::Watchlist {
+                    user: "alice".into()
+                },
+                ProvenanceEntry::Watchlist { user: "bob".into() },
+            ]
+        );
+    }
+
+    // ── plan_reconcile_ops (mem Store, no TMDB / engine) ──────────────────────
+
+    #[tokio::test]
+    async fn plan_listed_movie_missing_acquires_with_the_stored_imdb_id() {
+        let store = mem_store();
+        list(&store, "u1", MediaType::Movie, 27205, EntryOrigin::Ui, 50).await;
+        store
+            .put_title(MediaType::Movie, 27205, title_with_imdb("tt1375666"))
+            .await
+            .unwrap();
+        assert_eq!(
+            plan_reconcile_ops(&store, &[], 100, 604_800).await,
+            vec![ReconcileOp::Acquire {
+                tmdb_id: 27205,
+                kind: MediaKind::Movie,
+                season: None,
+                episode: None,
+                provenance: Provenance::watchlist("u1"),
+                imdb_id: Some("tt1375666".into()),
+                ui_added_at: Some(50)
+            }]
+        );
+    }
+
+    /// Without a usable IMDB id in the title record, the first non-empty one of the owned group's
+    /// records is used; a title record's id wins over it once there is one.
+    #[tokio::test]
+    async fn plan_acquire_falls_back_to_the_imdb_id_of_an_owned_copy() {
+        let store = mem_store();
+        list(
+            &store,
+            "u1",
+            MediaType::Movie,
+            27205,
+            EntryOrigin::Setup,
+            10,
+        )
+        .await;
+        for (hash, imdb) in [("aaa", ""), ("bbb", "tt0000002"), ("ccc", "tt0000003")] {
+            let mut rec = owned_record(27205, MediaKind::Movie, mirror());
+            rec.request.imdb_id = imdb.into();
+            store.put_owned(hash.into(), rec).await.unwrap();
+        }
+        let imdb_of = |ops: Vec<ReconcileOp>| match ops.as_slice() {
+            [ReconcileOp::Acquire {
+                imdb_id,
+                provenance,
+                ui_added_at,
+                ..
+            }] => {
+                assert_eq!(*provenance, Provenance::watchlist("u1"));
+                assert_eq!(*ui_added_at, None, "a Setup entry is not a UI add");
+                imdb_id.clone()
+            }
+            other => panic!("expected one Acquire, got {other:?}"),
+        };
+        // Every copy is absent from the listing: the movie has lapsed.
+        assert_eq!(
+            imdb_of(plan_reconcile_ops(&store, &[], 100, 604_800).await),
+            Some("tt0000002".into()),
+            "no title record"
+        );
+        let mut blank = title_with_imdb(" ");
+        store
+            .put_title(MediaType::Movie, 27205, blank.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            imdb_of(plan_reconcile_ops(&store, &[], 100, 604_800).await),
+            Some("tt0000002".into()),
+            "a blank title id is no id"
+        );
+        blank.imdb_id = Some("tt1375666".into());
+        store
+            .put_title(MediaType::Movie, 27205, blank)
+            .await
+            .unwrap();
+        assert_eq!(
+            imdb_of(plan_reconcile_ops(&store, &[], 100, 604_800).await),
+            Some("tt1375666".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_lapsed_owned_listed_movie_reacquires() {
+        let store = mem_store();
+        list(&store, "alice", MediaType::Movie, 27205, EntryOrigin::Ui, 5).await;
+        store
+            .put_owned(
+                "abc".into(),
+                owned_record(27205, MediaKind::Movie, Provenance::watchlist("alice")),
+            )
+            .await
+            .unwrap();
+        // No torrents → the owned hash is absent → lapsed → re-acquire.
+        assert_eq!(
+            plan_reconcile_ops(&store, &[], 100, 604_800).await,
+            vec![ReconcileOp::Acquire {
+                tmdb_id: 27205,
+                kind: MediaKind::Movie,
+                season: None,
+                episode: None,
+                provenance: Provenance::watchlist("alice"),
+                imdb_id: None,
+                ui_added_at: Some(5),
+            }]
+        );
+    }
+
+    /// The re-acquire of a lapsed copy records its listers merged with the provenance the group
+    /// already holds, `Manual` included.
+    #[tokio::test]
+    async fn plan_lapsed_reacquire_keeps_the_groups_provenance() {
+        let store = mem_store();
+        list(&store, "bob", MediaType::Movie, 27205, EntryOrigin::Ui, 5).await;
+        let mut combined = Provenance::manual();
+        combined.merge(&Provenance::watchlist("alice"));
+        store
+            .put_owned(
+                "abc".into(),
+                owned_record(27205, MediaKind::Movie, combined),
+            )
+            .await
+            .unwrap();
+        let ops = plan_reconcile_ops(&store, &[], 100, 604_800).await;
+        match ops.as_slice() {
+            [ReconcileOp::Acquire { provenance, .. }] => assert_eq!(
+                provenance.entries,
+                vec![
+                    ProvenanceEntry::Watchlist { user: "bob".into() },
+                    ProvenanceEntry::Manual,
+                    ProvenanceEntry::Watchlist {
+                        user: "alice".into()
+                    },
+                ]
+            ),
+            other => panic!("expected one Acquire, got {other:?}"),
+        }
+    }
+
+    /// A listed movie the library holds is left alone, watched or not: watching a title does not
+    /// take it off anyone's list here, and nothing on a list is removed.
+    #[tokio::test]
+    async fn plan_keeps_a_listed_movie_its_lister_has_watched() {
+        let store = mem_store();
+        list(&store, "alice", MediaType::Movie, 27205, EntryOrigin::Ui, 5).await;
+        store
+            .put_owned(
+                "abc".into(),
+                owned_record(27205, MediaKind::Movie, Provenance::watchlist("alice")),
+            )
+            .await
+            .unwrap();
+        let torrents = vec![torrent("t1", "ABC")];
+        assert_eq!(plan_reconcile_ops(&store, &torrents, 100, 0).await, vec![]);
+        store
+            .merge_watch(
+                "alice".into(),
+                vec![crate::watch_state::WatchUpdate {
+                    media_type: MediaType::Movie,
+                    tmdb_id: 27205,
+                    item: crate::watch_state::ItemWatch {
+                        season: 0,
+                        episode: 0,
+                        played: true,
+                        position_secs: 0,
+                        last_played_at: Some(90),
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            plan_reconcile_ops(&store, &torrents, 10_000_000, 0).await,
+            vec![]
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_removes_every_copy_of_an_unlisted_title_after_the_delay() {
+        let store = mem_store();
+        store
+            .put_owned(
+                "eng".into(),
+                owned_record(1, MediaKind::Movie, Provenance::watchlist("alice")),
+            )
+            .await
+            .unwrap();
+        store
+            .put_owned("mir".into(), owned_record(1, MediaKind::Movie, mirror()))
+            .await
+            .unwrap();
+        leaving(&store, (MediaType::Movie, 1), 100).await;
+        let torrents = vec![torrent("t1", "ENG"), torrent("t2", "mir")];
+        assert!(
+            plan_reconcile_ops(&store, &torrents, 100 + 604_799, 604_800)
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            plan_reconcile_ops(&store, &torrents, 100 + 604_800, 604_800).await,
+            vec![ReconcileOp::Remove {
+                media_type: MediaType::Movie,
+                tmdb_id: 1,
+                hashes: vec!["eng".into(), "mir".into()]
+            }]
+        );
+    }
+
+    /// A `Manual` copy (a legacy record) has no protection from the lifecycle any more.
+    #[tokio::test]
+    async fn plan_removes_a_manual_copy_of_an_unlisted_title_too() {
+        let store = mem_store();
+        store
+            .put_owned(
+                "man".into(),
+                owned_record(2, MediaKind::Movie, Provenance::manual()),
+            )
+            .await
+            .unwrap();
+        leaving(&store, (MediaType::Movie, 2), 0).await;
+        assert_eq!(
+            plan_reconcile_ops(&store, &[torrent("t1", "man")], 1, 0).await,
+            vec![ReconcileOp::Remove {
+                media_type: MediaType::Movie,
+                tmdb_id: 2,
+                hashes: vec!["man".into()]
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_never_removes_a_title_that_has_a_multi_film_copy() {
+        let store = mem_store();
+        // A mirrored collection recorded as film 1's copy, beside a single-film copy of it.
+        for hash in ["col", "one"] {
+            store
+                .put_owned(hash.into(), owned_record(1, MediaKind::Movie, mirror()))
+                .await
+                .unwrap();
+        }
+        let video = |path: &str| crate::rd_client::TorrentFile {
+            id: 0,
+            path: path.into(),
+            bytes: 800_000_000,
+            selected: 1,
+        };
+        store
+            .put_matches(vec![(
+                "tcol".into(),
+                crate::rd_client::TorrentInfo {
+                    id: "tcol".into(),
+                    hash: "COL".into(),
+                    files: vec![
+                        video("Film.One.2001.1080p.mkv"),
+                        video("Film.Two.2002.1080p.mkv"),
+                    ],
+                    ..Default::default()
+                },
+                MediaMetadata {
+                    title: "Film One".into(),
+                    year: None,
+                    media_type: MediaType::Movie,
+                    external_id: Some("tmdb:1".into()),
+                },
+            )])
+            .await
+            .unwrap();
+        leaving(&store, (MediaType::Movie, 1), 100).await;
+        let torrents = vec![torrent("tcol", "col"), torrent("tone", "one")];
+        assert!(plan_reconcile_ops(&store, &torrents, 10_000_000, 604_800)
+            .await
+            .is_empty());
+
+        // Without the collection's identification the same title is removed, both copies.
+        store.remove_matches(vec!["tcol".into()]).await.unwrap();
+        assert_eq!(
+            plan_reconcile_ops(&store, &torrents, 10_000_000, 604_800).await,
+            vec![ReconcileOp::Remove {
+                media_type: MediaType::Movie,
+                tmdb_id: 1,
+                hashes: vec!["col".into(), "one".into()]
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_keeps_a_listed_show_and_removes_an_unlisted_one() {
+        let store = mem_store();
+        store
+            .put_owned(
+                "kept".into(),
+                owned_record(10, MediaKind::Series, Provenance::watchlist("u1")),
+            )
+            .await
+            .unwrap();
+        store
+            .put_owned("gone".into(), owned_record(11, MediaKind::Series, mirror()))
+            .await
+            .unwrap();
+        // Both left every list at 0; show 10 went back on one at 1.
+        leaving(&store, (MediaType::Show, 10), 0).await;
+        leaving(&store, (MediaType::Show, 11), 0).await;
+        list(&store, "u1", MediaType::Show, 10, EntryOrigin::Ui, 1).await;
+        let torrents = vec![torrent("t1", "kept"), torrent("t2", "gone")];
+        assert_eq!(
+            plan_reconcile_ops(&store, &torrents, 10_000_000, 604_800).await,
+            vec![ReconcileOp::Remove {
+                media_type: MediaType::Show,
+                tmdb_id: 11,
+                hashes: vec!["gone".into()]
+            }],
+            "the listed show is kept, and its episodes are the monitor's"
+        );
+    }
+
+    /// A database with no list entries and no leaving times (no user has a list yet) plans nothing
+    /// at all: no fetch, not even of a lapsed copy, and no removal.
+    #[tokio::test]
+    async fn plan_does_nothing_on_a_database_with_no_list_entries() {
+        let store = mem_store();
+        store
+            .put_owned(
+                "film".into(),
+                owned_record(1, MediaKind::Movie, Provenance::watchlist("alice")),
+            )
+            .await
+            .unwrap();
+        store
+            .put_owned("lapsed".into(), owned_record(2, MediaKind::Movie, mirror()))
+            .await
+            .unwrap();
+        store
+            .put_owned("show".into(), owned_record(3, MediaKind::Series, mirror()))
+            .await
+            .unwrap();
+        let torrents = vec![torrent("t1", "film"), torrent("t3", "show")];
+        assert!(plan_reconcile_ops(&store, &torrents, u64::MAX / 2, 0)
+            .await
+            .is_empty());
+    }
+
+    /// A wholesale-empty listing while the identification cache still holds entries (the scan loop
+    /// hasn't accepted the empty account) is suspect: an owned listed movie is NOT re-acquired as
+    /// lapsed, and no removal is planned (`execute_remove` couldn't see the torrent to delete it and
+    /// would orphan it). Once the cache is empty the empty listing is trusted again.
+    #[tokio::test]
+    async fn plan_on_a_suspect_empty_listing_neither_reacquires_nor_removes() {
+        let store = mem_store();
+        list(&store, "alice", MediaType::Movie, 27205, EntryOrigin::Ui, 5).await;
+        store
+            .put_owned(
+                "abc".into(),
+                owned_record(27205, MediaKind::Movie, Provenance::watchlist("alice")),
+            )
+            .await
+            .unwrap();
+        // An owned title nobody lists, long past its delay: a removal on a trusted listing.
+        store
+            .put_owned(
+                "old".into(),
+                owned_record(603, MediaKind::Movie, Provenance::watchlist("bob")),
+            )
+            .await
+            .unwrap();
+        leaving(&store, (MediaType::Movie, 603), 0).await;
+        store
+            .put_matches(vec![(
+                "t1".into(),
+                crate::rd_client::TorrentInfo::default(),
+                MediaMetadata {
+                    title: "Inception".into(),
+                    year: None,
+                    media_type: MediaType::Movie,
+                    external_id: None,
+                },
+            )])
+            .await
+            .unwrap();
+        assert_eq!(
+            plan_reconcile_ops(&store, &[], 10_000_000, 604_800).await,
+            vec![],
+            "a suspect empty listing plans neither a re-acquire nor a removal"
+        );
+
+        store.remove_matches(vec!["t1".into()]).await.unwrap();
+        let ops = plan_reconcile_ops(&store, &[], 10_000_000, 604_800).await;
+        assert!(
+            ops.iter()
+                .any(|o| matches!(o, ReconcileOp::Acquire { tmdb_id: 27205, .. })),
+            "a trusted empty listing re-acquires the lapsed title: {ops:?}"
+        );
+        assert!(
+            ops.iter()
+                .any(|o| matches!(o, ReconcileOp::Remove { tmdb_id: 603, .. })),
+            "and removes the unlisted one: {ops:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_ignores_unrelated_torrent() {
+        // A torrent whose hash is in neither a list nor the owned records never appears in ops.
+        let store = mem_store();
+        let torrents = vec![torrent("t1", "DEADBEEF")];
+        let ops = plan_reconcile_ops(&store, &torrents, 100, 0).await;
+        assert_eq!(ops, vec![]);
+    }
+
+    #[test]
+    fn choose_imdb_prefers_the_hint_then_tmdb_then_none() {
+        // The stored hint wins when present.
+        assert_eq!(
+            choose_imdb(Some("tt_hint".into()), Some("tt_tmdb".into())),
+            Some("tt_hint".into())
+        );
+        // Falls back to TMDB's external id when there is no hint.
+        assert_eq!(
+            choose_imdb(None, Some("tt_tmdb".into())),
+            Some("tt_tmdb".into())
+        );
+        // A blank hint is ignored (falls through to TMDB).
+        assert_eq!(
+            choose_imdb(Some("  ".into()), Some("tt_tmdb".into())),
+            Some("tt_tmdb".into())
+        );
+        // No id anywhere → None (caller skips the title quietly — it can't be scraped).
+        assert_eq!(choose_imdb(None, None), None);
+    }
+
+    #[test]
+    fn an_empty_listing_is_suspect_until_seen_three_times_in_a_row_over_ten_minutes() {
+        let long = MIN_EMPTY_DURATION;
+        assert!(empty_listing_is_suspect(true, 5, 1, long));
+        assert!(empty_listing_is_suspect(true, 5, 2, long));
+        assert!(
+            !empty_listing_is_suspect(true, 5, 3, long),
+            "the third consecutive empty listing, ten minutes on, is accepted"
+        );
+        // At the 10 s minimum scan interval three ticks take 20 s: still suspect until the
+        // listing has been empty for the whole time floor, however many ticks that takes.
+        for n in [3, 10, 59] {
+            assert!(
+                empty_listing_is_suspect(true, 5, n, Duration::from_secs(20 + u64::from(n))),
+                "{n} empty listings within the time floor are still suspect"
+            );
+        }
+        assert!(
+            !empty_listing_is_suspect(true, 0, 1, Duration::ZERO),
+            "nothing was known: an empty account is just empty"
+        );
+        assert!(!empty_listing_is_suspect(false, 5, 0, Duration::ZERO));
+    }
+
+    // ── plan_episode_actions (pure: TitleView assembly + reconcile) ───────────
+
+    fn owned_group_show(hashes: &[&str], owned_eps: &[(u32, u32)]) -> OwnedGroup {
         let hv: Vec<String> = hashes.iter().map(|h| h.to_string()).collect();
         OwnedGroup {
-            engine_hashes: if provenance.entries.is_empty() {
-                vec![]
-            } else {
-                hv.clone()
-            },
             coverage: hv
                 .iter()
                 .map(|h| RecordCoverage {
@@ -9630,141 +7781,102 @@ mod reconcile_wanted_tests {
                 })
                 .collect(),
             hashes: hv,
-            provenance,
+            provenance: mirror(),
             owned_episodes: owned_eps.to_vec(),
             media_type: MediaType::Show,
+            imdb_id: None,
         }
+    }
+
+    fn present(hashes: &[&str]) -> std::collections::HashSet<String> {
+        hashes.iter().map(|h| h.to_string()).collect()
+    }
+
+    fn complete(pairs: &[(u32, u32)]) -> AiredEpisodes {
+        AiredEpisodes {
+            pairs: pairs.to_vec(),
+            complete: true,
+        }
+    }
+
+    fn episodes(tmdb_id: u64, eps: &[(u32, u32)]) -> Vec<crate::wanted::Action> {
+        eps.iter()
+            .map(|&(season, episode)| crate::wanted::Action::AcquireEpisode {
+                tmdb_id,
+                season,
+                episode,
+            })
+            .collect()
     }
 
     #[test]
     fn plan_episode_actions_acquires_unowned_aired_episode() {
-        use crate::wanted::Action;
-        // A watchlisted show owning S01E01 (present → available) with S01E01+S01E02 aired: only the
-        // unowned S01E02 is acquired, and nothing is removed (a watchlisted show is never "finished").
-        let wanted = vec![wanted_show("alice", 100, true, false)];
-        let owned = owned_group_show(&["h1"], &[(1, 1)], Provenance::watchlist("alice"));
-        let present: std::collections::HashSet<String> = ["h1".to_string()].into_iter().collect();
-        let aired = AiredEpisodes {
-            pairs: vec![(1, 1), (1, 2)],
-            complete: true,
-        };
-
-        let actions = plan_episode_actions(100, &wanted, Some(&owned), &present, &aired, false);
+        // A listed show owning S01E01 (present → available) with S01E01+S01E02 aired: only the
+        // unowned S01E02 is acquired.
+        let owned = owned_group_show(&["h1"], &[(1, 1)]);
         assert_eq!(
-            actions,
-            vec![Action::AcquireEpisode {
-                tmdb_id: 100,
-                season: 1,
-                episode: 2
-            }],
+            plan_episode_actions(
+                100,
+                &[lister("alice", &[])],
+                Some(&owned),
+                &present(&["h1"]),
+                &complete(&[(1, 1), (1, 2)]),
+                false
+            ),
+            episodes(100, &[(1, 2)]),
             "only the unowned aired episode is acquired"
         );
     }
 
+    /// An episode every lister has watched is not fetched; one any lister hasn't is.
     #[test]
-    fn plan_episode_actions_guard_suppresses_removal_on_incomplete_aired() {
-        use crate::wanted::{Action, RemoveReason};
-        // An in-progress-only, fully-watched, Ended, owned show is a Trigger-A finish removal — but
-        // only when the aired set is trustworthy. A COMPLETE aired set emits the Remove; an INCOMPLETE
-        // one (a TMDB hiccup) makes the guard drop it, so a still-wanted show is never wrongly deleted.
-        let mut w = wanted_show("alice", 100, false, true); // in-progress, not watchlisted
-        w.watched_state = WatchedState::Show {
-            watched_episodes: vec![(1, 1)],
-            trakt_behind: false,
-        };
-        w.show_status = Some(ShowStatus::Ended);
-        let wanted = vec![w];
-        let owned = owned_group_show(&["h1"], &[(1, 1)], Provenance::in_progress("alice"));
-        let present: std::collections::HashSet<String> = ["h1".to_string()].into_iter().collect();
-
-        // Complete aired → the finish removal is emitted.
-        let complete = AiredEpisodes {
-            pairs: vec![(1, 1)],
-            complete: true,
-        };
-        let actions = plan_episode_actions(100, &wanted, Some(&owned), &present, &complete, false);
+    fn plan_episode_actions_skips_only_what_every_lister_has_watched() {
         assert_eq!(
-            actions,
-            vec![Action::Remove {
-                tmdb_id: 100,
-                hash: "h1".to_string(),
-                reason: RemoveReason::Finished
-            }],
-            "a fully-watched Ended in-progress show is finish-removed when the aired set is complete"
+            plan_episode_actions(
+                100,
+                &[lister("a", &[(1, 1), (1, 2)]), lister("b", &[(1, 1)])],
+                None,
+                &present(&[]),
+                &complete(&[(1, 1), (1, 2), (1, 3)]),
+                false
+            ),
+            episodes(100, &[(1, 2), (1, 3)])
         );
+    }
 
-        // Incomplete aired → the guard suppresses the removal.
-        let incomplete = AiredEpisodes {
-            pairs: vec![(1, 1)],
+    #[test]
+    fn plan_episode_actions_never_fetches_specials() {
+        assert_eq!(
+            plan_episode_actions(
+                100,
+                &[lister("alice", &[])],
+                None,
+                &present(&[]),
+                &complete(&[(0, 1), (0, 2), (1, 1)]),
+                false
+            ),
+            episodes(100, &[(1, 1)])
+        );
+    }
+
+    /// A TMDB failure for one season leaves the aired set incomplete: only the episodes it holds
+    /// are fetched, never one of the season it could not see.
+    #[test]
+    fn plan_episode_actions_fetches_only_the_episodes_an_incomplete_aired_set_holds() {
+        let partial = AiredEpisodes {
+            pairs: vec![(1, 1), (1, 2)],
             complete: false,
         };
-        let actions =
-            plan_episode_actions(100, &wanted, Some(&owned), &present, &incomplete, false);
-        assert!(
-            actions.is_empty(),
-            "an incomplete aired set must suppress the finish removal, got {actions:?}"
-        );
-    }
-
-    /// The same fully-watched (per TMDB) Ended catch-up show, but Trakt reports the user behind on
-    /// it: no removal and nothing to acquire, even on a complete aired set.
-    #[test]
-    fn plan_episode_actions_never_finish_removes_a_show_trakt_reports_behind() {
-        let mut w = wanted_show("alice", 100, false, true);
-        w.watched_state = WatchedState::Show {
-            watched_episodes: vec![(1, 1)],
-            trakt_behind: true,
-        };
-        w.show_status = Some(ShowStatus::Ended);
-        let owned = owned_group_show(&["h1"], &[(1, 1)], Provenance::in_progress("alice"));
-        let present: std::collections::HashSet<String> = ["h1".to_string()].into_iter().collect();
-        let complete = AiredEpisodes {
-            pairs: vec![(1, 1)],
-            complete: true,
-        };
-        let actions = plan_episode_actions(100, &[w], Some(&owned), &present, &complete, false);
-        assert!(actions.is_empty(), "{actions:?}");
-    }
-
-    #[test]
-    fn plan_episode_actions_specials_do_not_block_or_fake_a_finish() {
-        use crate::wanted::{Action, RemoveReason};
-        // Specials (season 0) are outside the regular run on both sides of the finish comparison:
-        // TMDB's aired set drops season 0 and Trakt's watched history omits it. So an aired set that
-        // happens to carry an unwatched special must not block the finish removal…
-        let mut w = wanted_show("alice", 100, false, true);
-        w.watched_state = WatchedState::Show {
-            watched_episodes: vec![(1, 1), (1, 2)],
-            trakt_behind: false,
-        };
-        w.show_status = Some(ShowStatus::Ended);
-        let wanted = vec![w];
-        let owned = owned_group_show(&["h1"], &[(1, 1), (1, 2)], Provenance::in_progress("alice"));
-        let present: std::collections::HashSet<String> = ["h1".to_string()].into_iter().collect();
-        let with_special = AiredEpisodes {
-            pairs: vec![(0, 1), (1, 1), (1, 2)],
-            complete: true,
-        };
         assert_eq!(
-            plan_episode_actions(100, &wanted, Some(&owned), &present, &with_special, false),
-            vec![Action::Remove {
-                tmdb_id: 100,
-                hash: "h1".to_string(),
-                reason: RemoveReason::Finished
-            }],
-            "an unwatched special must not block a fully-watched Ended show's finish removal"
-        );
-        // …and an aired set holding ONLY specials is as untrustworthy as an empty one: the "every
-        // regular aired episode watched" test would be vacuously true, so the guard drops it.
-        let only_specials = AiredEpisodes {
-            pairs: vec![(0, 1)],
-            complete: true,
-        };
-        let actions =
-            plan_episode_actions(100, &wanted, Some(&owned), &present, &only_specials, false);
-        assert!(
-            actions.is_empty(),
-            "a specials-only aired set must never finish-remove, got {actions:?}"
+            plan_episode_actions(
+                100,
+                &[lister("alice", &[])],
+                None,
+                &present(&[]),
+                &partial,
+                false
+            ),
+            episodes(100, &[(1, 1), (1, 2)])
         );
     }
 
@@ -9794,54 +7906,54 @@ mod reconcile_wanted_tests {
             .unwrap()
     }
 
-    /// An episode supplied only by a record whose torrent has left the account is not covered just
+    /// An episode supplied only by a record whose torrent has left the library is not covered just
     /// because another copy of the show is present: nothing else would ever bring it back (no file
     /// is left to read, so on-read repair never fires). A `Pending` record still counts — `observe`
     /// owns it until it settles, and it may simply not be listed yet.
     #[tokio::test]
     async fn plan_episode_actions_reacquires_an_episode_whose_only_copy_left_the_account() {
-        use crate::wanted::Action;
-        let wanted = vec![wanted_show("alice", 100, true, false)];
-        let present: std::collections::HashSet<String> = ["pack".to_string()].into_iter().collect();
-        let aired = AiredEpisodes {
-            pairs: vec![(1, 1), (1, 2), (1, 3), (2, 1)],
-            complete: true,
-        };
+        let listers = [lister("alice", &[])];
+        let aired = complete(&[(1, 1), (1, 2), (1, 3), (2, 1)]);
 
         let lapsed = show_with_absent_single(OwnedStatus::Verified).await;
         assert_eq!(
-            plan_episode_actions(100, &wanted, Some(&lapsed), &present, &aired, false),
-            vec![Action::AcquireEpisode {
-                tmdb_id: 100,
-                season: 2,
-                episode: 1
-            }],
+            plan_episode_actions(
+                100,
+                &listers,
+                Some(&lapsed),
+                &present(&["pack"]),
+                &aired,
+                false
+            ),
+            episodes(100, &[(2, 1)]),
             "S02E01 is re-acquired; the present pack still covers S01"
         );
 
         let pending = show_with_absent_single(OwnedStatus::Pending).await;
         assert!(
-            plan_episode_actions(100, &wanted, Some(&pending), &present, &aired, false).is_empty(),
+            plan_episode_actions(
+                100,
+                &listers,
+                Some(&pending),
+                &present(&["pack"]),
+                &aired,
+                false
+            )
+            .is_empty(),
             "a Pending copy is observe's: not re-acquired"
         );
     }
 
-    /// A manual show (never auto-removed) restores a lapsed episode even after everyone watched it.
-    /// With one of its two packs gone from the account and the other present, the absent pack's
-    /// watched episodes are re-acquired and the present pack's are not.
+    /// A show kept forever restores a lapsed episode even after everyone watched it. With one of its
+    /// two packs gone from the library and the other present, the absent pack's watched episodes
+    /// are fetched again and the present pack's are not.
     #[test]
-    fn plan_episode_actions_restores_a_manual_shows_lapsed_watched_pack() {
-        use crate::wanted::Action;
-        let mut w = wanted_show("alice", 100, false, true);
-        w.watched_state = WatchedState::Show {
-            watched_episodes: vec![(1, 1), (1, 2), (2, 1), (2, 2)],
-            trakt_behind: false,
-        };
-        w.show_status = Some(ShowStatus::Ended);
+    fn plan_episode_actions_restores_a_kept_shows_lapsed_watched_pack() {
+        let mut kept = lister("alice", &[(1, 1), (1, 2), (2, 1), (2, 2)]);
+        kept.keep_forever = true;
         let group = OwnedGroup {
             hashes: vec!["packa".to_string(), "packb".to_string()],
-            engine_hashes: vec!["packa".to_string(), "packb".to_string()],
-            provenance: Provenance::manual(),
+            provenance: Provenance::watchlist("alice"),
             owned_episodes: vec![(1, 1), (1, 2), (2, 1), (2, 2)],
             media_type: MediaType::Show,
             coverage: vec![
@@ -9856,67 +7968,52 @@ mod reconcile_wanted_tests {
                     episodes: vec![(2, 1), (2, 2)],
                 },
             ],
+            imdb_id: None,
         };
-        let present: std::collections::HashSet<String> =
-            ["packa".to_string()].into_iter().collect();
-        let aired = AiredEpisodes {
-            pairs: vec![(1, 1), (1, 2), (2, 1), (2, 2)],
-            complete: true,
-        };
+        let aired = complete(&[(1, 1), (1, 2), (2, 1), (2, 2)]);
         assert_eq!(
-            plan_episode_actions(100, &[w], Some(&group), &present, &aired, false),
-            vec![
-                Action::AcquireEpisode {
-                    tmdb_id: 100,
-                    season: 2,
-                    episode: 1
-                },
-                Action::AcquireEpisode {
-                    tmdb_id: 100,
-                    season: 2,
-                    episode: 2
-                },
-            ]
+            plan_episode_actions(
+                100,
+                std::slice::from_ref(&kept),
+                Some(&group),
+                &present(&["packa"]),
+                &aired,
+                false
+            ),
+            episodes(100, &[(2, 1), (2, 2)])
+        );
+        kept.keep_forever = false;
+        assert!(
+            plan_episode_actions(
+                100,
+                &[kept],
+                Some(&group),
+                &present(&["packa"]),
+                &aired,
+                false
+            )
+            .is_empty(),
+            "without keep-forever a fully watched show fetches nothing"
         );
     }
 
-    /// A wholesale-empty listing while owned records exist is suspect (the scan loop hasn't accepted
-    /// it): every owned episode counts as covered and nothing is removed, so a spurious empty-but-OK
-    /// listing can't start a re-acquire storm. An episode nobody owns is still acquired.
+    /// A wholesale-empty listing while owned records exist is suspect (the scan loop hasn't
+    /// accepted it): every owned episode counts as covered, so a spurious empty-but-OK listing
+    /// can't start a re-acquire storm. An episode nobody owns is still acquired.
     #[tokio::test]
     async fn plan_episode_actions_on_a_suspect_empty_listing_reacquires_nothing_owned() {
-        use crate::wanted::Action;
-        let wanted = vec![wanted_show("alice", 100, true, false)];
         let group = show_with_absent_single(OwnedStatus::Verified).await;
-        let aired = AiredEpisodes {
-            pairs: vec![(1, 1), (1, 2), (1, 3), (2, 1), (2, 2)],
-            complete: true,
-        };
-        let empty = std::collections::HashSet::new();
         assert_eq!(
-            plan_episode_actions(100, &wanted, Some(&group), &empty, &aired, true),
-            vec![Action::AcquireEpisode {
-                tmdb_id: 100,
-                season: 2,
-                episode: 2
-            }],
+            plan_episode_actions(
+                100,
+                &[lister("alice", &[])],
+                Some(&group),
+                &present(&[]),
+                &complete(&[(1, 1), (1, 2), (1, 3), (2, 1), (2, 2)]),
+                true
+            ),
+            episodes(100, &[(2, 2)]),
             "only the never-owned episode is acquired"
-        );
-
-        // The same show, finished (Trigger A): no removal on a suspect listing either.
-        let mut w = wanted_show("alice", 100, false, true);
-        w.watched_state = WatchedState::Show {
-            watched_episodes: vec![(1, 1), (1, 2), (1, 3), (2, 1)],
-            trakt_behind: false,
-        };
-        w.show_status = Some(ShowStatus::Ended);
-        let finished = AiredEpisodes {
-            pairs: vec![(1, 1), (1, 2), (1, 3), (2, 1)],
-            complete: true,
-        };
-        assert!(
-            plan_episode_actions(100, &[w], Some(&group), &empty, &finished, true).is_empty(),
-            "a removal is dropped on a suspect listing"
         );
     }
 
@@ -9926,29 +8023,24 @@ mod reconcile_wanted_tests {
     /// episodes, is dropped.
     #[tokio::test]
     async fn plan_episode_actions_counts_episodes_assumed_supplied_by_a_pack_of_unknown_coverage() {
-        use crate::wanted::Action;
         let store = mem_store();
         store
             .put_owned(
                 "hpack".into(),
                 OwnedRecord {
                     status: OwnedStatus::Verified,
-                    ..owned_record(100, MediaKind::Series, Provenance { entries: vec![] })
+                    ..owned_record(100, MediaKind::Series, mirror())
                 },
             )
             .await
             .unwrap();
-        let wanted = vec![wanted_show("alice", 100, true, false)];
-        let present: std::collections::HashSet<String> =
-            ["hpack".to_string()].into_iter().collect();
-        let aired = AiredEpisodes {
-            pairs: vec![(1, 1), (1, 2), (1, 3)],
-            complete: true,
-        };
+        let listers = [lister("alice", &[])];
+        let present = present(&["hpack"]);
+        let aired = complete(&[(1, 1), (1, 2), (1, 3)]);
         let acquires = |owned_by: &std::collections::BTreeMap<(MediaType, u64), OwnedGroup>| {
             plan_episode_actions(
                 100,
-                &wanted,
+                &listers,
                 owned_by.get(&(MediaType::Show, 100)),
                 &present,
                 &aired,
@@ -9967,14 +8059,7 @@ mod reconcile_wanted_tests {
         assumed.retain_valid(&store, &present, false).await;
         let mut owned_by = group_owned_by_tmdb(&store).await;
         assumed.apply(&mut owned_by);
-        assert_eq!(
-            acquires(&owned_by),
-            vec![Action::AcquireEpisode {
-                tmdb_id: 100,
-                season: 1,
-                episode: 3
-            }]
-        );
+        assert_eq!(acquires(&owned_by), episodes(100, &[(1, 3)]));
 
         // Gone from the listing: forgotten (a suspect empty listing proves nothing, though).
         let empty = std::collections::HashSet::new();
@@ -9991,884 +8076,6 @@ mod reconcile_wanted_tests {
             .unwrap();
         assumed.retain_valid(&store, &present, false).await;
         assert!(assumed.lock().is_empty());
-    }
-
-    #[test]
-    fn an_empty_listing_is_suspect_until_seen_three_times_in_a_row_over_ten_minutes() {
-        let long = MIN_EMPTY_DURATION;
-        assert!(empty_listing_is_suspect(true, 5, 1, long));
-        assert!(empty_listing_is_suspect(true, 5, 2, long));
-        assert!(
-            !empty_listing_is_suspect(true, 5, 3, long),
-            "the third consecutive empty listing, ten minutes on, is accepted"
-        );
-        // At the 10 s minimum scan interval three ticks take 20 s: still suspect until the
-        // listing has been empty for the whole time floor, however many ticks that takes.
-        for n in [3, 10, 59] {
-            assert!(
-                empty_listing_is_suspect(true, 5, n, Duration::from_secs(20 + u64::from(n))),
-                "{n} empty listings within the time floor are still suspect"
-            );
-        }
-        assert!(
-            !empty_listing_is_suspect(true, 0, 1, Duration::ZERO),
-            "nothing was known: an empty account is just empty"
-        );
-        assert!(!empty_listing_is_suspect(false, 5, 0, Duration::ZERO));
-    }
-
-    // ── provenance_from_wanted (pure) ─────────────────────────────────────────
-
-    #[test]
-    fn provenance_from_wanted_watchlist_user() {
-        let w = vec![wanted_movie("alice", 1, true, false, false)];
-        assert_eq!(provenance_from_wanted(&w), Provenance::watchlist("alice"));
-    }
-
-    #[test]
-    fn provenance_from_wanted_in_progress_user() {
-        let w = vec![wanted_movie("alice", 1, false, true, false)];
-        assert_eq!(provenance_from_wanted(&w), Provenance::in_progress("alice"));
-    }
-
-    #[test]
-    fn provenance_from_wanted_both_sources_one_user() {
-        let w = vec![wanted_movie("alice", 1, true, true, false)];
-        assert_eq!(
-            provenance_from_wanted(&w).entries,
-            vec![
-                ProvenanceEntry::Watchlist {
-                    user: "alice".into()
-                },
-                ProvenanceEntry::InProgress {
-                    user: "alice".into()
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn provenance_from_wanted_two_users() {
-        let w = vec![
-            wanted_movie("alice", 1, true, false, false),
-            wanted_movie("bob", 1, false, true, false),
-        ];
-        assert_eq!(
-            provenance_from_wanted(&w).entries,
-            vec![
-                ProvenanceEntry::Watchlist {
-                    user: "alice".into()
-                },
-                ProvenanceEntry::InProgress { user: "bob".into() },
-            ]
-        );
-    }
-
-    // ── plan_reconcile_ops (mem Store, no TMDB / engine) ──────────────────────
-
-    #[tokio::test]
-    async fn plan_missing_wanted_movie_acquires() {
-        let store = mem_store();
-        store
-            .put_wanted(wanted_movie("alice", 27205, true, false, false))
-            .await
-            .unwrap();
-        let ops = plan_reconcile_ops(&store, &[]).await;
-        assert_eq!(
-            ops,
-            vec![ReconcileOp::Acquire {
-                tmdb_id: 27205,
-                kind: MediaKind::Movie,
-                season: None,
-                episode: None,
-                provenance: Provenance::watchlist("alice"),
-                imdb_id: None,
-            }]
-        );
-    }
-
-    #[tokio::test]
-    async fn plan_acquire_carries_trakt_imdb_hint() {
-        // A wanted movie whose Trakt row carries an IMDB id must surface that id on the Acquire op,
-        // so acquisition can use it directly instead of re-deriving from TMDB (which can be empty).
-        let store = mem_store();
-        store
-            .put_wanted(WantedRecord {
-                imdb_id: Some("tt1375666".into()),
-                ..wanted_movie("alice", 27205, true, false, false)
-            })
-            .await
-            .unwrap();
-        let ops = plan_reconcile_ops(&store, &[]).await;
-        assert_eq!(
-            ops,
-            vec![ReconcileOp::Acquire {
-                tmdb_id: 27205,
-                kind: MediaKind::Movie,
-                season: None,
-                episode: None,
-                provenance: Provenance::watchlist("alice"),
-                imdb_id: Some("tt1375666".into()),
-            }]
-        );
-    }
-
-    #[test]
-    fn choose_imdb_prefers_trakt_then_tmdb_then_none() {
-        // Trakt hint wins when present.
-        assert_eq!(
-            choose_imdb(Some("tt_trakt".into()), Some("tt_tmdb".into())),
-            Some("tt_trakt".into())
-        );
-        // Falls back to TMDB's external id when Trakt has none.
-        assert_eq!(
-            choose_imdb(None, Some("tt_tmdb".into())),
-            Some("tt_tmdb".into())
-        );
-        // Blank Trakt hint is ignored (falls through to TMDB).
-        assert_eq!(
-            choose_imdb(Some("  ".into()), Some("tt_tmdb".into())),
-            Some("tt_tmdb".into())
-        );
-        // No id anywhere → None (caller skips the title quietly — it can't be scraped).
-        assert_eq!(choose_imdb(None, None), None);
-    }
-
-    #[test]
-    fn imdb_hint_from_wanted_picks_first_non_empty() {
-        let rows = vec![
-            WantedRecord {
-                imdb_id: None,
-                ..wanted_movie("alice", 27205, true, false, false)
-            },
-            WantedRecord {
-                imdb_id: Some("tt1375666".into()),
-                ..wanted_movie("bob", 27205, false, true, false)
-            },
-        ];
-        assert_eq!(imdb_hint_from_wanted(&rows), Some("tt1375666".into()));
-        assert_eq!(imdb_hint_from_wanted(&[]), None);
-    }
-
-    #[tokio::test]
-    async fn plan_finished_owned_movie_removes_trigger_a() {
-        let store = mem_store();
-        // all in-progress (not watchlisted) wanters watched + owned hash present → Trigger A.
-        store
-            .put_wanted(wanted_movie("alice", 27205, false, true, true))
-            .await
-            .unwrap();
-        store
-            .put_owned(
-                "abc".into(),
-                owned_record(27205, MediaKind::Movie, Provenance::in_progress("alice")),
-            )
-            .await
-            .unwrap();
-        let torrents = vec![torrent("t1", "ABC")];
-        let ops = plan_reconcile_ops(&store, &torrents).await;
-        assert_eq!(
-            ops,
-            vec![ReconcileOp::Remove {
-                tmdb_id: 27205,
-                hashes: vec!["abc".into()]
-            }]
-        );
-    }
-
-    /// A movie still in `/sync/playback` is one the user is partway through. One they have watched
-    /// before is a paused re-watch, which the sync writes as not watched: its engine copy is kept
-    /// (no Trigger A), and with no copy it is acquired.
-    #[tokio::test]
-    async fn a_paused_rewatch_of_a_movie_is_kept_and_acquired() {
-        use crate::trakt_client::{TraktItem, WatchedData};
-        let playback = [TraktItem {
-            media_type: MediaType::Movie,
-            tmdb_id: 27205,
-            imdb_id: None,
-            paused: Vec::new(),
-        }];
-        let watched = WatchedData {
-            movies: vec![27205],
-            shows: vec![],
-        };
-        let rows = build_wanted(
-            "alice",
-            &[],
-            &playback,
-            &watched,
-            &HashMap::new(),
-            None,
-            None,
-        );
-        assert_eq!(rows.len(), 1);
-        assert_eq!(
-            rows[0].watched_state,
-            WatchedState::Movie { watched: false }
-        );
-
-        let store = mem_store();
-        store.put_wanted(rows[0].clone()).await.unwrap();
-        assert_eq!(
-            plan_reconcile_ops(&store, &[]).await,
-            vec![ReconcileOp::Acquire {
-                tmdb_id: 27205,
-                kind: MediaKind::Movie,
-                season: None,
-                episode: None,
-                provenance: Provenance::in_progress("alice"),
-                imdb_id: None,
-            }],
-            "not owned: acquired for the re-watch"
-        );
-        store
-            .put_owned(
-                "abc".into(),
-                OwnedRecord {
-                    status: OwnedStatus::Verified,
-                    ..owned_record(27205, MediaKind::Movie, Provenance::in_progress("alice"))
-                },
-            )
-            .await
-            .unwrap();
-        let ops = plan_reconcile_ops(&store, &[torrent("t1", "abc")]).await;
-        assert!(ops.is_empty(), "the engine copy is kept: {ops:?}");
-    }
-
-    /// The same for a show: a fully watched Ended show still in `/sync/playback` (a paused re-watch
-    /// begun without resetting Trakt progress) is written as behind, so its engine-acquired episodes
-    /// are not finish-removed while it is paused.
-    #[test]
-    fn a_paused_rewatch_of_an_ended_show_is_not_finish_removed() {
-        use crate::trakt_client::{TraktItem, WatchedData, WatchedShow};
-        let playback = [TraktItem {
-            media_type: MediaType::Show,
-            tmdb_id: 100,
-            imdb_id: None,
-            paused: Vec::new(),
-        }];
-        let watched = WatchedData {
-            movies: vec![],
-            shows: vec![WatchedShow {
-                tmdb_id: 100,
-                trakt_id: Some(1),
-                imdb_id: None,
-                watched_episodes: vec![(1, 1), (1, 2)],
-                episode_watched_at: Vec::new(),
-                last_watched_at: Some(1_000),
-            }],
-        };
-        let status = HashMap::from([(100u64, ShowStatus::Ended)]);
-        let rows = build_wanted("alice", &[], &playback, &watched, &status, None, None);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(
-            rows[0].watched_state,
-            WatchedState::Show {
-                watched_episodes: vec![(1, 1), (1, 2)],
-                trakt_behind: true,
-            }
-        );
-        let owned = owned_group_show(&["h1"], &[(1, 1), (1, 2)], Provenance::in_progress("alice"));
-        let present: std::collections::HashSet<String> = ["h1".to_string()].into_iter().collect();
-        let aired = AiredEpisodes {
-            pairs: vec![(1, 1), (1, 2)],
-            complete: true,
-        };
-        let actions = plan_episode_actions(100, &rows, Some(&owned), &present, &aired, false);
-        assert!(actions.is_empty(), "{actions:?}");
-    }
-
-    /// A paused re-watch of a show begun without resetting Trakt progress reads every aired episode
-    /// as watched, so the catch-up skip set dropped them all: an episode lapsed or deleted since was
-    /// never acquired again, and an unowned show nothing at all. A pause on an episode the user had
-    /// watched BEFORE pausing it is where the re-watch resumes, so the sync drops that episode and
-    /// every later one from the row's watched set: the re-watch gets everything from the pause on,
-    /// and nothing before it.
-    #[test]
-    fn a_paused_rewatch_of_a_show_acquires_from_the_paused_episode_on() {
-        use crate::wanted::Action;
-        let all = vec![(1, 1), (1, 2), (1, 3), (1, 4), (2, 1)];
-        // Every episode watched at t=1_000; S01E03 paused at t=5_000 on the re-watch.
-        let rows = paused_show_rows(&all, 1_000, &[((1, 3), 5_000)]);
-        assert_eq!(
-            rows[0].watched_state,
-            WatchedState::Show {
-                watched_episodes: vec![(1, 1), (1, 2)],
-                trakt_behind: true,
-            }
-        );
-        let aired = AiredEpisodes {
-            pairs: all,
-            complete: true,
-        };
-        let acquire = |eps: &[(u32, u32)]| -> Vec<Action> {
-            eps.iter()
-                .map(|&(season, episode)| Action::AcquireEpisode {
-                    tmdb_id: 100,
-                    season,
-                    episode,
-                })
-                .collect()
-        };
-        let none = std::collections::HashSet::new();
-        assert_eq!(
-            plan_episode_actions(100, &rows, None, &none, &aired, false),
-            acquire(&[(1, 3), (1, 4), (2, 1)]),
-            "unowned: everything from the paused episode on"
-        );
-        // Owned, but S01E01 and S01E04 are not: only the one at or after the pause is acquired (S01E01
-        // is watched before it).
-        let owned = owned_group_show(
-            &["h1"],
-            &[(1, 2), (1, 3), (2, 1)],
-            Provenance::in_progress("alice"),
-        );
-        let present: std::collections::HashSet<String> = ["h1".to_string()].into_iter().collect();
-        assert_eq!(
-            plan_episode_actions(100, &rows, Some(&owned), &present, &aired, false),
-            acquire(&[(1, 4)])
-        );
-    }
-
-    /// `build_wanted` rows for show 100 in alice's `/sync/playback` with `pauses`, whose watched
-    /// episodes `watched` were each last watched at `watched_at`.
-    fn paused_show_rows(
-        watched: &[(u32, u32)],
-        watched_at: i64,
-        pauses: &[((u32, u32), i64)],
-    ) -> Vec<crate::store::WantedRecord> {
-        use crate::trakt_client::{TraktItem, WatchedData, WatchedShow};
-        let playback = [TraktItem {
-            media_type: MediaType::Show,
-            tmdb_id: 100,
-            imdb_id: None,
-            paused: pauses.to_vec(),
-        }];
-        let watched = WatchedData {
-            movies: vec![],
-            shows: vec![WatchedShow {
-                tmdb_id: 100,
-                trakt_id: Some(1),
-                imdb_id: None,
-                watched_episodes: watched.to_vec(),
-                episode_watched_at: watched.iter().map(|e| (*e, watched_at)).collect(),
-                last_watched_at: Some(watched_at),
-            }],
-        };
-        let status = HashMap::from([(100u64, ShowStatus::Ended)]);
-        let rows = build_wanted("alice", &[], &playback, &watched, &status, None, None);
-        assert_eq!(rows.len(), 1);
-        rows
-    }
-
-    /// A pause is a re-watch position only on an episode watched before it was paused. A first
-    /// watch that left S01E03 paused (stopped in the credits, never scrobbled) and then watched
-    /// S01E04 onwards elsewhere keeps its watched set: only S01E03 is acquired, never the episodes
-    /// watched since. Nor does a pause on an episode watched AFTER it (finished later) cut anything.
-    /// With a stale abandoned pause and a real re-watch pause, the re-watch's decides.
-    #[test]
-    fn only_a_pause_on_an_episode_watched_before_it_marks_a_rewatch() {
-        use crate::wanted::Action;
-        let aired_pairs = vec![(1, 1), (1, 2), (1, 3), (1, 4), (1, 5), (2, 1)];
-        let aired = AiredEpisodes {
-            pairs: aired_pairs.clone(),
-            complete: true,
-        };
-        let none = std::collections::HashSet::new();
-        let watched_of = |rows: &[crate::store::WantedRecord]| match &rows[0].watched_state {
-            WatchedState::Show {
-                watched_episodes, ..
-            } => watched_episodes.clone(),
-            other => panic!("{other:?}"),
-        };
-
-        // (a) First watch, an abandoned pause on the unwatched S01E03 (t=2_000), S01E04+ watched
-        // later (t=9_000).
-        let first_watch = vec![(1, 1), (1, 2), (1, 4), (1, 5), (2, 1)];
-        let rows = paused_show_rows(&first_watch, 9_000, &[((1, 3), 2_000)]);
-        assert_eq!(watched_of(&rows), first_watch, "watched set unchanged");
-        assert_eq!(
-            plan_episode_actions(100, &rows, None, &none, &aired, false),
-            vec![Action::AcquireEpisode {
-                tmdb_id: 100,
-                season: 1,
-                episode: 3
-            }],
-            "only the unwatched episode"
-        );
-
-        // (b) A pause on an episode last watched after the pause: not a re-watch position.
-        let rows = paused_show_rows(&aired_pairs, 9_000, &[((1, 3), 2_000)]);
-        assert_eq!(watched_of(&rows), aired_pairs);
-
-        // (c) A stale abandoned pause at S01E02 (unwatched) plus a re-watch pause at S01E04
-        // (watched at t=1_000, paused at t=5_000): cut at S01E04.
-        let watched = vec![(1, 1), (1, 3), (1, 4), (1, 5), (2, 1)];
-        let rows = paused_show_rows(&watched, 1_000, &[((1, 2), 500), ((1, 4), 5_000)]);
-        assert_eq!(watched_of(&rows), vec![(1, 1), (1, 3)]);
-    }
-
-    #[tokio::test]
-    async fn plan_finished_mirror_only_movie_emits_no_remove_op() {
-        // A movie the user already had in their library (mirror copy, EMPTY provenance) whose wanted
-        // row reads finished (in-progress + watched: a state the sync no longer writes for a movie in
-        // `/sync/playback`, but the planner must stay safe on) triggers Trigger-A, but
-        // `removal_hashes` protects the mirror copy (movies are never folded). The planner must NOT
-        // emit a no-op empty Remove op each tick: it would churn an empty op through execute_remove.
-        let store = mem_store();
-        store
-            .put_wanted(wanted_movie("alice", 27205, false, true, true))
-            .await
-            .unwrap();
-        store
-            .put_owned(
-                "mirror".into(),
-                owned_record(27205, MediaKind::Movie, Provenance { entries: vec![] }),
-            )
-            .await
-            .unwrap();
-        let torrents = vec![torrent("t1", "MIRROR")];
-        let ops = plan_reconcile_ops(&store, &torrents).await;
-        assert!(
-            ops.is_empty(),
-            "a finished mirror-only movie protects its hash, so no Remove op should be emitted: {ops:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn plan_watchlisted_watched_movie_is_kept_not_removed() {
-        // A movie watched but still on the watchlist must NOT be removed (and,
-        // since owned + present, not re-acquired) — it stays available for a re-watch. Without the
-        // Trigger-A watchlist guard this oscillated acquire/remove every reconcile tick.
-        let store = mem_store();
-        store
-            .put_wanted(wanted_movie(
-                "alice", 27205, /*watchlist*/ true, false, /*watched*/ true,
-            ))
-            .await
-            .unwrap();
-        store
-            .put_owned(
-                "abc".into(),
-                owned_record(27205, MediaKind::Movie, Provenance::watchlist("alice")),
-            )
-            .await
-            .unwrap();
-        let torrents = vec![torrent("t1", "ABC")];
-        let ops = plan_reconcile_ops(&store, &torrents).await;
-        assert!(
-            ops.is_empty(),
-            "watchlisted+watched owned title must be kept, got {ops:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn plan_lapsed_owned_wanted_movie_reacquires() {
-        let store = mem_store();
-        store
-            .put_wanted(wanted_movie("alice", 27205, true, false, false))
-            .await
-            .unwrap();
-        store
-            .put_owned(
-                "abc".into(),
-                owned_record(27205, MediaKind::Movie, Provenance::watchlist("alice")),
-            )
-            .await
-            .unwrap();
-        // No torrents → the owned hash is absent → lapsed → re-acquire.
-        let ops = plan_reconcile_ops(&store, &[]).await;
-        assert_eq!(
-            ops,
-            vec![ReconcileOp::Acquire {
-                tmdb_id: 27205,
-                kind: MediaKind::Movie,
-                season: None,
-                episode: None,
-                provenance: Provenance::watchlist("alice"),
-                imdb_id: None,
-            }]
-        );
-    }
-
-    /// A lapsed movie owned with Manual provenance (and a Trakt wanter) must keep its Manual
-    /// origin after the re-acquire plan is built — so the never-auto-remove guard is not erased.
-    #[tokio::test]
-    async fn plan_lapsed_manual_owned_with_wanter_preserves_manual_provenance() {
-        let store = mem_store();
-        // alice wants it via watchlist
-        store
-            .put_wanted(wanted_movie("alice", 27205, true, false, false))
-            .await
-            .unwrap();
-        // The owned record has BOTH Manual and alice's Watchlist entries
-        let mut combined = Provenance::manual();
-        combined.merge(&Provenance::watchlist("alice"));
-        store
-            .put_owned(
-                "abc".into(),
-                owned_record(27205, MediaKind::Movie, combined),
-            )
-            .await
-            .unwrap();
-        // No torrents → lapsed → AcquireMovie
-        let ops = plan_reconcile_ops(&store, &[]).await;
-        assert_eq!(ops.len(), 1, "expected one Acquire op");
-        match &ops[0] {
-            ReconcileOp::Acquire { provenance, .. } => {
-                assert!(
-                    provenance.has_manual_entry(),
-                    "Manual provenance must be preserved on lapsed re-acquire"
-                );
-            }
-            other => panic!("expected Acquire, got {:?}", other),
-        }
-    }
-
-    /// A lapsed movie whose only wanter has already watched it produces a Remove — not an Acquire.
-    /// Documents that `reconcile_title`'s removal precedence holds even when the title is lapsed
-    /// (hash absent from listing).
-    #[tokio::test]
-    async fn plan_lapsed_and_finished_movie_removes_not_reacquires() {
-        let store = mem_store();
-        // alice has watched the movie and it's an in-progress-only (not watchlisted) title → Trigger A.
-        store
-            .put_wanted(wanted_movie("alice", 27205, false, true, true))
-            .await
-            .unwrap();
-        store
-            .put_owned(
-                "abc".into(),
-                owned_record(27205, MediaKind::Movie, Provenance::in_progress("alice")),
-            )
-            .await
-            .unwrap();
-        // No torrents → lapsed (hash absent), but removal takes precedence over re-acquire.
-        let ops = plan_reconcile_ops(&store, &[]).await;
-        assert_eq!(
-            ops,
-            vec![ReconcileOp::Remove {
-                tmdb_id: 27205,
-                hashes: vec!["abc".into()]
-            }]
-        );
-    }
-
-    /// A wholesale-empty listing while the identification cache still holds entries (the scan loop
-    /// hasn't accepted the empty account) is suspect: an owned wanted movie is NOT re-acquired as
-    /// lapsed, and no removal is planned (`execute_remove` couldn't see the torrent to delete it and
-    /// would orphan it). Once the cache is empty the empty listing is trusted again.
-    #[tokio::test]
-    async fn plan_on_a_suspect_empty_listing_neither_reacquires_nor_removes() {
-        let store = mem_store();
-        store
-            .put_wanted(wanted_movie("alice", 27205, true, false, false))
-            .await
-            .unwrap();
-        store
-            .put_owned(
-                "abc".into(),
-                owned_record(27205, MediaKind::Movie, Provenance::watchlist("alice")),
-            )
-            .await
-            .unwrap();
-        // An owned title nobody wants any more: a Trigger-B removal on a trusted listing.
-        store
-            .put_owned(
-                "old".into(),
-                owned_record(603, MediaKind::Movie, Provenance::watchlist("bob")),
-            )
-            .await
-            .unwrap();
-        store
-            .put_matches(vec![(
-                "t1".into(),
-                crate::rd_client::TorrentInfo::default(),
-                MediaMetadata {
-                    title: "Inception".into(),
-                    year: None,
-                    media_type: MediaType::Movie,
-                    external_id: None,
-                },
-            )])
-            .await
-            .unwrap();
-        assert_eq!(
-            plan_reconcile_ops(&store, &[]).await,
-            vec![],
-            "a suspect empty listing plans neither a re-acquire nor a removal"
-        );
-
-        store.remove_matches(vec!["t1".into()]).await.unwrap();
-        let ops = plan_reconcile_ops(&store, &[]).await;
-        assert!(
-            ops.iter()
-                .any(|o| matches!(o, ReconcileOp::Acquire { tmdb_id: 27205, .. })),
-            "a trusted empty listing re-acquires the lapsed title: {ops:?}"
-        );
-        assert!(
-            ops.iter()
-                .any(|o| matches!(o, ReconcileOp::Remove { tmdb_id: 603, .. })),
-            "and removes the abandoned one: {ops:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn plan_manual_owned_no_wanters_is_never_removed() {
-        let store = mem_store();
-        store
-            .put_owned(
-                "abc".into(),
-                owned_record(27205, MediaKind::Movie, Provenance::manual()),
-            )
-            .await
-            .unwrap();
-        let torrents = vec![torrent("t1", "ABC")];
-        let ops = plan_reconcile_ops(&store, &torrents).await;
-        assert_eq!(ops, vec![]);
-    }
-
-    #[tokio::test]
-    async fn plan_owned_available_not_finished_no_op() {
-        let store = mem_store();
-        store
-            .put_wanted(wanted_movie("alice", 27205, true, false, false))
-            .await
-            .unwrap();
-        store
-            .put_owned(
-                "abc".into(),
-                owned_record(27205, MediaKind::Movie, Provenance::watchlist("alice")),
-            )
-            .await
-            .unwrap();
-        let torrents = vec![torrent("t1", "ABC")];
-        let ops = plan_reconcile_ops(&store, &torrents).await;
-        assert_eq!(ops, vec![]);
-    }
-
-    #[tokio::test]
-    async fn plan_ignores_unrelated_torrent() {
-        // A torrent whose hash is in neither wanted nor owned must never appear in ops.
-        let store = mem_store();
-        let torrents = vec![torrent("t1", "DEADBEEF")];
-        let ops = plan_reconcile_ops(&store, &torrents).await;
-        assert_eq!(ops, vec![]);
-    }
-
-    #[tokio::test]
-    async fn plan_show_trigger_b_removes() {
-        let store = mem_store();
-        // Owned show via alice's watchlist, nobody wants it now → Trigger B.
-        store
-            .put_owned(
-                "abc".into(),
-                owned_record(1396, MediaKind::Series, Provenance::watchlist("alice")),
-            )
-            .await
-            .unwrap();
-        let torrents = vec![torrent("t1", "ABC")];
-        let ops = plan_reconcile_ops(&store, &torrents).await;
-        assert_eq!(
-            ops,
-            vec![ReconcileOp::Remove {
-                tmdb_id: 1396,
-                hashes: vec!["abc".into()]
-            }]
-        );
-    }
-
-    #[tokio::test]
-    async fn plan_show_trigger_b_keeps_pre_existing_mirror_hash() {
-        // A pre-existing mirror copy (EMPTY provenance — e.g. an S01 pack the user already had) and a
-        // watchlist-acquired episode (e.g. S02) share tmdb 1396. When the watchlist is abandoned
-        // (nobody wants it now), Trigger B must remove ONLY the engine-acquired hash and KEEP the
-        // mirror copy — otherwise the user's pre-existing library is silently deleted.
-        let store = mem_store();
-        store
-            .put_owned(
-                "mirror".into(),
-                owned_record(1396, MediaKind::Series, Provenance { entries: vec![] }),
-            )
-            .await
-            .unwrap();
-        store
-            .put_owned(
-                "engine".into(),
-                owned_record(1396, MediaKind::Series, Provenance::watchlist("alice")),
-            )
-            .await
-            .unwrap();
-        let torrents = vec![torrent("t1", "MIRROR"), torrent("t2", "ENGINE")];
-        let ops = plan_reconcile_ops(&store, &torrents).await;
-        assert_eq!(
-            ops,
-            vec![ReconcileOp::Remove {
-                tmdb_id: 1396,
-                hashes: vec!["engine".into()]
-            }],
-            "Trigger-B must delete only the engine-acquired hash, never the pre-existing mirror copy"
-        );
-    }
-
-    #[test]
-    fn removal_hashes_finished_show_includes_mirror_only_when_flag_on() {
-        use crate::wanted::RemoveReason;
-        // A SHOW group with one pre-existing mirror hash (empty provenance, only in `hashes`) and one
-        // engine-acquired hash (in both `hashes` and `engine_hashes`).
-        let g = OwnedGroup {
-            hashes: vec!["engine".into(), "mirror".into()],
-            engine_hashes: vec!["engine".into()],
-            provenance: Provenance::watchlist("alice"),
-            owned_episodes: vec![],
-            media_type: MediaType::Show,
-            coverage: vec![],
-        };
-        // Trigger A (Finished) reclaims the WHOLE title — incl. the pre-existing mirror copy — ONLY
-        // when REMOVE_FINISHED_SHOWS is on (the opt-in library finish-cleanup). (Regression guard: a
-        // blanket `engine_hashes` here would make finish-removal of a mirror show a no-op.)
-        let mut fin_on = removal_hashes(&g, RemoveReason::Finished, /*flag*/ true);
-        fin_on.sort();
-        assert_eq!(fin_on, vec!["engine".to_string(), "mirror".to_string()]);
-        // With the flag OFF only the engine hash is reclaimed. The sync writes no show row that
-        // reads finished then (a `/sync/playback` show is `trakt_behind`, and a catch-up show is
-        // folded in only while Trakt reports it behind), so this is the backstop `removal_hashes`
-        // documents: whatever reads finished must not delete the user's pre-existing mirror copy.
-        assert_eq!(
-            removal_hashes(&g, RemoveReason::Finished, /*flag*/ false),
-            vec!["engine".to_string()]
-        );
-        // Trigger B (Abandoned watchlist) keeps the mirror copy regardless of the flag.
-        assert_eq!(
-            removal_hashes(&g, RemoveReason::Abandoned, true),
-            vec!["engine".to_string()]
-        );
-        assert_eq!(
-            removal_hashes(&g, RemoveReason::Abandoned, false),
-            vec!["engine".to_string()]
-        );
-    }
-
-    #[test]
-    fn removal_hashes_movie_mirror_is_never_finish_reclaimed() {
-        use crate::wanted::RemoveReason;
-        // A MOVIE group with a pre-existing mirror copy. REMOVE_FINISHED_SHOWS never folds movies,
-        // and the sync never writes an in-progress movie row as finished (a `/sync/playback` movie
-        // is written unwatched), so a movie mirror must NEVER be Trigger-A reclaimed, even with the
-        // flag on: the same backstop, so whatever reads finished never deletes the user's own copy.
-        let g = OwnedGroup {
-            hashes: vec!["engine".into(), "mirror".into()],
-            engine_hashes: vec!["engine".into()],
-            provenance: Provenance::in_progress("alice"),
-            owned_episodes: vec![],
-            media_type: MediaType::Movie,
-            coverage: vec![],
-        };
-        for flag in [true, false] {
-            assert_eq!(
-                removal_hashes(&g, RemoveReason::Finished, flag),
-                vec!["engine".to_string()],
-                "movie mirror must survive finish-removal (flag={flag})"
-            );
-        }
-        // A PURE mirror movie (no engine hash) is therefore never finish-removed at all.
-        let pure_mirror = OwnedGroup {
-            hashes: vec!["mirror".into()],
-            engine_hashes: vec![],
-            provenance: Provenance { entries: vec![] },
-            owned_episodes: vec![],
-            media_type: MediaType::Movie,
-            coverage: vec![],
-        };
-        assert!(removal_hashes(&pure_mirror, RemoveReason::Finished, true).is_empty());
-        assert!(removal_hashes(&pure_mirror, RemoveReason::Finished, false).is_empty());
-    }
-
-    #[test]
-    fn removal_hashes_pure_mirror_show_is_reclaimed_only_with_flag_on() {
-        use crate::wanted::RemoveReason;
-        // The HEADLINE finish-cleanup case: a SHOW that exists ONLY as a pre-existing library copy
-        // (empty engine_hashes) must be reclaimed by Trigger A when REMOVE_FINISHED_SHOWS is on (the
-        // documented "incl. shows already in the library" cleanup). If the arm regressed to require a
-        // non-empty engine_hashes, this common case would silently no-op.
-        let g = OwnedGroup {
-            hashes: vec!["mirror".into()],
-            engine_hashes: vec![],
-            provenance: Provenance { entries: vec![] },
-            owned_episodes: vec![],
-            media_type: MediaType::Show,
-            coverage: vec![],
-        };
-        assert_eq!(
-            removal_hashes(&g, RemoveReason::Finished, /*flag*/ true),
-            vec!["mirror".to_string()],
-            "flag on → a pure-mirror ended show is reclaimed"
-        );
-        assert!(
-            removal_hashes(&g, RemoveReason::Finished, /*flag*/ false).is_empty(),
-            "flag off → a pure-mirror show is never finish-removed"
-        );
-        // Trigger B never reclaims a mirror copy regardless of the flag.
-        assert!(removal_hashes(&g, RemoveReason::Abandoned, true).is_empty());
-    }
-
-    #[tokio::test]
-    async fn plan_show_still_wanted_no_op() {
-        // plan_reconcile_ops leaves show acquire + Trigger-A to monitor_episodes; a still-wanted
-        // owned show yields nothing.
-        let store = mem_store();
-        store
-            .put_wanted(wanted_show("alice", 1396, true, false))
-            .await
-            .unwrap();
-        store
-            .put_owned(
-                "abc".into(),
-                owned_record(1396, MediaKind::Series, Provenance::watchlist("alice")),
-            )
-            .await
-            .unwrap();
-        let torrents = vec![torrent("t1", "ABC")];
-        let ops = plan_reconcile_ops(&store, &torrents).await;
-        assert_eq!(ops, vec![]);
-    }
-
-    #[tokio::test]
-    async fn plan_multi_hash_remove_lists_all_hashes() {
-        let store = mem_store();
-        // finished in-progress-only movie owned under TWO hashes → one Remove op listing BOTH.
-        store
-            .put_wanted(wanted_movie("alice", 27205, false, true, true))
-            .await
-            .unwrap();
-        store
-            .put_owned(
-                "aaa".into(),
-                owned_record(27205, MediaKind::Movie, Provenance::in_progress("alice")),
-            )
-            .await
-            .unwrap();
-        store
-            .put_owned(
-                "bbb".into(),
-                owned_record(27205, MediaKind::Movie, Provenance::in_progress("alice")),
-            )
-            .await
-            .unwrap();
-        let torrents = vec![torrent("t1", "AAA"), torrent("t2", "BBB")];
-        let mut ops = plan_reconcile_ops(&store, &torrents).await;
-        assert_eq!(ops.len(), 1, "expected a single Remove op");
-        match ops.remove(0) {
-            ReconcileOp::Remove {
-                tmdb_id,
-                mut hashes,
-            } => {
-                assert_eq!(tmdb_id, 27205);
-                hashes.sort();
-                assert_eq!(hashes, vec!["aaa".to_string(), "bbb".to_string()]);
-            }
-            other => panic!("expected Remove, got {:?}", other),
-        }
     }
 
     // ── execute_remove (mem Store + MockProvider) ─────────────────────────────
@@ -11008,7 +8215,7 @@ mod reconcile_wanted_tests {
         );
     }
 
-    /// Start-up grace: a Trigger-A/B removal right after the process starts (fresh tracker, no read
+    /// Start-up grace: a lifecycle removal right after the process starts (fresh tracker, no read
     /// history yet) defers for the first idle window, exactly like an active library.
     #[tokio::test]
     async fn execute_remove_defers_during_the_startup_grace() {
@@ -11200,14 +8407,15 @@ mod reconcile_wanted_tests {
         );
     }
 
+    // ── reconcile_wanted (mem Store + MockProvider) ───────────────────────────
+
     /// When `get_torrents` fails, `reconcile_wanted` must early-return without executing any ops:
     /// no `delete_torrent` call and no owned records removed. Without the guard, a failed fetch
-    /// defaults to an empty listing and Trigger-B fires, incorrectly removing owned content.
+    /// defaults to an empty listing.
     #[tokio::test]
     async fn reconcile_wanted_skips_tick_when_get_torrents_fails() {
         let store = mem_store();
-        // A show owned via watchlist with no current wanter → Trigger B fires if get_torrents
-        // returns Ok([]) (empty listing). With the fail guard it must be skipped entirely.
+        // A show nobody lists, long past its delay: removed on any trusted listing.
         store
             .put_owned(
                 "aaa".into(),
@@ -11215,6 +8423,7 @@ mod reconcile_wanted_tests {
             )
             .await
             .unwrap();
+        leaving(&store, (MediaType::Show, 1396), 0).await;
 
         let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -11240,7 +8449,8 @@ mod reconcile_wanted_tests {
             &store,
             &idle,
             Duration::from_secs(300),
-            true,
+            0,
+            10_000_000,
         )
         .await;
 
@@ -11254,49 +8464,19 @@ mod reconcile_wanted_tests {
         );
     }
 
-    #[test]
-    fn sync_summary_removals_trustworthy_logic() {
-        // No enrolled accounts → an empty `wanted` set is authoritative (nobody to want anything).
-        assert!(SyncSummary {
-            enrolled: 0,
-            succeeded: 0
-        }
-        .removals_trustworthy());
-        // Accounts exist and at least one synced → the set was confirmed this cycle.
-        assert!(SyncSummary {
-            enrolled: 2,
-            succeeded: 1
-        }
-        .removals_trustworthy());
-        // Accounts exist but NONE synced (post-migration blackout / Trakt unreachable) → untrustworthy.
-        assert!(!SyncSummary {
-            enrolled: 2,
-            succeeded: 0
-        }
-        .removals_trustworthy());
-        assert!(!SyncSummary {
-            enrolled: 1,
-            succeeded: 0
-        }
-        .removals_trustworthy());
-    }
-
+    /// A show nobody lists is deleted from the provider, owned record and all, once its removal
+    /// delay has passed, and not a second earlier.
     #[tokio::test]
-    async fn reconcile_wanted_suppresses_removal_when_wanted_untrustworthy() {
-        // An engine-owned (watchlist-provenance) show, present in the listing, with an EMPTY `wanted`
-        // set — the state left transiently by the v4→v5 migration clearing `wanted`. With an
-        // untrustworthy set (no sync confirmed it), Trigger-B removal must be SUPPRESSED; once a sync
-        // confirms the (still-empty) set, the same reconcile removes it: a failed first
-        // post-migration sync must not delete engine-acquired content.
+    async fn reconcile_wanted_removes_an_unlisted_title_once_its_delay_has_passed() {
         let store = mem_store();
         store
             .put_owned(
                 "aaa".into(),
-                owned_record(1396, MediaKind::Series, Provenance::watchlist("alice")),
+                owned_record(1396, MediaKind::Series, mirror()),
             )
             .await
             .unwrap();
-
+        leaving(&store, (MediaType::Show, 1396), 1_000).await;
         let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
             torrents: vec![torrent("t1", "AAA")],
@@ -11312,48 +8492,31 @@ mod reconcile_wanted_tests {
             tmdb.clone(),
         );
         let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
+        let run = |now: u64| {
+            reconcile_wanted(
+                &engine,
+                &provider,
+                &tmdb,
+                &store,
+                &idle,
+                Duration::from_secs(300),
+                604_800,
+                now,
+            )
+        };
 
-        // Untrustworthy (no sync confirmed the set): removal suppressed.
-        reconcile_wanted(
-            &engine,
-            &provider,
-            &tmdb,
-            &store,
-            &idle,
-            Duration::from_secs(300),
-            false,
-        )
-        .await;
-        assert!(
-            deleted.lock().unwrap().is_empty(),
-            "an untrustworthy (unconfirmed) empty wanted set must NOT delete engine-acquired content"
-        );
-        assert!(
-            store.get_owned("aaa".to_string()).await.is_some(),
-            "the owned record must survive the suppressed tick"
-        );
+        run(1_000 + 604_799).await;
+        assert!(deleted.lock().unwrap().is_empty(), "inside the delay");
+        assert!(store.get_owned("aaa".into()).await.is_some());
 
-        // Trustworthy (a sync confirmed the set): the genuine abandonment IS removed.
-        reconcile_wanted(
-            &engine,
-            &provider,
-            &tmdb,
-            &store,
-            &idle,
-            Duration::from_secs(300),
-            true,
-        )
-        .await;
-        assert_eq!(
-            deleted.lock().unwrap().as_slice(),
-            &["t1".to_string()],
-            "a confirmed abandonment must delete the engine-acquired torrent"
-        );
+        run(1_000 + 604_800).await;
+        assert_eq!(deleted.lock().unwrap().as_slice(), &["t1".to_string()]);
+        assert!(store.get_owned("aaa".into()).await.is_none());
     }
 
     /// TorBox at its active-download limit queues every add (the client deletes the queued entry and
     /// reports the provider busy). Once one acquire meets that, the rest of the reconcile adds
-    /// nothing, rather than scraping, listing, adding and deleting once per wanted title, while its
+    /// nothing, rather than scraping, listing, adding and deleting once per listed title, while its
     /// removals still run.
     #[tokio::test]
     async fn reconcile_wanted_stops_acquiring_once_the_provider_is_busy() {
@@ -11368,15 +8531,25 @@ mod reconcile_wanted_tests {
             Arc::new(TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap());
         let store = mem_store();
         for tmdb_id in [10, 11] {
+            list(
+                &store,
+                "alice",
+                MediaType::Movie,
+                tmdb_id,
+                EntryOrigin::Ui,
+                5,
+            )
+            .await;
             store
-                .put_wanted(WantedRecord {
-                    imdb_id: Some(format!("tt00000{tmdb_id}")),
-                    ..wanted_movie("alice", tmdb_id, true, false, false)
-                })
+                .put_title(
+                    MediaType::Movie,
+                    tmdb_id,
+                    title_with_imdb(&format!("tt00000{tmdb_id}")),
+                )
                 .await
                 .unwrap();
         }
-        // An engine-owned show nobody wants any more: a Trigger-B removal.
+        // An owned show nobody lists, past its delay: a removal.
         store
             .put_owned(
                 "aaa".into(),
@@ -11384,6 +8557,7 @@ mod reconcile_wanted_tests {
             )
             .await
             .unwrap();
+        leaving(&store, (MediaType::Show, 1396), 0).await;
         let added = Arc::new(std::sync::Mutex::new(Vec::new()));
         let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -11410,13 +8584,14 @@ mod reconcile_wanted_tests {
             &store,
             &idle,
             Duration::from_secs(300),
-            true,
+            0,
+            100,
         )
         .await;
         assert_eq!(
             added.lock().unwrap().len(),
             1,
-            "one add met the busy provider; the other wanted movie is not tried"
+            "one add met the busy provider; the other listed movie is not tried"
         );
         assert_eq!(
             deleted.lock().unwrap().as_slice(),
@@ -11471,88 +8646,6 @@ mod monitor_episodes_tests {
         assert_eq!(aired_pairs(&[], today), Vec::<(u32, u32)>::new());
     }
 
-    // ── guard_removal_on_incomplete_aired (the data-loss guard) ────────────────
-
-    #[test]
-    fn incomplete_aired_drops_remove_actions() {
-        use crate::wanted::{Action, RemoveReason};
-        let actions = vec![
-            Action::Remove {
-                tmdb_id: 7,
-                hash: "abc".into(),
-                reason: RemoveReason::Finished,
-            },
-            Action::AcquireEpisode {
-                tmdb_id: 7,
-                season: 1,
-                episode: 2,
-            },
-        ];
-        // complete == false (a TMDB lookup failed): the Remove must be dropped, the acquire kept.
-        let kept = guard_removal_on_incomplete_aired(actions, false, false);
-        assert_eq!(
-            kept,
-            vec![Action::AcquireEpisode {
-                tmdb_id: 7,
-                season: 1,
-                episode: 2
-            }]
-        );
-    }
-
-    #[test]
-    fn complete_aired_keeps_remove_actions() {
-        use crate::wanted::{Action, RemoveReason};
-        let actions = vec![Action::Remove {
-            tmdb_id: 7,
-            hash: "abc".into(),
-            reason: RemoveReason::Finished,
-        }];
-        // complete == true AND non-empty: a genuine Trigger-A removal is preserved.
-        let kept = guard_removal_on_incomplete_aired(actions.clone(), true, false);
-        assert_eq!(kept, actions);
-    }
-
-    #[test]
-    fn empty_but_complete_aired_drops_remove_actions() {
-        use crate::wanted::{Action, RemoveReason};
-        // The subtle data-loss case: complete == true but the aired set is EMPTY (TMDB reported no
-        // non-Specials seasons, or all air dates null). `user_finished`'s `all()` over an empty set
-        // is vacuously true for an Ended show, so a Remove must NOT be honoured — an Ended show with
-        // zero aired episodes is never genuinely finishable.
-        let actions = vec![Action::Remove {
-            tmdb_id: 7,
-            hash: "abc".into(),
-            reason: RemoveReason::Finished,
-        }];
-        assert!(
-            guard_removal_on_incomplete_aired(actions, /*complete*/ true, /*empty*/ true)
-                .is_empty(),
-            "an empty aired set must never vacuously remove a show"
-        );
-    }
-
-    #[test]
-    fn incomplete_aired_keeps_pure_acquire_set() {
-        use crate::wanted::Action;
-        let actions = vec![
-            Action::AcquireEpisode {
-                tmdb_id: 9,
-                season: 1,
-                episode: 1,
-            },
-            Action::AcquireEpisode {
-                tmdb_id: 9,
-                season: 1,
-                episode: 2,
-            },
-        ];
-        assert_eq!(
-            guard_removal_on_incomplete_aired(actions.clone(), false, true),
-            actions
-        );
-    }
-
     // ── aired_episodes / build_acquire_request / monitor_episodes, against a loopback TMDB ──
 
     fn today() -> chrono::NaiveDate {
@@ -11560,8 +8653,7 @@ mod monitor_episodes_tests {
     }
 
     /// The aired set skips Specials, keeps only aired episodes, and is flagged incomplete when a
-    /// season's lookup fails (that season's pairs are missing) or the show's does (empty): the
-    /// flag the Trigger-A removal guard depends on.
+    /// season's lookup fails (that season's pairs are missing) or the show's does (empty).
     #[tokio::test]
     async fn aired_episodes_flags_a_failed_lookup_as_incomplete() {
         use crate::trakt_client::test_http::{spawn, Reply};
@@ -11603,10 +8695,10 @@ mod monitor_episodes_tests {
         assert!(whole.complete);
     }
 
-    /// Trakt's IMDB hint wins (TMDB's external ids aren't even asked), TMDB's fills in without one,
+    /// The stored IMDB id wins (TMDB's external ids aren't even asked), TMDB's fills in without one,
     /// no IMDB id anywhere is a quiet `Ok(None)`, and a TMDB failure is an `Err`.
     #[tokio::test]
-    async fn build_acquire_request_prefers_trakts_imdb_id() {
+    async fn build_acquire_request_prefers_the_stored_imdb_id() {
         use crate::trakt_client::test_http::{spawn, Reply};
         let details = r#"{"title":"Ten","release_date":"2001-02-03","original_language":"en","spoken_languages":[{"iso_639_1":"en"},{"iso_639_1":"fr"}]}"#;
         let server = spawn(vec![
@@ -11675,21 +8767,60 @@ mod monitor_episodes_tests {
         );
     }
 
-    /// One `monitor_episodes` run over a finished (every aired episode watched) Ended show that is
-    /// in progress for its only wanter and owned only as the user's own (mirror) copy: Trigger A
-    /// fires, but the mirror copy is removed only with `REMOVE_FINISHED_SHOWS` on.
+    fn show_record(
+        tmdb_id: u64,
+        imdb_id: &str,
+        provenance: crate::store::Provenance,
+        provides: Vec<(u32, u32)>,
+    ) -> crate::store::OwnedRecord {
+        crate::store::OwnedRecord {
+            request: crate::store::AcquireRequest {
+                imdb_id: imdb_id.into(),
+                tmdb_id,
+                kind: MediaKind::Series,
+                season: None,
+                episode: None,
+                original_language: None,
+                spoken_languages: None,
+                metadata: MediaMetadata {
+                    title: "A Show".into(),
+                    year: None,
+                    media_type: MediaType::Show,
+                    external_id: Some(format!("tmdb:{tmdb_id}")),
+                },
+            },
+            provenance,
+            added_at: 1,
+            status: crate::store::OwnedStatus::Verified,
+            provides,
+            quality: None,
+        }
+    }
+
+    fn listed_torrent(id: &str, hash: &str) -> Torrent {
+        Torrent {
+            id: id.into(),
+            hash: hash.into(),
+            status: "downloaded".into(),
+            ..Default::default()
+        }
+    }
+
+    /// The monitor reads only listed shows and never deletes: a show nobody lists, long past its
+    /// removal delay, is neither looked up on TMDB nor removed (removal is the reconcile job's), and
+    /// a listed show it holds in full needs nothing.
     #[tokio::test]
-    async fn monitor_episodes_reclaims_a_finished_mirror_show_only_when_enabled() {
+    async fn monitor_episodes_only_fetches_for_listed_shows_and_removes_nothing() {
         use crate::provider::MockProvider;
-        use crate::store::{OwnedRecord, OwnedStatus, Provenance, WantedRecord, WantedSources};
+        use crate::store::Provenance;
         use crate::trakt_client::test_http::{spawn, Reply};
         let server = spawn(vec![
             (
-                "/tv/50?api_key=k",
+                "/tv/51?api_key=k",
                 Reply::json(r#"{"seasons":[{"season_number":1}]}"#),
             ),
             (
-                "/tv/50/season/1?api_key=k",
+                "/tv/51/season/1?api_key=k",
                 Reply::json(
                     r#"{"episodes":[{"episode_number":1,"air_date":"2020-01-01"},{"episode_number":2,"air_date":"2020-01-08"}]}"#,
                 ),
@@ -11698,109 +8829,119 @@ mod monitor_episodes_tests {
         .await;
         let tmdb =
             Arc::new(TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap());
-        for enabled in [false, true] {
-            let store = Store::in_memory();
-            store
-                .put_wanted(WantedRecord {
-                    user: "alice".into(),
-                    tmdb_id: 50,
-                    media_type: MediaType::Show,
-                    sources: WantedSources {
-                        watchlist: false,
-                        in_progress: true,
-                    },
-                    watched_state: crate::store::WatchedState::Show {
-                        watched_episodes: vec![(1, 1), (1, 2)],
-                        trakt_behind: false,
-                    },
-                    show_status: Some(crate::tmdb_client::ShowStatus::Ended),
-                    imdb_id: None,
-                })
-                .await
-                .unwrap();
-            store
-                .put_owned(
-                    "mirror".into(),
-                    OwnedRecord {
-                        request: crate::store::AcquireRequest {
-                            imdb_id: String::new(),
-                            tmdb_id: 50,
-                            kind: MediaKind::Series,
-                            season: None,
-                            episode: None,
-                            original_language: None,
-                            spoken_languages: None,
-                            metadata: MediaMetadata {
-                                title: "Fifty".into(),
-                                year: None,
-                                media_type: MediaType::Show,
-                                external_id: Some("tmdb:50".into()),
-                            },
-                        },
-                        provenance: Provenance { entries: vec![] },
-                        added_at: 1,
-                        status: OwnedStatus::Verified,
-                        provides: vec![(1, 1), (1, 2)],
-                        quality: None,
-                    },
-                )
-                .await
-                .unwrap();
-            let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
-                torrents: vec![Torrent {
-                    id: "tmirror".into(),
-                    hash: "mirror".into(),
-                    status: "downloaded".into(),
-                    ..Default::default()
-                }],
-                deleted: deleted.clone(),
-                ..Default::default()
-            });
-            let engine = super::test_support::test_engine(
-                provider.clone(),
-                store.clone(),
-                Arc::new(crate::scraper::MockScraper { candidates: vec![] }),
-                None,
-                tmdb.clone(),
-            );
-            let activity = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
-
-            monitor_episodes(
-                &engine,
-                &provider,
-                &tmdb,
-                &store,
-                &activity,
-                Duration::from_secs(300),
-                enabled,
-                &AssumedCoverage::default(),
+        let store = Store::in_memory();
+        let mirror = || Provenance { entries: vec![] };
+        store
+            .put_owned(
+                "unlisted".into(),
+                show_record(50, "", mirror(), vec![(1, 1)]),
             )
-            .await;
+            .await
+            .unwrap();
+        store
+            .set_leaving_if_unlisted(vec![(MediaType::Show, 50)], 0)
+            .await
+            .unwrap();
+        store
+            .put_owned(
+                "listed".into(),
+                show_record(51, "", mirror(), vec![(1, 1), (1, 2)]),
+            )
+            .await
+            .unwrap();
+        super::test_support::list(
+            &store,
+            "alice",
+            MediaType::Show,
+            51,
+            crate::watchlist::EntryOrigin::Ui,
+            1,
+        )
+        .await;
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: vec![
+                listed_torrent("t50", "unlisted"),
+                listed_torrent("t51", "listed"),
+            ],
+            deleted: deleted.clone(),
+            added: added.clone(),
+            ..Default::default()
+        });
+        let engine = super::test_support::test_engine(
+            provider.clone(),
+            store.clone(),
+            Arc::new(crate::scraper::MockScraper { candidates: vec![] }),
+            None,
+            tmdb.clone(),
+        );
 
-            if enabled {
-                assert_eq!(deleted.lock().unwrap().clone(), vec!["tmirror".to_string()]);
-                assert!(store.get_owned("mirror".into()).await.is_none());
-            } else {
-                assert!(
-                    deleted.lock().unwrap().is_empty(),
-                    "the user's own copy is kept"
-                );
-                assert!(store.get_owned("mirror".into()).await.is_some());
-            }
-        }
+        monitor_episodes(
+            &engine,
+            &provider,
+            &tmdb,
+            &store,
+            &AssumedCoverage::default(),
+        )
+        .await;
+
+        assert_eq!(server.hits("/tv/50"), 0, "an unlisted show is not read");
+        assert_eq!(server.hits("/tv/51"), 1, "the listed show is");
+        assert!(deleted.lock().unwrap().is_empty(), "nothing is deleted");
+        assert!(store.get_owned("unlisted".into()).await.is_some());
+        assert!(added.lock().unwrap().is_empty(), "nothing is missing");
     }
 
-    /// A watchlisted show held only as a present account-mirror pack whose file names decode no
-    /// episode (`provides` empty): the first run plans every aired episode, and `acquire` answers
-    /// each with that pack (scraping and listing the provider for each, adding nothing). The next
-    /// run remembers those answers and plans nothing, so it costs one listing, not one scrape and
-    /// one listing per episode every hour.
+    /// A listing that cannot be fetched ends the run before TMDB is asked about any show.
+    #[tokio::test]
+    async fn monitor_episodes_skips_the_run_when_the_listing_fails() {
+        use crate::provider::MockProvider;
+        let server = crate::trakt_client::test_http::spawn(Vec::new()).await;
+        let tmdb =
+            Arc::new(TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap());
+        let store = Store::in_memory();
+        super::test_support::list(
+            &store,
+            "alice",
+            MediaType::Show,
+            52,
+            crate::watchlist::EntryOrigin::Ui,
+            1,
+        )
+        .await;
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            fail_get_torrents: true,
+            ..Default::default()
+        });
+        let engine = super::test_support::test_engine(
+            provider.clone(),
+            store.clone(),
+            Arc::new(crate::scraper::MockScraper { candidates: vec![] }),
+            None,
+            tmdb.clone(),
+        );
+        monitor_episodes(
+            &engine,
+            &provider,
+            &tmdb,
+            &store,
+            &AssumedCoverage::default(),
+        )
+        .await;
+        assert!(server.requests().is_empty(), "{:?}", server.requests());
+    }
+
+    /// A listed show held only as a present account-mirror pack whose file names decode no episode
+    /// (`provides` empty): the first run plans every aired episode, and `acquire` answers each with
+    /// that pack (scraping and listing the provider for each, adding nothing). The next run
+    /// remembers those answers and plans nothing, so it costs one listing, not one scrape and one
+    /// listing per episode every hour. The pack's own record supplies the IMDB id.
     #[tokio::test]
     async fn monitor_episodes_does_not_re_plan_episodes_a_pack_of_unknown_coverage_was_found_to_supply(
     ) {
         use crate::provider::MockProvider;
-        use crate::store::{OwnedRecord, OwnedStatus, Provenance, WantedRecord, WantedSources};
+        use crate::store::Provenance;
         use crate::trakt_client::test_http::{spawn, Reply};
         use std::sync::atomic::Ordering;
         let server = spawn(vec![
@@ -11819,61 +8960,26 @@ mod monitor_episodes_tests {
         let tmdb =
             Arc::new(TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap());
         let store = Store::in_memory();
-        store
-            .put_wanted(WantedRecord {
-                user: "alice".into(),
-                tmdb_id: 60,
-                media_type: MediaType::Show,
-                sources: WantedSources {
-                    watchlist: true,
-                    in_progress: false,
-                },
-                watched_state: crate::store::WatchedState::Show {
-                    watched_episodes: vec![],
-                    trakt_behind: false,
-                },
-                show_status: Some(crate::tmdb_client::ShowStatus::Returning),
-                imdb_id: Some("tt0000060".into()),
-            })
-            .await
-            .unwrap();
+        super::test_support::list(
+            &store,
+            "alice",
+            MediaType::Show,
+            60,
+            crate::watchlist::EntryOrigin::Ui,
+            1,
+        )
+        .await;
         store
             .put_owned(
                 "hpack".into(),
-                OwnedRecord {
-                    request: crate::store::AcquireRequest {
-                        imdb_id: "tt0000060".into(),
-                        tmdb_id: 60,
-                        kind: MediaKind::Series,
-                        season: None,
-                        episode: None,
-                        original_language: None,
-                        spoken_languages: None,
-                        metadata: MediaMetadata {
-                            title: "Sixty".into(),
-                            year: None,
-                            media_type: MediaType::Show,
-                            external_id: Some("tmdb:60".into()),
-                        },
-                    },
-                    provenance: Provenance { entries: vec![] },
-                    added_at: 1,
-                    status: OwnedStatus::Verified,
-                    provides: vec![],
-                    quality: None,
-                },
+                show_record(60, "tt0000060", Provenance { entries: vec![] }, vec![]),
             )
             .await
             .unwrap();
         let added = Arc::new(std::sync::Mutex::new(Vec::new()));
         let listings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
-            torrents: vec![Torrent {
-                id: "tpack".into(),
-                hash: "hpack".into(),
-                status: "downloaded".into(),
-                ..Default::default()
-            }],
+            torrents: vec![listed_torrent("tpack", "hpack")],
             added: added.clone(),
             get_torrents_calls: listings.clone(),
             ..Default::default()
@@ -11895,20 +9001,8 @@ mod monitor_episodes_tests {
             None,
             tmdb.clone(),
         );
-        let activity = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
         let assumed = AssumedCoverage::default();
-        let run = || {
-            monitor_episodes(
-                &engine,
-                &provider,
-                &tmdb,
-                &store,
-                &activity,
-                Duration::from_secs(300),
-                false,
-                &assumed,
-            )
-        };
+        let run = || monitor_episodes(&engine, &provider, &tmdb, &store, &assumed);
 
         run().await;
         let first = listings.load(Ordering::SeqCst);
@@ -11936,11 +9030,11 @@ mod monitor_episodes_tests {
 
     /// TorBox at its active-download limit queues every add (the client deletes the queued entry and
     /// reports the provider busy). Once one episode's acquire meets that, the rest of the run adds
-    /// nothing, for this show's other missing episodes or any other show's.
+    /// nothing, for this show's other missing episodes or any other show's. The IMDB ids come from
+    /// the title records.
     #[tokio::test]
     async fn monitor_episodes_stops_acquiring_once_the_provider_is_busy() {
         use crate::provider::MockProvider;
-        use crate::store::{WantedRecord, WantedSources};
         use crate::trakt_client::test_http::{spawn, Reply};
         let season = r#"{"episodes":[{"episode_number":1,"air_date":"2020-01-01"},{"episode_number":2,"air_date":"2020-01-08"}]}"#;
         let show = r#"{"name":"Some Show","seasons":[{"season_number":1}]}"#;
@@ -11955,22 +9049,21 @@ mod monitor_episodes_tests {
             Arc::new(TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap());
         let store = Store::in_memory();
         for tmdb_id in [70, 71] {
+            super::test_support::list(
+                &store,
+                "alice",
+                MediaType::Show,
+                tmdb_id,
+                crate::watchlist::EntryOrigin::Ui,
+                1,
+            )
+            .await;
             store
-                .put_wanted(WantedRecord {
-                    user: "alice".into(),
+                .put_title(
+                    MediaType::Show,
                     tmdb_id,
-                    media_type: MediaType::Show,
-                    sources: WantedSources {
-                        watchlist: true,
-                        in_progress: false,
-                    },
-                    watched_state: crate::store::WatchedState::Show {
-                        watched_episodes: vec![],
-                        trakt_behind: false,
-                    },
-                    show_status: Some(crate::tmdb_client::ShowStatus::Returning),
-                    imdb_id: Some(format!("tt00000{tmdb_id}")),
-                })
+                    super::test_support::title_with_imdb(&format!("tt00000{tmdb_id}")),
+                )
                 .await
                 .unwrap();
         }
@@ -11989,15 +9082,11 @@ mod monitor_episodes_tests {
             None,
             tmdb.clone(),
         );
-        let activity = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
         monitor_episodes(
             &engine,
             &provider,
             &tmdb,
             &store,
-            &activity,
-            Duration::from_secs(300),
-            false,
             &AssumedCoverage::default(),
         )
         .await;
@@ -12344,7 +9433,7 @@ mod dedup_owned_tests {
         );
     }
 
-    /// The same race in a Trakt lifecycle removal (`execute_remove`).
+    /// The same race in a lifecycle removal (`execute_remove`).
     #[tokio::test]
     async fn execute_remove_keeps_a_slot_repointed_while_it_deletes() {
         let (store, torrents, provider) = repoint_race_fixture().await;

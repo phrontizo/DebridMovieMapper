@@ -32,7 +32,7 @@ cargo test <test_name>
 
 # Live integration tests: run them per binary, as in the pre-commit gate in CLAUDE.md.
 # Never run `cargo test -- --ignored` across all binaries: #[ignore] tests call live services, several
-# add and delete torrents on the configured debrid account, and trakt_integration_test is interactive.
+# add and delete torrents on the configured debrid account, and some scan the whole library.
 # They need TMDB_API_KEY plus RD_API_TOKEN and/or TORBOX_API_KEY; a test whose provider token is unset
 # or blank skips. Blank the token of a provider whose account is inactive, e.g. prefix them with
 # RD_API_TOKEN= (see the gate). --show-output prints a passing test's stderr, where a cleanup WARNING goes.
@@ -48,11 +48,11 @@ INTEGRATION_TEST_LIMIT=10 cargo test --test integration_test -- --ignored
 # Read-only live test of the Jellyfin reads (JELLYFIN_URL and JELLYFIN_API_KEY; not part of the gate)
 cargo test --test jellyfin_live_test -- --ignored --show-output
 
-# Acquisition is triggered by Trakt sync + the reconciler (the temporary --acquire CLI was
-# removed in SP2). Configure TRAKT_CLIENT_ID/TRAKT_CLIENT_SECRET and enrol accounts at
-# /trakt/accounts to drive acquisition. Without Trakt nothing is acquired from watchlists or watch
-# history, but the account mirror, dedup, the selection repoint and the upgrade engine (unless
-# UPGRADE_INTERVAL_SECS=0) still act on what is already in the account, and observe still replaces
+# Acquisition is driven by the watchlists in the database (the temporary --acquire CLI was removed
+# in SP2): the reconcile job fetches listed movies and the episode monitor the episodes of listed
+# shows. With no lists they fetch and remove nothing, but the account mirror, dedup, the selection
+# repoint and the upgrade engine (unless UPGRADE_INTERVAL_SECS=0) still act on what is already in
+# the account, and observe still replaces
 # a torrent Real-Debrid reports dead when its record names a movie or an episode (a dead
 # account-mirror show torrent, whose record names no episode, is deleted with no replacement).
 
@@ -111,7 +111,7 @@ The core gate runs for every configured provider:
 
 The command is in `CLAUDE.md`, under "Development process".
 
-Integration test binaries must run sequentially (not `-- --ignored` on all at once) because they share the live provider accounts and their rate limits, and the ignored set also holds the interactive Trakt test and full-library scans.
+Integration test binaries must run sequentially (not `-- --ignored` on all at once) because they share the live provider accounts and their rate limits, and the ignored set also holds full-library scans.
 The live provider tests skip a provider whose token is unset or blank, so configure only the providers you hold a live account for and blank a lapsed token (dotenvy doesn't override an exported value).
 `repair_integration_test` repairs live on both providers.
 The `protect_id` path (a transient failure after a same-id re-add) is covered only by `MockProvider` unit tests in `repair.rs`.
@@ -164,7 +164,7 @@ Do not commit if any test fails.
 
 ## Supplementary test files
 
-**Additional integration test files** (all `#[ignore]`, require API tokens): `test_all_rd_torrents.rs`, `test_short_titles.rs`, `test_media_generation.rs`, `video_player_simulation.rs`, `trakt_smoke_test.rs`, `sp1_live_test.rs` (live Torrentio scraper smoke, incl. `scraper_live_through_http_proxy` which validates `SCRAPER_PROXY_URL` against a real proxy — negative control + positive case, the latter skipped when the proxy isn't routable).
+**Additional integration test files** (all `#[ignore]`, require API tokens): `test_all_rd_torrents.rs`, `test_short_titles.rs`, `test_media_generation.rs`, `video_player_simulation.rs`, `sp1_live_test.rs` (live Torrentio scraper smoke, incl. `scraper_live_through_http_proxy` which validates `SCRAPER_PROXY_URL` against a real proxy — negative control + positive case, the latter skipped when the proxy isn't routable).
 These are supplementary and not part of the pre-commit gate.
 `jellyfin_live_test.rs` checks `JellyfinClient`'s reads against the Jellyfin server in `JELLYFIN_URL`, with the key in `JELLYFIN_API_KEY`, and skips when either is unset or blank.
 It is read-only: it sends only `GET /Users` and `GET /Items` and never signs in, so `authenticate` is covered by the loopback tests alone.
@@ -180,16 +180,6 @@ They load `.env` through `crate::config::load_dotenv()`, so a `.env` it can't lo
 `video_player_simulation.rs` only reads the account: every provider call goes through `common::ReadOnlyProvider`, which refuses `add_magnet`/`select_files`/`delete_torrent`, so the instant repair a failed read would trigger can't re-add (TorBox) or delete (Real-Debrid) a library torrent; such a read fails instead.
 Helpers shared by the live test binaries (`SINTEL_HASH`, `SINTEL_IMDB`, `ReadOnlyProvider`, `load_env`, `token`, `tmdb_client`, `find_ids_by_hash`, `INFO_NOT_FOUND_BACKOFF` (the 1/2/4 s 404 retry passed to `torrent_info_retrying_not_found`), the per-provider `label`/`token_var`/`client`/`provider_token`/`provider` (the token lookup with its skip line, and the client construction), `poll_until_listed`, `cleanup_by_hash`/`delete_by_hashes`/`cleanup_added`/`delete_ids_then_sweep` (with `AddedIds`/`record_added_id`/`forget_added_id`), `with_cleanup`, `preclean_sintel_candidates` (with the pure `sintel_leftovers`), `add_sintel_downloaded`, which takes an `&AddedIds` and records the new id right after the add, `encode_path_preserve_slashes`) live in `tests/common/mod.rs`.
 Every live test binary loads `.env` through `common::load_env` / `common::token` (enforced by `config::tests::live_tests_load_env_only_through_load_dotenv`, which also scans `src/*.rs` bar config.rs), so a `.env` line dotenvy can't parse fails the live tests instead of letting a test whose token sits below it skip and pass.
-
-## Interactive Trakt test
-
-**Interactive Trakt live integration test** (`tests/trakt_integration_test.rs`): validates every Trakt parser and `sync_trakt` end-to-end against a real account without requiring a pre-existing token.
-Run with `cargo test --test trakt_integration_test -- --ignored --nocapture`; the test prints a URL + code, waits until you open it and approve on trakt.tv/activate, then exercises all reads, asserts that watched shows carry their per-episode watched data (the `extended=progress` regression guard) and that the `wanted` set is populated.
-It also asserts that every watched show with watched episodes carries their per-episode `last_watched_at` (`WatchedShow.episode_watched_at`), and warns when no in-progress show carries a paused regular episode (`paused_at`).
-The paused re-watch detection in `tasks::build_wanted` reads both.
-Requires `TRAKT_CLIENT_ID`, `TRAKT_CLIENT_SECRET`, and `TMDB_API_KEY`; skips cleanly if any is unset.
-The enrolled account's live tokens are kept in a per-run 0700 directory under Cargo's `CARGO_TARGET_TMPDIR` (not the shared system temp dir).
-The test prints its path and deletes it when the test ends, including on a panic; delete it yourself if you abort the run with Ctrl-C.
 
 ## THIRD-PARTY-NOTICES
 

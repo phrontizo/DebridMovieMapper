@@ -6,9 +6,11 @@
 //!   staging sweep (`upgrade::sweep_staging_intents`) and the same-hash duplicate deletion
 //!   (`tasks::dedup_torrents_by_hash`, idle-gated). `observe` deletes rejected acquisitions and
 //!   dead torrents, and `dedup_owned` deletes redundant copies only with `DEDUP_REMOVE_DUPLICATES`.
-//! - **Trakt cycle task** = `sync_trakt` THEN `reconcile_wanted`, sequentially each tick (so the
-//!   reconciler sees the just-synced wanted set). Cadence: `TRAKT_SYNC_INTERVAL_SECS`.
-//! - **Episode monitor task** = `monitor_episodes`. Cadence: `TRAKT_EPISODE_CHECK_INTERVAL_SECS`.
+//! - **Reconcile task** = `reconcile_wanted`: fetches listed movies and removes every copy of a
+//!   title nobody has listed for `REMOVAL_DELAY_SECS`. Cadence: `WATCHLIST_SYNC_INTERVAL_SECS`,
+//!   or at once on a nudge (`AppState::reconcile_nudge`, [`periodic_or_nudged`]).
+//! - **Episode monitor task** = `monitor_episodes`: fetches the episodes of listed shows.
+//!   Cadence: `EPISODE_CHECK_INTERVAL_SECS`, or at once on the same nudge.
 //! - **Upgrade task** (SP3) = `run_upgrade_once` (daily quality-upgrade + full-season consolidation).
 //!   Spawned ONLY when `config.upgrade.enabled()` (`UPGRADE_INTERVAL_SECS > 0`). Cadence:
 //!   `UPGRADE_INTERVAL_SECS`; the first pass waits out the read-activity start-up grace
@@ -17,22 +19,64 @@
 //! - **Jellyfin watch sync task** = `jellyfin_sync::sync_all`. Spawned ONLY when a Jellyfin client is
 //!   configured. Cadence: `JELLYFIN_SYNC_INTERVAL_SECS`.
 //!
-//! The Trakt cycle + monitor tasks are spawned ONLY when `trakt_jobs_enabled(&app)` — i.e. both a
-//! Trakt client and `config.trakt` are present; otherwise those two tasks are not spawned, while the
-//! scan task and (unless `UPGRADE_INTERVAL_SECS=0`) the upgrade task still run.
+//! The scan, reconcile and episode monitor tasks always run; the upgrade task runs unless
+//! `UPGRADE_INTERVAL_SECS=0`, and the Jellyfin task when a Jellyfin client is configured.
 
 use crate::app_state::AppState;
 use crate::jellyfin_sync::sync_all;
-use crate::tasks::{monitor_episodes, reconcile_wanted, run_scan_loop, sync_trakt};
+use crate::tasks::{monitor_episodes, reconcile_wanted, run_scan_loop};
 use crate::upgrade::run_upgrade_once;
 use std::time::Duration;
 use tokio::sync::watch;
 use tracing::info;
 
+/// Run one tick of `job`, but cancel it promptly if shutdown fires MID-tick. Returns `false` when
+/// shutdown fired (or its sender was dropped) during the tick.
+///
+/// A long tick (e.g. an upgrade budget staging many candidates, each polling the provider for
+/// seconds) must not delay graceful shutdown past the container's stop grace (→ SIGKILL) — the
+/// scan loop already bails mid-work, so the periodic jobs must too. The job is CANCELLED, not
+/// drained: dropping its future stops it at the await point it is parked on. The jobs are
+/// idempotent and all persistence is via ACID redb writes, so a later tick redoes the work. What a
+/// cancelled tick can leave behind is a provider torrent it added but never recorded. Both add
+/// paths open a staging intent before the add and close it once the hash is recorded: an upgrade
+/// candidate cut off mid-staging, and an `acquire` cut off between its add and its `Pending`
+/// record, keep theirs open, so the account mirror never adopts the unchecked release and the scan
+/// loop's staging sweep deletes it (`upgrade::sweep_staging_intents`).
+///
+/// The job runs under `catch_unwind` so a panic in ONE tick is logged and the schedule continues,
+/// rather than unwinding the schedule and silently disabling this subsystem for the process
+/// lifetime (a `JoinError` would otherwise surface only at shutdown). `catch_unwind` (not
+/// `tokio::spawn`) is used so the mid-tick cancellation is preserved — spawning would detach the
+/// task on shutdown instead of dropping it. A caught panic leaves at worst what a cancellation
+/// does (above): a staging intent the scan loop's sweep picks up once it is older than
+/// `upgrade::STAGING_ABANDONED_AFTER_SECS`. The `job()` invocation itself is wrapped in the caught
+/// async block (not evaluated eagerly as `catch_unwind(job())` would), so a panic while
+/// *constructing* a tick's future is caught too, not just a panic while polling it.
+async fn run_tick<F, Fut>(shutdown: &mut watch::Receiver<bool>, job: &mut F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    use futures_util::FutureExt;
+    tokio::select! {
+        res = std::panic::AssertUnwindSafe(async { job().await }).catch_unwind() => {
+            if res.is_err() {
+                tracing::error!("periodic job panicked; tick aborted, schedule continues");
+            }
+            true
+        }
+        // shutdown signalled (Ok) or sender dropped (Err) — either way, stop.
+        _ = shutdown.changed() => false,
+    }
+}
+
 /// Run `job` immediately, then sleep `interval` after EACH tick completes (a fixed-DELAY cadence, so
 /// the effective period is `tick_duration + interval`), until `shutdown` flips to true. Fixed-delay
 /// (not fixed-rate) is deliberate: it can never overlap two ticks of the same job, and for the
-/// daily/15-min cadences here the tick-duration drift is negligible.
+/// daily/15-min cadences here the tick-duration drift is negligible. A tick is cancelled when
+/// shutdown fires mid-tick, and a panicking tick is logged and the schedule continues
+/// ([`run_tick`]).
 pub async fn periodic<F, Fut>(interval: Duration, mut shutdown: watch::Receiver<bool>, mut job: F)
 where
     F: FnMut() -> Fut,
@@ -42,36 +86,8 @@ where
         if *shutdown.borrow() {
             return;
         }
-        // Run the job, but cancel it promptly if shutdown fires MID-tick. A long tick (e.g. an
-        // upgrade budget staging many candidates, each polling the provider for seconds) must not
-        // delay graceful shutdown past the container's stop grace (→ SIGKILL) — the scan loop
-        // already bails mid-work, so the periodic jobs must too. The job is CANCELLED, not drained:
-        // dropping its future stops it at the await point it is parked on. The jobs are idempotent
-        // and all persistence is via ACID redb writes, so a later tick redoes the work. What a
-        // cancelled tick can leave behind is a provider torrent it added but never recorded. Both
-        // add paths open a staging intent before the add and close it once the hash is recorded:
-        // an upgrade candidate cut off mid-staging, and an `acquire` cut off between its add and its
-        // `Pending` record, keep theirs open, so the account mirror never adopts the unchecked
-        // release and the scan loop's staging sweep deletes it (`upgrade::sweep_staging_intents`).
-        // Run the job under `catch_unwind` so a panic in ONE tick is logged and the schedule
-        // continues, rather than unwinding `periodic` and silently disabling this subsystem for the
-        // process lifetime (a `JoinError` would otherwise surface only at shutdown). `catch_unwind`
-        // (not `tokio::spawn`) is used so the mid-tick cancellation below is preserved — spawning
-        // would detach the task on shutdown instead of dropping it. A caught panic leaves at worst
-        // what a cancellation does (above): a staging intent the scan loop's sweep picks up once it
-        // is older than `upgrade::STAGING_ABANDONED_AFTER_SECS`.
-        // The `job()` invocation itself is wrapped in the caught async block (not evaluated eagerly as
-        // `catch_unwind(job())` would), so a panic while *constructing* a tick's future is caught too,
-        // not just a panic while polling it.
-        use futures_util::FutureExt;
-        tokio::select! {
-            res = std::panic::AssertUnwindSafe(async { job().await }).catch_unwind() => {
-                if res.is_err() {
-                    tracing::error!("periodic job panicked; tick aborted, schedule continues");
-                }
-            }
-            // shutdown signalled (Ok) or sender dropped (Err) — either way, stop.
-            _ = shutdown.changed() => return,
+        if !run_tick(&mut shutdown, &mut job).await {
+            return;
         }
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}
@@ -82,6 +98,59 @@ where
             res = shutdown.changed() => {
                 if res.is_err() {
                     return;
+                }
+            }
+        }
+        if *shutdown.borrow() {
+            return;
+        }
+    }
+}
+
+/// Like `periodic`, and also runs the job as soon as `nudge` is notified.
+///
+/// The job runs when `interval` has passed since the last run ended or when `nudge`'s value
+/// changes, whichever comes first, and never overlaps itself. Each run covers every nudge sent
+/// before it starts; a nudge sent while it runs makes the next run start as soon as it ends, and
+/// any number of them make one run. Shutdown and panics are handled as in `periodic`. If the nudge
+/// sender is dropped, the schedule falls back to the interval alone.
+pub async fn periodic_or_nudged<F, Fut>(
+    interval: Duration,
+    mut nudge: watch::Receiver<u64>,
+    mut shutdown: watch::Receiver<bool>,
+    mut job: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let mut nudge_open = true;
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        // This run covers every nudge so far; one that arrives while it runs is seen afterwards.
+        nudge.mark_unchanged();
+        if !run_tick(&mut shutdown, &mut job).await {
+            return;
+        }
+        let sleep = tokio::time::sleep(interval);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                _ = &mut sleep => break,
+                res = nudge.changed(), if nudge_open => {
+                    if res.is_ok() {
+                        break;
+                    }
+                    // The sender is gone, so no nudge can come: wait out the interval.
+                    nudge_open = false;
+                }
+                // A shutdown signal, or a dropped sender (terminal, as in `periodic`).
+                res = shutdown.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                    break;
                 }
             }
         }
@@ -121,13 +190,6 @@ pub async fn periodic_after<F, Fut>(
 pub(crate) fn upgrade_first_run_delay(app: &AppState) -> Duration {
     app.read_activity
         .startup_grace_remaining(Duration::from_secs(app.config.upgrade.idle_secs))
-}
-
-/// Returns `true` when both a Trakt client and Trakt configuration are present — the
-/// condition that gates the Trakt cycle + episode-monitor jobs in `run`. Exposed as
-/// `pub(crate)` so tests can assert the disabled path without spawning tasks.
-pub(crate) fn trakt_jobs_enabled(app: &AppState) -> bool {
-    app.trakt_client.is_some() && app.config.trakt.is_some()
 }
 
 /// Backoff before restarting a panicked scan loop — long enough to avoid a tight respawn storm on a
@@ -193,87 +255,62 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
         .await;
     }));
 
-    if trakt_jobs_enabled(&app) {
-        // trakt_jobs_enabled guarantees config.trakt is Some
-        if let Some(t) = app.config.trakt.as_ref() {
-            let trakt_secs = t.sync_interval_secs;
-            let episode_secs = t.episode_check_interval_secs;
-            info!(
-                "Trakt sync enabled: sync every {}s, episode check every {}s",
-                trakt_secs, episode_secs
-            );
+    // The reconcile job and the episode monitor run whatever is configured: what they fetch and
+    // remove is decided by the watchlists in the store.
+    let sync_secs = app.config.watchlist.sync_interval_secs;
+    let episode_secs = app.config.watchlist.episode_check_interval_secs;
+    info!(
+        "Watchlist jobs: reconcile every {}s, episode check every {}s",
+        sync_secs, episode_secs
+    );
+    // Both jobs listen for the same nudge, each on its own receiver, so neither consumes the
+    // other's wake-up.
+    let reconcile_app = app.clone();
+    handles.push(tokio::spawn(periodic_or_nudged(
+        Duration::from_secs(sync_secs),
+        app.reconcile_nudge.subscribe(),
+        shutdown.clone(),
+        move || {
+            let app = reconcile_app.clone();
+            async move {
+                reconcile_wanted(
+                    app.engine.as_ref(),
+                    &app.provider,
+                    &app.tmdb_client,
+                    &app.store,
+                    &app.read_activity,
+                    Duration::from_secs(app.config.upgrade.idle_secs),
+                    app.config.watchlist.removal_delay_secs,
+                    crate::now_unix_secs(),
+                )
+                .await;
+            }
+        },
+    )));
 
-            // Trakt cycle: sync_trakt -> reconcile_wanted (sequential, so reconcile sees the fresh set).
-            let trakt_app = app.clone();
-            handles.push(tokio::spawn(periodic(
-                Duration::from_secs(trakt_secs),
-                shutdown.clone(),
-                move || {
-                    let app = trakt_app.clone();
-                    async move {
-                        if let Some(trakt) = &app.trakt_client {
-                            let catchup = app
-                                .config
-                                .trakt
-                                .as_ref()
-                                .and_then(|t| t.catchup_lookback_secs);
-                            let summary = sync_trakt(
-                                trakt,
-                                &app.tmdb_client,
-                                &app.store,
-                                catchup,
-                                app.config.remove_finished_shows,
-                            )
-                            .await;
-                            // Only let this tick's reconcile REMOVE content if the sync actually
-                            // confirmed the `wanted` set (≥1 account synced, or none enrolled) —
-                            // otherwise a transiently-empty set (e.g. just after a migration cleared
-                            // it) could Trigger-B-delete engine-acquired content. Acquires are
-                            // unaffected; removals resume next cycle once a sync succeeds.
-                            reconcile_wanted(
-                                app.engine.as_ref(),
-                                &app.provider,
-                                &app.tmdb_client,
-                                &app.store,
-                                &app.read_activity,
-                                Duration::from_secs(app.config.upgrade.idle_secs),
-                                summary.removals_trustworthy(),
-                            )
-                            .await;
-                        }
-                    }
-                },
-            )));
-
-            // Episode monitor. `assumed` outlives its ticks: the episodes a present pack of unknown
-            // coverage was found to supply, so they aren't scraped again every tick.
-            let monitor_app = app.clone();
-            let assumed = std::sync::Arc::new(crate::tasks::AssumedCoverage::default());
-            handles.push(tokio::spawn(periodic(
-                Duration::from_secs(episode_secs),
-                shutdown.clone(),
-                move || {
-                    let app = monitor_app.clone();
-                    let assumed = assumed.clone();
-                    async move {
-                        monitor_episodes(
-                            app.engine.as_ref(),
-                            &app.provider,
-                            &app.tmdb_client,
-                            &app.store,
-                            &app.read_activity,
-                            Duration::from_secs(app.config.upgrade.idle_secs),
-                            app.config.remove_finished_shows,
-                            &assumed,
-                        )
-                        .await;
-                    }
-                },
-            )));
-        }
-    } else {
-        info!("Trakt sync disabled (no Trakt client configured)");
-    }
+    // Episode monitor. `assumed` outlives its ticks: the episodes a present pack of unknown
+    // coverage was found to supply, so they aren't scraped again every tick.
+    let monitor_app = app.clone();
+    let assumed = std::sync::Arc::new(crate::tasks::AssumedCoverage::default());
+    handles.push(tokio::spawn(periodic_or_nudged(
+        Duration::from_secs(episode_secs),
+        app.reconcile_nudge.subscribe(),
+        shutdown.clone(),
+        move || {
+            let app = monitor_app.clone();
+            let assumed = assumed.clone();
+            async move {
+                monitor_episodes(
+                    app.engine.as_ref(),
+                    &app.provider,
+                    &app.tmdb_client,
+                    &app.store,
+                    &assumed,
+                )
+                .await;
+            }
+        },
+    )));
 
     if app.jellyfin_client.is_some() {
         let secs = app.config.watchlist.jellyfin_sync_interval_secs;
@@ -334,10 +371,10 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
     }
 }
 
-/// Helper used exclusively by tests — builds a minimal `AppState` configured either
-/// with or without Trakt, without touching the process environment.
+/// Helper used exclusively by tests — builds a minimal `AppState` without touching the process
+/// environment.
 #[cfg(test)]
-fn make_test_app(with_trakt: bool) -> crate::app_state::AppState {
+fn make_test_app() -> crate::app_state::AppState {
     use crate::app_state::AppState;
     use crate::config::Config;
     use crate::provider::{DebridProvider, MockProvider, ProviderKind};
@@ -350,7 +387,7 @@ fn make_test_app(with_trakt: bool) -> crate::app_state::AppState {
 
     let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
     let store = Store::in_memory();
-    let mut config = Config::from_parts(
+    let config = Config::from_parts(
         None,
         Some("tb".to_string()),
         Some("k".to_string()),
@@ -359,19 +396,6 @@ fn make_test_app(with_trakt: bool) -> crate::app_state::AppState {
         None,
     )
     .unwrap();
-    let trakt_client: Option<Arc<dyn crate::trakt_client::TraktClient>> = if with_trakt {
-        config.trakt = crate::config::TraktConfig::from_parts(
-            Some("client_id".to_string()),
-            Some("client_secret".to_string()),
-            None,
-            None,
-            None,
-            None,
-        );
-        Some(Arc::new(crate::trakt_client::MockTrakt::default()))
-    } else {
-        None
-    };
     // Every client is aimed at a refused loopback port (the discard port 9), so a future test that
     // runs a job through this AppState fails fast and offline instead of reaching TMDB/Torrentio.
     const OFFLINE: &str = "http://127.0.0.1:9";
@@ -411,36 +435,15 @@ fn make_test_app(with_trakt: bool) -> crate::app_state::AppState {
         http_client: reqwest::Client::new(),
         scraper,
         engine,
-        trakt_client,
+        trakt_client: None,
         read_activity: Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
+        reconcile_nudge: tokio::sync::watch::channel(0).0,
     }
 }
 
 #[cfg(test)]
-mod trakt_gate_tests {
+mod gate_tests {
     use super::*;
-
-    /// Without a Trakt client (no Trakt config), `trakt_jobs_enabled` returns false — the
-    /// scheduler spawns neither the Trakt cycle nor the episode monitor. The scan loop and the
-    /// upgrade job (gated on `UPGRADE_INTERVAL_SECS` alone) are unaffected.
-    #[test]
-    fn disabled_when_no_trakt_client() {
-        let app = make_test_app(false);
-        assert!(
-            !trakt_jobs_enabled(&app),
-            "Trakt gate must be false when trakt_client is None"
-        );
-    }
-
-    /// With both a Trakt client and a Trakt config present, `trakt_jobs_enabled` returns true.
-    #[test]
-    fn enabled_when_trakt_configured() {
-        let app = make_test_app(true);
-        assert!(
-            trakt_jobs_enabled(&app),
-            "Trakt gate must be true when both client and config are present"
-        );
-    }
 
     /// The upgrade job's first pass waits out the read-activity start-up grace: during it the
     /// library is never idle, so a pass at start-up would defer every title and — on the daily
@@ -449,7 +452,7 @@ mod trakt_gate_tests {
     /// over) the first pass runs immediately, as before.
     #[test]
     fn upgrade_first_run_waits_out_the_startup_grace() {
-        let mut app = make_test_app(false);
+        let mut app = make_test_app();
         assert_eq!(
             upgrade_first_run_delay(&app),
             Duration::ZERO,
@@ -469,7 +472,7 @@ mod trakt_gate_tests {
     /// swapping in an `UpgradeConfig` with `interval_secs = 0` disables it.
     #[test]
     fn upgrade_gate_follows_config() {
-        let mut app = make_test_app(false);
+        let mut app = make_test_app();
         // default config has upgrade enabled (daily)
         assert!(app.config.upgrade.enabled());
         // a config with interval 0 disables it
@@ -797,6 +800,170 @@ mod tests {
         tx.send(true).unwrap();
         handle.await.unwrap();
         assert_eq!(counter.load(Ordering::SeqCst), 0);
+    }
+
+    /// A job counting its runs, for the `periodic_or_nudged` tests.
+    fn counting_job(
+        counter: &Arc<AtomicUsize>,
+    ) -> impl FnMut() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        let c = counter.clone();
+        move || {
+            let c = c.clone();
+            Box::pin(async move {
+                c.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+    }
+
+    fn nudge(tx: &watch::Sender<u64>) {
+        tx.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Without a nudge, `periodic_or_nudged` is `periodic`: a run at once, then one per interval.
+    #[tokio::test(start_paused = true)]
+    async fn periodic_or_nudged_runs_on_the_interval() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let (nudge_tx, nudge_rx) = watch::channel(0u64);
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(periodic_or_nudged(
+            Duration::from_secs(60),
+            nudge_rx,
+            rx,
+            counting_job(&counter),
+        ));
+        settle().await;
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            1,
+            "the first run is at once"
+        );
+        tokio::time::advance(Duration::from_secs(59)).await;
+        settle().await;
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        settle().await;
+        assert_eq!(counter.load(Ordering::SeqCst), 2, "then once per interval");
+        tx.send(true).unwrap();
+        handle.await.unwrap();
+        drop(nudge_tx);
+    }
+
+    /// A nudge runs the job at once, long before the interval is up.
+    #[tokio::test(start_paused = true)]
+    async fn periodic_or_nudged_runs_at_once_on_a_nudge() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let (nudge_tx, nudge_rx) = watch::channel(0u64);
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(periodic_or_nudged(
+            Duration::from_secs(3600),
+            nudge_rx,
+            rx,
+            counting_job(&counter),
+        ));
+        settle().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        settle().await;
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        nudge(&nudge_tx);
+        settle().await;
+        assert_eq!(counter.load(Ordering::SeqCst), 2, "the nudge ran the job");
+        tokio::time::advance(Duration::from_secs(3599)).await;
+        settle().await;
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            2,
+            "the interval counts again from the nudged run"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        settle().await;
+        assert_eq!(counter.load(Ordering::SeqCst), 3);
+        tx.send(true).unwrap();
+        handle.await.unwrap();
+    }
+
+    /// Nudges sent while the job is running are not lost: the next run starts as soon as this one
+    /// ends, and however many came, they make exactly one more run.
+    #[tokio::test(start_paused = true)]
+    async fn a_nudge_during_a_run_makes_exactly_one_more_run() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (nudge_tx, nudge_rx) = watch::channel(0u64);
+        let (tx, rx) = watch::channel(false);
+        let (r, rel) = (runs.clone(), release.clone());
+        let handle = tokio::spawn(periodic_or_nudged(
+            Duration::from_secs(3600),
+            nudge_rx,
+            rx,
+            move || {
+                let (r, rel) = (r.clone(), rel.clone());
+                async move {
+                    if r.fetch_add(1, Ordering::SeqCst) == 0 {
+                        rel.notified().await; // the first run waits to be let go
+                    }
+                }
+            },
+        ));
+        settle().await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "the first run is under way");
+        nudge(&nudge_tx);
+        nudge(&nudge_tx);
+        settle().await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "a run is never overlapped");
+        release.notify_one();
+        settle().await;
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            2,
+            "the nudges made one run as soon as the first ended"
+        );
+        tokio::time::advance(Duration::from_secs(3599)).await;
+        settle().await;
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "and no other");
+        tx.send(true).unwrap();
+        handle.await.unwrap();
+    }
+
+    /// The nudge channel closing leaves the interval (no hot loop), shutdown stops the schedule
+    /// while it waits, and a panicking run doesn't end it.
+    #[tokio::test(start_paused = true)]
+    async fn periodic_or_nudged_survives_a_closed_nudge_and_a_panic_and_stops_on_shutdown() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (nudge_tx, nudge_rx) = watch::channel(0u64);
+        let (tx, rx) = watch::channel(false);
+        let c = calls.clone();
+        let handle = tokio::spawn(periodic_or_nudged(
+            Duration::from_secs(60),
+            nudge_rx,
+            rx,
+            move || {
+                let c = c.clone();
+                async move {
+                    if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                        panic!("simulated panic on the first run");
+                    }
+                }
+            },
+        ));
+        settle().await;
+        drop(nudge_tx);
+        settle().await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a closed nudge channel runs nothing"
+        );
+        tokio::time::advance(Duration::from_secs(60)).await;
+        settle().await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the schedule outlived the panic"
+        );
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("shutdown while waiting ends the schedule at once")
+            .unwrap();
     }
 
     /// A shutdown signalled MID-tick cancels the in-flight job promptly, rather than waiting for a
