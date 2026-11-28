@@ -79,38 +79,66 @@ pub(crate) fn updates_for(
     previous: &HashMap<(MediaType, u64), TitleWatch>,
     now: u64,
 ) -> Vec<WatchUpdate> {
-    let mut updates = Vec::new();
+    // Fold the reports for one title item first, so the result does not depend on the order
+    // Jellyfin lists them in. An active report beats an inactive one, then the later time wins
+    // (a dated report beats an undated one), then a resume position beats none.
+    type Key = (MediaType, u64, u32, u32);
+    let rank = |i: &JellyfinItem| {
+        (
+            i.played || i.position_secs > 0,
+            i.last_played_at,
+            i.position_secs > 0,
+        )
+    };
+    let mut order: Vec<Key> = Vec::new();
+    let mut folded: HashMap<Key, &JellyfinItem> = HashMap::new();
     for item in items {
-        let active = item.played || item.position_secs > 0;
         for (media_type, tmdb_id, (season, episode)) in titles_of_item(item, mount_path) {
-            let stored = previous.get(&(media_type.clone(), tmdb_id)).and_then(|w| {
-                w.items
-                    .iter()
-                    .find(|i| i.season == season && i.episode == episode)
-            });
-            if !active && stored.is_none() {
-                continue;
+            let key = (media_type, tmdb_id, season, episode);
+            match folded.get(&key) {
+                Some(best) if rank(best) >= rank(item) => {}
+                Some(_) => {
+                    folded.insert(key, item);
+                }
+                None => {
+                    order.push(key.clone());
+                    folded.insert(key, item);
+                }
             }
-            let last_played_at = match item.last_played_at {
-                Some(at) => Some(at),
-                None if active => stored
-                    .filter(|s| s.played == item.played && s.position_secs == item.position_secs)
-                    .and_then(|s| s.last_played_at)
-                    .or(Some(now)),
-                None => None,
-            };
-            updates.push(WatchUpdate {
-                media_type,
-                tmdb_id,
-                item: ItemWatch {
-                    season,
-                    episode,
-                    played: item.played,
-                    position_secs: item.position_secs,
-                    last_played_at,
-                },
-            });
         }
+    }
+    let mut updates = Vec::new();
+    for key in order {
+        let item = folded[&key];
+        let (media_type, tmdb_id, season, episode) = key;
+        let active = item.played || item.position_secs > 0;
+        let stored = previous.get(&(media_type.clone(), tmdb_id)).and_then(|w| {
+            w.items
+                .iter()
+                .find(|i| i.season == season && i.episode == episode)
+        });
+        if !active && stored.is_none() {
+            continue;
+        }
+        let last_played_at = match item.last_played_at {
+            Some(at) => Some(at),
+            None if active => stored
+                .filter(|s| s.played == item.played && s.position_secs == item.position_secs)
+                .and_then(|s| s.last_played_at)
+                .or(Some(now)),
+            None => None,
+        };
+        updates.push(WatchUpdate {
+            media_type,
+            tmdb_id,
+            item: ItemWatch {
+                season,
+                episode,
+                played: item.played,
+                position_secs: item.position_secs,
+                last_played_at,
+            },
+        });
     }
     updates
 }
@@ -447,6 +475,70 @@ mod tests {
         let updates = updates_for(&[idle], "/mnt/media", &stored, 1000);
         assert_eq!(updates.len(), 1);
         assert!(!updates[0].item.played && updates[0].item.position_secs == 0);
+    }
+
+    fn movie_report(played: bool, position_secs: u64, at: Option<u64>) -> JellyfinItem {
+        let mut i = item(JellyfinKind::Movie, None, Some(45745), None, None);
+        i.played = played;
+        i.position_secs = position_secs;
+        i.last_played_at = at;
+        i
+    }
+
+    /// Run `updates_for` and apply the result to the stored state, as one sync pass does.
+    fn pass(items: &[JellyfinItem], stored: &mut HashMap<(MediaType, u64), TitleWatch>, now: u64) {
+        for u in updates_for(items, "/mnt/media", stored, now) {
+            stored
+                .entry((u.media_type, u.tmdb_id))
+                .or_default()
+                .apply(u.item);
+        }
+    }
+
+    #[test]
+    fn two_reports_for_one_item_give_the_same_state_in_either_order_on_every_pass() {
+        let played = movie_report(true, 0, None);
+        let unplayed = movie_report(false, 0, None);
+        for items in [
+            [played.clone(), unplayed.clone()],
+            [unplayed.clone(), played.clone()],
+        ] {
+            let mut stored = HashMap::new();
+            pass(&items, &mut stored, 1000);
+            let first = stored[&(MediaType::Movie, 45745)].clone();
+            assert_eq!(first.watched(None), vec![MOVIE_ITEM]);
+            pass(&items, &mut stored, 2000);
+            assert_eq!(stored[&(MediaType::Movie, 45745)], first);
+            assert_eq!(first.items[0].last_played_at, Some(1000));
+        }
+    }
+
+    #[test]
+    fn of_two_active_reports_for_one_item_the_later_time_wins() {
+        let early = movie_report(true, 0, Some(100));
+        let late = movie_report(true, 0, Some(900));
+        let undated = movie_report(true, 0, None);
+        for items in [[early.clone(), late.clone()], [late.clone(), early.clone()]] {
+            let updates = updates_for(&items, "/mnt/media", &HashMap::new(), 5000);
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].item.last_played_at, Some(900));
+        }
+        for items in [[undated.clone(), late.clone()], [late, undated]] {
+            let updates = updates_for(&items, "/mnt/media", &HashMap::new(), 5000);
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].item.last_played_at, Some(900));
+        }
+    }
+
+    #[test]
+    fn a_resume_position_is_not_lost_to_a_played_report_with_the_same_time() {
+        let played = movie_report(true, 0, Some(700));
+        let started = movie_report(false, 120, Some(700));
+        for items in [[played.clone(), started.clone()], [started, played]] {
+            let updates = updates_for(&items, "/mnt/media", &HashMap::new(), 5000);
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].item.position_secs, 120);
+        }
     }
 
     // Review Focus 2

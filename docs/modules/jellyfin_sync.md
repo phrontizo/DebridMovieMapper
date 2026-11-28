@@ -12,7 +12,10 @@ A show's file name goes through `vfs::parse_se_all`, so a double episode yields 
 When the path gives no mapping, the item falls back to Jellyfin's TMDB id (a movie's own, a series' for an episode) with its season and episode.
 An item with neither is left out.
 
-`updates_for` builds one `WatchUpdate` per mapped item.
+`updates_for` builds one `WatchUpdate` per title item.
+When several Jellyfin items map to the same title item, it folds them into one report first, so the result does not depend on the order Jellyfin lists them in.
+A played or started report beats an unplayed one, then the later `last_played_at` wins (a dated report beats an undated one), then a report with a resume position beats one without.
+The rules below apply to the folded report.
 An item that is neither played nor started is left out when the store holds no state for it, because applying it would change nothing.
 When the store does hold state for it, the update is kept, which is how marking an item unplayed in Jellyfin clears it.
 An item with no `last_played_at` that is played or has a resume position keeps the stored time when its played mark and position are unchanged, and takes the time of the pass otherwise.
