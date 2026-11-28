@@ -8,6 +8,5 @@ The model of what a user has watched.
 `watched` returns the items watched to the end, which means played with no resume position, and when `counts_from` is set only those last played at or after it.
 `last_activity` returns the newest play time among items that are played or have a resume position.
 
-`fetch_pacing.rs` holds `FetchMiss`, the count and time of failed fetches for a slot.
-It holds only its type for now.
+`fetch_pacing.rs` is described in `fetch_pacing.md`.
 `titles.rs` is described in `titles.md`.
