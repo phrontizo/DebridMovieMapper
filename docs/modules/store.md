@@ -20,7 +20,12 @@ The `list_left` table holds a `LeftRecord` for each entry that left, under the s
 The `leaving` table maps a `title_key` to the time its last entry left, and a title has a row exactly while no user lists it (`all_leaving`).
 `apply_list_changes` applies a batch of `ListChange`s in one write transaction and keeps that rule for every title it touches: a new entry clears the row, and removing the last entry writes one holding the call's `now`.
 An `Add` also deletes that user's `list_left` row for the title, a `Remove` of an existing entry writes one, and a `Remove` or `SetKeep` of an entry that does not exist changes nothing.
+A `RemoveFinished` takes an entry off only while the stored entry is the one the decision was made on: the same `added_at` and `counts_from`, and not kept forever.
+It then writes the `list_left` row with `LeftReason::Finished` and keeps the leaving rule as a `Remove` does; otherwise it changes nothing.
 `set_leaving_if_unlisted` starts the clock for titles nobody lists and keeps an older clock, and `clear_leaving` drops one.
+`clear_leaving_where_unowned` clears, in one write transaction, the leaving row and the fetch misses of every title that has a leaving row and no owned record at all, and returns those titles sorted.
+A storage error on the owned table fails the call and changes nothing, since an owned record left unread would make its title look unowned.
+An owned row that is read but will not deserialise is logged and skipped, as `all_owned` skips it.
 `remove_user` deletes the user, their sessions, their entries and their `list_left` rows in one transaction, and returns the titles that started leaving, sorted by type and id.
 Three more tables hold watch state, title details and fetch misses, created by `ensure_schema` with no migration step.
 The `watch_state` table holds a `TitleWatch` per user and title, keyed by `<user id>|<m|s>|<tmdb id>` like the watchlist (`get_watch`, `all_watch`).

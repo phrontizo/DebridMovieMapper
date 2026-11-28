@@ -193,6 +193,36 @@ fn settle_leaving(
     Ok(started)
 }
 
+/// Drop every fetch miss of one title from `table`: its `m|<id>` slot for a movie, every
+/// `e|<id>|...` slot for a show.
+fn clear_title_fetch_misses(
+    table: &mut redb::Table<&str, &[u8]>,
+    media_type: &crate::vfs::MediaType,
+    tmdb_id: u64,
+) -> Result<(), redb::Error> {
+    match media_type {
+        crate::vfs::MediaType::Movie => {
+            table.remove(movie_slot(tmdb_id).as_str())?;
+        }
+        crate::vfs::MediaType::Show => {
+            // The trailing `|` keeps `e|7|` from matching `e|70|...`.
+            let prefix = format!("e|{tmdb_id}|");
+            let mut keys = Vec::new();
+            for row in table.range(prefix.as_str()..)? {
+                let (k, _) = row?;
+                if !k.value().starts_with(&prefix) {
+                    break;
+                }
+                keys.push(k.value().to_string());
+            }
+            for k in &keys {
+                table.remove(k.as_str())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn db_err<E: Into<redb::Error>>(e: E) -> AppError {
     AppError::Db(e.into())
 }
@@ -210,8 +240,18 @@ fn apply_list_changes_in(
     {
         let mut entries = txn.open_table(WATCHLIST_TABLE).map_err(db_err)?;
         let mut left = txn.open_table(LIST_LEFT_TABLE).map_err(db_err)?;
+        // The stored entry under `key`, if there is one.
+        let stored = |entries: &redb::Table<&str, &[u8]>, key: &str| -> Result<_, AppError> {
+            entries
+                .get(key)
+                .map_err(db_err)?
+                .map(|v| serde_json::from_slice::<ListEntry>(v.value()).map_err(json_err))
+                .transpose()
+        };
         for change in changes {
-            match change {
+            // A change that takes an entry off yields the entry and why it leaves; the others are
+            // applied here and go on to the next change.
+            let (user_id, media_type, tmdb_id, reason) = match change {
                 ListChange::Add(entry) => {
                     let key = list_key(&entry.user_id, &entry.media_type, entry.tmdb_id);
                     if entries.get(key.as_str()).map_err(db_err)?.is_some() {
@@ -223,28 +263,35 @@ fn apply_list_changes_in(
                         .map_err(db_err)?;
                     left.remove(key.as_str()).map_err(db_err)?;
                     touched.insert((entry.media_type, entry.tmdb_id));
+                    continue;
                 }
                 ListChange::Remove {
                     user_id,
                     media_type,
                     tmdb_id,
                     reason,
+                } => (user_id, media_type, tmdb_id, reason),
+                ListChange::RemoveFinished {
+                    user_id,
+                    media_type,
+                    tmdb_id,
+                    added_at,
+                    counts_from,
                 } => {
+                    // Only the entry the decision was made on, and never one kept forever.
                     let key = list_key(&user_id, &media_type, tmdb_id);
-                    if entries.remove(key.as_str()).map_err(db_err)?.is_none() {
+                    let unchanged = stored(&entries, &key)?.is_some_and(|e| {
+                        !e.keep_forever && e.added_at == added_at && e.counts_from == counts_from
+                    });
+                    if !unchanged {
                         continue;
                     }
-                    let record = LeftRecord {
+                    (
                         user_id,
-                        media_type: media_type.clone(),
+                        media_type,
                         tmdb_id,
-                        left_at: now,
-                        reason,
-                    };
-                    let bytes = serde_json::to_vec(&record).map_err(json_err)?;
-                    left.insert(key.as_str(), bytes.as_slice())
-                        .map_err(db_err)?;
-                    touched.insert((media_type, tmdb_id));
+                        crate::watchlist::LeftReason::Finished,
+                    )
                 }
                 ListChange::SetKeep {
                     user_id,
@@ -253,20 +300,31 @@ fn apply_list_changes_in(
                     keep,
                 } => {
                     let key = list_key(&user_id, &media_type, tmdb_id);
-                    let current = entries
-                        .get(key.as_str())
-                        .map_err(db_err)?
-                        .map(|v| serde_json::from_slice::<ListEntry>(v.value()));
-                    if let Some(parsed) = current {
-                        let mut entry = parsed.map_err(json_err)?;
+                    if let Some(mut entry) = stored(&entries, &key)? {
                         entry.keep_forever = keep;
                         let bytes = serde_json::to_vec(&entry).map_err(json_err)?;
                         entries
                             .insert(key.as_str(), bytes.as_slice())
                             .map_err(db_err)?;
                     }
+                    continue;
                 }
+            };
+            let key = list_key(&user_id, &media_type, tmdb_id);
+            if entries.remove(key.as_str()).map_err(db_err)?.is_none() {
+                continue;
             }
+            let record = LeftRecord {
+                user_id,
+                media_type: media_type.clone(),
+                tmdb_id,
+                left_at: now,
+                reason,
+            };
+            let bytes = serde_json::to_vec(&record).map_err(json_err)?;
+            left.insert(key.as_str(), bytes.as_slice())
+                .map_err(db_err)?;
+            touched.insert((media_type, tmdb_id));
         }
     }
     settle_leaving(txn, &touched, now).map_err(db_err)?;
@@ -2151,6 +2209,80 @@ impl Store {
         Self::flatten_join(result)
     }
 
+    /// Clears the leaving time and the fetch misses of every title that has a leaving time and no
+    /// owned record at all, in one write transaction. Returns the titles it cleared, sorted. Fails,
+    /// changing nothing, when the owned table cannot be read.
+    ///
+    /// Any storage error on the owned table fails the call: an owned record left unread would make
+    /// its title look unowned. A row that is read but will not deserialise is logged and skipped,
+    /// as `all_owned` skips it, so its title counts as unowned here as it does everywhere else.
+    pub async fn clear_leaving_where_unowned(
+        &self,
+    ) -> Result<Vec<(crate::vfs::MediaType, u64)>, AppError> {
+        #[derive(serde::Deserialize)]
+        struct OwnedKeyReq {
+            kind: crate::scraper::MediaKind,
+            tmdb_id: u64,
+        }
+        #[derive(serde::Deserialize)]
+        struct OwnedKeyView {
+            request: OwnedKeyReq,
+        }
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(
+            move || -> Result<Vec<(crate::vfs::MediaType, u64)>, redb::Error> {
+                let txn = db.begin_write()?;
+                let cleared = {
+                    let mut owned = std::collections::HashSet::new();
+                    for row in txn.open_table(OWNED_TABLE)?.iter()? {
+                        let (k, v) = row?;
+                        match serde_json::from_slice::<OwnedKeyView>(v.value()) {
+                            Ok(view) => {
+                                owned.insert(title_key(
+                                    &media_kind_to_type(view.request.kind),
+                                    view.request.tmdb_id,
+                                ));
+                            }
+                            Err(e) => error!(
+                                "clear_leaving_where_unowned: owned row {} failed to deserialise (skipped): {e}",
+                                k.value()
+                            ),
+                        }
+                    }
+                    let mut leaving = txn.open_table(LEAVING_TABLE)?;
+                    let mut unowned = Vec::new();
+                    for row in leaving.iter()? {
+                        let (k, _) = row?;
+                        if owned.contains(k.value()) {
+                            continue;
+                        }
+                        match parse_title_key(k.value()) {
+                            Some(title) => unowned.push((k.value().to_string(), title)),
+                            None => error!(
+                                "leaving row {} has a malformed key (skipped)",
+                                k.value()
+                            ),
+                        }
+                    }
+                    let mut misses = txn.open_table(FETCH_MISSES_TABLE)?;
+                    let mut cleared = Vec::new();
+                    for (key, (media_type, tmdb_id)) in unowned {
+                        leaving.remove(key.as_str())?;
+                        clear_title_fetch_misses(&mut misses, &media_type, tmdb_id)?;
+                        cleared.push((media_type, tmdb_id));
+                    }
+                    cleared
+                };
+                txn.commit()?;
+                let mut cleared = cleared;
+                cleared.sort();
+                Ok(cleared)
+            },
+        )
+        .await;
+        Self::flatten_join(result)
+    }
+
     /// Drop a title's leaving clock.
     pub async fn clear_leaving(
         &self,
@@ -2377,29 +2509,11 @@ impl Store {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
             let txn = db.begin_write()?;
-            {
-                let mut table = txn.open_table(FETCH_MISSES_TABLE)?;
-                match media_type {
-                    crate::vfs::MediaType::Movie => {
-                        table.remove(movie_slot(tmdb_id).as_str())?;
-                    }
-                    crate::vfs::MediaType::Show => {
-                        // The trailing `|` keeps `e|7|` from matching `e|70|...`.
-                        let prefix = format!("e|{tmdb_id}|");
-                        let mut keys = Vec::new();
-                        for row in table.range(prefix.as_str()..)? {
-                            let (k, _) = row?;
-                            if !k.value().starts_with(&prefix) {
-                                break;
-                            }
-                            keys.push(k.value().to_string());
-                        }
-                        for k in &keys {
-                            table.remove(k.as_str())?;
-                        }
-                    }
-                }
-            }
+            clear_title_fetch_misses(
+                &mut txn.open_table(FETCH_MISSES_TABLE)?,
+                &media_type,
+                tmdb_id,
+            )?;
             txn.commit()?;
             Ok(())
         })
@@ -5503,6 +5617,197 @@ mod tests {
         assert_eq!(st.all_leaving().await, vec![(MediaType::Movie, 2, 500)]);
         st.clear_leaving(MediaType::Movie, 2).await.unwrap();
         assert!(st.all_leaving().await.is_empty());
+    }
+
+    /// An owned record of `tmdb_id` as a `kind` title.
+    fn owned_of(kind: MediaKind, tmdb_id: u64) -> OwnedRecord {
+        let mut request = req("tt1", tmdb_id);
+        request.kind = kind;
+        OwnedRecord {
+            request,
+            provenance: Provenance::manual(),
+            added_at: 1,
+            status: OwnedStatus::Verified,
+            provides: vec![],
+            quality: None,
+        }
+    }
+
+    /// Start the leaving clock of each title at 100 (none is listed).
+    async fn leaving_at_100(st: &Store, titles: &[(MediaType, u64)]) {
+        st.set_leaving_if_unlisted(titles.to_vec(), 100)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn clear_leaving_where_unowned_clears_an_unowned_title_and_its_misses_only() {
+        let st = Store::in_memory();
+        leaving_at_100(
+            &st,
+            &[
+                (MediaType::Movie, 1),
+                (MediaType::Show, 5),
+                (MediaType::Show, 2),
+            ],
+        )
+        .await;
+        st.put_owned("h2".into(), owned_of(MediaKind::Series, 2))
+            .await
+            .unwrap();
+        for slot in [
+            movie_slot(1),
+            episode_slot(5, 1, 1),
+            episode_slot(5, 2, 3),
+            episode_slot(50, 1, 1),
+            episode_slot(2, 1, 1),
+        ] {
+            st.record_fetch_miss(slot, 90).await.unwrap();
+        }
+
+        assert_eq!(
+            st.clear_leaving_where_unowned().await.unwrap(),
+            vec![(MediaType::Movie, 1), (MediaType::Show, 5)]
+        );
+
+        assert_eq!(
+            st.all_leaving().await,
+            vec![(MediaType::Show, 2, 100)],
+            "show 2 still has an owned record"
+        );
+        let mut misses: Vec<String> = st.all_fetch_misses().await.into_keys().collect();
+        misses.sort();
+        assert_eq!(
+            misses,
+            vec![episode_slot(2, 1, 1), episode_slot(50, 1, 1)],
+            "show 2 is owned, and show 50 is not leaving"
+        );
+        assert!(st.clear_leaving_where_unowned().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn clear_leaving_where_unowned_tells_a_movie_from_a_show_with_its_id() {
+        let st = Store::in_memory();
+        leaving_at_100(&st, &[(MediaType::Movie, 1), (MediaType::Show, 1)]).await;
+        st.put_owned("h1".into(), owned_of(MediaKind::Series, 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            st.clear_leaving_where_unowned().await.unwrap(),
+            vec![(MediaType::Movie, 1)]
+        );
+        assert_eq!(st.all_leaving().await, vec![(MediaType::Show, 1, 100)]);
+    }
+
+    #[tokio::test]
+    async fn clear_leaving_where_unowned_fails_and_changes_nothing_when_it_cannot_write() {
+        let (st, switch) = fail_writes::fail_after_arm_store();
+        leaving_at_100(&st, &[(MediaType::Movie, 1)]).await;
+        st.record_fetch_miss(movie_slot(1), 90).await.unwrap();
+        let per_commit = fail_writes::syncs_per_commit(&st, &switch).await;
+        switch.arm_after(0, per_commit);
+        assert!(st.clear_leaving_where_unowned().await.is_err());
+        switch.disarm();
+        let st = switch.reopen();
+        assert_eq!(st.all_leaving().await, vec![(MediaType::Movie, 1, 100)]);
+        assert!(st.all_fetch_misses().await.contains_key(&movie_slot(1)));
+    }
+
+    /// A finish removal of u1's movie 7 entry, decided on an entry added at 10 with `counts_from`.
+    fn remove_finished(counts_from: Option<u64>) -> ListChange {
+        ListChange::RemoveFinished {
+            user_id: "u1".into(),
+            media_type: MediaType::Movie,
+            tmdb_id: 7,
+            added_at: 10,
+            counts_from,
+        }
+    }
+
+    /// u1's movie 7 entry, added at `added_at` with `counts_from`.
+    fn entry_7(added_at: u64, counts_from: Option<u64>) -> ListEntry {
+        ListEntry {
+            added_at,
+            counts_from,
+            ..entry_fixture("u1", MediaType::Movie, 7)
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_finished_takes_off_the_entry_it_was_decided_on() {
+        let st = Store::in_memory();
+        st.apply_list_changes(
+            vec![
+                ListChange::Add(entry_7(10, Some(5))),
+                ListChange::Add(entry_fixture("u2", MediaType::Movie, 7)),
+            ],
+            10,
+        )
+        .await
+        .unwrap();
+        st.apply_list_changes(vec![remove_finished(Some(5))], 200)
+            .await
+            .unwrap();
+        assert_eq!(
+            st.all_list_entries()
+                .await
+                .into_iter()
+                .map(|e| e.user_id)
+                .collect::<Vec<_>>(),
+            vec!["u2".to_string()]
+        );
+        assert_eq!(
+            st.all_left().await,
+            vec![LeftRecord {
+                user_id: "u1".into(),
+                media_type: MediaType::Movie,
+                tmdb_id: 7,
+                left_at: 200,
+                reason: LeftReason::Finished,
+            }]
+        );
+        assert!(st.all_leaving().await.is_empty(), "u2 still lists it");
+
+        st.apply_list_changes(
+            vec![ListChange::RemoveFinished {
+                user_id: "u2".into(),
+                media_type: MediaType::Movie,
+                tmdb_id: 7,
+                added_at: 1,
+                counts_from: None,
+            }],
+            300,
+        )
+        .await
+        .unwrap();
+        assert!(st.all_list_entries().await.is_empty());
+        assert_eq!(st.all_leaving().await, vec![(MediaType::Movie, 7, 300)]);
+    }
+
+    #[tokio::test]
+    async fn remove_finished_leaves_an_entry_that_changed_since_the_decision() {
+        let keep = || ListChange::SetKeep {
+            user_id: "u1".into(),
+            media_type: MediaType::Movie,
+            tmdb_id: 7,
+            keep: true,
+        };
+        for (label, stored, extra) in [
+            ("kept forever", entry_7(10, None), Some(keep())),
+            ("added again", entry_7(11, None), None),
+            ("counts from a re-watch", entry_7(10, Some(20)), None),
+        ] {
+            let st = Store::in_memory();
+            let mut setup = vec![ListChange::Add(stored)];
+            setup.extend(extra);
+            st.apply_list_changes(setup, 10).await.unwrap();
+            st.apply_list_changes(vec![remove_finished(None)], 200)
+                .await
+                .unwrap();
+            assert_eq!(st.all_list_entries().await.len(), 1, "{label}");
+            assert!(st.all_left().await.is_empty(), "{label}");
+            assert!(st.all_leaving().await.is_empty(), "{label}");
+        }
     }
 
     #[tokio::test]

@@ -67,6 +67,16 @@ pub enum ListChange {
         tmdb_id: u64,
         keep: bool,
     },
+    /// Take an entry off because its user finished the title. Applied only while the stored entry
+    /// is the one the decision was made on: the same `added_at` and `counts_from`, and not kept
+    /// forever. Otherwise it changes nothing.
+    RemoveFinished {
+        user_id: String,
+        media_type: MediaType,
+        tmdb_id: u64,
+        added_at: u64,
+        counts_from: Option<u64>,
+    },
 }
 
 /// New activity: the newest watch time is later than both `tracking_since` and `left_at`.
@@ -153,8 +163,9 @@ pub struct ListInputs<'a> {
 ///
 /// An add needs a tracked user, a title in the library, no entry yet, and a watch newer than both
 /// `tracking_since` and the title's last `left_at`. A movie the user has already finished gets no
-/// entry. A movie entry is removed when it is finished (honouring `counts_from`) and not kept forever.
-/// Watch rows for unknown users are ignored.
+/// entry. A movie entry is removed when it is finished (honouring `counts_from`) and not kept forever,
+/// with a `RemoveFinished` naming the entry's `added_at` and `counts_from`, so the store leaves an
+/// entry that changed in the meantime. Watch rows for unknown users are ignored.
 /// The result is sorted by `(user_id, media_type, tmdb_id)` so it is deterministic. A key never
 /// has both a remove and an add: removes need an entry, adds need none.
 pub fn plan_list_changes(inp: &ListInputs<'_>, now: u64) -> Vec<ListChange> {
@@ -181,11 +192,12 @@ pub fn plan_list_changes(inp: &ListInputs<'_>, now: u64) -> Vec<ListChange> {
         {
             changes.insert(
                 (e.user_id.clone(), e.media_type.clone(), e.tmdb_id),
-                ListChange::Remove {
+                ListChange::RemoveFinished {
                     user_id: e.user_id.clone(),
                     media_type: e.media_type.clone(),
                     tmdb_id: e.tmdb_id,
-                    reason: LeftReason::Finished,
+                    added_at: e.added_at,
+                    counts_from: e.counts_from,
                 },
             );
         }
@@ -426,18 +438,25 @@ mod tests {
         let mut f = Fixture::with_user("u1", Some(100));
         f.in_library(MediaType::Movie, 1);
         f.in_library(MediaType::Movie, 2);
+        f.in_library(MediaType::Movie, 3);
         f.entry("u1", MediaType::Movie, 1, false, None);
         f.entry("u1", MediaType::Movie, 2, true, None);
+        f.entry("u1", MediaType::Movie, 3, false, Some(130));
         f.watch("u1", MediaType::Movie, 1, item(0, 0, true, 0, Some(150)));
         f.watch("u1", MediaType::Movie, 2, item(0, 0, true, 0, Some(150)));
+        f.watch("u1", MediaType::Movie, 3, item(0, 0, true, 0, Some(150)));
+        // Each removal names the entry it was decided on, so the store applies it only while that
+        // entry is unchanged.
+        let finished = |tmdb_id, counts_from| ListChange::RemoveFinished {
+            user_id: "u1".into(),
+            media_type: MediaType::Movie,
+            tmdb_id,
+            added_at: 120,
+            counts_from,
+        };
         assert_eq!(
             plan_list_changes(&f.inputs(), 200),
-            vec![ListChange::Remove {
-                user_id: "u1".into(),
-                media_type: MediaType::Movie,
-                tmdb_id: 1,
-                reason: LeftReason::Finished
-            }]
+            vec![finished(1, None), finished(3, Some(130))]
         );
     }
 

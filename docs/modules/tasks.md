@@ -62,10 +62,13 @@ A wrongful reap still loses state: `record_mirror_owned` re-mirrors the hash nex
 Engine/provenance-bearing records are left to the acquire/reconcile lifecycle).
 Also hosts the watchlist jobs: `reconcile_wanted` (the reconcile job) and `monitor_episodes` (the episode monitor).
 Both work from each listed title's listers, sorted by user id, with each user's watched episodes from the stored watch state, filtered by the entry's `counts_from`.
-`reconcile_wanted` reads them through `group_listers_by_title`, and `monitor_episodes` builds the same with `listers_by_title` from one read of the entries and the watch state, which its finish check also uses.
-At the start of each run, once the listing is fetched and before it plans, `reconcile_wanted` clears the leaving time and the fetch misses of every title that has a leaving time and no owned record at all (`clear_completed_removals`).
+`plan_reconcile_ops` reads them through `group_listers_by_title`, and `monitor_episodes` builds the same with `listers_by_title` from one read of the entries and the watch state, which its finish check also uses.
+At the start of each run, once the listing is fetched and before it plans, `reconcile_wanted` calls `Store::clear_leaving_where_unowned`, which clears the leaving time and the fetch misses of every title that has a leaving time and no owned record at all, in one transaction.
+If that call fails, the run logs it at warn and ends there, fetching and removing nothing, since it cannot tell what is owned.
 That is how a removal is finished off: `execute_remove` leaves the leaving time in place, whether it removed the title or deferred, and nothing else clears it.
 The scan loop can record a copy again just after its deletion, and while the leaving time stands the next run removes that record again.
+After a fetch returns `Acquired` or `Pending`, both jobs call `Store::set_leaving_if_unlisted` for its title (`start_leaving_if_unlisted_after_fetch`), and a failure is logged at warn.
+That catches a title whose last entry left while its fetch was under way: a start-of-run clear in between drops the leaving time that started, and the copy the fetch records would otherwise stay with no leaving time.
 `plan_reconcile_ops` runs `wanted::reconcile_title` over every listed or owned title and plans the reconcile job's ops.
 It fetches a listed movie the library lacks or has lost, and removes every copy of a title nobody lists, mirror and engine alike, once `REMOVAL_DELAY_SECS` have passed since its leaving time (`Store::all_leaving`).
 A title with no leaving time is never removed, so a database where nobody has a list yet plans nothing.
@@ -79,7 +82,8 @@ That needs a complete aired set and a show that has ended, by the status `titles
 The monitor asks for the status only when some lister would have finished the show were it ended.
 An incomplete aired set, an unknown status or a show that has not ended takes no entry off.
 An entry made because the user started watching has no `counts_from`, so it comes off like any other once the show has ended and every aired regular episode is watched.
-The entries leave with `LeftReason::Finished` through `Store::apply_list_changes`, which starts the show's leaving time when no lister is left.
+Each entry leaves through a `ListChange::RemoveFinished` naming the `added_at` and `counts_from` of the entry the monitor read at the start of its run, so the store leaves an entry the user changed during the run, by marking it "keep forever" or by removing and adding it again.
+`Store::apply_list_changes` writes the left record with `LeftReason::Finished` and starts the show's leaving time when no lister is left.
 The episodes it then fetches are worked out from the listers left, and a show with no lister left is not fetched.
 The monitor only changes lists: removing library content is `reconcile_wanted`'s, once the removal delay has passed.
 An aired set left incomplete by a failed TMDB lookup only fetches the episodes it holds.
@@ -87,6 +91,7 @@ Once an add finds the provider busy, either job adds nothing more for the rest o
 Both jobs pace their searches with a `fetch_pacing::FetchPacer`, loaded once per run with `FETCH_BUDGET_PER_RUN`.
 Each fetch asks `admit` for its slot (`store::movie_slot` or `store::episode_slot`) before `execute_acquire` and hands the outcome to `settle` afterwards, so a search that found nothing waits a day, and a week after a second miss.
 The budget counts searches started: a fetch the pacer refuses, or one skipped because the provider is busy, spends nothing.
+`admit` runs before the request is built, so a title whose request cannot be built (no IMDB id anywhere, or a TMDB failure) still spends one unit per run, though the logs do not count it as a fetch started.
 `reconcile_wanted` runs every removal first, unpaced, and then its fetches in `fetch_pacing::ui_first` order of each op's `ui_added_at`.
 `monitor_episodes` orders the shows with `ui_first` on the earliest `ui_added_at` among each show's listers, and a show's episodes keep their aired order.
 When a show's fetch cannot be built (no IMDB id anywhere, or a TMDB failure), its other episodes wait for the next run, so such a show spends one search of the budget per run.

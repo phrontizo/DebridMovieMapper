@@ -2916,48 +2916,35 @@ fn fetch_slot(tmdb_id: u64, season: Option<u32>, episode: Option<u32>) -> String
     }
 }
 
-/// Finish off the removals that are complete: clear the leaving time and the fetch misses of every
-/// title that has a leaving time and no owned record at all. Nothing else clears a leaving time
-/// once a title is removed, so a copy the scan loop records again just after its deletion keeps
-/// the title leaving, and the next run removes it again. Returns how many titles it cleared.
-async fn clear_completed_removals(store: &Store) -> usize {
-    let leaving = store.all_leaving().await;
-    if leaving.is_empty() {
-        return 0;
+/// After a fetch that recorded a copy (`outcome` is `Acquired` or `Pending`), start the title
+/// leaving at `now` if it is on no list. Its last entry may have left while the fetch was under way,
+/// and a start-of-run clear may then have dropped the leaving time that started, which would leave
+/// the copy unlisted with no leaving time. A title still listed, or one with an older leaving time,
+/// is left as it is. A failed write is logged under `job` and the run goes on.
+async fn start_leaving_if_unlisted_after_fetch(
+    store: &Store,
+    outcome: Option<&crate::acquire::AcquireOutcome>,
+    media_type: MediaType,
+    tmdb_id: u64,
+    now: u64,
+    job: &str,
+) {
+    use crate::acquire::AcquireOutcome;
+    if !matches!(
+        outcome,
+        Some(AcquireOutcome::Acquired(_) | AcquireOutcome::Pending(_))
+    ) {
+        return;
     }
-    let owned: std::collections::HashSet<(MediaType, u64)> = store
-        .all_owned()
+    if let Err(e) = store
+        .set_leaving_if_unlisted(vec![(media_type.clone(), tmdb_id)], now)
         .await
-        .into_iter()
-        .map(|(_, r)| (media_type_of(r.request.kind), r.request.tmdb_id))
-        .collect();
-    let mut cleared = 0;
-    for (media_type, tmdb_id, _) in leaving {
-        if owned.contains(&(media_type.clone(), tmdb_id)) {
-            continue;
-        }
-        // The misses go first: if either write fails, the leaving time stays and the next run
-        // tries both again.
-        if let Err(e) = store
-            .clear_fetch_misses_for(media_type.clone(), tmdb_id)
-            .await
-        {
-            warn!(
-                "reconcile: clearing the fetch misses of {:?} {} failed: {}; retrying next run",
-                media_type, tmdb_id, e
-            );
-            continue;
-        }
-        if let Err(e) = store.clear_leaving(media_type.clone(), tmdb_id).await {
-            warn!(
-                "reconcile: clearing the leaving time of {:?} {} failed: {}; retrying next run",
-                media_type, tmdb_id, e
-            );
-            continue;
-        }
-        cleared += 1;
+    {
+        warn!(
+            "{}: starting the leaving time of {:?} {} after its fetch failed: {}",
+            job, media_type, tmdb_id, e
+        );
     }
-    cleared
 }
 
 /// The reconcile job: fetch the listed movies the library lacks or has lost (recording each
@@ -2967,9 +2954,11 @@ async fn clear_completed_removals(store: &Store) -> usize {
 /// waits for an idle library (`execute_remove`) and is retried on a later run.
 ///
 /// The run first clears the leaving time and fetch misses of each title whose removal is complete
-/// ([`clear_completed_removals`]). Removals run before any fetch and are not paced. Fetches go in
-/// [`crate::fetch_pacing::ui_first`] order, and a [`crate::fetch_pacing::FetchPacer`] admits at
-/// most `run.fetch_budget` of them, none whose last search found nothing too recently.
+/// ([`Store::clear_leaving_where_unowned`]); when that fails, the run ends there. Removals run
+/// before any fetch and are not paced. Fetches go in [`crate::fetch_pacing::ui_first`] order, and a
+/// [`crate::fetch_pacing::FetchPacer`] admits at most `run.fetch_budget` of them, none whose last
+/// search found nothing too recently. A fetch that records a copy of a title on no list starts it
+/// leaving ([`start_leaving_if_unlisted_after_fetch`]).
 pub async fn reconcile_wanted(
     engine: &AcquisitionEngine,
     provider: &Arc<dyn DebridProvider>,
@@ -2986,12 +2975,21 @@ pub async fn reconcile_wanted(
             return;
         }
     };
-    let cleared = clear_completed_removals(store).await;
-    if cleared > 0 {
-        debug!(
+    // Finish off the completed removals. A run that cannot tell what is owned must not fetch or
+    // remove anything.
+    match store.clear_leaving_where_unowned().await {
+        Ok(cleared) if !cleared.is_empty() => debug!(
             "reconcile: {} removed title(s) no longer leaving (no owned record left)",
-            cleared
-        );
+            cleared.len()
+        ),
+        Ok(_) => {}
+        Err(e) => {
+            warn!(
+                "reconcile: clearing the leaving times of removed titles failed ({}); skipping this run",
+                e
+            );
+            return;
+        }
     }
     let ops = plan_reconcile_ops(store, &torrents, run.now, run.removal_delay_secs).await;
     if !ops.is_empty() {
@@ -3080,12 +3078,24 @@ pub async fn reconcile_wanted(
         if !pacer.admit(&slot) {
             continue;
         }
-        started += 1;
         let outcome = execute_acquire(
             engine, tmdb, tmdb_id, kind, season, episode, provenance, imdb_id,
         )
         .await;
+        // `None`: the request could not be built, so no search started.
+        if outcome.is_some() {
+            started += 1;
+        }
         pacer.settle(store, &slot, outcome.as_ref()).await;
+        start_leaving_if_unlisted_after_fetch(
+            store,
+            outcome.as_ref(),
+            media_type_of(kind),
+            tmdb_id,
+            run.now,
+            "reconcile",
+        )
+        .await;
         busy.note(outcome.as_ref());
     }
     busy.report("reconcile");
@@ -3366,16 +3376,18 @@ pub(crate) fn season_aired(aired: &[(u32, u32)], season: u32) -> Vec<u32> {
     v
 }
 
-/// The users among `entries`, one show's list entries, for whom [`crate::watchlist::show_finished`]
-/// holds with `status` and `aired`, leaving out entries kept forever.
-fn finished_users(
-    entries: &[&crate::watchlist::ListEntry],
+/// The entries among `entries`, one show's list entries, for which
+/// [`crate::watchlist::show_finished`] holds with `status` and `aired`, leaving out entries kept
+/// forever.
+fn finished_entries<'a>(
+    entries: &[&'a crate::watchlist::ListEntry],
     watch: &WatchByUser,
     status: Option<crate::tmdb_client::ShowStatus>,
     aired: &AiredEpisodes,
-) -> Vec<String> {
+) -> Vec<&'a crate::watchlist::ListEntry> {
     entries
         .iter()
+        .copied()
         .filter(|e| !e.keep_forever)
         .filter(|e| {
             crate::watchlist::show_finished(
@@ -3386,7 +3398,6 @@ fn finished_users(
                 aired.complete,
             )
         })
-        .map(|e| e.user_id.clone())
         .collect()
 }
 
@@ -3395,8 +3406,10 @@ fn finished_users(
 /// holds for their entry: the show has ended, `aired` is complete, and they have watched every
 /// aired regular episode since the entry's `counts_from`. An entry kept forever stays. The status
 /// comes from [`crate::titles::ensure_title`], asked only when some user would have finished the
-/// show were it ended. The entries leave with [`crate::watchlist::LeftReason::Finished`] at `now`,
-/// which starts the show's leaving time if no lister is left. A failed write takes nobody off.
+/// show were it ended. Each entry leaves through a [`crate::watchlist::ListChange::RemoveFinished`]
+/// at `now` naming the entry as `entries` holds it, so the store leaves one the user has changed
+/// since (marked "keep forever", or removed and added again). The last entry leaving starts the
+/// show's leaving time. A failed write takes nobody off.
 async fn take_finished_listers_off(
     store: &Store,
     tmdb: &TmdbClient,
@@ -3407,27 +3420,28 @@ async fn take_finished_listers_off(
     now: u64,
 ) -> Vec<String> {
     use crate::tmdb_client::ShowStatus;
-    if finished_users(entries, watch, Some(ShowStatus::Ended), aired).is_empty() {
+    if finished_entries(entries, watch, Some(ShowStatus::Ended), aired).is_empty() {
         return Vec::new();
     }
     let status = crate::titles::ensure_title(store, tmdb, MediaType::Show, tmdb_id, now)
         .await
         .and_then(|t| t.status);
-    let finished = finished_users(entries, watch, status, aired);
+    let finished = finished_entries(entries, watch, status, aired);
     if finished.is_empty() {
-        return finished;
+        return Vec::new();
     }
     let changes = finished
         .iter()
-        .map(|user_id| crate::watchlist::ListChange::Remove {
-            user_id: user_id.clone(),
+        .map(|e| crate::watchlist::ListChange::RemoveFinished {
+            user_id: e.user_id.clone(),
             media_type: MediaType::Show,
             tmdb_id,
-            reason: crate::watchlist::LeftReason::Finished,
+            added_at: e.added_at,
+            counts_from: e.counts_from,
         })
         .collect();
     match store.apply_list_changes(changes, now).await {
-        Ok(()) => finished,
+        Ok(()) => finished.iter().map(|e| e.user_id.clone()).collect(),
         Err(e) => {
             warn!(
                 "monitor_episodes: taking finished show tmdb {} off {} list(s) failed: {}; retrying next run",
@@ -3458,7 +3472,8 @@ async fn take_finished_listers_off(
 /// listers, and each show's episodes in aired order. A [`crate::fetch_pacing::FetchPacer`] admits
 /// at most `fetch_budget` searches, none whose last search found nothing too recently. When a
 /// show's fetch cannot be built (no IMDB id, or TMDB failed), the rest of its episodes wait for the
-/// next run, since each would fail the same way.
+/// next run, since each would fail the same way. A fetch that records a copy of a show on no list
+/// starts it leaving ([`start_leaving_if_unlisted_after_fetch`]).
 pub async fn monitor_episodes(
     engine: &AcquisitionEngine,
     provider: &Arc<dyn DebridProvider>,
@@ -3598,7 +3613,6 @@ pub async fn monitor_episodes(
             if !pacer.admit(&slot) {
                 continue;
             }
-            started += 1;
             let outcome = execute_acquire(
                 engine,
                 tmdb,
@@ -3610,7 +3624,19 @@ pub async fn monitor_episodes(
                 imdb_hint.clone(),
             )
             .await;
+            if outcome.is_some() {
+                started += 1;
+            }
             pacer.settle(store, &slot, outcome.as_ref()).await;
+            start_leaving_if_unlisted_after_fetch(
+                store,
+                outcome.as_ref(),
+                MediaType::Show,
+                tmdb_id,
+                now,
+                "monitor_episodes",
+            )
+            .await;
             busy.note(outcome.as_ref());
             match outcome {
                 // The request could not be built: no IMDB id anywhere, or TMDB failed. Both are the
@@ -3800,6 +3826,39 @@ mod test_support {
             imdb_id: Some(imdb.to_string()),
             episode_count: None,
             fetched_at: 0,
+        }
+    }
+
+    /// A scraper that, on its first search only, applies `changes` to the lists and then drops the
+    /// leaving time of `clear_leaving`, as a user or another job might while a run is under way.
+    /// Every search answers with `candidates`.
+    pub(super) struct ListsChangeDuringSearch {
+        pub store: Store,
+        pub changes: std::sync::Mutex<Option<Vec<crate::watchlist::ListChange>>>,
+        pub clear_leaving: Option<(crate::vfs::MediaType, u64)>,
+        pub candidates: Vec<crate::release::RawCandidate>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::scraper::Scraper for ListsChangeDuringSearch {
+        async fn find(
+            &self,
+            _imdb_id: &str,
+            _kind: crate::scraper::MediaKind,
+            _season: Option<u32>,
+            _episode: Option<u32>,
+        ) -> Result<Vec<crate::release::RawCandidate>, crate::error::AppError> {
+            let changes = self.changes.lock().unwrap().take();
+            if let Some(changes) = changes {
+                self.store.apply_list_changes(changes, 1).await.unwrap();
+                if let Some((media_type, tmdb_id)) = &self.clear_leaving {
+                    self.store
+                        .clear_leaving(media_type.clone(), *tmdb_id)
+                        .await
+                        .unwrap();
+                }
+            }
+            Ok(self.candidates.clone())
         }
     }
 
@@ -9181,6 +9240,122 @@ mod reconcile_wanted_tests {
         assert_eq!(deleted.lock().unwrap().len(), 2, "nothing left to remove");
     }
 
+    /// The start-of-run clear is one write transaction. When it fails, the run ends there: it
+    /// neither fetches the listed movie nor removes the title whose delay has passed. On the same
+    /// store with working writes, the run does both.
+    #[tokio::test]
+    async fn reconcile_wanted_ends_the_run_when_the_leaving_clear_fails() {
+        for fail in [false, true] {
+            let (store, switch) = crate::store::fail_writes::fail_after_arm_store();
+            list_movie(&store, 10, EntryOrigin::Ui, 5).await;
+            store
+                .put_owned(
+                    "aaa".into(),
+                    owned_record(1396, MediaKind::Series, mirror()),
+                )
+                .await
+                .unwrap();
+            leaving(&store, (MediaType::Show, 1396), 0).await;
+            identify(&store, &[("t1", "AAA")]).await;
+            // A completed removal, so the clear has something to write.
+            leaving(&store, (MediaType::Movie, 1), 0).await;
+            let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+                torrents: vec![torrent("t1", "AAA")],
+                deleted: deleted.clone(),
+                ..Default::default()
+            });
+            let rig = ReconcileRig::new(&store, provider, &[10]).await;
+            if fail {
+                let per_commit = crate::store::fail_writes::syncs_per_commit(&store, &switch).await;
+                switch.arm_after(0, per_commit);
+            }
+
+            rig.run(&store, 604_800, 60).await;
+
+            let acted = (rig.scraper.call_count(), deleted.lock().unwrap().len());
+            if fail {
+                assert_eq!(acted, (0, 0), "nothing is fetched or removed");
+            } else {
+                assert_eq!(acted, (1, 1), "the movie is fetched and the show removed");
+            }
+        }
+    }
+
+    /// A user takes a movie's only entry off while its fetch is under way, and another run's
+    /// start-of-run clear drops the leaving time that started. The fetch then records a copy, so
+    /// the run starts the movie leaving again. A movie still listed gets no leaving time.
+    #[tokio::test]
+    async fn a_fetch_that_lands_after_the_last_entry_left_starts_the_title_leaving() {
+        use crate::trakt_client::test_http::{spawn, Reply};
+        for removed_meanwhile in [true, false] {
+            let store = mem_store();
+            list_movie(&store, 10, EntryOrigin::Ui, 5).await;
+            let changes = removed_meanwhile.then(|| {
+                vec![ListChange::Remove {
+                    user_id: "u1".into(),
+                    media_type: MediaType::Movie,
+                    tmdb_id: 10,
+                    reason: crate::watchlist::LeftReason::Removed,
+                }]
+            });
+            let scraper = Arc::new(super::test_support::ListsChangeDuringSearch {
+                store: store.clone(),
+                changes: std::sync::Mutex::new(changes),
+                clear_leaving: Some((MediaType::Movie, 10)),
+                candidates: vec![super::test_support::any_title_candidate("hc")],
+            });
+            let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+                add_magnet: Some(crate::rd_client::AddMagnetResponse {
+                    id: "tid_hc".into(),
+                    uri: String::new(),
+                }),
+                ..Default::default()
+            });
+            let server = spawn(vec![(
+                "/movie/10?api_key=k",
+                Reply::json(r#"{"title":"Some Title","release_date":"2020-01-01","original_language":"en","spoken_languages":[]}"#),
+            )])
+            .await;
+            let tmdb =
+                Arc::new(TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap());
+            let engine = super::test_support::test_engine(
+                provider.clone(),
+                store.clone(),
+                scraper,
+                None,
+                tmdb.clone(),
+            );
+            let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
+
+            reconcile_wanted(
+                &engine,
+                &provider,
+                &tmdb,
+                &store,
+                &idle,
+                Duration::from_secs(300),
+                ReconcileRun {
+                    now: 1000,
+                    removal_delay_secs: 604_800,
+                    fetch_budget: 60,
+                },
+            )
+            .await;
+
+            assert!(
+                store.get_owned("hc".into()).await.is_some(),
+                "the fetch landed"
+            );
+            let expected = if removed_meanwhile {
+                vec![(MediaType::Movie, 10, 1000)]
+            } else {
+                vec![]
+            };
+            assert_eq!(store.all_leaving().await, expected, "{removed_meanwhile}");
+        }
+    }
+
     /// A blank IMDB id in the title record is no id: with no owned copy, none is stored.
     #[tokio::test]
     async fn stored_imdb_id_ignores_a_blank_title_record_id() {
@@ -10032,6 +10207,10 @@ mod monitor_episodes_tests {
             store.get_owned("hc".into()).await.unwrap().provenance,
             Provenance::watchlist("u2")
         );
+        assert!(
+            store.all_leaving().await.is_empty(),
+            "the fetch lands for a show u2 still lists"
+        );
     }
 
     /// A monitor run starts at most `fetch_budget` searches: shows a user added in the UI come
@@ -10116,6 +10295,181 @@ mod monitor_episodes_tests {
 
         assert_eq!(rig.server.hits("/tv/90/external_ids"), 1);
         assert_eq!(rig.scraper.asked(), vec!["tt0000091".to_string()]);
+    }
+
+    /// An entry made for a re-watch counts only the watch marks from its `counts_from` on: marks
+    /// at 100 against `counts_from` 200 leave the entry on the list, and marks at 300 take it off.
+    #[tokio::test]
+    async fn the_monitor_counts_only_watch_marks_from_the_entrys_counts_from() {
+        use crate::provider::MockProvider;
+        for (watched_at, comes_off) in [(100, false), (300, true)] {
+            let store = Store::in_memory();
+            store
+                .apply_list_changes(
+                    vec![ListChange::Add(crate::watchlist::ListEntry {
+                        user_id: "u1".into(),
+                        media_type: MediaType::Show,
+                        tmdb_id: 7,
+                        added_at: 200,
+                        origin: EntryOrigin::Setup,
+                        keep_forever: false,
+                        counts_from: Some(200),
+                    })],
+                    200,
+                )
+                .await
+                .unwrap();
+            super::test_support::watched(&store, "u1", 7, &[(1, 1), (1, 2)], watched_at).await;
+            show_7_status(&store, Some(ShowStatus::Ended)).await;
+            let rig = MonitorRig::new(
+                &store,
+                Arc::new(MockProvider::default()),
+                show_routes(7, &[1]),
+                vec![],
+            )
+            .await;
+
+            rig.run(&store, NOW, 60).await;
+
+            assert_eq!(
+                store.all_list_entries().await.is_empty(),
+                comes_off,
+                "watched at {watched_at}"
+            );
+            assert_eq!(
+                store.all_left().await.len(),
+                usize::from(comes_off),
+                "watched at {watched_at}"
+            );
+        }
+    }
+
+    /// One monitor run at `now` with a budget of 60, searching through `scraper`.
+    async fn monitor_with(
+        store: &Store,
+        provider: Arc<dyn DebridProvider>,
+        routes: Vec<(String, Reply)>,
+        scraper: Arc<dyn crate::scraper::Scraper>,
+        now: u64,
+    ) {
+        let server = crate::trakt_client::test_http::spawn(
+            routes
+                .iter()
+                .map(|(t, r)| (t.as_str(), r.clone()))
+                .collect(),
+        )
+        .await;
+        let tmdb =
+            Arc::new(TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap());
+        let engine = super::test_support::test_engine(
+            provider.clone(),
+            store.clone(),
+            scraper,
+            None,
+            tmdb.clone(),
+        );
+        monitor_episodes(
+            &engine,
+            &provider,
+            &tmdb,
+            store,
+            &AssumedCoverage::default(),
+            now,
+            60,
+        )
+        .await;
+    }
+
+    /// The monitor decides who has finished a show from the lists as it read them when the run
+    /// began. An entry the user marks "keep forever" later in the run stays on the list: here the
+    /// mark lands during the search for show 81, before the monitor reaches show 7.
+    #[tokio::test]
+    async fn an_entry_kept_forever_during_the_run_is_not_taken_off() {
+        use crate::provider::MockProvider;
+        let store = Store::in_memory();
+        // Show 81 is taken first (added in the UI), and u1 has watched none of it.
+        super::test_support::list(&store, "u1", MediaType::Show, 81, EntryOrigin::Ui, 5).await;
+        store
+            .put_title(
+                MediaType::Show,
+                81,
+                super::test_support::title_with_imdb("tt0000081"),
+            )
+            .await
+            .unwrap();
+        // u1 has finished show 7.
+        super::test_support::list(&store, "u1", MediaType::Show, 7, EntryOrigin::Setup, 10).await;
+        super::test_support::watched(&store, "u1", 7, &[(1, 1), (1, 2)], 100).await;
+        show_7_status(&store, Some(ShowStatus::Ended)).await;
+        let scraper = Arc::new(super::test_support::ListsChangeDuringSearch {
+            store: store.clone(),
+            changes: std::sync::Mutex::new(Some(vec![ListChange::SetKeep {
+                user_id: "u1".into(),
+                media_type: MediaType::Show,
+                tmdb_id: 7,
+                keep: true,
+            }])),
+            clear_leaving: None,
+            candidates: vec![],
+        });
+        let mut routes = show_routes(81, &[1]);
+        routes.extend(show_routes(7, &[1]));
+
+        monitor_with(
+            &store,
+            Arc::new(MockProvider::default()),
+            routes,
+            scraper,
+            NOW,
+        )
+        .await;
+
+        let kept: Vec<(u64, bool)> = store
+            .all_list_entries()
+            .await
+            .into_iter()
+            .map(|e| (e.tmdb_id, e.keep_forever))
+            .collect();
+        assert!(kept.contains(&(7, true)), "{kept:?}");
+        assert!(store.all_left().await.is_empty());
+        assert!(store.all_leaving().await.is_empty());
+    }
+
+    /// A user takes a show's only entry off while one of its episodes is being fetched, and another
+    /// run's start-of-run clear drops the leaving time that started. The fetch then records a copy,
+    /// so the monitor starts the show leaving again.
+    #[tokio::test]
+    async fn an_episode_fetch_that_lands_after_the_last_entry_left_starts_the_show_leaving() {
+        use crate::provider::MockProvider;
+        let store = Store::in_memory();
+        super::test_support::list(&store, "u1", MediaType::Show, 7, EntryOrigin::Setup, 10).await;
+        show_7_status(&store, Some(ShowStatus::Returning)).await;
+        let scraper = Arc::new(super::test_support::ListsChangeDuringSearch {
+            store: store.clone(),
+            changes: std::sync::Mutex::new(Some(vec![ListChange::Remove {
+                user_id: "u1".into(),
+                media_type: MediaType::Show,
+                tmdb_id: 7,
+                reason: LeftReason::Removed,
+            }])),
+            clear_leaving: Some((MediaType::Show, 7)),
+            candidates: vec![super::test_support::any_title_candidate("hc")],
+        });
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            add_magnet: Some(crate::rd_client::AddMagnetResponse {
+                id: "tid_hc".into(),
+                uri: String::new(),
+            }),
+            ..Default::default()
+        });
+
+        monitor_with(&store, provider, show_routes(7, &[1]), scraper, NOW).await;
+
+        assert!(
+            store.get_owned("hc".into()).await.is_some(),
+            "the fetch landed"
+        );
+        assert_eq!(store.all_leaving().await, vec![(MediaType::Show, 7, NOW)]);
     }
 }
 
