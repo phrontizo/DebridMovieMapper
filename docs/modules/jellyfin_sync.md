@@ -1,0 +1,27 @@
+# `jellyfin_sync.rs`
+
+Copies each linked user's Jellyfin watch state into the store.
+Nothing reads the stored state yet.
+
+`titles_of_item` maps a Jellyfin item to the titles and `(season, episode)` items it stands for.
+It first tries the item's path.
+The path must lie under the mount path as a whole path prefix, so `/media` covers `/media/Movies/...` and not `/mediafiles/Movies/...`, and a trailing slash on the mount does not matter.
+The first folder below the mount is `Movies` (for a movie) or `Shows` (for an episode), and the next folder name must end in exactly ` [tmdbid-N]`, the form `vfs.rs` writes for an identified title.
+A name with text after the bracket, a non-digit in the id or no title before the suffix does not match.
+A show's file name goes through `vfs::parse_se_all`, so a double episode yields two items.
+When the path gives no mapping, the item falls back to Jellyfin's TMDB id (a movie's own, a series' for an episode) with its season and episode.
+An item with neither is left out.
+
+`updates_for` builds one `WatchUpdate` per mapped item.
+An item that is neither played nor started is left out when the store holds no state for it, because applying it would change nothing.
+When the store does hold state for it, the update is kept, which is how marking an item unplayed in Jellyfin clears it.
+An item with no `last_played_at` that is played or has a resume position keeps the stored time when its played mark and position are unchanged, and takes the time of the pass otherwise.
+
+`sync_user` reads the user's items first, then the stored state of the titles they map to, then calls `Store::merge_watch` once.
+If the read fails it returns the error and writes nothing.
+A title Jellyfin no longer reports keeps its stored state.
+
+`sync_all` takes the store and the client, and syncs every user with a `jellyfin_user_id`.
+A user whose read fails counts as failed and none of their state changes.
+It returns a `SyncOutcome` of `synced` and `failed` counts.
+Log lines name a user by id and give counts, never a title, a path or an item name.

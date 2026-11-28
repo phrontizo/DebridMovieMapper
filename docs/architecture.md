@@ -31,6 +31,10 @@ The Trakt/episode/upgrade jobs are each driven by the `scheduler::periodic` prim
   Spawned **only** when Trakt is configured.
 - **Episode monitor** = `monitor_episodes` (every `TRAKT_EPISODE_CHECK_INTERVAL_SECS`).
   Spawned only when Trakt is configured.
+- **Jellyfin watch sync** = `jellyfin_sync::sync_all` (every `JELLYFIN_SYNC_INTERVAL_SECS`).
+  Spawned only when a Jellyfin client is configured.
+  It stores each linked user's watch state.
+  Implemented in `jellyfin_sync.rs`.
 - **Upgrade job** = `run_upgrade_once` (every `UPGRADE_INTERVAL_SECS`, default 86400s/daily, the first pass once the `UPGRADE_IDLE_SECS` start-up grace is over; gated on `UPGRADE_INTERVAL_SECS > 0`): re-scores every eligible owned title (not a `Manual` one, nor one whose representative record is still `Pending`; a title with no owned copy left in the provider listing is skipped with its cursor stamped and takes no budget slot, and a title with a copy being read is skipped for that pass with its cursor unchanged; see `docs/modules/upgrade.md`) (copies of unknown or unchecked quality first; `UPGRADE_BUDGET_PER_TICK` caps it) — including **unknown-quality** copies (no recorded quality, or an untagged resolution/source tier), which rank lowest and are replaced by any known-quality cached within-ceiling release that passes the probe, at or above the copy's resolution when that is tagged (a known resolution stays a floor) — stages meaningfully-better CACHED releases (trying ranked candidates in order until one is usable — in-tick fall-through, like the pack/consolidation paths), and performs a swap of the `selection` (held back while a player reads a copy it changes) + prune of the superseded torrents (for a movie, every within-ceiling owned copy of the film, `upgrade::supersede_hashes`, and an over-ceiling one too only with `ALLOW_RESOLUTION_DOWNGRADE` on; for shows: per singleton episode, and per episode served from a within-ceiling multi-episode pack); also consolidates scattered per-episode torrents into full-season cached packs (no quality regression).
   Disable by setting `UPGRADE_INTERVAL_SECS=0`.
   Implemented in `upgrade.rs`.

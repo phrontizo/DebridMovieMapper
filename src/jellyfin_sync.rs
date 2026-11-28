@@ -1,0 +1,558 @@
+//! Keeps each linked user's Jellyfin watch state in the store.
+//!
+//! Each item Jellyfin reports is mapped to a title, by the library path the VFS writes or else by
+//! Jellyfin's own TMDB id, and written for that user with [`Store::merge_watch`].
+//! A title Jellyfin stops reporting keeps its stored state.
+
+use crate::error::AppError;
+use crate::jellyfin_client::{JellyfinClient, JellyfinItem, JellyfinKind};
+use crate::store::Store;
+use crate::users::UserRecord;
+use crate::vfs::{parse_se_all, MediaType};
+use crate::watch_state::{ItemWatch, TitleWatch, WatchUpdate, MOVIE_ITEM};
+use std::collections::{HashMap, HashSet};
+use tracing::{debug, warn};
+
+/// A title and the `(season, episode)` of the item within it.
+type MappedItem = (MediaType, u64, (u32, u32));
+
+/// The id in a folder name of the form the VFS writes for an identified title, `Title [tmdbid-N]`.
+/// Anything after the closing bracket, a non-digit in the id or a missing title does not match.
+fn folder_tmdb_id(folder: &str) -> Option<u64> {
+    let inner = folder.strip_suffix(']')?;
+    let (title, id) = inner.rsplit_once(" [tmdbid-")?;
+    if title.is_empty() || id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    id.parse().ok()
+}
+
+/// The titles and items a Jellyfin item stands for. A double episode yields two entries. Empty when it cannot be mapped.
+pub(crate) fn titles_of_item(item: &JellyfinItem, mount_path: &str) -> Vec<MappedItem> {
+    if let Some(mapped) = item
+        .path
+        .as_deref()
+        .and_then(|p| titles_by_path(item.kind, p, mount_path))
+    {
+        return mapped;
+    }
+    let Some(tmdb_id) = item.tmdb_id else {
+        return Vec::new();
+    };
+    match item.kind {
+        JellyfinKind::Movie => vec![(MediaType::Movie, tmdb_id, MOVIE_ITEM)],
+        JellyfinKind::Episode => match (item.season, item.episode) {
+            (Some(s), Some(e)) => vec![(MediaType::Show, tmdb_id, (s, e))],
+            _ => Vec::new(),
+        },
+    }
+}
+
+/// The mapping by library path, or `None` when the path does not give one.
+fn titles_by_path(kind: JellyfinKind, path: &str, mount_path: &str) -> Option<Vec<MappedItem>> {
+    let below = path
+        .strip_prefix(mount_path.trim_end_matches('/'))?
+        .strip_prefix('/')?;
+    let mut segments = below.split('/');
+    let section = segments.next()?;
+    let tmdb_id = folder_tmdb_id(segments.next()?)?;
+    match (section, kind) {
+        ("Movies", JellyfinKind::Movie) => Some(vec![(MediaType::Movie, tmdb_id, MOVIE_ITEM)]),
+        ("Shows", JellyfinKind::Episode) => {
+            let file = below.rsplit('/').next()?;
+            let codes = parse_se_all(file);
+            (!codes.is_empty()).then(|| {
+                codes
+                    .into_iter()
+                    .map(|se| (MediaType::Show, tmdb_id, se))
+                    .collect()
+            })
+        }
+        _ => None,
+    }
+}
+
+/// One update per mapped item. `previous` is the user's stored state, used to time an undated change.
+pub(crate) fn updates_for(
+    items: &[JellyfinItem],
+    mount_path: &str,
+    previous: &HashMap<(MediaType, u64), TitleWatch>,
+    now: u64,
+) -> Vec<WatchUpdate> {
+    let mut updates = Vec::new();
+    for item in items {
+        let active = item.played || item.position_secs > 0;
+        for (media_type, tmdb_id, (season, episode)) in titles_of_item(item, mount_path) {
+            let stored = previous.get(&(media_type.clone(), tmdb_id)).and_then(|w| {
+                w.items
+                    .iter()
+                    .find(|i| i.season == season && i.episode == episode)
+            });
+            if !active && stored.is_none() {
+                continue;
+            }
+            let last_played_at = match item.last_played_at {
+                Some(at) => Some(at),
+                None if active => stored
+                    .filter(|s| s.played == item.played && s.position_secs == item.position_secs)
+                    .and_then(|s| s.last_played_at)
+                    .or(Some(now)),
+                None => None,
+            };
+            updates.push(WatchUpdate {
+                media_type,
+                tmdb_id,
+                item: ItemWatch {
+                    season,
+                    episode,
+                    played: item.played,
+                    position_secs: item.position_secs,
+                    last_played_at,
+                },
+            });
+        }
+    }
+    updates
+}
+
+/// Write one user's Jellyfin watch state to the store, returning how many items were updated.
+/// A failed read returns its error and writes nothing.
+pub async fn sync_user(
+    store: &Store,
+    jellyfin: &JellyfinClient,
+    user: &UserRecord,
+    now: u64,
+) -> Result<usize, AppError> {
+    let Some(jellyfin_user_id) = user.jellyfin_user_id.as_deref() else {
+        return Ok(0);
+    };
+    let items = jellyfin.user_items(jellyfin_user_id).await?;
+    let mount = jellyfin.mount_path();
+    let titles: HashSet<(MediaType, u64)> = items
+        .iter()
+        .flat_map(|i| titles_of_item(i, mount))
+        .map(|(mt, id, _)| (mt, id))
+        .collect();
+    let mut previous = HashMap::new();
+    for (media_type, tmdb_id) in titles {
+        if let Some(w) = store
+            .get_watch(user.id.clone(), media_type.clone(), tmdb_id)
+            .await
+        {
+            previous.insert((media_type, tmdb_id), w);
+        }
+    }
+    let updates = updates_for(&items, mount, &previous, now);
+    let count = updates.len();
+    if count > 0 {
+        store.merge_watch(user.id.clone(), updates).await?;
+    }
+    Ok(count)
+}
+
+/// How many linked users a pass synced and how many it could not read.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SyncOutcome {
+    pub synced: usize,
+    pub failed: usize,
+}
+
+/// Sync every user linked to a Jellyfin user. A user whose read fails counts as failed and keeps their stored state.
+pub async fn sync_all(store: &Store, jellyfin: &JellyfinClient, now: u64) -> SyncOutcome {
+    let mut outcome = SyncOutcome::default();
+    for user in store
+        .all_users()
+        .await
+        .into_iter()
+        .filter(|u| u.jellyfin_user_id.is_some())
+    {
+        match sync_user(store, jellyfin, &user, now).await {
+            Ok(n) => {
+                debug!(
+                    "Jellyfin watch state synced for user {}: {n} items",
+                    user.id
+                );
+                outcome.synced += 1;
+            }
+            Err(e) => {
+                warn!("Jellyfin watch state not synced for user {}: {e}", user.id);
+                outcome.failed += 1;
+            }
+        }
+    }
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jellyfin_client::{JellyfinClient, JellyfinItem, JellyfinKind};
+    use crate::store::Store;
+    use crate::test_loopback::{serve_fn, Loopback, Reply};
+    use crate::users::{Role, UserRecord};
+    use crate::vfs::MediaType;
+    use crate::watch_state::{ItemWatch, TitleWatch, MOVIE_ITEM};
+    use std::collections::HashMap;
+
+    fn item(
+        kind: JellyfinKind,
+        path: Option<&str>,
+        tmdb_id: Option<u64>,
+        season: Option<u32>,
+        episode: Option<u32>,
+    ) -> JellyfinItem {
+        JellyfinItem {
+            id: "item".to_string(),
+            kind,
+            path: path.map(str::to_string),
+            tmdb_id,
+            season,
+            episode,
+            played: false,
+            position_secs: 0,
+            last_played_at: None,
+        }
+    }
+
+    fn played_item_without_date(media_type: MediaType, tmdb_id: u64) -> JellyfinItem {
+        let kind = match media_type {
+            MediaType::Movie => JellyfinKind::Movie,
+            MediaType::Show => JellyfinKind::Episode,
+        };
+        let mut i = item(kind, None, Some(tmdb_id), Some(1), Some(1));
+        i.played = true;
+        i
+    }
+
+    fn user(id: &str, jellyfin: Option<&str>) -> UserRecord {
+        UserRecord {
+            id: id.to_string(),
+            name: id.to_string(),
+            role: Role::User,
+            password_hash: None,
+            jellyfin_user_id: jellyfin.map(str::to_string),
+            jellyfin_username: None,
+            created_at: 0,
+            tracking_since: None,
+        }
+    }
+
+    fn played_movie(tmdb_id: u64) -> WatchUpdate {
+        WatchUpdate {
+            media_type: MediaType::Movie,
+            tmdb_id,
+            item: ItemWatch {
+                season: 0,
+                episode: 0,
+                played: true,
+                position_secs: 0,
+                last_played_at: Some(500),
+            },
+        }
+    }
+
+    /// A fake Jellyfin whose movie pages hold `items` (JSON objects) and whose second page
+    /// answers 500 when `fail_second_page` is set. Its series listing is empty.
+    async fn jellyfin_with(items: Vec<serde_json::Value>, fail_second_page: bool) -> Loopback {
+        serve_fn(move |req| {
+            let target = req.split(' ').nth(1).unwrap_or_default();
+            let query = target.split_once('?').map_or("", |(_, q)| q);
+            if query.contains("includeItemTypes=Series") {
+                return Reply::json(200, r#"{"Items":[],"TotalRecordCount":0}"#);
+            }
+            if !query.contains("startIndex=0") {
+                return Reply::json(500, "");
+            }
+            // One more record than the page holds makes the client ask for a second page.
+            let total = items.len() + usize::from(fail_second_page);
+            let body = serde_json::json!({"Items": items, "TotalRecordCount": total});
+            Reply::json(200, body.to_string())
+        })
+        .await
+    }
+
+    fn client(server: &Loopback) -> JellyfinClient {
+        JellyfinClient::new(
+            server.base.clone(),
+            "test-key".to_string(),
+            "/mnt/media".to_string(),
+        )
+        .unwrap()
+    }
+
+    fn movie_json(tmdb: u64, played: bool, ticks: u64) -> serde_json::Value {
+        serde_json::json!({
+            "Id": "m1", "Type": "Movie",
+            "ProviderIds": {"Tmdb": tmdb.to_string()},
+            "UserData": {"PlaybackPositionTicks": ticks, "Played": played}
+        })
+    }
+
+    #[test]
+    fn an_item_under_the_mount_maps_by_its_folder_and_file_name() {
+        let ep = item(JellyfinKind::Episode, Some("/mnt/media/Shows/Game of Thrones [tmdbid-1399]/Season 01/Game of Thrones (2011) - S01E01-E02.mkv"), None, None, None);
+        assert_eq!(
+            titles_of_item(&ep, "/mnt/media"),
+            vec![
+                (MediaType::Show, 1399, (1, 1)),
+                (MediaType::Show, 1399, (1, 2))
+            ]
+        );
+        let film = item(
+            JellyfinKind::Movie,
+            Some("/mnt/media/Movies/Sintel [tmdbid-45745]/Sintel.mkv"),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            titles_of_item(&film, "/mnt/media"),
+            vec![(MediaType::Movie, 45745, MOVIE_ITEM)]
+        );
+    }
+
+    #[test]
+    fn an_item_outside_the_mount_maps_by_its_provider_id() {
+        let film = item(
+            JellyfinKind::Movie,
+            Some("/data/films/Sintel.mkv"),
+            Some(45745),
+            None,
+            None,
+        );
+        assert_eq!(
+            titles_of_item(&film, "/mnt/media"),
+            vec![(MediaType::Movie, 45745, MOVIE_ITEM)]
+        );
+        let ep = item(
+            JellyfinKind::Episode,
+            Some("/data/tv/x.mkv"),
+            Some(1399),
+            Some(1),
+            Some(2),
+        );
+        assert_eq!(
+            titles_of_item(&ep, "/mnt/media"),
+            vec![(MediaType::Show, 1399, (1, 2))]
+        );
+        let unknown = item(
+            JellyfinKind::Movie,
+            Some("/data/films/x.mkv"),
+            None,
+            None,
+            None,
+        );
+        assert!(titles_of_item(&unknown, "/mnt/media").is_empty());
+    }
+
+    #[test]
+    fn the_mount_is_compared_as_a_whole_path_prefix() {
+        let path = "/media/Movies/Sintel [tmdbid-45745]/Sintel.mkv";
+        let under = item(JellyfinKind::Movie, Some(path), None, None, None);
+        assert_eq!(titles_of_item(&under, "/media").len(), 1);
+        assert_eq!(
+            titles_of_item(&under, "/media/").len(),
+            1,
+            "a trailing slash does not matter"
+        );
+        let sibling = item(
+            JellyfinKind::Movie,
+            Some("/mediafiles/Movies/Sintel [tmdbid-45745]/Sintel.mkv"),
+            None,
+            None,
+            None,
+        );
+        assert!(titles_of_item(&sibling, "/media").is_empty());
+    }
+
+    #[test]
+    fn a_folder_that_only_looks_like_the_identified_form_does_not_map_by_path() {
+        for folder in [
+            "Sintel [tmdbid-45745] extra",
+            "Sintel [tmdbid-45745x]",
+            "Sintel [tmdbid-]",
+            "Sintel [tmdbid-12-34]",
+            "Sintel [tmdbid-45745](1)",
+            "[tmdbid-45745] Sintel",
+            "Sintel[tmdbid-45745]",
+            "Sintel [tmdbid-45745] (1)",
+        ] {
+            let path = format!("/mnt/media/Movies/{folder}/Sintel.mkv");
+            let by_path_only = item(JellyfinKind::Movie, Some(&path), None, None, None);
+            assert!(
+                titles_of_item(&by_path_only, "/mnt/media").is_empty(),
+                "{folder}"
+            );
+            let with_id = item(JellyfinKind::Movie, Some(&path), Some(7), None, None);
+            assert_eq!(
+                titles_of_item(&with_id, "/mnt/media"),
+                vec![(MediaType::Movie, 7, MOVIE_ITEM)],
+                "{folder} falls back to the provider id"
+            );
+        }
+    }
+
+    // Review Focus 1
+    #[test]
+    fn a_played_item_with_no_date_is_timed_when_first_seen_and_keeps_that_time() {
+        let played = played_item_without_date(MediaType::Movie, 45745);
+        let first = updates_for(
+            std::slice::from_ref(&played),
+            "/mnt/media",
+            &HashMap::new(),
+            1000,
+        );
+        assert_eq!(first[0].item.last_played_at, Some(1000));
+        let mut stored = HashMap::new();
+        stored.insert(
+            (MediaType::Movie, 45745),
+            TitleWatch {
+                items: vec![first[0].item.clone()],
+            },
+        );
+        let second = updates_for(std::slice::from_ref(&played), "/mnt/media", &stored, 2000);
+        assert_eq!(
+            second[0].item.last_played_at,
+            Some(1000),
+            "an unchanged item keeps its first time"
+        );
+        let mut started = played;
+        started.played = false;
+        started.position_secs = 90;
+        let third = updates_for(&[started], "/mnt/media", &stored, 3000);
+        assert_eq!(
+            third[0].item.last_played_at,
+            Some(3000),
+            "a changed item is timed afresh"
+        );
+    }
+
+    #[test]
+    fn an_item_neither_played_nor_started_is_left_out_unless_the_store_holds_state_for_it() {
+        let idle = item(JellyfinKind::Movie, None, Some(45745), None, None);
+        assert!(updates_for(
+            std::slice::from_ref(&idle),
+            "/mnt/media",
+            &HashMap::new(),
+            1000
+        )
+        .is_empty());
+        let mut stored = HashMap::new();
+        stored.insert(
+            (MediaType::Movie, 45745),
+            TitleWatch {
+                items: vec![played_movie(45745).item],
+            },
+        );
+        let updates = updates_for(&[idle], "/mnt/media", &stored, 1000);
+        assert_eq!(updates.len(), 1);
+        assert!(!updates[0].item.played && updates[0].item.position_secs == 0);
+    }
+
+    // Review Focus 2
+    #[tokio::test]
+    async fn state_for_a_title_jellyfin_no_longer_reports_is_kept() {
+        let store = Store::in_memory();
+        let show = WatchUpdate {
+            media_type: MediaType::Show,
+            tmdb_id: 1399,
+            item: ItemWatch {
+                season: 1,
+                episode: 1,
+                played: true,
+                position_secs: 0,
+                last_played_at: Some(500),
+            },
+        };
+        store.merge_watch("u1".into(), vec![show]).await.unwrap();
+        let server = jellyfin_with(vec![movie_json(45745, false, 0)], false).await;
+        sync_user(&store, &client(&server), &user("u1", Some("jf1")), 2000)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_watch("u1".into(), MediaType::Show, 1399)
+                .await
+                .unwrap()
+                .watched(None),
+            vec![(1, 1)]
+        );
+    }
+
+    #[tokio::test]
+    async fn marking_an_item_unplayed_in_jellyfin_clears_it() {
+        let store = Store::in_memory();
+        store
+            .merge_watch("u1".into(), vec![played_movie(45745)])
+            .await
+            .unwrap();
+        let server = jellyfin_with(vec![movie_json(45745, false, 0)], false).await;
+        sync_user(&store, &client(&server), &user("u1", Some("jf1")), 2000)
+            .await
+            .unwrap();
+        assert!(store
+            .get_watch("u1".into(), MediaType::Movie, 45745)
+            .await
+            .is_none_or(|w| w.items.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn a_played_movie_is_written_for_the_user_and_counted() {
+        let store = Store::in_memory();
+        let server = jellyfin_with(vec![movie_json(45745, true, 0)], false).await;
+        let n = sync_user(&store, &client(&server), &user("u1", Some("jf1")), 2000)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        let w = store
+            .get_watch("u1".into(), MediaType::Movie, 45745)
+            .await
+            .unwrap();
+        assert_eq!(w.watched(None), vec![MOVIE_ITEM]);
+        assert_eq!(w.items[0].last_played_at, Some(2000));
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_changes_nothing_and_is_counted() {
+        let store = Store::in_memory();
+        store
+            .merge_watch("u1".into(), vec![played_movie(45745)])
+            .await
+            .unwrap();
+        let before = store.all_watch().await;
+        let server = jellyfin_with(vec![movie_json(45745, false, 0)], true).await;
+        store.put_user(user("u1", Some("jf1"))).await.unwrap();
+        store.put_user(user("u2", None)).await.unwrap();
+        assert_eq!(
+            sync_all(&store, &client(&server), 2000).await,
+            SyncOutcome {
+                synced: 0,
+                failed: 1
+            }
+        );
+        assert_eq!(store.all_watch().await, before);
+    }
+
+    #[tokio::test]
+    async fn only_linked_users_are_synced() {
+        let store = Store::in_memory();
+        let server = jellyfin_with(vec![movie_json(45745, true, 0)], false).await;
+        store.put_user(user("u1", Some("jf1"))).await.unwrap();
+        store.put_user(user("u2", None)).await.unwrap();
+        assert_eq!(
+            sync_all(&store, &client(&server), 2000).await,
+            SyncOutcome {
+                synced: 1,
+                failed: 0
+            }
+        );
+        assert!(store
+            .get_watch("u2".into(), MediaType::Movie, 45745)
+            .await
+            .is_none());
+        assert!(store
+            .get_watch("u1".into(), MediaType::Movie, 45745)
+            .await
+            .is_some());
+    }
+}

@@ -14,11 +14,15 @@
 //!   `UPGRADE_INTERVAL_SECS`; the first pass waits out the read-activity start-up grace
 //!   ([`upgrade_first_run_delay`]), during which it could do nothing.
 //!
+//! - **Jellyfin watch sync task** = `jellyfin_sync::sync_all`. Spawned ONLY when a Jellyfin client is
+//!   configured. Cadence: `JELLYFIN_SYNC_INTERVAL_SECS`.
+//!
 //! The Trakt cycle + monitor tasks are spawned ONLY when `trakt_jobs_enabled(&app)` — i.e. both a
 //! Trakt client and `config.trakt` are present; otherwise those two tasks are not spawned, while the
 //! scan task and (unless `UPGRADE_INTERVAL_SECS=0`) the upgrade task still run.
 
 use crate::app_state::AppState;
+use crate::jellyfin_sync::sync_all;
 use crate::tasks::{monitor_episodes, reconcile_wanted, run_scan_loop, sync_trakt};
 use crate::upgrade::run_upgrade_once;
 use std::time::Duration;
@@ -269,6 +273,34 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
         }
     } else {
         info!("Trakt sync disabled (no Trakt client configured)");
+    }
+
+    if app.jellyfin_client.is_some() {
+        let secs = app.config.watchlist.jellyfin_sync_interval_secs;
+        info!("Jellyfin watch sync enabled: every {}s", secs);
+        let jellyfin_app = app.clone();
+        handles.push(tokio::spawn(periodic(
+            Duration::from_secs(secs),
+            shutdown.clone(),
+            move || {
+                let app = jellyfin_app.clone();
+                async move {
+                    let Some(jellyfin) = app.jellyfin_client.as_ref() else {
+                        return;
+                    };
+                    let outcome = sync_all(&app.store, jellyfin, crate::now_unix_secs()).await;
+                    if outcome.failed > 0 {
+                        tracing::warn!(
+                            "Jellyfin watch sync: {} users synced, {} failed",
+                            outcome.synced,
+                            outcome.failed
+                        );
+                    } else {
+                        tracing::debug!("Jellyfin watch sync: {} users synced", outcome.synced);
+                    }
+                }
+            },
+        )));
     }
 
     if app.config.upgrade.enabled() {
