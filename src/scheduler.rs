@@ -283,6 +283,7 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
                     ReconcileRun {
                         now: crate::now_unix_secs(),
                         removal_delay_secs: app.config.watchlist.removal_delay_secs,
+                        fetch_budget: app.config.watchlist.fetch_budget_per_run,
                     },
                 )
                 .await;
@@ -308,6 +309,8 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
                     &app.tmdb_client,
                     &app.store,
                     &assumed,
+                    crate::now_unix_secs(),
+                    app.config.watchlist.fetch_budget_per_run,
                 )
                 .await;
             }

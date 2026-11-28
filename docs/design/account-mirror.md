@@ -17,5 +17,5 @@ A real guard needs a stored identification confidence or a per-title override; r
 The watchlist lifecycle removes a copy the user added like any other copy of its title.
 Once the title has been on no list for `REMOVAL_DELAY_SECS`, the reconcile job removes every copy of it, mirror and engine alike (`tasks::plan_reconcile_ops`, through the idle-gated `execute_remove`).
 A title on any list is never removed by the lifecycle, however much of it anyone has watched.
-A title with a multi-film copy is exempt as a whole, single-film copies included, and so is a title while a listed copy of it has no persisted identification, since that copy might hold several films.
+A title with a multi-film copy is exempt as a whole, single-film copies included, and so is a title while a copy of it present in the provider listing has no persisted identification, since that copy might hold several films.
 A mirror copy can also be removed by the duplicate-dedup pass, where it competes on quality like any engine copy, by the upgrade engine superseding it with a better release, and by `observe`'s dead-status reap (`fail_and_reacquire`, Real-Debrid statuses only, not idle-gated since the torrent can't be streamed; a movie is replaced, a mirror show record is not).

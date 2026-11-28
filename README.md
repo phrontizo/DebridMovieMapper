@@ -68,7 +68,7 @@ JELLYFIN_RCLONE_MOUNT_PATH=/media
 # WATCHLIST_SYNC_INTERVAL_SECS=900   # watchlist sync cadence (default: 900, minimum: 60)
 # EPISODE_CHECK_INTERVAL_SECS=3600   # episode check cadence (default: 3600, minimum: 300)
 # REMOVAL_DELAY_SECS=604800          # delay before an unwanted title is removed (default: 7 days; 0 = at once)
-# FETCH_BUDGET_PER_RUN=60            # most titles fetched per sync run (default: 60, minimum: 1)
+# FETCH_BUDGET_PER_RUN=60            # most searches per watchlist or episode run (default: 60, minimum: 1)
 # JELLYFIN_SYNC_INTERVAL_SECS=300    # Jellyfin sync cadence (default: 300, minimum: 60)
 # UI_ALLOWED_HOSTS=                  # extra host names the web UI answers for, e.g. a reverse proxy's name
 
@@ -135,7 +135,7 @@ A debrid provider token is required: set **exactly one** of `RD_API_TOKEN` or `T
 | `WATCHLIST_SYNC_INTERVAL_SECS` | No     | `900`          | How often (seconds) each user's watchlist is synced (minimum: 60). |
 | `EPISODE_CHECK_INTERVAL_SECS` | No      | `3600`         | How often (seconds) the episode check runs (minimum: 300). |
 | `REMOVAL_DELAY_SECS`         | No       | `604800`       | How long (seconds) a title stays in the library after nobody wants it. `0` removes it at once. |
-| `FETCH_BUDGET_PER_RUN`       | No       | `60`           | The most titles one sync run fetches (minimum: 1). |
+| `FETCH_BUDGET_PER_RUN`       | No       | `60`           | The most searches (one per movie or episode) that one watchlist sync or episode check starts (minimum: 1). Titles added in the web UI go first; the rest wait for a later run. |
 | `JELLYFIN_SYNC_INTERVAL_SECS` | No      | `300`          | How often (seconds) the Jellyfin sync runs (minimum: 60). |
 | `UI_ALLOWED_HOSTS`           | No       | unset          | Comma-separated extra host names the web UI answers for, e.g. a reverse proxy's name. A port is ignored. |
 | `UPGRADE_IDLE_SECS`          | No       | `300`          | Seconds without a proxy read before a copy may be swapped, pruned or removed (minimum: 30). Prevents swapping or deleting a file that is being streamed. The upgrade engine waits only for the copies a swap changes, so a film or show being watched is skipped for that pass while the rest of the library is still upgraded; duplicate-dedup removals and Trakt lifecycle removals wait until nothing in the library has been read for this long. Read activity is tracked in memory only, so for the **first `UPGRADE_IDLE_SECS` after the service starts** the library counts as **not idle** (a start-up grace): none of the idle-gated swaps, prunes or removals happen on the first ticks after a restart, giving a player that was streaming time to reconnect. Some deletions wait neither for the grace nor for idle: a torrent the provider reports dead, an acquisition that fails its checks or never resolves (a downloaded one is already in the library while it is being checked, so it can be playing when it is rejected), and an upgrade or acquisition candidate that a previous run added but never recorded (cut off by a restart). The first upgrade pass after a start therefore waits until the grace is over (it then runs every `UPGRADE_INTERVAL_SECS` as usual), so restarting the service never postpones upgrades by a whole interval. |

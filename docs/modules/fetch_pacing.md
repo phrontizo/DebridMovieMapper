@@ -16,3 +16,4 @@ A budget of 0 admits nothing.
 Any other outcome, including `TemporarilyUnavailable` and `ProviderBusy`, and a search that did not run, change nothing.
 `settle` keeps the pacer's copy of the misses in step with the store, so a slot that missed is refused if the same run asks again.
 A failed store write is logged at warn with the slot and does not stop the job.
+`tasks::reconcile_wanted` and `tasks::monitor_episodes` each load one pacer per run (see `tasks.md`).

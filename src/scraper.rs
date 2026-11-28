@@ -357,10 +357,32 @@ impl Scraper for TorrentioScraper {
     }
 }
 
-/// Test-only scraper returning canned candidates.
+/// Test-only scraper returning canned candidates, and recording what it was asked.
 #[cfg(test)]
+#[derive(Default)]
 pub struct MockScraper {
     pub candidates: Vec<RawCandidate>,
+    /// The IMDB id of each `find` call, in call order. Build with `..Default::default()`.
+    pub calls: std::sync::Mutex<Vec<String>>,
+}
+
+#[cfg(test)]
+impl MockScraper {
+    fn log(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The IMDB ids `find` was asked for, in order.
+    pub fn asked(&self) -> Vec<String> {
+        self.log().clone()
+    }
+
+    /// How many times `find` was called.
+    pub fn call_count(&self) -> usize {
+        self.log().len()
+    }
 }
 
 #[cfg(test)]
@@ -368,11 +390,12 @@ pub struct MockScraper {
 impl Scraper for MockScraper {
     async fn find(
         &self,
-        _imdb_id: &str,
+        imdb_id: &str,
         _kind: MediaKind,
         _season: Option<u32>,
         _episode: Option<u32>,
     ) -> Result<Vec<RawCandidate>, AppError> {
+        self.log().push(imdb_id.to_string());
         Ok(self.candidates.clone())
     }
 }
@@ -702,8 +725,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mock_scraper_returns_canned() {
-        let mock = MockScraper {
+    async fn mock_scraper_returns_canned_and_records_each_imdb_id_asked() {
+        let mock = std::sync::Arc::new(MockScraper {
             candidates: vec![RawCandidate {
                 name: "n".into(),
                 description: "d".into(),
@@ -711,14 +734,22 @@ mod tests {
                 file_idx: None,
                 file_name: None,
             }],
-        };
-        let scraper: std::sync::Arc<dyn Scraper> = std::sync::Arc::new(mock);
+            ..Default::default()
+        });
+        assert_eq!(mock.call_count(), 0);
+        let scraper: std::sync::Arc<dyn Scraper> = mock.clone();
         let got = scraper
             .find("tt1", MediaKind::Movie, None, None)
             .await
             .unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].info_hash, "h");
+        scraper
+            .find("tt2", MediaKind::Series, Some(1), Some(2))
+            .await
+            .unwrap();
+        assert_eq!(mock.asked(), vec!["tt1".to_string(), "tt2".to_string()]);
+        assert_eq!(mock.call_count(), 2);
     }
 
     /// A loopback HTTP server that answers every request with a fixed status + body.

@@ -4495,7 +4495,7 @@ mod tests {
             .unwrap();
 
         let app = app_with(
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(MockProvider::default()),
             store.clone(),
         );
@@ -4567,6 +4567,7 @@ mod tests {
         let app = app_with_validator(
             Arc::new(MockScraper {
                 candidates: vec![remux_candidate()],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -4613,6 +4614,7 @@ mod tests {
         // Scraper offers a cached REMUX (higher tier → meaningful upgrade).
         let scraper = Arc::new(MockScraper {
             candidates: vec![remux_candidate()],
+            ..Default::default()
         });
         // Provider: both torrents listed; the new one resolves cached/downloaded with a video file.
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -4680,7 +4682,7 @@ mod tests {
         let store = mem_store();
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let app = app_with_prober(
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             hnew_staging_provider(deleted.clone(), false),
             store.clone(),
             Arc::new(HangingProber),
@@ -4708,7 +4710,7 @@ mod tests {
         // A staging that runs to completion records the candidate and leaves no intent.
         let store = mem_store();
         let app = app_with(
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             hnew_staging_provider(deleted.clone(), false),
             store.clone(),
         );
@@ -4728,7 +4730,7 @@ mod tests {
             let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
             // An unverifiable `Accept` rejects the candidate: its torrent is deleted.
             let app = app_with_prober(
-                Arc::new(MockScraper { candidates: vec![] }),
+                Arc::new(MockScraper::default()),
                 hnew_staging_provider(deleted.clone(), fail_delete),
                 store.clone(),
                 unverifiable_prober(),
@@ -4753,11 +4755,7 @@ mod tests {
             fail_add_magnet_hashes: ["hnew".to_string()].into_iter().collect(),
             ..Default::default()
         });
-        let app = app_with(
-            Arc::new(MockScraper { candidates: vec![] }),
-            provider,
-            store.clone(),
-        );
+        let app = app_with(Arc::new(MockScraper::default()), provider, store.clone());
         let r = stage_and_verify(
             &app,
             27205,
@@ -5124,6 +5122,7 @@ mod tests {
 
         let scraper = Arc::new(MockScraper {
             candidates: vec![remux_candidate()],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -5220,6 +5219,7 @@ mod tests {
 
         let scraper = Arc::new(MockScraper {
             candidates: vec![remux_candidate()],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -5323,6 +5323,7 @@ mod tests {
 
         let scraper = Arc::new(MockScraper {
             candidates: vec![remux_candidate()],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -5408,6 +5409,7 @@ mod tests {
         put_movie_copy(&store, 27205, "tt1", "hold").await;
         let scraper = Arc::new(MockScraper {
             candidates: vec![remux_candidate()],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -5455,6 +5457,7 @@ mod tests {
         put_movie_copy(&store, 27205, "tt1", "hold").await;
         let scraper = Arc::new(MockScraper {
             candidates: vec![remux_candidate()],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -5544,6 +5547,7 @@ mod tests {
         put_movie_copy(&store, 27205, "tt1", "hold").await;
         let scraper: Arc<dyn Scraper> = Arc::new(MockScraper {
             candidates: vec![remux_candidate()],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let ra = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
@@ -5632,7 +5636,7 @@ mod tests {
             deleted: deleted.clone(),
             ..Default::default()
         });
-        let scraper: Arc<dyn Scraper> = Arc::new(MockScraper { candidates: vec![] });
+        let scraper: Arc<dyn Scraper> = Arc::new(MockScraper::default());
         let app = app_with(scraper, provider, store.clone());
         (store, app, deleted)
     }
@@ -5726,11 +5730,7 @@ mod tests {
                 fail_delete,
                 ..Default::default()
             });
-            let app = app_with(
-                Arc::new(MockScraper { candidates: vec![] }),
-                provider,
-                store.clone(),
-            );
+            let app = app_with(Arc::new(MockScraper::default()), provider, store.clone());
             let superseded = vec!["hy1".to_string(), "hgone".to_string()];
             let adopted = vec![("HY1".to_string(), "tadd".to_string())];
             assert!(prune_behind_staged(&app, "hpack", &superseded, &[], &adopted).await);
@@ -5775,11 +5775,7 @@ mod tests {
                     .unwrap();
             }
             let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
-            let app = app_with(
-                Arc::new(MockScraper { candidates: vec![] }),
-                provider,
-                store,
-            );
+            let app = app_with(Arc::new(MockScraper::default()), provider, store);
             switch.arm_after(1, per_commit);
             if rollback {
                 roll_back_recorded(
@@ -5888,6 +5884,7 @@ mod tests {
 
         let scraper = Arc::new(MockScraper {
             candidates: vec![remux_candidate()],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(RdLifecycleProvider {
@@ -5926,6 +5923,7 @@ mod tests {
         let app = app_with(
             Arc::new(MockScraper {
                 candidates: vec![remux_candidate()],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -5952,6 +5950,7 @@ mod tests {
         // Scraper offers a cached REMUX (a meaningful upgrade that passes scoring + title-validation).
         let scraper = Arc::new(MockScraper {
             candidates: vec![remux_candidate()],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -6078,6 +6077,7 @@ mod tests {
         });
         let scraper = Arc::new(MockScraper {
             candidates: vec![cand],
+            ..Default::default()
         });
         let app = app_with_prober(scraper, provider, store.clone(), prober);
         (app, store, deleted, added)
@@ -6236,6 +6236,7 @@ mod tests {
             .unwrap();
         let scraper = Arc::new(MockScraper {
             candidates: vec![remux_candidate()],
+            ..Default::default()
         });
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
             ..staging_mock(vec![hold_torrent()], remux_info())
@@ -6328,7 +6329,7 @@ mod tests {
 
     fn empty_app(store: Store) -> AppState {
         app_with(
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(MockProvider::default()),
             store,
         )
@@ -6631,6 +6632,7 @@ mod tests {
             .unwrap();
         let scraper = Arc::new(MockScraper {
             candidates: vec![remux_candidate()],
+            ..Default::default()
         });
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
             ..staging_mock(vec![hold_torrent()], remux_info())
@@ -6822,6 +6824,7 @@ mod tests {
         put_movie_copy(&store, 27205, "tt1", "hold").await;
         let scraper = Arc::new(MockScraper {
             candidates: vec![remux_candidate()],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -6914,6 +6917,7 @@ mod tests {
         let provider = remux_staging_provider(vec![old], deleted.clone());
         let scraper = Arc::new(MockScraper {
             candidates: vec![remux_candidate()],
+            ..Default::default()
         });
         let app = app_with(scraper, provider, store.clone());
         app.read_activity.touch("hsomeotherfilm").await;
@@ -6993,7 +6997,7 @@ mod tests {
             .await
             .unwrap();
         let app = app_with(
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(MockProvider {
                 torrents: vec![copy],
                 ..Default::default()
@@ -7033,6 +7037,7 @@ mod tests {
         let provider = remux_staging_provider(vec![engine, mirror_copy], deleted.clone());
         let scraper = Arc::new(MockScraper {
             candidates: vec![remux_candidate()],
+            ..Default::default()
         });
         let app = app_with(scraper, provider, store.clone());
 
@@ -7076,6 +7081,7 @@ mod tests {
         let provider = remux_staging_provider(vec![settled, downloading], deleted.clone());
         let scraper = Arc::new(MockScraper {
             candidates: vec![remux_candidate()],
+            ..Default::default()
         });
         let app = app_with(scraper, provider, store.clone());
         let rec = store.get_owned("hold".into()).await.unwrap();
@@ -7137,6 +7143,7 @@ mod tests {
             let provider = remux_staging_provider(vec![old], deleted.clone());
             let scraper = Arc::new(MockScraper {
                 candidates: vec![remux_candidate()],
+                ..Default::default()
             });
             let app = app_with(scraper, provider, store.clone());
 
@@ -7173,6 +7180,7 @@ mod tests {
         let provider = remux_staging_provider(vec![watched, other], deleted.clone());
         let scraper = Arc::new(MockScraper {
             candidates: vec![remux_candidate()],
+            ..Default::default()
         });
         let app = app_with(scraper, provider, store.clone());
         app.read_activity.touch("hwatched").await;
@@ -7255,6 +7263,7 @@ mod tests {
             .unwrap();
         let scraper = Arc::new(MockScraper {
             candidates: vec![web_1080_candidate()], // same tier+resolution → not a meaningful upgrade
+            ..Default::default()
         });
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
             torrents: vec![hold_torrent()],
@@ -7326,6 +7335,7 @@ mod tests {
 
         let scraper = Arc::new(MockScraper {
             candidates: vec![web_1080_candidate()], // same tier+resolution → no meaningful upgrade
+            ..Default::default()
         });
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
             torrents: vec![
@@ -7416,7 +7426,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let scraper = Arc::new(MockScraper { candidates: vec![] });
+        let scraper = Arc::new(MockScraper::default());
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
             torrents: listing_of(&["h101", "h202", "h303"]),
             ..Default::default()
@@ -7470,7 +7480,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let scraper = Arc::new(MockScraper { candidates: vec![] });
+        let scraper = Arc::new(MockScraper::default());
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
             torrents: listing_of(&["h101", "h202", "h303"]),
             ..Default::default()
@@ -7601,7 +7611,7 @@ mod tests {
             .await
             .unwrap();
         let app = app_with(
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(MockProvider::default()),
             store.clone(),
         );
@@ -7666,7 +7676,7 @@ mod tests {
             .await
             .unwrap();
         let app = app_with(
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(MockProvider::default()),
             store.clone(),
         );
@@ -7737,6 +7747,7 @@ mod tests {
         // Scraper returns only a same-tier same-resolution WEB 1080p candidate — not an upgrade.
         let scraper = Arc::new(MockScraper {
             candidates: vec![web_1080_candidate()],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -7779,6 +7790,7 @@ mod tests {
         };
         let scraper = Arc::new(MockScraper {
             candidates: vec![cand_4k],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -7874,6 +7886,7 @@ mod tests {
         let cand_1080_hash = cand.info_hash.clone();
         let scraper = Arc::new(MockScraper {
             candidates: vec![cand],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -8054,6 +8067,7 @@ mod tests {
         let mut app = app_with(
             Arc::new(MockScraper {
                 candidates: vec![cand],
+                ..Default::default()
             }),
             provider,
             store,
@@ -8250,6 +8264,7 @@ mod tests {
         };
         let scraper = Arc::new(MockScraper {
             candidates: vec![pack.clone(), good.clone()],
+            ..Default::default()
         });
 
         let mut by_id = std::collections::HashMap::new();
@@ -8401,6 +8416,7 @@ mod tests {
         };
         let scraper = Arc::new(MockScraper {
             candidates: vec![pack, good],
+            ..Default::default()
         });
 
         let mut by_id = std::collections::HashMap::new();
@@ -8582,6 +8598,7 @@ mod tests {
         let app = app_with(
             Arc::new(MockScraper {
                 candidates: vec![c1, c2],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -8717,7 +8734,10 @@ mod tests {
             ..staging_mock(vec![hold_torrent()], remux_info())
         });
         let app = app_with(
-            Arc::new(MockScraper { candidates }),
+            Arc::new(MockScraper {
+                candidates,
+                ..Default::default()
+            }),
             provider,
             store.clone(),
         );
@@ -9088,7 +9108,7 @@ mod tests {
     #[tokio::test]
     async fn rank_changes_puts_a_tagged_source_first_for_a_corrective_downgrade() {
         let app = app_with(
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(MockProvider::default()),
             mem_store(),
         );
@@ -9148,7 +9168,7 @@ mod tests {
         // is dropped up front (no wasted add + cached-poll + probe). A candidate with NO file name
         // is kept: its container is unknown until staged, and the probe decides.
         let app = app_with(
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(MockProvider::default()),
             mem_store(),
         );
@@ -9188,7 +9208,7 @@ mod tests {
     #[tokio::test]
     async fn rank_changes_drops_wrong_language_candidates_for_an_unknown_current() {
         let app = app_with(
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(MockProvider::default()),
             mem_store(),
         );
@@ -9429,6 +9449,7 @@ mod tests {
 
         let scraper = Arc::new(MockScraper {
             candidates: vec![season_pack_candidate()],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -9516,6 +9537,7 @@ mod tests {
         seed_two_scattered_episodes(&store).await;
         let scraper = Arc::new(MockScraper {
             candidates: vec![season_pack_candidate()],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         // The staged pack ALSO contains a season-2 file → multi-season, not a single-season pack.
@@ -9610,6 +9632,7 @@ mod tests {
         };
         let scraper = Arc::new(MockScraper {
             candidates: vec![bad, good],
+            ..Default::default()
         });
 
         let mut by_id = std::collections::HashMap::new();
@@ -9748,6 +9771,7 @@ mod tests {
         seed_two_scattered_episodes(&store).await;
         let scraper = Arc::new(MockScraper {
             candidates: vec![season_pack_candidate()],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -9811,6 +9835,7 @@ mod tests {
         seed_two_scattered_episodes(&store).await;
         let scraper = Arc::new(MockScraper {
             candidates: vec![season_pack_candidate()],
+            ..Default::default()
         });
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
             torrents: show_listing(),
@@ -9858,6 +9883,7 @@ mod tests {
         seed_two_scattered_episodes(&store).await;
         let scraper = Arc::new(MockScraper {
             candidates: vec![season_pack_candidate()],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -9931,6 +9957,7 @@ mod tests {
 
         let scraper = Arc::new(MockScraper {
             candidates: vec![season_pack_candidate()],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -10026,6 +10053,7 @@ mod tests {
         let app = app_with(
             Arc::new(MockScraper {
                 candidates: vec![season_pack_candidate()],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -10082,6 +10110,7 @@ mod tests {
         let app = app_with(
             Arc::new(MockScraper {
                 candidates: vec![remux_candidate()],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -10217,6 +10246,7 @@ mod tests {
 
         let scraper = Arc::new(MockScraper {
             candidates: vec![season_pack_candidate()],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -10423,6 +10453,7 @@ mod tests {
         let cand_hash = cand.info_hash.clone();
         let scraper = Arc::new(MockScraper {
             candidates: vec![cand],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let added = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -10504,6 +10535,7 @@ mod tests {
         let cand_hash = cand.info_hash.clone();
         let scraper = Arc::new(MockScraper {
             candidates: vec![cand],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let added = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -10626,6 +10658,7 @@ mod tests {
                     file_idx: Some(0),
                     file_name: Some("S.S01E01.720p.WEB-DL.mkv".into()),
                 }],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -10708,6 +10741,7 @@ mod tests {
         };
         let scraper = Arc::new(MockScraper {
             candidates: vec![cand_4k],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let added = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -10822,6 +10856,7 @@ mod tests {
         };
         let scraper = Arc::new(MockScraper {
             candidates: vec![cand],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let added = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -10952,6 +10987,7 @@ mod tests {
         let app = app_with(
             Arc::new(MockScraper {
                 candidates: vec![remux_candidate()],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -10994,6 +11030,7 @@ mod tests {
         let app = app_with(
             Arc::new(MockScraper {
                 candidates: vec![single, season_pack_candidate()],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -11029,6 +11066,7 @@ mod tests {
         let app = app_with_validator(
             Arc::new(MockScraper {
                 candidates: vec![remux_candidate()],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -11072,6 +11110,7 @@ mod tests {
         let app = app_with_validator(
             Arc::new(MockScraper {
                 candidates: vec![season_pack_candidate()],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -11252,6 +11291,7 @@ mod tests {
                     file_idx: None,
                     file_name: None,
                 }],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -11357,6 +11397,7 @@ mod tests {
                     file_idx: None,
                     file_name: None,
                 }],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -11472,6 +11513,7 @@ mod tests {
         let app = app_with(
             Arc::new(MockScraper {
                 candidates: vec![b, c],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -11635,6 +11677,7 @@ mod tests {
         let cand_hash = cand.info_hash.clone();
         let scraper = Arc::new(MockScraper {
             candidates: vec![cand],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -11946,6 +11989,7 @@ mod tests {
                 show_harness_pack_candidate(&h),
                 second_1080_pack_candidate(),
             ],
+            ..Default::default()
         });
         let app = with_scraper_and_provider(&h.app, scraper, provider);
         let pass =
@@ -11993,6 +12037,7 @@ mod tests {
         let app = app_with(
             Arc::new(MockScraper {
                 candidates: vec![season_pack_candidate(), second],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -12120,6 +12165,7 @@ mod tests {
         let app = app_with_prober(
             Arc::new(MockScraper {
                 candidates: vec![season_pack_candidate()],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -12368,6 +12414,7 @@ mod tests {
             let app = app_with(
                 Arc::new(MockScraper {
                     candidates: vec![remux.clone()],
+                    ..Default::default()
                 }),
                 h.app.provider.clone(),
                 h.app.store.clone(),
@@ -12473,6 +12520,7 @@ mod tests {
         };
         let scraper = Arc::new(MockScraper {
             candidates: vec![wrong.clone(), good.clone()],
+            ..Default::default()
         });
 
         let mut by_id = std::collections::HashMap::new();
@@ -12582,6 +12630,7 @@ mod tests {
         };
         let scraper = Arc::new(MockScraper {
             candidates: vec![pack.clone()],
+            ..Default::default()
         });
 
         let mut by_id = std::collections::HashMap::new();
@@ -12687,6 +12736,7 @@ mod tests {
         };
         let scraper = Arc::new(MockScraper {
             candidates: vec![cand],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -12802,6 +12852,7 @@ mod tests {
         };
         let scraper = Arc::new(MockScraper {
             candidates: vec![cand],
+            ..Default::default()
         });
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -13459,6 +13510,7 @@ mod tests {
             });
             let scraper = Arc::new(MockScraper {
                 candidates: vec![season_pack_candidate()],
+                ..Default::default()
             });
             let app = app_with(scraper, provider, store.clone());
             let res = consolidate_show_seasons(
@@ -13602,6 +13654,7 @@ mod tests {
         });
         let scraper = Arc::new(MockScraper {
             candidates: vec![cand],
+            ..Default::default()
         });
         (app_with(scraper, provider, store), deleted)
     }
@@ -14409,11 +14462,7 @@ mod tests {
             torrents: show_listing(),
             ..Default::default()
         });
-        let app = app_with(
-            Arc::new(MockScraper { candidates: vec![] }),
-            provider,
-            store.clone(),
-        );
+        let app = app_with(Arc::new(MockScraper::default()), provider, store.clone());
         let lookup = |complete: bool| {
             move |_: u64| {
                 std::future::ready(crate::tasks::AiredEpisodes {
@@ -14976,6 +15025,7 @@ mod tests {
         let app = app_with(
             Arc::new(MockScraper {
                 candidates: vec![rus, eng],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -15188,11 +15238,7 @@ mod tests {
                 deleted: deleted.clone(),
                 ..staging_mock(vec![], remux_info())
             });
-            let app = app_with(
-                Arc::new(MockScraper { candidates: vec![] }),
-                provider,
-                store.clone(),
-            );
+            let app = app_with(Arc::new(MockScraper::default()), provider, store.clone());
             let res = add_staging_candidate(&app, "hnew").await;
             if cached {
                 assert!(matches!(res, Err(UpgradeSkip::Deferred(_))), "{res:?}");
@@ -15286,6 +15332,7 @@ mod tests {
         let app = app_with_prober(
             Arc::new(MockScraper {
                 candidates: vec![remux_candidate()],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -15381,6 +15428,7 @@ mod tests {
         let app = app_with_prober(
             Arc::new(MockScraper {
                 candidates: vec![season_pack_candidate()],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -15509,6 +15557,7 @@ mod tests {
         let mut app = app_with(
             Arc::new(MockScraper {
                 candidates: vec![remux_candidate()],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -15563,6 +15612,7 @@ mod tests {
         let mut app = app_with(
             Arc::new(MockScraper {
                 candidates: vec![season_pack_candidate()],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -15746,6 +15796,7 @@ mod tests {
             let app = app_with(
                 Arc::new(MockScraper {
                     candidates: vec![season_pack_candidate()],
+                    ..Default::default()
                 }),
                 provider,
                 store.clone(),
@@ -15828,6 +15879,7 @@ mod tests {
                     file_idx: Some(0),
                     file_name: Some("S.S01E02.720p.WEB-DL.mkv".into()),
                 }],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -15863,6 +15915,7 @@ mod tests {
         let app = app_with(
             Arc::new(MockScraper {
                 candidates: vec![season_pack_candidate()],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -15911,6 +15964,7 @@ mod tests {
         let app = app_with(
             Arc::new(MockScraper {
                 candidates: vec![single, season_pack_candidate()],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -16063,6 +16117,7 @@ mod tests {
         let app = app_with(
             Arc::new(MockScraper {
                 candidates: vec![season_pack_candidate()],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -16103,6 +16158,7 @@ mod tests {
         let app = app_with(
             Arc::new(MockScraper {
                 candidates: vec![season_pack_candidate()],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -16242,6 +16298,7 @@ mod tests {
         let app = app_with(
             Arc::new(MockScraper {
                 candidates: vec![bluray_single, web_pack],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -16894,6 +16951,7 @@ mod tests {
             let app = app_with(
                 Arc::new(MockScraper {
                     candidates: vec![season_pack_candidate()],
+                    ..Default::default()
                 }),
                 DeletedDuringPass::wrap(provider, gone),
                 store.clone(),
@@ -16995,6 +17053,7 @@ mod tests {
         let app = app_with(
             Arc::new(MockScraper {
                 candidates: vec![season_pack_candidate()],
+                ..Default::default()
             }),
             provider,
             store.clone(),
@@ -17046,11 +17105,7 @@ mod tests {
             torrents: listing_of(listed),
             ..Default::default()
         });
-        let mut app = app_with(
-            Arc::new(MockScraper { candidates: vec![] }),
-            provider,
-            store.clone(),
-        );
+        let mut app = app_with(Arc::new(MockScraper::default()), provider, store.clone());
         Arc::get_mut(&mut app.config)
             .unwrap()
             .upgrade

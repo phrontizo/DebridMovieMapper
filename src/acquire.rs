@@ -2265,6 +2265,7 @@ mod tests {
         let st = store();
         let scraper = Arc::new(MockScraper {
             candidates: vec![cand("h1", true)],
+            ..Default::default()
         });
         let eng = engine(
             provider_adding("downloaded", "h1"),
@@ -2340,6 +2341,7 @@ mod tests {
             provider,
             Arc::new(MockScraper {
                 candidates: two_ranked_candidates(),
+                ..Default::default()
             }),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -2373,6 +2375,7 @@ mod tests {
             provider,
             Arc::new(MockScraper {
                 candidates: two_ranked_candidates(),
+                ..Default::default()
             }),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -2426,6 +2429,7 @@ mod tests {
             provider,
             Arc::new(MockScraper {
                 candidates: two_ranked_candidates(),
+                ..Default::default()
             }),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -2473,6 +2477,7 @@ mod tests {
             provider,
             Arc::new(MockScraper {
                 candidates: two_ranked_candidates(),
+                ..Default::default()
             }),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -2511,6 +2516,7 @@ mod tests {
                 provider,
                 Arc::new(MockScraper {
                     candidates: vec![cand("h1", true)],
+                    ..Default::default()
                 }),
                 Arc::new(OkValidator(true)),
                 Arc::new(CannedProber(Ok(vec![]))),
@@ -2587,6 +2593,7 @@ mod tests {
             Arc::new(HangingAdd),
             Arc::new(MockScraper {
                 candidates: vec![cand("h1", true)],
+                ..Default::default()
             }),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -2646,6 +2653,7 @@ mod tests {
             provider.clone(),
             Arc::new(MockScraper {
                 candidates: vec![cand("h1", true), cand("h2", true)],
+                ..Default::default()
             }),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -2679,6 +2687,7 @@ mod tests {
             provider.clone(),
             Arc::new(MockScraper {
                 candidates: vec![cand("h1", true), cand("h2", true)],
+                ..Default::default()
             }),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -2728,6 +2737,7 @@ mod tests {
                 provider.clone(),
                 Arc::new(MockScraper {
                     candidates: vec![cand("hs2", true), cand("hp", true)],
+                    ..Default::default()
                 }),
                 Arc::new(OkValidator(true)),
                 Arc::new(CannedProber(Ok(vec![]))),
@@ -2841,6 +2851,7 @@ mod tests {
                 provider.clone(),
                 Arc::new(MockScraper {
                     candidates: vec![cand("h1", true), cand("h2", true)],
+                    ..Default::default()
                 }),
                 Arc::new(OkValidator(true)),
                 Arc::new(CannedProber(Ok(vec![]))),
@@ -2886,6 +2897,7 @@ mod tests {
         };
         let scraper = Arc::new(MockScraper {
             candidates: vec![h1, h2],
+            ..Default::default()
         });
         let mut info_by_id = std::collections::HashMap::new();
         info_by_id.insert(
@@ -2957,6 +2969,7 @@ mod tests {
             provider_returning("downloaded", "h1"),
             Arc::new(MockScraper {
                 candidates: vec![cand("h1", true)],
+                ..Default::default()
             }),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -3013,6 +3026,7 @@ mod tests {
             provider_returning("downloaded", "h_owned"),
             Arc::new(MockScraper {
                 candidates: vec![h_new, cand("h_owned", true)],
+                ..Default::default()
             }),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -3064,6 +3078,7 @@ mod tests {
             provider,
             Arc::new(MockScraper {
                 candidates: vec![cand("h1", true)],
+                ..Default::default()
             }),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -3124,6 +3139,7 @@ mod tests {
             provider,
             Arc::new(MockScraper {
                 candidates: vec![cand("hA", true), hb_720],
+                ..Default::default()
             }),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -3179,6 +3195,7 @@ mod tests {
                 provider,
                 Arc::new(MockScraper {
                     candidates: vec![cand("hNew", true)],
+                    ..Default::default()
                 }),
                 Arc::new(OkValidator(true)),
                 Arc::new(CannedProber(Ok(vec![]))),
@@ -3313,6 +3330,7 @@ mod tests {
             provider,
             Arc::new(MockScraper {
                 candidates: vec![cand("hA", true), hb_720],
+                ..Default::default()
             }),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -3415,6 +3433,7 @@ mod tests {
             provider,
             Arc::new(MockScraper {
                 candidates: vec![pack, single],
+                ..Default::default()
             }),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -3526,6 +3545,7 @@ mod tests {
             provider,
             Arc::new(MockScraper {
                 candidates: vec![cand("h1", true)],
+                ..Default::default()
             }),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -3548,7 +3568,7 @@ mod tests {
     async fn acquire_no_candidates_is_no_acceptable() {
         let eng = engine(
             provider_returning("downloaded", "h1"),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             store(),
@@ -3581,7 +3601,7 @@ mod tests {
         let prober = Arc::new(CannedProber(Err(ProbeError::Transient))); // always defers
         let eng = engine(
             provider_returning("downloaded", "h1"),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             prober,
             st.clone(),
@@ -3626,7 +3646,7 @@ mod tests {
         let prober = Arc::new(CannedProber(Err(ProbeError::Transient))); // always defers
         let eng = engine(
             provider_returning("downloaded", "h1"),
-            Arc::new(MockScraper { candidates: vec![] }), // no replacement ⇒ hash blacklisted, record removed
+            Arc::new(MockScraper::default()), // no replacement ⇒ hash blacklisted, record removed
             Arc::new(OkValidator(true)),
             prober,
             st.clone(),
@@ -3687,7 +3707,7 @@ mod tests {
         .unwrap();
         let eng = engine(
             provider_returning("downloaded", "h1"),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
@@ -3759,7 +3779,7 @@ mod tests {
         });
         let eng = engine(
             provider,
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Err(ProbeError::Transient))),
             st.clone(),
@@ -3795,7 +3815,7 @@ mod tests {
         .unwrap();
         let eng = engine(
             provider_returning("downloaded", "h1"),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
@@ -3848,7 +3868,7 @@ mod tests {
         .unwrap();
         let eng = engine(
             provider_returning("downloaded", "h1"),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
@@ -3891,7 +3911,7 @@ mod tests {
         // Scraper returns nothing, so re-acquire finds no replacement; the dead hash is blacklisted.
         let eng = engine(
             provider_returning("downloaded", "h1"),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(false)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
@@ -3937,7 +3957,7 @@ mod tests {
         .unwrap();
         let eng = engine(
             provider_returning("downloaded", "h1"),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(FailThenPassValidator {
                 fail_first: 1,
                 calls: std::sync::atomic::AtomicU32::new(0),
@@ -4008,6 +4028,7 @@ mod tests {
             provider.clone(),
             Arc::new(MockScraper {
                 candidates: vec![cand("h2", true)],
+                ..Default::default()
             }),
             validator.clone(),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -4043,7 +4064,7 @@ mod tests {
         // TMDB answers again: the same release verifies.
         let eng = engine(
             provider,
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
@@ -4079,7 +4100,7 @@ mod tests {
         let validator = Arc::new(UnavailableValidator::default());
         let eng = engine(
             provider_returning("downloaded", "h1"),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             validator.clone(),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
@@ -4251,7 +4272,7 @@ mod tests {
         let st = store();
         let eng = engine(
             provider_returning("downloaded", "other"),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
@@ -4320,6 +4341,7 @@ mod tests {
             provider,
             Arc::new(MockScraper {
                 candidates: vec![cand("hs1e1", true)],
+                ..Default::default()
             }),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -4360,6 +4382,7 @@ mod tests {
             provider,
             Arc::new(MockScraper {
                 candidates: vec![cand("hs1e1", true)],
+                ..Default::default()
             }),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -4402,7 +4425,7 @@ mod tests {
         });
         let eng = engine(
             provider,
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
@@ -4448,7 +4471,7 @@ mod tests {
         });
         let eng = engine(
             provider,
-            Arc::new(MockScraper { candidates: vec![] }), // no replacement
+            Arc::new(MockScraper::default()), // no replacement
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
@@ -4515,6 +4538,7 @@ mod tests {
             provider,
             Arc::new(MockScraper {
                 candidates: vec![cand("h2", true)],
+                ..Default::default()
             }),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -4671,6 +4695,7 @@ mod tests {
             provider_with_dead_h1(added.clone(), deleted.clone()),
             Arc::new(MockScraper {
                 candidates: dub_and_english_candidates(),
+                ..Default::default()
             }),
             validator.clone(),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -4721,6 +4746,7 @@ mod tests {
             provider_with_dead_h1(added.clone(), deleted.clone()),
             Arc::new(MockScraper {
                 candidates: dub_and_english_candidates(),
+                ..Default::default()
             }),
             Arc::new(LangValidator {
                 langs: None, // the lookup failed
@@ -4778,7 +4804,7 @@ mod tests {
         .unwrap();
         let eng = engine(
             provider_returning("downloaded", "h1"),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
@@ -4813,6 +4839,7 @@ mod tests {
         });
         let scraper = Arc::new(MockScraper {
             candidates: vec![cand("h2", true)],
+            ..Default::default()
         });
         let eng = engine(
             failing,
@@ -4910,6 +4937,7 @@ mod tests {
             provider,
             Arc::new(MockScraper {
                 candidates: vec![cand("h2", true)],
+                ..Default::default()
             }),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Err(ProbeError::Corrupt))),
@@ -4949,6 +4977,7 @@ mod tests {
             provider,
             Arc::new(MockScraper {
                 candidates: vec![cand("h2", true)],
+                ..Default::default()
             }),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -5052,6 +5081,7 @@ mod tests {
             provider.clone(),
             Arc::new(MockScraper {
                 candidates: vec![cand("h2", true)],
+                ..Default::default()
             }),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -5123,7 +5153,7 @@ mod tests {
         ));
         let eng = AcquisitionEngine::new(
             provider.clone(),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
@@ -5176,7 +5206,7 @@ mod tests {
         st.put_owned("h1".into(), pending.clone()).await.unwrap();
         let eng = engine(
             provider(),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Err(ProbeError::Corrupt))),
             st.clone(),
@@ -5191,7 +5221,7 @@ mod tests {
         st.put_owned("h1".into(), pending).await.unwrap();
         let eng = engine(
             provider(),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(false)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
@@ -5230,7 +5260,7 @@ mod tests {
         ));
         let eng = engine(
             provider.clone(),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(false)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
@@ -5282,7 +5312,7 @@ mod tests {
         .unwrap();
         let eng = engine(
             provider_returning("downloaded", "h1"),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(RemovingProber {
                 store: st.clone(),
@@ -5323,7 +5353,7 @@ mod tests {
         .unwrap();
         let eng = engine(
             provider_returning("downloaded", "h1"),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
@@ -5367,7 +5397,7 @@ mod tests {
         .unwrap();
         let eng = engine(
             provider_returning("downloading", "h1"),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
@@ -5410,7 +5440,7 @@ mod tests {
         .unwrap();
         let eng = engine_dead(
             provider_returning("downloaded", "h1"),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
@@ -5450,7 +5480,7 @@ mod tests {
         .unwrap();
         let eng = engine_dead(
             provider_returning("downloaded", "h1"),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
@@ -5508,7 +5538,7 @@ mod tests {
         });
         let eng = engine_dead(
             provider,
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
@@ -5553,7 +5583,7 @@ mod tests {
         });
         let eng = engine_dead(
             provider,
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
@@ -5599,7 +5629,7 @@ mod tests {
         // Generous dead-timeout: one failing tick's elapsed (~0s) is far under it, so no reap.
         let eng = engine_dead(
             provider,
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
@@ -5636,7 +5666,7 @@ mod tests {
         .unwrap();
         let eng = engine_dead(
             provider_returning("downloading", "h1"),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
@@ -5672,7 +5702,7 @@ mod tests {
         .unwrap();
         let eng = AcquisitionEngine::new(
             provider_returning("downloading", "h1"),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
@@ -5705,7 +5735,7 @@ mod tests {
         // (elapsed >= 0), so the ONLY thing that can return `false` is the progress-advanced reset.
         let eng = AcquisitionEngine::new(
             provider_returning("downloading", "h1"),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             store(),
@@ -5754,7 +5784,7 @@ mod tests {
         .unwrap();
         let eng = engine(
             provider_returning("downloaded", "h1"),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Err(ProbeError::Corrupt))),
             st.clone(),
@@ -5791,7 +5821,7 @@ mod tests {
         .unwrap();
         let eng = engine(
             provider_returning("downloaded", "h1"),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
@@ -5837,7 +5867,7 @@ mod tests {
         .unwrap();
         let eng = engine(
             provider_returning("downloaded", "h1"),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
@@ -5892,7 +5922,7 @@ mod tests {
         seed_pending_with_quality(&st).await;
         let eng = engine(
             provider_returning("downloaded", "h1"),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Err(ProbeError::Unsupported))),
             st.clone(),
@@ -5958,7 +5988,7 @@ mod tests {
         });
         let eng = engine(
             provider.clone(),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Err(ProbeError::Unsupported))),
             st.clone(),
@@ -6032,7 +6062,7 @@ mod tests {
         seed_pending_with_quality(&st).await;
         let eng = engine(
             provider_returning("downloaded", "h1"),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![Track {
                 kind: crate::probe::TrackKind::Audio,
@@ -6071,6 +6101,7 @@ mod tests {
                     mk("hfre", "Film.2026.1080p.WEB.x265.French"),
                     mk("heng", "Film.2026.1080p.WEB.x264.English"),
                 ],
+                ..Default::default()
             }),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -6110,6 +6141,7 @@ mod tests {
             provider_adding("downloaded", "h2"),
             Arc::new(MockScraper {
                 candidates: vec![cand("h1", true), cand("h2", true)],
+                ..Default::default()
             }),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -6146,6 +6178,7 @@ mod tests {
             provider_returning("downloaded", "h1"),
             Arc::new(MockScraper {
                 candidates: vec![cand("h1", true), cand("h2", true)],
+                ..Default::default()
             }),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
@@ -6182,6 +6215,7 @@ mod tests {
             provider,
             Arc::new(MockScraper {
                 candidates: vec![cand("h1", true), cand("h2", true)],
+                ..Default::default()
             }),
             Arc::new(OkValidator(false)), // h1 fails title-validation
             Arc::new(CannedProber(Ok(vec![]))),
@@ -6272,7 +6306,7 @@ mod tests {
         });
         let eng = engine_dead(
             wrong_pack,
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
@@ -6351,7 +6385,7 @@ mod tests {
         // Default engine → 600s dead-timeout (NOT engine_dead(.., 0)).
         let eng = engine(
             wrong_pack,
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
@@ -6423,7 +6457,7 @@ mod tests {
         // Scraper returns no replacement candidates — blacklist is the only outcome.
         let eng = engine(
             pack_provider,
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
@@ -6555,7 +6589,7 @@ mod tests {
         let prober = Arc::new(RecordingProber::default());
         let eng = engine(
             provider.clone(),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             prober.clone(),
             st.clone(),
@@ -6769,7 +6803,7 @@ mod tests {
         let validator = Arc::new(RecordingValidator::default());
         let eng = engine(
             provider.clone(),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             validator.clone(),
             Arc::new(RecordingProber::default()),
             st.clone(),
@@ -6876,7 +6910,7 @@ mod tests {
         });
         let eng = engine(
             series_provider,
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
@@ -7038,7 +7072,7 @@ mod tests {
         };
         let eng = engine(
             provider,
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(tracks))),
             st.clone(),
@@ -7285,7 +7319,7 @@ mod tests {
         seed_owned_with_slot(&st, "h1", OwnedStatus::Pending).await;
         let eng = engine(
             Arc::new(MockProvider::default()),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st,
@@ -7315,7 +7349,7 @@ mod tests {
         seed_owned_with_slot(&st, "hold", OwnedStatus::Verified).await;
         let eng = engine(
             Arc::new(MockProvider::default()),
-            Arc::new(MockScraper { candidates: vec![] }),
+            Arc::new(MockScraper::default()),
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st,

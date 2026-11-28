@@ -100,7 +100,8 @@ The README's environment-variable table is the user-facing version.
 - `EPISODE_CHECK_INTERVAL_SECS` (default `3600`, minimum `300`) — how often the episode check runs.
 - `REMOVAL_DELAY_SECS` (default `604800`, a week; `0` is allowed) — how long a title stays in the library after nobody wants it.
   `0` removes it at once.
-- `FETCH_BUDGET_PER_RUN` (default `60`, minimum `1`) — the most titles one sync run fetches.
+- `FETCH_BUDGET_PER_RUN` (default `60`, minimum `1`) — the most searches, one per movie or episode, that one run of the reconcile job or of the episode monitor starts.
+  Titles added in the UI go first, and the rest wait for a later run.
 - `JELLYFIN_SYNC_INTERVAL_SECS` (default `300`, minimum `60`) — how often the Jellyfin sync runs.
 - `UI_ALLOWED_HOSTS` (default: unset) — extra host names the web UI answers for, comma-separated, e.g. a reverse proxy's name.
   Entries are lowercased and a port is dropped.
