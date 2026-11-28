@@ -1704,8 +1704,9 @@ pub(crate) async fn record_mirror_owned(
         .map(|(_, rec)| (media_type_of(rec.request.kind), rec.request.tmdb_id))
         .collect();
     // Hashes the reconcile job removed at or after `listing_at`: the listing may predate the
-    // delete, so a torrent it shows may already be gone. Read after the owned snapshot, so a removal
-    // whose record is missing from the snapshot was recorded here first.
+    // delete, so a torrent it shows may already be gone. `execute_remove` writes the mark before it
+    // forgets the record, and this is read after the owned snapshot, so a removed hash whose record
+    // is missing from the snapshot is already marked here.
     let removed_since_listing: std::collections::HashSet<String> = store
         .removed_hashes()
         .await
@@ -2882,10 +2883,11 @@ pub(crate) async fn listing_is_suspect(store: &Store, torrents: &[Torrent]) -> b
 /// Execute a `Remove`: delete every torrent of each owned hash from the provider (matched
 /// case-insensitively in `torrents` — a same-hash duplicate is deleted too, or the next scan would
 /// re-mirror it as a new copy of the title being removed) and drop its `owned` record,
-/// authoritative identification and selection slots. Each hash it forgets is recorded as removed
-/// now (`Store::mark_hashes_removed`), so the account mirror does not adopt it from a listing
-/// fetched before the delete; a hash whose removal is deferred or fails is not recorded. Errors are
-/// logged, not fatal. NO TMDB — unit-testable.
+/// authoritative identification and selection slots. Once a hash's delete has succeeded it is
+/// recorded as removed now (`Store::mark_hashes_removed`), before its record is forgotten, so the
+/// account mirror does not adopt it from a listing fetched before the delete; a hash whose removal
+/// is deferred or whose delete fails is not recorded. Errors are logged, not fatal. NO TMDB —
+/// unit-testable.
 async fn execute_remove(
     provider: &Arc<dyn DebridProvider>,
     torrents: &[Torrent],
@@ -2932,6 +2934,19 @@ async fn execute_remove(
         if delete_failed {
             continue; // leave the owned record so the next reconcile retries
         }
+        // The torrent is gone: mark the hash removed BEFORE its record is forgotten, so the account
+        // mirror always finds one of the two and never adopts the deleted copy from a listing
+        // fetched before now. A mark on a hash that is still owned changes nothing, because the
+        // mirror skips an owned hash.
+        if let Err(e) = store
+            .mark_hashes_removed(vec![hash.clone()], crate::now_unix_secs())
+            .await
+        {
+            warn!(
+                "reconcile: recording the removal of {} (tmdb {}) failed: {}",
+                hash, tmdb_id, e
+            );
+        }
         // Drop the owned record, its authoritative identification and every selection slot that
         // still names the hash, in one transaction (a slot a concurrent upgrade swap moved to
         // another copy meanwhile is kept). On failure all of them stay, for the next tick's retry.
@@ -2941,17 +2956,6 @@ async fn execute_remove(
                 hash, tmdb_id, e
             );
             continue;
-        }
-        // The account mirror refuses this hash from a listing fetched before now, which may still
-        // hold the torrent just deleted.
-        if let Err(e) = store
-            .mark_hashes_removed(vec![hash.clone()], crate::now_unix_secs())
-            .await
-        {
-            warn!(
-                "reconcile: recording the removal of {} (tmdb {}) failed: {}",
-                hash, tmdb_id, e
-            );
         }
         removed += 1;
     }
@@ -3064,9 +3068,10 @@ async fn start_leaving_if_unlisted_after_fetch(
 /// The run first clears the leaving time and fetch misses of each title whose removal is complete
 /// ([`Store::clear_leaving_where_unowned`]); when that fails, the run ends there. Once it finds setup
 /// finished it turns the engine's fetching on ([`AcquisitionEngine::set_fetching_enabled`]), since
-/// the scan tick may not have yet. Removals run before any fetch and are not paced, and after them
-/// the clear runs again, so a title removed in this run loses its leaving time and fetch misses in
-/// the same run (a failure there is logged at warn and the run goes on). Fetches go in
+/// the scan tick may not have yet. Removals run before any fetch and are not paced, and after each
+/// one the clear runs again, so a title whose removal completed loses its leaving time and fetch
+/// misses before the next removal starts (a failure there is logged at warn and the run goes on).
+/// Fetches go in
 /// [`crate::fetch_pacing::ui_first`] order, and a
 /// [`crate::fetch_pacing::FetchPacer`] admits at most `run.fetch_budget` of them, none whose last
 /// search found nothing too recently. A fetch that records a copy of a title on no list starts it
@@ -3139,7 +3144,6 @@ pub async fn reconcile_wanted(
     let (removals, mut acquires): (Vec<ReconcileOp>, Vec<ReconcileOp>) = ops
         .into_iter()
         .partition(|o| matches!(o, ReconcileOp::Remove { .. }));
-    let had_removals = !removals.is_empty();
     for op in removals {
         let ReconcileOp::Remove {
             media_type,
@@ -3165,11 +3169,10 @@ pub async fn reconcile_wanted(
             tmdb_id,
             &hashes,
         )
-        .await
-    }
-    // A title whose removal completed above has no owned record left: clear its leaving time and
-    // fetch misses now, so a copy the user adds back before the next run is not removed with it.
-    if had_removals {
+        .await;
+        // When that removal completed, the title has no owned record left: clear its leaving time
+        // and fetch misses now, before the next removal, so a copy the user adds back while the
+        // run goes on is not removed with it on the next run.
         match store.clear_leaving_where_unowned().await {
             Ok(cleared) if !cleared.is_empty() => debug!(
                 "reconcile: {} title(s) removed this run no longer leaving",
@@ -3177,8 +3180,8 @@ pub async fn reconcile_wanted(
             ),
             Ok(_) => {}
             Err(e) => warn!(
-                "reconcile: clearing the leaving times of the titles removed this run failed ({}); the next run clears them",
-                e
+                "reconcile: clearing the leaving time of {:?} {} after its removal failed ({}); the next run clears it",
+                media_type, tmdb_id, e
             ),
         }
     }
@@ -9797,6 +9800,146 @@ mod reconcile_wanted_tests {
             scraper.asked(),
             vec!["tt00000010".to_string(), "tt00000020".to_string()]
         );
+    }
+
+    /// `execute_remove` marks a hash as removed once its delete has succeeded and before it forgets
+    /// the record, so a mirror pass between the two writes finds the record or the mark. Here the
+    /// mark's commit goes through and the forget's fails: the hash is marked and its record stays.
+    #[tokio::test]
+    async fn execute_remove_marks_a_hash_removed_before_it_forgets_the_record() {
+        let (store, switch) = crate::store::fail_writes::fail_after_arm_store();
+        store
+            .put_owned("aaa".into(), owned_record(1, MediaKind::Movie, mirror()))
+            .await
+            .unwrap();
+        let per_commit = crate::store::fail_writes::syncs_per_commit(&store, &switch).await;
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            deleted: deleted.clone(),
+            ..Default::default()
+        });
+        let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
+        switch.arm_after(1, per_commit);
+
+        execute_remove(
+            &provider,
+            &[torrent("t1", "aaa")],
+            &store,
+            &idle,
+            Duration::from_secs(300),
+            1,
+            &["aaa".to_string()],
+        )
+        .await;
+
+        switch.disarm();
+        let committed = switch.reopen();
+        assert_eq!(*deleted.lock().unwrap(), vec!["t1".to_string()]);
+        assert!(
+            committed.removed_hashes().await.contains_key("aaa"),
+            "marked once the delete succeeded"
+        );
+        assert!(
+            committed.get_owned("aaa".into()).await.is_some(),
+            "the forget failed, so the record stays"
+        );
+    }
+
+    /// A provider that lists `inner`'s torrents and fails the delete of torrent `fail_id`, noting
+    /// the leaving times the store holds at that moment.
+    struct FailOneDelete {
+        inner: MockProvider,
+        store: Store,
+        fail_id: String,
+        leaving_then: std::sync::Mutex<Option<Vec<(MediaType, u64, u64)>>>,
+    }
+    impl std::fmt::Debug for FailOneDelete {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("FailOneDelete")
+                .field("fail_id", &self.fail_id)
+                .finish_non_exhaustive()
+        }
+    }
+    #[async_trait::async_trait]
+    impl DebridProvider for FailOneDelete {
+        fn name(&self) -> &'static str {
+            "fail-one-delete"
+        }
+        async fn get_torrents(&self) -> Result<Vec<Torrent>, reqwest::Error> {
+            self.inner.get_torrents().await
+        }
+        async fn get_torrent_info(
+            &self,
+            id: &str,
+        ) -> Result<crate::rd_client::TorrentInfo, reqwest::Error> {
+            self.inner.get_torrent_info(id).await
+        }
+        async fn add_magnet(
+            &self,
+            magnet: &str,
+        ) -> Result<crate::rd_client::AddMagnetResponse, reqwest::Error> {
+            self.inner.add_magnet(magnet).await
+        }
+        async fn select_files(&self, t: &str, f: &str) -> Result<(), reqwest::Error> {
+            self.inner.select_files(t, f).await
+        }
+        async fn delete_torrent(&self, id: &str) -> Result<(), reqwest::Error> {
+            if id == self.fail_id {
+                let leaving = self.store.all_leaving().await;
+                *self.leaving_then.lock().unwrap() = Some(leaving);
+                return Err(crate::provider::synthetic_bad_gateway(b"delete failed"));
+            }
+            self.inner.delete_torrent(id).await
+        }
+        async fn resolve_url(
+            &self,
+            l: &crate::provider::FileLocator,
+        ) -> Result<String, crate::error::AppError> {
+            self.inner.resolve_url(l).await
+        }
+        async fn invalidate(&self, l: &crate::provider::FileLocator) {
+            self.inner.invalidate(l).await
+        }
+    }
+
+    /// Movies 1 (A) and 2 (B) are both due for removal, and B's delete fails. A's leaving time is
+    /// cleared as soon as A's removal completes, before the run moves on to B, so a copy of A the
+    /// user adds back meanwhile is not deleted on the next run. B keeps its leaving time.
+    #[tokio::test]
+    async fn a_leaving_time_is_cleared_as_soon_as_its_removal_completes() {
+        let store = mem_store();
+        for (hash, id) in [("aaa", 1), ("bbb", 2)] {
+            store
+                .put_owned(hash.into(), owned_record(id, MediaKind::Movie, mirror()))
+                .await
+                .unwrap();
+            leaving(&store, (MediaType::Movie, id), 1_000).await;
+        }
+        identify(&store, &[("ta", "aaa"), ("tb", "bbb")]).await;
+        let provider = Arc::new(FailOneDelete {
+            inner: MockProvider {
+                torrents: vec![torrent("ta", "aaa"), torrent("tb", "bbb")],
+                ..Default::default()
+            },
+            store: store.clone(),
+            fail_id: "tb".into(),
+            leaving_then: std::sync::Mutex::new(None),
+        });
+        let rig = ReconcileRig::new(&store, provider.clone(), &[]).await;
+
+        rig.run(&store, 1_000 + 604_800, 60).await;
+
+        assert_eq!(
+            provider.leaving_then.lock().unwrap().clone(),
+            Some(vec![(MediaType::Movie, 2, 1_000)]),
+            "A's leaving time was gone when B's delete ran"
+        );
+        assert_eq!(
+            store.all_leaving().await,
+            vec![(MediaType::Movie, 2, 1_000)]
+        );
+        assert!(store.get_owned("aaa".into()).await.is_none());
+        assert!(store.get_owned("bbb".into()).await.is_some());
     }
 
     /// A blank IMDB id in the title record is no id: with no owned copy, none is stored.

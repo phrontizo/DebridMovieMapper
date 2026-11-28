@@ -76,10 +76,11 @@ Both work from each listed title's listers, sorted by user id, with each user's 
 `plan_reconcile_ops` reads them through `group_listers_by_title`, and `monitor_episodes` builds the same with `listers_by_title` from one read of the entries and the watch state, which its finish check also uses.
 At the start of each run, once the listing is fetched and before it plans, `reconcile_wanted` calls `Store::clear_leaving_where_unowned`, which clears the leaving time and the fetch misses of every title that has a leaving time and no owned record at all, in one transaction.
 If that call fails, the run logs it at warn and ends there, fetching and removing nothing, since it cannot tell what is owned.
-After its removals the run calls it again, so a title whose removal completed in this run loses its leaving time and fetch misses in the same run.
-A failure of that second call is logged at warn, and the run goes on to its fetches; the next run's first call clears the title.
+After each title's removal the run calls it again, so a title whose removal completed loses its leaving time and fetch misses before the next removal starts, and a copy the user adds back while the run's other deletes go on is kept.
+A failure of one of those calls is logged at warn, and the run goes on; a later call in the run, or the next run's first call, clears the title.
 `execute_remove` itself leaves the leaving time in place, and a removal it defers keeps both the record and the leaving time, so a later run removes the title again.
-Each hash it forgets is recorded with the time (`Store::mark_hashes_removed`), which keeps the account mirror from adopting the deleted copy from a listing fetched before the delete.
+Once a hash's delete has succeeded it is recorded with the time (`Store::mark_hashes_removed`), before its record is forgotten, which keeps the account mirror from adopting the deleted copy from a listing fetched before the delete.
+Because the mark comes first, a mirror pass always finds the record or the mark, and a mark on a hash that is still owned changes nothing.
 So a copy the user adds back after a removal goes on the designated user's list once a later listing shows it, and is not removed again.
 After a fetch returns `Acquired` or `Pending`, both jobs call `Store::set_leaving_if_unlisted` for its title (`start_leaving_if_unlisted_after_fetch`), and a failure is logged at warn.
 That catches a title whose last entry left while its fetch was under way: a start-of-run clear in between drops the leaving time that started, and the copy the fetch records would otherwise stay with no leaving time.
@@ -114,6 +115,6 @@ Each job logs at debug how many fetches it started and how many the pacer deferr
 When `acquire` answers an episode with `Acquired` naming a present `Verified` show copy whose `provides` is empty, later runs count that episode as covered by the copy instead of spending a scrape and a provider listing on it every run.
 An entry is dropped once its hash is missing from a trusted (non-suspect) listing, or its record is gone, unsettled or lists episodes; a restart asks once again.
 The destructive `execute_remove` is **idle-gated** (`UPGRADE_IDLE_SECS`, like dedup/upgrade) so a lifecycle removal never interrupts an active stream, which matters in a multi-user household; a deferred removal is left intact and retried on a later run.
-It deletes every listed torrent of each hash and drops the owned record with its authoritative id and selection slots, then records the hash as removed; a hash whose delete or record drop fails is not recorded.
+It deletes every listed torrent of each hash, records the hash as removed, and then drops the owned record with its authoritative id and selection slots; a hash whose delete fails is not recorded.
 The same daily maintenance step calls `titles::refresh_titles` for every owned and every listed title, without duplicates, and `Store::prune_sessions_before` to drop expired sessions.
 It logs counts only.
