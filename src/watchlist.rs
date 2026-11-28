@@ -631,4 +631,56 @@ mod tests {
         let one = watch_of(&[(1, 1)]);
         assert!(!show_probably_finished(Some(&one), Some(&ended)));
     }
+
+    #[test]
+    fn show_finished_honours_counts_from() {
+        let w = watch_of(&[(1, 1), (1, 2)]);
+        let aired = [(1, 1), (1, 2)];
+        let ended = Some(ShowStatus::Ended);
+        assert!(!show_finished(Some(&w), Some(11), ended, &aired, true));
+        assert!(show_finished(Some(&w), Some(10), ended, &aired, true));
+    }
+
+    #[test]
+    fn an_unwatched_special_does_not_stop_a_show_finishing() {
+        let w = watch_of(&[(1, 1), (1, 2)]);
+        let aired = [(0, 1), (1, 1), (1, 2)];
+        assert!(show_finished(
+            Some(&w),
+            None,
+            Some(ShowStatus::Ended),
+            &aired,
+            true
+        ));
+    }
+
+    #[test]
+    fn a_movie_and_a_show_sharing_an_id_do_not_affect_each_other() {
+        let mut f = Fixture::with_user("u1", Some(100));
+        f.in_library(MediaType::Movie, 9);
+        f.in_library(MediaType::Show, 9);
+        f.entry("u1", MediaType::Movie, 9, false, None);
+        f.left("u1", MediaType::Movie, 9, 400, LeftReason::Removed);
+        f.watch("u1", MediaType::Show, 9, item(1, 1, false, 600, Some(300)));
+        let changes = plan_list_changes(&f.inputs(), 500);
+        assert_eq!(
+            changes,
+            vec![ListChange::Add(new_entry(
+                "u1",
+                MediaType::Show,
+                9,
+                EntryOrigin::StartedWatching,
+                500,
+                false
+            ))]
+        );
+    }
+
+    #[test]
+    fn an_item_with_no_time_never_counts_as_started() {
+        let mut f = Fixture::with_user("u1", Some(100));
+        f.in_library(MediaType::Show, 1);
+        f.watch("u1", MediaType::Show, 1, item(1, 1, true, 0, None));
+        assert!(plan_list_changes(&f.inputs(), 200).is_empty());
+    }
 }
