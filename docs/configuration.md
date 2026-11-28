@@ -95,6 +95,20 @@ The README's environment-variable table is the user-facing version.
 
   Accounts are linked via the local-network enrolment page (`/trakt/accounts` on the WebDAV listener), not a static list.
 
+## Optional — Watchlists and web UI
+
+- `WATCHLIST_SYNC_INTERVAL_SECS` (default `900`, minimum `60`) — how often each user's watchlist is synced.
+- `EPISODE_CHECK_INTERVAL_SECS` (default `3600`, minimum `300`) — how often the episode check runs.
+- `REMOVAL_DELAY_SECS` (default `604800`, a week; `0` is allowed) — how long a title stays in the library after nobody wants it.
+  `0` removes it at once.
+- `FETCH_BUDGET_PER_RUN` (default `60`, minimum `1`) — the most titles one sync run fetches.
+- `JELLYFIN_SYNC_INTERVAL_SECS` (default `300`, minimum `60`) — how often the Jellyfin sync runs.
+- `UI_ALLOWED_HOSTS` (default: unset) — extra host names the web UI answers for, comma-separated, e.g. a reverse proxy's name.
+  Entries are lowercased and a port is dropped.
+  Parsed by `WatchlistConfig::from_parts`, which strips the port and then calls `config::parse_allowed_hosts`.
+
+A value below a minimum is raised to it, and an unparseable value falls back to the default, both with a warning in the log.
+
 ## Optional — Upgrade engine (SP3)
 
 - `UPGRADE_INTERVAL_SECS` (default: 86400 = daily; `0`, or the boolean off-words `off`/`false`/`no`, disables; minimum 600 when non-zero; any other non-number keeps the daily default and warns that the engine is on, `config::parse_upgrade_interval`) — how often to run the quality-upgrade + full-season consolidation pass.

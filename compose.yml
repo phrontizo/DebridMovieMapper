@@ -107,6 +107,21 @@ services:
       # against DNS rebinding).
       - TRAKT_ENROL_ALLOWED_HOSTS=${TRAKT_ENROL_ALLOWED_HOSTS:-}
 
+      # ── Watchlists and web UI ─────────────────────────────────────────────────
+      # Watchlist sync cadence (secs; default 900, min 60).
+      - WATCHLIST_SYNC_INTERVAL_SECS=${WATCHLIST_SYNC_INTERVAL_SECS:-}
+      # Episode check cadence (secs; default 3600, min 300).
+      - EPISODE_CHECK_INTERVAL_SECS=${EPISODE_CHECK_INTERVAL_SECS:-}
+      # Delay before an unwanted title is removed (secs; default 604800 = 7 days; 0 = at once).
+      - REMOVAL_DELAY_SECS=${REMOVAL_DELAY_SECS:-}
+      # Most titles fetched per sync run (default 60, min 1).
+      - FETCH_BUDGET_PER_RUN=${FETCH_BUDGET_PER_RUN:-}
+      # Jellyfin sync cadence (secs; default 300, min 60).
+      - JELLYFIN_SYNC_INTERVAL_SECS=${JELLYFIN_SYNC_INTERVAL_SECS:-}
+      # Extra host names (comma-separated, no scheme) the web UI answers for, e.g. a reverse
+      # proxy's FQDN. A port is ignored.
+      - UI_ALLOWED_HOSTS=${UI_ALLOWED_HOSTS:-}
+
       # ── Upgrade engine (SP3) ──────────────────────────────────────────────────
       # Daily quality-upgrade + full-season consolidation. On by default; it adds better cached
       # releases and deletes the copies they replace, torrents you added yourself included. Put

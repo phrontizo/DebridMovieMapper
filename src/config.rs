@@ -431,6 +431,84 @@ pub fn parse_allowed_hosts(raw: Option<String>) -> Vec<String> {
     out
 }
 
+/// Settings for the per-user watchlists and the web UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchlistConfig {
+    /// `WATCHLIST_SYNC_INTERVAL_SECS`: default 900, minimum 60.
+    pub sync_interval_secs: u64,
+    /// `EPISODE_CHECK_INTERVAL_SECS`: default 3600, minimum 300.
+    pub episode_check_interval_secs: u64,
+    /// `REMOVAL_DELAY_SECS`: default 604800 (a week); 0 removes at once.
+    pub removal_delay_secs: u64,
+    /// `FETCH_BUDGET_PER_RUN`: default 60, minimum 1.
+    pub fetch_budget_per_run: usize,
+    /// `JELLYFIN_SYNC_INTERVAL_SECS`: default 300, minimum 60.
+    pub jellyfin_sync_interval_secs: u64,
+    /// `UI_ALLOWED_HOSTS`: extra host names the UI answers for, lowercased, without a port.
+    pub ui_allowed_hosts: Vec<String>,
+}
+
+impl WatchlistConfig {
+    pub fn from_parts(
+        sync: Option<String>,
+        episode: Option<String>,
+        delay: Option<String>,
+        budget: Option<String>,
+        jellyfin: Option<String>,
+        hosts: Option<String>,
+    ) -> Self {
+        // A `Host` header can carry a port, so accept `name:8080` here and keep only the name.
+        // `parse_allowed_hosts` itself rejects a port, so strip it first.
+        let hosts = hosts.map(|raw| {
+            raw.split(',')
+                .map(|entry| {
+                    let entry = entry.trim();
+                    match entry.rsplit_once(':') {
+                        Some((name, port))
+                            if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) =>
+                        {
+                            name
+                        }
+                        _ => entry,
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        });
+        Self {
+            sync_interval_secs: parse_num(sync, "WATCHLIST_SYNC_INTERVAL_SECS", 900, 60, None),
+            episode_check_interval_secs: parse_num(
+                episode,
+                "EPISODE_CHECK_INTERVAL_SECS",
+                3600,
+                300,
+                None,
+            ),
+            removal_delay_secs: parse_num(delay, "REMOVAL_DELAY_SECS", 604_800, 0, None),
+            fetch_budget_per_run: parse_num(budget, "FETCH_BUDGET_PER_RUN", 60, 1, None),
+            jellyfin_sync_interval_secs: parse_num(
+                jellyfin,
+                "JELLYFIN_SYNC_INTERVAL_SECS",
+                300,
+                60,
+                None,
+            ),
+            ui_allowed_hosts: parse_allowed_hosts(hosts),
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self::from_parts(
+            std::env::var("WATCHLIST_SYNC_INTERVAL_SECS").ok(),
+            std::env::var("EPISODE_CHECK_INTERVAL_SECS").ok(),
+            std::env::var("REMOVAL_DELAY_SECS").ok(),
+            std::env::var("FETCH_BUDGET_PER_RUN").ok(),
+            std::env::var("JELLYFIN_SYNC_INTERVAL_SECS").ok(),
+            std::env::var("UI_ALLOWED_HOSTS").ok(),
+        )
+    }
+}
+
 /// `Some((present, missing))` env-var names when exactly one of `TRAKT_CLIENT_ID` /
 /// `TRAKT_CLIENT_SECRET` is non-blank after trimming: Trakt sync is then disabled, which the
 /// operator almost certainly didn't intend. `None` when both or neither are set.
@@ -809,6 +887,8 @@ pub struct Config {
     pub acquisition: AcquisitionConfig,
     /// Trakt sync config. `None` when `TRAKT_CLIENT_ID`/`TRAKT_CLIENT_SECRET` are absent.
     pub trakt: Option<TraktConfig>,
+    /// Watchlist and web UI settings. Always present.
+    pub watchlist: WatchlistConfig,
     /// Upgrade-engine config (SP3). Always present; `upgrade.enabled()` gates the job.
     pub upgrade: UpgradeConfig,
     /// When `true`, the duplicate-dedup pass actually DELETES redundant torrents from the provider.
@@ -897,6 +977,7 @@ impl std::fmt::Debug for Config {
             .field("port", &self.port)
             .field("acquisition", &self.acquisition)
             .field("trakt", &self.trakt)
+            .field("watchlist", &self.watchlist)
             .field("upgrade", &self.upgrade)
             .field("dedup_remove_duplicates", &self.dedup_remove_duplicates)
             .field("remove_finished_shows", &self.remove_finished_shows)
@@ -923,6 +1004,7 @@ impl Config {
         )?;
         cfg.acquisition = AcquisitionConfig::from_env();
         cfg.trakt = TraktConfig::from_env();
+        cfg.watchlist = WatchlistConfig::from_env();
         cfg.upgrade = UpgradeConfig::from_env();
         cfg.cdn_first_read_bytes =
             parse_cdn_first_read_bytes(std::env::var("CDN_FIRST_READ_MB").ok());
@@ -1000,6 +1082,7 @@ impl Config {
             port,
             acquisition: AcquisitionConfig::default(),
             trakt: None,
+            watchlist: WatchlistConfig::from_parts(None, None, None, None, None, None),
             upgrade: UpgradeConfig::default(),
             dedup_remove_duplicates: false,
             remove_finished_shows: false,
@@ -1014,6 +1097,39 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn watchlist_config_defaults() {
+        let c = WatchlistConfig::from_parts(None, None, None, None, None, None);
+        assert_eq!(c.sync_interval_secs, 900);
+        assert_eq!(c.episode_check_interval_secs, 3600);
+        assert_eq!(c.removal_delay_secs, 604_800);
+        assert_eq!(c.fetch_budget_per_run, 60);
+        assert_eq!(c.jellyfin_sync_interval_secs, 300);
+        assert!(c.ui_allowed_hosts.is_empty());
+    }
+
+    #[test]
+    fn watchlist_config_clamps_to_its_minimums_and_allows_a_zero_delay() {
+        let s = |v: &str| Some(v.to_string());
+        let c = WatchlistConfig::from_parts(
+            s("5"),
+            s("5"),
+            s("0"),
+            s("0"),
+            s("5"),
+            s("Media.Example.com:8080, tv"),
+        );
+        assert_eq!(c.sync_interval_secs, 60);
+        assert_eq!(c.episode_check_interval_secs, 300);
+        assert_eq!(c.removal_delay_secs, 0);
+        assert_eq!(c.fetch_budget_per_run, 1);
+        assert_eq!(c.jellyfin_sync_interval_secs, 60);
+        assert_eq!(
+            c.ui_allowed_hosts,
+            vec!["media.example.com".to_string(), "tv".to_string()]
+        );
+    }
     use super::*;
 
     #[test]

@@ -2,6 +2,7 @@
 
 `Config` — all startup env parsing/validation (`from_env`/`from_parts`); shaped for a future DB-override layer.
 Also parses the optional `TraktConfig` (`Some` only when both `TRAKT_CLIENT_ID` + `TRAKT_CLIENT_SECRET` are present; carries the two Trakt interval knobs plus the optional `catchup_lookback_secs` from `TRAKT_CATCHUP_LOOKBACK` and `enrol_allowed_hosts` from `TRAKT_ENROL_ALLOWED_HOSTS` via `parse_allowed_hosts`; `trakt_half_configured` makes `TraktConfig::from_parts` warn when exactly one of the client id / secret is set).
+Also parses `WatchlistConfig` (always present as `Config::watchlist`): the three intervals, the removal delay and the fetch budget through `parse_num`, and `UI_ALLOWED_HOSTS`, whose port is stripped before `parse_allowed_hosts` lowercases the names.
 Numeric knobs go through `parse_num` (trim, blank = default, warn + default on a parse error, clamp the whole result), except `PORT` (`resolve_port`: 0 or invalid → 8080 with a warning), `UPGRADE_BUDGET_PER_TICK` (`parse_upgrade_budget`: invalid → no cap) and `UPGRADE_INTERVAL_SECS` (`parse_upgrade_interval`: `0`/`off`/`false`/`no` → disabled, any other non-number → daily with a warning that the engine is on).
 Booleans go through the single parser `AcquisitionConfig::parse_bool(value, name, default)` (`true`/`1`/`yes`/`on`, `false`/`0`/`no`/`off`, case-insensitive).
 An unrecognised non-blank value is `warn!`ed (`Invalid <NAME> value ..., falling back to <default>`), like the numeric knobs; absent or blank stays silent.
