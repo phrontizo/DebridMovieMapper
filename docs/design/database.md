@@ -3,6 +3,9 @@
 ## Database is self-healing (but only for genuine corruption)
 
 `Store::open` stamps a schema version and runs forward migrations.
+The current schema is v9.
+The v8 to v9 step only creates the `users`, `sessions` and `ui_settings` tables for the web UI, so it needs no migration code.
+The `users` table is authoritative: it holds the accounts and cannot be regenerated, while `sessions` only costs a re-login.
 A genuinely corrupt / damaged `metadata.db` (a bad-header `Io(InvalidData)`, a truncated file, redb's `Corrupted`/`RepairAborted`) is **moved aside** to `<db_path>.corrupt` (or `<db_path>.corrupt.<n>` when that name already exists, so an earlier backup is never clobbered) and recreated rather than crashing the service.
 The old file is kept as `<db_path>.corrupt`, but the recreated DB starts without the Trakt enrolments, provenance, selections and blacklist (only the `matches` cache and the `upgrade_checks` cursor regenerate), so this is not lossless.
 A truncated file whose intact header records a longer layout makes redb panic inside `Database::create`; `try_open` catches the panic and treats it as corruption.

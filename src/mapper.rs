@@ -36,6 +36,7 @@ pub mod tmdb_client;
 pub mod torbox_client;
 pub mod trakt_client;
 pub mod upgrade;
+pub mod users;
 pub mod vfs;
 pub mod wanted;
 

@@ -1,5 +1,6 @@
 use crate::error::AppError;
 use crate::rd_client::TorrentInfo;
+use crate::users::{SessionRecord, UserRecord};
 use crate::vfs::MediaMetadata;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use std::collections::HashMap;
@@ -15,7 +16,7 @@ use tracing::{error, info, warn};
 /// - v4→v5: the `wanted` row key gained a media-type discriminator (movie/show with the same numeric
 ///   TMDB id no longer collide). Old `{user}|{tmdb_id}` rows are cleared — regenerated from Trakt
 ///   within one sync interval (lossless).
-/// - v5→v6: the `upgrade_checks` cursor key gained a media-type discriminator (`upgrade_check_key`),
+/// - v5→v6: the `upgrade_checks` cursor key gained a media-type discriminator (`title_key`),
 ///   orphaning old bare-`tmdb_id` rows; the migration clears the (regenerable) cursor.
 /// - v6→v7: the `blacklist` key gained a media-type discriminator (`blacklist_key`) so a movie and a
 ///   show sharing a numeric TMDB id no longer cross-contaminate rejections; the migration clears the
@@ -24,7 +25,8 @@ use tracing::{error, info, warn};
 ///   `unverified = true` on every owned record whose quality is known and that some `selection` entry
 ///   serves from a non-MKV/MP4 file (a container the probe can never read), so the upgrade pass
 ///   replaces those releases with checked copies.
-pub const SCHEMA_VERSION: u64 = 8;
+/// - v8→v9: additive (users, sessions, ui_settings tables for the web UI); no migration step.
+pub const SCHEMA_VERSION: u64 = 9;
 
 /// The shape of every JSON-valued table: a string key mapping to serde_json bytes.
 type BytesTable = TableDefinition<'static, &'static str, &'static [u8]>;
@@ -61,7 +63,7 @@ fn blacklist_key(kind: crate::scraper::MediaKind, tmdb_id: u64, hash: &str) -> S
 }
 
 /// The SINGLE source of truth for the media-type discriminator char used in every key space
-/// (`blacklist_key` over `MediaKind`, `wanted_key`/`upgrade_check_key` over `MediaType`). Keeping the
+/// (`blacklist_key` over `MediaKind`, `wanted_key`/`title_key` over `MediaType`). Keeping the
 /// mapping in one place stops the key spaces from silently desyncing (e.g. `set_upgrade_checked`
 /// stamping one char while the prune derives another), which would strand or wrongly prune cursor
 /// rows.
@@ -97,12 +99,20 @@ fn wanted_key(user: &str, media_type: &crate::vfs::MediaType, tmdb_id: u64) -> S
 
 /// Key for the `upgrade_checks` round-robin cursor — discriminated by media type so a movie and a
 /// show sharing a numeric TMDB id keep independent cursors (mirrors `wanted_key`'s discriminator).
-fn upgrade_check_key(media_type: &crate::vfs::MediaType, tmdb_id: u64) -> String {
+pub fn title_key(media_type: &crate::vfs::MediaType, tmdb_id: u64) -> String {
     format!("{}|{}", media_type_disc(media_type), tmdb_id)
 }
 /// SP3 live-selection: slot ("m|tmdb" / "e|tmdb|s|e") -> serde_json(SelectionEntry).
+/// Web UI accounts: user id -> serde_json(UserRecord).
+const USERS_TABLE: BytesTable = TableDefinition::new("users");
+/// Web UI sessions: session token -> serde_json(SessionRecord).
+const SESSIONS_TABLE: BytesTable = TableDefinition::new("sessions");
+/// Web UI settings: setting name -> serde_json(String).
+const UI_SETTINGS_TABLE: BytesTable = TableDefinition::new("ui_settings");
+/// `meta` key: unix secs when first-run setup finished; 0 or absent while it has not.
+const SETUP_FINISHED_KEY: &str = "setup_finished_at";
 const SELECTION_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("selection");
-/// SP3 upgrade round-robin cursor: `upgrade_check_key` ("<m|s>|tmdb_id") -> last-checked unix secs.
+/// SP3 upgrade round-robin cursor: `title_key` ("<m|s>|tmdb_id") -> last-checked unix secs.
 /// (Since v6 the key carries a media-type discriminator — not the bare tmdb_id — which is why the
 /// v5→v6 migration clears the table.)
 const UPGRADE_CHECKS_TABLE: TableDefinition<&str, u64> = TableDefinition::new("upgrade_checks");
@@ -626,6 +636,9 @@ impl Store {
             write_txn.open_table(SELECTION_TABLE)?; // create if absent
             write_txn.open_table(UPGRADE_CHECKS_TABLE)?; // create if absent
             write_txn.open_table(STAGING_TABLE)?; // create if absent
+            write_txn.open_table(USERS_TABLE)?; // create if absent
+            write_txn.open_table(SESSIONS_TABLE)?; // create if absent
+            write_txn.open_table(UI_SETTINGS_TABLE)?; // create if absent
             let mut meta = write_txn.open_table(META_TABLE)?; // create if absent
 
             // Only (re)stamp when the version actually advanced (fresh DB reads version 0, or a
@@ -651,7 +664,7 @@ impl Store {
     /// interval (lossless). Only relevant when a pre-v5 DB already has a populated `wanted` table
     /// (introduced in v3); a fresh DB (from_version 0) has no rows to clear.
     /// v5→v6: the `upgrade_checks` cursor key likewise gained a media-type discriminator
-    /// (`upgrade_check_key`). Old bare-`tmdb_id` rows are unreachable by the new key, so clear the
+    /// (`title_key`). Old bare-`tmdb_id` rows are unreachable by the new key, so clear the
     /// table — it is a regenerable round-robin cursor, so clearing it just resets the cursor once
     /// (lossless). Cleared for any pre-v6 DB; a fresh DB has no rows to clear.
     /// v6→v7: the `blacklist` key gained a media-type discriminator (`blacklist_key`) so a movie and a
@@ -665,6 +678,7 @@ impl Store {
     /// entry points at with a non-MKV/MP4 `file_path` (`release::Container::from_name`), in ONE write
     /// transaction. Idempotent (it only ever sets the flag). Skipped for a fresh DB (from_version 0),
     /// which has no rows.
+    /// v8→v9: additive (users, sessions, ui_settings tables), created by `ensure_schema`; no step here.
     fn run_migrations(db: &Database, from_version: u64) -> Result<(), redb::Error> {
         if (3..5).contains(&from_version) {
             let write_txn = db.begin_write()?;
@@ -1855,6 +1869,122 @@ impl Store {
         Self::flatten_join(result)
     }
 
+    // ── users, sessions and UI settings ───────────────────────────────────────
+
+    pub async fn put_user(&self, user: UserRecord) -> Result<(), AppError> {
+        let key = user.id.clone();
+        self.put_json(USERS_TABLE, key, &user, "user").await
+    }
+
+    pub async fn get_user(&self, id: String) -> Option<UserRecord> {
+        self.get_json(USERS_TABLE, id, "get_user").await
+    }
+
+    /// Every user, ordered by id.
+    pub async fn all_users(&self) -> Vec<UserRecord> {
+        let db = self.db.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            Self::scan_json::<UserRecord>(&db, USERS_TABLE, "users")
+        })
+        .await;
+        Self::join_or_default("all_users", r)
+            .into_iter()
+            .map(|(_, u)| u)
+            .collect()
+    }
+
+    pub async fn put_session(&self, token: String, rec: SessionRecord) -> Result<(), AppError> {
+        self.put_json(SESSIONS_TABLE, token, &rec, "session").await
+    }
+
+    pub async fn get_session(&self, token: String) -> Option<SessionRecord> {
+        self.get_json(SESSIONS_TABLE, token, "get_session").await
+    }
+
+    pub async fn remove_session(&self, token: String) -> Result<(), AppError> {
+        self.remove_key(SESSIONS_TABLE, token).await
+    }
+
+    /// Delete every session whose `expires_at` is before `now`, in one write transaction. A row
+    /// that won't deserialise can never be a valid session, so it is deleted too. Returns the
+    /// number of rows removed.
+    pub async fn prune_sessions_before(&self, now: u64) -> Result<usize, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<usize, redb::Error> {
+            let txn = db.begin_write()?;
+            let removed = {
+                let mut table = txn.open_table(SESSIONS_TABLE)?;
+                let mut stale = Vec::new();
+                for entry in table.iter()? {
+                    let (k, v) = entry?;
+                    let expired = serde_json::from_slice::<SessionRecord>(v.value())
+                        .map(|s| s.expires_at < now)
+                        .unwrap_or(true);
+                    if expired {
+                        stale.push(k.value().to_string());
+                    }
+                }
+                for k in &stale {
+                    table.remove(k.as_str())?;
+                }
+                stale.len()
+            };
+            txn.commit()?;
+            Ok(removed)
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
+    pub async fn ui_setting(&self, key: &'static str) -> Option<String> {
+        self.get_json(UI_SETTINGS_TABLE, key.to_string(), "ui_setting")
+            .await
+    }
+
+    pub async fn set_ui_setting(&self, key: &'static str, value: String) -> Result<(), AppError> {
+        self.put_json(UI_SETTINGS_TABLE, key.to_string(), &value, "ui setting")
+            .await
+    }
+
+    /// When first-run setup finished; `None` while the `meta` key is absent or 0.
+    pub async fn setup_finished_at(&self) -> Option<u64> {
+        let db = self.db.clone();
+        let r = tokio::task::spawn_blocking(move || -> Result<Option<u64>, redb::Error> {
+            let txn = db.begin_read()?;
+            let table = txn.open_table(META_TABLE)?;
+            Ok(table.get(SETUP_FINISHED_KEY)?.map(|v| v.value()))
+        })
+        .await;
+        match r {
+            Ok(Ok(v)) => v.filter(|&at| at != 0),
+            Ok(Err(e)) => {
+                error!("setup_finished_at: {e}");
+                None
+            }
+            Err(e) => {
+                error!("setup_finished_at: task failed: {e}");
+                None
+            }
+        }
+    }
+
+    /// Test helper; production sets the value in `commit_setup`.
+    #[cfg(test)]
+    pub(crate) async fn mark_setup_finished(&self, at: u64) -> Result<(), AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db.begin_write()?;
+            {
+                txn.open_table(META_TABLE)?
+                    .insert(SETUP_FINISHED_KEY, &at)?;
+            }
+            txn.commit()?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
     /// Returns all stored Trakt token entries as (slug, tokens) pairs.
     pub async fn all_trakt_tokens(&self) -> Vec<(String, TraktTokens)> {
         let db = self.db.clone();
@@ -2078,7 +2208,7 @@ impl Store {
         media_type: &crate::vfs::MediaType,
         tmdb_id: u64,
     ) -> u64 {
-        let key = upgrade_check_key(media_type, tmdb_id);
+        let key = title_key(media_type, tmdb_id);
         let db = self.db.clone();
         let r = tokio::task::spawn_blocking(move || {
             // Log-then-default on a transient read failure, matching `read_or_log`'s convention: a
@@ -2115,7 +2245,7 @@ impl Store {
         tmdb_id: u64,
         at: u64,
     ) -> Result<(), AppError> {
-        let key = upgrade_check_key(media_type, tmdb_id);
+        let key = title_key(media_type, tmdb_id);
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
             let txn = db.begin_write()?;
@@ -2184,7 +2314,7 @@ impl Store {
     /// when a title leaves the library (Trigger-A/B removal, dedup deletion, downgrade prune) — so
     /// like the append-only `blacklist` it needs a bound over a deployment's lifetime. Called ~daily
     /// from the scan loop. The keep-set is derived from the current owned set exactly as the upgrade
-    /// job stamps the cursor (`upgrade_check_key(media_type, tmdb_id)`). Returns rows removed.
+    /// job stamps the cursor (`title_key(media_type, tmdb_id)`). Returns rows removed.
     pub async fn prune_upgrade_checks_not_owned(&self) -> usize {
         let db = self.db.clone();
         // Build the keep-set reading ONLY request.kind + request.tmdb_id from each owned row (via a
@@ -2210,7 +2340,7 @@ impl Store {
                         match serde_json::from_slice::<OwnedKeyView>(v) {
                             Ok(view) => {
                                 let media_type = media_kind_to_type(view.request.kind);
-                                keep.insert(upgrade_check_key(&media_type, view.request.tmdb_id));
+                                keep.insert(title_key(&media_type, view.request.tmdb_id));
                             }
                             Err(e) => {
                                 error!("prune_upgrade_checks: owned row deserialise failed: {e}")
@@ -4607,7 +4737,127 @@ mod tests {
         drop(store);
         let db = Database::create(&tmp.path).unwrap();
         assert_eq!(Store::read_version(&db).unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 8);
+        assert_eq!(SCHEMA_VERSION, 9);
+    }
+
+    fn user_fixture(id: &str, name: &str, role: crate::users::Role) -> UserRecord {
+        UserRecord {
+            id: id.into(),
+            name: name.into(),
+            role,
+            password_hash: Some("$argon2id$x".into()),
+            jellyfin_user_id: Some("jf1".into()),
+            jellyfin_username: Some("sam".into()),
+            created_at: 5,
+            tracking_since: Some(9),
+        }
+    }
+
+    #[tokio::test]
+    async fn users_round_trip_and_list() {
+        let st = Store::in_memory();
+        let u = user_fixture("a1b2c3d4e5f60718", "Sam", crate::users::Role::Admin);
+        st.put_user(u.clone()).await.unwrap();
+        assert_eq!(st.get_user(u.id.clone()).await, Some(u.clone()));
+        assert_eq!(st.all_users().await, vec![u]);
+    }
+
+    #[tokio::test]
+    async fn sessions_expire_by_prune() {
+        let st = Store::in_memory();
+        st.put_session(
+            "old".into(),
+            SessionRecord {
+                user_id: "u".into(),
+                expires_at: 100,
+            },
+        )
+        .await
+        .unwrap();
+        st.put_session(
+            "new".into(),
+            SessionRecord {
+                user_id: "u".into(),
+                expires_at: 300,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(st.prune_sessions_before(200).await.unwrap(), 1);
+        assert!(st.get_session("old".into()).await.is_none());
+        assert!(st.get_session("new".into()).await.is_some());
+        st.remove_session("new".into()).await.unwrap();
+        assert!(st.get_session("new".into()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn ui_settings_round_trip() {
+        let st = Store::in_memory();
+        assert_eq!(st.ui_setting("theme").await, None);
+        st.set_ui_setting("theme", "dark".into()).await.unwrap();
+        assert_eq!(st.ui_setting("theme").await.as_deref(), Some("dark"));
+    }
+
+    #[tokio::test]
+    async fn setup_is_unfinished_on_a_fresh_database() {
+        let st = Store::in_memory();
+        assert_eq!(st.setup_finished_at().await, None);
+        st.mark_setup_finished(0).await.unwrap();
+        assert_eq!(st.setup_finished_at().await, None, "0 counts as unfinished");
+        st.mark_setup_finished(42).await.unwrap();
+        assert_eq!(st.setup_finished_at().await, Some(42));
+    }
+
+    #[tokio::test]
+    async fn migrates_v8_db_to_v9_keeping_owned_and_wanted() {
+        let tmp = TempDb::new("migrate_v8_v9");
+        {
+            let db = Database::create(&tmp.path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let odef: TableDefinition<&str, &[u8]> = TableDefinition::new("owned_hashes");
+                let rec = OwnedRecord {
+                    request: req("tt8", 808),
+                    provenance: Provenance::watchlist("u"),
+                    added_at: 3,
+                    status: OwnedStatus::Verified,
+                    provides: vec![],
+                    quality: None,
+                };
+                txn.open_table(odef)
+                    .unwrap()
+                    .insert("h8", serde_json::to_vec(&rec).unwrap().as_slice())
+                    .unwrap();
+                let wdef: TableDefinition<&str, &[u8]> = TableDefinition::new("wanted");
+                let w = wanted_row("u", 808);
+                txn.open_table(wdef)
+                    .unwrap()
+                    .insert("u|m|808", serde_json::to_vec(&w).unwrap().as_slice())
+                    .unwrap();
+                let tdef: TableDefinition<&str, &[u8]> = TableDefinition::new("trakt_tokens");
+                txn.open_table(tdef)
+                    .unwrap()
+                    .insert(
+                        "u",
+                        serde_json::to_vec(&tokens_for("u")).unwrap().as_slice(),
+                    )
+                    .unwrap();
+                let vdef: TableDefinition<&str, u64> = TableDefinition::new("meta");
+                txn.open_table(vdef)
+                    .unwrap()
+                    .insert("schema_version", &8u64)
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        let store = Store::open(&tmp.path).unwrap();
+        assert_eq!(store.all_owned().await.len(), 1);
+        assert_eq!(store.all_wanted().await.len(), 1);
+        assert_eq!(store.all_trakt_tokens().await.len(), 1);
+        assert!(store.all_users().await.is_empty());
+        drop(store);
+        let db = Database::create(&tmp.path).unwrap();
+        assert_eq!(Store::read_version(&db).unwrap(), 9);
     }
 
     #[tokio::test]
