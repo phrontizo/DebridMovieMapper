@@ -4,7 +4,7 @@ use reqwest::header::{HeaderValue, AUTHORIZATION};
 use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
@@ -403,6 +403,23 @@ struct WireSeries {
     provider_ids: Option<WireProviderIds>,
 }
 
+/// An entry of an `/Items` listing, which [`JellyfinClient::listing`] checks by its id.
+trait Listed: DeserializeOwned {
+    fn id(&self) -> &str;
+}
+
+impl Listed for WireItem {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Listed for WireSeries {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
 /// The answer to `POST /Users/AuthenticateByName`, of which only the user's id is read. The
 /// access token beside it is never parsed, so no error message can quote it.
 #[derive(Deserialize)]
@@ -594,15 +611,20 @@ impl JellyfinClient {
     }
 
     /// Every item of the `/Items` listing `query` selects, [`PAGE_LIMIT`] at a time, until the
-    /// items read reach the listing's `TotalRecordCount` or a page comes back empty. A page that
-    /// fails fails the whole listing.
-    async fn listing<T: DeserializeOwned>(
+    /// items read reach the first page's `TotalRecordCount`. A page that fails fails the whole
+    /// listing. So does a listing that can't be whole: a page that comes back empty before the
+    /// total is reached, a page whose total differs from the first page's, or an item that comes
+    /// back twice. A library that changes during the read (a rescan this service asked for, say)
+    /// moves items under the offsets, which drops or repeats one.
+    async fn listing<T: Listed>(
         &self,
         what: &str,
         query: &[(&str, &str)],
     ) -> Result<Vec<T>, AppError> {
         let limit = PAGE_LIMIT.to_string();
-        let mut items = Vec::new();
+        let mut items: Vec<T> = Vec::new();
+        let mut ids = HashSet::new();
+        let mut first_total = None;
         loop {
             let start = items.len().to_string();
             let mut page_query = query.to_vec();
@@ -610,9 +632,29 @@ impl JellyfinClient {
             let page: WirePage<T> = self
                 .get_json(&format!("{what} from {start}"), "/Items", &page_query)
                 .await?;
-            let read = page.items.len();
-            items.extend(page.items);
-            if read == 0 || items.len() >= page.total_record_count {
+            let total = *first_total.get_or_insert(page.total_record_count);
+            if page.total_record_count != total {
+                return Err(AppError::Upstream(format!(
+                    "Jellyfin {what}: the item count changed from {total} to {} during the read",
+                    page.total_record_count
+                )));
+            }
+            if page.items.is_empty() && items.len() < total {
+                return Err(AppError::Upstream(format!(
+                    "Jellyfin {what} ended at {} of {total} items",
+                    items.len()
+                )));
+            }
+            for item in page.items {
+                if !ids.insert(item.id().to_string()) {
+                    return Err(AppError::Upstream(format!(
+                        "Jellyfin {what}: item {} came back twice",
+                        item.id()
+                    )));
+                }
+                items.push(item);
+            }
+            if items.len() >= total {
                 return Ok(items);
             }
         }
@@ -1529,6 +1571,75 @@ mod tests {
         assert!(
             starts.first().map(String::as_str) == Some("0") && starts.contains(&"2".to_string()),
             "the first page was read and the second one failed: {starts:?}"
+        );
+    }
+
+    /// One listing page holding the fixture's items at `indexes`, counting `total` in all.
+    fn page_of(indexes: &[usize], total: usize) -> String {
+        let fixture: serde_json::Value = serde_json::from_str(ITEMS_PAGE).unwrap();
+        let items: Vec<serde_json::Value> = indexes
+            .iter()
+            .map(|&i| fixture["Items"][i].clone())
+            .collect();
+        serde_json::json!({ "Items": items, "TotalRecordCount": total }).to_string()
+    }
+
+    /// A fake Jellyfin whose item listing answers each startIndex in `pages` with its page (any
+    /// other startIndex gets a 404), and whose series listing holds the fixture's one series.
+    async fn pages_server(pages: Vec<(&'static str, String)>) -> Loopback {
+        serve_fn(move |req| {
+            if query_param(req, "includeItemTypes").as_deref() == Some("Series") {
+                return Reply::json(200, SERIES);
+            }
+            let start = query_param(req, "startIndex");
+            match pages.iter().find(|(s, _)| Some(*s) == start.as_deref()) {
+                Some((_, page)) => Reply::json(200, page.clone()),
+                None => Reply::json(404, "{}"),
+            }
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn user_items_fails_when_a_page_comes_back_empty_before_the_total() {
+        // Jellyfin counts three items but has nothing from the third on, so the read is short.
+        let server = pages_server(vec![("0", page_of(&[0, 1], 3)), ("2", page_of(&[], 3))]).await;
+        let err = client_for(&server.base)
+            .user_items("u1")
+            .await
+            .expect_err("a listing that ends short fails");
+        assert!(err.to_string().contains("ended at 2 of 3"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn user_items_fails_when_the_total_changes_between_pages() {
+        // An item added to the library mid-read: the second page counts four.
+        let server = pages_server(vec![
+            ("0", page_of(&[0, 1], 3)),
+            ("2", page_of(&[2], 4)),
+            ("3", page_of(&[], 4)),
+        ])
+        .await;
+        let err = client_for(&server.base)
+            .user_items("u1")
+            .await
+            .expect_err("a listing that changes size fails");
+        assert!(err.to_string().contains("from 3 to 4"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn user_items_fails_when_an_item_comes_back_twice() {
+        // The count stays at three, but the order shifted between pages (one item added before
+        // the offset and another removed), so the second page repeats the first page's last item.
+        let server = pages_server(vec![("0", page_of(&[0, 1], 3)), ("2", page_of(&[1], 3))]).await;
+        let err = client_for(&server.base)
+            .user_items("u1")
+            .await
+            .expect_err("a listing that repeats an item fails");
+        let message = err.to_string();
+        assert!(
+            message.contains("twice") && message.contains(S01E02_ID),
+            "{message}"
         );
     }
 

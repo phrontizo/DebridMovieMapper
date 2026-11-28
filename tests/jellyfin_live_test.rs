@@ -12,11 +12,19 @@ use debridmoviemapper::error::AppError;
 use debridmoviemapper::jellyfin_client::{JellyfinClient, JellyfinItem, JellyfinKind};
 use std::collections::HashSet;
 
-/// What a failed call says, without a URL: a reqwest error names the URL it was sending to.
+/// What a failed call says, with nothing taken from the server. A reqwest error is shown without
+/// its URL and through its own Display, which leaves out its causes (a connect error's `Debug`
+/// names the server's address). Any other error is reduced to a fixed label: an `Upstream`
+/// message can quote the answer, as a serde message repeats a value it could not read.
 fn scrubbed(e: AppError) -> String {
     match e {
         AppError::Http(e) => format!("HTTP request error: {}", e.without_url()),
-        other => other.to_string(),
+        AppError::Upstream(_) => {
+            "an answer the client could not use (its text is withheld, since it can quote the \
+             server's data)"
+                .to_string()
+        }
+        _ => "an unexpected error (its text is withheld)".to_string(),
     }
 }
 
@@ -34,8 +42,7 @@ async fn server_item_count(url: &str, key: &str, user_id: &str) -> u64 {
         ])
         .send()
         .await
-        .map_err(|e| e.without_url())
-        .expect("the count request is answered");
+        .unwrap_or_else(|e| panic!("the count request: {}", e.without_url()));
     assert!(
         resp.status().is_success(),
         "the count request answered {}",
@@ -44,8 +51,7 @@ async fn server_item_count(url: &str, key: &str, user_id: &str) -> u64 {
     let body: serde_json::Value = resp
         .json()
         .await
-        .map_err(|e| e.without_url())
-        .expect("the count answer is JSON");
+        .unwrap_or_else(|e| panic!("the count answer: {}", e.without_url()));
     body["TotalRecordCount"]
         .as_u64()
         .expect("the count answer has a TotalRecordCount")

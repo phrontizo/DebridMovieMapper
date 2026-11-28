@@ -19,19 +19,27 @@ The routes and fields below were checked against Jellyfin 10.11.11, except the s
 `users()` is `GET /Users` with the API key, and returns each account's `Id` and `Name`.
 
 `user_items(user_id)` pages through `GET /Items?userId=…&recursive=true&includeItemTypes=Movie,Episode&fields=ProviderIds,Path&enableUserData=true&enableImages=false`, asking for 1,000 items at a time.
-It stops when the items read reach the answer's `TotalRecordCount`, or when a page comes back empty.
+It stops when the items read reach the first page's `TotalRecordCount`.
 `enableImages=false` leaves out the image tags, which cuts a 1,000-item page from about 1.8 MB to 1.1 MB.
 It then pages the same way through `GET /Items?recursive=true&includeItemTypes=Series&fields=ProviderIds`, which names no user, to map each episode's `SeriesId` to its series' TMDB id.
 A failure on any page of either listing fails the whole read, so a caller never acts on part of the library.
+Either listing also fails when a page comes back empty before that total, when a page's `TotalRecordCount` differs from the first page's, or when an item `Id` comes back twice.
+Those happen when the library changes during the read (a rescan this service asked for, say), because offset paging then drops or repeats an item.
 Only movies and episodes are read, and an item of any other `Type` is skipped.
 
 Each `JellyfinItem` is read from these fields:
 
-- `tmdb_id`: a movie's own `ProviderIds.Tmdb`, which Jellyfin sends as a string. An episode takes its series' id and never its own `ProviderIds.Tmdb`, which would name the episode in TMDB.
-- `season` and `episode`: an episode's `ParentIndexNumber` and `IndexNumber`. A movie has neither. A file holding several episodes reports its first one in `IndexNumber`, and `IndexNumberEnd`, its last, is not read.
-- `played`: `UserData.Played`. An item with no `UserData` reads as unplayed, with no position and no time.
+- `tmdb_id`: a movie's own `ProviderIds.Tmdb`, which Jellyfin sends as a string.
+  An episode takes its series' id and never its own `ProviderIds.Tmdb`, which would name the episode in TMDB.
+- `season` and `episode`: an episode's `ParentIndexNumber` and `IndexNumber`.
+  A movie has neither.
+  A file holding several episodes reports its first one in `IndexNumber`, and `IndexNumberEnd`, its last, is not read.
+- `played`: `UserData.Played`.
+  An item with no `UserData` reads as unplayed, with no position and no time.
 - `position_secs`: `UserData.PlaybackPositionTicks` divided by 10,000,000.
-- `last_played_at`: `UserData.LastPlayedDate` in unix seconds. Jellyfin writes it in UTC with 2 to 7 fractional digits, and the fraction is dropped. A date that does not parse, or falls before 1970 (Jellyfin's empty date), gives `None` and a debug line that names the item's id and never its title.
+- `last_played_at`: `UserData.LastPlayedDate` in unix seconds.
+  Jellyfin writes it in UTC with 2 to 7 fractional digits, and the fraction is dropped.
+  A date that does not parse, or falls before 1970 (Jellyfin's empty date), gives `None` and a debug line that names the item's id and never its title.
 
 `user_item(user_id, item_id)` is `GET /Items?userId=…&ids=…` with the same fields, plus `GET /Items?ids=<SeriesId>&fields=ProviderIds` for an episode's series.
 It returns `Ok(None)` when the answer holds no movie or episode with that id, compared without dashes or case.
