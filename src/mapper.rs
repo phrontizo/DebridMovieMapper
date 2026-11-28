@@ -9,6 +9,7 @@ pub fn now_unix_secs() -> u64 {
 
 pub mod acquire;
 pub mod app_state;
+pub mod auth;
 pub mod config;
 pub mod dav_fs;
 pub mod enrolment;
