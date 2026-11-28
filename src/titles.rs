@@ -74,8 +74,9 @@ pub async fn ensure_title(
     }
 }
 
-/// Refresh every title whose record is absent or at least TITLE_MAX_AGE_SECS old. The first failed
-/// fetch ends the pass, so a TMDB outage costs one request a day, not one per title. Returns how
+/// Refresh every title whose record is absent or at least TITLE_MAX_AGE_SECS old. A permanent
+/// failure (a 4xx such as a 404) skips that title; the first transient one ends the pass, so a TMDB
+/// outage costs one title's retry budget, not one per title. Returns how
 /// many records were refreshed.
 pub async fn refresh_titles(
     store: &Store,
@@ -102,6 +103,9 @@ pub async fn refresh_titles(
         .await
         {
             Ok(_) => refreshed += 1,
+            Err(e) if crate::tmdb_client::error_is_permanent(&e) => {
+                debug!("titles: TMDB does not serve {tmdb_id} ({e}); skipping it");
+            }
             Err(e) => {
                 debug!("titles: TMDB fetch failed ({e}); retrying on the next daily tick");
                 break;
@@ -226,8 +230,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_titles_stops_at_the_first_failed_fetch() {
-        let server = spawn(Vec::new()).await; // every title is a 404
+    async fn refresh_titles_skips_a_title_tmdb_no_longer_serves() {
+        let ok = |t: &str| Reply::json(&format!(r#"{{"title":"{t}"}}"#));
+        let server = spawn(vec![
+            (
+                "/movie/2?api_key=k&append_to_response=external_ids",
+                ok("Two"),
+            ),
+            (
+                "/movie/3?api_key=k&append_to_response=external_ids",
+                ok("Three"),
+            ),
+            (
+                "/movie/4?api_key=k&append_to_response=external_ids",
+                ok("Four"),
+            ),
+            (
+                "/movie/5?api_key=k&append_to_response=external_ids",
+                ok("Five"),
+            ),
+        ])
+        .await; // title 1 has no route: a 404
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let store = Store::in_memory();
+        let titles: Vec<_> = (1..=5).map(|id| (MediaType::Movie, id)).collect();
+        assert_eq!(refresh_titles(&store, &tmdb, &titles, 100).await, 4);
+        assert_eq!(server.requests().len(), 5);
+        assert!(store.get_title(MediaType::Movie, 1).await.is_none());
+        assert!(store.get_title(MediaType::Movie, 5).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn refresh_titles_stops_at_the_first_transient_failure() {
+        // A rejected key (401) fails every request alike, so it is a transient failure that is
+        // answered at once; a 5xx or a refused connection would only add the client's retry waits.
+        let server = spawn(
+            (1..=5)
+                .map(|id| {
+                    (
+                        format!("/movie/{id}?api_key=k&append_to_response=external_ids"),
+                        Reply::status(401),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .iter()
+                .map(|(t, r)| (t.as_str(), r.clone()))
+                .collect(),
+        )
+        .await;
         let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
         let store = Store::in_memory();
         let titles: Vec<_> = (1..=5).map(|id| (MediaType::Movie, id)).collect();

@@ -8,5 +8,8 @@ The details of a title that the UI shows, cached from TMDB.
 A failed fetch returns the stale record, or `None` when there is none.
 When TMDB returns no IMDB id and the stored record has one, the stored id is kept.
 `refresh_titles` fetches only the titles whose record is absent or at least `TITLE_MAX_AGE_SECS` old.
-It stops at the first failed fetch and returns the number refreshed, so a TMDB outage costs one request a day instead of one per title.
+A permanent failure (`tmdb_client::error_is_permanent`, a 4xx other than 401, 403 and 429, such as a 404 for a title TMDB has removed) skips that title, and the pass goes on to the next.
+Any other failure ends the pass.
+A failed fetch goes through the client's retries, so an outage costs one title's retry budget per pass instead of one per title.
+`refresh_titles` returns the number of records refreshed.
 The scan loop's daily maintenance calls it for every owned and every listed title.
