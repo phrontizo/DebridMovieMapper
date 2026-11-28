@@ -1,7 +1,10 @@
 use crate::error::AppError;
+use crate::fetch_pacing::FetchMiss;
 use crate::rd_client::TorrentInfo;
+use crate::titles::TitleRecord;
 use crate::users::{SessionRecord, UserRecord};
 use crate::vfs::MediaMetadata;
+use crate::watch_state::{TitleWatch, WatchUpdate};
 use crate::watchlist::{LeftRecord, ListChange, ListEntry};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use std::collections::HashMap;
@@ -119,6 +122,12 @@ const WATCHLIST_TABLE: BytesTable = TableDefinition::new("watchlist");
 const LIST_LEFT_TABLE: BytesTable = TableDefinition::new("list_left");
 /// Titles no user lists any more: `title_key` -> unix secs when the last entry left.
 const LEAVING_TABLE: TableDefinition<&str, u64> = TableDefinition::new("leaving");
+/// What each user has watched: "<user id>|<m|s>|<tmdb id>" -> serde_json(TitleWatch).
+const WATCH_STATE_TABLE: BytesTable = TableDefinition::new("watch_state");
+/// Cached TMDB details of titles: `title_key` -> serde_json(TitleRecord).
+const TITLES_TABLE: BytesTable = TableDefinition::new("titles");
+/// Slots whose fetch found nothing: slot key (`movie_slot` / `episode_slot`) -> serde_json(FetchMiss).
+const FETCH_MISSES_TABLE: BytesTable = TableDefinition::new("fetch_misses");
 
 /// Key of a `watchlist` or `list_left` row. A user id is 16 hex characters and never has a `|`,
 /// so the first `|` ends the user id and the rest is the `title_key`.
@@ -784,6 +793,9 @@ impl Store {
             write_txn.open_table(WATCHLIST_TABLE)?; // create if absent
             write_txn.open_table(LIST_LEFT_TABLE)?; // create if absent
             write_txn.open_table(LEAVING_TABLE)?; // create if absent
+            write_txn.open_table(WATCH_STATE_TABLE)?; // create if absent
+            write_txn.open_table(TITLES_TABLE)?; // create if absent
+            write_txn.open_table(FETCH_MISSES_TABLE)?; // create if absent
             let mut meta = write_txn.open_table(META_TABLE)?; // create if absent
 
             // Only (re)stamp when the version actually advanced (fresh DB reads version 0, or a
@@ -2157,7 +2169,245 @@ impl Store {
         Self::flatten_join(result)
     }
 
-    /// Remove a user, their sessions, their entries and their `list_left` rows in one write
+    /// One user's watch state for a title.
+    pub async fn get_watch(
+        &self,
+        user_id: String,
+        media_type: crate::vfs::MediaType,
+        tmdb_id: u64,
+    ) -> Option<TitleWatch> {
+        let key = list_key(&user_id, &media_type, tmdb_id);
+        self.get_json(WATCH_STATE_TABLE, key, "get_watch").await
+    }
+
+    /// Every user's watch state as `(user id, type, tmdb id, state)`, ordered by key. A row with
+    /// an unreadable key is logged and skipped.
+    pub async fn all_watch(&self) -> Vec<(String, crate::vfs::MediaType, u64, TitleWatch)> {
+        let db = self.db.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            Self::scan_json::<TitleWatch>(&db, WATCH_STATE_TABLE, "watch_state")
+        })
+        .await;
+        Self::join_or_default("all_watch", r)
+            .into_iter()
+            .filter_map(|(k, w)| {
+                let parsed = k
+                    .split_once('|')
+                    .and_then(|(user, title)| Some((user, parse_title_key(title)?)));
+                match parsed {
+                    Some((user, (mt, id))) => Some((user.to_string(), mt, id, w)),
+                    None => {
+                        error!("watch_state row {k} has an unreadable key (skipped)");
+                        None
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// Apply `updates` to one user's watch state in one write transaction. Each title's stored
+    /// state is read, changed with `TitleWatch::apply` and written back; a title left with no
+    /// items has its row removed.
+    pub async fn merge_watch(
+        &self,
+        user_id: String,
+        updates: Vec<WatchUpdate>,
+    ) -> Result<(), AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+            let dbe = |e: redb::Error| AppError::Db(e);
+            let txn = db.begin_write().map_err(|e| dbe(e.into()))?;
+            {
+                let mut table = txn
+                    .open_table(WATCH_STATE_TABLE)
+                    .map_err(|e| dbe(e.into()))?;
+                let mut by_title: std::collections::BTreeMap<String, TitleWatch> =
+                    std::collections::BTreeMap::new();
+                for u in updates {
+                    let key = list_key(&user_id, &u.media_type, u.tmdb_id);
+                    if !by_title.contains_key(&key) {
+                        let stored = match table.get(key.as_str()).map_err(|e| dbe(e.into()))? {
+                            Some(v) => {
+                                serde_json::from_slice::<TitleWatch>(v.value()).map_err(|e| {
+                                    AppError::Task(format!(
+                                        "watch_state row {key} is unreadable: {e}"
+                                    ))
+                                })?
+                            }
+                            None => TitleWatch::default(),
+                        };
+                        by_title.insert(key.clone(), stored);
+                    }
+                    if let Some(w) = by_title.get_mut(&key) {
+                        w.apply(u.item);
+                    }
+                }
+                for (key, w) in &by_title {
+                    if w.items.is_empty() {
+                        table.remove(key.as_str()).map_err(|e| dbe(e.into()))?;
+                    } else {
+                        let bytes = serde_json::to_vec(w).map_err(|e| {
+                            AppError::Task(format!("watch_state row {key} did not serialise: {e}"))
+                        })?;
+                        table
+                            .insert(key.as_str(), bytes.as_slice())
+                            .map_err(|e| dbe(e.into()))?;
+                    }
+                }
+            }
+            txn.commit().map_err(|e| dbe(e.into()))?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// The cached details of one title.
+    pub async fn get_title(
+        &self,
+        media_type: crate::vfs::MediaType,
+        tmdb_id: u64,
+    ) -> Option<TitleRecord> {
+        let key = title_key(&media_type, tmdb_id);
+        self.get_json(TITLES_TABLE, key, "get_title").await
+    }
+
+    pub async fn put_title(
+        &self,
+        media_type: crate::vfs::MediaType,
+        tmdb_id: u64,
+        rec: TitleRecord,
+    ) -> Result<(), AppError> {
+        let key = title_key(&media_type, tmdb_id);
+        self.put_json(TITLES_TABLE, key, &rec, "title").await
+    }
+
+    /// Every cached title, ordered by key. A row with an unreadable key is logged and skipped.
+    pub async fn all_titles(&self) -> Vec<(crate::vfs::MediaType, u64, TitleRecord)> {
+        let db = self.db.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            Self::scan_json::<TitleRecord>(&db, TITLES_TABLE, "titles")
+        })
+        .await;
+        Self::join_or_default("all_titles", r)
+            .into_iter()
+            .filter_map(|(k, rec)| match parse_title_key(&k) {
+                Some((mt, id)) => Some((mt, id, rec)),
+                None => {
+                    error!("titles row {k} has an unreadable key (skipped)");
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Every slot with a recorded fetch miss.
+    pub async fn all_fetch_misses(&self) -> HashMap<String, FetchMiss> {
+        let db = self.db.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            Self::scan_json::<FetchMiss>(&db, FETCH_MISSES_TABLE, "fetch_misses")
+        })
+        .await;
+        Self::join_or_default("all_fetch_misses", r)
+            .into_iter()
+            .collect()
+    }
+
+    /// Count one more miss for `slot` and stamp it with `now`, in one write transaction.
+    pub async fn record_fetch_miss(&self, slot: String, now: u64) -> Result<(), AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+            let txn = db.begin_write().map_err(|e| AppError::Db(e.into()))?;
+            {
+                let mut table = txn
+                    .open_table(FETCH_MISSES_TABLE)
+                    .map_err(|e| AppError::Db(e.into()))?;
+                let previous = match table
+                    .get(slot.as_str())
+                    .map_err(|e| AppError::Db(e.into()))?
+                {
+                    Some(v) => {
+                        serde_json::from_slice::<FetchMiss>(v.value())
+                            .map_err(|e| {
+                                AppError::Task(format!(
+                                    "fetch_misses row {slot} is unreadable: {e}"
+                                ))
+                            })?
+                            .misses
+                    }
+                    None => 0,
+                };
+                let miss = FetchMiss {
+                    misses: previous.saturating_add(1),
+                    last_at: now,
+                };
+                let bytes = serde_json::to_vec(&miss).map_err(|e| {
+                    AppError::Task(format!("fetch_misses row {slot} did not serialise: {e}"))
+                })?;
+                table
+                    .insert(slot.as_str(), bytes.as_slice())
+                    .map_err(|e| AppError::Db(e.into()))?;
+            }
+            txn.commit().map_err(|e| AppError::Db(e.into()))?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Forget the misses of one slot.
+    pub async fn clear_fetch_miss(&self, slot: String) -> Result<(), AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db.begin_write()?;
+            txn.open_table(FETCH_MISSES_TABLE)?.remove(slot.as_str())?;
+            txn.commit()?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
+    /// Forget the misses of every slot of a title: `m|<id>` for a movie, every `e|<id>|...` for a show.
+    pub async fn clear_fetch_misses_for(
+        &self,
+        media_type: crate::vfs::MediaType,
+        tmdb_id: u64,
+    ) -> Result<(), AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db.begin_write()?;
+            {
+                let mut table = txn.open_table(FETCH_MISSES_TABLE)?;
+                match media_type {
+                    crate::vfs::MediaType::Movie => {
+                        table.remove(movie_slot(tmdb_id).as_str())?;
+                    }
+                    crate::vfs::MediaType::Show => {
+                        // The trailing `|` keeps `e|7|` from matching `e|70|...`.
+                        let prefix = format!("e|{tmdb_id}|");
+                        let mut keys = Vec::new();
+                        for row in table.range(prefix.as_str()..)? {
+                            let (k, _) = row?;
+                            if !k.value().starts_with(&prefix) {
+                                break;
+                            }
+                            keys.push(k.value().to_string());
+                        }
+                        for k in &keys {
+                            table.remove(k.as_str())?;
+                        }
+                    }
+                }
+            }
+            txn.commit()?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
+    /// Remove a user, their sessions, their entries, their `list_left` rows and their watch state in one write
     /// transaction. Titles only they listed start leaving at `now`; those are returned, sorted by
     /// type and id.
     pub async fn remove_user(
@@ -2186,8 +2436,21 @@ impl Store {
                         sessions.remove(t.as_str())?;
                     }
                 }
-                // Task 4 removes the user's `watch_state` rows here.
                 let prefix = format!("{id}|");
+                {
+                    let mut watch = txn.open_table(WATCH_STATE_TABLE)?;
+                    let mut keys = Vec::new();
+                    for row in watch.range(prefix.as_str()..)? {
+                        let (k, _) = row?;
+                        if !k.value().starts_with(&prefix) {
+                            break;
+                        }
+                        keys.push(k.value().to_string());
+                    }
+                    for k in &keys {
+                        watch.remove(k.as_str())?;
+                    }
+                }
                 let mut touched = std::collections::BTreeSet::new();
                 for (def, is_entries) in [(WATCHLIST_TABLE, true), (LIST_LEFT_TABLE, false)] {
                     let mut table = txn.open_table(def)?;
@@ -5301,6 +5564,176 @@ mod tests {
             st.all_leaving().await,
             vec![(MediaType::Movie, 1, 200), (MediaType::Movie, 3, 150)]
         );
+    }
+
+    #[tokio::test]
+    async fn merge_watch_changes_only_the_items_it_names() {
+        use crate::watch_state::{ItemWatch, WatchUpdate};
+        let st = Store::in_memory();
+        let up = |s, e, played| WatchUpdate {
+            media_type: MediaType::Show,
+            tmdb_id: 7,
+            item: ItemWatch {
+                season: s,
+                episode: e,
+                played,
+                position_secs: 0,
+                last_played_at: Some(10),
+            },
+        };
+        st.merge_watch("u1".into(), vec![up(1, 1, true), up(1, 2, true)])
+            .await
+            .unwrap();
+        st.merge_watch("u1".into(), vec![up(1, 2, false)])
+            .await
+            .unwrap();
+        let w = st.get_watch("u1".into(), MediaType::Show, 7).await.unwrap();
+        assert_eq!(w.watched(None), vec![(1, 1)]);
+    }
+
+    #[tokio::test]
+    async fn merge_watch_removes_a_title_left_with_no_items_and_keeps_users_apart() {
+        use crate::watch_state::{ItemWatch, WatchUpdate};
+        let st = Store::in_memory();
+        let up = |t, played| WatchUpdate {
+            media_type: MediaType::Movie,
+            tmdb_id: t,
+            item: ItemWatch {
+                season: 0,
+                episode: 0,
+                played,
+                position_secs: 0,
+                last_played_at: Some(10),
+            },
+        };
+        st.merge_watch("u1".into(), vec![up(1, true)])
+            .await
+            .unwrap();
+        st.merge_watch("u2".into(), vec![up(1, true)])
+            .await
+            .unwrap();
+        st.merge_watch("u1".into(), vec![up(1, false)])
+            .await
+            .unwrap();
+        assert!(st
+            .get_watch("u1".into(), MediaType::Movie, 1)
+            .await
+            .is_none());
+        assert!(st
+            .get_watch("u2".into(), MediaType::Movie, 1)
+            .await
+            .is_some());
+        let all = st.all_watch().await;
+        assert_eq!(all.len(), 1);
+        assert_eq!(
+            (all[0].0.as_str(), all[0].1.clone(), all[0].2),
+            ("u2", MediaType::Movie, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_user_deletes_the_users_watch_state_only() {
+        use crate::watch_state::{ItemWatch, WatchUpdate};
+        let st = Store::in_memory();
+        let up = WatchUpdate {
+            media_type: MediaType::Movie,
+            tmdb_id: 1,
+            item: ItemWatch {
+                season: 0,
+                episode: 0,
+                played: true,
+                position_secs: 0,
+                last_played_at: Some(10),
+            },
+        };
+        st.merge_watch("u1".into(), vec![up.clone()]).await.unwrap();
+        st.merge_watch("u10".into(), vec![up]).await.unwrap();
+        st.remove_user("u1".into(), 5).await.unwrap();
+        assert!(st
+            .get_watch("u1".into(), MediaType::Movie, 1)
+            .await
+            .is_none());
+        assert!(st
+            .get_watch("u10".into(), MediaType::Movie, 1)
+            .await
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn titles_round_trip_per_media_type() {
+        use crate::titles::TitleRecord;
+        let st = Store::in_memory();
+        let rec = |t: &str| TitleRecord {
+            title: t.into(),
+            year: Some("2001".into()),
+            status: None,
+            overview: String::new(),
+            poster_path: None,
+            imdb_id: None,
+            episode_count: None,
+            fetched_at: 9,
+        };
+        st.put_title(MediaType::Movie, 7, rec("Film"))
+            .await
+            .unwrap();
+        st.put_title(MediaType::Show, 7, rec("Show")).await.unwrap();
+        assert_eq!(
+            st.get_title(MediaType::Show, 7).await.unwrap().title,
+            "Show"
+        );
+        assert_eq!(st.get_title(MediaType::Movie, 8).await, None);
+        assert_eq!(st.all_titles().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn fetch_misses_count_up_and_clear_per_title() {
+        use crate::fetch_pacing::FetchMiss;
+        let st = Store::in_memory();
+        st.record_fetch_miss(episode_slot(7, 1, 1), 100)
+            .await
+            .unwrap();
+        st.record_fetch_miss(episode_slot(7, 1, 1), 200)
+            .await
+            .unwrap();
+        st.record_fetch_miss(movie_slot(7), 300).await.unwrap();
+        assert_eq!(
+            st.all_fetch_misses().await[&episode_slot(7, 1, 1)],
+            FetchMiss {
+                misses: 2,
+                last_at: 200
+            }
+        );
+        st.clear_fetch_misses_for(MediaType::Show, 7).await.unwrap();
+        assert_eq!(
+            st.all_fetch_misses().await.len(),
+            1,
+            "the movie with the same id keeps its record"
+        );
+    }
+
+    #[tokio::test]
+    async fn clearing_a_shows_misses_leaves_longer_ids_and_clearing_a_movie_leaves_episodes() {
+        let st = Store::in_memory();
+        st.record_fetch_miss(episode_slot(7, 1, 1), 1)
+            .await
+            .unwrap();
+        st.record_fetch_miss(episode_slot(70, 1, 1), 1)
+            .await
+            .unwrap();
+        st.record_fetch_miss(movie_slot(7), 1).await.unwrap();
+        st.record_fetch_miss(movie_slot(70), 1).await.unwrap();
+        st.clear_fetch_misses_for(MediaType::Show, 7).await.unwrap();
+        let left = st.all_fetch_misses().await;
+        assert!(left.contains_key(&episode_slot(70, 1, 1)));
+        assert!(left.contains_key(&movie_slot(7)));
+        st.clear_fetch_misses_for(MediaType::Movie, 7)
+            .await
+            .unwrap();
+        let left = st.all_fetch_misses().await;
+        assert!(!left.contains_key(&movie_slot(7)));
+        assert!(left.contains_key(&movie_slot(70)));
+        st.clear_fetch_miss(movie_slot(70)).await.unwrap();
+        assert_eq!(st.all_fetch_misses().await.len(), 1);
     }
 
     #[tokio::test]

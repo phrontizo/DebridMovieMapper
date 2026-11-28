@@ -13,6 +13,7 @@ pub mod config;
 pub mod dav_fs;
 pub mod enrolment;
 pub mod error;
+pub mod fetch_pacing;
 pub mod identification;
 pub mod jellyfin_client;
 pub mod probe;
@@ -32,6 +33,7 @@ pub mod tasks;
 pub(crate) mod test_log;
 #[cfg(test)]
 pub(crate) mod test_loopback;
+pub mod titles;
 pub mod tmdb_client;
 pub mod torbox_client;
 pub mod trakt_client;
@@ -39,6 +41,7 @@ pub mod upgrade;
 pub mod users;
 pub mod vfs;
 pub mod wanted;
+pub mod watch_state;
 pub mod watchlist;
 
 #[cfg(test)]

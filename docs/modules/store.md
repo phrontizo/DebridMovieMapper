@@ -22,3 +22,11 @@ The `leaving` table maps a `title_key` to the time its last entry left, and a ti
 An `Add` also deletes that user's `list_left` row for the title, a `Remove` of an existing entry writes one, and a `Remove` or `SetKeep` of an entry that does not exist changes nothing.
 `set_leaving_if_unlisted` starts the clock for titles nobody lists and keeps an older clock, and `clear_leaving` drops one.
 `remove_user` deletes the user, their sessions, their entries and their `list_left` rows in one transaction, and returns the titles that started leaving, sorted by type and id.
+Three more tables hold watch state, title details and fetch misses, created by `ensure_schema` with no migration step.
+The `watch_state` table holds a `TitleWatch` per user and title, keyed by `<user id>|<m|s>|<tmdb id>` like the watchlist (`get_watch`, `all_watch`).
+`merge_watch` applies a batch of `WatchUpdate`s for one user in one write transaction, reading each title's stored state, applying the updates and writing it back, and it removes the row of a title left with no items.
+The `titles` table holds the cached `TitleRecord` of a title under its `title_key` (`get_title`, `put_title`, `all_titles`).
+The `fetch_misses` table holds a `FetchMiss` per slot, keyed by `movie_slot` or `episode_slot`.
+`all_fetch_misses` returns them as a map, and `record_fetch_miss` adds one miss and stamps the time in one transaction.
+`clear_fetch_miss` drops one slot, and `clear_fetch_misses_for` drops a movie's `m|<id>` slot or every `e|<id>|...` slot of a show, so a show never clears a movie that shares its id.
+`remove_user` also deletes the user's `watch_state` rows in the same transaction.
