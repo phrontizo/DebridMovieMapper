@@ -8,7 +8,7 @@ Exactly one provider is active per deployment, selected at startup by which toke
 
 The users' watchlists, kept in the service's own database, decide what the library holds.
 A listed movie the library lacks is fetched, and a listed show gets every aired regular episode that some listing user has not watched.
-A title on no list is leaving, and `REMOVAL_DELAY_SECS` (a week by default) after it left its last list the reconcile job removes every copy of it, whoever added it, unless one copy holds several films.
+A title on no list is leaving, and `REMOVAL_DELAY_SECS` (a week by default) after it left its last list the reconcile job removes every copy of it, whoever added it, unless one copy holds several films or a listed copy is not identified yet.
 A title with no leaving time, such as one in a database where nobody has a list yet, is never removed.
 The account mirror, dedup, the best-copy selection repoint and the daily upgrade engine run over everything already in the account.
 `observe` also still deletes and blacklists any owned torrent Real-Debrid reports as `magnet_error`/`dead`/`error`/`virus` (mirror and `Manual` records included, provided the record has an IMDB id) and replaces it with a freshly scraped release when the record names a movie or an episode.

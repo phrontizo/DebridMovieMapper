@@ -66,8 +66,9 @@ Both read the lists through `group_listers_by_title`: each listed title's lister
 It fetches a listed movie the library lacks or has lost, and removes every copy of a title nobody lists, mirror and engine alike, once `REMOVAL_DELAY_SECS` have passed since its leaving time (`Store::all_leaving`).
 A title with no leaving time is never removed, so a database where nobody has a list yet plans nothing.
 A title with a multi-film copy (`multi_feature_hashes` of the persisted identifications) is never removed, its single-film copies included.
+Nor is a title while a copy of it that is in the provider listing has no persisted identification, since that copy might hold several films; once the scan loop identifies it, the title is removed on a later run if it is still due.
 A fetch records one `Watchlist` provenance entry per lister (`provenance_from_listers`) merged with the group's provenance.
-It takes its IMDB id from the title's `titles` record, else from the first non-empty `request.imdb_id` of its owned group, else from TMDB's `external_ids`.
+It takes its IMDB id from the first non-empty `request.imdb_id` of the title's owned group, else from its `titles` record, else from TMDB's `external_ids`.
 `monitor_episodes` reads each listed show's aired episodes from TMDB and fetches what `plan_episode_actions` plans; it never removes anything.
 An aired set left incomplete by a failed TMDB lookup only fetches the episodes it holds.
 Once an add finds the provider busy, either job adds nothing more for the rest of its run (`BusyProvider`); a listing that cannot be fetched ends the run without action.

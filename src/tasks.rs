@@ -1899,7 +1899,8 @@ pub(crate) enum ReconcileOp {
         season: Option<u32>,
         episode: Option<u32>,
         provenance: Provenance,
-        /// The title's stored IMDB id (preferred over asking TMDB's `external_ids` again).
+        /// The IMDB id of an owned copy, else of the title record (preferred over asking TMDB's
+        /// `external_ids` again).
         imdb_id: Option<String>,
         /// The oldest `added_at` among the listers who added the title in the UI.
         ui_added_at: Option<u64>,
@@ -1912,8 +1913,8 @@ pub(crate) enum ReconcileOp {
     },
 }
 
-/// The IMDB id to fetch a title with: its `titles` record's, else the first non-empty
-/// `request.imdb_id` of its owned group. `None` leaves it to TMDB's `external_ids`
+/// The IMDB id to fetch a title with: the first non-empty `request.imdb_id` of its owned group,
+/// else its `titles` record's. `None` leaves it to TMDB's `external_ids`
 /// ([`build_acquire_request`]), which are incomplete for some titles (e.g. a TVDB-only show).
 async fn stored_imdb_id(
     store: &Store,
@@ -1921,12 +1922,14 @@ async fn stored_imdb_id(
     tmdb_id: u64,
     owned_group: Option<&OwnedGroup>,
 ) -> Option<String> {
+    if let Some(id) = owned_group.and_then(|g| g.imdb_id.clone()) {
+        return Some(id);
+    }
     store
         .get_title(media_type, tmdb_id)
         .await
         .and_then(|t| t.imdb_id)
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| owned_group.and_then(|g| g.imdb_id.clone()))
 }
 
 /// Pick the IMDB id to scrape with: the stored one (`hint`, preferred) else TMDB's `external_ids`
@@ -2619,8 +2622,8 @@ pub(crate) async fn group_listers_by_title(
 /// Movies are fetched and fetched again here, and movies and shows alike are removed: a title
 /// nobody lists is removed `removal_delay_secs` after its leaving time (`Store::all_leaving`),
 /// every copy of it (`OwnedGroup::hashes`), unless one of its copies is a multi-film collection
-/// (`multi_feature_hashes` of the persisted identifications). Show episodes are
-/// `monitor_episodes`'.
+/// (`multi_feature_hashes` of the persisted identifications) or a listed copy has no persisted
+/// identification yet. Show episodes are `monitor_episodes`'.
 pub(crate) async fn plan_reconcile_ops(
     store: &Store,
     torrents: &[Torrent],
@@ -2638,22 +2641,36 @@ pub(crate) async fn plan_reconcile_ops(
         .into_iter()
         .map(|(mt, id, since)| ((mt, id), since))
         .collect();
-    // A multi-film collection is recorded as ONE film's copy, yet holds others: removing that film
-    // would delete them too, so its whole title is exempt (as dedup and the upgrade engine skip
-    // such a torrent). Only a title with a leaving time can be removed, so with none there is
-    // nothing to exempt and the identifications aren't read.
-    let collections = if leaving.is_empty() {
-        HashSet::new()
-    } else {
-        let matches = store.load_all_matches().await;
-        multi_feature_hashes(matches.values().map(|(info, _)| info))
-    };
-
     // Presence in the provider listing = available; an absent owned hash is lapsed/lost.
     let present: HashSet<String> = torrents
         .iter()
         .map(|t| t.hash.to_ascii_lowercase())
         .collect();
+    // A multi-film collection is recorded as ONE film's copy, yet holds others: removing that film
+    // would delete them too, so its whole title is exempt (as dedup and the upgrade engine skip
+    // such a torrent). Whether a copy is one is read from the persisted identifications. A listed
+    // copy with none yet (the scan loop hasn't identified it) might be one, so its title is kept
+    // until it is identified; an absent copy can't be deleted and doesn't count. Only a title with
+    // a leaving time can be removed, so with none the identifications aren't read.
+    let (collections, identified): (HashSet<String>, HashSet<String>) = if leaving.is_empty() {
+        (HashSet::new(), HashSet::new())
+    } else {
+        let matches = store.load_all_matches().await;
+        let identified = matches
+            .values()
+            .map(|(info, _)| info.hash.to_ascii_lowercase())
+            .collect();
+        (
+            multi_feature_hashes(matches.values().map(|(info, _)| info)),
+            identified,
+        )
+    };
+    let exempt = |key: &(MediaType, u64), g: &OwnedGroup| {
+        leaving.contains_key(key)
+            && g.hashes.iter().any(|h| {
+                collections.contains(h) || (present.contains(h) && !identified.contains(h))
+            })
+    };
     // A wholesale-empty listing the scan loop hasn't accepted: every owned title counts as
     // available (no lapsed re-acquire), and no removal is planned — `execute_remove` can't delete a
     // torrent it can't see, and dropping the record would orphan the torrent as a mirror copy.
@@ -2688,8 +2705,7 @@ pub(crate) async fn plan_reconcile_ops(
             }),
             aired_episodes: Vec::new(),
             leaving_since: leaving.get(&key).copied(),
-            exempt_from_removal: owned_group
-                .is_some_and(|g| g.hashes.iter().any(|h| collections.contains(h))),
+            exempt_from_removal: owned_group.is_some_and(|g| exempt(&key, g)),
         };
         for action in reconcile_title(&view, now, removal_delay_secs) {
             match action {
@@ -2855,12 +2871,20 @@ async fn execute_acquire(
     }
 }
 
+/// What one run of `reconcile_wanted` is given besides the shared handles.
+#[derive(Debug, Clone, Copy)]
+pub struct ReconcileRun {
+    /// The time of the run (unix secs).
+    pub now: u64,
+    /// `REMOVAL_DELAY_SECS`: how long a title stays after it left its last list.
+    pub removal_delay_secs: u64,
+}
+
 /// The reconcile job: fetch the listed movies the library lacks or has lost (recording each
 /// lister in the provenance), and remove every copy of a title nobody has listed for
-/// `removal_delay_secs`. Idempotent — re-derives every decision from the store + provider listing
-/// each call. A listing that cannot be fetched ends the run without action; a removal waits for an
-/// idle library (`execute_remove`) and is retried on a later run.
-#[allow(clippy::too_many_arguments)] // shared handles + the removal delay and the time of the run
+/// `run.removal_delay_secs`. Idempotent — re-derives every decision from the store + provider
+/// listing each call. A listing that cannot be fetched ends the run without action; a removal
+/// waits for an idle library (`execute_remove`) and is retried on a later run.
 pub async fn reconcile_wanted(
     engine: &AcquisitionEngine,
     provider: &Arc<dyn DebridProvider>,
@@ -2868,8 +2892,7 @@ pub async fn reconcile_wanted(
     store: &Store,
     read_activity: &Arc<crate::read_activity::ReadActivity>,
     idle_window: Duration,
-    removal_delay_secs: u64,
-    now: u64,
+    run: ReconcileRun,
 ) {
     let torrents = match provider.get_torrents().await {
         Ok(t) => t,
@@ -2878,7 +2901,7 @@ pub async fn reconcile_wanted(
             return;
         }
     };
-    let ops = plan_reconcile_ops(store, &torrents, now, removal_delay_secs).await;
+    let ops = plan_reconcile_ops(store, &torrents, run.now, run.removal_delay_secs).await;
     if !ops.is_empty() {
         let acquires = ops
             .iter()
@@ -7224,6 +7247,36 @@ mod reconcile_wanted_tests {
         );
     }
 
+    /// Persist the scan loop's identification of each `(torrent id, hash)` as a single film.
+    async fn identify(store: &Store, torrents: &[(&str, &str)]) {
+        let rows = torrents
+            .iter()
+            .map(|(id, hash)| {
+                (
+                    id.to_string(),
+                    crate::rd_client::TorrentInfo {
+                        id: id.to_string(),
+                        hash: hash.to_string(),
+                        files: vec![crate::rd_client::TorrentFile {
+                            id: 0,
+                            path: "Film.2001.1080p.mkv".into(),
+                            bytes: 800_000_000,
+                            selected: 1,
+                        }],
+                        ..Default::default()
+                    },
+                    MediaMetadata {
+                        title: "Film".into(),
+                        year: None,
+                        media_type: MediaType::Movie,
+                        external_id: None,
+                    },
+                )
+            })
+            .collect();
+        store.put_matches(rows).await.unwrap();
+    }
+
     // ── group_listers_by_title / provenance_from_listers ─────────────────────
 
     /// Each title's listers, sorted by user id: the entry's keep-forever mark, its UI time only
@@ -7338,10 +7391,10 @@ mod reconcile_wanted_tests {
         );
     }
 
-    /// Without a usable IMDB id in the title record, the first non-empty one of the owned group's
-    /// records is used; a title record's id wins over it once there is one.
+    /// The first non-empty IMDB id of the owned group's records is used, whatever the title record
+    /// holds; a title record's id is used only when no owned record has one.
     #[tokio::test]
-    async fn plan_acquire_falls_back_to_the_imdb_id_of_an_owned_copy() {
+    async fn plan_acquire_takes_the_imdb_id_of_an_owned_copy_first() {
         let store = mem_store();
         list(
             &store,
@@ -7393,7 +7446,52 @@ mod reconcile_wanted_tests {
             .unwrap();
         assert_eq!(
             imdb_of(plan_reconcile_ops(&store, &[], 100, 604_800).await),
-            Some("tt1375666".into())
+            Some("tt0000002".into()),
+            "an owned copy's id wins over the title record's"
+        );
+    }
+
+    /// Where both an owned record and the title record hold an IMDB id and they differ, the owned
+    /// record's is taken; the title record's fills in only when no owned record has one.
+    #[tokio::test]
+    async fn stored_imdb_id_prefers_an_owned_copy_to_the_title_record() {
+        let store = mem_store();
+        store
+            .put_title(MediaType::Show, 60, title_with_imdb("tt0000099"))
+            .await
+            .unwrap();
+        let mut rec = owned_record(60, MediaKind::Series, mirror());
+        rec.request.imdb_id = "tt0000060".into();
+        store.put_owned("pack".into(), rec.clone()).await.unwrap();
+        let groups = group_owned_by_tmdb(&store).await;
+        assert_eq!(
+            stored_imdb_id(
+                &store,
+                MediaType::Show,
+                60,
+                groups.get(&(MediaType::Show, 60))
+            )
+            .await,
+            Some("tt0000060".into())
+        );
+        assert_eq!(
+            stored_imdb_id(&store, MediaType::Show, 60, None).await,
+            Some("tt0000099".into()),
+            "no owned copy: the title record's"
+        );
+        rec.request.imdb_id = String::new();
+        store.put_owned("pack".into(), rec).await.unwrap();
+        let groups = group_owned_by_tmdb(&store).await;
+        assert_eq!(
+            stored_imdb_id(
+                &store,
+                MediaType::Show,
+                60,
+                groups.get(&(MediaType::Show, 60))
+            )
+            .await,
+            Some("tt0000099".into()),
+            "an owned copy with no id: the title record's"
         );
     }
 
@@ -7507,6 +7605,7 @@ mod reconcile_wanted_tests {
             .await
             .unwrap();
         leaving(&store, (MediaType::Movie, 1), 100).await;
+        identify(&store, &[("t1", "ENG"), ("t2", "mir")]).await;
         let torrents = vec![torrent("t1", "ENG"), torrent("t2", "mir")];
         assert!(
             plan_reconcile_ops(&store, &torrents, 100 + 604_799, 604_800)
@@ -7535,6 +7634,7 @@ mod reconcile_wanted_tests {
             .await
             .unwrap();
         leaving(&store, (MediaType::Movie, 2), 0).await;
+        identify(&store, &[("t1", "man")]).await;
         assert_eq!(
             plan_reconcile_ops(&store, &[torrent("t1", "man")], 1, 0).await,
             vec![ReconcileOp::Remove {
@@ -7582,20 +7682,53 @@ mod reconcile_wanted_tests {
             )])
             .await
             .unwrap();
+        identify(&store, &[("tone", "one")]).await;
         leaving(&store, (MediaType::Movie, 1), 100).await;
         let torrents = vec![torrent("tcol", "col"), torrent("tone", "one")];
         assert!(plan_reconcile_ops(&store, &torrents, 10_000_000, 604_800)
             .await
             .is_empty());
 
-        // Without the collection's identification the same title is removed, both copies.
+        // Without the collection's identification, while its torrent is still listed, nobody can
+        // tell whether it holds several films: the title is kept.
         store.remove_matches(vec!["tcol".into()]).await.unwrap();
+        assert!(plan_reconcile_ops(&store, &torrents, 10_000_000, 604_800)
+            .await
+            .is_empty());
+
+        // Gone from the listing as well, it can't be deleted and doesn't count: the title is
+        // removed, both records.
         assert_eq!(
-            plan_reconcile_ops(&store, &torrents, 10_000_000, 604_800).await,
+            plan_reconcile_ops(&store, &[torrent("tone", "one")], 10_000_000, 604_800).await,
             vec![ReconcileOp::Remove {
                 media_type: MediaType::Movie,
                 tmdb_id: 1,
                 hashes: vec!["col".into(), "one".into()]
+            }]
+        );
+    }
+
+    /// A listed copy the scan loop hasn't identified yet may be a multi-film torrent, so its title
+    /// is not removed on this run; once the copy is identified as a single film, it is.
+    #[tokio::test]
+    async fn plan_keeps_a_title_while_a_listed_copy_is_unidentified() {
+        let store = mem_store();
+        store
+            .put_owned("new".into(), owned_record(5, MediaKind::Movie, mirror()))
+            .await
+            .unwrap();
+        leaving(&store, (MediaType::Movie, 5), 0).await;
+        let torrents = vec![torrent("tnew", "NEW")];
+        assert!(plan_reconcile_ops(&store, &torrents, 10_000_000, 604_800)
+            .await
+            .is_empty());
+        identify(&store, &[("tnew", "NEW")]).await;
+        assert_eq!(
+            plan_reconcile_ops(&store, &torrents, 10_000_000, 604_800).await,
+            vec![ReconcileOp::Remove {
+                media_type: MediaType::Movie,
+                tmdb_id: 5,
+                hashes: vec!["new".into()]
             }]
         );
     }
@@ -7618,6 +7751,7 @@ mod reconcile_wanted_tests {
         leaving(&store, (MediaType::Show, 10), 0).await;
         leaving(&store, (MediaType::Show, 11), 0).await;
         list(&store, "u1", MediaType::Show, 10, EntryOrigin::Ui, 1).await;
+        identify(&store, &[("t1", "kept"), ("t2", "gone")]).await;
         let torrents = vec![torrent("t1", "kept"), torrent("t2", "gone")];
         assert_eq!(
             plan_reconcile_ops(&store, &torrents, 10_000_000, 604_800).await,
@@ -8449,8 +8583,10 @@ mod reconcile_wanted_tests {
             &store,
             &idle,
             Duration::from_secs(300),
-            0,
-            10_000_000,
+            ReconcileRun {
+                now: 10_000_000,
+                removal_delay_secs: 0,
+            },
         )
         .await;
 
@@ -8477,6 +8613,7 @@ mod reconcile_wanted_tests {
             .await
             .unwrap();
         leaving(&store, (MediaType::Show, 1396), 1_000).await;
+        identify(&store, &[("t1", "AAA")]).await;
         let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
             torrents: vec![torrent("t1", "AAA")],
@@ -8500,8 +8637,10 @@ mod reconcile_wanted_tests {
                 &store,
                 &idle,
                 Duration::from_secs(300),
-                604_800,
-                now,
+                ReconcileRun {
+                    now,
+                    removal_delay_secs: 604_800,
+                },
             )
         };
 
@@ -8558,6 +8697,7 @@ mod reconcile_wanted_tests {
             .await
             .unwrap();
         leaving(&store, (MediaType::Show, 1396), 0).await;
+        identify(&store, &[("t1", "AAA")]).await;
         let added = Arc::new(std::sync::Mutex::new(Vec::new()));
         let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -8584,8 +8724,10 @@ mod reconcile_wanted_tests {
             &store,
             &idle,
             Duration::from_secs(300),
-            0,
-            100,
+            ReconcileRun {
+                now: 100,
+                removal_delay_secs: 0,
+            },
         )
         .await;
         assert_eq!(

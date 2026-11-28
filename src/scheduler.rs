@@ -24,7 +24,7 @@
 
 use crate::app_state::AppState;
 use crate::jellyfin_sync::sync_all;
-use crate::tasks::{monitor_episodes, reconcile_wanted, run_scan_loop};
+use crate::tasks::{monitor_episodes, reconcile_wanted, run_scan_loop, ReconcileRun};
 use crate::upgrade::run_upgrade_once;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -280,8 +280,10 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
                     &app.store,
                     &app.read_activity,
                     Duration::from_secs(app.config.upgrade.idle_secs),
-                    app.config.watchlist.removal_delay_secs,
-                    crate::now_unix_secs(),
+                    ReconcileRun {
+                        now: crate::now_unix_secs(),
+                        removal_delay_secs: app.config.watchlist.removal_delay_secs,
+                    },
                 )
                 .await;
             }
