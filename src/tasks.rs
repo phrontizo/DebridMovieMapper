@@ -881,6 +881,32 @@ async fn scan_tick(
         // A mirror record written while TMDB was failing has an empty IMDB id that
         // nothing else ever fills (the mirror skips a hash it already owns).
         backfill_missing_imdb_ids(store, tmdb_client, &present).await;
+        // Title details and posters for the UI, for every owned and listed title.
+        let mut titles: Vec<(MediaType, u64)> = store
+            .all_owned()
+            .await
+            .into_iter()
+            .map(|(_, r)| (media_type_of(r.request.kind), r.request.tmdb_id))
+            .chain(
+                store
+                    .all_list_entries()
+                    .await
+                    .into_iter()
+                    .map(|e| (e.media_type, e.tmdb_id)),
+            )
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        titles.retain(|t| seen.insert(t.clone()));
+        let now = crate::now_unix_secs();
+        let refreshed = crate::titles::refresh_titles(store, tmdb_client, &titles, now).await;
+        if refreshed > 0 {
+            info!("Refreshed {refreshed} title record(s) from TMDB");
+        }
+        match store.prune_sessions_before(now).await {
+            Ok(n) if n > 0 => info!("Pruned {n} expired session(s)"),
+            Ok(_) => {}
+            Err(e) => warn!("Could not prune expired sessions: {e}"),
+        }
     }
 
     let current_ids: std::collections::HashSet<&str> =

@@ -848,6 +848,31 @@ pub struct QualitySummary {
 }
 
 impl QualitySummary {
+    /// A short label for the UI, such as `4K Remux`, `1080p BluRay` or `SD HDTV`. A resolution
+    /// without a source tier is just the resolution; nothing known is `Unknown quality`.
+    pub fn label(&self) -> String {
+        let resolution = match self.resolution {
+            0 => None,
+            2160.. => Some("4K"),
+            1080..=2159 => Some("1080p"),
+            720..=1079 => Some("720p"),
+            _ => Some("SD"),
+        };
+        let source = match self.source_tier {
+            8_000.. => Some("Remux"),
+            6_000..=7_999 => Some("BluRay"),
+            3_000..=5_999 => Some("WEB"),
+            1_000..=2_999 => Some("HDTV"),
+            _ => None,
+        };
+        match (resolution, source) {
+            (Some(r), Some(s)) => format!("{r} {s}"),
+            (Some(r), None) => r.to_string(),
+            (None, Some(s)) => s.to_string(),
+            (None, None) => "Unknown quality".to_string(),
+        }
+    }
+
     /// Snapshot a candidate's quality. Always `unverified: false` — the caller sets the flag from
     /// the probe verdict once the release has actually been checked (or couldn't be).
     pub fn of(r: &ReleaseInfo, prefs: &QualityPrefs) -> Self {
@@ -1100,6 +1125,21 @@ pub fn effective_score(q: &QualitySummary, prefs: &QualityPrefs) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quality_labels() {
+        let q = |resolution, source_tier| QualitySummary {
+            resolution,
+            source_tier,
+            ..Default::default()
+        };
+        assert_eq!(q(2160, 8000).label(), "4K Remux");
+        assert_eq!(q(1080, 6000).label(), "1080p BluRay");
+        assert_eq!(q(720, 3000).label(), "720p WEB");
+        assert_eq!(q(480, 1000).label(), "SD HDTV");
+        assert_eq!(q(1080, 0).label(), "1080p");
+        assert_eq!(q(0, 0).label(), "Unknown quality");
+    }
+
     use super::*;
     use crate::config::{MaxResolution, SubReq};
 

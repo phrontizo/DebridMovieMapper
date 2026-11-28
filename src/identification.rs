@@ -2547,6 +2547,8 @@ mod tests {
             popularity,
             vote_average: vote_avg,
             vote_count,
+            poster_path: None,
+            overview: None,
         }
     }
 

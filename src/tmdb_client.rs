@@ -41,6 +41,8 @@ pub struct TmdbSearchResult {
     pub popularity: f64,
     pub vote_average: Option<f64>,
     pub vote_count: Option<u32>,
+    pub poster_path: Option<String>,
+    pub overview: Option<String>,
 }
 
 /// Deserialize the results array LENIENTLY: parse each element independently and DROP any that fail
@@ -143,8 +145,27 @@ const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(100);
 /// The TMDB v3 API root every request is built on.
 const TMDB_API_BASE: &str = "https://api.themoviedb.org/3";
 
+/// The host TMDB serves poster images from; a CDN apart from the API.
+const TMDB_IMAGE_BASE: &str = "https://image.tmdb.org/t/p";
+
+/// What the UI shows of a title, from one TMDB request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TitleCard {
+    pub title: String,
+    pub year: Option<String>,
+    /// `None` for a movie.
+    pub status: Option<ShowStatus>,
+    pub overview: String,
+    pub poster_path: Option<String>,
+    pub imdb_id: Option<String>,
+    /// Regular episodes (seasons above 0) a show lists; `None` for a movie.
+    pub episode_count: Option<u32>,
+}
+
 pub struct TmdbClient {
     client: Client,
+    /// The image root (no trailing `/`): [`TMDB_IMAGE_BASE`], or a loopback server in tests.
+    image_base: String,
     api_key: String,
     /// The API root (no trailing `/`): [`TMDB_API_BASE`], or a loopback server in tests.
     base_url: String,
@@ -163,6 +184,7 @@ impl TmdbClient {
             client,
             api_key,
             base_url: TMDB_API_BASE.to_string(),
+            image_base: TMDB_IMAGE_BASE.to_string(),
             // Start in the past so the first request fires immediately.
             last_request: Mutex::new(Instant::now() - MIN_REQUEST_INTERVAL),
         })
@@ -269,6 +291,49 @@ impl TmdbClient {
             })
             .await?;
         Ok(parse_details(&v, kind))
+    }
+
+    /// Fetch what the UI shows of a title: `/movie/{id}` or `/tv/{id}` with the external ids appended.
+    pub async fn title_card(
+        &self,
+        tmdb_id: u64,
+        kind: crate::vfs::MediaType,
+    ) -> Result<TitleCard, reqwest::Error> {
+        let path = match kind {
+            crate::vfs::MediaType::Movie => "movie",
+            crate::vfs::MediaType::Show => "tv",
+        };
+        let url = format!("{}/{}/{}", self.base_url, path, tmdb_id);
+        let v = self
+            .fetch_with_retry::<serde_json::Value>(|| {
+                self.client.get(&url).query(&[
+                    ("api_key", self.api_key.as_str()),
+                    ("append_to_response", "external_ids"),
+                ])
+            })
+            .await?;
+        Ok(parse_title_card(&v, kind))
+    }
+
+    /// Fetch a poster image from the image host. A plain GET with the client's timeout: the CDN has
+    /// its own limits, so this skips the API's pacing and retry budget. A `size` or `file` that
+    /// could leave the image directory is refused without a request.
+    pub async fn poster(&self, size: &str, file: &str) -> Result<bytes::Bytes, reqwest::Error> {
+        let safe = |part: &str| {
+            !part.is_empty() && !part.contains(['/', '\\', '?', '#', '%']) && !part.contains("..")
+        };
+        if !safe(size) || !safe(file) {
+            // An error without a request: a request that cannot be built.
+            return Err(self.client.get("").build().unwrap_err());
+        }
+        let url = format!("{}/{}/{}", self.image_base, size, file);
+        self.client
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await
     }
 
     /// Resolve a TMDB id to its IMDB id via /{type}/{id}/external_ids.
@@ -588,6 +653,47 @@ pub(crate) fn parse_show_status(v: &serde_json::Value) -> ShowStatus {
     }
 }
 
+/// Parse a TMDB `/movie/{id}` or `/tv/{id}` response (with `external_ids` appended) into a
+/// [`TitleCard`]. Missing fields become empty; an empty IMDB id or poster path is `None`.
+pub(crate) fn parse_title_card(v: &serde_json::Value, kind: crate::vfs::MediaType) -> TitleCard {
+    let text = |key: &str| {
+        v.get(key)
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(String::from)
+    };
+    let is_show = matches!(kind, crate::vfs::MediaType::Show);
+    let (name_key, date_key) = if is_show {
+        ("name", "first_air_date")
+    } else {
+        ("title", "release_date")
+    };
+    // A show whose response lists no seasons has an unknown count, not zero.
+    let episode_count = v
+        .get("seasons")
+        .and_then(|s| s.as_array())
+        .filter(|_| is_show)
+        .map(|seasons| {
+            seasons
+                .iter()
+                .filter(|s| s.get("season_number").and_then(|n| n.as_u64()).unwrap_or(0) > 0)
+                .filter_map(|s| s.get("episode_count").and_then(|n| n.as_u64()))
+                .sum::<u64>() as u32
+        });
+    TitleCard {
+        title: text(name_key).unwrap_or_default(),
+        year: text(date_key)
+            .and_then(|d| d.get(..4).map(String::from))
+            .filter(|y| y.bytes().all(|b| b.is_ascii_digit())),
+        status: is_show.then(|| parse_show_status(v)),
+        overview: text("overview").unwrap_or_default(),
+        poster_path: text("poster_path"),
+        imdb_id: v.get("external_ids").and_then(parse_external_ids),
+        episode_count,
+    }
+}
+
 /// Parse the `episodes` array from a TMDB `/tv/{id}/season/{season}` response into a
 /// `Vec<EpisodeAirDate>`. Elements missing a numeric `episode_number` are skipped.
 /// `air_date` values that are null, missing, empty, or unparseable yield `None`.
@@ -633,6 +739,86 @@ pub(crate) fn parse_season_numbers(v: &serde_json::Value) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vfs::MediaType;
+
+    #[test]
+    fn parse_title_card_reads_a_show() {
+        let v = serde_json::json!({"name":"Game of Thrones","first_air_date":"2011-04-17","status":"Ended","overview":"Nine noble families.",
+            "poster_path":"/abc.jpg","external_ids":{"imdb_id":"tt0944947"},
+            "seasons":[{"season_number":0,"episode_count":50},{"season_number":1,"episode_count":10},{"season_number":2,"episode_count":10}]});
+        let c = parse_title_card(&v, MediaType::Show);
+        assert_eq!(
+            (c.title.as_str(), c.year.as_deref(), c.status),
+            ("Game of Thrones", Some("2011"), Some(ShowStatus::Ended))
+        );
+        assert_eq!(
+            (
+                c.poster_path.as_deref(),
+                c.imdb_id.as_deref(),
+                c.episode_count
+            ),
+            (Some("/abc.jpg"), Some("tt0944947"), Some(20))
+        );
+    }
+
+    #[test]
+    fn parse_title_card_reads_a_movie_and_tolerates_gaps() {
+        let v = serde_json::json!({"title":"Sintel","release_date":"2010-09-27","status":"Released",
+            "overview":"A girl.","poster_path":null,"external_ids":{"imdb_id":""}});
+        let c = parse_title_card(&v, MediaType::Movie);
+        assert_eq!(
+            (c.title.as_str(), c.year.as_deref()),
+            ("Sintel", Some("2010"))
+        );
+        assert_eq!((c.status, c.episode_count), (None, None));
+        assert_eq!((c.poster_path, c.imdb_id), (None, None));
+        let empty = parse_title_card(&serde_json::json!({}), MediaType::Show);
+        assert_eq!((empty.year, empty.episode_count), (None, None));
+    }
+
+    #[tokio::test]
+    async fn title_card_makes_one_request_with_external_ids() {
+        use crate::trakt_client::test_http::{spawn, Reply};
+        let server = spawn(vec![(
+            "/movie/45745?api_key=k&append_to_response=external_ids",
+            Reply::json(r#"{"title":"Sintel","release_date":"2010-09-27","external_ids":{"imdb_id":"tt1727587"}}"#),
+        )])
+        .await;
+        let c = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let card = c.title_card(45745, MediaType::Movie).await.unwrap();
+        assert_eq!(card.imdb_id.as_deref(), Some("tt1727587"));
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn poster_fetches_bytes_and_errors_on_a_bad_status() {
+        use crate::trakt_client::test_http::{spawn, Reply};
+        let server = spawn(vec![("/w185/abc.jpg", Reply::json("IMG"))]).await;
+        let mut c = TmdbClient::offline().await;
+        c.image_base = server.base_url.clone();
+        assert_eq!(&c.poster("w185", "abc.jpg").await.unwrap()[..], b"IMG");
+        assert!(c.poster("w185", "missing.jpg").await.is_err());
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn poster_refuses_a_path_that_could_leave_the_image_directory() {
+        use crate::trakt_client::test_http::spawn;
+        let server = spawn(Vec::new()).await;
+        let mut c = TmdbClient::offline().await;
+        c.image_base = server.base_url.clone();
+        for (size, file) in [
+            ("w185", "../x.jpg"),
+            ("w185", "a/b.jpg"),
+            ("w185", "a.jpg?x=1"),
+            ("../w185", "a.jpg"),
+            ("w/185", "a.jpg"),
+            ("w185", ""),
+        ] {
+            assert!(c.poster(size, file).await.is_err(), "{size} {file}");
+        }
+        assert!(server.requests().is_empty());
+    }
 
     /// `track_search_failures` tells a failed search (here a `404`) from a genuine empty result, and
     /// a search outside its scope (or in another task) is not counted.
@@ -697,6 +883,8 @@ mod tests {
             popularity: 0.0,
             vote_average: None,
             vote_count: None,
+            poster_path: None,
+            overview: None,
         }]);
         assert_eq!(one.into_results(&mut flag).len(), 1);
         assert!(!flag);

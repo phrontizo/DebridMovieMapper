@@ -66,3 +66,5 @@ Also hosts the SP2 Trakt jobs: `sync_trakt` (materialise each user's `wanted` se
 When `acquire` answers an episode with `Acquired` naming a present `Verified` show copy whose `provides` is empty, later runs count that episode as covered by the copy instead of spending a scrape and a provider listing on it every run.
 An entry is dropped once its hash is missing from a trusted (non-suspect) listing, or its record is gone, unsettled or lists episodes; a restart asks once again.
 The destructive `execute_remove` is **idle-gated** (`UPGRADE_IDLE_SECS`, like dedup/upgrade) so a Trigger-A/B removal never interrupts an active stream — important in a multi-user household; a deferred removal is left intact and retried on a later idle tick
+The same daily maintenance step calls `titles::refresh_titles` for every owned and every listed title, without duplicates, and `Store::prune_sessions_before` to drop expired sessions.
+It logs counts only.
