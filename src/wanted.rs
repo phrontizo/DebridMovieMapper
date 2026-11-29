@@ -7,8 +7,9 @@
 //! builds one per listed show with its aired episodes (episodes fetched).
 //!
 //! A title is kept while at least one user lists it. A title nobody lists has a leaving time, and
-//! is removed [`removal_due`] after it, every copy whoever added it. A title with a copy that holds
-//! several films is never removed (`exempt_from_removal`).
+//! is removed [`removal_due`] after it, every copy whoever added it. A film with a copy that holds
+//! several films is never removed, nor is any title while a copy of it in the provider listing is
+//! not yet identified (`exempt_from_removal`).
 
 use crate::vfs::MediaType;
 
@@ -67,7 +68,8 @@ pub struct TitleView {
     pub aired_episodes: Vec<(u32, u32)>,
     /// When the title left its last list. `None` → it has no leaving time and is never removed.
     pub leaving_since: Option<u64>,
-    /// A copy of the title holds several films: never removed.
+    /// Never removed while set: the title is a film with a copy that holds several films, or a
+    /// copy of it in the provider listing is not yet identified.
     pub exempt_from_removal: bool,
 }
 

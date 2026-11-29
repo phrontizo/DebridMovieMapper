@@ -646,7 +646,9 @@ pub enum OwnedStatus {
 /// source.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ProvenanceEntry {
-    /// Added outside the watchlists (legacy / direct). Never auto-removed by the reconciler.
+    /// Added outside the watchlists (legacy records only). The reconciler removes such a copy with
+    /// its title like any other; dedup keeps it, the upgrade pass skips its title,
+    /// `reap_lapsed_superseded` keeps its lapsed record, and setup suggests "keep forever".
     Manual,
     /// A user's watchlist caused the add.
     Watchlist { user: String },
@@ -664,7 +666,7 @@ pub struct Provenance {
 
 impl Default for Provenance {
     /// An owned record with no recorded provenance (e.g. decoded from the pre-provenance
-    /// schema) is treated as a manual add — the safe default the reconciler never removes.
+    /// schema) is treated as a manual add, with what [`ProvenanceEntry::Manual`] still changes.
     fn default() -> Self {
         Provenance::manual()
     }
@@ -695,8 +697,9 @@ impl Provenance {
             }
         }
     }
-    /// True if at least one entry is `Manual`. A title with any manual origin must never be
-    /// auto-removed by the reconciler, whatever the lists say. (The constructors always build a
+    /// True if at least one entry is `Manual`: dedup then keeps the copy, the upgrade pass skips
+    /// its title, `reap_lapsed_superseded` keeps its lapsed record, and setup suggests "keep
+    /// forever"; the reconciler still removes it with its title. (The constructors always build a
     /// non-empty provenance. `entries` is `pub` for multi-entry construction and for the EMPTY
     /// provenance that marks every account-mirror record.)
     pub fn has_manual_entry(&self) -> bool {
