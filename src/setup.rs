@@ -24,6 +24,11 @@ use tracing::info;
 /// The `ui_settings` key the draft is kept under.
 pub const SETUP_DRAFT: &str = "setup_draft";
 
+// The draft types below (`SetupStep`, `DraftUser`, `RowChoice`, `SetupDraft`) are stored as JSON
+// under `SETUP_DRAFT`. A new enum variant, or a new field without `#[serde(default)]`, needs a
+// schema version step (`store::SCHEMA_VERSION`): a build that does not know it cannot read the
+// row.
+
 /// The steps of setup, in order.
 #[derive(
     Debug,

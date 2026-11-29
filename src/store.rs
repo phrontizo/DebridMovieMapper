@@ -29,7 +29,9 @@ use tracing::{error, info, warn};
 ///   `unverified = true` on every owned record whose quality is known and that some `selection` entry
 ///   serves from a non-MKV/MP4 file (a container the probe can never read), so the upgrade pass
 ///   replaces those releases with checked copies.
-/// - v8→v9: additive (users, sessions, ui_settings tables for the web UI); no migration step.
+/// - v8→v9: additive (the users, sessions, ui_settings, watchlist, list_left, leaving, watch_state,
+///   titles, fetch_misses and removed_hashes tables, for the watchlists and the web UI); no
+///   migration step.
 pub const SCHEMA_VERSION: u64 = 9;
 
 /// The shape of every JSON-valued table: a string key mapping to serde_json bytes.
@@ -415,43 +417,59 @@ fn json_err(e: serde_json::Error) -> AppError {
 }
 
 /// [`Store::merge_watch`]'s body inside `txn`: apply `updates` to `user_id`'s stored watch state,
-/// title by title, removing the row of a title left with no items.
+/// title by title. A title's row is written only when the merged state differs from the stored
+/// one, and removed when it is left with no items. Returns how many rows it changed.
 fn merge_watch_in(
     txn: &redb::WriteTransaction,
     user_id: &str,
     updates: Vec<WatchUpdate>,
-) -> Result<(), AppError> {
+) -> Result<usize, AppError> {
     let mut table = txn.open_table(WATCH_STATE_TABLE).map_err(db_err)?;
-    let mut by_title: std::collections::BTreeMap<String, TitleWatch> =
+    // Each title's stored state (`None` for no row) and its state once the updates apply.
+    let mut by_title: std::collections::BTreeMap<String, (Option<TitleWatch>, TitleWatch)> =
         std::collections::BTreeMap::new();
     for u in updates {
         let key = list_key(user_id, &u.media_type, u.tmdb_id);
         if !by_title.contains_key(&key) {
-            let stored = match table.get(key.as_str()).map_err(db_err)? {
-                Some(v) => serde_json::from_slice::<TitleWatch>(v.value()).map_err(|e| {
-                    AppError::Task(format!("watch_state row {key} is unreadable: {e}"))
-                })?,
-                None => TitleWatch::default(),
+            // A row this build cannot decode is written over as if absent, as `commit_setup`
+            // writes over one, so it cannot stop the user's sync for good. Counted as a change.
+            let (stored, merged) = match table.get(key.as_str()).map_err(db_err)? {
+                Some(v) => match serde_json::from_slice::<TitleWatch>(v.value()) {
+                    Ok(w) => (Some(w.clone()), w),
+                    Err(_) => {
+                        warn!("watch_state row {key} does not decode; writing the reading over it");
+                        (Some(TitleWatch::default()), TitleWatch::default())
+                    }
+                },
+                None => (None, TitleWatch::default()),
             };
-            by_title.insert(key.clone(), stored);
+            by_title.insert(key.clone(), (stored, merged));
         }
-        if let Some(w) = by_title.get_mut(&key) {
+        if let Some((_, w)) = by_title.get_mut(&key) {
             w.apply(u.item);
         }
     }
-    for (key, w) in &by_title {
-        if w.items.is_empty() {
-            table.remove(key.as_str()).map_err(db_err)?;
-        } else {
-            let bytes = serde_json::to_vec(w).map_err(|e| {
-                AppError::Task(format!("watch_state row {key} did not serialise: {e}"))
-            })?;
-            table
-                .insert(key.as_str(), bytes.as_slice())
-                .map_err(db_err)?;
+    let mut changed = 0;
+    for (key, (stored, w)) in &by_title {
+        match (stored, w.items.is_empty()) {
+            (None, true) => {}
+            (Some(_), true) => {
+                table.remove(key.as_str()).map_err(db_err)?;
+                changed += 1;
+            }
+            (Some(stored), false) if stored == w => {}
+            _ => {
+                let bytes = serde_json::to_vec(w).map_err(|e| {
+                    AppError::Task(format!("watch_state row {key} did not serialise: {e}"))
+                })?;
+                table
+                    .insert(key.as_str(), bytes.as_slice())
+                    .map_err(db_err)?;
+                changed += 1;
+            }
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// Apply `changes` inside `txn`, as [`Store::apply_list_changes`] describes. Returns the title of
@@ -557,6 +575,12 @@ fn apply_list_changes_in(
     settle_leaving(txn, &touched, now).map_err(db_err)?;
     Ok(taken_off)
 }
+
+// The record types below, from `AcquireRequest` through `WantedRecord`, are stored as JSON rows, as
+// are the record types of `watchlist.rs`, `users.rs`, `setup.rs`, `watch_state.rs` and `titles.rs`.
+// A new enum variant, or a new field without `#[serde(default)]`, in any of them needs a schema
+// version step (`SCHEMA_VERSION` and `run_migrations`): a build that does not know it cannot read
+// the row, so a rollback past it would leave rows that build skips or fails on.
 
 /// The persisted "what to acquire" spec (also used by `acquire.rs`). Stored in `owned_hashes`
 /// so `observe` can re-acquire a title after a stall/failure without external context.
@@ -769,7 +793,7 @@ fn legacy_trakt_behind() -> bool {
 
 /// One (user, media_type, tmdb_id) row of the `wanted` table, which the retired Trakt sync filled.
 /// Nothing writes it any more: it stays so that first-start setup can read the old rows through
-/// `Store::all_wanted` and import them, after which `Store::drop_trakt_data` empties the table.
+/// `Store::all_wanted` and import them, after which `Store::commit_setup` empties the table.
 /// Self-describing: it embeds its own `user`+`media_type`+`tmdb_id`, and `media_type` and the
 /// `WatchedState` variant (Movie/Show) agree.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1124,6 +1148,9 @@ impl Store {
     /// Ensure required tables exist, run any pending migrations, and stamp the
     /// current schema version. Idempotent.
     fn ensure_schema(db: &Database, version: u64) -> Result<(), redb::Error> {
+        // Version 0 is a fresh file or one from before versioning (1.0.x); only the second has
+        // tables already.
+        let unversioned = version == 0 && db.begin_read()?.list_tables()?.next().is_some();
         if version < SCHEMA_VERSION {
             Self::run_migrations(db, version)?;
         }
@@ -1166,6 +1193,13 @@ impl Store {
             }
         }
         write_txn.commit()?;
+        // An earlier build refuses a database stamped with a newer schema, so say when this one
+        // was moved on.
+        if unversioned {
+            info!("The database had no schema version; it is now at schema v{SCHEMA_VERSION}");
+        } else if (1..SCHEMA_VERSION).contains(&version) {
+            info!("Migrated the database from schema v{version} to v{SCHEMA_VERSION}");
+        }
         Ok(())
     }
 
@@ -1194,7 +1228,9 @@ impl Store {
     /// entry points at with a non-MKV/MP4 `file_path` (`release::Container::from_name`), in ONE write
     /// transaction. Idempotent (it only ever sets the flag). Skipped for a fresh DB (from_version 0),
     /// which has no rows.
-    /// v8→v9: additive (users, sessions, ui_settings tables), created by `ensure_schema`; no step here.
+    /// v8→v9: additive (the users, sessions, ui_settings, watchlist, list_left, leaving,
+    /// watch_state, titles, fetch_misses and removed_hashes tables), created by `ensure_schema`; no
+    /// step here.
     fn run_migrations(db: &Database, from_version: u64) -> Result<(), redb::Error> {
         if (3..5).contains(&from_version) {
             let write_txn = db.begin_write()?;
@@ -2829,19 +2865,23 @@ impl Store {
     }
 
     /// Apply `updates` to one user's watch state in one write transaction. Each title's stored
-    /// state is read, changed with `TitleWatch::apply` and written back; a title left with no
-    /// items has its row removed.
+    /// state is read and changed with `TitleWatch::apply`, and its row is written back only when
+    /// the result differs; a title left with no items has its row removed. Returns how many rows
+    /// changed. With none changed, nothing is committed.
     pub async fn merge_watch(
         &self,
         user_id: String,
         updates: Vec<WatchUpdate>,
-    ) -> Result<(), AppError> {
+    ) -> Result<usize, AppError> {
         let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+        let result = tokio::task::spawn_blocking(move || -> Result<usize, AppError> {
             let txn = db.begin_write().map_err(db_err)?;
-            merge_watch_in(&txn, &user_id, updates)?;
-            txn.commit().map_err(db_err)?;
-            Ok(())
+            let changed = merge_watch_in(&txn, &user_id, updates)?;
+            // With nothing changed the transaction is dropped, which aborts it: nothing is written.
+            if changed > 0 {
+                txn.commit().map_err(db_err)?;
+            }
+            Ok(changed)
         })
         .await;
         Self::flatten_join_app(result)
@@ -2865,6 +2905,93 @@ impl Store {
     ) -> Result<(), AppError> {
         let key = title_key(&media_type, tmdb_id);
         self.put_json(TITLES_TABLE, key, &rec, "title").await
+    }
+
+    /// Write `rec` as the title's record only while it has none, in one write transaction, and say
+    /// whether it wrote. A record that exists, even one written a moment ago by a refresh, is left
+    /// as it is. The search page stores its stubs with it.
+    pub async fn put_title_if_absent(
+        &self,
+        media_type: crate::vfs::MediaType,
+        tmdb_id: u64,
+        rec: TitleRecord,
+    ) -> Result<bool, AppError> {
+        let key = title_key(&media_type, tmdb_id);
+        let bytes = serde_json::to_vec(&rec).map_err(json_err)?;
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<bool, redb::Error> {
+            let txn = db.begin_write()?;
+            let wrote = {
+                let mut table = txn.open_table(TITLES_TABLE)?;
+                if table.get(key.as_str())?.is_some() {
+                    false
+                } else {
+                    table.insert(key.as_str(), bytes.as_slice())?;
+                    true
+                }
+            };
+            txn.commit()?;
+            Ok(wrote)
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
+    /// Delete, in one write transaction, every title record nothing names: no owned record, no
+    /// list entry, no left record, no leaving time and no fetch miss is for that title. A record
+    /// that holds an IMDB id is kept, since it may be the only copy of an id setup imported, and
+    /// so is one that does not decode. Every table is read in the same transaction, and a read
+    /// that fails fails the call with nothing deleted. Returns how many records it deleted. The
+    /// scan loop's daily maintenance runs it.
+    pub async fn prune_unnamed_titles(&self) -> Result<usize, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<usize, redb::Error> {
+            let txn = db.begin_write()?;
+            let pruned = {
+                let mut named =
+                    owned_title_keys(&txn.open_table(OWNED_TABLE)?, "prune_unnamed_titles")?;
+                // The watchlist and left keys are `<user id>|<title key>`.
+                for def in [WATCHLIST_TABLE, LIST_LEFT_TABLE] {
+                    for row in txn.open_table(def)?.iter()? {
+                        let (k, _) = row?;
+                        if let Some((_, title)) = k.value().split_once('|') {
+                            named.insert(title.to_string());
+                        }
+                    }
+                }
+                for row in txn.open_table(LEAVING_TABLE)?.iter()? {
+                    let (k, _) = row?;
+                    named.insert(k.value().to_string());
+                }
+                for row in txn.open_table(FETCH_MISSES_TABLE)?.iter()? {
+                    let (k, _) = row?;
+                    if let Some((media_type, id)) = title_of_miss_slot(k.value()) {
+                        named.insert(title_key(&media_type, id));
+                    }
+                }
+                let mut titles = txn.open_table(TITLES_TABLE)?;
+                let mut unnamed = Vec::new();
+                for row in titles.iter()? {
+                    let (k, v) = row?;
+                    if named.contains(k.value()) {
+                        continue;
+                    }
+                    let without_imdb = serde_json::from_slice::<TitleRecord>(v.value())
+                        .is_ok_and(|r| r.imdb_id.as_deref().is_none_or(|i| i.trim().is_empty()));
+                    if without_imdb {
+                        unnamed.push(k.value().to_string());
+                    }
+                }
+                for k in &unnamed {
+                    titles.remove(k.as_str())?;
+                }
+                unnamed.len()
+            };
+            txn.commit()?;
+            Ok(pruned)
+        })
+        .await;
+        Self::flatten_join(result)
     }
 
     /// Every cached title, ordered by key. A row with an unreadable key is logged and skipped.
@@ -2901,43 +3028,57 @@ impl Store {
     /// Count one more miss for `slot` and stamp it with `now`, in one write transaction.
     pub async fn record_fetch_miss(&self, slot: String, now: u64) -> Result<(), AppError> {
         let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
-            let txn = db.begin_write().map_err(|e| AppError::Db(e.into()))?;
-            {
-                let mut table = txn
-                    .open_table(FETCH_MISSES_TABLE)
-                    .map_err(|e| AppError::Db(e.into()))?;
-                let previous = match table
-                    .get(slot.as_str())
-                    .map_err(|e| AppError::Db(e.into()))?
-                {
-                    Some(v) => {
-                        serde_json::from_slice::<FetchMiss>(v.value())
-                            .map_err(|e| {
-                                AppError::Task(format!(
-                                    "fetch_misses row {slot} is unreadable: {e}"
-                                ))
-                            })?
-                            .misses
-                    }
-                    None => 0,
-                };
-                let miss = FetchMiss {
-                    misses: previous.saturating_add(1),
-                    last_at: now,
-                };
-                let bytes = serde_json::to_vec(&miss).map_err(|e| {
-                    AppError::Task(format!("fetch_misses row {slot} did not serialise: {e}"))
-                })?;
-                table
-                    .insert(slot.as_str(), bytes.as_slice())
-                    .map_err(|e| AppError::Db(e.into()))?;
-            }
-            txn.commit().map_err(|e| AppError::Db(e.into()))?;
-            Ok(())
-        })
-        .await;
+        let result =
+            tokio::task::spawn_blocking(move || Self::record_fetch_miss_in(&db, &slot, now)).await;
         Self::flatten_join_app(result)
+    }
+
+    /// The blocking part of [`Self::record_fetch_miss`], split out so a test can run it on its own
+    /// thread and capture what it logs.
+    fn record_fetch_miss_in(db: &Database, slot: &str, now: u64) -> Result<(), AppError> {
+        let txn = db.begin_write().map_err(|e| AppError::Db(e.into()))?;
+        {
+            let mut table = txn
+                .open_table(FETCH_MISSES_TABLE)
+                .map_err(|e| AppError::Db(e.into()))?;
+            // A row this build cannot decode is written over as a first miss, as `commit_setup`
+            // writes over one, so it cannot stop the slot's back-off for good.
+            let previous = match table.get(slot).map_err(|e| AppError::Db(e.into()))? {
+                Some(v) => {
+                    match serde_json::from_slice::<FetchMiss>(v.value()) {
+                        Ok(miss) => miss.misses,
+                        Err(_) => {
+                            warn!("fetch_misses row {slot} does not decode; writing a first miss over it");
+                            0
+                        }
+                    }
+                }
+                None => 0,
+            };
+            let miss = FetchMiss {
+                misses: previous.saturating_add(1),
+                last_at: now,
+            };
+            let bytes = serde_json::to_vec(&miss).map_err(|e| {
+                AppError::Task(format!("fetch_misses row {slot} did not serialise: {e}"))
+            })?;
+            table
+                .insert(slot, bytes.as_slice())
+                .map_err(|e| AppError::Db(e.into()))?;
+        }
+        txn.commit().map_err(|e| AppError::Db(e.into()))?;
+        Ok(())
+    }
+
+    /// Test helper: write `bytes` as the fetch-miss row of `slot`, as they are.
+    #[cfg(test)]
+    pub(crate) fn put_raw_fetch_miss_row(&self, slot: &str, bytes: &[u8]) {
+        let txn = self.db.begin_write().unwrap();
+        txn.open_table(FETCH_MISSES_TABLE)
+            .unwrap()
+            .insert(slot, bytes)
+            .unwrap();
+        txn.commit().unwrap();
     }
 
     /// Forget the misses of one slot.
@@ -3581,23 +3722,6 @@ impl Store {
         names
     }
 
-    /// Empty the `trakt_tokens` and `wanted` tables in one write transaction. The tables stay in
-    /// place. Setup calls this once the stored lists are imported or declined.
-    pub async fn drop_trakt_data(&self) -> Result<(), AppError> {
-        let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
-            let txn = db.begin_write()?;
-            {
-                txn.open_table(TRAKT_TOKENS_TABLE)?.retain(|_, _| false)?;
-                txn.open_table(WANTED_TABLE)?.retain(|_, _| false)?;
-            }
-            txn.commit()?;
-            Ok(())
-        })
-        .await;
-        Self::flatten_join(result)
-    }
-
     /// Upsert one `trakt_tokens` row. Test-only: nothing writes Trakt tokens any more.
     #[cfg(test)]
     pub(crate) async fn put_trakt_tokens(
@@ -3639,7 +3763,7 @@ impl Store {
         self.get_json(WANTED_TABLE, key, "get_wanted").await
     }
 
-    /// Remove one `wanted` row. Test-only: production empties the table with `drop_trakt_data`.
+    /// Remove one `wanted` row. Test-only: production empties the table in `commit_setup`.
     #[cfg(test)]
     pub async fn remove_wanted(
         &self,
@@ -4753,6 +4877,72 @@ mod tests {
             !std::path::Path::new(&tmp.corrupt_path()).exists(),
             "a valid unversioned DB must NOT be moved aside"
         );
+        assert_eq!(
+            Store::read_version(&store.db).unwrap(),
+            9,
+            "it is stamped with the current schema"
+        );
+        assert!(
+            store.setup_finished_at().await.is_none(),
+            "an upgraded install starts with setup unfinished"
+        );
+    }
+
+    /// Opening a database at an older schema logs at info the version it was and the version it
+    /// is now; one with tables but no schema version (a 1.0.x install) says it had none. A fresh
+    /// database and one already current log neither.
+    #[test]
+    fn opening_logs_a_migration_and_a_database_with_no_schema_version() {
+        let open_logs = |name: &str, setup: &dyn Fn(&Database)| {
+            let tmp = TempDb::new(name);
+            {
+                let db = Database::create(&tmp.path).unwrap();
+                setup(&db);
+            }
+            let logs = crate::test_log::capture(tracing::Level::INFO, || {
+                Store::open(&tmp.path).unwrap();
+            });
+            let again = crate::test_log::capture(tracing::Level::INFO, || {
+                Store::open(&tmp.path).unwrap();
+            });
+            (logs, again)
+        };
+        let stamped = |version: u64| {
+            move |db: &Database| {
+                let txn = db.begin_write().unwrap();
+                {
+                    let meta_def: TableDefinition<&str, u64> = TableDefinition::new("meta");
+                    let mut m = txn.open_table(meta_def).unwrap();
+                    m.insert("schema_version", &version).unwrap();
+                }
+                txn.commit().unwrap();
+            }
+        };
+        let (logs, again) = open_logs("migrated", &stamped(7));
+        assert!(
+            logs.contains("Migrated the database from schema v7 to v9"),
+            "{logs}"
+        );
+        assert!(!again.contains("schema v"), "already current: {again}");
+
+        let (logs, _) = open_logs("unversioned-log", &|db: &Database| {
+            let txn = db.begin_write().unwrap();
+            {
+                let def: TableDefinition<&str, &[u8]> = TableDefinition::new("matches");
+                txn.open_table(def)
+                    .unwrap()
+                    .insert("x", b"y".as_slice())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        });
+        assert!(
+            logs.contains("The database had no schema version; it is now at schema v9"),
+            "{logs}"
+        );
+
+        let (logs, _) = open_logs("fresh-log", &|_: &Database| {});
+        assert!(!logs.contains("schema v"), "a fresh database: {logs}");
     }
 
     #[tokio::test]
@@ -6365,6 +6555,266 @@ mod tests {
             .unwrap();
     }
 
+    /// `merge_watch` writes a title's row only when the merged state differs from the stored one,
+    /// and returns how many rows changed. A reading that repeats the stored state changes nothing
+    /// and writes nothing: it goes through even while every write fails.
+    #[tokio::test]
+    async fn merge_watch_writes_only_the_rows_that_change() {
+        let item =
+            |played: bool, position_secs: u64, at: Option<u64>| crate::watch_state::ItemWatch {
+                season: 0,
+                episode: 0,
+                played,
+                position_secs,
+                last_played_at: at,
+            };
+        let movie = |id: u64, it: crate::watch_state::ItemWatch| WatchUpdate {
+            media_type: MediaType::Movie,
+            tmdb_id: id,
+            item: it,
+        };
+        let (st, switch) = fail_writes::fail_after_arm_store();
+        let played = item(true, 0, Some(100));
+        assert_eq!(
+            st.merge_watch(
+                "u1".into(),
+                vec![movie(1, played.clone()), movie(2, played.clone())]
+            )
+            .await
+            .unwrap(),
+            2
+        );
+        let per_commit = fail_writes::syncs_per_commit(&st, &switch).await;
+        switch.arm_after(0, per_commit);
+        assert_eq!(
+            st.merge_watch(
+                "u1".into(),
+                vec![movie(1, played.clone()), movie(2, played.clone())]
+            )
+            .await
+            .unwrap(),
+            0,
+            "the same state again writes nothing"
+        );
+        switch.disarm();
+        let st = switch.reopen();
+        // One of two changed; then a row cleared, and cleared again.
+        assert_eq!(
+            st.merge_watch(
+                "u1".into(),
+                vec![
+                    movie(1, played.clone()),
+                    movie(2, item(false, 90, Some(200)))
+                ]
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        let cleared = item(false, 0, None);
+        assert_eq!(
+            st.merge_watch("u1".into(), vec![movie(2, cleared.clone())])
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            st.merge_watch("u1".into(), vec![movie(2, cleared)])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(st.all_watch().await.len(), 1);
+    }
+
+    /// A watch-state row this build cannot decode (from a later build after a rollback, say) does
+    /// not stop that user's sync for good: `merge_watch` writes the new state over it and logs the
+    /// row's key at warn.
+    #[tokio::test]
+    async fn merge_watch_writes_over_a_row_it_cannot_decode() {
+        let st = Store::in_memory();
+        let played = |tmdb_id| WatchUpdate {
+            media_type: MediaType::Movie,
+            tmdb_id,
+            item: crate::watch_state::ItemWatch {
+                season: 0,
+                episode: 0,
+                played: true,
+                position_secs: 0,
+                last_played_at: Some(100),
+            },
+        };
+        st.put_raw_watch_row("u1", MediaType::Movie, 1, b"from a later build");
+        // The blocking part, on this thread, so its log line is captured.
+        let txn = st.db.begin_write().unwrap();
+        let mut changed = None;
+        let logs = crate::test_log::capture(tracing::Level::WARN, || {
+            changed = Some(merge_watch_in(&txn, "u1", vec![played(1)]));
+        });
+        txn.commit().unwrap();
+        assert_eq!(changed.unwrap().unwrap(), 1);
+        assert!(logs.contains("u1|m|1"), "{logs}");
+        assert!(!logs.contains("from a later build"), "{logs}");
+        let w = st
+            .get_watch("u1".into(), MediaType::Movie, 1)
+            .await
+            .unwrap();
+        assert_eq!(w.watched(None), vec![(0, 0)]);
+        // Through the async call too.
+        st.put_raw_watch_row("u1", MediaType::Movie, 2, b"from a later build");
+        assert_eq!(
+            st.merge_watch("u1".into(), vec![played(2)]).await.unwrap(),
+            1
+        );
+    }
+
+    /// A fetch-miss row this build cannot decode does not stop that slot's back-off for good:
+    /// `record_fetch_miss` writes a first miss over it and logs the slot at warn.
+    #[tokio::test]
+    async fn record_fetch_miss_writes_over_a_row_it_cannot_decode() {
+        let st = Store::in_memory();
+        st.put_raw_fetch_miss_row(&movie_slot(1), b"from a later build");
+        let mut result = None;
+        let logs = crate::test_log::capture(tracing::Level::WARN, || {
+            result = Some(Store::record_fetch_miss_in(&st.db, &movie_slot(1), 50));
+        });
+        result.unwrap().unwrap();
+        assert!(logs.contains(&movie_slot(1)), "{logs}");
+        assert!(!logs.contains("from a later build"), "{logs}");
+        let miss = &st.all_fetch_misses().await[&movie_slot(1)];
+        assert_eq!((miss.misses, miss.last_at), (1, 50));
+        // Through the async call too.
+        st.put_raw_fetch_miss_row(&movie_slot(2), b"from a later build");
+        st.record_fetch_miss(movie_slot(2), 60).await.unwrap();
+        assert_eq!(st.all_fetch_misses().await[&movie_slot(2)].misses, 1);
+    }
+
+    /// A title record with no IMDB id.
+    fn bare_title(name: &str) -> TitleRecord {
+        TitleRecord {
+            title: name.into(),
+            year: None,
+            status: None,
+            overview: String::new(),
+            poster_path: None,
+            imdb_id: None,
+            episode_count: None,
+            fetched_at: 0,
+        }
+    }
+
+    /// `put_title_if_absent` writes a record only for a title with none, in one transaction, and
+    /// says whether it wrote; a record that exists stays as it is.
+    #[tokio::test]
+    async fn put_title_if_absent_writes_only_a_missing_record() {
+        let st = Store::in_memory();
+        assert!(st
+            .put_title_if_absent(MediaType::Movie, 1, bare_title("stub"))
+            .await
+            .unwrap());
+        let mut full = bare_title("Full");
+        full.fetched_at = 99;
+        st.put_title(MediaType::Movie, 2, full.clone())
+            .await
+            .unwrap();
+        assert!(!st
+            .put_title_if_absent(MediaType::Movie, 2, bare_title("stub"))
+            .await
+            .unwrap());
+        assert_eq!(st.get_title(MediaType::Movie, 2).await, Some(full));
+        assert_eq!(
+            st.get_title(MediaType::Movie, 1).await,
+            Some(bare_title("stub"))
+        );
+    }
+
+    /// The daily prune deletes a title record nothing names. Each of the five references keeps
+    /// one: an owned record, a list entry, a left record, a leaving time and a fetch miss (a
+    /// show's episode slot names the show, not a movie with its id). A record holding an IMDB id
+    /// is kept too.
+    #[tokio::test]
+    async fn the_title_prune_deletes_only_records_nothing_names() {
+        let st = Store::in_memory();
+        for id in 1..=8 {
+            st.put_title(MediaType::Movie, id, bare_title("m"))
+                .await
+                .unwrap();
+        }
+        st.put_title(MediaType::Show, 6, bare_title("s"))
+            .await
+            .unwrap();
+        // 1: owned. 2: listed. 3: a left record only. 4: a leaving time only. 5: a fetch miss.
+        st.put_owned("h1".into(), owned_of(MediaKind::Movie, 1))
+            .await
+            .unwrap();
+        st.apply_list_changes(
+            vec![
+                ListChange::Add(entry_fixture("u1", MediaType::Movie, 2)),
+                ListChange::Add(entry_fixture("u1", MediaType::Movie, 3)),
+            ],
+            10,
+        )
+        .await
+        .unwrap();
+        st.apply_list_changes(
+            vec![remove("u1", MediaType::Movie, 3, LeftReason::Removed)],
+            20,
+        )
+        .await
+        .unwrap();
+        st.clear_leaving(MediaType::Movie, 3).await.unwrap();
+        st.set_leaving_if_unlisted(vec![(MediaType::Movie, 4)], 30)
+            .await
+            .unwrap();
+        st.record_fetch_miss(movie_slot(5), 40).await.unwrap();
+        // 6: a miss for show 6's episode names show 6, not movie 6.
+        st.record_fetch_miss(episode_slot(6, 1, 2), 40)
+            .await
+            .unwrap();
+        // 7: nothing names it, but it holds an IMDB id. 8: nothing names it.
+        let mut with_imdb = bare_title("m");
+        with_imdb.imdb_id = Some("tt0000007".into());
+        st.put_title(MediaType::Movie, 7, with_imdb).await.unwrap();
+
+        assert_eq!(st.prune_unnamed_titles().await.unwrap(), 2);
+
+        let kept: Vec<(MediaType, u64)> = st
+            .all_titles()
+            .await
+            .into_iter()
+            .map(|(mt, id, _)| (mt, id))
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                (MediaType::Movie, 1),
+                (MediaType::Movie, 2),
+                (MediaType::Movie, 3),
+                (MediaType::Movie, 4),
+                (MediaType::Movie, 5),
+                (MediaType::Movie, 7),
+                (MediaType::Show, 6),
+            ]
+        );
+    }
+
+    /// When any table the prune reads cannot be read, it fails and deletes nothing.
+    #[tokio::test]
+    async fn the_title_prune_deletes_nothing_when_a_read_fails() {
+        for broken in ["owned", "watchlist"] {
+            let st = Store::in_memory();
+            st.put_title(MediaType::Movie, 8, bare_title("m"))
+                .await
+                .unwrap();
+            match broken {
+                "owned" => st.make_setup_table_unreadable(SetupTable::Owned),
+                _ => st.make_watchlist_table_unreadable(),
+            }
+            assert!(st.prune_unnamed_titles().await.is_err(), "{broken}");
+            assert_eq!(st.all_titles().await.len(), 1, "{broken}");
+        }
+    }
+
     #[tokio::test]
     async fn clear_leaving_where_unowned_clears_an_unowned_title_and_its_misses_only() {
         let st = Store::in_memory();
@@ -7472,7 +7922,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trakt_usernames_lists_names_without_tokens_and_drop_trakt_data_empties_both_tables() {
+    async fn trakt_usernames_lists_names_without_tokens() {
         let tmp = TempDb::new("trakt_usernames_drop");
         drop(Store::open(&tmp.path).unwrap());
         {
@@ -7521,9 +7971,6 @@ mod tests {
             "the log must not carry a token or the row's text: {logs:?}"
         );
         assert_eq!(store.all_wanted().await.len(), 2);
-        store.drop_trakt_data().await.unwrap();
-        assert!(store.trakt_usernames().await.is_empty());
-        assert!(store.all_wanted().await.is_empty());
     }
 
     /// `replace_quality_if_eq` replaces a `Verified` record's quality only while it still equals the

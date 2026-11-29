@@ -30,6 +30,7 @@ It then takes the user-changes lock (`users::user_changes_guard`) and reads the 
 When the user is gone, or is no longer linked to the Jellyfin account just read, the reading is discarded and `sync_user` returns 0, so a link moved during a pass never has the old account's state written over the new account's.
 A user record that cannot be read counts as gone, since `Store::get_user` logs the failure and returns nothing.
 Otherwise, still holding the lock, it reads the stored state of the titles the items map to (`stored_state_of`, which `users::link_jellyfin_with_reading` uses too), works out the updates and calls `Store::merge_watch` once.
+`merge_watch` writes only the titles whose state changed, so a reading that repeats the store writes nothing, and `store_reading` and `sync_user` return how many titles changed.
 The lock is never held across a Jellyfin request.
 A link reads Jellyfin holding no lock too, and writes its removals, its reading and the user record in one transaction under the lock, so `store_reading` sees a link either whole or not at all.
 A caller must not hold it, since the lock is a `tokio` mutex that one task cannot take twice; neither `sync_all` nor the users page's add does.
@@ -64,7 +65,7 @@ Stored alone, the one item would make the next full read a later reading, which 
 When the user has stored watch state, only the item is read (`JellyfinClient::user_item`), naming the account by the id the user record holds and the item by the id the event gives, and an item Jellyfin does not hold for that account is unknown.
 Either way it asks Jellyfin holding no lock and stores the reading through `store_reading`, with the same steps under the user-changes lock and the same first-reading rule for an undated item.
 A reading for an account the user is no longer linked to is discarded and gives `Ok(false)`.
-It runs `watchlist::maintain_lists` only after a reading that stored an update; a failed list write is logged at warn, and the event still counts as applied.
+It runs `watchlist::maintain_lists` only after a reading that changed a title's stored state; a failed list write is logged at warn, and the event still counts as applied.
 A failed Jellyfin read, a failed `Store::has_watch_state` and a failed write return their error and write nothing.
 The same rule about the lock applies: a caller must not hold it.
 

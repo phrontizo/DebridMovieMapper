@@ -381,6 +381,27 @@ pub fn retired_settings_in_use(lookup: impl Fn(&str) -> Option<String>) -> Vec<&
         .collect()
 }
 
+/// Warn once, at start-up, naming the retired settings still set ([`retired_settings_in_use`]),
+/// and say nothing when none is. `REMOVE_FINISHED_SHOWS` was a safety switch whose default only
+/// previewed the removal of finished shows, so when it is among them the warning also says what
+/// happens to a finished title now.
+pub fn warn_retired_settings(lookup: impl Fn(&str) -> Option<String>) {
+    let retired = retired_settings_in_use(lookup);
+    if retired.is_empty() {
+        return;
+    }
+    let replaced = if retired.contains(&"REMOVE_FINISHED_SHOWS") {
+        " A finished title now comes off its user's list and leaves the library after \
+         REMOVAL_DELAY_SECS; mark it Keep forever in the web UI to keep it."
+    } else {
+        ""
+    };
+    warn!(
+        "Ignoring retired settings that are still set: {}.{replaced}",
+        retired.join(", ")
+    );
+}
+
 /// Settings for the per-user watchlists and the web UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchlistConfig {
@@ -1011,6 +1032,26 @@ mod tests {
             c.ui_allowed_hosts,
             vec!["media.example.com".to_string(), "tv".to_string()]
         );
+    }
+
+    /// A `REMOVAL_DELAY_SECS` that is not a number falls back to the week, with a warning that
+    /// names the setting.
+    #[test]
+    fn an_unparseable_removal_delay_falls_back_to_a_week_with_a_warning() {
+        let mut c = None;
+        let logs = crate::test_log::capture(tracing::Level::WARN, || {
+            c = Some(WatchlistConfig::from_parts(
+                None,
+                None,
+                Some("a week".into()),
+                None,
+                None,
+                None,
+            ));
+        });
+        assert_eq!(c.unwrap().removal_delay_secs, 604_800);
+        assert!(logs.contains("REMOVAL_DELAY_SECS"), "{logs}");
+        assert_eq!(logs.matches("WARN").count(), 1, "{logs}");
     }
     use super::*;
 
@@ -1781,6 +1822,33 @@ mod tests {
             retired_settings_in_use(env),
             vec!["TRAKT_CATCHUP_LOOKBACK", "REMOVE_FINISHED_SHOWS"]
         );
+    }
+
+    /// The start-up warning names the retired settings still set, and when `REMOVE_FINISHED_SHOWS`
+    /// is among them it says what replaced that safety switch. With none set it says nothing.
+    #[test]
+    fn the_retired_settings_warning_says_what_replaced_remove_finished_shows() {
+        const REPLACED: &str = "A finished title now comes off its user's list and leaves the \
+                                library after REMOVAL_DELAY_SECS; mark it Keep forever in the web \
+                                UI to keep it.";
+        let warned = |set: &'static [&'static str]| {
+            captured_warnings(|| {
+                warn_retired_settings(|name| set.contains(&name).then(|| "x".to_string()))
+            })
+        };
+        let logs = warned(&["TRAKT_CLIENT_ID", "REMOVE_FINISHED_SHOWS"]);
+        assert!(
+            logs.contains(
+                "Ignoring retired settings that are still set: TRAKT_CLIENT_ID, REMOVE_FINISHED_SHOWS."
+            ),
+            "{logs}"
+        );
+        assert!(logs.contains(REPLACED), "{logs}");
+        assert_eq!(logs.matches("WARN").count(), 1, "one warning: {logs}");
+        let logs = warned(&["TRAKT_CLIENT_ID"]);
+        assert!(logs.contains("TRAKT_CLIENT_ID"), "{logs}");
+        assert!(!logs.contains("REMOVAL_DELAY_SECS"), "{logs}");
+        assert!(warned(&[]).is_empty());
     }
 
     #[test]

@@ -13,6 +13,10 @@ use crate::watch_state::TitleWatch;
 use crate::watchlist::{movie_finished, show_probably_finished, ListChange};
 use tracing::warn;
 
+// `Role`, `UserRecord` and `SessionRecord` are stored as JSON rows (the `users` and `sessions`
+// tables). A new enum variant, or a new field without `#[serde(default)]`, needs a schema version
+// step (`store::SCHEMA_VERSION`): a build that does not know it cannot read the row.
+
 /// What a user may do in the web UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Role {

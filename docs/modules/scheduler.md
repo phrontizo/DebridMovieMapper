@@ -9,6 +9,7 @@ Each of their runs is given `FETCH_BUDGET_PER_RUN` and the time from `now_unix_s
 A nudge that arrives while a job runs starts its next run as soon as the current one ends, and any number of such nudges make one run.
 A tick of any of these schedules is cancelled when shutdown fires mid-tick, and a panicking tick is logged and the schedule goes on (`run_tick`).
 The upgrade job's first pass waits `upgrade_first_run_delay` (what is left of the read-activity start-up grace — `ReadActivity::startup_grace_remaining`).
+Its start-up line (`announce_upgrade_engine`) gives the cadence and the first pass, and while first-start setup is not finished it says the engine waits until setup is finished and each pass does nothing until then.
 `run` also creates the episode monitor's `tasks::AssumedCoverage` once and passes it to every `monitor_episodes` tick.
 `run_scan_loop` takes the `AppState` directly.
 When a Jellyfin client is configured, `run` also spawns the Jellyfin watch sync, which wakes every `JELLYFIN_SYNC_INTERVAL_SECS` and runs `jellyfin_job`.

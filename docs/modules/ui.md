@@ -416,7 +416,8 @@ When either search is unavailable the page says "Search is unavailable just now.
 A result the library holds or a list names gets the library's own card.
 Any other result gets a card with the status `NotInLibrary`, built from the result, and its poster goes through `model::poster_file` as a stored record's does.
 A result with no title record gets one written from the result: title, year, poster path and overview, with `fetched_at` 0, so its page and poster work and `ensure_title` refreshes it on first use.
-A record that exists is never written over.
+A record that exists is never written over: the stub goes through `Store::put_title_if_absent`, which checks in its own write transaction, so a record a refresh wrote meanwhile stays.
+A stub that nothing names later (no copy, entry, left record, leaving time or fetch miss) is deleted by the scan loop's daily maintenance, unless it holds an IMDB id (`store.md`).
 When a record was written, the library is read again so that the card of a title it holds uses the new name.
 Each card's buttons carry `back=/ui/search?q=` and the percent-encoded query, so the add returns to the same search.
 The page changes no list: the add button posts to `/ui/list/add`.

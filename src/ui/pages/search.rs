@@ -74,14 +74,13 @@ fn merged(movies: Vec<TmdbSearchResult>, shows: Vec<TmdbSearchResult>) -> Vec<Hi
 }
 
 /// Write a record for each hit that has none, and say whether any was written. A record that
-/// exists is left as it is. A failed write is logged, and the page still shows the result.
+/// exists is left as it is, checked in the write's own transaction (`Store::put_title_if_absent`),
+/// so a stub never replaces a record a refresh wrote meanwhile. A failed write is logged, and the
+/// page still shows the result.
 async fn store_stubs(store: &Store, hits: &[Hit]) -> bool {
     let mut wrote = false;
     for hit in hits {
         let (media_type, id) = hit.key.clone();
-        if store.get_title(media_type.clone(), id).await.is_some() {
-            continue;
-        }
         let r = &hit.result;
         let stub = TitleRecord {
             title: r.title.trim().to_string(),
@@ -93,8 +92,8 @@ async fn store_stubs(store: &Store, hits: &[Hit]) -> bool {
             episode_count: None,
             fetched_at: 0,
         };
-        match store.put_title(media_type, id, stub).await {
-            Ok(()) => wrote = true,
+        match store.put_title_if_absent(media_type, id, stub).await {
+            Ok(written) => wrote |= written,
             Err(e) => warn!("A search result's title record could not be stored: {e}"),
         }
     }

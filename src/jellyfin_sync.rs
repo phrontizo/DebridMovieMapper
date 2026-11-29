@@ -198,8 +198,8 @@ fn undated_stamp(user: &UserRecord, first_reading: bool, now: u64) -> u64 {
 }
 
 /// Store `items`, read from Jellyfin for the account `jellyfin_user_id`, as user `user_id`'s
-/// watch state, returning how many items were updated. `None` when the reading was discarded,
-/// because the user is gone or is no longer linked to that account. A user record that cannot be
+/// watch state, returning how many titles' stored state changed. `None` when the reading was
+/// discarded, because the user is gone or is no longer linked to that account. A user record that cannot be
 /// read counts as gone (`Store::get_user` logs the failure and returns nothing).
 ///
 /// It holds the user-changes lock ([`crate::users::user_changes_guard`]) while it reads the user
@@ -228,11 +228,12 @@ async fn store_reading(
     let previous = stored_state_of(store, &user.id, items, mount).await;
     let stamp = undated_stamp(&user, first_reading, now);
     let updates = updates_for(items, mount, &previous, Some(stamp));
-    let count = updates.len();
-    if count > 0 {
-        store.merge_watch(user.id.clone(), updates).await?;
+    if updates.is_empty() {
+        return Ok(Some(0));
     }
-    Ok(Some(count))
+    // The titles whose stored state changed; a reading that repeats the store changes none.
+    let changed = store.merge_watch(user.id.clone(), updates).await?;
+    Ok(Some(changed))
 }
 
 /// A full reading of the Jellyfin account `account` for user `user_id`: every item Jellyfin holds
@@ -249,8 +250,8 @@ async fn full_reading(
     store_reading(store, jellyfin.mount_path(), user_id, account, &items, now).await
 }
 
-/// Write one user's Jellyfin watch state to the store, returning how many items were updated.
-/// Jellyfin is read first, holding no lock ([`full_reading`]); the reading is then written by
+/// Write one user's Jellyfin watch state to the store, returning how many titles' stored state
+/// changed. Jellyfin is read first, holding no lock ([`full_reading`]); the reading is then written by
 /// [`store_reading`]. A failed Jellyfin read, a failed check of whether the user has watch state
 /// (`Store::has_watch_state`) and a failed write return their error and write nothing. The reading
 /// is discarded, and 0 returned, when the user is gone, their record cannot be read, or they are no
@@ -334,7 +335,7 @@ pub async fn apply_event(
     let Some(count) = stored else {
         return Ok(false);
     };
-    debug!("Jellyfin event applied for user {user_id}: {count} items");
+    debug!("Jellyfin event applied for user {user_id}: {count} title(s) changed");
     if count > 0 {
         if let Err(e) = crate::watchlist::maintain_lists(store, now).await {
             warn!("Watchlist maintenance after a Jellyfin event failed: {e}");

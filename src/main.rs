@@ -383,14 +383,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::warn!("Invalid RUST_LOG directive {directive:?} ({e}); falling back to info");
     }
 
-    let retired =
-        debridmoviemapper::config::retired_settings_in_use(|name| std::env::var(name).ok());
-    if !retired.is_empty() {
-        tracing::warn!(
-            "Ignoring retired settings that are still set: {}",
-            retired.join(", ")
-        );
-    }
+    debridmoviemapper::config::warn_retired_settings(|name| std::env::var(name).ok());
 
     let mut config = Config::from_env().unwrap_or_else(|e| {
         eprintln!("Configuration error: {}", e);

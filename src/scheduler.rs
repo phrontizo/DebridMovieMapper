@@ -301,6 +301,24 @@ where
     }
 }
 
+/// Log that the upgrade engine is on, every `secs` with the first pass after `first`, and, while
+/// first-start setup is not finished, that it waits for setup: until then every pass does nothing.
+async fn announce_upgrade_engine(app: &AppState, secs: u64, first: Duration) {
+    if app.store.setup_finished_at().await.is_some() {
+        info!(
+            "Upgrade engine enabled: re-scoring owned titles every {}s (first pass in {}s, after the start-up idle grace)",
+            secs,
+            first.as_secs()
+        );
+    } else {
+        info!(
+            "Upgrade engine enabled: re-scoring owned titles every {}s, but it waits until first-start setup is finished (until then each pass, the first in {}s, does nothing)",
+            secs,
+            first.as_secs()
+        );
+    }
+}
+
 /// Spawn all background jobs over `app`, returning when all have stopped (after shutdown).
 pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
     let mut handles = Vec::new();
@@ -389,11 +407,7 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
     if app.config.upgrade.enabled() {
         let secs = app.config.upgrade.interval_secs;
         let first = upgrade_first_run_delay(&app);
-        info!(
-            "Upgrade engine enabled: re-scoring owned titles every {}s (first pass in {}s, after the start-up idle grace)",
-            secs,
-            first.as_secs()
-        );
+        announce_upgrade_engine(&app, secs, first).await;
         let upgrade_app = app.clone();
         handles.push(tokio::spawn(periodic_after(
             first,
@@ -546,6 +560,32 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    /// The upgrade engine's start-up line says the engine waits for first-start setup while setup
+    /// is not finished, and does not once it is.
+    #[tokio::test]
+    async fn the_upgrade_engine_start_line_says_it_waits_for_setup() {
+        let app = make_test_app();
+        let first = Duration::from_secs(30);
+        let ((), before) = crate::test_log::capture_async(
+            tracing::Level::INFO,
+            announce_upgrade_engine(&app, 86_400, first),
+        )
+        .await;
+        assert!(before.contains("Upgrade engine enabled"), "{before}");
+        assert!(
+            before.contains("waits until first-start setup is finished"),
+            "{before}"
+        );
+        crate::tasks::test_support::finish_setup(&app.store).await;
+        let ((), after) = crate::test_log::capture_async(
+            tracing::Level::INFO,
+            announce_upgrade_engine(&app, 86_400, first),
+        )
+        .await;
+        assert!(after.contains("Upgrade engine enabled"), "{after}");
+        assert!(!after.contains("first-start setup"), "{after}");
+    }
 
     /// `periodic` runs the job immediately, then once per interval, until shutdown.
     /// Paused-clock: each manual `advance(interval)` fires exactly one timer → one tick, so the

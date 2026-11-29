@@ -12,6 +12,11 @@ use crate::watch_state::{TitleWatch, MOVIE_ITEM};
 use std::collections::{BTreeMap, BTreeSet};
 use tracing::{info, warn};
 
+// `EntryOrigin`, `ListEntry`, `LeftReason` and `LeftRecord` are stored as JSON rows (the
+// `watchlist` and `list_left` tables). A new enum variant, or a new field without
+// `#[serde(default)]`, needs a schema version step (`store::SCHEMA_VERSION`): a build that does not
+// know it cannot read the row.
+
 /// How an entry got onto a user's list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EntryOrigin {

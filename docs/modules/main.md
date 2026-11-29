@@ -5,7 +5,7 @@ Before anything else, `--healthcheck` included, it loads `.env` through dotenvy.
 If a `.env` exists but can't be loaded (a line dotenvy can't parse, such as an unquoted value containing a space, or a read error), it prints a `Configuration error` to stderr and exits 1 (`config::load_dotenv`, whose `dotenv_failure` builds the message). dotenvy stops at the first bad line, so every later setting would otherwise silently take its default.
 The message never repeats the line, which may hold a token.
 A missing `.env` is fine.
-Once the logger is up, `main` warns once, naming the retired settings that are still set to a non-blank value (`config::retired_settings_in_use`), and carries on.
+Once the logger is up, `main` warns once, naming the retired settings that are still set to a non-blank value (`config::warn_retired_settings`), and carries on.
 It takes `Config::password_reset` (from `RESET_PASSWORD_USER` and `RESET_PASSWORD`) out of the config before the config is shared, so the password is not kept in the `AppState`.
 Right after the store opens, and before the UI or the scheduler starts, it applies that reset with `users::reset_password_from_settings`, which logs its outcome at warn and never stops start-up (`users.md`).
 The accept loop is `serve(listener, max_connections, max_rejecters, handler, shutdown)`.

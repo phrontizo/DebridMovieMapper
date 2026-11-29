@@ -37,6 +37,7 @@ The hashes `observe` deleted this tick (it returns them) are dropped from the li
 `record_mirror_owned` returns the titles its pass brought into the library: each title it wrote a new record for that had no owned record in the pass's snapshot, once however many new copies it has, in the order it first recorded them.
 The tick hands them to `watchlist::assign_direct_adds`, which puts each on the designated user's list unless it is listed or leaving, and logs a failure at warn.
 Until first-start setup is finished (`Store::setup_finished_at` is `None`, read once per tick), the tick fetches nothing and removes nothing from the library.
+On its first tick and on every daily prune tick it says so at warn: "First-start setup is not finished: nothing is fetched, upgraded or removed until an admin finishes it at /ui."
 Right before `observe` it calls `AcquisitionEngine::set_fetching_enabled` with whether setup is finished, so `observe` reaps no dead torrent and fetches no replacement for a copy it rejects, though it still settles `Pending` copies.
 It also skips the same-hash duplicate deletion, and passes `dedup_owned` its removal switch off whatever `DEDUP_REMOVE_DUPLICATES` says, so dedup only logs its plan.
 The staging sweep, identification, the VFS, the mirror with its backfills and reapers, the repoint and the daily maintenance run as before, and the first tick after setup is finished runs everything again.
@@ -127,4 +128,5 @@ An entry is dropped once its hash is missing from a trusted (non-suspect) listin
 The destructive `execute_remove` is **idle-gated** (`UPGRADE_IDLE_SECS`, like dedup/upgrade) so a lifecycle removal never interrupts an active stream, which matters in a multi-user household; a deferred removal is left intact and retried on a later run.
 It deletes every listed torrent of each hash, then records the hash as removed and drops the owned record with its authoritative id and selection slots in one transaction; a hash whose delete fails is not recorded.
 The same daily maintenance step calls `titles::refresh_titles` for every owned and every listed title, without duplicates, and `Store::prune_sessions_before` to drop expired sessions.
+After the refresh it calls `Store::prune_unnamed_titles`, which deletes the title records nothing names any more, such as a search's stubs; a failure is logged at warn.
 It logs counts only.

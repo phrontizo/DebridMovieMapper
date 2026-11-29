@@ -139,6 +139,11 @@ async fn resolve_metadata_unless_tmdb_down(
 /// isn't re-tried constantly, short enough to bound the table and let a later better release through.
 const BLACKLIST_TTL_SECS: u64 = 30 * 86_400;
 
+/// What the scan loop logs at warn at start-up and once a day while first-start setup is not
+/// finished.
+const SETUP_PENDING: &str = "First-start setup is not finished: nothing is fetched, upgraded or \
+                             removed until an admin finishes it at /ui.";
+
 /// How long a removal is kept for the account mirror (`Store::removed_hashes`): one day.
 const REMOVED_HASH_TTL_SECS: u64 = 86_400;
 
@@ -453,6 +458,11 @@ async fn scan_tick(
     let is_prune_tick = state.tick.is_multiple_of(state.prune_every_ticks);
     if is_prune_tick {
         state.maintenance_due = true;
+        // At start-up and once a day: the gate holds everything back until setup is finished, and
+        // every job that skips for it says so at debug only.
+        if store.setup_finished_at().await.is_none() {
+            warn!("{SETUP_PENDING}");
+        }
         let now = crate::now_unix_secs();
         let pruned = store
             .prune_blacklist_before(now.saturating_sub(BLACKLIST_TTL_SECS))
@@ -959,6 +969,13 @@ async fn scan_tick(
         let refreshed = crate::titles::refresh_titles(store, tmdb_client, &titles, now).await;
         if refreshed > 0 {
             info!("Refreshed {refreshed} title record(s) from TMDB");
+        }
+        // Searches and title pages store a record for any title asked about; one nothing names
+        // any more is dropped, so the table does not only grow.
+        match store.prune_unnamed_titles().await {
+            Ok(n) if n > 0 => info!("Pruned {n} title record(s) nothing names"),
+            Ok(_) => {}
+            Err(e) => warn!("Could not prune the title records nothing names: {e}"),
         }
         match store.prune_sessions_before(now).await {
             Ok(n) if n > 0 => info!("Pruned {n} expired session(s)"),
@@ -13570,6 +13587,90 @@ mod scan_tick_tests {
         let mut ids = deleted.lock().unwrap().clone();
         ids.sort();
         ids
+    }
+
+    /// The daily maintenance deletes the title records nothing names, such as a search's stubs,
+    /// and keeps the record of an owned title.
+    #[tokio::test]
+    async fn the_daily_maintenance_prunes_title_records_nothing_names() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let stub = |name: &str| crate::titles::TitleRecord {
+            title: name.into(),
+            year: None,
+            status: None,
+            overview: String::new(),
+            poster_path: None,
+            imdb_id: None,
+            episode_count: None,
+            fetched_at: crate::now_unix_secs(),
+        };
+        store
+            .put_title(MediaType::Movie, 1, stub("searched"))
+            .await
+            .unwrap();
+        store
+            .put_owned("h2".into(), movie_record(2, OwnedStatus::Verified, 1080))
+            .await
+            .unwrap();
+        store
+            .put_title(MediaType::Movie, 2, stub("owned"))
+            .await
+            .unwrap();
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
+        let app = super::test_support::test_app(store.clone(), provider, None, false).await;
+        let mut state = ScanState::new(HashMap::new(), 60);
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        assert!(store.get_title(MediaType::Movie, 1).await.is_none());
+        assert!(store.get_title(MediaType::Movie, 2).await.is_some());
+    }
+
+    /// While setup is not finished, the scan loop says so at warn on its first tick (start-up) and
+    /// on each daily prune tick, and not on the ticks between. Once setup is finished it does not.
+    #[tokio::test]
+    async fn the_scan_loop_warns_that_setup_is_pending_at_start_up_and_once_a_day() {
+        const SAYS: &str = "First-start setup is not finished: nothing is fetched, upgraded or \
+                            removed until an admin finishes it at /ui.";
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
+        let app = super::test_support::app_before_setup(store.clone(), provider, None, false).await;
+        // A 60 s scan makes one prune tick in 1440.
+        let mut state = ScanState::new(HashMap::new(), 60);
+        let (_, logs) = crate::test_log::capture_async(
+            tracing::Level::WARN,
+            scan_tick(&app, &mut state, &mut shutdown),
+        )
+        .await;
+        assert_eq!(logs.matches(SAYS).count(), 1, "start-up: {logs}");
+        let (_, logs) = crate::test_log::capture_async(
+            tracing::Level::WARN,
+            scan_tick(&app, &mut state, &mut shutdown),
+        )
+        .await;
+        assert!(!logs.contains(SAYS), "the next tick: {logs}");
+        state.tick = state.prune_every_ticks;
+        let (_, logs) = crate::test_log::capture_async(
+            tracing::Level::WARN,
+            scan_tick(&app, &mut state, &mut shutdown),
+        )
+        .await;
+        assert_eq!(
+            logs.matches(SAYS).count(),
+            1,
+            "the daily prune tick: {logs}"
+        );
+
+        super::test_support::finish_setup(&store).await;
+        let mut state = ScanState::new(HashMap::new(), 60);
+        let (_, logs) = crate::test_log::capture_async(
+            tracing::Level::WARN,
+            scan_tick(&app, &mut state, &mut shutdown),
+        )
+        .await;
+        assert!(!logs.contains("First-start setup"), "after setup: {logs}");
     }
 
     /// Before setup is finished, a tick with `DEDUP_REMOVE_DUPLICATES` on deletes neither the
