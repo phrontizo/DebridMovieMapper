@@ -1,5 +1,7 @@
 //! The frame every UI page shares: the head, the navigation bar and the footer.
 
+use crate::ui::http::safe_back;
+use crate::ui::model::{short_date, Card, CardStatus};
 use crate::users::{Role, UserRecord};
 use maud::{html, Markup, DOCTYPE};
 
@@ -63,5 +65,155 @@ fn nav_link(href: &str, label: &str, current: bool) -> Markup {
         } @else {
             a href=(href) { (label) }
         }
+    }
+}
+
+/// The ribbon over a poster: its text and the style class that colours it. A plain listed title
+/// has none.
+fn ribbon(status: &CardStatus) -> Option<(String, &'static str)> {
+    Some(match status {
+        CardStatus::Listed => return None,
+        CardStatus::Kept => ("Kept".to_string(), "keep"),
+        CardStatus::Leaving { on } => (format!("Leaving {}", short_date(*on)), "leave"),
+        CardStatus::Fetching => ("Fetching".to_string(), "fetch"),
+        CardStatus::NotFoundYet => ("Not found yet".to_string(), "miss"),
+        CardStatus::Collection => ("Collection".to_string(), "other"),
+        CardStatus::Unmatched => ("Unmatched".to_string(), "other"),
+        CardStatus::NotInLibrary => ("Not in the library".to_string(), "other"),
+    })
+}
+
+/// The first letter of a name, in capitals, for the badge that shows who lists a title.
+fn initial(name: &str) -> String {
+    name.chars()
+        .next()
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_default()
+}
+
+fn card_markup(card: &Card) -> Markup {
+    let poster_class = if card.poster.is_some() {
+        "poster"
+    } else {
+        "poster noposter"
+    };
+    let class = match (card.on_my_list, card.kept_by_me) {
+        (_, true) => "card mine kept",
+        (true, false) => "card mine",
+        (false, false) => "card",
+    };
+    html! {
+        article class=(class) {
+            div class=(poster_class) {
+                @if let Some(file) = &card.poster {
+                    img src=(format!("/ui/posters/w342/{file}")) alt=(card.title)
+                        width="342" height="513" loading="lazy";
+                }
+                span.fallback { (card.title) }
+                @if let Some((text, class)) = ribbon(&card.status) {
+                    span class=(format!("ribbon ribbon-{class}")) { (text) }
+                }
+            }
+            div.info {
+                h3.name {
+                    (card.title)
+                    @if let Some(year) = &card.year {
+                        " " span.year { "(" (year) ")" }
+                    }
+                }
+                p.reason { (card.reason) }
+                @if let Some(detail) = &card.detail {
+                    p.detail { (detail) }
+                }
+                @if !card.lister_names.is_empty() {
+                    p.who {
+                        @for name in &card.lister_names {
+                            span.initial title=(name) { (initial(name)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One list for both views. app.js switches the container between the classes "grid" and "rows".
+/// `back` is where a later action returns to; it is kept only when it is a path on this site.
+pub(crate) fn title_list(cards: &[Card], back: &str) -> Markup {
+    let back = safe_back(Some(back), "/ui/library");
+    html! {
+        div class="titles grid" data-back=(back) {
+            @for card in cards {
+                (card_markup(card))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::model::{Card, CardStatus};
+    use crate::vfs::MediaType;
+
+    fn card(title: &str, poster: Option<&str>) -> Card {
+        Card {
+            title_ref: Some((MediaType::Movie, 1)),
+            title: title.into(),
+            year: Some("2010".into()),
+            poster: poster.map(str::to_string),
+            status: CardStatus::Kept,
+            lister_names: vec!["Sam".into(), "Jo".into()],
+            reason: "On your list and Jo's, kept forever".into(),
+            detail: Some("1080p BluRay".into()),
+            on_my_list: true,
+            kept_by_me: true,
+        }
+    }
+
+    #[test]
+    fn the_list_returns_to_a_safe_path_only() {
+        let cards = [card("Alpha", None)];
+        let html = |back| title_list(&cards, back).into_string();
+        assert!(html("/ui/library?show=mine").contains(r#"data-back="/ui/library?show=mine""#));
+        for bad in [
+            "//evil.example/x",
+            "https://evil.example",
+            "/other",
+            "",
+            "/ui/\\x",
+        ] {
+            let out = html(bad);
+            assert!(out.contains(r#"data-back="/ui/library""#), "{bad}: {out}");
+            assert!(!out.contains("evil"), "{bad}: {out}");
+        }
+    }
+
+    #[test]
+    fn a_card_shows_its_status_year_reason_quality_and_the_initials_of_who_lists_it() {
+        let out = title_list(&[card("Alpha", Some("a.jpg"))], "/ui/library").into_string();
+        for part in [
+            "Alpha",
+            "2010",
+            "Kept",
+            "On your list and Jo's, kept forever",
+            "1080p BluRay",
+            r#"title="Sam""#,
+            r#"title="Jo""#,
+        ] {
+            assert!(out.contains(part), "{part} in {out}");
+        }
+        assert!(out.contains(r#"class="poster""#));
+        assert!(!out.contains("noposter"));
+    }
+
+    #[test]
+    fn a_title_and_a_name_are_escaped() {
+        let mut c = card("<b>x</b>", Some("a.jpg"));
+        c.lister_names = vec!["<i>Sam</i>".into()];
+        let out = title_list(&[c], "/ui/library").into_string();
+        assert!(!out.contains("<b>x"), "{out}");
+        assert!(!out.contains("<i>Sam"), "{out}");
+        assert!(out.contains("&lt;b&gt;x&lt;/b&gt;"), "{out}");
     }
 }

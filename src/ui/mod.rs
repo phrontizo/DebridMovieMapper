@@ -9,6 +9,7 @@
 
 pub(crate) mod html;
 pub mod http;
+pub(crate) mod model;
 pub(crate) mod pages;
 
 use crate::app_state::AppState;
@@ -43,6 +44,8 @@ pub struct UiService {
     /// Held while a setup page reads, changes and writes the draft, so two forms sent together
     /// cannot lose one another's change.
     setup_draft: Arc<tokio::sync::Mutex<()>>,
+    /// The posters fetched from TMDB, kept in memory.
+    posters: Arc<pages::library::PosterCache>,
 }
 
 /// A signed-in request, handed to every page.
@@ -51,6 +54,8 @@ pub struct Ctx {
     pub user: UserRecord,
     /// The request's time, in seconds since the Unix epoch.
     pub now: u64,
+    /// The posters already fetched.
+    pub(crate) posters: Arc<pages::library::PosterCache>,
 }
 
 impl UiService {
@@ -60,6 +65,9 @@ impl UiService {
             throttle: Arc::new(SignInThrottle::new()),
             setup_watch: Arc::new(tokio::sync::Mutex::new(None)),
             setup_draft: Arc::new(tokio::sync::Mutex::new(())),
+            posters: Arc::new(pages::library::PosterCache::new(
+                pages::library::POSTER_CACHE_BYTES,
+            )),
         }
     }
 
@@ -182,6 +190,7 @@ impl UiService {
                 app: self.app.clone(),
                 user,
                 now,
+                posters: self.posters.clone(),
             },
             req,
         )

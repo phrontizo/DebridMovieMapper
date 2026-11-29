@@ -10,4 +10,6 @@ A show's `episode_count` is the sum of `seasons[].episode_count` over seasons nu
 `poster(size, file)` fetches an image from the image host (`image_base`, default `https://image.tmdb.org/t/p`) with a plain GET.
 It does not use the API's pacing or retry budget, and any non-2xx status is an error.
 It returns an error without a request when `size` or `file` is empty or contains `/`, `\`, `..`, `?`, `#` or `%`.
+An image larger than `MAX_POSTER_BYTES` (2 MiB) is an error too.
+It is refused on its `Content-Length` when it has one, and otherwise as soon as the body read so far passes the limit.
 `TmdbSearchResult` also carries the optional `poster_path` and `overview`.

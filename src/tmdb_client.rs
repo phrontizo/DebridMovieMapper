@@ -148,6 +148,9 @@ const TMDB_API_BASE: &str = "https://api.themoviedb.org/3";
 /// The host TMDB serves poster images from; a CDN apart from the API.
 const TMDB_IMAGE_BASE: &str = "https://image.tmdb.org/t/p";
 
+/// The largest poster [`TmdbClient::poster`] accepts, in bytes.
+pub(crate) const MAX_POSTER_BYTES: usize = 2 * 1024 * 1024;
+
 /// What the UI shows of a title, from one TMDB request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TitleCard {
@@ -205,6 +208,13 @@ impl TmdbClient {
     pub(crate) async fn offline() -> Self {
         let server = crate::test_loopback::routes::spawn(Vec::new()).await;
         Self::with_base_url("k".into(), server.base_url).unwrap()
+    }
+
+    /// This client with its image host at `base`, so a test serves posters from loopback.
+    #[cfg(test)]
+    pub(crate) fn with_image_base(mut self, base: String) -> Self {
+        self.image_base = base.trim_end_matches('/').to_string();
+        self
     }
 
     pub async fn search_movie(&self, query: &str, year: Option<&str>) -> SearchOutcome {
@@ -317,23 +327,34 @@ impl TmdbClient {
 
     /// Fetch a poster image from the image host. A plain GET with the client's timeout: the CDN has
     /// its own limits, so this skips the API's pacing and retry budget. A `size` or `file` that
-    /// could leave the image directory is refused without a request.
+    /// could leave the image directory is refused without a request. An image larger than
+    /// [`MAX_POSTER_BYTES`] is refused too: on its `Content-Length` when it has one, and otherwise
+    /// as soon as the body passes the limit, without reading the rest.
     pub async fn poster(&self, size: &str, file: &str) -> Result<bytes::Bytes, reqwest::Error> {
+        // An error without a request: a request that cannot be built.
+        let refused = || self.client.get("").build().unwrap_err();
         let safe = |part: &str| {
             !part.is_empty() && !part.contains(['/', '\\', '?', '#', '%']) && !part.contains("..")
         };
         if !safe(size) || !safe(file) {
-            // An error without a request: a request that cannot be built.
-            return Err(self.client.get("").build().unwrap_err());
+            return Err(refused());
         }
         let url = format!("{}/{}/{}", self.image_base, size, file);
-        self.client
-            .get(&url)
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await
+        let mut response = self.client.get(&url).send().await?.error_for_status()?;
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_POSTER_BYTES as u64)
+        {
+            return Err(refused());
+        }
+        let mut body: Vec<u8> = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if body.len() + chunk.len() > MAX_POSTER_BYTES {
+                return Err(refused());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(bytes::Bytes::from(body))
     }
 
     /// Resolve a TMDB id to its IMDB id via /{type}/{id}/external_ids.
@@ -799,6 +820,54 @@ mod tests {
         assert_eq!(&c.poster("w185", "abc.jpg").await.unwrap()[..], b"IMG");
         assert!(c.poster("w185", "missing.jpg").await.is_err());
         assert_eq!(server.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_poster_over_the_size_limit_is_refused() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let at_limit = "x".repeat(MAX_POSTER_BYTES);
+        let over = "x".repeat(MAX_POSTER_BYTES + 1);
+        let server = spawn(vec![
+            ("/w185/ok.jpg", Reply::json(&at_limit)),
+            ("/w185/big.jpg", Reply::json(&over)),
+        ])
+        .await;
+        let mut c = TmdbClient::offline().await;
+        c.image_base = server.base_url.clone();
+        assert_eq!(
+            c.poster("w185", "ok.jpg").await.unwrap().len(),
+            MAX_POSTER_BYTES
+        );
+        assert!(c.poster("w185", "big.jpg").await.is_err());
+    }
+
+    /// A reply with no `Content-Length` is read only up to the limit.
+    #[tokio::test]
+    async fn a_poster_with_no_length_stops_being_read_past_the_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                        .await;
+                    let chunk = vec![b'x'; 64 * 1024];
+                    // Far more than the limit; the client hangs up once it has read enough.
+                    for _ in 0..(8 * MAX_POSTER_BYTES / chunk.len()) {
+                        if sock.write_all(&chunk).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let mut c = TmdbClient::offline().await;
+        c.image_base = base;
+        assert!(c.poster("w185", "endless.jpg").await.is_err());
     }
 
     #[tokio::test]

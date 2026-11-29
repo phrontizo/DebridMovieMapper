@@ -1,5 +1,6 @@
 //! The UI pages. Each answers with a whole response.
 
+pub(crate) mod library;
 pub(crate) mod setup;
 pub(crate) mod signin;
 pub(crate) mod users;
@@ -23,6 +24,12 @@ where
     let path = req.uri().path().to_string();
     if users::is_users_path(&path) {
         return users::handle(ctx, req).await;
+    }
+    if library::is_poster_path(&path) && req.method() == Method::GET {
+        return library::poster(ctx, &path).await;
+    }
+    if library::is_library_path(&path) && req.method() == Method::GET {
+        return library::handle(ctx, req).await;
     }
     match (req.method(), path.as_str()) {
         (&Method::GET, "/ui" | "/ui/") => redirect("/ui/library"),

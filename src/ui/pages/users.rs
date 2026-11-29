@@ -985,7 +985,7 @@ mod tests {
         list(&f.store, &f.alex, &[(MediaType::Movie, 2)]).await;
         let jo_token = session(&f.store, &jo).await;
         let resp = f.ui.handle(signed(get("/ui/library"), &jo_token)).await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "Jo is signed in");
+        assert_eq!(resp.status(), StatusCode::OK, "Jo is signed in");
 
         let resp = f.post(&format!("/ui/users/{}/remove", jo.id), "").await;
 

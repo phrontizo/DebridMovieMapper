@@ -1,0 +1,618 @@
+//! The library page, and the route that serves poster images.
+//!
+//! Every signed-in user sees every title and who lists it. Posters are fetched from TMDB on
+//! demand and kept in memory, because the pages load nothing from other sites.
+
+use super::message;
+use crate::ui::html::{layout, title_list, Nav};
+use crate::ui::http::{harden, page, Form};
+use crate::ui::model::{is_poster_file, load_library, Card, CardStatus};
+use crate::ui::Ctx;
+use bytes::Bytes;
+use dav_server::body::Body;
+use hyper::header::{self, HeaderValue};
+use hyper::{Request, Response, StatusCode};
+use maud::html;
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
+use tracing::{debug, warn};
+
+/// The most image bytes the poster cache keeps.
+pub(crate) const POSTER_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// The poster sizes the route serves.
+const POSTER_SIZES: [&str; 2] = ["w185", "w342"];
+
+/// How long a browser keeps a poster: TMDB's file names change when the image does.
+const POSTER_CACHE_CONTROL: &str = "private, max-age=31536000, immutable";
+
+#[derive(Default)]
+struct CacheState {
+    /// Key to the image and when it was last used.
+    images: HashMap<String, (Bytes, u64)>,
+    bytes: usize,
+    clock: u64,
+}
+
+/// Posters already fetched, dropping the least recently used first when over its cap.
+pub(crate) struct PosterCache {
+    cap_bytes: usize,
+    state: Mutex<CacheState>,
+}
+
+impl PosterCache {
+    pub(crate) fn new(cap_bytes: usize) -> Self {
+        Self {
+            cap_bytes,
+            state: Mutex::new(CacheState::default()),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, CacheState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The image under `key`, counted as used now.
+    pub(crate) fn get(&self, key: &str) -> Option<Bytes> {
+        let mut state = self.state();
+        state.clock += 1;
+        let now = state.clock;
+        let (image, used) = state.images.get_mut(key)?;
+        *used = now;
+        Some(image.clone())
+    }
+
+    /// Keep `image` under `key`, dropping the least recently used images until the cache fits its
+    /// cap. An image larger than the whole cap is not kept.
+    pub(crate) fn insert(&self, key: &str, image: Bytes) {
+        if image.len() > self.cap_bytes {
+            return;
+        }
+        let mut state = self.state();
+        state.clock += 1;
+        let now = state.clock;
+        state.bytes += image.len();
+        if let Some((old, _)) = state.images.insert(key.to_string(), (image, now)) {
+            state.bytes -= old.len();
+        }
+        while state.bytes > self.cap_bytes {
+            let Some(oldest) = state
+                .images
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some((dropped, _)) = state.images.remove(&oldest) {
+                state.bytes -= dropped.len();
+            }
+        }
+    }
+
+    /// How many images it holds.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.state().images.len()
+    }
+}
+
+pub(crate) fn is_library_path(path: &str) -> bool {
+    path == "/ui/library"
+}
+
+pub(crate) fn is_poster_path(path: &str) -> bool {
+    path.starts_with("/ui/posters/")
+}
+
+// ── the posters ──────────────────────────────────────────────────────────────
+
+/// The size and file a poster path names, when both are ones the route serves.
+fn poster_target(path: &str) -> Option<(&str, &str)> {
+    let (size, file) = path.strip_prefix("/ui/posters/")?.split_once('/')?;
+    (POSTER_SIZES.contains(&size) && is_poster_file(file)).then_some((size, file))
+}
+
+/// A response with a status and no body.
+fn bare(status: StatusCode) -> Response<Body> {
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = status;
+    harden(resp.headers_mut());
+    resp
+}
+
+/// Answer `GET /ui/posters/{size}/{file}`: 400 for a size or file the route does not serve, 404
+/// when TMDB cannot supply the image, and otherwise the image, fetched once and kept in memory.
+pub(crate) async fn poster(ctx: Ctx, path: &str) -> Response<Body> {
+    let Some((size, file)) = poster_target(path) else {
+        return bare(StatusCode::BAD_REQUEST);
+    };
+    let key = format!("{size}/{file}");
+    let image = match ctx.posters.get(&key) {
+        Some(image) => image,
+        None => match ctx.app.tmdb_client.poster(size, file).await {
+            Ok(image) => {
+                ctx.posters.insert(&key, image.clone());
+                image
+            }
+            Err(e) => {
+                debug!("A poster could not be fetched: {}", e.without_url());
+                return bare(StatusCode::NOT_FOUND);
+            }
+        },
+    };
+    let content_type = if file.ends_with(".png") {
+        "image/png"
+    } else {
+        "image/jpeg"
+    };
+    let mut resp = Response::new(Body::from(image));
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(POSTER_CACHE_CONTROL),
+    );
+    harden(resp.headers_mut());
+    resp
+}
+
+// ── the page ─────────────────────────────────────────────────────────────────
+
+/// Which titles the page shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    All,
+    Movies,
+    Shows,
+    Mine,
+    Leaving,
+}
+
+impl Filter {
+    const EVERY: [Filter; 5] = [
+        Filter::All,
+        Filter::Movies,
+        Filter::Shows,
+        Filter::Mine,
+        Filter::Leaving,
+    ];
+
+    /// The filter a `show` value names; any other value, or none, shows everything.
+    fn from_value(value: Option<&str>) -> Self {
+        match value {
+            Some("movies") => Filter::Movies,
+            Some("shows") => Filter::Shows,
+            Some("mine") => Filter::Mine,
+            Some("leaving") => Filter::Leaving,
+            _ => Filter::All,
+        }
+    }
+
+    fn value(self) -> &'static str {
+        match self {
+            Filter::All => "all",
+            Filter::Movies => "movies",
+            Filter::Shows => "shows",
+            Filter::Mine => "mine",
+            Filter::Leaving => "leaving",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Filter::All => "All",
+            Filter::Movies => "Movies",
+            Filter::Shows => "Shows",
+            Filter::Mine => "On my list",
+            Filter::Leaving => "Leaving",
+        }
+    }
+
+    fn href(self) -> String {
+        format!("/ui/library?show={}", self.value())
+    }
+
+    fn keeps(self, card: &Card) -> bool {
+        use crate::vfs::MediaType;
+        match self {
+            Filter::All => true,
+            Filter::Movies => matches!(card.title_ref, Some((MediaType::Movie, _))),
+            Filter::Shows => matches!(card.title_ref, Some((MediaType::Show, _))),
+            Filter::Mine => card.on_my_list,
+            Filter::Leaving => matches!(card.status, CardStatus::Leaving { .. }),
+        }
+    }
+}
+
+/// Answer `GET /ui/library`.
+pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
+    let value = req
+        .uri()
+        .query()
+        .and_then(|q| Form::parse(q.as_bytes()).ok())
+        .and_then(|form| form.get("show").map(str::to_string));
+    let filter = Filter::from_value(value.as_deref());
+    let library = match load_library(&ctx.app, ctx.now).await {
+        Ok(library) => library,
+        Err(e) => {
+            warn!("The library page could not read the library: {e}");
+            return message(
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(&ctx.user),
+                "Library unavailable",
+                html! { "The library could not be read. Try again. " a href="/ui/library" { "Back to the library." } },
+            );
+        }
+    };
+    let cards: Vec<Card> = library
+        .cards(&ctx.user)
+        .into_iter()
+        .filter(|card| filter.keeps(card))
+        .collect();
+    let back = if filter == Filter::All {
+        "/ui/library".to_string()
+    } else {
+        filter.href()
+    };
+    page(
+        StatusCode::OK,
+        layout(
+            "Library",
+            Some(&ctx.user),
+            Nav::Library,
+            html! {
+                h1 { "Library" }
+                div.toolbar {
+                    nav.filters aria-label="Filter" {
+                        @for f in Filter::EVERY {
+                            @if f == filter {
+                                a.pill.on href=(f.href()) aria-current="true" { (f.label()) }
+                            } @else {
+                                a.pill href=(f.href()) { (f.label()) }
+                            }
+                        }
+                    }
+                    div.view-switch role="group" aria-label="View" {
+                        button type="button" data-view="grid" { "Grid" }
+                        button type="button" data-view="rows" { "Rows" }
+                    }
+                }
+                @if cards.is_empty() {
+                    p.dim { "Nothing to show here." }
+                } @else {
+                    (title_list(&cards, &back))
+                }
+            },
+        ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::new_token;
+    use crate::store::Store;
+    use crate::test_loopback::routes::{spawn, Reply};
+    use crate::tmdb_client::TmdbClient;
+    use crate::ui::model::test_support::*;
+    use crate::ui::test_support::*;
+    use crate::ui::{UiService, SESSION_COOKIE};
+    use crate::users::{SessionRecord, UserRecord};
+    use crate::vfs::MediaType;
+    use hyper::StatusCode;
+    use std::sync::Arc;
+
+    struct Fixture {
+        ui: UiService,
+        store: Store,
+        sam: UserRecord,
+        token: String,
+    }
+
+    /// A UI after setup with one signed-in user, Sam. With `image_base`, posters come from there.
+    async fn fixture(image_base: Option<String>) -> Fixture {
+        let f = before_setup(None).await;
+        crate::tasks::test_support::finish_setup(&f.store).await;
+        let mut app = f.app.clone();
+        if let Some(base) = image_base {
+            app.tmdb_client = Arc::new(TmdbClient::offline().await.with_image_base(base));
+        }
+        let sam = person(&f.store, "Sam").await;
+        let token = new_token();
+        let rec = SessionRecord {
+            user_id: sam.id.clone(),
+            expires_at: crate::now_unix_secs() + 3600,
+        };
+        f.store.put_session(token.clone(), rec).await.unwrap();
+        Fixture {
+            ui: UiService::new(app),
+            store: f.store,
+            sam,
+            token,
+        }
+    }
+
+    impl Fixture {
+        fn signed(&self, path: &str) -> Req {
+            with_header(
+                get(path),
+                "cookie",
+                &format!("{SESSION_COOKIE}={}", self.token),
+            )
+        }
+
+        async fn get(&self, path: &str) -> (StatusCode, String) {
+            let resp = self.ui.handle(self.signed(path)).await;
+            (resp.status(), body_text(resp).await)
+        }
+    }
+
+    /// Alpha (Sam's movie), Bravo (Jo's show), Charlie (a movie leaving), Delta (a show on no list
+    /// and with no clock yet).
+    async fn seed(f: &Fixture) {
+        let jo = person(&f.store, "Jo").await;
+        for (media_type, id, name, poster) in [
+            (MediaType::Movie, 1, "Alpha", Some("/a.jpg")),
+            (MediaType::Show, 2, "Bravo", None),
+            (MediaType::Movie, 3, "Charlie", None),
+            (MediaType::Show, 4, "Delta", None),
+        ] {
+            hold(&f.store, media_type.clone(), id).await;
+            title(&f.store, media_type, id, name, poster).await;
+        }
+        list(&f.store, &f.sam, MediaType::Movie, 1, false).await;
+        list(&f.store, &jo, MediaType::Show, 2, false).await;
+        f.store
+            .set_leaving_if_unlisted(vec![(MediaType::Movie, 3)], 1_000)
+            .await
+            .unwrap();
+    }
+
+    fn shown(body: &str) -> Vec<&'static str> {
+        ["Alpha", "Bravo", "Charlie", "Delta"]
+            .into_iter()
+            .filter(|name| body.contains(name))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_library_page_lists_every_title_and_the_filters_narrow_it() {
+        let f = fixture(None).await;
+        seed(&f).await;
+        let (status, all) = f.get("/ui/library").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(shown(&all), ["Alpha", "Bravo", "Charlie", "Delta"]);
+        assert!(all.contains("On your list"), "{all}");
+        assert!(all.contains("On Jo's list"), "{all}");
+        assert!(all.contains("Leaving on "), "{all}");
+        assert!(all.contains(r#"class="titles grid""#), "{all}");
+        for (query, expected) in [
+            ("show=movies", vec!["Alpha", "Charlie"]),
+            ("show=shows", vec!["Bravo", "Delta"]),
+            ("show=mine", vec!["Alpha"]),
+            ("show=leaving", vec!["Charlie"]),
+            ("show=all", vec!["Alpha", "Bravo", "Charlie", "Delta"]),
+            ("show=nonsense", vec!["Alpha", "Bravo", "Charlie", "Delta"]),
+            ("", vec!["Alpha", "Bravo", "Charlie", "Delta"]),
+        ] {
+            let (status, body) = f.get(&format!("/ui/library?{query}")).await;
+            assert_eq!(status, StatusCode::OK, "{query}");
+            assert_eq!(shown(&body), expected, "{query}");
+        }
+        // The active filter is marked, and only it.
+        let (_, mine) = f.get("/ui/library?show=mine").await;
+        assert!(
+            mine.contains(
+                r#"<a class="pill on" href="/ui/library?show=mine" aria-current="true">"#
+            ),
+            "{mine}"
+        );
+        assert_eq!(mine.matches("aria-current=\"true\"").count(), 1);
+        let (_, unknown) = f.get("/ui/library?show=nonsense").await;
+        assert!(unknown.contains(r#"<a class="pill on" href="/ui/library?show=all""#));
+        // The list's own links return to the filtered page.
+        assert!(
+            mine.contains(r#"data-back="/ui/library?show=mine""#),
+            "{mine}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_card_loads_its_poster_lazily_with_a_size_and_has_a_block_when_it_has_none() {
+        let f = fixture(None).await;
+        seed(&f).await;
+        let (_, body) = f.get("/ui/library").await;
+        let img = body.find("<img").expect("a poster image");
+        let tag = &body[img..img + body[img..].find('>').unwrap()];
+        for part in [
+            r#"src="/ui/posters/w342/a.jpg""#,
+            r#"alt="Alpha""#,
+            r#"loading="lazy""#,
+            "width=",
+            "height=",
+        ] {
+            assert!(tag.contains(part), "{part} in {tag}");
+        }
+        assert_eq!(body.matches("<img").count(), 1, "only Alpha has a poster");
+        // A card with no poster is a block carrying its title.
+        assert!(body.contains(r#"class="poster noposter""#), "{body}");
+        // The page works under its content security policy: no inline script or style.
+        for forbidden in [" style=", "onclick", "onerror", "onload", "<script>"] {
+            assert!(!body.contains(forbidden), "{forbidden}");
+        }
+        // And it never uses the words the pages avoid.
+        let lower = body.to_lowercase();
+        for word in ["torrent", "debrid", "cached", "account"] {
+            assert!(!lower.contains(word), "{word}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_library_says_so() {
+        let f = fixture(None).await;
+        let (status, body) = f.get("/ui/library").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Nothing to show here."), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_title_named_like_markup_is_escaped() {
+        let f = fixture(None).await;
+        let name = "<script>alert(1)</script>";
+        hold(&f.store, MediaType::Movie, 1).await;
+        title(&f.store, MediaType::Movie, 1, name, None).await;
+        // An unmatched item's own name is escaped as well.
+        let meta = crate::vfs::MediaMetadata {
+            title: "<img src=x onerror=alert(2)>".into(),
+            year: None,
+            media_type: MediaType::Movie,
+            external_id: None,
+        };
+        f.store
+            .put_matches(vec![("id-u".into(), info(&hash(9), "u.mkv"), meta)])
+            .await
+            .unwrap();
+        list(&f.store, &f.sam, MediaType::Movie, 1, false).await;
+        let (_, body) = f.get("/ui/library").await;
+        assert!(!body.contains(name), "{body}");
+        assert!(
+            body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+            "{body}"
+        );
+        assert!(!body.contains("<img src=x"), "{body}");
+        assert!(
+            body.contains("&lt;img src=x onerror=alert(2)&gt;"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_of_the_lists_gives_503_and_no_card() {
+        let f = fixture(None).await;
+        seed(&f).await;
+        f.store
+            .put_undecodable_list_row(crate::store::ListTable::Entries);
+        let (status, body) = f.get("/ui/library").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            body.contains("The library could not be read. Try again."),
+            "{body}"
+        );
+        assert!(body.contains(r#"href="/ui/library""#), "{body}");
+        assert!(shown(&body).is_empty(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_poster_route_refuses_other_sizes_and_paths() {
+        let server = spawn(Vec::new()).await;
+        let f = fixture(Some(server.base_url.clone())).await;
+        for path in [
+            "/ui/posters/original/a.jpg",
+            "/ui/posters/w342/..%2Fx",
+            "/ui/posters/w342/a.gif",
+            "/ui/posters/w342/a.jpg.png",
+            "/ui/posters/w342/a/b.jpg",
+            "/ui/posters/w342/.jpg",
+            "/ui/posters/w342/a%20b.jpg",
+            "/ui/posters/w342",
+            "/ui/posters/",
+        ] {
+            let resp = f.ui.handle(f.signed(path)).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
+        }
+        assert!(server.requests().is_empty(), "nothing was fetched");
+    }
+
+    #[tokio::test]
+    async fn a_poster_is_fetched_once_then_served_from_memory_with_a_long_cache_header() {
+        let server = spawn(vec![
+            ("/w342/a.jpg", Reply::json("JPEG-BYTES")),
+            ("/w185/b.png", Reply::json("PNG-BYTES")),
+        ])
+        .await;
+        let f = fixture(Some(server.base_url.clone())).await;
+        for _ in 0..2 {
+            let resp = f.ui.handle(f.signed("/ui/posters/w342/a.jpg")).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let headers = resp.headers().clone();
+            assert_eq!(headers["content-type"], "image/jpeg");
+            assert_eq!(
+                headers["cache-control"],
+                "private, max-age=31536000, immutable"
+            );
+            assert_eq!(body_text(resp).await, "JPEG-BYTES");
+        }
+        assert_eq!(server.hits("/w342/a.jpg"), 1);
+        // The size is part of the key, and a PNG answers as one.
+        let resp = f.ui.handle(f.signed("/ui/posters/w185/b.png")).await;
+        assert_eq!(resp.headers()["content-type"], "image/png");
+        assert_eq!(body_text(resp).await, "PNG-BYTES");
+        assert_eq!(server.hits("/w185/b.png"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_poster_tmdb_cannot_supply_answers_404_and_is_asked_for_again() {
+        let server = spawn(Vec::new()).await;
+        let f = fixture(Some(server.base_url.clone())).await;
+        for _ in 0..2 {
+            let resp = f.ui.handle(f.signed("/ui/posters/w342/missing.jpg")).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+            assert!(resp.headers()["cache-control"] != "private, max-age=31536000, immutable");
+            let body = body_text(resp).await;
+            assert!(!body.contains("127.0.0.1"), "no upstream detail: {body}");
+        }
+        assert_eq!(
+            server.hits("/w342/missing.jpg"),
+            2,
+            "a failure is not cached"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_poster_over_the_size_limit_answers_404_and_is_not_cached() {
+        let big = "x".repeat(crate::tmdb_client::MAX_POSTER_BYTES + 1);
+        let server = spawn(vec![("/w342/big.jpg", Reply::json(&big))]).await;
+        let f = fixture(Some(server.base_url.clone())).await;
+        for _ in 0..2 {
+            let resp = f.ui.handle(f.signed("/ui/posters/w342/big.jpg")).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        }
+        assert_eq!(server.hits("/w342/big.jpg"), 2);
+    }
+
+    #[tokio::test]
+    async fn the_poster_route_with_no_session_answers_as_other_pages_do() {
+        let server = spawn(vec![("/w342/a.jpg", Reply::json("JPEG"))]).await;
+        let f = fixture(Some(server.base_url.clone())).await;
+        let resp = f.ui.handle(get("/ui/posters/w342/a.jpg")).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            location(&resp),
+            "/ui/signin?next=%2Fui%2Fposters%2Fw342%2Fa.jpg"
+        );
+        assert!(server.requests().is_empty());
+    }
+
+    #[test]
+    fn the_cache_drops_the_least_recently_used_image_when_it_passes_its_cap() {
+        let cache = PosterCache::new(10);
+        cache.insert("a", Bytes::from_static(b"1234"));
+        cache.insert("b", Bytes::from_static(b"1234"));
+        // Reading `a` makes `b` the least recently used.
+        assert!(cache.get("a").is_some());
+        cache.insert("c", Bytes::from_static(b"1234"));
+        assert!(cache.get("b").is_none(), "b was dropped");
+        assert!(cache.get("a").is_some());
+        assert!(cache.get("c").is_some());
+        assert_eq!(cache.len(), 2);
+        // An image larger than the whole cache is not kept, and drops nothing.
+        cache.insert("huge", Bytes::from(vec![0u8; 11]));
+        assert!(cache.get("huge").is_none());
+        assert_eq!(cache.len(), 2);
+        // Dropping enough for a larger newcomer may take more than one.
+        cache.insert("d", Bytes::from(vec![0u8; 9]));
+        assert!(cache.get("d").is_some());
+        assert_eq!(cache.len(), 1);
+    }
+}

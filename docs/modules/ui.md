@@ -22,7 +22,7 @@ The web UI, served under `/ui` on the WebDAV listener.
 5. `GET /ui/signin`, `POST /ui/signin` and `POST /ui/signout` need no session.
 6. Every other route needs a session.
    Without one, a GET is redirected to `/ui/signin?next=<path and query>`, and any other method answers 401.
-7. `GET /ui` redirects to `/ui/library`, and `/ui/users` and every path under it go to the users page (below).
+7. `GET /ui` redirects to `/ui/library`, `GET /ui/library` and `GET /ui/posters/...` go to the library page and the poster route (below), and `/ui/users` and every path under it go to the users page.
    Any other path answers 404, with the navigation for the signed-in user.
 
 Both guards log the values they compared at warn level, never a cookie or a form field.
@@ -192,6 +192,37 @@ The page names who receives titles added to the library directly as `watchlist::
 `POST /ui/users/direct-add` stores its `user` field under that setting with `Store::set_ui_setting` when it names an existing user; any other value shows "That user no longer exists." and changes nothing.
 The webhook URL is not on this page yet.
 
+## Library page and posters
+
+`pages/library.rs` serves `GET /ui/library?show=all|movies|shows|mine|leaving`.
+Any other `show` value, or none, shows everything, and the filter link for the active choice carries `aria-current="true"`.
+Every signed-in user sees every title and who lists it.
+`model::load_library` reads the lists with `Store::list_snapshot`, so a failed read gives a 503 page ("The library could not be read. Try again.") and no card, never titles shown as on no list.
+The page lists every title the library holds and every listed title, plus the items the library could not identify.
+A title with no title record is named as one of its copies was identified, as the setup table does, and `TMDB <id>` when there is nothing.
+
+`model::status_of` gives each title one status, the first rule that matches.
+A title on no list is a collection, then leaving, then not in the library.
+A listed title with no available copy is "Not found yet" when a search missed (a fetch miss for the movie, or for any of the show's episodes) and "Fetching" otherwise.
+Any other listed title is kept when a user keeps it forever, and listed otherwise.
+A copy is available when it is checked (`Verified`) and the provider listing still holds it, which the persisted identifications show.
+`model::reason_text` writes the sentence for each status, and the first name in a card's `lister_names` is the viewer's when they list the title.
+`short_date` writes a date such as "3 Dec" in the server's local time.
+
+`html::title_list` draws the cards for this page and the pages that follow.
+One container holds both views, and `app.js` switches it between the classes `grid` and `rows`.
+The choice is kept in this browser under `dmm-view` in `localStorage`, every access guarded, and the grid is the default.
+A card shows the poster with a status ribbon, the name and year, the reason, the quality of the best copy, and the initials of the users who list it.
+The container's `data-back` is where a later action returns to, kept only when `http::safe_back` accepts it.
+
+`GET /ui/posters/{size}/{file}` needs a session.
+`size` is `w185` or `w342`, and `file` is letters, digits, `_` and `-` followed by `.jpg` or `.png`; anything else answers 400 without a request.
+The route serves from an in-memory cache of at most 64 MiB, dropping the least recently used images first, and on a miss fetches through `TmdbClient::poster`.
+A success carries the content type of the extension and `Cache-Control: private, max-age=31536000, immutable`.
+A failed fetch, or an image over the size limit, answers 404, is not cached, and puts nothing about the upstream error in the response.
+The image tag carries `loading="lazy"`, the title as `alt`, and a width and height.
+A title with no poster, or whose image fails to load, shows a plain block with its name; `app.js` handles the failure, with no inline handler.
+
 ## Forms
 
 `http::read_form` reads a form body of at most `MAX_FORM_BYTES` (64 KiB) through `http_body_util::Limited`.
@@ -214,7 +245,7 @@ A page without a user, such as sign-in, has no navigation.
 A signed-in page is handed a `Ctx`: the `AppState`, the user and the request's time.
 
 `app.css` gives the navigation bar, a centred sign-in card and readable defaults, and follows the browser's light or dark preference through `prefers-color-scheme`.
-`app.js` stops a form being sent twice, so a double click on "Sign in" counts as one attempt, and lets a page restored from the back-forward cache send it again.
+`app.js` also switches the title list between its views, and stops a form being sent twice, so a double click on "Sign in" counts as one attempt, and lets a page restored from the back-forward cache send it again.
 Every page works without the script.
 
 Pages say "the library", and never "account", "torrent", "debrid" or "cached".
