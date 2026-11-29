@@ -245,9 +245,12 @@ impl UiService {
     /// with no secret stored, and to a secret that does not match. The body is JSON of at most
     /// `MAX_FORM_BYTES` (413 past that) with the string fields `UserId` and `ItemId`, each a
     /// Jellyfin id ([`is_jellyfin_id`]), and anything else answers 400 before Jellyfin is asked.
-    /// Otherwise it answers 204 whatever [`apply_event`] returns, and only an event it applied
-    /// sets `AppState::jellyfin_events`: an unknown user or item, or a failure (logged at warn),
-    /// leaves it as it was.
+    /// An event whose `SaveReason` is the string `PlaybackProgress` answers 204 and is neither
+    /// applied nor counted: Jellyfin saves that way about every ten seconds of each stream, and the
+    /// stop event and the save at the end carry what matters. Otherwise it answers 204 whatever
+    /// [`apply_event`] returns, and only an event it applied moves `AppState::jellyfin_events` on
+    /// to the request's time (`fetch_max`, so an event that finishes late never moves it back): an
+    /// unknown user or item, or a failure (logged at warn), leaves it as it was.
     async fn webhook<B>(
         &self,
         req: Request<B>,
@@ -288,25 +291,41 @@ impl UiService {
             Ok(event) if is_jellyfin_id(&event.user_id) && is_jellyfin_id(&event.item_id) => event,
             _ => return unreadable_event(),
         };
+        if event
+            .save_reason
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            == Some("PlaybackProgress")
+        {
+            return no_content();
+        }
         match apply_event(&self.app, &event.user_id, &event.item_id, now).await {
-            Ok(true) => self.app.jellyfin_events.store(now, Ordering::SeqCst),
+            Ok(true) => {
+                self.app.jellyfin_events.fetch_max(now, Ordering::SeqCst);
+            }
             Ok(false) => debug!("A Jellyfin webhook event named a user or item that is not known"),
             Err(e) => warn!("A Jellyfin webhook event could not be applied: {e}"),
         }
-        let mut resp = Response::new(Body::empty());
-        *resp.status_mut() = StatusCode::NO_CONTENT;
-        resp
+        no_content()
     }
+}
+
+/// An empty 204.
+fn no_content() -> Response<Body> {
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = StatusCode::NO_CONTENT;
+    resp
 }
 
 /// Where Jellyfin's Webhook plugin sends its events: this path, then the secret.
 pub(crate) const WEBHOOK_PATH: &str = "/ui/api/jellyfin/webhook/";
 
-/// `path` as a log line may show it. A path under the webhook's carries its secret, so it is shown
-/// without it; any other path is shown as it is.
+/// `path` as a log line may show it. A path that contains `webhook` in any case may carry the
+/// webhook's secret, even one an admin mistyped or re-cased that does not reach the webhook, so it
+/// is not shown; any other path is shown as it is.
 fn logged_path(path: &str) -> &str {
-    if path.starts_with(WEBHOOK_PATH.trim_end_matches('/')) {
-        "/ui/api/jellyfin/webhook/(secret not logged)"
+    if path.to_ascii_lowercase().contains("webhook") {
+        "(a webhook path, not logged)"
     } else {
         path
     }
@@ -319,6 +338,10 @@ struct WebhookEvent {
     user_id: String,
     #[serde(rename = "ItemId")]
     item_id: String,
+    /// Why Jellyfin saved the user data, for a User Data Saved event. Any JSON value, so one that
+    /// is not a string is handled as an event with no reason.
+    #[serde(rename = "SaveReason")]
+    save_reason: Option<serde_json::Value>,
 }
 
 /// The answer to a webhook body that is not JSON with a `UserId` and an `ItemId` that are
@@ -1495,8 +1518,9 @@ mod tests {
             if fail {
                 return Reply::json(404, "{}");
             }
+            // A lookup of the item, or the account's whole listing.
             let items = if target.contains(&format!("userId={JF_SAM}"))
-                && target.contains(&format!("ids={ITEM}"))
+                && (target.contains(&format!("ids={ITEM}")) || !target.contains("ids="))
             {
                 serde_json::json!([{
                     "Id": ITEM, "Type": "Movie", "ProviderIds": {"Tmdb": "1"},
@@ -1553,6 +1577,16 @@ mod tests {
                 body.as_bytes(),
             )))
             .unwrap()
+    }
+
+    /// `req` sent to its path with `/ui/api/jellyfin/webhook/` written in other cases.
+    fn recased(mut req: Req) -> Req {
+        let path = req
+            .uri()
+            .path()
+            .replace("/api/jellyfin/webhook/", "/API/Jellyfin/WebHook/");
+        *req.uri_mut() = path.parse().unwrap();
+        req
     }
 
     /// An event as the plugin's generic destination sends it, with the fields this service
@@ -1761,6 +1795,42 @@ mod tests {
         assert_eq!(h.app.jellyfin_events.load(Ordering::SeqCst), 0);
     }
 
+    // Fix round 1, finding 3
+    #[tokio::test]
+    async fn an_event_saved_for_playback_progress_answers_204_and_reads_nothing() {
+        let h = hook(false).await;
+        let saved = |reason: serde_json::Value| {
+            serde_json::json!({
+                "NotificationType": "UserDataSaved", "SaveReason": reason,
+                "UserId": JF_SAM, "ItemId": ITEM
+            })
+            .to_string()
+        };
+        let resp =
+            h.ui.handle(hook_post(SECRET, &saved("PlaybackProgress".into())))
+                .await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert!(h.jellyfin.heads().is_empty(), "{:#?}", h.jellyfin.heads());
+        assert_eq!(h.app.jellyfin_events.load(Ordering::SeqCst), 0);
+        assert!(h.store.all_watch().await.is_empty());
+
+        // Any other reason is applied, as is an event with none.
+        for reason in [
+            serde_json::json!("PlaybackFinished"),
+            serde_json::json!("playbackprogress"),
+            serde_json::json!(3),
+            serde_json::Value::Null,
+        ] {
+            let asked = h.jellyfin.heads().len();
+            h.app.jellyfin_events.store(0, Ordering::SeqCst);
+            let resp = h.ui.handle(hook_post(SECRET, &saved(reason.clone()))).await;
+            assert_eq!(resp.status(), StatusCode::NO_CONTENT, "{reason}");
+            assert!(h.jellyfin.heads().len() > asked, "{reason}");
+            assert_ne!(h.app.jellyfin_events.load(Ordering::SeqCst), 0, "{reason}");
+        }
+        assert_eq!(h.store.all_watch().await.len(), 1);
+    }
+
     // Task 22 notes, ruling 1
     #[tokio::test]
     async fn the_secret_is_never_logged() {
@@ -1794,6 +1864,18 @@ mod tests {
                 hook_post(SECRET, "{}"),
                 hook_post(SECRET, &event("jf-sam", ITEM)),
                 hook_post(SECRET, &padded),
+                // A re-cased URL is not the webhook, and its path still holds the secret.
+                with_header(
+                    recased(hook_post(SECRET, &event(JF_SAM, ITEM))),
+                    "host",
+                    "rebind.attacker.example",
+                ),
+                with_header(
+                    recased(hook_post(SECRET, &event(JF_SAM, ITEM))),
+                    "origin",
+                    "https://evil.example",
+                ),
+                recased(hook_post(SECRET, &event(JF_SAM, ITEM))),
             ];
             for req in requests {
                 statuses.push(h.ui.handle(req).await.status().as_u16());
@@ -1806,9 +1888,12 @@ mod tests {
             statuses
         })
         .await;
-        assert_eq!(statuses, vec![404, 204, 421, 421, 403, 400, 400, 413, 204]);
+        assert_eq!(
+            statuses,
+            vec![404, 204, 421, 421, 403, 400, 400, 413, 421, 403, 401, 204]
+        );
         // The guards and the failed event did log, so the capture saw them.
-        assert_eq!(logs.matches("Rejecting").count(), 3, "{logs}");
+        assert_eq!(logs.matches("Rejecting").count(), 5, "{logs}");
         assert!(
             logs.contains("A Jellyfin webhook event could not be applied"),
             "{logs}"

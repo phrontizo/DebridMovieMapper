@@ -518,7 +518,7 @@ fn webhook_section(origin: Option<&str>, secret: Option<&str>) -> Markup {
                     "Jellyfin's Webhook plugin can tell the service at once when someone plays or "
                     "marks a title, instead of waiting for the next read of Jellyfin. In the "
                     "plugin, add a Generic destination with this URL, and tick the notification "
-                    "types User Data Saved and Playback Stop."
+                    "types Playback Stop and User Data Saved."
                 }
                 p { code.webhook { (origin.unwrap_or_default()) (WEBHOOK_PATH) (secret) } }
                 p.hint {

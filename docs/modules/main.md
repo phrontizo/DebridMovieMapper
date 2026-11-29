@@ -9,6 +9,8 @@ Once the logger is up, `main` warns once, naming the retired settings that are s
 The accept loop is `serve(listener, max_connections, max_rejecters, handler, shutdown)`.
 It holds the connection semaphore, the 503 rejecter (capped by `MAX_REJECTERS`) and the keepalive setup.
 `main` builds one `ui::UiService` over the `AppState`, and `route` sends `/ui` and anything under `/ui/` (`ui::is_ui_path`, so not `/uix`) to it, and everything else, `/trakt` paths included, to WebDAV.
+The one exception is a path that contains `/jellyfin/webhook/`, in any case, without being a UI path, such as `//ui/api/jellyfin/webhook/<secret>` or a re-cased `/UI/...`.
+It may carry the Jellyfin webhook's secret, and WebDAV's library logs each request's path, so `route` answers it 404 itself and logs nothing (`route_answers_a_webhook_path_outside_the_ui_404_and_never_hands_it_to_webdav`).
 `route` takes the UI as an `Option`, and production always passes one.
 Without one, `route` answers a UI path 404 itself, which is how `route_sends_ui_paths_to_the_ui_and_the_rest_to_webdav` shows that `/ui` and `/ui/signin` never reach WebDAV while `/`, `/Movies/x.mkv` and `/uix` do.
 Loopback unit tests cover both, including the healthcheck contract: with the pool full the server answers 503 and reads healthy, and a dropped connection reads unhealthy.

@@ -117,9 +117,10 @@ fn not_found(text: &str) -> hyper::Response<dav_server::body::Body> {
     resp
 }
 
-/// Route one request: the web UI's paths (`is_ui_path`) to `ui`, and everything else to WebDAV. A
-/// missing UI answers its paths 404; production always passes one. Generic over the request body,
-/// as the handlers are, so a test can route a `Request<Body>`.
+/// Route one request: the web UI's paths (`is_ui_path`) to `ui`, any other path that contains
+/// `/jellyfin/webhook/` (in any case) to a 404, and everything else to WebDAV. A missing UI
+/// answers its paths 404; production always passes one. Generic over the request body, as the
+/// handlers are, so a test can route a `Request<Body>`.
 async fn route<B>(
     req: Request<B>,
     dav: &DavHandler,
@@ -136,6 +137,12 @@ where
             Some(ui) => ui.handle(req).await,
             None => not_found("The web UI is not enabled"),
         };
+    }
+    // A path that names the Jellyfin webhook without being a UI path (`//ui/...`, a re-cased
+    // `/UI/...`) may carry the webhook's secret, and WebDAV logs each request's path, so it stops
+    // here, logging nothing.
+    if path.to_ascii_lowercase().contains("/jellyfin/webhook/") {
+        return not_found("Not found");
     }
     dav.handle(req).await
 }
@@ -1025,6 +1032,35 @@ mod tests {
             assert_eq!(resp.status(), hyper::StatusCode::NOT_FOUND, "{path}");
         }
         for path in ["/", "/Movies/x.mkv", "/uix"] {
+            let resp = route(request(path), &dav, None).await;
+            assert_ne!(resp.status(), hyper::StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    // Task 22 fix round 1, finding 2
+    #[tokio::test]
+    async fn route_answers_a_webhook_path_outside_the_ui_404_and_never_hands_it_to_webdav() {
+        // A DavHandler with no filesystem answers every non-OPTIONS request 405, so a 404 shows
+        // the request never reached WebDAV, whose library logs each request's path.
+        let dav = DavHandler::builder().build_handler();
+        let request = |path: &str| {
+            Request::builder()
+                .method(hyper::Method::POST)
+                .uri(path)
+                .body(dav_server::body::Body::empty())
+                .unwrap()
+        };
+        let secret = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+        for path in [
+            format!("//ui/api/jellyfin/webhook/{secret}"),
+            format!("/UI/api/jellyfin/webhook/{secret}"),
+            format!("/x/Jellyfin/WebHook/{secret}"),
+        ] {
+            let resp = route(request(&path), &dav, None).await;
+            assert_eq!(resp.status(), hyper::StatusCode::NOT_FOUND, "{path}");
+        }
+        // A library path that only mentions a webhook still goes to WebDAV.
+        for path in ["/Movies/webhook.mkv", "/jellyfin/webhook"] {
             let resp = route(request(path), &dav, None).await;
             assert_ne!(resp.status(), hyper::StatusCode::NOT_FOUND, "{path}");
         }

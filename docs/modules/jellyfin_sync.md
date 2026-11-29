@@ -23,13 +23,14 @@ An item that is neither played nor started is left out when the store holds no s
 When the store does hold state for it, the update is kept, which is how marking an item unplayed in Jellyfin clears it.
 An item with no `last_played_at` that is played or has a resume position keeps the stored time when its played mark and position are unchanged, and takes the time of the pass otherwise.
 
-`sync_user` reads the user's items from Jellyfin first, holding no lock.
+`sync_user` takes a full reading of the user (`full_reading`): it reads the user's items from Jellyfin first, holding no lock.
 It then takes the user-changes lock (`users::user_changes_guard`) and reads the user again from the store (`store_reading`).
 When the user is gone, or is no longer linked to the Jellyfin account just read, the reading is discarded and `sync_user` returns 0, so a link moved during a pass never has the old account's state written over the new account's.
+A user record that cannot be read counts as gone, since `Store::get_user` logs the failure and returns nothing.
 Otherwise, still holding the lock, it reads the stored state of the titles the items map to (`stored_state_of`, which `users::link_jellyfin_with_reading` uses too), works out the updates and calls `Store::merge_watch` once.
 The lock is never held across a Jellyfin request.
 A caller must not hold it, since the lock is a `tokio` mutex that one task cannot take twice; neither `sync_all` nor the users page's add does.
-If the read fails it returns the error and writes nothing.
+A failed Jellyfin read, a failed `Store::has_watch_state` and a failed write return their error and write nothing.
 On a user's first reading, when the store holds no watch state for them at all (`Store::has_watch_state`), an undated item is timed one second before their `tracking_since`, or before the sync when that is unset.
 The `tracking_since` is the one in the user record read under the lock.
 Everything a first reading reports happened before tracking began, and an undated item timed at the sync would count as the user having just started the title, putting it on their list.
@@ -53,12 +54,15 @@ Before first-start setup is finished the sync still stores watch state, and `mai
 It returns `Ok(true)` when it stored the item's state, and `Ok(false)` when the user or the item is unknown.
 Each id must be a Jellyfin id (`is_jellyfin_id`: 32 hex digits, or the same with the four dashes of a GUID), and any other id counts as unknown, with no request to Jellyfin.
 The user is the one linked to that Jellyfin account, the ids compared without dashes or case (`jellyfin_client::same_id`).
-The lookup (`JellyfinClient::user_item`) names the account by the id the user record holds, and the item by the id the event gives.
-An item Jellyfin does not hold for that account is unknown.
-It asks Jellyfin holding no lock, then stores the item through `store_reading`, as `sync_user` stores a reading: the same steps under the user-changes lock and the same first-reading rule for an undated item.
+A user list that cannot be read finds no user, since `Store::all_users` logs the failure and returns nothing.
+When the user has no stored watch state, the event is their first reading, and `apply_event` takes a full reading of the account (`full_reading`, as `sync_user` does), which holds the item the event names.
+The first write of a user's watch state is therefore always a full first reading.
+Stored alone, the one item would make the next full read a later reading, which times every undated played or started item at that read, so the user's history from before the link would count as just started and put titles on their list.
+When the user has stored watch state, only the item is read (`JellyfinClient::user_item`), naming the account by the id the user record holds and the item by the id the event gives, and an item Jellyfin does not hold for that account is unknown.
+Either way it asks Jellyfin holding no lock and stores the reading through `store_reading`, with the same steps under the user-changes lock and the same first-reading rule for an undated item.
 A reading for an account the user is no longer linked to is discarded and gives `Ok(false)`.
-After a stored reading it runs `watchlist::maintain_lists`; a failed list write is logged at warn, and the event still counts as applied.
-A failed read of Jellyfin or of the store returns its error and writes nothing.
+It runs `watchlist::maintain_lists` only after a reading that stored an update; a failed list write is logged at warn, and the event still counts as applied.
+A failed Jellyfin read, a failed `Store::has_watch_state` and a failed write return their error and write nothing.
 The same rule about the lock applies: a caller must not hold it.
 
 `full_read_due(last_full_read, last_event, now)` says whether the Jellyfin job's full read should run now.

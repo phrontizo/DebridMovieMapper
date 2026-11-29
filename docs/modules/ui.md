@@ -29,7 +29,9 @@ The web UI, served under `/ui` on the WebDAV listener.
    Any other path answers 404, with the navigation for the signed-in user.
 
 Both guards log the values they compared at warn level, never a cookie or a form field.
-A path that starts with `/ui/api/jellyfin/webhook` carries the webhook's secret, so both log it as `/ui/api/jellyfin/webhook/(secret not logged)` (`logged_path`), and log every other path as it is.
+A path that contains `webhook`, in any case, may carry the webhook's secret, even one an admin mistyped or re-cased that does not reach the webhook.
+Both log such a path as `(a webhook path, not logged)` (`logged_path`), and log every other path as it is.
+A path that names the webhook without being a UI path (`//ui/...`, or a re-cased `/UI/...`) never reaches WebDAV, which logs each request's path: `route` in `main.rs` answers it 404 (`main.md`).
 
 ## Headers on every response
 
@@ -198,7 +200,7 @@ The page names who receives titles added to the library directly as `watchlist::
 
 When Jellyfin is configured, the page ends with a "Jellyfin webhook" section.
 It shows the full URL of the webhook, built from the scheme and `Host` of the request (`Ctx::origin`, from `http::request_origin`: https when `X-Forwarded-Proto` says so), `/ui/api/jellyfin/webhook/` and the stored secret.
-It says to add a Generic destination with that URL and to tick the notification types User Data Saved and Playback Stop.
+It says to add a Generic destination with that URL and to tick the notification types Playback Stop and User Data Saved, as the README does.
 Under it, one sentence says the address must be one Jellyfin can reach the service by, with a host name the service accepts: an IP address, a single-label name, or a name listed in `UI_ALLOWED_HOSTS`.
 When no secret is stored, the section says "The webhook is not available."
 Only an admin sees the page, and like every UI page it carries `Cache-Control: no-store`, so the browser does not keep the secret.
@@ -207,15 +209,17 @@ Only an admin sees the page, and like every UI page it carries `Cache-Control: n
 ## Jellyfin webhook
 
 `POST /ui/api/jellyfin/webhook/{secret}` takes events from Jellyfin's Webhook plugin (`UiService::webhook`).
-It needs no session: the secret in its path protects it, and the route is the only one besides sign-in and setup that is open.
+It needs no session: the secret in its path protects it, and the route is the only one besides sign-in, setup and the static files that is open.
 The Host check and the same-origin check run first, as on every `/ui` path; the plugin sends no `Origin` and no `Referer`, so it passes the second.
 It answers 404 to any other method, before first-start setup is finished, without a Jellyfin client, when no secret (or an empty one) is stored under `jellyfin_sync::WEBHOOK_SECRET`, and when the path's secret is not the stored one.
 `secrets_match` compares the two in constant time: it compares every byte position up to the longer of the two and folds the difference in length into the result, so the lengths are not compared first.
 The body is read with `http::read_body` up to `MAX_FORM_BYTES`, and a longer one answers 413.
 It must be JSON with the string fields `UserId` and `ItemId`, as the plugin's Generic destination sends with Send All Properties ticked, and other fields are ignored.
 A body that is not such JSON, or whose ids are not Jellyfin ids (`jellyfin_sync::is_jellyfin_id`), answers 400 before Jellyfin is asked anything.
-Otherwise the route calls `jellyfin_sync::apply_event` (`jellyfin_sync.md`), which re-reads that user's item, stores its state and runs the list rules, and answers 204.
-Only an event that `apply_event` applied (`Ok(true)`) sets `AppState::jellyfin_events` to the request's time.
+The plugin sends a User Data Saved event for every save Jellyfin makes, with the reason in `SaveReason`, and Jellyfin saves about every ten seconds of each stream with the reason `PlaybackProgress`.
+An event whose `SaveReason` is exactly the string `PlaybackProgress` answers 204 without being applied or counted; any other value, or none, is handled as below.
+Otherwise the route calls `jellyfin_sync::apply_event` (`jellyfin_sync.md`), which re-reads that user's item (or, on the user's first reading, the whole account), stores its state and runs the list rules after a reading that changed something, and answers 204.
+Only an event that `apply_event` applied (`Ok(true)`) moves `AppState::jellyfin_events` on to the request's time, with `fetch_max`, so an event that finishes late never moves it back.
 An unknown user or item (`Ok(false)`) and a failure, logged at warn, also answer 204 and leave it as it was, so the Jellyfin job's full read keeps its normal pace while events fail.
 No line logged while a webhook request is handled holds its path, its secret or its body.
 
