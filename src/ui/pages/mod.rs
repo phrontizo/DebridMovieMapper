@@ -1,5 +1,6 @@
 //! The UI pages. Each answers with a whole response.
 
+pub(crate) mod setup;
 pub(crate) mod signin;
 
 use super::html::{layout, Nav};

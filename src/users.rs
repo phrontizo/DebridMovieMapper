@@ -123,14 +123,38 @@ async fn find(store: &Store, id: &str) -> Result<UserRecord, UserError> {
         .ok_or(UserError::NotFound)
 }
 
-fn jellyfin_taken(users: &[UserRecord], except: &str, jellyfin_id: &str) -> bool {
+/// Each user as `validate_new` compares them: the name and the link as (Jellyfin id, Jellyfin user
+/// name). `except` is left out.
+fn names_and_links(users: &[UserRecord], except: &str) -> Vec<(String, Option<(String, String)>)> {
     users
         .iter()
-        .any(|u| u.id != except && u.jellyfin_user_id.as_deref() == Some(jellyfin_id))
+        .filter(|u| u.id != except)
+        .map(|u| {
+            let link = match (&u.jellyfin_user_id, &u.jellyfin_username) {
+                (Some(id), Some(name)) => Some((id.clone(), name.clone())),
+                (Some(id), None) => Some((id.clone(), String::new())),
+                (None, _) => None,
+            };
+            (u.name.clone(), link)
+        })
+        .collect()
 }
 
-pub async fn add_user(store: &Store, new: NewUser, now: u64) -> Result<UserRecord, UserError> {
-    let name = new.name.trim().to_string();
+/// The rules of add_user as a pure check against the users that already exist: each is its name
+/// and its link as (Jellyfin id, Jellyfin user name).
+///
+/// In order: the name is 1 to 40 characters once trimmed; there is a password or a link; a
+/// password has at least [`MIN_PASSWORD_CHARS`] characters. Then, against every existing user:
+/// the name is not their name; the name is not their Jellyfin user name, and the new link's user
+/// name is not their name (`NameTaken`, because sign-in looks a typed name up as a name first and
+/// as a Jellyfin user name second); the new link's id and user name are not linked to them
+/// (`JellyfinAccountTaken`). Names compare without regard to case or surrounding spaces. A user's
+/// own name may be their own Jellyfin user name.
+pub fn validate_new(
+    existing: &[(String, Option<(String, String)>)],
+    new: &NewUser,
+) -> Result<(), UserError> {
+    let name = new.name.trim();
     if name.is_empty() || name.chars().count() > 40 {
         return Err(UserError::NameInvalid);
     }
@@ -140,16 +164,35 @@ pub async fn add_user(store: &Store, new: NewUser, now: u64) -> Result<UserRecor
     if let Some(pw) = &new.password {
         check_password_length(pw)?;
     }
-    let _guard = USER_CHANGES.lock().await;
-    let users = store.all_users().await;
-    if users.iter().any(|u| same_name(&u.name, &name)) {
+    if existing.iter().any(|(other, _)| same_name(other, name)) {
         return Err(UserError::NameTaken);
     }
-    if let Some((jf_id, _)) = &new.jellyfin {
-        if jellyfin_taken(&users, "", jf_id) {
+    let new_link_name = new.jellyfin.as_ref().map(|(_, n)| n.as_str());
+    for (other, link) in existing {
+        let their_link_name = link.as_ref().map(|(_, n)| n.as_str());
+        if their_link_name.is_some_and(|n| same_name(n, name))
+            || new_link_name.is_some_and(|n| same_name(n, other))
+        {
+            return Err(UserError::NameTaken);
+        }
+    }
+    if let Some((new_id, new_name)) = &new.jellyfin {
+        let taken = existing
+            .iter()
+            .filter_map(|(_, link)| link.as_ref())
+            .any(|(id, n)| id == new_id || (!n.trim().is_empty() && same_name(n, new_name)));
+        if taken {
             return Err(UserError::JellyfinAccountTaken);
         }
     }
+    Ok(())
+}
+
+pub async fn add_user(store: &Store, new: NewUser, now: u64) -> Result<UserRecord, UserError> {
+    let _guard = USER_CHANGES.lock().await;
+    let users = store.all_users().await;
+    validate_new(&names_and_links(&users, ""), &new)?;
+    let name = new.name.trim().to_string();
     if new.role == Role::Admin && new.password.is_none() && !another_admin_has_password(&users, "")
     {
         return Err(UserError::AdminNeedsLocalPassword);
@@ -247,9 +290,14 @@ pub async fn link_jellyfin(
     let mut user = find(store, id).await?;
     match jellyfin {
         Some((jf_id, jf_name)) => {
-            if jellyfin_taken(&store.all_users().await, id, &jf_id) {
-                return Err(UserError::JellyfinAccountTaken);
-            }
+            // The user as they would be with the link, checked against everyone else.
+            let linked = NewUser {
+                name: user.name.clone(),
+                role: user.role,
+                password: None,
+                jellyfin: Some((jf_id.clone(), jf_name.clone())),
+            };
+            validate_new(&names_and_links(&store.all_users().await, id), &linked)?;
             user.jellyfin_user_id = Some(jf_id);
             user.jellyfin_username = Some(jf_name);
             user.tracking_since.get_or_insert(now);
@@ -536,6 +584,142 @@ mod tests {
         let a2 = st.get_user(a.id).await.unwrap();
         assert_eq!(a2.tracking_since, Some(50));
         assert_eq!(a2.jellyfin_username.as_deref(), Some("alice2"));
+    }
+
+    fn linked(name: &str, jellyfin: Option<(&str, &str)>) -> (String, Option<(String, String)>) {
+        (
+            name.to_string(),
+            jellyfin.map(|(i, n)| (i.to_string(), n.to_string())),
+        )
+    }
+
+    fn with_link(mut new: NewUser, id: &str, name: &str) -> NewUser {
+        new.jellyfin = Some((id.into(), name.into()));
+        new
+    }
+
+    #[test]
+    fn validate_new_holds_the_rules_of_add_user() {
+        let existing = vec![linked("Sam", Some(("jf-sam", "sam")))];
+        let check = |new: &NewUser| validate_new(&existing, new);
+        assert_eq!(
+            check(&new_user(" ", Some("password1"))),
+            Err(UserError::NameInvalid)
+        );
+        assert_eq!(
+            check(&new_user(&"x".repeat(41), Some("password1"))),
+            Err(UserError::NameInvalid)
+        );
+        assert_eq!(
+            check(&new_user("Jo", None)),
+            Err(UserError::NeedsCredential)
+        );
+        assert_eq!(
+            check(&new_user("Jo", Some("short"))),
+            Err(UserError::PasswordTooShort)
+        );
+        assert_eq!(
+            check(&new_user(" SAM ", Some("password1"))),
+            Err(UserError::NameTaken)
+        );
+        assert_eq!(
+            check(&with_link(new_user("Jo", None), "jf-sam", "other")),
+            Err(UserError::JellyfinAccountTaken),
+            "the Jellyfin id is linked to Sam"
+        );
+        assert_eq!(check(&new_user("Jo", Some("password1"))), Ok(()));
+        assert_eq!(
+            validate_new(&[], &new_user("Jo", Some("password1"))),
+            Ok(())
+        );
+    }
+
+    // Notes ruling 2: sign-in finds a user by name first and by Jellyfin user name second, so one
+    // user's name must never be another user's Jellyfin user name.
+    #[test]
+    fn a_name_cannot_be_another_users_jellyfin_name_nor_a_link_another_users_name() {
+        let existing = vec![linked("Sam", Some(("jf-sam", "sammy"))), linked("Jo", None)];
+        let check = |new: &NewUser| validate_new(&existing, new);
+        assert_eq!(
+            check(&new_user(" Sammy ", Some("password1"))),
+            Err(UserError::NameTaken),
+            "the name is Sam's Jellyfin user name"
+        );
+        assert_eq!(
+            check(&with_link(new_user("Kim", None), "jf-kim", "JO")),
+            Err(UserError::NameTaken),
+            "the link's user name is Jo's name"
+        );
+        assert_eq!(
+            check(&with_link(new_user("Kim", None), "jf-kim", "kim")),
+            Ok(()),
+            "a user's own name may be their own Jellyfin user name"
+        );
+        assert_eq!(
+            check(&with_link(new_user("Kim", None), "jf-other", "SAMMY")),
+            Err(UserError::JellyfinAccountTaken),
+            "the Jellyfin user name is linked to Sam"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_user_refuses_a_name_that_is_another_users_jellyfin_name() {
+        let st = Store::in_memory();
+        add_user(
+            &st,
+            new_admin("Sam", Some("password1"), Some(("jf-sam", "sammy"))),
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            add_user(&st, new_user("sammy", Some("password1")), 1)
+                .await
+                .unwrap_err(),
+            UserError::NameTaken
+        );
+        assert_eq!(st.all_users().await.len(), 1);
+    }
+
+    // Notes ruling 2: the same two rules hold when a link is added later.
+    #[tokio::test]
+    async fn linking_refuses_a_jellyfin_name_that_is_another_users_name_and_the_reverse() {
+        let st = Store::in_memory();
+        let sam = add_user(&st, new_admin("Sam", Some("password1"), None), 1)
+            .await
+            .unwrap();
+        let jo = add_user(&st, new_user("Jo", Some("password1")), 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            link_jellyfin(&st, &jo.id, Some(("jf-x".into(), "SAM".into())), 2)
+                .await
+                .unwrap_err(),
+            UserError::NameTaken,
+            "the link's user name is Sam's name"
+        );
+        assert_eq!(
+            st.get_user(jo.id.clone()).await.unwrap().jellyfin_user_id,
+            None
+        );
+        // A link written before the rule existed: Kim's Jellyfin user name is Jo's name.
+        let mut kim = user(None);
+        kim.id = "00000000000000ff".into();
+        kim.name = "Kim".into();
+        kim.jellyfin_user_id = Some("jf-kim".into());
+        kim.jellyfin_username = Some("jo".into());
+        st.put_user(kim).await.unwrap();
+        assert_eq!(
+            link_jellyfin(&st, &jo.id, Some(("jf-jo".into(), "jo-j".into())), 3)
+                .await
+                .unwrap_err(),
+            UserError::NameTaken,
+            "Jo's own name is Kim's Jellyfin user name"
+        );
+        // Linking to one's own name is fine.
+        link_jellyfin(&st, &sam.id, Some(("jf-sam".into(), "sam".into())), 4)
+            .await
+            .unwrap();
     }
 
     #[test]

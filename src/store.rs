@@ -582,6 +582,39 @@ pub struct WantedRecord {
     pub imdb_id: Option<String>,
 }
 
+/// Everything first-start setup writes, in the one transaction of [`Store::commit_setup`].
+#[derive(Clone)]
+pub struct SetupCommit {
+    pub users: Vec<UserRecord>,
+    pub entries: Vec<ListEntry>,
+    /// `(user id, update)`, applied to that user's stored state as `Store::merge_watch` applies it.
+    pub watch: Vec<(String, WatchUpdate)>,
+    /// A title's IMDB id, set on its title record when the record has none.
+    pub imdb_ids: Vec<(crate::vfs::MediaType, u64, String)>,
+    /// Titles whose leaving time starts at `now`.
+    pub leaving: Vec<(crate::vfs::MediaType, u64)>,
+    /// The user titles added to the library directly go to.
+    pub direct_add_user: String,
+    pub webhook_secret: String,
+    pub now: u64,
+}
+
+// Manual `Debug` redacting the webhook secret; the users' own `Debug` redacts their hashes.
+impl std::fmt::Debug for SetupCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetupCommit")
+            .field("users", &self.users)
+            .field("entries", &self.entries)
+            .field("watch", &self.watch)
+            .field("imdb_ids", &self.imdb_ids)
+            .field("leaving", &self.leaving)
+            .field("direct_add_user", &self.direct_add_user)
+            .field("webhook_secret", &"<redacted>")
+            .field("now", &self.now)
+            .finish()
+    }
+}
+
 /// Why opening the on-disk database failed, split by recovery strategy.
 enum OpenFailure {
     /// The file is genuinely damaged/unreadable (bad magic, truncated, redb repair aborted) — safe
@@ -2797,6 +2830,156 @@ impl Store {
         Self::flatten_join(result)
     }
 
+    /// One write transaction: the users, entries, watch state, IMDB ids and leaving times, the
+    /// designated user and webhook secret, `setup_finished_at = now`, the draft removed, and the
+    /// Trakt tables emptied. Ok(false) if already finished.
+    ///
+    /// The check that setup is not finished runs inside the transaction, so two confirmations that
+    /// arrive together write once. An entry is added as `ListChange::Add` adds it, and a title any
+    /// entry lists gets no leaving time, whatever `leaving` says. Watch updates are applied to the
+    /// stored state as `merge_watch` applies them. An IMDB id is written only to a title record that
+    /// has none; a title with no record gets one holding only the id, with `fetched_at = 0`, so the
+    /// next title refresh fills in the rest.
+    pub async fn commit_setup(&self, commit: SetupCommit) -> Result<bool, AppError> {
+        // Serialised before the transaction opens, so a serde failure writes nothing.
+        let users: Vec<(String, Vec<u8>)> = commit
+            .users
+            .iter()
+            .map(|u| Ok((u.id.clone(), serde_json::to_vec(u).map_err(json_err)?)))
+            .collect::<Result<_, AppError>>()?;
+        let settings: Vec<(&'static str, Vec<u8>)> = vec![
+            (
+                crate::watchlist::DIRECT_ADD_USER,
+                serde_json::to_vec(&commit.direct_add_user).map_err(json_err)?,
+            ),
+            (
+                crate::jellyfin_sync::WEBHOOK_SECRET,
+                serde_json::to_vec(&commit.webhook_secret).map_err(json_err)?,
+            ),
+        ];
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
+            let txn = db.begin_write().map_err(db_err)?;
+            let finished = txn
+                .open_table(META_TABLE)
+                .map_err(db_err)?
+                .get(SETUP_FINISHED_KEY)
+                .map_err(db_err)?
+                .is_some_and(|v| v.value() != 0);
+            if finished {
+                // Dropping the transaction aborts it: nothing is written.
+                return Ok(false);
+            }
+            let now = commit.now;
+            {
+                let mut table = txn.open_table(USERS_TABLE).map_err(db_err)?;
+                for (id, bytes) in &users {
+                    table
+                        .insert(id.as_str(), bytes.as_slice())
+                        .map_err(db_err)?;
+                }
+            }
+            let adds = commit
+                .entries
+                .into_iter()
+                .map(crate::watchlist::ListChange::Add)
+                .collect();
+            apply_list_changes_in(&txn, adds, now)?;
+            let leaving: std::collections::BTreeSet<_> = commit.leaving.into_iter().collect();
+            settle_leaving(&txn, &leaving, now).map_err(db_err)?;
+            {
+                let mut table = txn.open_table(WATCH_STATE_TABLE).map_err(db_err)?;
+                let mut by_key: std::collections::BTreeMap<String, TitleWatch> =
+                    std::collections::BTreeMap::new();
+                for (user, u) in commit.watch {
+                    let key = list_key(&user, &u.media_type, u.tmdb_id);
+                    if !by_key.contains_key(&key) {
+                        let stored = match table.get(key.as_str()).map_err(db_err)? {
+                            Some(v) => {
+                                serde_json::from_slice::<TitleWatch>(v.value()).map_err(json_err)?
+                            }
+                            None => TitleWatch::default(),
+                        };
+                        by_key.insert(key.clone(), stored);
+                    }
+                    if let Some(w) = by_key.get_mut(&key) {
+                        w.apply(u.item);
+                    }
+                }
+                for (key, w) in &by_key {
+                    if w.items.is_empty() {
+                        table.remove(key.as_str()).map_err(db_err)?;
+                    } else {
+                        let bytes = serde_json::to_vec(w).map_err(json_err)?;
+                        table
+                            .insert(key.as_str(), bytes.as_slice())
+                            .map_err(db_err)?;
+                    }
+                }
+            }
+            {
+                let mut table = txn.open_table(TITLES_TABLE).map_err(db_err)?;
+                for (media_type, tmdb_id, imdb_id) in commit.imdb_ids {
+                    let key = title_key(&media_type, tmdb_id);
+                    let stored = match table.get(key.as_str()).map_err(db_err)? {
+                        Some(v) => Some(
+                            serde_json::from_slice::<TitleRecord>(v.value()).map_err(json_err)?,
+                        ),
+                        None => None,
+                    };
+                    let rec = match stored {
+                        Some(rec)
+                            if rec.imdb_id.as_deref().is_some_and(|i| !i.trim().is_empty()) =>
+                        {
+                            continue
+                        }
+                        Some(mut rec) => {
+                            rec.imdb_id = Some(imdb_id);
+                            rec
+                        }
+                        None => TitleRecord {
+                            title: String::new(),
+                            year: None,
+                            status: None,
+                            overview: String::new(),
+                            poster_path: None,
+                            imdb_id: Some(imdb_id),
+                            episode_count: None,
+                            fetched_at: 0,
+                        },
+                    };
+                    let bytes = serde_json::to_vec(&rec).map_err(json_err)?;
+                    table
+                        .insert(key.as_str(), bytes.as_slice())
+                        .map_err(db_err)?;
+                }
+            }
+            {
+                let mut table = txn.open_table(UI_SETTINGS_TABLE).map_err(db_err)?;
+                for (key, bytes) in &settings {
+                    table.insert(*key, bytes.as_slice()).map_err(db_err)?;
+                }
+                table.remove(crate::setup::SETUP_DRAFT).map_err(db_err)?;
+            }
+            txn.open_table(META_TABLE)
+                .map_err(db_err)?
+                .insert(SETUP_FINISHED_KEY, now.max(1))
+                .map_err(db_err)?;
+            txn.open_table(TRAKT_TOKENS_TABLE)
+                .map_err(db_err)?
+                .retain(|_, _| false)
+                .map_err(db_err)?;
+            txn.open_table(WANTED_TABLE)
+                .map_err(db_err)?
+                .retain(|_, _| false)
+                .map_err(db_err)?;
+            txn.commit().map_err(db_err)?;
+            Ok(true)
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
     // ── what first-start setup reads from the retired Trakt tables ────────────
 
     /// The `(slug, username)` of every stored Trakt account, sorted by slug. Setup uses it to offer
@@ -2830,6 +3013,26 @@ impl Store {
                 txn.open_table(TRAKT_TOKENS_TABLE)?.retain(|_, _| false)?;
                 txn.open_table(WANTED_TABLE)?.retain(|_, _| false)?;
             }
+            txn.commit()?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
+    /// Upsert one `trakt_tokens` row. Test-only: nothing writes Trakt tokens any more.
+    #[cfg(test)]
+    pub(crate) async fn put_trakt_tokens(
+        &self,
+        slug: String,
+        tokens: TraktTokens,
+    ) -> Result<(), AppError> {
+        let bytes = serde_json::to_vec(&tokens).map_err(json_err)?;
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db.begin_write()?;
+            txn.open_table(TRAKT_TOKENS_TABLE)?
+                .insert(slug.as_str(), bytes.as_slice())?;
             txn.commit()?;
             Ok(())
         })
@@ -7314,5 +7517,94 @@ mod removed_and_snapshot_tests {
             store.put_undecodable_list_row(table);
             assert!(store.list_snapshot().await.is_err(), "{table:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod setup_commit_tests {
+    use super::*;
+    use crate::users::Role;
+    use crate::vfs::MediaType;
+    use crate::watch_state::ItemWatch;
+    use crate::watchlist::{EntryOrigin, ListEntry};
+
+    fn commit(now: u64) -> SetupCommit {
+        SetupCommit {
+            users: vec![UserRecord {
+                id: "a0a0a0a0a0a0a0a0".into(),
+                name: "Sam".into(),
+                role: Role::Admin,
+                password_hash: Some("$argon2id$x".into()),
+                jellyfin_user_id: None,
+                jellyfin_username: None,
+                created_at: now,
+                tracking_since: None,
+            }],
+            entries: vec![ListEntry {
+                user_id: "a0a0a0a0a0a0a0a0".into(),
+                media_type: MediaType::Movie,
+                tmdb_id: 1,
+                added_at: now,
+                origin: EntryOrigin::Setup,
+                keep_forever: false,
+                counts_from: None,
+            }],
+            watch: vec![(
+                "a0a0a0a0a0a0a0a0".into(),
+                WatchUpdate {
+                    media_type: MediaType::Movie,
+                    tmdb_id: 1,
+                    item: ItemWatch {
+                        season: 0,
+                        episode: 0,
+                        played: true,
+                        position_secs: 0,
+                        last_played_at: Some(5),
+                    },
+                },
+            )],
+            imdb_ids: vec![],
+            leaving: vec![(MediaType::Movie, 2)],
+            direct_add_user: "a0a0a0a0a0a0a0a0".into(),
+            webhook_secret: "s".repeat(64),
+            now,
+        }
+    }
+
+    // Notes ruling 6: whatever the commit says, a listed title gets no leaving time.
+    #[tokio::test]
+    async fn a_title_the_commit_lists_never_gets_a_leaving_time() {
+        let store = Store::in_memory();
+        let mut c = commit(1000);
+        c.leaving.push((MediaType::Movie, 1));
+        assert!(store.commit_setup(c).await.unwrap());
+        assert_eq!(store.all_leaving().await, vec![(MediaType::Movie, 2, 1000)]);
+        assert_eq!(store.all_list_entries().await.len(), 1);
+        assert_eq!(store.all_watch().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_commit_after_setup_is_finished_writes_nothing() {
+        let store = Store::in_memory();
+        store.mark_setup_finished(7).await.unwrap();
+        assert!(!store.commit_setup(commit(1000)).await.unwrap());
+        assert!(store.all_users().await.is_empty());
+        assert!(store.all_list_entries().await.is_empty());
+        assert!(store.all_leaving().await.is_empty());
+        assert!(store.all_watch().await.is_empty());
+        assert_eq!(
+            store.ui_setting(crate::jellyfin_sync::WEBHOOK_SECRET).await,
+            None
+        );
+        assert_eq!(store.setup_finished_at().await, Some(7));
+    }
+
+    #[test]
+    fn the_commit_debug_never_shows_the_webhook_secret() {
+        let text = format!("{:?}", commit(1));
+        assert!(
+            !text.contains(&"s".repeat(64)) && !text.contains("argon2id"),
+            "{text}"
+        );
     }
 }

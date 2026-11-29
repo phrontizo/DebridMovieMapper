@@ -2,6 +2,8 @@
 
 Copies each linked user's Jellyfin watch state into the store.
 The list rules (`watchlist::maintain_lists`) and the watchlist jobs read the stored state.
+`WEBHOOK_SECRET` (`webhook_secret`) is the `ui_settings` key of the secret the Jellyfin webhook URL carries; first-start setup generates it (`setup.md`), and nothing logs it.
+First-start setup also folds `updates_for` over each linked user's items to read their watch state without storing it.
 
 `titles_of_item` maps a Jellyfin item to the titles and `(season, episode)` items it stands for.
 It first tries the item's path.

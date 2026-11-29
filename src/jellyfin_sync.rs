@@ -13,6 +13,10 @@ use crate::watch_state::{ItemWatch, TitleWatch, WatchUpdate, MOVIE_ITEM};
 use std::collections::{HashMap, HashSet};
 use tracing::{debug, warn};
 
+/// The `ui_settings` key of the secret the Jellyfin webhook URL carries. First-start setup
+/// generates it.
+pub const WEBHOOK_SECRET: &str = "webhook_secret";
+
 /// A title and the `(season, episode)` of the item within it.
 type MappedItem = (MediaType, u64, (u32, u32));
 

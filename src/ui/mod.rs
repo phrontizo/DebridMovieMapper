@@ -1,10 +1,11 @@
 //! The web UI, served under `/ui` on the WebDAV listener.
 //!
 //! Every request passes the browser guards first: the `Host` allowlist (DNS rebinding) and, for a
-//! POST, the same-origin check (cross-site form posts). The static files and the sign-in routes are
-//! open; every other route needs a session. Every response carries the headers `http::harden`
-//! adds, among them a content security policy that allows only the service's own files and refuses
-//! framing.
+//! POST, the same-origin check (cross-site form posts). The static files are open. Until first-start
+//! setup is finished, the setup pages are open too and every other route leads to them; afterwards
+//! the sign-in routes are open and every other route needs a session. Every response carries the
+//! headers `http::harden` adds, among them a content security policy that allows only the
+//! service's own files and refuses framing.
 
 pub(crate) mod html;
 pub mod http;
@@ -37,6 +38,11 @@ pub fn is_ui_path(p: &str) -> bool {
 pub struct UiService {
     app: AppState,
     throttle: Arc<SignInThrottle>,
+    /// The watch reading the setup pages share (`pages::setup`).
+    setup_watch: Arc<tokio::sync::Mutex<Option<pages::setup::HeldWatch>>>,
+    /// Held while a setup page reads, changes and writes the draft, so two forms sent together
+    /// cannot lose one another's change.
+    setup_draft: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// A signed-in request, handed to every page.
@@ -52,6 +58,8 @@ impl UiService {
         Self {
             app,
             throttle: Arc::new(SignInThrottle::new()),
+            setup_watch: Arc::new(tokio::sync::Mutex::new(None)),
+            setup_draft: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -125,6 +133,22 @@ impl UiService {
             (&Method::GET, "/ui/static/app.js") => {
                 return http::asset("text/javascript; charset=utf-8", APP_JS)
             }
+            _ => {}
+        }
+
+        // Until first-start setup is finished, every page leads to it; afterwards it is gone.
+        let setup_finished = self.app.store.setup_finished_at().await.is_some();
+        if pages::setup::is_setup_path(&path) {
+            if setup_finished {
+                return redirect("/ui/library");
+            }
+            return pages::setup::handle(self, req, now).await;
+        }
+        if !setup_finished {
+            return redirect("/ui/setup");
+        }
+
+        match (&method, path.as_str()) {
             (&Method::GET, "/ui/signin") => {
                 let signed_in = self.session_user(req.headers(), now).await.is_some();
                 let jellyfin = self.app.jellyfin_client.is_some();
@@ -184,24 +208,26 @@ impl UiService {
     }
 }
 
+/// Requests, responses and a UI before setup, for the UI's tests.
 #[cfg(test)]
-mod tests {
-    use super::html::{layout, Nav};
-    use super::http::{Form, MAX_FORM_BYTES};
-    use super::*;
+pub(crate) mod test_support {
+    use super::UiService;
+    use crate::app_state::AppState;
     use crate::jellyfin_client::JellyfinClient;
     use crate::provider::{DebridProvider, MockProvider};
+    use crate::setup::{SetupDraft, SETUP_DRAFT};
     use crate::store::Store;
-    use crate::users::{add_user, NewUser, Role, SessionRecord, UserRecord};
-    use crate::vfs::MediaType;
+    use crate::test_loopback::{serve_fn, Loopback, Reply};
     use bytes::Bytes;
+    use dav_server::body::Body;
     use http_body_util::Full;
-    use hyper::{Method, Request, Response, StatusCode};
+    use hyper::{Method, Request, Response};
     use std::sync::Arc;
 
-    type Req = Request<Full<Bytes>>;
+    pub(crate) type Req = Request<Full<Bytes>>;
 
-    fn request(method: Method, path: &str, body: &[u8]) -> Req {
+    /// A same-origin request from a browser on `localhost:8080`.
+    pub(crate) fn request(method: Method, path: &str, body: &[u8]) -> Req {
         Request::builder()
             .method(method)
             .uri(path)
@@ -212,28 +238,24 @@ mod tests {
             .unwrap()
     }
 
-    fn get(path: &str) -> Req {
+    pub(crate) fn get(path: &str) -> Req {
         request(Method::GET, path, b"")
     }
 
-    fn post(path: &str, form: &str) -> Req {
+    pub(crate) fn post(path: &str, form: &str) -> Req {
         post_bytes(path, form.as_bytes())
     }
 
-    fn post_bytes(path: &str, body: &[u8]) -> Req {
+    pub(crate) fn post_bytes(path: &str, body: &[u8]) -> Req {
         request(Method::POST, path, body)
     }
 
-    fn with_header(mut req: Req, name: &'static str, value: &str) -> Req {
+    pub(crate) fn with_header(mut req: Req, name: &'static str, value: &str) -> Req {
         req.headers_mut().insert(name, value.parse().unwrap());
         req
     }
 
-    fn with_session(req: Req, token: &str) -> Req {
-        with_header(req, "cookie", &format!("{SESSION_COOKIE}={token}"))
-    }
-
-    async fn body_text(resp: Response<Body>) -> String {
+    pub(crate) async fn body_text(resp: Response<Body>) -> String {
         use futures_util::StreamExt;
         let mut body = resp.into_body();
         let mut out = Vec::new();
@@ -243,12 +265,101 @@ mod tests {
         String::from_utf8(out).unwrap()
     }
 
-    fn form(text: &str) -> Form {
-        Form::parse(text.as_bytes()).unwrap()
+    pub(crate) fn location(resp: &Response<Body>) -> &str {
+        resp.headers()["location"].to_str().unwrap()
     }
 
-    fn location(resp: &Response<Body>) -> &str {
-        resp.headers()["location"].to_str().unwrap()
+    /// A UI over an empty library whose first-start setup is not finished.
+    pub(crate) struct BeforeSetup {
+        pub ui: UiService,
+        pub store: Store,
+        pub app: AppState,
+    }
+
+    /// [`BeforeSetup`], with a Jellyfin client for `jellyfin` (a base URL) when given.
+    pub(crate) async fn before_setup(jellyfin: Option<&str>) -> BeforeSetup {
+        let store = Store::in_memory();
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
+        let mut app =
+            crate::tasks::test_support::app_before_setup(store.clone(), provider, None, false)
+                .await;
+        app.jellyfin_client = jellyfin.map(|base| {
+            Arc::new(
+                JellyfinClient::new(base.to_string(), "test-key".into(), "/media".into()).unwrap(),
+            )
+        });
+        BeforeSetup {
+            ui: UiService::new(app.clone()),
+            store,
+            app,
+        }
+    }
+
+    /// The draft as stored, or the empty one.
+    pub(crate) async fn stored_draft(store: &Store) -> SetupDraft {
+        store
+            .ui_setting(SETUP_DRAFT)
+            .await
+            .map(|text| serde_json::from_str(&text).unwrap())
+            .unwrap_or_default()
+    }
+
+    pub(crate) async fn put_draft(store: &Store, draft: &SetupDraft) {
+        store
+            .set_ui_setting(SETUP_DRAFT, serde_json::to_string(draft).unwrap())
+            .await
+            .unwrap();
+    }
+
+    /// A fake Jellyfin with the users `jf-sam` ("sam") and `jf-jo` ("jo"). `jf-sam` has played
+    /// movie 1. With `fail_items`, the item listing answers 404, so every watch read fails.
+    pub(crate) async fn fake_jellyfin(fail_items: bool) -> Loopback {
+        serve_fn(move |req| {
+            let target = req.split(' ').nth(1).unwrap_or_default();
+            if target == "/Users" {
+                return Reply::json(
+                    200,
+                    r#"[{"Id":"jf-sam","Name":"sam"},{"Id":"jf-jo","Name":"jo"}]"#,
+                );
+            }
+            if fail_items {
+                return Reply::json(404, "{}");
+            }
+            if target.contains("userId=jf-sam") && !target.contains("includeItemTypes=Series") {
+                return Reply::json(
+                    200,
+                    r#"{"Items":[{"Id":"i1","Type":"Movie","ProviderIds":{"Tmdb":"1"},
+                        "UserData":{"Played":true,"PlaybackPositionTicks":0,
+                        "LastPlayedDate":"2026-01-01T00:00:00Z"}}],"TotalRecordCount":1}"#,
+                );
+            }
+            Reply::json(200, r#"{"Items":[],"TotalRecordCount":0}"#)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::html::{layout, Nav};
+    use super::http::{Form, MAX_FORM_BYTES};
+    use super::test_support::*;
+    use super::*;
+    use crate::jellyfin_client::JellyfinClient;
+    use crate::provider::{DebridProvider, MockProvider};
+    use crate::setup::{RowChoice, SetupStep, SETUP_DRAFT};
+    use crate::store::Store;
+    use crate::users::{add_user, NewUser, Role, SessionRecord, UserRecord};
+    use crate::vfs::MediaType;
+    use hyper::{Response, StatusCode};
+    use std::sync::Arc;
+
+    fn with_session(req: Req, token: &str) -> Req {
+        with_header(req, "cookie", &format!("{SESSION_COOKIE}={token}"))
+    }
+
+    fn form(text: &str) -> Form {
+        Form::parse(text.as_bytes()).unwrap()
     }
 
     fn set_cookie(resp: &Response<Body>) -> Option<String> {
@@ -806,5 +917,325 @@ mod tests {
         assert!(!page.contains("href=\"/ui/library\""));
         assert!(!page.contains("/ui/signout"));
         assert!(page.contains("This product uses the TMDB API"));
+    }
+
+    // ── first-start setup ─────────────────────────────────────────────────────
+
+    use crate::setup::test_support::{admin, draft, own, tokens, ADMIN};
+
+    #[tokio::test]
+    async fn before_setup_every_page_leads_to_setup_and_static_files_still_load() {
+        let f = before_setup(None).await;
+        for req in [
+            get("/ui"),
+            get("/ui/"),
+            get("/ui/library"),
+            get("/ui/signin"),
+            get("/ui/nope?x=1"),
+            get("/ui/setupx"),
+            post("/ui/signin", "name=Sam&password=password1"),
+            post("/ui/signout", ""),
+            post("/ui/watchlist/add", "media_type=m&tmdb_id=1"),
+        ] {
+            let what = format!("{} {}", req.method(), req.uri());
+            let resp = f.ui.handle(req).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{what}");
+            assert_eq!(location(&resp), "/ui/setup", "{what}");
+            assert!(set_cookie(&resp).is_none(), "{what}");
+        }
+        for path in ["/ui/static/app.css", "/ui/static/app.js"] {
+            assert_eq!(
+                f.ui.handle(get(path)).await.status(),
+                StatusCode::OK,
+                "{path}"
+            );
+        }
+        let resp = f.ui.handle(get("/ui/setup")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_text(resp).await;
+        assert!(body.contains("action=\"/ui/setup/admin\""), "{body}");
+        // The guards still run before any setup route.
+        let resp =
+            f.ui.handle(with_header(
+                get("/ui/setup"),
+                "host",
+                "rebind.attacker.example",
+            ))
+            .await;
+        assert_eq!(resp.status(), StatusCode::MISDIRECTED_REQUEST);
+        let resp =
+            f.ui.handle(with_header(
+                post("/ui/setup/admin", "name=Eve&password=password1"),
+                "origin",
+                "https://evil.example",
+            ))
+            .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(f.store.ui_setting(SETUP_DRAFT).await, None);
+    }
+
+    #[tokio::test]
+    async fn after_setup_the_setup_pages_lead_to_the_library() {
+        let f = before_setup(None).await;
+        crate::tasks::test_support::finish_setup(&f.store).await;
+        for req in [
+            get("/ui/setup"),
+            get("/ui/setup/users"),
+            post("/ui/setup/admin", "name=Eve&password=password1"),
+            post(
+                "/ui/setup/users/add",
+                "name=Mallory&password=password1&role=admin",
+            ),
+            post("/ui/setup/confirm", ""),
+        ] {
+            let what = format!("{} {}", req.method(), req.uri());
+            let resp = f.ui.handle(req).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{what}");
+            assert_eq!(location(&resp), "/ui/library", "{what}");
+        }
+        assert_eq!(f.store.ui_setting(SETUP_DRAFT).await, None);
+        assert!(f.store.all_users().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_trakt_step_is_absent_when_no_trakt_lists_are_stored() {
+        let f = before_setup(None).await;
+        let resp =
+            f.ui.handle(post("/ui/setup/admin", "name=Sam&password=password1"))
+                .await;
+        assert_eq!(location(&resp), "/ui/setup");
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(!body.contains("Trakt"), "{body}");
+        f.ui.handle(post("/ui/setup/users/done", "")).await;
+        assert_eq!(stored_draft(&f.store).await.step, SetupStep::Library);
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(
+            body.contains("Existing library") && !body.contains("Trakt"),
+            "{body}"
+        );
+        // The Trakt step's form is refused, and going back skips it.
+        let before = stored_draft(&f.store).await;
+        let resp = f.ui.handle(post("/ui/setup/trakt", "")).await;
+        assert_eq!(location(&resp), "/ui/setup");
+        assert_eq!(stored_draft(&f.store).await, before);
+        f.ui.handle(post("/ui/setup/back", "")).await;
+        assert_eq!(stored_draft(&f.store).await.step, SetupStep::Users);
+
+        // With a Trakt list stored, the step is there, after the users.
+        f.store
+            .put_trakt_tokens("sam-trakt".into(), tokens("sam"))
+            .await
+            .unwrap();
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains("Trakt lists"), "{body}");
+        f.ui.handle(post("/ui/setup/users/done", "")).await;
+        assert_eq!(stored_draft(&f.store).await.step, SetupStep::Trakt);
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(
+            body.contains("action=\"/ui/setup/trakt\"") && body.contains("sam"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_draft_holds_a_hash_and_never_the_password() {
+        let f = before_setup(None).await;
+        f.ui.handle(post("/ui/setup/admin", "name=Sam&password=password1"))
+            .await;
+        let stored = f.store.ui_setting(SETUP_DRAFT).await.unwrap();
+        assert!(stored.contains("$argon2id$"), "{stored}");
+        assert!(!stored.contains("password1"), "{stored}");
+        // A refused form is shown again without the password, and nothing is stored.
+        let resp =
+            f.ui.handle(post("/ui/setup/users/add", "name=&password=secret-two"))
+                .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(!body_text(resp).await.contains("secret-two"));
+        assert_eq!(f.store.ui_setting(SETUP_DRAFT).await.unwrap(), stored);
+        let resp =
+            f.ui.handle(post(
+                "/ui/setup/users/add",
+                "name=Jo&password=secret-two&role=user",
+            ))
+            .await;
+        assert_eq!(location(&resp), "/ui/setup");
+        let stored = f.store.ui_setting(SETUP_DRAFT).await.unwrap();
+        assert!(!stored.contains("secret-two") && !stored.contains("password1"));
+        let draft = stored_draft(&f.store).await;
+        assert_eq!(draft.users.len(), 2);
+        let hash = draft.users[1].password_hash.as_deref().unwrap();
+        assert!(crate::auth::verify_password("secret-two", hash));
+    }
+
+    #[tokio::test]
+    async fn setup_can_be_left_and_resumed_at_the_same_step() {
+        let f = before_setup(None).await;
+        f.ui.handle(post("/ui/setup/admin", "name=Sam&password=password1"))
+            .await;
+        // A new UiService over the same store, as after a restart.
+        let again = UiService::new(f.app.clone());
+        let body = body_text(again.handle(get("/ui/setup")).await).await;
+        assert!(body.contains("action=\"/ui/setup/users/add\""), "{body}");
+        assert!(
+            body.contains("<li class=\"current\" aria-current=\"step\">2 Users</li>"),
+            "{body}"
+        );
+        assert!(body.contains("Sam"));
+    }
+
+    #[tokio::test]
+    async fn the_confirm_page_says_how_many_leave_and_how_many_are_fetched() {
+        let f = before_setup(None).await;
+        for id in [1, 2, 3] {
+            own(&f.store, MediaType::Movie, id).await;
+        }
+        // Sam's Trakt list has movie 27205 and show 1399 (10 episodes), neither in the library.
+        f.store
+            .put_trakt_tokens("sam-trakt".into(), tokens("sam"))
+            .await
+            .unwrap();
+        for (media_type, id) in [(MediaType::Movie, 27205), (MediaType::Show, 1399)] {
+            f.store
+                .put_wanted(crate::store::WantedRecord {
+                    user: "sam-trakt".into(),
+                    tmdb_id: id,
+                    media_type: media_type.clone(),
+                    sources: crate::store::WantedSources {
+                        watchlist: true,
+                        in_progress: false,
+                    },
+                    watched_state: match media_type {
+                        MediaType::Movie => crate::store::WatchedState::Movie { watched: false },
+                        MediaType::Show => crate::store::WatchedState::Show {
+                            watched_episodes: vec![],
+                            trakt_behind: true,
+                        },
+                    },
+                    show_status: None,
+                    imdb_id: None,
+                })
+                .await
+                .unwrap();
+        }
+        f.store
+            .put_title(
+                MediaType::Show,
+                1399,
+                crate::titles::TitleRecord {
+                    title: "Show".into(),
+                    year: None,
+                    status: None,
+                    overview: String::new(),
+                    poster_path: None,
+                    imdb_id: None,
+                    episode_count: Some(10),
+                    fetched_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let mut d = draft(vec![admin()]);
+        d.trakt_map.insert("sam-trakt".into(), Some(ADMIN.into()));
+        for id in [2, 3] {
+            d.rows.insert(
+                crate::store::title_key(&MediaType::Movie, id),
+                RowChoice {
+                    lists: vec![],
+                    keep_forever: false,
+                },
+            );
+        }
+        put_draft(&f.store, &d).await;
+        let before = crate::now_unix_secs();
+        let resp = f.ui.handle(get("/ui/setup")).await;
+        let after = crate::now_unix_secs();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_text(resp).await;
+        assert!(body.contains("1 title goes on a list."), "{body}");
+        let leaves = |at: u64| {
+            format!(
+                "2 titles go on no list and leave the library on {}.",
+                pages::setup::date_text(at + 604_800)
+            )
+        };
+        assert!(
+            body.contains(&leaves(before)) || body.contains(&leaves(after)),
+            "{body}"
+        );
+        assert!(
+            body.contains("The service will start fetching 1 movie and 10 episodes of 1 show."),
+            "{body}"
+        );
+        assert!(body.contains("action=\"/ui/setup/confirm\""));
+    }
+
+    // Notes ruling 5
+    #[tokio::test]
+    async fn a_failed_jellyfin_read_stops_the_library_step_and_the_confirmation() {
+        let jellyfin = fake_jellyfin(true).await;
+        let f = before_setup(Some(&jellyfin.base)).await;
+        own(&f.store, MediaType::Movie, 1).await;
+        let mut sam = admin();
+        sam.jellyfin = Some(("jf-sam".into(), "sam".into()));
+        let mut d = draft(vec![sam]);
+        put_draft(&f.store, &d).await;
+        let resp = f.ui.handle(get("/ui/setup")).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_text(resp).await;
+        assert!(body.contains("Jellyfin could not be read"), "{body}");
+        assert!(body.contains("href=\"/ui/setup\">Try again</a>"), "{body}");
+        assert!(!body.contains("action=\"/ui/setup/confirm\""), "{body}");
+        let resp = f.ui.handle(post("/ui/setup/confirm", "")).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body_text(resp).await.contains("Jellyfin could not be read"));
+        assert_eq!(f.store.setup_finished_at().await, None);
+        assert!(f.store.all_users().await.is_empty());
+        assert!(f.store.all_list_entries().await.is_empty());
+        assert_eq!(stored_draft(&f.store).await, d);
+        // The library step says the same, and its form stores nothing.
+        d.step = SetupStep::Library;
+        put_draft(&f.store, &d).await;
+        let resp = f.ui.handle(get("/ui/setup")).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body_text(resp).await.contains("Jellyfin could not be read"));
+        let resp =
+            f.ui.handle(post("/ui/setup/library", "row=m.1&action=next"))
+                .await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(stored_draft(&f.store).await, d);
+    }
+
+    // Notes ruling 14
+    #[tokio::test]
+    async fn confirming_nudges_the_jobs_drops_the_reading_and_leads_to_sign_in() {
+        let f = before_setup(None).await;
+        own(&f.store, MediaType::Movie, 1).await;
+        put_draft(&f.store, &draft(vec![admin()])).await;
+        // The confirm page takes the reading the confirmation uses.
+        assert_eq!(f.ui.handle(get("/ui/setup")).await.status(), StatusCode::OK);
+        assert!(f.ui.setup_watch.lock().await.is_some());
+        let mut nudged = f.app.reconcile_nudge.subscribe();
+        let resp = f.ui.handle(post("/ui/setup/confirm", "")).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), "/ui/library");
+        assert!(set_cookie(&resp).is_none(), "setup creates no session");
+        tokio::time::timeout(std::time::Duration::from_secs(5), nudged.changed())
+            .await
+            .expect("the jobs are nudged")
+            .unwrap();
+        assert!(f.ui.setup_watch.lock().await.is_none());
+        assert!(f.store.setup_finished_at().await.is_some());
+        assert_eq!(f.store.all_users().await.len(), 1);
+        assert_eq!(f.store.all_list_entries().await.len(), 1);
+        let resp = f.ui.handle(get("/ui/library")).await;
+        assert_eq!(location(&resp), "/ui/signin?next=%2Fui%2Flibrary");
+        let resp =
+            f.ui.handle(post("/ui/signin", "name=Sam&password=password1"))
+                .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "the test draft's hash is no real password"
+        );
     }
 }

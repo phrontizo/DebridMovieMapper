@@ -195,6 +195,16 @@ pub enum SignIn {
 const VERIFY_SLOTS: usize = 4;
 static VERIFY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(VERIFY_SLOTS);
 
+/// Hash a password off the async workers, inside one of the [`VERIFY_SLOTS`] the password checks
+/// of sign-in use. First-start setup hashes before anyone has signed in, so its pages are open to
+/// anyone who can reach them, and each hash holds as much memory as a check.
+pub(crate) async fn hash_password_limited(password: String) -> Result<String, AppError> {
+    let _slot = VERIFY.acquire().await.ok();
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|_| AppError::Task("password hashing did not finish".into()))?
+}
+
 /// The password behind [`dummy_hash`]. Its check runs only for its cost, and its result is never used.
 const DUMMY_PASSWORD: &str = "no such user";
 

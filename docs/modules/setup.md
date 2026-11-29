@@ -1,0 +1,90 @@
+# `setup.rs`
+
+First-start setup: the draft the setup pages keep, the suggestion for each title already in the library, the watch reading the suggestions come from, and the confirmation that finishes setup.
+The pages are in `ui/pages/setup.rs` (see `ui.md`).
+
+Until setup is finished the service removes nothing and fetches nothing (`tasks.md`), and only `confirm` sets `setup_finished_at`.
+By default every title in the library goes on a list.
+A title starts leaving only when the admin set its row to no list.
+
+## The draft
+
+`SetupDraft` is kept as JSON under the `ui_settings` key `SETUP_DRAFT` (`setup_draft`), so setup survives a restart and resumes at the step it was on.
+It holds the step (`SetupStep`: `Admin`, `Users`, `Trakt`, `Library` or `Confirm`), the users to create, the Trakt mapping and the admin's row choices.
+A `DraftUser` has a 16-hex-character id, a name, a role, an Argon2id hash when the user has a password, and an optional Jellyfin link as (Jellyfin id, user name).
+Its `Debug` prints the hash as `<redacted>`.
+The first user is the admin.
+`trakt_map` maps a stored Trakt slug to a draft user id, or to `None` to skip it.
+`rows` maps a `title_key` to a `RowChoice`: the users whose lists the title goes on (empty for no list) and whether those entries are kept forever.
+A title with no row takes its suggestion.
+
+`SetupDraft::remove_user` removes any user but the first, takes their id out of every row and sets their Trakt names to `None`.
+A row that loses its last user that way is deleted, so its title takes its suggestion again instead of going on no list.
+A row the admin had already set to no list stays as it is.
+A row that names a user the draft does not have is ignored, both in the table and at the confirmation, and its title takes its suggestion.
+
+## Suggestions
+
+`suggest(admin_id, trakt_listers, part_way, started, has_manual_copy)` picks the lists like this:
+
+| What is known (`Known`) | Suggested lists |
+|---|---|
+| `OnTraktList`: a mapped Trakt list has the title | those users' |
+| `PartWay`: some user started it and has not finished | those users' |
+| `NobodyStarted`: nobody has started it | the admin's |
+| `AllFinished`: everyone who started it has finished | the admin's |
+
+The rows are checked in that order, so a Trakt list wins over progress.
+`keep_forever` is suggested for a title with a legacy `Manual` copy.
+A suggestion is never no list.
+
+A user started a title when their state in the watch reading holds any item for it.
+They finished it when `watchlist::movie_finished(watch, None)` holds for a movie, or `watchlist::show_probably_finished(watch, title_record)` for a show.
+The same test decides whether an entry gets `counts_from = now` from `watchlist::new_entry`.
+
+## The watch reading
+
+`SetupWatch` maps a user id to the `TitleWatch` of each title.
+`read_watch` builds one: for every draft user with a Jellyfin link, `JellyfinClient::user_items` folded through `jellyfin_sync::updates_for` with no previous state, then each mapped Trakt row's watched movie or episodes as played items with no time.
+A Trakt item is added only where Jellyfin reported nothing for that item, because Jellyfin's report is the newer one.
+The reading fails as a whole when any linked user's read fails, or when a user is linked and Jellyfin is not configured.
+A failed reading stops the library step and the confirmation.
+Reading it as "nothing watched" would give a finished title an entry that the first list maintenance takes off as finished, and the title would then leave although the confirmation said it would stay.
+The plan adds the mapped Trakt rows again the same way, so a reading made without them gives the same result.
+
+## The plan
+
+`plan` turns a draft, the library (`tasks::group_owned_by_tmdb`), the title records and the stored Trakt rows into what the confirmation writes.
+`library_rows`, `summarise` and `confirm` each read the store afresh and go through it, so the table, the summary and the commit agree.
+
+- A title in the library goes on exactly the lists of its row, or of its suggestion when the draft has no valid row for it.
+- "Keep forever" on a row sets `keep_forever` on every entry that row creates.
+- A title in the library whose row comes to no list starts leaving at the confirmation's `now`, and no title is both listed and leaving.
+- A mapped Trakt row for a title outside the library becomes an entry for its user.
+- An entry has origin `Trakt` when its user's mapped Trakt list has the title, and `Setup` otherwise.
+- Every entry is made with `new_entry`, so a title its user has already finished counts from `now`.
+- The watch state written is the reading's for each draft user, with the mapped Trakt rows added.
+- The IMDB id of every stored Trakt row, mapped or skipped, goes to the title record.
+
+`library_rows` returns a `LibraryRow` for each title in the library, sorted by title, with its suggestion and the choice the confirmation would use.
+The title and year come from the title record, else from what the owned copies were identified as, else "TMDB <id>".
+
+`summarise` returns a `SetupSummary`: how many titles in the library go on a list, how many leave, when those are removed (`now` plus `REMOVAL_DELAY_SECS`), and what will be fetched.
+`movies_to_fetch` counts the listed movies the library does not hold.
+For a listed show with an `episode_count`, the episodes to fetch are that count less the regular episodes the library holds and those every lister has watched (counted from their entry's `counts_from`), never below zero.
+Such a show counts in `shows_to_fetch` when it has episodes to fetch.
+A listed show with no `episode_count` counts in `shows_to_fetch` only.
+
+## Confirming
+
+`confirm(store, draft, watch, now)` returns `Ok(false)` and changes nothing when setup is already finished.
+It fails and writes nothing when the draft's first user is not an admin with a password hash.
+Otherwise it computes the plan from the library as it is at that moment, builds a `store::SetupCommit` and writes it with `Store::commit_setup`, in one transaction (`store.md`).
+Users get `created_at = now`, and `tracking_since = now` when they are linked, as `users::add_user` would give them.
+The first user becomes the designated user for titles added to the library directly, and the webhook secret is a new `auth::new_token()`.
+The log line it writes holds counts only.
+
+`Store::all_wanted` reads a table it cannot read as empty, so a failed read at the confirmation imports no Trakt rows, and the commit still empties the Trakt tables.
+
+Setup never calls `users::add_user`, `titles::ensure_title` or the Jellyfin sync, and it leaves the engine's fetch switch alone.
+The reconcile job and the episode monitor turn fetching on once they find setup finished, and the pages nudge both after a confirmation.

@@ -230,6 +230,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refresh_titles_fills_a_record_setup_started_and_keeps_its_imdb_id() {
+        // First-start setup writes a record holding only the IMDB id a Trakt row carried, with
+        // `fetched_at = 0`. TMDB has no IMDB id for the title.
+        let server = spawn(vec![(
+            "/movie/7?api_key=k&append_to_response=external_ids",
+            Reply::json(
+                r#"{"title":"Seven","release_date":"1995-09-22","external_ids":{"imdb_id":null}}"#,
+            ),
+        )])
+        .await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let store = Store::in_memory();
+        let started = TitleRecord {
+            title: String::new(),
+            year: None,
+            status: None,
+            overview: String::new(),
+            poster_path: None,
+            imdb_id: Some("tt0114369".into()),
+            episode_count: None,
+            fetched_at: 0,
+        };
+        store.put_title(MediaType::Movie, 7, started).await.unwrap();
+        let titles = [(MediaType::Movie, 7)];
+        let now = 1_800_000_000;
+        assert_eq!(refresh_titles(&store, &tmdb, &titles, now).await, 1);
+        let rec = store.get_title(MediaType::Movie, 7).await.unwrap();
+        assert_eq!(
+            (rec.title.as_str(), rec.imdb_id.as_deref(), rec.fetched_at),
+            ("Seven", Some("tt0114369"), now)
+        );
+    }
+
+    #[tokio::test]
     async fn refresh_titles_skips_a_title_tmdb_no_longer_serves() {
         let ok = |t: &str| Reply::json(&format!(r#"{{"title":"{t}"}}"#));
         let server = spawn(vec![

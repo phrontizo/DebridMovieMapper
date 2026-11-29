@@ -17,10 +17,12 @@ The web UI, served under `/ui` on the WebDAV listener.
    It is flagged when `Sec-Fetch-Site` is `cross-site`, or when an `Origin` is present and its host and port differ from `Host` (the scheme's default port is evened out).
    A POST with neither header is let through.
 3. `GET /ui/static/app.css` and `GET /ui/static/app.js` need no session and carry `Cache-Control: public, max-age=3600`.
-4. `GET /ui/signin`, `POST /ui/signin` and `POST /ui/signout` need no session.
-5. Every other route needs a session.
+4. The setup pages, `/ui/setup` and anything under `/ui/setup/` (`pages::setup::is_setup_path`), need no session while first-start setup is not finished, and redirect to `/ui/library` once it is.
+   Until it is finished, every other path, sign-in and sign-out included, redirects to `/ui/setup` for any method.
+5. `GET /ui/signin`, `POST /ui/signin` and `POST /ui/signout` need no session.
+6. Every other route needs a session.
    Without one, a GET is redirected to `/ui/signin?next=<path and query>`, and any other method answers 401.
-6. `GET /ui` redirects to `/ui/library`.
+7. `GET /ui` redirects to `/ui/library`.
    No other page exists yet, so any other path answers 404, with the navigation for the signed-in user.
 
 Both guards log the values they compared at warn level, never a cookie or a form field.
@@ -72,6 +74,59 @@ Timing does too, at any time: a linked name whose password is not the local one 
 The hint "A user linked to Jellyfin can use their Jellyfin password." is shown only when Jellyfin is configured.
 With no users, the form is shown and nobody can sign in.
 
+## First-start setup
+
+`pages/setup.rs` serves setup, whose rules and commit are in `setup.rs` (see `setup.md`).
+Anyone who can reach the page can run setup until it is confirmed, as the design accepts; the `Host` check and the same-origin check on POST run first, as on every `/ui` path.
+Until the confirmation the only thing the pages write is the draft, under `setup::SETUP_DRAFT`.
+They never call `users::add_user`, `titles::ensure_title` or the Jellyfin sync, and they create no session.
+A UI service started again over the same store shows the step the draft is on.
+
+`GET /ui/setup` shows the step the draft is on, and a GET of any other setup path redirects to it.
+The steps are the admin, the other users, the stored Trakt lists, the titles already in the library, and the confirmation.
+The Trakt step is shown only when `Store::trakt_usernames` is not empty.
+Each POST but the confirmation redirects to `/ui/setup` when it is done, and a POST for a step the draft has not reached redirects there without changing anything.
+
+| Route | What it does |
+|---|---|
+| `POST /ui/setup/admin` | The first user: an admin with a name, a password of at least `MIN_PASSWORD_CHARS` characters and an optional Jellyfin link. Sent again, it replaces the first user and keeps its id. Goes on to the users step. |
+| `POST /ui/setup/users/add` | Another user, with a role, a password, a link, or both. The draft holds at most 50 users. |
+| `POST /ui/setup/users/remove` | Removes a user other than the first (`SetupDraft::remove_user`). |
+| `POST /ui/setup/users/done` | Goes on to the Trakt step, or to the library step when no Trakt lists are stored. |
+| `POST /ui/setup/trakt` | Gives each stored Trakt name (field `trakt.<slug>`) to a draft user, or skips it. |
+| `POST /ui/setup/library` | Stores the admin's choice for each title the table showed, then goes on to the confirmation, or stays on the table after a bulk button. |
+| `POST /ui/setup/confirm` | Finishes setup (`setup::confirm`). |
+| `POST /ui/setup/back` | Goes one step back, past an absent Trakt step, and stops at the admin step. |
+
+The library form is the only one read up to `MAX_SETUP_FORM_BYTES`; the others keep `MAX_FORM_BYTES`.
+Every user id, Trakt name and title a form names is checked against the draft, `trakt_usernames` and the library, and an unknown one is dropped.
+
+Each users form checks its user with `users::validate_new` against the users already in the draft, and shows the form again with the name typed, never the password, and the reason.
+A password is hashed before the draft is written, with `auth::hash_password_limited`, which shares sign-in's limit of four hashes or checks at a time.
+A Jellyfin link is chosen from the users `JellyfinClient::users` lists, and no Jellyfin password is asked for.
+The id a form posts must be on a list read for that request, and the stored user name is the list's, never a form field.
+When Jellyfin is not configured, or its list cannot be read, the forms offer no link and say why, and a user then needs a password.
+
+The library step's table shows each title with its year and type, what is known about it ("On Sam's Trakt list", "Sam is partway through", "Nobody has started it", "Everyone who started it has finished"), a tick per draft user, "Keep forever", and "No list: leaves" for a title on no list.
+Each row posts `row=<m|s>.<id>`, each tick `on=<m|s>.<id>.<user id>` and each "Keep forever" `keep=<m|s>.<id>`.
+A row that comes to its suggestion is dropped from the draft, so it keeps following the suggestion; any other row is stored.
+A row ticked for a user the draft no longer has, from a table drawn before that user was removed, is left as it was, so it cannot come to no list that way.
+"Put everything with no list on mine" puts each row on no list on the admin's list.
+"Let the finished titles leave" sets every row whose suggestion is `AllFinished` to no list, except a row marked "Keep forever".
+Both apply to the rows the table showed, after the ticks sent with them.
+
+The confirmation page says how many titles go on a list, how many leave and on what date (UTC, as "6 December 2026"), and how many movies and episodes will be fetched (`setup::summarise`).
+After a confirmation that wrote, the page nudges the reconcile job and the episode monitor (`AppState::reconcile_nudge`), drops the held watch reading and redirects to `/ui/library`, which asks for sign-in.
+
+The library step and the confirmation use one watch reading (`setup::read_watch`), held in the `UiService` with the time it was read, the linked users and the Trakt mapping it was read for.
+It is read again when it is five minutes old (`WATCH_MAX_AGE`) or when those have changed.
+A failed reading is not held.
+While it fails, both steps answer 503 with "Jellyfin could not be read", a link to try again and a way back, and `POST /ui/setup/confirm` and `POST /ui/setup/library` write nothing.
+A second lock in the `UiService` serialises the setup forms, so two sent together cannot lose one another's change to the draft.
+
+Log lines name counts and errors, never the draft, a password or a hash.
+A draft that does not decode is logged by the line and column where it stopped decoding, and setup starts again.
+
 ## Forms
 
 `http::read_form` reads a form body of at most `MAX_FORM_BYTES` (64 KiB) through `http_body_util::Limited`.
@@ -81,7 +136,7 @@ A body that cannot be read, is not UTF-8, or holds a field that is not UTF-8 onc
 `form_urlencoded` turns such an escape into U+FFFD, so a field holding U+FFFD is refused.
 `Form::get` returns a field's first value and `Form::all` every value, in the order sent.
 `Form::title` reads the `media_type` (`m` or `s`) and `tmdb_id` (digits only) fields as a title, and gives `None` when either is missing or wrong.
-`MAX_SETUP_FORM_BYTES` (2 MiB) is the limit for the setup pages, whose last step sends a choice for every title in the library.
+`MAX_SETUP_FORM_BYTES` (2 MiB) is the limit for the setup library step, which sends a choice for every title in the library.
 `http::cookie` returns a cookie's value from the first pair that names it, across every `Cookie` header.
 
 ## Page frame

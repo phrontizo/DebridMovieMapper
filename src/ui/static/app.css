@@ -112,13 +112,15 @@ footer p {
 /* Forms. */
 
 input,
-button {
+button,
+select {
   font: inherit;
   color: inherit;
 }
 
 input[type="text"],
-input[type="password"] {
+input[type="password"],
+select {
   width: 100%;
   padding: 0.45rem 0.6rem;
   border: 1px solid var(--border);
@@ -193,4 +195,125 @@ button[type="submit"] {
 .problem {
   margin: 0 0 1rem;
   color: var(--problem);
+}
+
+/* First-start setup. */
+
+.setup h1 {
+  margin: 0 0 0.75rem;
+  font-size: 1.4rem;
+}
+
+.setup h2 {
+  margin: 1.25rem 0 0.4rem;
+  font-size: 1.15rem;
+}
+
+.setup h3 {
+  margin: 1.5rem 0 0.4rem;
+  font-size: 1rem;
+}
+
+.steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.8rem;
+}
+
+.steps li {
+  padding: 0.15rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-dim);
+}
+
+.steps li.current {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
+.steps li.done {
+  color: var(--text);
+}
+
+form.fields {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  max-width: 24rem;
+}
+
+form.fields label {
+  font-size: 0.9rem;
+}
+
+form.fields button {
+  align-self: flex-start;
+  margin-top: 0.8rem;
+}
+
+form.inline {
+  display: inline;
+  margin: 0;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0.8rem 0;
+}
+
+button.secondary,
+button.secondary[type="submit"] {
+  background: var(--bg);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.hint,
+.dim {
+  color: var(--text-dim);
+}
+
+.hint {
+  font-size: 0.85rem;
+}
+
+.scroll {
+  overflow-x: auto;
+}
+
+table.list {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+
+table.list th {
+  text-align: left;
+  font-weight: 600;
+  color: var(--text-dim);
+  border-bottom: 1px solid var(--border);
+  padding: 0.3rem 0.6rem 0.3rem 0;
+}
+
+table.list td {
+  border-bottom: 1px solid var(--border);
+  padding: 0.4rem 0.6rem 0.4rem 0;
+  vertical-align: middle;
+}
+
+.leaves {
+  color: var(--problem);
+  white-space: nowrap;
+}
+
+.summary {
+  margin: 1rem 0;
 }

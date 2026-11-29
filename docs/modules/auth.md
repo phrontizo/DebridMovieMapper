@@ -48,5 +48,6 @@ Password checks run through `tokio::task::spawn_blocking`, at most four at a tim
 The limit is checked a second time once a check slot is free, because attempts sent together all pass the first check before any of them has failed.
 A local hash that does not match counts its failure before its slot is given up.
 So for a local password, a burst of attempts gets at most eight passwords checked: the five that lock the user and the three already holding the other slots.
+`hash_password_limited` hashes through `spawn_blocking` inside the same slots, for first-start setup, whose pages are open to anyone who can reach them until setup is finished.
 A Jellyfin check runs outside the slots, and its failure counts only when Jellyfin answers.
 Attempts sent together against a user with no local hash can therefore all reach Jellyfin before the first refusal counts.

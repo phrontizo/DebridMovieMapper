@@ -1,0 +1,1680 @@
+//! First-start setup: five steps that need no session, and the confirmation that finishes setup.
+//!
+//! The steps are the admin, the other users, the stored Trakt lists (only when there are any), the
+//! titles already in the library, and the confirmation. Until the confirmation, the only thing
+//! these pages write is the draft (`setup::SETUP_DRAFT`). A password is hashed before the draft is
+//! written, and it is never stored, logged, echoed into a form or put in a redirect. Every user id,
+//! Trakt name, Jellyfin user and title a form names is checked against the draft, the stored Trakt
+//! names, the list Jellyfin returns and the library, and an unknown one is dropped.
+
+use super::{form_error, message};
+use crate::auth::{hash_password_limited, random_hex, MIN_PASSWORD_CHARS};
+use crate::error::AppError;
+use crate::jellyfin_client::JellyfinUser;
+use crate::setup::{
+    self, DraftUser, Known, LibraryRow, RowChoice, SetupDraft, SetupStep, SetupSummary, SetupWatch,
+    SETUP_DRAFT,
+};
+use crate::store::{title_key, Store};
+use crate::ui::html::{layout, Nav};
+use crate::ui::http::{page, read_form, redirect, Form, MAX_FORM_BYTES, MAX_SETUP_FORM_BYTES};
+use crate::ui::UiService;
+use crate::users::{validate_new, NewUser, Role, UserError};
+use crate::vfs::MediaType;
+use dav_server::body::Body;
+use hyper::{Method, Request, Response, StatusCode};
+use maud::{html, Markup};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Duration;
+use tracing::warn;
+
+/// How long the setup pages reuse one reading of the watch state.
+pub(crate) const WATCH_MAX_AGE: Duration = Duration::from_secs(5 * 60);
+
+/// The most users the draft holds.
+const MAX_DRAFT_USERS: usize = 50;
+
+/// The setup page, which shows the step the draft is on.
+const SETUP: &str = "/ui/setup";
+
+/// The watch reading the library step and the confirmation share, with what it was read for.
+pub(crate) struct HeldWatch {
+    pub read_at: tokio::time::Instant,
+    /// `(user id, Jellyfin id)` of every linked draft user, in draft order.
+    pub linked: Vec<(String, String)>,
+    pub trakt_map: BTreeMap<String, Option<String>>,
+    pub watch: SetupWatch,
+}
+
+/// `(user id, Jellyfin id)` of every draft user with a link, in draft order.
+fn linked_users(draft: &SetupDraft) -> Vec<(String, String)> {
+    draft
+        .users
+        .iter()
+        .filter_map(|u| {
+            u.jellyfin
+                .as_ref()
+                .map(|(id, _)| (u.id.clone(), id.clone()))
+        })
+        .collect()
+}
+
+/// Whether `held` may be used for `draft` at `now`: read less than [`WATCH_MAX_AGE`] ago, for the
+/// same linked users and the same Trakt mapping.
+pub(crate) fn reusable(held: &HeldWatch, draft: &SetupDraft, now: tokio::time::Instant) -> bool {
+    now.saturating_duration_since(held.read_at) < WATCH_MAX_AGE
+        && held.linked == linked_users(draft)
+        && held.trakt_map == draft.trakt_map
+}
+
+/// Whether a path is one of the setup pages: `/ui/setup` or anything under `/ui/setup/`.
+pub(crate) fn is_setup_path(path: &str) -> bool {
+    path == SETUP || path.starts_with("/ui/setup/")
+}
+
+/// A date as the pages write it, "6 December 2026" (UTC).
+pub(crate) fn date_text(secs: u64) -> String {
+    i64::try_from(secs)
+        .ok()
+        .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+        .map(|d| d.format("%-d %B %Y").to_string())
+        .unwrap_or_default()
+}
+
+/// The watch reading for `draft`: the held one while [`reusable`], otherwise a new one, which is
+/// then held. A failed read is not held, so the next request tries again.
+async fn watch_reading(
+    ui: &UiService,
+    draft: &SetupDraft,
+    now: u64,
+) -> Result<SetupWatch, AppError> {
+    let mut held = ui.setup_watch.lock().await;
+    if let Some(h) = held.as_ref() {
+        if reusable(h, draft, tokio::time::Instant::now()) {
+            return Ok(h.watch.clone());
+        }
+    }
+    *held = None;
+    let wanted = ui.app.store.all_wanted().await;
+    match setup::read_watch(ui.app.jellyfin_client.as_deref(), draft, &wanted, now).await {
+        Ok(watch) => {
+            *held = Some(HeldWatch {
+                read_at: tokio::time::Instant::now(),
+                linked: linked_users(draft),
+                trakt_map: draft.trakt_map.clone(),
+                watch: watch.clone(),
+            });
+            Ok(watch)
+        }
+        Err(e) => {
+            warn!("Setup could not read the watch state from Jellyfin: {e}");
+            Err(e)
+        }
+    }
+}
+
+// ── the draft and where it stands ────────────────────────────────────────────
+
+/// The stored draft, or an empty one. A draft that does not decode starts setup again; the log
+/// names only where it stopped decoding, since the draft holds password hashes.
+async fn load_draft(store: &Store) -> SetupDraft {
+    let Some(text) = store.ui_setting(SETUP_DRAFT).await else {
+        return SetupDraft::default();
+    };
+    serde_json::from_str(&text).unwrap_or_else(|e| {
+        warn!(
+            "The setup draft does not decode (line {}, column {}); setup starts again",
+            e.line(),
+            e.column()
+        );
+        SetupDraft::default()
+    })
+}
+
+/// What a setup request works from: the draft and the stored Trakt names `(slug, user name)`.
+struct Setup {
+    draft: SetupDraft,
+    trakt: Vec<(String, String)>,
+}
+
+impl Setup {
+    async fn load(ui: &UiService) -> Self {
+        Self {
+            draft: load_draft(&ui.app.store).await,
+            trakt: ui.app.store.trakt_usernames().await,
+        }
+    }
+
+    fn has_trakt(&self) -> bool {
+        !self.trakt.is_empty()
+    }
+
+    /// The step the admin is on. A draft with no users is at the admin step, and a Trakt step with
+    /// no Trakt names stored is the library step.
+    fn step(&self) -> SetupStep {
+        if self.draft.users.is_empty() {
+            return SetupStep::Admin;
+        }
+        match self.draft.step {
+            SetupStep::Trakt if !self.has_trakt() => SetupStep::Library,
+            step => step,
+        }
+    }
+
+    /// Whether the draft has reached `step`, which must exist.
+    fn reached(&self, step: SetupStep) -> bool {
+        (step != SetupStep::Trakt || self.has_trakt()) && self.step() >= step
+    }
+
+    fn next(&self, step: SetupStep) -> SetupStep {
+        match step {
+            SetupStep::Admin => SetupStep::Users,
+            SetupStep::Users if self.has_trakt() => SetupStep::Trakt,
+            SetupStep::Users | SetupStep::Trakt => SetupStep::Library,
+            SetupStep::Library | SetupStep::Confirm => SetupStep::Confirm,
+        }
+    }
+
+    fn previous(&self, step: SetupStep) -> SetupStep {
+        match step {
+            SetupStep::Admin | SetupStep::Users => SetupStep::Admin,
+            SetupStep::Trakt => SetupStep::Users,
+            SetupStep::Library if self.has_trakt() => SetupStep::Trakt,
+            SetupStep::Library => SetupStep::Users,
+            SetupStep::Confirm => SetupStep::Library,
+        }
+    }
+
+    /// Every draft user other than `except`, as `validate_new` compares them.
+    fn others(&self, except: Option<&str>) -> Vec<(String, Option<(String, String)>)> {
+        self.draft
+            .users
+            .iter()
+            .filter(|u| Some(u.id.as_str()) != except)
+            .map(|u| (u.name.clone(), u.jellyfin.clone()))
+            .collect()
+    }
+}
+
+/// Store `draft` and go back to the setup page.
+async fn save(ui: &UiService, draft: &SetupDraft) -> Response<Body> {
+    let saved = match serde_json::to_string(draft) {
+        Ok(text) => ui.app.store.set_ui_setting(SETUP_DRAFT, text).await,
+        Err(e) => Err(AppError::Task(format!(
+            "the setup draft did not serialise: {e}"
+        ))),
+    };
+    match saved {
+        Ok(()) => redirect(SETUP),
+        Err(e) => {
+            warn!("The setup draft could not be stored: {e}");
+            message(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                "Not saved",
+                html! { "This step was not saved. " a href=(SETUP) { "Try again." } },
+            )
+        }
+    }
+}
+
+// ── requests ─────────────────────────────────────────────────────────────────
+
+/// Answer a request for a setup page.
+pub(crate) async fn handle<B>(ui: &UiService, req: Request<B>, now: u64) -> Response<Body>
+where
+    B: hyper::body::Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let path = req.uri().path().to_string();
+    if req.method() == Method::GET {
+        if path != SETUP {
+            return redirect(SETUP);
+        }
+        return show(ui, &Setup::load(ui).await, now).await;
+    }
+    if req.method() != Method::POST {
+        return super::not_found(None);
+    }
+    // Only the library step sends a field for every title in the library.
+    let limit = if path == "/ui/setup/library" {
+        MAX_SETUP_FORM_BYTES
+    } else {
+        MAX_FORM_BYTES
+    };
+    let form = match read_form(req.into_body(), limit).await {
+        Ok(form) => form,
+        Err(e) => return form_error(e, None),
+    };
+    let _draft = ui.setup_draft.lock().await;
+    let mut s = Setup::load(ui).await;
+    match path.as_str() {
+        "/ui/setup/admin" => post_admin(ui, s, &form).await,
+        "/ui/setup/users/add" => post_add_user(ui, s, &form).await,
+        "/ui/setup/users/remove" => {
+            if !s.reached(SetupStep::Users) {
+                return redirect(SETUP);
+            }
+            let id = form.get("id").unwrap_or_default();
+            if s.draft.remove_user(id) {
+                return save(ui, &s.draft).await;
+            }
+            redirect(SETUP)
+        }
+        "/ui/setup/users/done" => {
+            if !s.reached(SetupStep::Users) {
+                return redirect(SETUP);
+            }
+            s.draft.step = s.next(SetupStep::Users);
+            save(ui, &s.draft).await
+        }
+        "/ui/setup/trakt" => post_trakt(ui, s, &form).await,
+        "/ui/setup/library" => post_library(ui, s, &form, now).await,
+        "/ui/setup/confirm" => post_confirm(ui, s, now).await,
+        "/ui/setup/back" => {
+            let back = s.previous(s.step());
+            if s.draft.users.is_empty() || back == s.draft.step {
+                return redirect(SETUP);
+            }
+            s.draft.step = back;
+            save(ui, &s.draft).await
+        }
+        _ => super::not_found(None),
+    }
+}
+
+/// `GET /ui/setup`: the step the draft is on.
+async fn show(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
+    match s.step() {
+        SetupStep::Admin => {
+            let name = s.draft.users.first().map_or("", |u| u.name.as_str());
+            admin_page(ui, s, name, None).await
+        }
+        SetupStep::Users => users_page(ui, s, "", None).await,
+        SetupStep::Trakt => trakt_page(ui, s).await,
+        SetupStep::Library => library_page(ui, s, now).await,
+        SetupStep::Confirm => confirm_page(ui, s, now).await,
+    }
+}
+
+/// The Jellyfin users a link can be chosen from.
+enum JellyfinUsers {
+    NotConfigured,
+    Unreadable,
+    Listed(Vec<JellyfinUser>),
+}
+
+async fn jellyfin_users(ui: &UiService) -> JellyfinUsers {
+    let Some(client) = ui.app.jellyfin_client.as_deref() else {
+        return JellyfinUsers::NotConfigured;
+    };
+    match client.users().await {
+        Ok(users) => JellyfinUsers::Listed(users),
+        Err(e) => {
+            warn!("Setup could not read the Jellyfin user list: {e}");
+            JellyfinUsers::Unreadable
+        }
+    }
+}
+
+const JELLYFIN_UNREADABLE: &str =
+    "Jellyfin could not be read, so no Jellyfin user can be linked now. A user then needs a password.";
+
+/// The link the form chose: none, or a Jellyfin user from the list read for this request, with
+/// the list's name for it. Err with the reason when the list has no such user or cannot be read.
+async fn chosen_link(
+    ui: &UiService,
+    form: &Form,
+) -> Result<Option<(String, String)>, &'static str> {
+    let Some(id) = form.get("jellyfin").filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    match jellyfin_users(ui).await {
+        JellyfinUsers::Listed(users) => users
+            .into_iter()
+            .find(|u| u.id == id)
+            .map(|u| Some((u.id, u.name)))
+            .ok_or("That Jellyfin user is not on the list Jellyfin gave."),
+        JellyfinUsers::NotConfigured | JellyfinUsers::Unreadable => Err(JELLYFIN_UNREADABLE),
+    }
+}
+
+fn user_error_text(e: &UserError) -> String {
+    match e {
+        UserError::NameInvalid => "A name is 1 to 40 characters.".into(),
+        UserError::NameTaken => {
+            "That name is already used, as a user's name or as a Jellyfin user name.".into()
+        }
+        UserError::PasswordTooShort => {
+            format!("A password needs at least {MIN_PASSWORD_CHARS} characters.")
+        }
+        UserError::NeedsCredential => "A user needs a password, a Jellyfin user, or both.".into(),
+        UserError::JellyfinAccountTaken => "That Jellyfin user is linked to another user.".into(),
+        _ => "That user could not be added.".into(),
+    }
+}
+
+/// Hash `password` for the draft. `None`, logged, when hashing failed.
+async fn hash(password: &str) -> Option<String> {
+    hash_password_limited(password.to_string())
+        .await
+        .inspect_err(|e| warn!("Setup could not hash a password: {e}"))
+        .ok()
+}
+
+/// The answer when a password could not be hashed.
+fn not_hashed() -> Response<Body> {
+    message(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        None,
+        "Not saved",
+        html! { "The password could not be stored. " a href=(SETUP) { "Try again." } },
+    )
+}
+
+/// `POST /ui/setup/admin`: the first user, an admin with a local password and an optional link.
+/// Sent again, it replaces the first user and keeps its id.
+async fn post_admin(ui: &UiService, mut s: Setup, form: &Form) -> Response<Body> {
+    let name = form.get("name").unwrap_or_default();
+    let password = form.get("password").unwrap_or_default();
+    let problem = |text: String| (name, text);
+    if password.chars().count() < MIN_PASSWORD_CHARS {
+        let text =
+            format!("The admin needs a password of at least {MIN_PASSWORD_CHARS} characters.");
+        return admin_page(ui, &s, name, Some(problem(text))).await;
+    }
+    let link = match chosen_link(ui, form).await {
+        Ok(link) => link,
+        Err(text) => return admin_page(ui, &s, name, Some(problem(text.into()))).await,
+    };
+    let admin_id = s.draft.users.first().map(|u| u.id.clone());
+    let new = NewUser {
+        name: name.to_string(),
+        role: Role::Admin,
+        password: Some(password.to_string()),
+        jellyfin: link.clone(),
+    };
+    if let Err(e) = validate_new(&s.others(admin_id.as_deref()), &new) {
+        return admin_page(ui, &s, name, Some(problem(user_error_text(&e)))).await;
+    }
+    let Some(password_hash) = hash(password).await else {
+        return not_hashed();
+    };
+    let admin = DraftUser {
+        id: admin_id.unwrap_or_else(|| random_hex(8)),
+        name: name.trim().to_string(),
+        role: Role::Admin,
+        password_hash: Some(password_hash),
+        jellyfin: link,
+    };
+    match s.draft.users.first_mut() {
+        Some(first) => *first = admin,
+        None => s.draft.users.push(admin),
+    }
+    s.draft.step = SetupStep::Users;
+    save(ui, &s.draft).await
+}
+
+/// `POST /ui/setup/users/add`: another user, with a password, a link, or both.
+async fn post_add_user(ui: &UiService, mut s: Setup, form: &Form) -> Response<Body> {
+    if !s.reached(SetupStep::Users) {
+        return redirect(SETUP);
+    }
+    let name = form.get("name").unwrap_or_default();
+    if s.draft.users.len() >= MAX_DRAFT_USERS {
+        let text = format!("Setup adds at most {MAX_DRAFT_USERS} users.");
+        return users_page(ui, &s, name, Some(text)).await;
+    }
+    let role = match form.get("role") {
+        Some("admin") => Role::Admin,
+        _ => Role::User,
+    };
+    let password = form.get("password").filter(|p| !p.is_empty());
+    let link = match chosen_link(ui, form).await {
+        Ok(link) => link,
+        Err(text) => return users_page(ui, &s, name, Some(text.into())).await,
+    };
+    let new = NewUser {
+        name: name.to_string(),
+        role,
+        password: password.map(str::to_string),
+        jellyfin: link.clone(),
+    };
+    if let Err(e) = validate_new(&s.others(None), &new) {
+        return users_page(ui, &s, name, Some(user_error_text(&e))).await;
+    }
+    let password_hash = match password {
+        Some(p) => match hash(p).await {
+            Some(h) => Some(h),
+            None => return not_hashed(),
+        },
+        None => None,
+    };
+    s.draft.users.push(DraftUser {
+        id: random_hex(8),
+        name: name.trim().to_string(),
+        role,
+        password_hash,
+        jellyfin: link,
+    });
+    save(ui, &s.draft).await
+}
+
+/// `POST /ui/setup/trakt`: each stored Trakt name given to a draft user, or skipped. A name
+/// given to anyone the draft does not have is skipped.
+async fn post_trakt(ui: &UiService, mut s: Setup, form: &Form) -> Response<Body> {
+    if !s.reached(SetupStep::Trakt) {
+        return redirect(SETUP);
+    }
+    let mut map = BTreeMap::new();
+    for (slug, _) in &s.trakt {
+        let user = form
+            .get(&format!("trakt.{slug}"))
+            .filter(|id| s.draft.user(id).is_some())
+            .map(str::to_string);
+        map.insert(slug.clone(), user);
+    }
+    s.draft.trakt_map = map;
+    s.draft.step = SetupStep::Library;
+    save(ui, &s.draft).await
+}
+
+/// A title as the library form names it: `m.<id>` or `s.<id>`.
+fn form_key(media_type: &MediaType, tmdb_id: u64) -> String {
+    let disc = match media_type {
+        MediaType::Movie => 'm',
+        MediaType::Show => 's',
+    };
+    format!("{disc}.{tmdb_id}")
+}
+
+/// `POST /ui/setup/library`: the admin's choice for each title the table showed. A row that comes
+/// to its suggestion is dropped from the draft, so it keeps following the suggestion. The bulk
+/// buttons change the rows the table showed: "mine" puts each one with no list on the admin's
+/// list, and "leave_finished" takes every title everyone has finished off all lists, unless it is
+/// marked "Keep forever".
+async fn post_library(ui: &UiService, mut s: Setup, form: &Form, now: u64) -> Response<Body> {
+    if !s.reached(SetupStep::Library) {
+        return redirect(SETUP);
+    }
+    let watch = match watch_reading(ui, &s.draft, now).await {
+        Ok(watch) => watch,
+        Err(_) => return unreadable(&s, SetupStep::Library),
+    };
+    let rows = setup::library_rows(&ui.app.store, &s.draft, &watch).await;
+    let by_key: HashMap<String, &LibraryRow> = rows
+        .iter()
+        .map(|r| (form_key(&r.media_type, r.tmdb_id), r))
+        .collect();
+    // Each title's ticks, as `<title>.<user id>`; a title's form key holds one dot.
+    let mut ticked: HashMap<&str, Vec<&str>> = HashMap::new();
+    for value in form.all("on") {
+        match value.rsplit_once('.') {
+            Some((key, user)) if !user.is_empty() => ticked.entry(key).or_default().push(user),
+            _ => {}
+        }
+    }
+    let kept: HashSet<&str> = form.all("keep").into_iter().collect();
+    let action = form.get("action").unwrap_or_default();
+    let admin_id = s
+        .draft
+        .users
+        .first()
+        .map(|u| u.id.clone())
+        .unwrap_or_default();
+    let mut seen = HashSet::new();
+    for key in form.all("row") {
+        let Some(row) = by_key.get(key) else { continue };
+        if !seen.insert(key) {
+            continue;
+        }
+        let ticks = ticked.get(key).map(Vec::as_slice).unwrap_or_default();
+        // A table drawn for users the draft no longer has: leave the row as it was, so a title
+        // ticked only for a removed user does not come to no list.
+        if ticks.iter().any(|id| s.draft.user(id).is_none()) {
+            continue;
+        }
+        let mut choice = RowChoice {
+            lists: s
+                .draft
+                .users
+                .iter()
+                .filter(|u| ticks.contains(&u.id.as_str()))
+                .map(|u| u.id.clone())
+                .collect(),
+            keep_forever: kept.contains(key),
+        };
+        match action {
+            "mine" if choice.lists.is_empty() => choice.lists = vec![admin_id.clone()],
+            "leave_finished"
+                if row.suggestion.known == Known::AllFinished && !choice.keep_forever =>
+            {
+                choice.lists.clear()
+            }
+            _ => {}
+        }
+        let suggested = RowChoice {
+            lists: row.suggestion.lists.clone(),
+            keep_forever: row.suggestion.keep_forever,
+        };
+        let title = title_key(&row.media_type, row.tmdb_id);
+        if choice == suggested {
+            s.draft.rows.remove(&title);
+        } else {
+            s.draft.rows.insert(title, choice);
+        }
+    }
+    s.draft.step = if action == "next" {
+        SetupStep::Confirm
+    } else {
+        SetupStep::Library
+    };
+    save(ui, &s.draft).await
+}
+
+/// `POST /ui/setup/confirm`: finish setup from the library as it is now. A failed watch reading
+/// writes nothing. After a confirmation that wrote, the jobs are nudged, the held reading is
+/// dropped, and the admin is sent to the library, which asks them to sign in.
+async fn post_confirm(ui: &UiService, s: Setup, now: u64) -> Response<Body> {
+    if !s.reached(SetupStep::Confirm) {
+        return redirect(SETUP);
+    }
+    let watch = match watch_reading(ui, &s.draft, now).await {
+        Ok(watch) => watch,
+        Err(_) => return unreadable(&s, SetupStep::Confirm),
+    };
+    match setup::confirm(&ui.app.store, &s.draft, &watch, now).await {
+        Ok(wrote) => {
+            if wrote {
+                ui.app
+                    .reconcile_nudge
+                    .send_modify(|n| *n = n.wrapping_add(1));
+                *ui.setup_watch.lock().await = None;
+            }
+            redirect("/ui/library")
+        }
+        Err(e) => {
+            warn!("Setup could not be finished: {e}");
+            message(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                "Setup not finished",
+                html! { "Setup could not be saved, and nothing was changed. " a href=(SETUP) { "Try again." } },
+            )
+        }
+    }
+}
+
+// ── pages ────────────────────────────────────────────────────────────────────
+
+const STEPS: [(SetupStep, &str); 5] = [
+    (SetupStep::Admin, "Admin"),
+    (SetupStep::Users, "Users"),
+    (SetupStep::Trakt, "Trakt lists"),
+    (SetupStep::Library, "Existing library"),
+    (SetupStep::Confirm, "Confirm"),
+];
+
+/// The list of steps, the current one marked. The Trakt step is shown only when Trakt names are
+/// stored.
+fn steps(current: SetupStep, has_trakt: bool) -> Markup {
+    let shown: Vec<&(SetupStep, &str)> = STEPS
+        .iter()
+        .filter(|(step, _)| *step != SetupStep::Trakt || has_trakt)
+        .collect();
+    html! {
+        ol.steps {
+            @for (i, (step, label)) in shown.iter().enumerate() {
+                @if *step == current {
+                    li.current aria-current="step" { (i + 1) " " (label) }
+                } @else if *step < current {
+                    li.done { (i + 1) " " (label) " ✓" }
+                } @else {
+                    li { (i + 1) " " (label) }
+                }
+            }
+        }
+    }
+}
+
+/// A whole setup page for `step`.
+fn setup_page(status: StatusCode, s: &Setup, step: SetupStep, body: Markup) -> Response<Body> {
+    page(
+        status,
+        layout(
+            "Setup",
+            None,
+            Nav::None,
+            html! {
+                div.setup {
+                    h1 { "First-start setup" }
+                    (steps(step, s.has_trakt()))
+                    (body)
+                }
+            },
+        ),
+    )
+}
+
+fn back_button() -> Markup {
+    html! {
+        form.inline method="post" action="/ui/setup/back" {
+            button.secondary type="submit" { "Back" }
+        }
+    }
+}
+
+fn problem_line(text: Option<&str>) -> Markup {
+    html! {
+        @if let Some(text) = text {
+            p.problem role="alert" { (text) }
+        }
+    }
+}
+
+/// The Jellyfin user field of a form: a choice from the list Jellyfin gave, or a line saying why
+/// there is none.
+fn jellyfin_field(users: &JellyfinUsers, selected: Option<&str>) -> Markup {
+    match users {
+        JellyfinUsers::NotConfigured => html! {
+            p.hint { "Jellyfin is not set up, so each user needs a password." }
+        },
+        JellyfinUsers::Unreadable => html! { p.problem { (JELLYFIN_UNREADABLE) } },
+        JellyfinUsers::Listed(list) => html! {
+            label for="jellyfin" { "Jellyfin user (optional)" }
+            select #jellyfin name="jellyfin" {
+                option value="" { "Not linked" }
+                @for u in list {
+                    @if selected == Some(u.id.as_str()) {
+                        option value=(u.id) selected { (u.name) }
+                    } @else {
+                        option value=(u.id) { (u.name) }
+                    }
+                }
+            }
+            p.hint {
+                "A user linked to Jellyfin can sign in with their Jellyfin password, and what they "
+                "watch there shapes their watchlist."
+            }
+        },
+    }
+}
+
+/// The admin step. `problem` is the name typed and why the form was refused.
+async fn admin_page(
+    ui: &UiService,
+    s: &Setup,
+    name: &str,
+    problem: Option<(&str, String)>,
+) -> Response<Body> {
+    let users = jellyfin_users(ui).await;
+    let linked = s
+        .draft
+        .users
+        .first()
+        .and_then(|u| u.jellyfin.as_ref())
+        .map(|(id, _)| id.as_str());
+    let status = if problem.is_some() {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::OK
+    };
+    let name = problem.as_ref().map_or(name, |(typed, _)| typed);
+    setup_page(
+        status,
+        s,
+        SetupStep::Admin,
+        html! {
+            h2 { "The admin" }
+            p {
+                "The admin signs in with this name and password, adds the other users, and can "
+                "change any watchlist. The admin keeps a password of their own, so a Jellyfin "
+                "outage cannot lock everyone out."
+            }
+            (problem_line(problem.as_ref().map(|(_, text)| text.as_str())))
+            form.fields method="post" action="/ui/setup/admin" {
+                label for="name" { "Name" }
+                input #name type="text" name="name" value=(name) maxlength="40"
+                    autocomplete="username" required autofocus;
+                label for="password" { "Password" }
+                input #password type="password" name="password" minlength=(MIN_PASSWORD_CHARS)
+                    autocomplete="new-password" required;
+                (jellyfin_field(&users, linked))
+                button type="submit" { "Next: users" }
+            }
+        },
+    )
+}
+
+/// The users step. `name` is the name typed into the add form, and `problem` why it was refused.
+async fn users_page(
+    ui: &UiService,
+    s: &Setup,
+    name: &str,
+    problem: Option<String>,
+) -> Response<Body> {
+    let users = jellyfin_users(ui).await;
+    let status = if problem.is_some() {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::OK
+    };
+    let next = if s.has_trakt() {
+        "Next: Trakt lists"
+    } else {
+        "Next: existing library"
+    };
+    setup_page(
+        status,
+        s,
+        SetupStep::Users,
+        html! {
+            h2 { "Users" }
+            p {
+                "Add everyone who will use the library. Each user needs a password of their own, "
+                "a Jellyfin user, or both."
+            }
+            table.list {
+                thead {
+                    tr { th { "Name" } th { "Role" } th { "Own password" } th { "Jellyfin user" } th {} }
+                }
+                tbody {
+                    @for (i, u) in s.draft.users.iter().enumerate() {
+                        tr {
+                            td { (u.name) }
+                            td { @if u.role == Role::Admin { "Admin" } @else { "User" } }
+                            td { @if u.password_hash.is_some() { "Set" } @else { "None" } }
+                            td {
+                                @match &u.jellyfin {
+                                    Some((_, jf_name)) => (jf_name),
+                                    None => span.dim { "Not linked" },
+                                }
+                            }
+                            td {
+                                @if i > 0 {
+                                    form.inline method="post" action="/ui/setup/users/remove" {
+                                        input type="hidden" name="id" value=(u.id);
+                                        button.secondary type="submit" { "Remove" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            h3 { "Add a user" }
+            (problem_line(problem.as_deref()))
+            form.fields method="post" action="/ui/setup/users/add" {
+                label for="name" { "Name" }
+                input #name type="text" name="name" value=(name) maxlength="40" required;
+                label for="role" { "Role" }
+                select #role name="role" {
+                    option value="user" { "User" }
+                    option value="admin" { "Admin" }
+                }
+                label for="password" { "Password (optional with a Jellyfin user)" }
+                input #password type="password" name="password" minlength=(MIN_PASSWORD_CHARS)
+                    autocomplete="new-password";
+                (jellyfin_field(&users, None))
+                button type="submit" { "Add user" }
+            }
+            div.actions {
+                (back_button())
+                form.inline method="post" action="/ui/setup/users/done" {
+                    button type="submit" { (next) }
+                }
+            }
+        },
+    )
+}
+
+/// "81 movies, 19 shows".
+fn title_counts(movies: usize, shows: usize) -> String {
+    let part = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    match (movies, shows) {
+        (0, 0) => "No titles".into(),
+        (m, 0) => part(m, "movie", "movies"),
+        (0, s) => part(s, "show", "shows"),
+        (m, s) => format!(
+            "{}, {}",
+            part(m, "movie", "movies"),
+            part(s, "show", "shows")
+        ),
+    }
+}
+
+/// The Trakt step: each stored Trakt name, how many titles it holds, and whom it goes to.
+async fn trakt_page(ui: &UiService, s: &Setup) -> Response<Body> {
+    let mut counts: HashMap<&str, (usize, usize)> = HashMap::new();
+    let wanted = ui.app.store.all_wanted().await;
+    for row in &wanted {
+        let c = counts.entry(row.user.as_str()).or_default();
+        match row.media_type {
+            MediaType::Movie => c.0 += 1,
+            MediaType::Show => c.1 += 1,
+        }
+    }
+    setup_page(
+        StatusCode::OK,
+        s,
+        SetupStep::Trakt,
+        html! {
+            h2 { "Bring over the Trakt lists" }
+            p {
+                "Each Trakt name can be given to a user. Its titles go on that user's watchlist, "
+                "and what Trakt knew they had watched comes with them. A name given to nobody is "
+                "skipped. The Trakt lists are deleted when setup is finished."
+            }
+            form method="post" action="/ui/setup/trakt" {
+                table.list {
+                    thead { tr { th { "Trakt name" } th { "Titles" } th { "Becomes" } } }
+                    tbody {
+                        @for (slug, username) in &s.trakt {
+                            @let (movies, shows) = counts.get(slug.as_str()).copied().unwrap_or_default();
+                            @let chosen = s.draft.trakt_map.get(slug).cloned().flatten();
+                            tr {
+                                td {
+                                    label for=(format!("trakt.{slug}")) { (username) }
+                                    @if username != slug { " " span.dim { "(" (slug) ")" } }
+                                }
+                                td.dim { (title_counts(movies, shows)) }
+                                td {
+                                    select id=(format!("trakt.{slug}")) name=(format!("trakt.{slug}")) {
+                                        option value="" { "Nobody: skip" }
+                                        @for u in &s.draft.users {
+                                            @if chosen.as_deref() == Some(u.id.as_str()) {
+                                                option value=(u.id) selected { (u.name) }
+                                            } @else {
+                                                option value=(u.id) { (u.name) }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                button type="submit" { "Next: existing library" }
+            }
+            div.actions { (back_button()) }
+        },
+    )
+}
+
+/// "Sam", "Sam and Jo", "Sam, Jo and Kim".
+fn and_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// What is known about a title, in words.
+fn known_text(s: &Setup, row: &LibraryRow) -> String {
+    let names: Vec<String> = row
+        .suggestion
+        .lists
+        .iter()
+        .map(|id| {
+            s.draft
+                .user(id)
+                .map_or_else(String::new, |u| u.name.clone())
+        })
+        .collect();
+    match row.suggestion.known {
+        Known::OnTraktList => {
+            let owners: Vec<String> = names.iter().map(|n| format!("{n}'s")).collect();
+            let lists = if names.len() == 1 { "list" } else { "lists" };
+            format!("On {} Trakt {lists}", and_list(&owners))
+        }
+        Known::PartWay => {
+            let verb = if names.len() == 1 { "is" } else { "are" };
+            format!("{} {verb} partway through", and_list(&names))
+        }
+        Known::NobodyStarted => "Nobody has started it".into(),
+        Known::AllFinished => "Everyone who started it has finished".into(),
+    }
+}
+
+fn on_a_list_text(n: usize) -> String {
+    match n {
+        0 => "No title goes on a list.".into(),
+        1 => "1 title goes on a list.".into(),
+        n => format!("{n} titles go on a list."),
+    }
+}
+
+fn leaving_text(n: usize, leaving_on: u64) -> String {
+    let date = date_text(leaving_on);
+    match n {
+        0 => "Nothing leaves the library.".into(),
+        1 => format!("1 title goes on no list and leaves the library on {date}."),
+        n => format!("{n} titles go on no list and leave the library on {date}."),
+    }
+}
+
+fn fetching_text(s: &SetupSummary) -> String {
+    let count =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut parts = Vec::new();
+    if s.movies_to_fetch > 0 {
+        parts.push(count(s.movies_to_fetch, "movie", "movies"));
+    }
+    let shows = count(s.shows_to_fetch, "show", "shows");
+    if s.episodes_to_fetch > 0 {
+        parts.push(format!(
+            "{} of {shows}",
+            count(s.episodes_to_fetch, "episode", "episodes")
+        ));
+    } else if s.shows_to_fetch > 0 {
+        parts.push(format!("episodes of {shows}"));
+    }
+    if parts.is_empty() {
+        "Nothing new will be fetched.".into()
+    } else {
+        format!("The service will start fetching {}.", parts.join(" and "))
+    }
+}
+
+/// "it leaves 7 days after setup".
+fn leaves_after(secs: u64) -> String {
+    let unit = |n: u64, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    if secs == 0 {
+        return "it leaves as soon as setup is finished".into();
+    }
+    let delay = if secs.is_multiple_of(86_400) {
+        unit(secs / 86_400, "day")
+    } else if secs.is_multiple_of(3_600) {
+        unit(secs / 3_600, "hour")
+    } else {
+        unit(secs.div_ceil(60), "minute")
+    };
+    format!("it leaves {delay} after setup")
+}
+
+/// A page saying the watch state could not be read, for the library and confirm steps.
+fn unreadable(s: &Setup, step: SetupStep) -> Response<Body> {
+    setup_page(
+        StatusCode::SERVICE_UNAVAILABLE,
+        s,
+        step,
+        html! {
+            h2 { @if step == SetupStep::Confirm { "Confirm" } @else { "Existing library" } }
+            p.problem role="alert" {
+                "Jellyfin could not be read, so what each person has watched is not known. "
+                "Nothing has been changed."
+            }
+            p { a href=(SETUP) { "Try again" } }
+            div.actions { (back_button()) }
+        },
+    )
+}
+
+/// The library step: every title in the library, what is known about it, the lists it goes on
+/// and "Keep forever".
+async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
+    let watch = match watch_reading(ui, &s.draft, now).await {
+        Ok(watch) => watch,
+        Err(_) => return unreadable(s, SetupStep::Library),
+    };
+    let rows = setup::library_rows(&ui.app.store, &s.draft, &watch).await;
+    let delay = ui.app.config.watchlist.removal_delay_secs;
+    let leaving = rows.iter().filter(|r| r.choice.lists.is_empty()).count();
+    let heading = match rows.len() {
+        0 => "Nothing is in the library yet".to_string(),
+        1 => "1 title is already in the library".to_string(),
+        n => format!("{n} titles are already in the library"),
+    };
+    setup_page(
+        StatusCode::OK,
+        s,
+        SetupStep::Library,
+        html! {
+            h2 { (heading) }
+            p {
+                "Each one needs a watchlist, or " (leaves_after(delay)) ". The suggestion comes "
+                "from what each person has watched. Nothing is removed until you finish setup."
+            }
+            form method="post" action="/ui/setup/library" {
+                div.actions {
+                    button.secondary type="submit" name="action" value="mine" {
+                        "Put everything with no list on mine"
+                    }
+                    button.secondary type="submit" name="action" value="leave_finished" {
+                        "Let the finished titles leave"
+                    }
+                }
+                div.scroll {
+                    table.list {
+                        thead {
+                            tr {
+                                th { "Title" }
+                                th { "What we know" }
+                                @for u in &s.draft.users { th { (u.name) } }
+                                th { "Keep forever" }
+                                th {}
+                            }
+                        }
+                        tbody {
+                            @for row in &rows {
+                                @let key = form_key(&row.media_type, row.tmdb_id);
+                                tr {
+                                    td {
+                                        input type="hidden" name="row" value=(key);
+                                        (row.title)
+                                        @if let Some(year) = &row.year { " · " (year) }
+                                        @if row.media_type == MediaType::Movie { " · movie" } @else { " · show" }
+                                    }
+                                    td.dim { (known_text(s, row)) }
+                                    @for u in &s.draft.users {
+                                        td {
+                                            input type="checkbox" name="on"
+                                                value=(format!("{key}.{}", u.id))
+                                                checked[row.choice.lists.contains(&u.id)]
+                                                aria-label=(format!("On {}'s list", u.name));
+                                        }
+                                    }
+                                    td {
+                                        input type="checkbox" name="keep" value=(key)
+                                            checked[row.choice.keep_forever]
+                                            aria-label="Keep forever";
+                                    }
+                                    td {
+                                        @if row.choice.lists.is_empty() {
+                                            span.leaves { "No list: leaves" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                p.summary {
+                    (on_a_list_text(rows.len() - leaving)) " "
+                    (leaving_text(leaving, now.saturating_add(delay)))
+                }
+                button type="submit" name="action" value="next" { "Next: confirm" }
+            }
+            div.actions { (back_button()) }
+        },
+    )
+}
+
+/// The confirm step: how many titles go on a list, how many leave and on what date, and what will
+/// be fetched.
+async fn confirm_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
+    let watch = match watch_reading(ui, &s.draft, now).await {
+        Ok(watch) => watch,
+        Err(_) => return unreadable(s, SetupStep::Confirm),
+    };
+    let delay = ui.app.config.watchlist.removal_delay_secs;
+    let summary = setup::summarise(&ui.app.store, &s.draft, &watch, now, delay).await;
+    setup_page(
+        StatusCode::OK,
+        s,
+        SetupStep::Confirm,
+        html! {
+            h2 { "Confirm" }
+            p { "When you finish setup:" }
+            ul.summary {
+                li { (on_a_list_text(summary.on_a_list)) }
+                li { (leaving_text(summary.leaving, summary.leaving_on)) }
+                li { (fetching_text(&summary)) }
+            }
+            p {
+                "Nothing is written until you finish setup. Afterwards, sign in with the admin's "
+                "name and password."
+            }
+            form method="post" action="/ui/setup/confirm" {
+                button type="submit" { "Finish setup" }
+            }
+            div.actions { (back_button()) }
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::setup::test_support::{admin, draft, own, tokens, user, ADMIN};
+    use crate::setup::{RowChoice, SetupStep, SETUP_DRAFT};
+    use crate::store::title_key;
+    use crate::ui::http::MAX_FORM_BYTES;
+    use crate::ui::test_support::*;
+    use crate::vfs::MediaType;
+    use hyper::StatusCode;
+
+    fn no_list() -> RowChoice {
+        RowChoice {
+            lists: vec![],
+            keep_forever: false,
+        }
+    }
+
+    fn lists(ids: &[&str], keep_forever: bool) -> RowChoice {
+        RowChoice {
+            lists: ids.iter().map(|s| s.to_string()).collect(),
+            keep_forever,
+        }
+    }
+
+    // Notes ruling 1
+    #[tokio::test]
+    async fn a_post_for_a_step_the_draft_has_not_reached_changes_nothing() {
+        let f = before_setup(None).await;
+        for (path, form) in [
+            (
+                "/ui/setup/users/add",
+                "name=Jo&password=password1&role=user",
+            ),
+            ("/ui/setup/users/remove", "id=a0a0a0a0a0a0a0a0"),
+            ("/ui/setup/users/done", ""),
+            ("/ui/setup/trakt", ""),
+            ("/ui/setup/library", "row=m.1&action=next"),
+            ("/ui/setup/confirm", ""),
+        ] {
+            let resp = f.ui.handle(post(path, form)).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(location(&resp), "/ui/setup", "{path}");
+            assert_eq!(f.store.ui_setting(SETUP_DRAFT).await, None, "{path}");
+        }
+        // At the users step, the library and confirm forms are still out of reach.
+        put_draft(&f.store, &{
+            let mut d = draft(vec![admin()]);
+            d.step = SetupStep::Users;
+            d
+        })
+        .await;
+        for path in ["/ui/setup/library", "/ui/setup/confirm"] {
+            let before = stored_draft(&f.store).await;
+            f.ui.handle(post(path, "row=m.1&action=next")).await;
+            assert_eq!(stored_draft(&f.store).await, before, "{path}");
+        }
+        assert_eq!(f.store.setup_finished_at().await, None);
+    }
+
+    // Notes ruling 1
+    #[tokio::test]
+    async fn back_goes_one_step_back_skipping_an_absent_trakt_step_and_stops_at_the_admin() {
+        let f = before_setup(None).await;
+        let mut d = draft(vec![admin()]);
+        put_draft(&f.store, &d).await;
+        let step = || async { stored_draft(&f.store).await.step };
+        for want in [
+            SetupStep::Library,
+            SetupStep::Users,
+            SetupStep::Admin,
+            SetupStep::Admin,
+        ] {
+            f.ui.handle(post("/ui/setup/back", "")).await;
+            assert_eq!(step().await, want);
+        }
+        f.store
+            .put_trakt_tokens("sam-trakt".into(), tokens("sam"))
+            .await
+            .unwrap();
+        d.step = SetupStep::Library;
+        put_draft(&f.store, &d).await;
+        f.ui.handle(post("/ui/setup/back", "")).await;
+        assert_eq!(step().await, SetupStep::Trakt);
+    }
+
+    // Notes ruling 3
+    #[tokio::test]
+    async fn the_admin_needs_a_password_resubmitting_keeps_its_id_and_the_first_user_stays() {
+        let f = before_setup(None).await;
+        let resp =
+            f.ui.handle(post("/ui/setup/admin", "name=Sam&password=short"))
+                .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(body_text(resp).await.contains("at least 8 characters"));
+        let resp =
+            f.ui.handle(post("/ui/setup/admin", "name=Sam&password="))
+                .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(f.store.ui_setting(SETUP_DRAFT).await, None);
+        f.ui.handle(post("/ui/setup/admin", "name=Sam&password=password1"))
+            .await;
+        let first = stored_draft(&f.store).await;
+        assert_eq!(first.step, SetupStep::Users);
+        let admin = &first.users[0];
+        assert_eq!(
+            (admin.name.as_str(), admin.role),
+            ("Sam", crate::users::Role::Admin)
+        );
+        // The first user cannot be removed.
+        f.ui.handle(post("/ui/setup/users/remove", &format!("id={}", admin.id)))
+            .await;
+        assert_eq!(stored_draft(&f.store).await.users.len(), 1);
+        // Submitting the admin step again replaces the first user and keeps its id.
+        f.ui.handle(post("/ui/setup/back", "")).await;
+        f.ui.handle(post("/ui/setup/admin", "name=Samantha&password=password2"))
+            .await;
+        let again = stored_draft(&f.store).await;
+        assert_eq!(again.users.len(), 1);
+        assert_eq!(again.users[0].id, admin.id);
+        assert_eq!(again.users[0].name, "Samantha");
+        assert!(crate::auth::verify_password(
+            "password2",
+            again.users[0].password_hash.as_deref().unwrap()
+        ));
+        // Another user's name cannot be taken by the admin.
+        f.ui.handle(post(
+            "/ui/setup/users/add",
+            "name=Jo&password=password1&role=user",
+        ))
+        .await;
+        f.ui.handle(post("/ui/setup/back", "")).await;
+        let resp =
+            f.ui.handle(post("/ui/setup/admin", "name=jo&password=password1"))
+                .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(stored_draft(&f.store).await.users[0].name, "Samantha");
+    }
+
+    // Notes ruling 4
+    #[tokio::test]
+    async fn a_jellyfin_link_comes_from_the_servers_list_and_takes_its_name_from_it() {
+        let jellyfin = fake_jellyfin(false).await;
+        let f = before_setup(Some(&jellyfin.base)).await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(
+            body.contains("<option value=\"jf-jo\">jo</option>"),
+            "{body}"
+        );
+        // An id the server did not list is refused.
+        let resp =
+            f.ui.handle(post(
+                "/ui/setup/admin",
+                "name=Sam&password=password1&jellyfin=jf-evil",
+            ))
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(f.store.ui_setting(SETUP_DRAFT).await, None);
+        // The stored name is the list's, whatever the form says.
+        f.ui.handle(post(
+            "/ui/setup/admin",
+            "name=Sam&password=password1&jellyfin=jf-sam&jellyfin_name=jo",
+        ))
+        .await;
+        f.ui.handle(post(
+            "/ui/setup/users/add",
+            "name=Jo&role=user&jellyfin=jf-jo",
+        ))
+        .await;
+        let d = stored_draft(&f.store).await;
+        assert_eq!(d.users[0].jellyfin, Some(("jf-sam".into(), "sam".into())));
+        assert_eq!(d.users[1].jellyfin, Some(("jf-jo".into(), "jo".into())));
+        assert_eq!(d.users[1].password_hash, None);
+        // One Jellyfin user links to one user.
+        let resp =
+            f.ui.handle(post(
+                "/ui/setup/users/add",
+                "name=Kim&role=user&jellyfin=jf-jo",
+            ))
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(stored_draft(&f.store).await.users.len(), 2);
+    }
+
+    // Notes ruling 4
+    #[tokio::test(start_paused = true)]
+    async fn when_jellyfin_cannot_be_read_the_form_offers_no_link_and_says_so() {
+        // Nothing listens on port 9.
+        let f = before_setup(Some("http://127.0.0.1:9")).await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains("Jellyfin could not be read"), "{body}");
+        assert!(!body.contains("name=\"jellyfin\""), "{body}");
+        let resp =
+            f.ui.handle(post(
+                "/ui/setup/admin",
+                "name=Sam&password=password1&jellyfin=jf-sam",
+            ))
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(f.store.ui_setting(SETUP_DRAFT).await, None);
+        f.ui.handle(post("/ui/setup/admin", "name=Sam&password=password1"))
+            .await;
+        let resp =
+            f.ui.handle(post("/ui/setup/users/add", "name=Jo&role=user"))
+                .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(body_text(resp).await.contains("needs a password"));
+        // Without Jellyfin configured the form offers no link either.
+        let f = before_setup(None).await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(!body.contains("name=\"jellyfin\""), "{body}");
+    }
+
+    #[tokio::test]
+    async fn setup_adds_at_most_fifty_users() {
+        let f = before_setup(None).await;
+        let mut d = draft(vec![admin()]);
+        d.step = SetupStep::Users;
+        for i in 1..50 {
+            d.users
+                .push(user(&format!("{i:016x}"), &format!("User {i}")));
+        }
+        put_draft(&f.store, &d).await;
+        let resp =
+            f.ui.handle(post(
+                "/ui/setup/users/add",
+                "name=One+more&password=password1&role=user",
+            ))
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(body_text(resp).await.contains("at most 50 users"));
+        assert_eq!(stored_draft(&f.store).await.users.len(), 50);
+    }
+
+    #[tokio::test]
+    async fn only_the_library_form_may_be_larger_than_an_ordinary_form() {
+        let f = before_setup(None).await;
+        own(&f.store, MediaType::Movie, 1).await;
+        let mut d = draft(vec![admin()]);
+        d.step = SetupStep::Library;
+        put_draft(&f.store, &d).await;
+        let padding = "x".repeat(MAX_FORM_BYTES);
+        for path in ["/ui/setup/admin", "/ui/setup/users/add", "/ui/setup/trakt"] {
+            let resp = f.ui.handle(post(path, &format!("pad={padding}"))).await;
+            assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        }
+        let resp =
+            f.ui.handle(post(
+                "/ui/setup/library",
+                &format!("row=m.1&action=next&pad={padding}"),
+            ))
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(stored_draft(&f.store).await.step, SetupStep::Confirm);
+    }
+
+    #[tokio::test]
+    async fn a_row_ticked_for_a_user_the_draft_no_longer_has_is_left_as_it_was() {
+        // The table was drawn while Jo was in the draft, and Jo was removed before it was sent.
+        let f = before_setup(None).await;
+        own(&f.store, MediaType::Movie, 1).await;
+        own(&f.store, MediaType::Movie, 2).await;
+        let mut d = draft(vec![admin()]);
+        d.step = SetupStep::Library;
+        d.rows
+            .insert(title_key(&MediaType::Movie, 2), lists(&[ADMIN], true));
+        put_draft(&f.store, &d).await;
+        let jo = "b1b1b1b1b1b1b1b1";
+        let form = format!("row=m.1&on=m.1.{jo}&row=m.2&on=m.2.{jo}&on=m.2.{ADMIN}&action=next");
+        f.ui.handle(post("/ui/setup/library", &form)).await;
+        let stored = stored_draft(&f.store).await;
+        assert_eq!(stored.step, SetupStep::Confirm);
+        assert_eq!(stored.rows, d.rows, "neither row changes");
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains("Nothing leaves the library."), "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_library_form_keeps_what_differs_from_the_suggestion_and_drops_unknown_values() {
+        let f = before_setup(None).await;
+        for id in [1, 2, 3] {
+            own(&f.store, MediaType::Movie, id).await;
+        }
+        let mut d = draft(vec![admin(), user("b1b1b1b1b1b1b1b1", "Jo")]);
+        d.step = SetupStep::Library;
+        put_draft(&f.store, &d).await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(
+            body.contains("3 titles are already in the library"),
+            "{body}"
+        );
+        assert!(body.contains("name=\"row\" value=\"m.1\""), "{body}");
+        assert!(
+            body.contains(&format!("value=\"m.1.{ADMIN}\" checked")),
+            "{body}"
+        );
+        // Movie 1 stays as suggested, movie 2 goes to Jo and is kept forever, movie 3 goes on no
+        // list. Unknown titles and malformed values are dropped.
+        let form = format!(
+            "row=m.1&on=m.1.{ADMIN}&row=m.2&on=m.2.b1b1b1b1b1b1b1b1&keep=m.2\
+             &row=m.3&row=m.99&on=m.99.{ADMIN}&row=x.1&on=m.3&on=m.2.&action=next"
+        );
+        let resp = f.ui.handle(post("/ui/setup/library", &form)).await;
+        assert_eq!(location(&resp), "/ui/setup");
+        let d = stored_draft(&f.store).await;
+        assert_eq!(d.step, SetupStep::Confirm);
+        assert_eq!(
+            d.rows.into_iter().collect::<Vec<_>>(),
+            vec![
+                (
+                    title_key(&MediaType::Movie, 2),
+                    lists(&["b1b1b1b1b1b1b1b1"], true)
+                ),
+                (title_key(&MediaType::Movie, 3), no_list()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_bulk_buttons_put_unlisted_titles_on_the_admins_list_and_let_finished_ones_leave() {
+        let jellyfin = fake_jellyfin(false).await;
+        let f = before_setup(Some(&jellyfin.base)).await;
+        // Movie 1: the admin (linked to jf-sam) has played it, so everyone who started it has
+        // finished. Movies 2 and 3: nobody has started them.
+        for id in [1, 2, 3] {
+            own(&f.store, MediaType::Movie, id).await;
+        }
+        let mut sam = admin();
+        sam.jellyfin = Some(("jf-sam".into(), "sam".into()));
+        let mut d = draft(vec![sam]);
+        d.step = SetupStep::Library;
+        put_draft(&f.store, &d).await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(
+            body.contains("Everyone who started it has finished"),
+            "{body}"
+        );
+        assert!(body.contains("Nobody has started it"), "{body}");
+        let row = |key: &str| title_key(&MediaType::Movie, key.parse().unwrap());
+        // A finished title marked "Keep forever" does not leave.
+        let table = format!("row=m.1&on=m.1.{ADMIN}&keep=m.1&row=m.2&on=m.2.{ADMIN}&row=m.3");
+        f.ui.handle(post(
+            "/ui/setup/library",
+            &format!("{table}&action=leave_finished"),
+        ))
+        .await;
+        let d = stored_draft(&f.store).await;
+        assert_eq!(
+            d.step,
+            SetupStep::Library,
+            "a bulk button stays on the table"
+        );
+        assert_eq!(d.rows.get(&row("1")), Some(&lists(&[ADMIN], true)));
+        assert_eq!(
+            d.rows.get(&row("2")),
+            None,
+            "an unfinished title is left as it was"
+        );
+        assert_eq!(
+            d.rows.get(&row("3")),
+            Some(&no_list()),
+            "the admin's own untick is kept"
+        );
+        // Without the mark it leaves.
+        let table = format!("row=m.1&on=m.1.{ADMIN}&row=m.2&on=m.2.{ADMIN}&row=m.3");
+        f.ui.handle(post(
+            "/ui/setup/library",
+            &format!("{table}&action=leave_finished"),
+        ))
+        .await;
+        let d = stored_draft(&f.store).await;
+        assert_eq!(d.rows.get(&row("1")), Some(&no_list()));
+        assert_eq!(d.rows.get(&row("3")), Some(&no_list()));
+        // "Put everything with no list on mine" brings both back to the admin's list, which is
+        // their suggestion, so their rows go.
+        f.ui.handle(post(
+            "/ui/setup/library",
+            &format!("row=m.1&row=m.2&on=m.2.{ADMIN}&row=m.3&action=mine"),
+        ))
+        .await;
+        let d = stored_draft(&f.store).await;
+        assert!(d.rows.is_empty(), "{:?}", d.rows);
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(!body.contains("No list: leaves"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_trakt_step_gives_each_name_to_a_user_and_drops_unknown_values() {
+        let f = before_setup(None).await;
+        for (slug, name) in [("sam-trakt", "sam"), ("jo-trakt", "jo"), ("alexr", "alex")] {
+            f.store
+                .put_trakt_tokens(slug.into(), tokens(name))
+                .await
+                .unwrap();
+        }
+        let mut d = draft(vec![admin(), user("b1b1b1b1b1b1b1b1", "Jo")]);
+        d.step = SetupStep::Trakt;
+        put_draft(&f.store, &d).await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains("name=\"trakt.sam-trakt\""), "{body}");
+        let form = format!(
+            "trakt.sam-trakt={ADMIN}&trakt.jo-trakt=b1b1b1b1b1b1b1b1&trakt.alexr=ffffffffffffffff\
+             &trakt.unknown={ADMIN}"
+        );
+        f.ui.handle(post("/ui/setup/trakt", &form)).await;
+        let d = stored_draft(&f.store).await;
+        assert_eq!(d.step, SetupStep::Library);
+        assert_eq!(
+            d.trakt_map.into_iter().collect::<Vec<_>>(),
+            vec![
+                ("alexr".to_string(), None),
+                ("jo-trakt".to_string(), Some("b1b1b1b1b1b1b1b1".to_string())),
+                ("sam-trakt".to_string(), Some(ADMIN.to_string())),
+            ]
+        );
+    }
+
+    // Notes ruling 7
+    #[tokio::test]
+    async fn removing_a_user_sends_the_rows_only_they_were_on_back_to_the_suggestion() {
+        let f = before_setup(None).await;
+        own(&f.store, MediaType::Movie, 1).await;
+        let jo = "b1b1b1b1b1b1b1b1";
+        let mut d = draft(vec![admin(), user(jo, "Jo")]);
+        d.step = SetupStep::Users;
+        d.rows
+            .insert(title_key(&MediaType::Movie, 1), lists(&[jo], false));
+        d.rows
+            .insert(title_key(&MediaType::Movie, 2), lists(&[ADMIN, jo], false));
+        d.trakt_map.insert("jo-trakt".into(), Some(jo.into()));
+        put_draft(&f.store, &d).await;
+        f.ui.handle(post("/ui/setup/users/remove", "id=ffffffffffffffff"))
+            .await;
+        assert_eq!(
+            stored_draft(&f.store).await,
+            d,
+            "an unknown id changes nothing"
+        );
+        f.ui.handle(post("/ui/setup/users/remove", &format!("id={jo}")))
+            .await;
+        let d = stored_draft(&f.store).await;
+        assert_eq!(d.users.len(), 1);
+        assert_eq!(d.rows.get(&title_key(&MediaType::Movie, 1)), None);
+        assert_eq!(
+            d.rows.get(&title_key(&MediaType::Movie, 2)),
+            Some(&lists(&[ADMIN], false))
+        );
+        assert_eq!(d.trakt_map["jo-trakt"], None);
+    }
+
+    // Notes ruling 5
+    #[tokio::test]
+    async fn the_table_and_the_confirmation_share_one_reading_until_it_is_old_or_its_users_change()
+    {
+        let jellyfin = fake_jellyfin(false).await;
+        let f = before_setup(Some(&jellyfin.base)).await;
+        own(&f.store, MediaType::Movie, 1).await;
+        let mut sam = admin();
+        sam.jellyfin = Some(("jf-sam".into(), "sam".into()));
+        let mut d = draft(vec![sam]);
+        d.step = SetupStep::Library;
+        put_draft(&f.store, &d).await;
+        let reads = || {
+            jellyfin
+                .heads()
+                .iter()
+                .filter(|h| h.contains("userId=jf-sam"))
+                .count()
+        };
+        f.ui.handle(get("/ui/setup")).await;
+        assert_eq!(reads(), 1);
+        f.ui.handle(post(
+            "/ui/setup/library",
+            &format!("row=m.1&on=m.1.{ADMIN}&action=next"),
+        ))
+        .await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains("1 title goes on a list."), "{body}");
+        assert_eq!(reads(), 1, "the confirm page uses the table's reading");
+        // A change to the linked users is read again.
+        let mut d = stored_draft(&f.store).await;
+        d.users.push({
+            let mut jo = user("b1b1b1b1b1b1b1b1", "Jo");
+            jo.jellyfin = Some(("jf-jo".into(), "jo".into()));
+            jo
+        });
+        put_draft(&f.store, &d).await;
+        f.ui.handle(get("/ui/setup")).await;
+        assert_eq!(reads(), 2);
+
+        // The age rule, on its own.
+        let held = HeldWatch {
+            read_at: tokio::time::Instant::now(),
+            linked: vec![
+                (ADMIN.into(), "jf-sam".into()),
+                ("b1b1b1b1b1b1b1b1".into(), "jf-jo".into()),
+            ],
+            trakt_map: d.trakt_map.clone(),
+            watch: Default::default(),
+        };
+        assert!(reusable(
+            &held,
+            &d,
+            held.read_at + WATCH_MAX_AGE - Duration::from_secs(1)
+        ));
+        assert!(!reusable(&held, &d, held.read_at + WATCH_MAX_AGE));
+        let mut mapped = d.clone();
+        mapped
+            .trakt_map
+            .insert("sam-trakt".into(), Some(ADMIN.into()));
+        assert!(!reusable(&held, &mapped, held.read_at));
+    }
+
+    #[tokio::test]
+    async fn names_reach_the_setup_pages_as_text() {
+        let f = before_setup(None).await;
+        own(&f.store, MediaType::Movie, 1).await;
+        let mut d = draft(vec![admin(), user("b1b1b1b1b1b1b1b1", "<b>Jo</b>")]);
+        d.step = SetupStep::Users;
+        put_draft(&f.store, &d).await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(
+            body.contains("&lt;b&gt;Jo&lt;/b&gt;") && !body.contains("<b>Jo</b>"),
+            "{body}"
+        );
+        d.step = SetupStep::Library;
+        put_draft(&f.store, &d).await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(
+            body.contains("&lt;b&gt;Jo&lt;/b&gt;") && !body.contains("<b>Jo</b>"),
+            "{body}"
+        );
+        for word in ["account", "torrent", "debrid", "cached"] {
+            assert!(!body.to_lowercase().contains(word), "{word}: {body}");
+        }
+    }
+
+    #[test]
+    fn a_date_is_written_as_day_month_and_year() {
+        // 2026-12-06T00:00:00Z
+        assert_eq!(date_text(1_796_515_200), "6 December 2026");
+        assert_eq!(date_text(1_796_515_200 + 86_399), "6 December 2026");
+    }
+}
