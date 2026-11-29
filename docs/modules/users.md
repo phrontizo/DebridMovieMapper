@@ -24,31 +24,37 @@ The same error stops the first admin being created with only a Jellyfin link; a 
 Ids are 16 lowercase hex characters from 8 random bytes.
 One lock serialises the changes, so two admin requests cannot interleave a check and a write.
 `user_changes_guard()` returns that lock's guard to code elsewhere that must not interleave with a user change.
-A list add in the UI holds it while it reads the user's watch state and writes the entry (`ui.md`), so the add cannot fall between a link's reading and the `counts_from` changes the link writes from that reading.
+A list add in the UI holds it while it reads the user's watch state and writes the entry (`ui.md`), and a link judges the user's entries and writes its reading under it, so a link falls wholly before or wholly after an add.
+No holder of the lock makes a Jellyfin request while it holds it.
 `remove_user` wraps `Store::remove_user` and returns its `RemovalPreview`: the titles in the library that started leaving, and the listed ones the library does not hold, which are no longer fetched.
+`refresh_jellyfin_name(store, id, link)` stores Jellyfin's current user name for the account a user is already linked to, since sign-in through Jellyfin looks the stored name up.
+It holds the lock and makes the checks a link makes, so the new name may not be another user's name; it takes no reading, leaves `tracking_since` alone and ends no session.
+It changes nothing for a user no longer linked to that account, or whose stored name already matches.
+The users page calls it when an admin chooses the account the user already has (`ui.md`).
 
-`link_jellyfin_with_reading(store, jellyfin, id, link, now)` links a user to a Jellyfin account and takes that account's reading of their watch state as part of the link, holding the same lock.
-Nothing the reading brings takes an entry off the user's list, whatever the entry counts from.
-Linking a user weeks after they were made brings in years of plays, and without this every entry for a title they had already finished would come off as finished at the next list maintenance.
+`link_jellyfin_with_reading(store, jellyfin, id, link, now)` links a user to a Jellyfin account and takes that account's reading of their watch state as part of the link.
+The reading is the truth: an entry on the user's list whose title it shows finished comes off as finished at the link, and starts leaving when nobody else lists it.
 It works in this order:
 
-1. It finds the user and makes the checks `link_jellyfin` makes for a link.
+1. It finds the user and makes the checks `link_jellyfin` makes for a link, holding no lock.
    When one fails, Jellyfin is not asked and nothing is written.
-2. A failed read of `JellyfinClient::user_items` for the chosen account returns `UserError::JellyfinUnreadable` and writes nothing.
-3. `jellyfin_sync::updates_for` turns the items into updates against the user's stored state of the titles they cover (`jellyfin_sync::stored_state_of`, which the sync uses too).
-   An undated item is timed at `now - 1`, and any time at or after `now` is lowered to `now - 1`, since everything in the reading happened before the link.
-4. Every entry of the user is judged against the state the user will have once the updates are applied.
-   An entry with no `counts_from` is judged by `watchlist::counts_as_finished`, the rule first-start setup uses, with the show's title record in the store; TMDB is not asked.
+2. It reads `JellyfinClient::user_items` for the chosen account, holding no lock, so a slow Jellyfin holds up no other user change, list add or sync.
+   A failed read returns `UserError::JellyfinUnreadable` and writes nothing.
+3. It takes the lock and reads the user again.
+   A user removed meanwhile is `UserError::NotFound`, one whose record changed meanwhile is `UserError::ChangedMeanwhile`, and the checks of step 1 are made again; each writes nothing.
+4. `jellyfin_sync::updates_for` turns the items into updates against the user's stored state of the titles they cover (`jellyfin_sync::stored_state_of`, which the sync uses too).
+   The history keeps its real dates, except that a time at or after `now` is lowered to `now - 1`.
+   A play with no date for an item whose state the store does not hold is stored with no time at all, so it counts as watched for an entry with no `counts_from`, never counts against a `counts_from`, and never counts as newly started.
+5. Every entry of the user that has no `counts_from` and is not kept forever is judged against the state the user will have once the updates are applied (`finished_by_history`).
+   A movie is finished when `watchlist::movie_finished` holds with no time, whenever the play was made, and a show when `watchlist::show_probably_finished` holds with the show's title record in the store; TMDB is not asked.
+   A show the estimate cannot judge is left as it is, and the episode monitor's exact rule decides it within the hour.
    For a title the reading does not cover, the stored state is read with `Store::try_get_watch`, and when it cannot be read the link returns `UserError::Store` and writes nothing.
-   An entry that counts from a time `c` is compared on `watched(Some(c))` for its title, in the stored state and in the state after the reading.
-   Either kind moves to count from `now` with a `ListChange::CountFrom`, the first when its title counts as finished and the second when the reading adds anything to what it counts.
-5. The writes come last: the `counts_from` changes, then the watch state, then the user record with the link and `tracking_since = now`.
+   Each finished entry leaves through a `ListChange::RemoveFinished` naming the entry as it was read.
+   An entry with a `counts_from` is left to the normal rules, which count only the plays since then: it was made on purpose for a title already finished, kept at setup or added again in the UI to watch again.
+6. One store transaction (`Store::commit_link`) writes the removals with their left records (reason "finished", at `now`) and leaving times, the watch state, and the user record with the link and `tracking_since = now`.
+   It writes only while the stored user record is the one read in step 3.
+   A failed write returns `UserError::Store` and leaves all of them as they were.
 
-The list rules can run between any two of those writes, and in that order they never see a play from the reading that an entry counts.
-A `CountFrom` names the `counts_from` it was decided on, so the store skips it when the entry changed in the meantime.
 The new `tracking_since` means nothing in the reading counts as the user starting a title, which also holds when a link replaces another.
-A failed write returns `UserError::Store` and keeps the writes before it.
-Trying again is safe: the retry judges every entry against what the store then holds, so an entry an earlier try moved to its own `now` moves again to the retry's `now` when the new reading's undated plays fall after it.
-It returns a `LinkReading` with the number of watch items it wrote and the number of entries it set to count from the link (`already_finished`).
-A show the user is partway through keeps no `counts_from`, so its watched episodes are still not fetched again.
-A play dated after an entry's `counts_from` and before the link moves the entry to the link, although the re-watching rule would count it: it reached the service as history, and keeping the title is the safe reading; the user can remove it by hand.
+No `counts_from` is set or moved.
+It returns a `LinkReading` with the number of watch items it wrote, the number of entries that came off as finished (`finished`), and how many of those titles are in the library and started leaving because nobody else lists them (`leaving`).

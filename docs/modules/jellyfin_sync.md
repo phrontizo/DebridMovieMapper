@@ -21,7 +21,8 @@ A played or started report beats an unplayed one, then the later `last_played_at
 The rules below apply to the folded report.
 An item that is neither played nor started is left out when the store holds no state for it, because applying it would change nothing.
 When the store does hold state for it, the update is kept, which is how marking an item unplayed in Jellyfin clears it.
-An item with no `last_played_at` that is played or has a resume position keeps the stored time when its played mark and position are unchanged, and takes the time of the pass otherwise.
+An item with no `last_played_at` that is played or has a resume position keeps the stored time when its played mark and position are unchanged, and otherwise takes the time the caller gives for an undated change.
+A sync gives the time of the pass; a Jellyfin link (`users::link_jellyfin_with_reading`) gives none, so such a play is stored with no time.
 A stored time that is empty stays empty: a play first-start setup imported from Trakt has no time, and the same state reported again is no news, so it never counts as a play after an entry's `counts_from` or as the user just starting the title.
 
 `sync_user` takes a full reading of the user (`full_reading`): it reads the user's items from Jellyfin first, holding no lock.
@@ -30,6 +31,7 @@ When the user is gone, or is no longer linked to the Jellyfin account just read,
 A user record that cannot be read counts as gone, since `Store::get_user` logs the failure and returns nothing.
 Otherwise, still holding the lock, it reads the stored state of the titles the items map to (`stored_state_of`, which `users::link_jellyfin_with_reading` uses too), works out the updates and calls `Store::merge_watch` once.
 The lock is never held across a Jellyfin request.
+A link reads Jellyfin holding no lock too, and writes its removals, its reading and the user record in one transaction under the lock, so `store_reading` sees a link either whole or not at all.
 A caller must not hold it, since the lock is a `tokio` mutex that one task cannot take twice; neither `sync_all` nor the users page's add does.
 A failed Jellyfin read, a failed `Store::has_watch_state` and a failed write return their error and write nothing.
 On a user's first reading, when the store holds no watch state for them at all (`Store::has_watch_state`), an undated item is timed one second before their `tracking_since`, or before the sync when that is unset.

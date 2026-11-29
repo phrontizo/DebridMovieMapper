@@ -80,19 +80,6 @@ pub enum ListChange {
         added_at: u64,
         counts_from: Option<u64>,
     },
-    /// Make an entry count watching from `counts_from`, because watch state the entry was made
-    /// without would otherwise count against it (a Jellyfin link made after the entry). Applied
-    /// only while the stored entry is the one the decision was made on: this `added_at` and the
-    /// `counts_from` it had then (`was`). Otherwise it changes nothing. It changes nothing else
-    /// about the entry and never touches the leaving table.
-    CountFrom {
-        user_id: String,
-        media_type: MediaType,
-        tmdb_id: u64,
-        added_at: u64,
-        was: Option<u64>,
-        counts_from: u64,
-    },
 }
 
 /// New activity: the newest watch time is later than both `tracking_since` and `left_at`.
@@ -187,8 +174,9 @@ pub(crate) fn probably_finished(
 /// [`probably_finished`], or it is a show whose record cannot tell (missing, or with no status or
 /// no episode count) and the user has watched one of its regular episodes. The episode monitor
 /// judges such a show from fresh data, and without `counts_from` it would take the entry off at
-/// once for plays made before the entry counted them. First-start setup and a Jellyfin link made
-/// later (`users::link_jellyfin_with_reading`) share this rule.
+/// once for plays made before the entry counted them. First-start setup, a UI add and a direct add
+/// share this rule. A Jellyfin link does not: it takes a finished title off instead
+/// (`users::link_jellyfin_with_reading`).
 pub(crate) fn counts_as_finished(
     watch: Option<&TitleWatch>,
     media_type: &MediaType,

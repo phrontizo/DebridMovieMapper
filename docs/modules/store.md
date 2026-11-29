@@ -38,7 +38,9 @@ The `leaving` table maps a `title_key` to the time its last entry left, and a ti
 An `Add` also deletes that user's `list_left` row for the title, a `Remove` of an existing entry writes one, and a `Remove` or `SetKeep` of an entry that does not exist changes nothing.
 A `RemoveFinished` takes an entry off only while the stored entry is the one the decision was made on: the same `added_at` and `counts_from`, and not kept forever.
 It then writes the `list_left` row with `LeftReason::Finished` and keeps the leaving rule as a `Remove` does; otherwise it changes nothing.
-A `CountFrom` sets an entry's `counts_from` only while the stored entry has the `added_at` it names and the `counts_from` it names as `was`, changes nothing else, and touches no leaving row.
+`commit_link` writes a Jellyfin link in one write transaction: its `RemoveFinished` changes as `apply_list_changes` applies them, its watch updates as `merge_watch` applies them, and the linked user record.
+It writes only while the stored user record is the one the link was judged against, and otherwise returns `Ok(None)` having written nothing; a failure also writes nothing.
+It returns how many entries came off and how many of their titles are then leaving and have an owned record, so are in the library (`LinkCommitted`).
 `set_leaving_if_unlisted` starts the clock for titles nobody lists and keeps an older clock, and `clear_leaving` drops one.
 `clear_leaving_where_unowned` clears, in one write transaction, the leaving row and the fetch misses of every title that has a leaving row and no owned record at all, and returns those titles sorted.
 A storage error on the owned table fails the call and changes nothing, since an owned record left unread would make its title look unowned.
@@ -58,7 +60,7 @@ The `removed_hashes` table, created by `ensure_schema` with no migration step, m
 The account mirror reads the table so it never adopts a hash from a listing fetched before its removal (`tasks.md`).
 Three more tables hold watch state, title details and fetch misses, created by `ensure_schema` with no migration step.
 The `watch_state` table holds a `TitleWatch` per user and title, keyed by `<user id>|<m|s>|<tmdb id>` like the watchlist (`get_watch`, `all_watch`).
-`try_get_watch` reads one row as `get_watch` does, but fails on a read error or a row that does not decode, where `get_watch` reads as no state; the UI add, a direct add and a Jellyfin link's judging use it to decide whether an entry counts from now.
+`try_get_watch` reads one row as `get_watch` does, but fails on a read error or a row that does not decode, where `get_watch` reads as no state; the UI add and a direct add use it to decide whether an entry counts from now, and a Jellyfin link to decide whether an entry comes off.
 `put_raw_watch_row` is its `#[cfg(test)]` helper.
 `has_watch_state` says whether a user has any row at all, and fails when the table cannot be read; the Jellyfin sync uses it to tell a user's first reading (`jellyfin_sync.md`).
 `merge_watch` applies a batch of `WatchUpdate`s for one user in one write transaction, reading each title's stored state, applying the updates and writing it back, and it removes the row of a title left with no items.

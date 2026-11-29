@@ -81,12 +81,14 @@ fn titles_by_path(kind: JellyfinKind, path: &str, mount_path: &str) -> Option<Ve
 
 /// One update per mapped item. `previous` is the user's stored state, used to time an undated
 /// report: one that matches the stored item's played mark and position keeps the stored time,
-/// even when that is empty, and any other active one is timed at `now`.
+/// even when that is empty, and any other active one takes `undated`. A sync passes the time it
+/// gives a change it has just seen; a Jellyfin link passes `None`, so a play with no date is
+/// stored with no time.
 pub(crate) fn updates_for(
     items: &[JellyfinItem],
     mount_path: &str,
     previous: &HashMap<(MediaType, u64), TitleWatch>,
-    now: u64,
+    undated: Option<u64>,
 ) -> Vec<WatchUpdate> {
     // Fold the reports for one title item first, so the result does not depend on the order
     // Jellyfin lists them in. An active report beats an inactive one, then the later time wins
@@ -131,14 +133,14 @@ pub(crate) fn updates_for(
         }
         // An undated report of the state the store already holds is no news: it keeps the stored
         // time, an empty one included (a play setup imported from Trakt has none). Timed at the
-        // sync, it would count as a play made now. A changed state is new since the last read.
+        // sync, it would count as a play made now. A changed state takes `undated`.
         let last_played_at = match item.last_played_at {
             Some(at) => Some(at),
             None if active => match stored
                 .filter(|s| s.played == item.played && s.position_secs == item.position_secs)
             {
                 Some(same) => same.last_played_at,
-                None => Some(now),
+                None => undated,
             },
             None => None,
         };
@@ -202,8 +204,11 @@ fn undated_stamp(user: &UserRecord, first_reading: bool, now: u64) -> u64 {
 ///
 /// It holds the user-changes lock ([`crate::users::user_changes_guard`]) while it reads the user
 /// again, works out the updates against the stored state and writes them, so a link moved in the
-/// meantime never has the old account's state written over the new one. The caller reads Jellyfin
-/// before and holds no lock, so the lock is never held across a Jellyfin request.
+/// meantime never has the old account's state written over the new one. A link
+/// (`users::link_jellyfin_with_reading`) writes its removals, its reading and the user record in
+/// one transaction under the same lock, so this sees a link either whole or not at all. The caller
+/// reads Jellyfin before and holds no lock, and so does a link, so no holder of the lock makes a
+/// Jellyfin request.
 async fn store_reading(
     store: &Store,
     mount: &str,
@@ -222,7 +227,7 @@ async fn store_reading(
     let first_reading = !store.has_watch_state(user.id.clone()).await?;
     let previous = stored_state_of(store, &user.id, items, mount).await;
     let stamp = undated_stamp(&user, first_reading, now);
-    let updates = updates_for(items, mount, &previous, stamp);
+    let updates = updates_for(items, mount, &previous, Some(stamp));
     let count = updates.len();
     if count > 0 {
         store.merge_watch(user.id.clone(), updates).await?;
@@ -635,7 +640,7 @@ mod tests {
             std::slice::from_ref(&played),
             "/mnt/media",
             &HashMap::new(),
-            1000,
+            Some(1000),
         );
         assert_eq!(first[0].item.last_played_at, Some(1000));
         let mut stored = HashMap::new();
@@ -645,7 +650,12 @@ mod tests {
                 items: vec![first[0].item.clone()],
             },
         );
-        let second = updates_for(std::slice::from_ref(&played), "/mnt/media", &stored, 2000);
+        let second = updates_for(
+            std::slice::from_ref(&played),
+            "/mnt/media",
+            &stored,
+            Some(2000),
+        );
         assert_eq!(
             second[0].item.last_played_at,
             Some(1000),
@@ -654,7 +664,7 @@ mod tests {
         let mut started = played;
         started.played = false;
         started.position_secs = 90;
-        let third = updates_for(&[started], "/mnt/media", &stored, 3000);
+        let third = updates_for(&[started], "/mnt/media", &stored, Some(3000));
         assert_eq!(
             third[0].item.last_played_at,
             Some(3000),
@@ -682,13 +692,18 @@ mod tests {
                 }],
             },
         );
-        let same = updates_for(std::slice::from_ref(&played), "/mnt/media", &stored, 2000);
+        let same = updates_for(
+            std::slice::from_ref(&played),
+            "/mnt/media",
+            &stored,
+            Some(2000),
+        );
         assert_eq!(same.len(), 1);
         assert_eq!(same[0].item.last_played_at, None);
         let mut started = played;
         started.played = false;
         started.position_secs = 90;
-        let changed = updates_for(&[started], "/mnt/media", &stored, 3000);
+        let changed = updates_for(&[started], "/mnt/media", &stored, Some(3000));
         assert_eq!(changed[0].item.last_played_at, Some(3000));
     }
 
@@ -699,7 +714,7 @@ mod tests {
             std::slice::from_ref(&idle),
             "/mnt/media",
             &HashMap::new(),
-            1000
+            Some(1000)
         )
         .is_empty());
         let mut stored = HashMap::new();
@@ -709,7 +724,7 @@ mod tests {
                 items: vec![played_movie(45745).item],
             },
         );
-        let updates = updates_for(&[idle], "/mnt/media", &stored, 1000);
+        let updates = updates_for(&[idle], "/mnt/media", &stored, Some(1000));
         assert_eq!(updates.len(), 1);
         assert!(!updates[0].item.played && updates[0].item.position_secs == 0);
     }
@@ -724,7 +739,7 @@ mod tests {
 
     /// Run `updates_for` and apply the result to the stored state, as one sync pass does.
     fn pass(items: &[JellyfinItem], stored: &mut HashMap<(MediaType, u64), TitleWatch>, now: u64) {
-        for u in updates_for(items, "/mnt/media", stored, now) {
+        for u in updates_for(items, "/mnt/media", stored, Some(now)) {
             stored
                 .entry((u.media_type, u.tmdb_id))
                 .or_default()
@@ -756,12 +771,12 @@ mod tests {
         let late = movie_report(true, 0, Some(900));
         let undated = movie_report(true, 0, None);
         for items in [[early.clone(), late.clone()], [late.clone(), early.clone()]] {
-            let updates = updates_for(&items, "/mnt/media", &HashMap::new(), 5000);
+            let updates = updates_for(&items, "/mnt/media", &HashMap::new(), Some(5000));
             assert_eq!(updates.len(), 1);
             assert_eq!(updates[0].item.last_played_at, Some(900));
         }
         for items in [[undated.clone(), late.clone()], [late, undated]] {
-            let updates = updates_for(&items, "/mnt/media", &HashMap::new(), 5000);
+            let updates = updates_for(&items, "/mnt/media", &HashMap::new(), Some(5000));
             assert_eq!(updates.len(), 1);
             assert_eq!(updates[0].item.last_played_at, Some(900));
         }
@@ -772,7 +787,7 @@ mod tests {
         let played = movie_report(true, 0, Some(700));
         let started = movie_report(false, 120, Some(700));
         for items in [[played.clone(), started.clone()], [started, played]] {
-            let updates = updates_for(&items, "/mnt/media", &HashMap::new(), 5000);
+            let updates = updates_for(&items, "/mnt/media", &HashMap::new(), Some(5000));
             assert_eq!(updates.len(), 1);
             assert_eq!(updates[0].item.position_secs, 120);
         }
@@ -1215,6 +1230,51 @@ mod tests {
         assert!(!apply_event(&app, JF1, IT1, 600).await.unwrap());
         assert_eq!(server.heads().len(), 1);
         assert_eq!(store.all_watch().await, before);
+    }
+
+    /// An event for a user who already has watch state reads only its one item. When the user's
+    /// link moves to another account while that item is read, the reading is discarded: the event
+    /// is not applied and the stored state is as it was.
+    #[tokio::test]
+    async fn an_events_item_read_for_a_link_that_moved_meanwhile_is_discarded() {
+        let store = Store::in_memory();
+        let u1 = user("u1", Some(JF1));
+        store.put_user(u1.clone()).await.unwrap();
+        crate::setup::test_support::own(&store, MediaType::Movie, 45745).await;
+        store
+            .merge_watch("u1".into(), vec![played_movie(7)])
+            .await
+            .unwrap();
+        let before = store.all_watch().await;
+        let server =
+            jellyfin_holding(JF1, vec![started_movie(45745, 6_000_000_000, Some(500))]).await;
+        let app = app_with(&store, &server).await;
+
+        let guard = crate::users::user_changes_guard().await;
+        let event = tokio::spawn({
+            let app = app.clone();
+            async move { apply_event(&app, JF1, IT1, 600).await }
+        });
+        let read = async {
+            while !server
+                .heads()
+                .iter()
+                .any(|h| h.contains(&format!("ids={IT1}")))
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), read)
+            .await
+            .expect("the event reads its item");
+        let mut moved = u1;
+        moved.jellyfin_user_id = Some(JF2.into());
+        store.put_user(moved).await.unwrap();
+        drop(guard);
+
+        assert!(!event.await.unwrap().unwrap(), "not applied");
+        assert_eq!(store.all_watch().await, before);
+        assert!(store.all_list_entries().await.is_empty());
     }
 
     // Task 22 notes, ruling 2

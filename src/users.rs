@@ -10,8 +10,7 @@ use crate::jellyfin_sync::{stored_state_of, updates_for};
 use crate::store::Store;
 use crate::vfs::MediaType;
 use crate::watch_state::TitleWatch;
-use crate::watchlist::{counts_as_finished, ListChange};
-use std::collections::BTreeSet;
+use crate::watchlist::{movie_finished, show_probably_finished, ListChange};
 use tracing::warn;
 
 /// What a user may do in the web UI.
@@ -77,6 +76,9 @@ pub enum UserError {
     NotFound,
     /// Jellyfin could not be read for a link's first reading, so the link was not made.
     JellyfinUnreadable,
+    /// The user was changed by another request while a link read Jellyfin, so the link was not
+    /// made.
+    ChangedMeanwhile,
     /// The store failed; carries the store error's text only.
     Store(String),
 }
@@ -99,9 +101,10 @@ pub struct NewUser {
 static USER_CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The lock every user change here holds, for a change made elsewhere that must not interleave
-/// with one. A list add holds it while it reads the user's watch state and writes the entry, so it
-/// cannot fall between a Jellyfin link's reading and the `counts_from` changes the link writes
-/// from it ([`link_jellyfin_with_reading`]).
+/// with one. A list add holds it while it reads the user's watch state and writes the entry, so a
+/// Jellyfin link ([`link_jellyfin_with_reading`]), which judges the entries and writes the reading
+/// under it, falls wholly before or wholly after the add. No holder makes a Jellyfin request while
+/// it holds the lock.
 pub(crate) async fn user_changes_guard() -> tokio::sync::MutexGuard<'static, ()> {
     USER_CHANGES.lock().await
 }
@@ -343,39 +346,81 @@ pub async fn link_jellyfin(
     Ok(())
 }
 
-/// What a link's reading did: how many watch items it wrote, and how many entries on the user's
-/// list it set to count from the link because the reading showed them watched already.
+/// Store `link`'s Jellyfin user name for a user already linked to that account, when Jellyfin's
+/// name for it has changed: sign-in through Jellyfin looks the stored name up. It holds the lock
+/// every user change holds and makes the checks a link makes (`check_link`), so the new name may not
+/// be another user's name. It takes no reading, leaves `tracking_since` as it is and ends no
+/// session. A user no longer linked to that account, or whose stored name already matches, changes
+/// nothing. Returns whether it wrote.
+pub async fn refresh_jellyfin_name(
+    store: &Store,
+    id: &str,
+    link: (String, String),
+) -> Result<bool, UserError> {
+    let _guard = USER_CHANGES.lock().await;
+    let mut user = find(store, id).await?;
+    if user.jellyfin_user_id.as_deref() != Some(link.0.as_str())
+        || user.jellyfin_username.as_deref() == Some(link.1.as_str())
+    {
+        return Ok(false);
+    }
+    check_link(store, &user, &link).await?;
+    user.jellyfin_username = Some(link.1);
+    store.put_user(user).await?;
+    Ok(true)
+}
+
+/// What a link's reading did: how many watch items it wrote, how many entries on the user's list
+/// came off because the reading showed their titles finished, and how many of those titles then
+/// started leaving the library because nobody else lists them.
 #[derive(Debug, PartialEq, Eq)]
 pub struct LinkReading {
     pub items: usize,
-    pub already_finished: usize,
+    pub finished: usize,
+    pub leaving: usize,
+}
+
+/// Whether `watch`, the state the user will have once a link's reading is stored, shows the title
+/// finished for an entry with no `counts_from`: `movie_finished` with no time for a movie, whenever
+/// the play was made, and `show_probably_finished` with the title record for a show. A show the
+/// estimate cannot judge is left to the episode monitor.
+fn finished_by_history(
+    watch: Option<&TitleWatch>,
+    media_type: &MediaType,
+    record: Option<&crate::titles::TitleRecord>,
+) -> bool {
+    match media_type {
+        MediaType::Movie => movie_finished(watch, None),
+        MediaType::Show => show_probably_finished(watch, record),
+    }
 }
 
 /// Link a user to a Jellyfin account, taking the account's reading of their watch state as part
-/// of the link. Everything that reading reports happened before the link, so none of it takes a
-/// title off the user's list, whatever their entries count from.
+/// of the link. The reading is the truth: an entry on the user's list whose title it shows
+/// finished comes off as finished.
 ///
-/// In order, holding the lock every user change holds:
-/// 1. The checks [`link_jellyfin`] makes for a link. When one fails, Jellyfin is not asked and
-///    nothing is written.
-/// 2. Jellyfin's items for the account. When the read fails it returns
-///    [`UserError::JellyfinUnreadable`] and writes nothing.
-/// 3. The items become updates against the user's stored state
-///    ([`crate::jellyfin_sync::updates_for`]), an undated one timed at `now - 1`, and any time at
-///    or after `now` is lowered to `now - 1`.
-/// 4. Every entry of the user is judged against the state the user will then have. One with no
-///    `counts_from` counts from `now` when its title counts as already finished
-///    ([`counts_as_finished`], with the title record the store holds for a show). One that counts
-///    from a time counts from `now` instead when the reading adds anything it would count. When
-///    the stored watch state of an entry the reading does not cover cannot be read
-///    ([`Store::try_get_watch`]), it fails and writes nothing.
-/// 5. The writes: the `counts_from` changes, then the watch state, then the user record with the
-///    link and `tracking_since = now`. The list rules can run between any two of them, and in this
-///    order they never see a play from the reading that an entry counts.
-///
-/// A failed write leaves the ones before it. A retry judges the entries again against what the
-/// store then holds, and an entry an earlier try moved to its own `now` is moved again when the
-/// new reading adds anything after it, so a retry is as safe as a first try.
+/// In order:
+/// 1. The checks [`link_jellyfin`] makes for a link, holding no lock. When one fails, Jellyfin is
+///    not asked and nothing is written.
+/// 2. Jellyfin's items for the account, holding no lock, so a slow Jellyfin holds up no other user
+///    change, list add or sync. When the read fails it returns [`UserError::JellyfinUnreadable`] and
+///    writes nothing.
+/// 3. Then, holding the lock every user change holds, the user is read again: one removed
+///    meanwhile is [`UserError::NotFound`], and one changed meanwhile
+///    [`UserError::ChangedMeanwhile`], and the checks of step 1 are made again. Each writes nothing.
+/// 4. The items become updates against the user's stored state
+///    ([`crate::jellyfin_sync::updates_for`]). A play with no date for an item the store has no
+///    state for is stored with no time, and any time at or after `now` is lowered to `now - 1`.
+/// 5. Every entry of the user with no `counts_from` that is not kept forever is judged against
+///    the state the user will then have ([`finished_by_history`]); one whose title it shows
+///    finished leaves through a `ListChange::RemoveFinished`. An entry with a `counts_from` is left
+///    to the normal rules, which count only the plays since then. When the stored watch state of
+///    an entry the reading does not cover cannot be read ([`Store::try_get_watch`]), it fails and
+///    writes nothing.
+/// 6. One store transaction ([`Store::commit_link`]) writes the removals with their left records
+///    and leaving times, the watch state, and the user record with the link and
+///    `tracking_since = now`, so nothing in the reading counts as the user starting a title. A
+///    failed write leaves all of them as they were.
 pub async fn link_jellyfin_with_reading(
     store: &Store,
     jellyfin: &JellyfinClient,
@@ -383,9 +428,8 @@ pub async fn link_jellyfin_with_reading(
     link: (String, String),
     now: u64,
 ) -> Result<LinkReading, UserError> {
-    let _guard = USER_CHANGES.lock().await;
-    let mut user = find(store, id).await?;
-    check_link(store, &user, &link).await?;
+    let first = find(store, id).await?;
+    check_link(store, &first, &link).await?;
     let items = match jellyfin.user_items(&link.0).await {
         Ok(items) => items,
         Err(e) => {
@@ -394,12 +438,19 @@ pub async fn link_jellyfin_with_reading(
         }
     };
 
+    let _guard = USER_CHANGES.lock().await;
+    let user = find(store, id).await?;
+    if user != first {
+        return Err(UserError::ChangedMeanwhile);
+    }
+    check_link(store, &user, &link).await?;
+
     let before_link = now.saturating_sub(1);
     let mount = jellyfin.mount_path();
     // The stored state of each title the reading covers, and that state once the updates apply.
     let stored = stored_state_of(store, &user.id, &items, mount).await;
-    let mut updates = updates_for(&items, mount, &stored, before_link);
-    let mut after = stored.clone();
+    let mut updates = updates_for(&items, mount, &stored, None);
+    let mut after = stored;
     for u in &mut updates {
         if u.item.last_played_at.is_some_and(|at| at >= now) {
             u.item.last_played_at = Some(before_link);
@@ -411,72 +462,58 @@ pub async fn link_jellyfin_with_reading(
     }
 
     let lists = store.list_snapshot().await?;
-    let mut changes = Vec::new();
-    for entry in lists.entries.iter().filter(|e| e.user_id == user.id) {
+    let mut removals = Vec::new();
+    for entry in lists
+        .entries
+        .iter()
+        .filter(|e| e.user_id == user.id && e.counts_from.is_none() && !e.keep_forever)
+    {
         let title = (entry.media_type.clone(), entry.tmdb_id);
-        let counts_from_now = match entry.counts_from {
-            // Judged as setup judges a new entry, by the whole state the user will have.
+        // An unread state taken for none would make a finished title look unwatched.
+        let watch = match after.get(&title) {
+            Some(w) => Some(w.clone()),
             None => {
-                // An unread state taken for none would make a finished title look unwatched.
-                let watch = match after.get(&title) {
-                    Some(w) => Some(w.clone()),
-                    None => {
-                        store
-                            .try_get_watch(user.id.clone(), title.0.clone(), title.1)
-                            .await?
-                    }
-                };
-                let record = match title.0 {
-                    MediaType::Show => store.get_title(MediaType::Show, title.1).await,
-                    MediaType::Movie => None,
-                };
-                counts_as_finished(watch.as_ref(), &title.0, record.as_ref())
+                store
+                    .try_get_watch(user.id.clone(), title.0.clone(), title.1)
+                    .await?
             }
-            // Moved to `now` when the reading adds a play the entry would count.
-            Some(from) => adds_watched(stored.get(&title), after.get(&title), from),
         };
-        if counts_from_now {
-            changes.push(ListChange::CountFrom {
+        let record = match title.0 {
+            MediaType::Show => store.get_title(MediaType::Show, title.1).await,
+            MediaType::Movie => None,
+        };
+        if finished_by_history(watch.as_ref(), &title.0, record.as_ref()) {
+            removals.push(ListChange::RemoveFinished {
                 user_id: user.id.clone(),
                 media_type: title.0,
                 tmdb_id: title.1,
                 added_at: entry.added_at,
-                was: entry.counts_from,
-                counts_from: now,
+                counts_from: None,
             });
         }
     }
 
-    let reading = LinkReading {
-        items: updates.len(),
-        already_finished: changes.len(),
-    };
-    if !changes.is_empty() {
-        store.apply_list_changes(changes, now).await?;
-    }
-    if !updates.is_empty() {
-        store.merge_watch(user.id.clone(), updates).await?;
-    }
+    let items = updates.len();
+    let mut linked = user.clone();
     let (jellyfin_id, jellyfin_name) = link;
-    user.jellyfin_user_id = Some(jellyfin_id);
-    user.jellyfin_username = Some(jellyfin_name);
-    user.tracking_since = Some(now);
-    store.put_user(user).await?;
-    Ok(reading)
-}
-
-/// Whether `after` holds an item watched from `from` on that `before` does not.
-fn adds_watched(before: Option<&TitleWatch>, after: Option<&TitleWatch>, from: u64) -> bool {
-    let before: BTreeSet<(u32, u32)> = before
-        .map(|w| w.watched(Some(from)))
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
-    after.is_some_and(|w| {
-        w.watched(Some(from))
-            .iter()
-            .any(|item| !before.contains(item))
-    })
+    linked.jellyfin_user_id = Some(jellyfin_id);
+    linked.jellyfin_username = Some(jellyfin_name);
+    linked.tracking_since = Some(now);
+    let commit = crate::store::LinkCommit {
+        expected: user,
+        user: linked,
+        removals,
+        updates,
+        now,
+    };
+    match store.commit_link(commit).await? {
+        Some(done) => Ok(LinkReading {
+            items,
+            finished: done.finished,
+            leaving: done.leaving,
+        }),
+        None => Err(UserError::ChangedMeanwhile),
+    }
 }
 
 #[cfg(test)]
@@ -892,7 +929,7 @@ mod tests {
     use crate::test_loopback::{serve_fn, Loopback, Reply};
     use crate::titles::TitleRecord;
     use crate::tmdb_client::ShowStatus;
-    use crate::watchlist::{maintain_lists, EntryOrigin, ListChange, ListEntry};
+    use crate::watchlist::{maintain_lists, EntryOrigin, LeftReason, ListChange, ListEntry};
 
     /// The time of the link in these tests, in November 2026.
     const LINKED_AT: u64 = 1_795_000_000;
@@ -994,8 +1031,19 @@ mod tests {
         }
     }
 
+    /// The left records of `st`, as `(user, type, id, reason, left_at)`.
+    async fn left(st: &Store) -> Vec<(String, MediaType, u64, LeftReason, u64)> {
+        st.all_left()
+            .await
+            .into_iter()
+            .map(|l| (l.user_id, l.media_type, l.tmdb_id, l.reason, l.left_at))
+            .collect()
+    }
+
+    /// The history is the truth: a movie on Jo's list that the account played two years ago comes
+    /// off at the link as finished, and starts leaving since nobody else lists it.
     #[tokio::test]
-    async fn linking_a_user_whose_jellyfin_played_a_listed_movie_two_years_ago_keeps_the_entry() {
+    async fn a_link_takes_off_a_listed_movie_the_account_played_two_years_ago() {
         let (st, jo) = jo_with_entries(&[(MediaType::Movie, 1)]).await;
         let server = jellyfin(vec![played_movie("m1", 1, Some(TWO_YEARS_AGO))], false).await;
 
@@ -1003,21 +1051,28 @@ mod tests {
             link_jellyfin_with_reading(&st, &client(&server), &jo.id, jo_link(), LINKED_AT)
                 .await
                 .unwrap();
-        maintain_lists(&st, LINKED_AT + 60).await.unwrap();
 
-        let kept = entry(&st, MediaType::Movie, 1).await;
-        assert!(
-            kept.is_some(),
-            "the entry stays; leaving: {:?}",
-            st.all_leaving().await
+        assert!(entry(&st, MediaType::Movie, 1).await.is_none());
+        assert_eq!(
+            left(&st).await,
+            vec![(
+                jo.id.clone(),
+                MediaType::Movie,
+                1,
+                LeftReason::Finished,
+                LINKED_AT
+            )]
         );
-        assert_eq!(kept.unwrap().counts_from, Some(LINKED_AT));
-        assert!(st.all_leaving().await.is_empty());
+        assert_eq!(
+            st.all_leaving().await,
+            vec![(MediaType::Movie, 1, LINKED_AT)]
+        );
         assert_eq!(
             reading,
             LinkReading {
                 items: 1,
-                already_finished: 1
+                finished: 1,
+                leaving: 1
             }
         );
         let linked = st.get_user(jo.id.clone()).await.unwrap();
@@ -1026,59 +1081,227 @@ mod tests {
         assert_eq!(linked.tracking_since, Some(LINKED_AT));
     }
 
+    /// A movie another user also lists comes off Jo's list at the link, and does not leave.
     #[tokio::test]
-    async fn linking_a_user_whose_jellyfin_played_a_listed_movie_with_no_date_keeps_the_entry() {
+    async fn a_link_takes_off_a_finished_movie_another_user_lists_without_it_leaving() {
         let (st, jo) = jo_with_entries(&[(MediaType::Movie, 1)]).await;
-        let server = jellyfin(vec![played_movie("m1", 1, None)], false).await;
-
-        link_jellyfin_with_reading(&st, &client(&server), &jo.id, jo_link(), LINKED_AT)
+        let kim = add_user(&st, new_user("Kim", Some("password2")), 100)
             .await
             .unwrap();
-        maintain_lists(&st, LINKED_AT + 60).await.unwrap();
-
-        let kept = entry(&st, MediaType::Movie, 1)
-            .await
-            .expect("the entry stays");
-        assert_eq!(kept.counts_from, Some(LINKED_AT));
-        assert!(st.all_leaving().await.is_empty());
-        let w = st
-            .get_watch(jo.id.clone(), MediaType::Movie, 1)
-            .await
-            .unwrap();
-        assert_eq!(
-            w.items[0].last_played_at,
-            Some(LINKED_AT - 1),
-            "the undated play is timed before the link"
-        );
-    }
-
-    #[tokio::test]
-    async fn linking_keeps_no_counts_from_on_a_show_the_user_is_partway_through() {
-        // Show 5 has ten episodes and Jo has watched one. Show 6 has one, and Jo has watched it.
-        let (st, jo) = jo_with_entries(&[(MediaType::Show, 5), (MediaType::Show, 6)]).await;
-        st.put_title(MediaType::Show, 5, show_record(ShowStatus::Ended, 10))
-            .await
-            .unwrap();
-        st.put_title(MediaType::Show, 6, show_record(ShowStatus::Ended, 1))
-            .await
-            .unwrap();
-        let server = jellyfin(vec![played_episode(5, 1), played_episode(6, 1)], false).await;
+        st.apply_list_changes(
+            vec![ListChange::Add(crate::watchlist::new_entry(
+                &kim.id,
+                MediaType::Movie,
+                1,
+                EntryOrigin::Ui,
+                200,
+                false,
+            ))],
+            200,
+        )
+        .await
+        .unwrap();
+        let server = jellyfin(vec![played_movie("m1", 1, Some(TWO_YEARS_AGO))], false).await;
 
         let reading =
             link_jellyfin_with_reading(&st, &client(&server), &jo.id, jo_link(), LINKED_AT)
                 .await
                 .unwrap();
 
-        assert_eq!(reading.already_finished, 1);
+        let listers: Vec<String> = st
+            .all_list_entries()
+            .await
+            .into_iter()
+            .map(|e| e.user_id)
+            .collect();
+        assert_eq!(listers, vec![kim.id.clone()]);
+        assert!(st.all_leaving().await.is_empty());
+        assert_eq!((reading.finished, reading.leaving), (1, 0));
+    }
+
+    /// A movie the account reports played with no date comes off at the link too, and its play
+    /// is stored with no time, so it never counts against a `counts_from` or as newly started.
+    #[tokio::test]
+    async fn a_link_takes_off_a_movie_played_with_no_date_and_stores_the_play_with_no_time() {
+        let (st, jo) = jo_with_entries(&[(MediaType::Movie, 1)]).await;
+        let server = jellyfin(vec![played_movie("m1", 1, None)], false).await;
+
+        link_jellyfin_with_reading(&st, &client(&server), &jo.id, jo_link(), LINKED_AT)
+            .await
+            .unwrap();
+
+        assert!(entry(&st, MediaType::Movie, 1).await.is_none());
         assert_eq!(
-            entry(&st, MediaType::Show, 5).await.unwrap().counts_from,
-            None
+            st.all_leaving().await,
+            vec![(MediaType::Movie, 1, LINKED_AT)]
         );
+        let w = st
+            .get_watch(jo.id.clone(), MediaType::Movie, 1)
+            .await
+            .unwrap();
+        assert_eq!(w.items[0].last_played_at, None);
+        assert_eq!(w.watched(None), vec![(0, 0)]);
+    }
+
+    /// An entry kept forever stays on the list whatever the history shows.
+    #[tokio::test]
+    async fn a_link_leaves_an_entry_kept_forever() {
+        let (st, jo) = jo_with_entries(&[(MediaType::Movie, 1)]).await;
+        st.apply_list_changes(
+            vec![ListChange::SetKeep {
+                user_id: jo.id.clone(),
+                media_type: MediaType::Movie,
+                tmdb_id: 1,
+                keep: true,
+            }],
+            300,
+        )
+        .await
+        .unwrap();
+        let server = jellyfin(vec![played_movie("m1", 1, Some(TWO_YEARS_AGO))], false).await;
+
+        let reading =
+            link_jellyfin_with_reading(&st, &client(&server), &jo.id, jo_link(), LINKED_AT)
+                .await
+                .unwrap();
+
+        assert!(entry(&st, MediaType::Movie, 1).await.unwrap().keep_forever);
+        assert!(st.all_left().await.is_empty());
+        assert!(st.all_leaving().await.is_empty());
+        assert_eq!(reading.finished, 0);
+    }
+
+    /// An entry that counts from a time was made on purpose for a title already finished, so the
+    /// link leaves it to the normal rules and moves no `counts_from`. With the play dated before
+    /// that time it stays, after the link and after the next list maintenance. With the play
+    /// dated after it, the link still leaves it, and the next list maintenance takes it off.
+    #[tokio::test]
+    async fn a_link_leaves_an_entry_that_counts_from_a_time_to_the_normal_rules() {
+        // Added again in the UI in September 2026 to watch again.
+        let added = 1_790_000_000;
+        for (played, comes_off) in [(TWO_YEARS_AGO, false), ("2026-10-01T00:00:00Z", true)] {
+            let st = Store::in_memory();
+            crate::tasks::test_support::finish_setup(&st).await;
+            let jo = add_user(&st, new_user("Jo", Some("password1")), 100)
+                .await
+                .unwrap();
+            crate::setup::test_support::own(&st, MediaType::Movie, 1).await;
+            let rewatch = crate::watchlist::new_entry(
+                &jo.id,
+                MediaType::Movie,
+                1,
+                EntryOrigin::Ui,
+                added,
+                true,
+            );
+            st.apply_list_changes(vec![ListChange::Add(rewatch.clone())], added)
+                .await
+                .unwrap();
+            let server = jellyfin(vec![played_movie("m1", 1, Some(played))], false).await;
+
+            let reading =
+                link_jellyfin_with_reading(&st, &client(&server), &jo.id, jo_link(), LINKED_AT)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                entry(&st, MediaType::Movie, 1).await,
+                Some(rewatch),
+                "{played}"
+            );
+            assert_eq!(reading.finished, 0, "{played}");
+
+            maintain_lists(&st, LINKED_AT + 60).await.unwrap();
+            assert_eq!(
+                entry(&st, MediaType::Movie, 1).await.is_none(),
+                comes_off,
+                "{played}"
+            );
+        }
+    }
+
+    /// A show the estimate judges finished comes off at the link; one the user is partway through,
+    /// and one whose title record cannot tell, stay for the episode monitor to judge.
+    #[tokio::test]
+    async fn a_link_takes_off_a_finished_show_and_leaves_one_partway_through() {
+        // Show 5 has ten episodes and Jo has watched one. Show 6 has one, and Jo has watched it.
+        // Show 7 has no title record, and Jo has watched an episode of it.
+        let shows = [
+            (MediaType::Show, 5),
+            (MediaType::Show, 6),
+            (MediaType::Show, 7),
+        ];
+        let (st, jo) = jo_with_entries(&shows).await;
+        st.put_title(MediaType::Show, 5, show_record(ShowStatus::Ended, 10))
+            .await
+            .unwrap();
+        st.put_title(MediaType::Show, 6, show_record(ShowStatus::Ended, 1))
+            .await
+            .unwrap();
+        let server = jellyfin(
+            vec![
+                played_episode(5, 1),
+                played_episode(6, 1),
+                played_episode(7, 1),
+            ],
+            false,
+        )
+        .await;
+
+        let reading =
+            link_jellyfin_with_reading(&st, &client(&server), &jo.id, jo_link(), LINKED_AT)
+                .await
+                .unwrap();
+
+        assert_eq!((reading.finished, reading.leaving), (1, 1));
+        for (id, stays) in [(5, true), (6, false), (7, true)] {
+            let stored = entry(&st, MediaType::Show, id).await;
+            assert_eq!(stored.is_some(), stays, "show {id}");
+            if let Some(e) = stored {
+                assert_eq!(e.counts_from, None, "show {id}");
+            }
+        }
         assert_eq!(
-            entry(&st, MediaType::Show, 6).await.unwrap().counts_from,
-            Some(LINKED_AT),
-            "a show Jo has finished counts from the link"
+            st.all_leaving().await,
+            vec![(MediaType::Show, 6, LINKED_AT)]
         );
+    }
+
+    /// Nothing in the history counts as the user starting a title: after the link and a run of
+    /// the list rules, Jo has no entry she did not have before, though the account holds a movie
+    /// in the library played last month and one half-watched.
+    #[tokio::test]
+    async fn a_link_puts_no_title_from_the_history_on_the_list_as_newly_started() {
+        let (st, jo) = jo_with_entries(&[(MediaType::Movie, 1)]).await;
+        for id in [2, 3] {
+            crate::setup::test_support::own(&st, MediaType::Movie, id).await;
+        }
+        let half_watched = serde_json::json!({
+            "Id": "m3", "Type": "Movie", "ProviderIds": {"Tmdb": "3"},
+            "UserData": {"Played": false, "PlaybackPositionTicks": 6_000_000_000_u64,
+                         "LastPlayedDate": "2026-10-20T00:00:00Z"}
+        });
+        let server = jellyfin(
+            vec![
+                played_movie("m2", 2, Some("2026-10-20T00:00:00Z")),
+                half_watched,
+            ],
+            false,
+        )
+        .await;
+        let before = st.all_list_entries().await;
+
+        link_jellyfin_with_reading(&st, &client(&server), &jo.id, jo_link(), LINKED_AT)
+            .await
+            .unwrap();
+        maintain_lists(&st, LINKED_AT + 60).await.unwrap();
+
+        let jos: Vec<ListEntry> = st
+            .all_list_entries()
+            .await
+            .into_iter()
+            .filter(|e| e.user_id == jo.id)
+            .collect();
+        assert_eq!(jos, before);
     }
 
     #[tokio::test]
@@ -1153,78 +1376,158 @@ mod tests {
         assert!(server.heads().is_empty());
     }
 
-    // ── fix round 1, finding 1: whatever the entry counts from ───────────────
-
-    /// The entry for movie 1 is there and nothing is leaving, after a run of the list rules.
-    async fn assert_movie_1_kept(st: &Store, now: u64) {
-        maintain_lists(st, now + 60).await.unwrap();
-        let kept = entry(st, MediaType::Movie, 1).await;
-        assert!(
-            kept.is_some(),
-            "the entry stays; leaving: {:?}",
-            st.all_leaving().await
-        );
-        assert!(st.all_leaving().await.is_empty());
+    /// Everything that the link writes as a snapshot: the entries, the left records, the leaving
+    /// times, the watch state and the users.
+    async fn link_state(
+        st: &Store,
+    ) -> (
+        Vec<ListEntry>,
+        Vec<crate::watchlist::LeftRecord>,
+        Vec<(MediaType, u64, u64)>,
+        Vec<(String, MediaType, u64, TitleWatch)>,
+        Vec<UserRecord>,
+    ) {
+        (
+            st.all_list_entries().await,
+            st.all_left().await,
+            st.all_leaving().await,
+            st.all_watch().await,
+            st.all_users().await,
+        )
     }
 
+    /// The link writes its removals, the watch state and the user record in one commit. With no
+    /// commit allowed it fails and leaves all of them as they were; with one commit allowed it is
+    /// made whole: the finished movie off the list with its left record and leaving time, the
+    /// reading stored and the user linked.
     #[tokio::test]
-    async fn a_link_tried_again_after_a_failed_write_keeps_the_entry() {
-        let (st, switch) = crate::store::fail_writes::fail_after_arm_store();
-        let (st, jo) = jo_with_entries_in(st, &[(MediaType::Movie, 1)]).await;
-        let server = jellyfin(vec![played_movie("m1", 1, None)], false).await;
-        // The counts_from change goes through, and the watch state's write fails.
-        let per_commit = crate::store::fail_writes::syncs_per_commit(&st, &switch).await;
-        switch.arm_after(1, per_commit);
-        let err = link_jellyfin_with_reading(&st, &client(&server), &jo.id, jo_link(), LINKED_AT)
+    async fn a_link_is_written_whole_or_not_at_all() {
+        for commits in [0, 1] {
+            let (st, switch) = crate::store::fail_writes::fail_after_arm_store();
+            let (st, jo) = jo_with_entries_in(st, &[(MediaType::Movie, 1)]).await;
+            let server = jellyfin(vec![played_movie("m1", 1, Some(TWO_YEARS_AGO))], false).await;
+            let before = link_state(&st).await;
+            let per_commit = crate::store::fail_writes::syncs_per_commit(&st, &switch).await;
+            switch.arm_after(commits, per_commit);
+
+            let result =
+                link_jellyfin_with_reading(&st, &client(&server), &jo.id, jo_link(), LINKED_AT)
+                    .await;
+
+            switch.disarm();
+            let st = switch.reopen();
+            if commits == 0 {
+                assert!(matches!(result, Err(UserError::Store(_))), "{result:?}");
+                assert_eq!(link_state(&st).await, before);
+            } else {
+                assert!(result.is_ok(), "{result:?}");
+                assert!(entry(&st, MediaType::Movie, 1).await.is_none());
+                assert_eq!(st.all_left().await.len(), 1);
+                assert_eq!(
+                    st.all_leaving().await,
+                    vec![(MediaType::Movie, 1, LINKED_AT)]
+                );
+                assert_eq!(st.all_watch().await.len(), 1);
+                let linked = st.get_user(jo.id.clone()).await.unwrap();
+                assert_eq!(linked.jellyfin_user_id.as_deref(), Some("jf-jo"));
+            }
+        }
+    }
+
+    /// Hold the user-changes guard, start a link of Jo, wait until it has read Jellyfin (so it
+    /// reads holding no lock), apply `meanwhile` to the store, then let the link go on.
+    async fn link_while_jo_changes<F, Fut>(
+        st: &Store,
+        jo: &UserRecord,
+        server: &Loopback,
+        meanwhile: F,
+    ) -> Result<LinkReading, UserError>
+    where
+        F: FnOnce(Store) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let guard = user_changes_guard().await;
+        let link = tokio::spawn({
+            let (st, jellyfin, id) = (st.clone(), client(server), jo.id.clone());
+            async move { link_jellyfin_with_reading(&st, &jellyfin, &id, jo_link(), LINKED_AT).await }
+        });
+        let read = async {
+            while !server.heads().iter().any(|h| h.contains("userId=jf-jo")) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), read)
             .await
-            .unwrap_err();
-        assert!(matches!(err, UserError::Store(_)), "{err:?}");
-        switch.disarm();
-        let st = switch.reopen();
-        assert_eq!(
-            entry(&st, MediaType::Movie, 1).await.unwrap().counts_from,
-            Some(LINKED_AT)
-        );
+            .expect("the link reads Jellyfin while another user change holds the guard");
+        meanwhile(st.clone()).await;
+        drop(guard);
+        link.await.unwrap()
+    }
+
+    /// A user removed while the link read Jellyfin gets nothing written: the link fails, and the
+    /// user, their watch state and their left records stay gone.
+    #[tokio::test]
+    async fn a_user_removed_while_the_link_reads_jellyfin_gets_nothing_written() {
+        let (st, jo) = jo_with_entries(&[(MediaType::Movie, 1)]).await;
+        let server = jellyfin(vec![played_movie("m1", 1, Some(TWO_YEARS_AGO))], false).await;
+
+        let result = link_while_jo_changes(&st, &jo, &server, |st| {
+            let id = jo.id.clone();
+            async move {
+                st.remove_user(id, LINKED_AT - 10).await.unwrap();
+            }
+        })
+        .await;
+
+        assert_eq!(result.unwrap_err(), UserError::NotFound);
+        assert!(st.get_user(jo.id.clone()).await.is_none());
         assert!(st.all_watch().await.is_empty());
-
-        // The admin tries again a moment later.
-        let again = LINKED_AT + 5;
-        link_jellyfin_with_reading(&st, &client(&server), &jo.id, jo_link(), again)
-            .await
-            .unwrap();
-        assert_movie_1_kept(&st, again).await;
+        assert!(st.all_left().await.is_empty());
+        assert_eq!(
+            st.all_leaving().await,
+            vec![(MediaType::Movie, 1, LINKED_AT - 10)]
+        );
     }
 
+    /// A user changed while the link read Jellyfin (here, made an admin) fails the re-check, and
+    /// the link writes nothing.
     #[tokio::test]
-    async fn a_link_moved_to_another_jellyfin_account_keeps_the_entry() {
+    async fn a_user_changed_while_the_link_reads_jellyfin_gets_nothing_written() {
+        let (st, jo) = jo_with_entries(&[(MediaType::Movie, 1)]).await;
+        let server = jellyfin(vec![played_movie("m1", 1, Some(TWO_YEARS_AGO))], false).await;
+        let mut changed = jo.clone();
+        changed.role = Role::Admin;
+        let before = {
+            st.put_user(changed.clone()).await.unwrap();
+            let state = link_state(&st).await;
+            st.put_user(jo.clone()).await.unwrap();
+            state
+        };
+
+        let result = link_while_jo_changes(&st, &jo, &server, |st| async move {
+            st.put_user(changed).await.unwrap();
+        })
+        .await;
+
+        assert_eq!(result.unwrap_err(), UserError::ChangedMeanwhile);
+        assert_eq!(link_state(&st).await, before);
+    }
+
+    /// A link moved to another account takes off what that account's history shows finished: the
+    /// first account has no play of movie 1, so the entry stays; the second reports it played two
+    /// years ago, so the second link takes it off.
+    #[tokio::test]
+    async fn a_link_moved_to_another_account_takes_off_what_its_history_shows_finished() {
         let (st, jo) = jo_with_entries(&[(MediaType::Movie, 1)]).await;
         let first = LINKED_AT - 1_000_000;
-        let a = jellyfin(vec![played_movie("m1", 1, None)], false).await;
+        let a = jellyfin(vec![], false).await;
         link_jellyfin_with_reading(&st, &client(&a), &jo.id, ("jf-a".into(), "a".into()), first)
             .await
             .unwrap();
-        assert_eq!(
-            entry(&st, MediaType::Movie, 1).await.unwrap().counts_from,
-            Some(first)
-        );
-        // Jo marks it unplayed on that account, and a sync clears it.
-        let unplayed = crate::watch_state::WatchUpdate {
-            media_type: MediaType::Movie,
-            tmdb_id: 1,
-            item: crate::watch_state::ItemWatch {
-                season: 0,
-                episode: 0,
-                played: false,
-                position_secs: 0,
-                last_played_at: None,
-            },
-        };
-        st.merge_watch(jo.id.clone(), vec![unplayed]).await.unwrap();
-        assert!(st.all_watch().await.is_empty());
+        assert!(entry(&st, MediaType::Movie, 1).await.is_some());
 
-        // The second account reports it played, with no date.
-        let b = jellyfin(vec![played_movie("m1", 1, None)], false).await;
-        link_jellyfin_with_reading(
+        let b = jellyfin(vec![played_movie("m1", 1, Some(TWO_YEARS_AGO))], false).await;
+        let reading = link_jellyfin_with_reading(
             &st,
             &client(&b),
             &jo.id,
@@ -1233,42 +1536,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_movie_1_kept(&st, LINKED_AT).await;
-    }
-
-    #[tokio::test]
-    async fn a_play_dated_after_an_entrys_counts_from_and_before_the_link_keeps_the_entry() {
-        let st = Store::in_memory();
-        crate::tasks::test_support::finish_setup(&st).await;
-        let jo = add_user(&st, new_user("Jo", Some("password1")), 100)
-            .await
-            .unwrap();
-        crate::setup::test_support::own(&st, MediaType::Movie, 1).await;
-        // Added in the UI in September as a re-watch, so it counts from then.
-        let added = 1_790_000_000;
-        let rewatch =
-            crate::watchlist::new_entry(&jo.id, MediaType::Movie, 1, EntryOrigin::Ui, added, true);
-        st.apply_list_changes(vec![ListChange::Add(rewatch)], added)
-            .await
-            .unwrap();
-        // Jellyfin has the play, on 1 October.
-        let server = jellyfin(
-            vec![played_movie("m1", 1, Some("2026-10-01T00:00:00Z"))],
-            false,
-        )
-        .await;
-
-        let reading =
-            link_jellyfin_with_reading(&st, &client(&server), &jo.id, jo_link(), LINKED_AT)
-                .await
-                .unwrap();
-
-        assert_movie_1_kept(&st, LINKED_AT).await;
+        assert!(entry(&st, MediaType::Movie, 1).await.is_none());
+        assert_eq!(reading.finished, 1);
         assert_eq!(
-            entry(&st, MediaType::Movie, 1).await.unwrap().counts_from,
-            Some(LINKED_AT)
+            st.all_leaving().await,
+            vec![(MediaType::Movie, 1, LINKED_AT)]
         );
-        assert_eq!(reading.already_finished, 1);
     }
 
     // ── fix round 1, finding 3 ───────────────────────────────────────────────

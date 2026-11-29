@@ -16,6 +16,7 @@ use crate::auth::MIN_PASSWORD_CHARS;
 use crate::jellyfin_sync::{sync_user, WEBHOOK_SECRET};
 use crate::ui::html::{layout, Nav};
 use crate::ui::http::{cookie, page, read_form, redirect, Form, FormError, MAX_FORM_BYTES};
+use crate::ui::model::short_date;
 use crate::ui::pages::signin::clear_session_cookie;
 use crate::ui::{Ctx, SESSION_COOKIE, WEBHOOK_PATH};
 use crate::users::{self, NewUser, Role, UserError, UserRecord};
@@ -253,10 +254,13 @@ async fn post_role(ctx: &Ctx, id: &str, form: &Form) -> Response<Body> {
 
 /// `POST /ui/users/{id}/link`: link the user to the Jellyfin account the form chose from the list
 /// read for this request, taking that account's reading with the link
-/// ([`users::link_jellyfin_with_reading`]), or unlink them on an empty choice. The account the user
-/// already has, or no account for a user with none, changes nothing. Removing a link, or moving it
-/// to another account, ends the user's sessions apart from the one that sent the form. After a link
-/// the page says how many titles on their list they have already finished.
+/// ([`users::link_jellyfin_with_reading`]), or unlink them on an empty choice. No account for a
+/// user with none changes nothing. The account the user already has takes no reading and ends no
+/// session; when the name the list gives it differs from the stored one, the stored name follows
+/// it ([`users::refresh_jellyfin_name`]), and when the list cannot be read nothing changes. Removing
+/// a link, or moving it to another account, ends the user's sessions apart from the one that sent
+/// the form. After a link the page says how many titles on their list came off as already
+/// finished, and how many of those leave the library ([`link_notice`]).
 async fn post_link(ctx: &Ctx, id: &str, form: &Form, session: Option<&str>) -> Response<Body> {
     let store = &ctx.app.store;
     let current = store
@@ -264,10 +268,19 @@ async fn post_link(ctx: &Ctx, id: &str, form: &Form, session: Option<&str>) -> R
         .await
         .map(|u| u.jellyfin_user_id);
     let posted = form.get("jellyfin").filter(|j| !j.is_empty());
-    if current.as_ref().is_some_and(|c| c.as_deref() == posted) {
-        return redirect(USERS);
-    }
     let client = ctx.app.jellyfin_client.as_deref();
+    if current.as_ref().is_some_and(|c| c.as_deref() == posted) {
+        if posted.is_none() {
+            return redirect(USERS);
+        }
+        return match chosen_link(client, form).await {
+            Ok(Some(link)) => match users::refresh_jellyfin_name(store, id, link).await {
+                Ok(_) => redirect(USERS),
+                Err(e) => refused(ctx, &e, "").await,
+            },
+            Ok(None) | Err(_) => redirect(USERS),
+        };
+    }
     let link = match chosen_link(client, form).await {
         Ok(link) => link,
         Err(text) => return list_page(ctx, StatusCode::BAD_REQUEST, None, Some((text, ""))).await,
@@ -279,7 +292,12 @@ async fn post_link(ctx: &Ctx, id: &str, form: &Form, session: Option<&str>) -> R
         (Some(link), Some(client)) => {
             users::link_jellyfin_with_reading(store, client, id, link, ctx.now)
                 .await
-                .map(|reading| format!("{USERS}?linked={id}&finished={}", reading.already_finished))
+                .map(|reading| {
+                    format!(
+                        "{USERS}?linked={id}&finished={}&leaving={}",
+                        reading.finished, reading.leaving
+                    )
+                })
         }
         // `chosen_link` gives a link only from a list a client read.
         (Some(_), None) => Err(UserError::JellyfinUnreadable),
@@ -336,7 +354,8 @@ fn titles(n: usize) -> String {
 }
 
 /// What the page says after a change that succeeded, from the query its redirect carried: a link
-/// (`linked=<id>&finished=<n>`), or a user added whose watch state could not be read
+/// (`linked=<id>&finished=<n>&leaving=<m>`, said by [`link_notice`] with the leaving date the
+/// removal delay gives from now), or a user added whose watch state could not be read
 /// (`unread=<id>`). Either names a user who exists and has a Jellyfin link, so a URL made by hand
 /// cannot report a link that is not there; anything else says nothing.
 async fn notice(ctx: &Ctx, query: Option<&str>) -> Option<String> {
@@ -353,25 +372,38 @@ async fn notice(ctx: &Ctx, query: Option<&str>) -> Option<String> {
     };
     if query.get("linked").is_some() {
         let finished: usize = query.get("finished")?.parse().ok()?;
+        let leaving: usize = query.get("leaving")?.parse().ok()?;
         let name = linked_user("linked").await?;
-        let what = match finished {
-            0 => format!("{name} has not finished any of the titles on their list."),
-            1 => format!(
-                "{name} has already finished 1 title on their list, which stays there until they \
-                 remove it or watch it again."
-            ),
-            n => format!(
-                "{name} has already finished {n} titles on their list, which stay there until \
-                 they remove them or watch them again."
-            ),
-        };
-        return Some(format!("{name} is linked to Jellyfin. {what}"));
+        let on = ctx
+            .now
+            .saturating_add(ctx.app.config.watchlist.removal_delay_secs);
+        return Some(link_notice(&name, finished, leaving.min(finished), on));
     }
     let name = linked_user("unread").await?;
     Some(format!(
         "{name} was added, but Jellyfin could not be read just now. Their watch state is read at \
          the next sync."
     ))
+}
+
+/// What the page says after a link of `name`: how many titles on their list came off as already
+/// finished (`finished`), and how many of those leave the library on `on` (`leaving`). With none
+/// finished it says only that the link is made, and with none leaving it leaves out the date.
+fn link_notice(name: &str, finished: usize, leaving: usize, on: u64) -> String {
+    let linked = format!("{name} is linked to Jellyfin.");
+    let came_off = match finished {
+        0 => return linked,
+        1 => "1 title on their list was already finished and has come off it.".to_string(),
+        n => format!("{n} titles on their list were already finished and have come off it."),
+    };
+    let date = short_date(on);
+    let leaves = match (finished, leaving) {
+        (_, 0) => return format!("{linked} {came_off}"),
+        (1, _) => format!("It is on no other list and leaves the library on {date}."),
+        (_, 1) => format!("1 of them is on no other list and leaves the library on {date}."),
+        (_, m) => format!("{m} of them are on no other list and leave the library on {date}."),
+    };
+    format!("{linked} {came_off} {leaves}")
 }
 
 /// The users page. `notice` says what the last change did, and `problem` why it was refused with
@@ -712,6 +744,7 @@ async fn remove_page(ctx: &Ctx, id: &str) -> Response<Body> {
 
 #[cfg(test)]
 mod tests {
+    use super::link_notice;
     use crate::store::Store;
     use crate::test_loopback::{serve_fn, Reply};
     use crate::ui::test_support::*;
@@ -1196,10 +1229,8 @@ mod tests {
         assert!((before..=after).contains(&since), "{since}");
         let (_, body) = f.get(location(&resp)).await;
         assert!(body.contains("Jo is linked to Jellyfin."), "{body}");
-        assert!(
-            body.contains("Jo has not finished any of the titles on their list."),
-            "{body}"
-        );
+        // Nothing came off, so the notice says no more than that.
+        assert!(!body.contains("already finished"), "{body}");
 
         // An empty choice unlinks.
         let resp = f.post(&link, "jellyfin=").await;
@@ -1209,9 +1240,68 @@ mod tests {
         assert_eq!(unlinked.tracking_since, Some(since));
     }
 
-    // Notes ruling 5
+    /// Choosing the account a user is already linked to takes no reading and ends no session, but
+    /// when Jellyfin's name for that account has changed, the stored name follows it, under the
+    /// name rules: a name another user has is refused and nothing changes.
     #[tokio::test]
-    async fn after_a_link_the_page_says_how_many_listed_titles_are_already_finished() {
+    async fn choosing_the_same_account_again_refreshes_a_name_jellyfin_changed() {
+        let jellyfin = fake_jellyfin(false).await;
+        let f = fixture(Some(&jellyfin.base)).await;
+        // Jo is linked to jf-jo under the name Jellyfin used to give it.
+        let jo = person(&f.store, "Jo", Role::User).await;
+        let mut stale = jo.clone();
+        stale.jellyfin_user_id = Some("jf-jo".into());
+        stale.jellyfin_username = Some("joanna".into());
+        stale.tracking_since = Some(5);
+        f.store.put_user(stale.clone()).await.unwrap();
+        let jo_session = session(&f.store, &stale).await;
+        let reads = || {
+            jellyfin
+                .heads()
+                .iter()
+                .filter(|h| h.contains("userId="))
+                .count()
+        };
+        let reads_before = reads();
+
+        let resp = f
+            .post(&format!("/ui/users/{}/link", jo.id), "jellyfin=jf-jo")
+            .await;
+        assert_eq!(location(&resp), "/ui/users");
+        let refreshed = f.store.get_user(jo.id.clone()).await.unwrap();
+        assert_eq!(refreshed.jellyfin_username.as_deref(), Some("jo"));
+        assert_eq!(
+            UserRecord {
+                jellyfin_username: Some("joanna".into()),
+                ..refreshed
+            },
+            stale,
+            "nothing else changes"
+        );
+        assert_eq!(reads(), reads_before, "no reading is taken");
+        assert!(f.store.get_session(jo_session).await.is_some());
+
+        // Kim is linked to jf-sam as "kimmy", and Jellyfin now calls that account "sam", which is
+        // another user's name.
+        let kim = person(&f.store, "Kim", Role::User).await;
+        person(&f.store, "Sam", Role::User).await;
+        let mut kimmy = kim.clone();
+        kimmy.jellyfin_user_id = Some("jf-sam".into());
+        kimmy.jellyfin_username = Some("kimmy".into());
+        f.store.put_user(kimmy.clone()).await.unwrap();
+        let resp = f
+            .post(&format!("/ui/users/{}/link", kim.id), "jellyfin=jf-sam")
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(resp).await;
+        assert!(body.contains("That name is already in use."), "{body}");
+        assert_eq!(f.store.get_user(kim.id).await.unwrap(), kimmy);
+    }
+
+    /// After a link the page says how many titles on the list came off as already finished, and
+    /// how many of those leave the library and when.
+    #[tokio::test]
+    async fn after_a_link_the_page_says_which_finished_titles_came_off_and_when_they_leave() {
         // On the fake Jellyfin, jf-sam has played movie 1.
         let jellyfin = fake_jellyfin(false).await;
         let f = fixture(Some(&jellyfin.base)).await;
@@ -1227,19 +1317,49 @@ mod tests {
             .post(&format!("/ui/users/{}/link", kim.id), "jellyfin=jf-sam")
             .await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let entries = f.store.all_list_entries().await;
+        assert_eq!(
+            entries.iter().map(|e| e.tmdb_id).collect::<Vec<_>>(),
+            vec![2]
+        );
+        let leaving = f.store.all_leaving().await;
+        assert_eq!(leaving.len(), 1);
+        let on = crate::ui::model::short_date(leaving[0].2 + 604_800);
         let (_, body) = f.get(location(&resp)).await;
         assert!(
-            body.contains(
-                "Kim has already finished 1 title on their list, which stays there until they \
-                 remove it or watch it again."
-            ),
+            body.contains(&format!(
+                "Kim is linked to Jellyfin. 1 title on their list was already finished and has \
+                 come off it. It is on no other list and leaves the library on {on}."
+            )),
             "{body}"
         );
-        crate::watchlist::maintain_lists(&f.store, crate::now_unix_secs() + 60)
-            .await
-            .unwrap();
-        assert_eq!(f.store.all_list_entries().await.len(), 2);
-        assert!(f.store.all_leaving().await.is_empty());
+    }
+
+    /// The notice's sentences, for one title and for several.
+    #[test]
+    fn the_link_notice_counts_the_titles_that_came_off_and_those_that_leave() {
+        let on = 1_795_000_000;
+        let date = crate::ui::model::short_date(on);
+        assert_eq!(link_notice("Kim", 0, 0, on), "Kim is linked to Jellyfin.");
+        assert_eq!(
+            link_notice("Kim", 1, 0, on),
+            "Kim is linked to Jellyfin. 1 title on their list was already finished and has come \
+             off it."
+        );
+        assert_eq!(
+            link_notice("Kim", 3, 2, on),
+            format!(
+                "Kim is linked to Jellyfin. 3 titles on their list were already finished and \
+                 have come off it. 2 of them are on no other list and leave the library on {date}."
+            )
+        );
+        assert_eq!(
+            link_notice("Kim", 3, 1, on),
+            format!(
+                "Kim is linked to Jellyfin. 3 titles on their list were already finished and \
+                 have come off it. 1 of them is on no other list and leaves the library on {date}."
+            )
+        );
     }
 
     // Notes ruling 5
@@ -1326,12 +1446,20 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         let linked = f.store.get_user(jo.id.clone()).await.unwrap();
         let jo_token = session(&f.store, &jo).await;
-        let asked = jellyfin.heads().len();
+        // The account list is read to compare its name (B2), but no reading is taken.
+        let readings = || {
+            jellyfin
+                .heads()
+                .iter()
+                .filter(|h| h.contains("userId="))
+                .count()
+        };
+        let asked = readings();
 
         let resp = f.post(&link, "jellyfin=jf-jo").await;
 
         assert_eq!(location(&resp), "/ui/users");
-        assert_eq!(jellyfin.heads().len(), asked, "Jellyfin is not asked again");
+        assert_eq!(readings(), asked, "no reading is taken again");
         assert_eq!(f.store.get_user(jo.id.clone()).await.unwrap(), linked);
         assert!(f.store.get_session(jo_token.clone()).await.is_some());
         // "Not linked" sent for a user who has no link changes nothing either.
@@ -1398,9 +1526,9 @@ mod tests {
         let f = fixture(None).await;
         let jo = person(&f.store, "Jo", Role::User).await;
         for query in [
-            format!("linked={}&finished=2", jo.id),
+            format!("linked={}&finished=2&leaving=1", jo.id),
             format!("unread={}", jo.id),
-            "linked=ffffffffffffffff&finished=1".to_string(),
+            "linked=ffffffffffffffff&finished=1&leaving=1".to_string(),
             "unread=ffffffffffffffff".to_string(),
         ] {
             let (status, body) = f.get(&format!("/ui/users?{query}")).await;

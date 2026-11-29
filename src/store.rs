@@ -313,6 +313,30 @@ pub struct RemovalPreview {
     pub not_in_library: Vec<(crate::vfs::MediaType, u64)>,
 }
 
+/// What a Jellyfin link writes, in one transaction ([`Store::commit_link`]).
+#[derive(Debug)]
+pub struct LinkCommit {
+    /// The user record the link was judged against; the commit writes only while it is stored.
+    pub expected: UserRecord,
+    /// The user record with the link.
+    pub user: UserRecord,
+    /// The entries the link takes off, as `ListChange::RemoveFinished`.
+    pub removals: Vec<ListChange>,
+    /// The reading, as updates to the user's watch state.
+    pub updates: Vec<WatchUpdate>,
+    /// The time of the link: of the left records and of the leaving times it starts.
+    pub now: u64,
+}
+
+/// What [`Store::commit_link`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkCommitted {
+    /// The entries that came off.
+    pub finished: usize,
+    /// Of their titles, those in the library that are now on no list and leaving.
+    pub leaving: usize,
+}
+
 /// [`RemovalPreview`] of `user`, read from `entries` (the watchlist table) and `owned` (the owned
 /// table). [`Store::remove_user`] and [`Store::titles_leaving_if_removed`] share it, so the removal
 /// and its preview agree.
@@ -390,12 +414,55 @@ fn json_err(e: serde_json::Error) -> AppError {
     AppError::Task(format!("list record (de)serialisation failed: {e}"))
 }
 
+/// [`Store::merge_watch`]'s body inside `txn`: apply `updates` to `user_id`'s stored watch state,
+/// title by title, removing the row of a title left with no items.
+fn merge_watch_in(
+    txn: &redb::WriteTransaction,
+    user_id: &str,
+    updates: Vec<WatchUpdate>,
+) -> Result<(), AppError> {
+    let mut table = txn.open_table(WATCH_STATE_TABLE).map_err(db_err)?;
+    let mut by_title: std::collections::BTreeMap<String, TitleWatch> =
+        std::collections::BTreeMap::new();
+    for u in updates {
+        let key = list_key(user_id, &u.media_type, u.tmdb_id);
+        if !by_title.contains_key(&key) {
+            let stored = match table.get(key.as_str()).map_err(db_err)? {
+                Some(v) => serde_json::from_slice::<TitleWatch>(v.value()).map_err(|e| {
+                    AppError::Task(format!("watch_state row {key} is unreadable: {e}"))
+                })?,
+                None => TitleWatch::default(),
+            };
+            by_title.insert(key.clone(), stored);
+        }
+        if let Some(w) = by_title.get_mut(&key) {
+            w.apply(u.item);
+        }
+    }
+    for (key, w) in &by_title {
+        if w.items.is_empty() {
+            table.remove(key.as_str()).map_err(db_err)?;
+        } else {
+            let bytes = serde_json::to_vec(w).map_err(|e| {
+                AppError::Task(format!("watch_state row {key} did not serialise: {e}"))
+            })?;
+            table
+                .insert(key.as_str(), bytes.as_slice())
+                .map_err(db_err)?;
+        }
+    }
+    Ok(())
+}
+
+/// Apply `changes` inside `txn`, as [`Store::apply_list_changes`] describes. Returns the title of
+/// each entry the batch took off, in the order it took them.
 fn apply_list_changes_in(
     txn: &redb::WriteTransaction,
     changes: Vec<ListChange>,
     now: u64,
-) -> Result<(), AppError> {
+) -> Result<Vec<(crate::vfs::MediaType, u64)>, AppError> {
     let mut touched = std::collections::BTreeSet::new();
+    let mut taken_off = Vec::new();
     {
         let mut entries = txn.open_table(WATCHLIST_TABLE).map_err(db_err)?;
         let mut left = txn.open_table(LIST_LEFT_TABLE).map_err(db_err)?;
@@ -468,27 +535,6 @@ fn apply_list_changes_in(
                     }
                     continue;
                 }
-                ListChange::CountFrom {
-                    user_id,
-                    media_type,
-                    tmdb_id,
-                    added_at,
-                    was,
-                    counts_from,
-                } => {
-                    // Only the entry the decision was made on.
-                    let key = list_key(&user_id, &media_type, tmdb_id);
-                    if let Some(mut entry) = stored(&entries, &key)?
-                        .filter(|e| e.added_at == added_at && e.counts_from == was)
-                    {
-                        entry.counts_from = Some(counts_from);
-                        let bytes = serde_json::to_vec(&entry).map_err(json_err)?;
-                        entries
-                            .insert(key.as_str(), bytes.as_slice())
-                            .map_err(db_err)?;
-                    }
-                    continue;
-                }
             };
             let key = list_key(&user_id, &media_type, tmdb_id);
             if entries.remove(key.as_str()).map_err(db_err)?.is_none() {
@@ -504,11 +550,12 @@ fn apply_list_changes_in(
             let bytes = serde_json::to_vec(&record).map_err(json_err)?;
             left.insert(key.as_str(), bytes.as_slice())
                 .map_err(db_err)?;
+            taken_off.push((media_type.clone(), tmdb_id));
             touched.insert((media_type, tmdb_id));
         }
     }
     settle_leaving(txn, &touched, now).map_err(db_err)?;
-    Ok(())
+    Ok(taken_off)
 }
 
 /// The persisted "what to acquire" spec (also used by `acquire.rs`). Stored in `owned_hashes`
@@ -2361,9 +2408,7 @@ impl Store {
     /// takes the entry it names off only while that entry still has the `added_at` and
     /// `counts_from` it was decided on and is not kept forever; it then writes a `list_left` row
     /// with `LeftReason::Finished` and keeps the leaving rule as a `Remove` does, and otherwise
-    /// changes nothing. A `CountFrom` changes only the `counts_from` of the entry it names, while
-    /// that entry still has the `added_at` and the `counts_from` (`was`) it was decided on, and
-    /// touches no `leaving` row.
+    /// changes nothing.
     pub async fn apply_list_changes(
         &self,
         changes: Vec<ListChange>,
@@ -2784,47 +2829,9 @@ impl Store {
     ) -> Result<(), AppError> {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
-            let dbe = |e: redb::Error| AppError::Db(e);
-            let txn = db.begin_write().map_err(|e| dbe(e.into()))?;
-            {
-                let mut table = txn
-                    .open_table(WATCH_STATE_TABLE)
-                    .map_err(|e| dbe(e.into()))?;
-                let mut by_title: std::collections::BTreeMap<String, TitleWatch> =
-                    std::collections::BTreeMap::new();
-                for u in updates {
-                    let key = list_key(&user_id, &u.media_type, u.tmdb_id);
-                    if !by_title.contains_key(&key) {
-                        let stored = match table.get(key.as_str()).map_err(|e| dbe(e.into()))? {
-                            Some(v) => {
-                                serde_json::from_slice::<TitleWatch>(v.value()).map_err(|e| {
-                                    AppError::Task(format!(
-                                        "watch_state row {key} is unreadable: {e}"
-                                    ))
-                                })?
-                            }
-                            None => TitleWatch::default(),
-                        };
-                        by_title.insert(key.clone(), stored);
-                    }
-                    if let Some(w) = by_title.get_mut(&key) {
-                        w.apply(u.item);
-                    }
-                }
-                for (key, w) in &by_title {
-                    if w.items.is_empty() {
-                        table.remove(key.as_str()).map_err(|e| dbe(e.into()))?;
-                    } else {
-                        let bytes = serde_json::to_vec(w).map_err(|e| {
-                            AppError::Task(format!("watch_state row {key} did not serialise: {e}"))
-                        })?;
-                        table
-                            .insert(key.as_str(), bytes.as_slice())
-                            .map_err(|e| dbe(e.into()))?;
-                    }
-                }
-            }
-            txn.commit().map_err(|e| dbe(e.into()))?;
+            let txn = db.begin_write().map_err(db_err)?;
+            merge_watch_in(&txn, &user_id, updates)?;
+            txn.commit().map_err(db_err)?;
             Ok(())
         })
         .await;
@@ -3051,6 +3058,62 @@ impl Store {
         })
         .await;
         Self::flatten_join(result)
+    }
+
+    /// Write a Jellyfin link in one write transaction ([`LinkCommit`]): its removals as
+    /// [`Store::apply_list_changes`] applies them (each `RemoveFinished` only while the entry is the
+    /// one it was decided on, with its left record and the leaving rule), its watch updates as
+    /// [`Store::merge_watch`] applies them, and the linked user record. It writes only while the
+    /// stored user record is still `commit.expected`, and returns `Ok(None)` with nothing written
+    /// otherwise. On `Err` nothing is written. Returns how many entries came off, and how many of
+    /// their titles then have a leaving row and an owned record: those in the library that started
+    /// leaving.
+    pub async fn commit_link(&self, commit: LinkCommit) -> Result<Option<LinkCommitted>, AppError> {
+        let user_bytes = serde_json::to_vec(&commit.user).map_err(json_err)?;
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+            let txn = db.begin_write().map_err(db_err)?;
+            let id = commit.user.id.as_str();
+            let stored = txn
+                .open_table(USERS_TABLE)
+                .map_err(db_err)?
+                .get(id)
+                .map_err(db_err)?
+                .and_then(|v| serde_json::from_slice::<UserRecord>(v.value()).ok());
+            if stored.as_ref() != Some(&commit.expected) {
+                // Dropping the transaction aborts it: nothing is written.
+                return Ok(None);
+            }
+            let taken_off = apply_list_changes_in(&txn, commit.removals, commit.now)?;
+            let leaving = {
+                let owned =
+                    owned_title_keys(&txn.open_table(OWNED_TABLE).map_err(db_err)?, "commit_link")
+                        .map_err(db_err)?;
+                let leaving_rows = txn.open_table(LEAVING_TABLE).map_err(db_err)?;
+                let mut leaving = 0;
+                for (media_type, tmdb_id) in &taken_off {
+                    let key = title_key(media_type, *tmdb_id);
+                    if owned.contains(&key)
+                        && leaving_rows.get(key.as_str()).map_err(db_err)?.is_some()
+                    {
+                        leaving += 1;
+                    }
+                }
+                leaving
+            };
+            merge_watch_in(&txn, id, commit.updates)?;
+            txn.open_table(USERS_TABLE)
+                .map_err(db_err)?
+                .insert(id, user_bytes.as_slice())
+                .map_err(db_err)?;
+            txn.commit().map_err(db_err)?;
+            Ok(Some(LinkCommitted {
+                finished: taken_off.len(),
+                leaving,
+            }))
+        })
+        .await;
+        Self::flatten_join_app(result)
     }
 
     // ── users, sessions and UI settings ───────────────────────────────────────
@@ -6410,87 +6473,6 @@ mod tests {
             assert!(st.all_left().await.is_empty(), "{label}");
             assert!(st.all_leaving().await.is_empty(), "{label}");
         }
-    }
-
-    /// u1's movie 7 entry, added at `added_at` and counting from `was`, to count from `counts_from`.
-    fn count_from(added_at: u64, was: Option<u64>, counts_from: u64) -> ListChange {
-        ListChange::CountFrom {
-            user_id: "u1".into(),
-            media_type: MediaType::Movie,
-            tmdb_id: 7,
-            added_at,
-            was,
-            counts_from,
-        }
-    }
-
-    // Task 17 notes, ruling 5, and fix round 1, finding 1
-    #[tokio::test]
-    async fn count_from_sets_counts_from_only_on_the_entry_it_was_decided_on() {
-        for (label, stored, change) in [
-            ("no time", entry_7(10, None), count_from(10, None, 300)),
-            (
-                "a time",
-                entry_7(10, Some(20)),
-                count_from(10, Some(20), 300),
-            ),
-        ] {
-            let st = Store::in_memory();
-            st.apply_list_changes(vec![ListChange::Add(stored)], 10)
-                .await
-                .unwrap();
-            st.apply_list_changes(vec![change], 300).await.unwrap();
-            assert_eq!(
-                st.all_list_entries().await,
-                vec![entry_7(10, Some(300))],
-                "{label}"
-            );
-            assert!(st.all_left().await.is_empty(), "{label}");
-            assert!(st.all_leaving().await.is_empty(), "{label}");
-        }
-
-        for (label, stored, change) in [
-            (
-                "already counts from a time",
-                entry_7(10, Some(20)),
-                count_from(10, None, 300),
-            ),
-            (
-                "counts from another time",
-                entry_7(10, Some(20)),
-                count_from(10, Some(21), 300),
-            ),
-            (
-                "counts from no time",
-                entry_7(10, None),
-                count_from(10, Some(20), 300),
-            ),
-            (
-                "added at another time",
-                entry_7(11, None),
-                count_from(10, None, 300),
-            ),
-        ] {
-            let st = Store::in_memory();
-            st.apply_list_changes(vec![ListChange::Add(stored.clone())], 10)
-                .await
-                .unwrap();
-            st.apply_list_changes(vec![change], 300).await.unwrap();
-            assert_eq!(st.all_list_entries().await, vec![stored], "{label}");
-            assert!(st.all_left().await.is_empty(), "{label}");
-            assert!(st.all_leaving().await.is_empty(), "{label}");
-        }
-
-        // With no entry it writes none, and it leaves the title's leaving time as it was.
-        let st = Store::in_memory();
-        st.set_leaving_if_unlisted(vec![(MediaType::Movie, 7)], 50)
-            .await
-            .unwrap();
-        st.apply_list_changes(vec![count_from(10, None, 300)], 300)
-            .await
-            .unwrap();
-        assert!(st.all_list_entries().await.is_empty());
-        assert_eq!(st.all_leaving().await, vec![(MediaType::Movie, 7, 50)]);
     }
 
     #[tokio::test]

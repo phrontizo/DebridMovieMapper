@@ -4,13 +4,11 @@ The record types for per-user watchlists.
 `EntryOrigin` says how an entry got onto a list: `Ui`, `StartedWatching`, `Trakt`, `Setup` or `DirectAdd`.
 `ListEntry` is one title on one user's list: the user id, the media type and TMDB id, `added_at`, the origin, `keep_forever` and an optional `counts_from` time.
 `LeftRecord` notes that a user's entry left, with the time and a `LeftReason` of `Removed` or `Finished`.
-`ListChange` is one change to the lists: `Add`, `Remove`, `SetKeep`, `RemoveFinished` or `CountFrom`.
+`ListChange` is one change to the lists: `Add`, `Remove`, `SetKeep` or `RemoveFinished`.
 `Remove` is a removal the user asks for.
 `RemoveFinished` takes an entry off because its user finished the title, and carries the `added_at` and `counts_from` of the entry the decision was made on.
+The list rules, the episode monitor and a Jellyfin link (`users::link_jellyfin_with_reading`) use it.
 The store applies it only while the stored entry still has those values and is not kept forever.
-`CountFrom` makes an entry count watching from a time, because watch state the entry was made without would otherwise count against it: the reading a Jellyfin link brings (`users::link_jellyfin_with_reading`).
-It carries the entry's `added_at` and the `counts_from` it had when the decision was made (`was`), and the store applies it only while the stored entry still has both, as it does for `RemoveFinished`.
-It changes nothing else about the entry and never touches the leaving table.
 `Store::apply_list_changes` applies a batch of them (see `store.md`).
 
 The list rules are pure functions over data.
@@ -29,7 +27,8 @@ It is true when the show has ended, TMDB lists a non-zero `episode_count`, and a
 The watchlist page judges a kept show by it, since the episode monitor counts only those plays once the mark is cleared (`ui.md`).
 `probably_finished` is the estimate for either type: `movie_finished` with no `counts_from` for a movie, `show_probably_finished` for a show.
 `counts_as_finished` decides whether an entry made or kept against a user's watch state counts from now: the title is `probably_finished`, or it is a show whose title record cannot tell (missing, or with no status or no episode count) and the user has watched one of its regular episodes.
-First-start setup, a Jellyfin link made later, a UI add and a direct add share it.
+First-start setup, a UI add and a direct add share it.
+A Jellyfin link made later does not set `counts_from`: it takes an entry whose title the history shows finished off the list (`users.md`).
 `new_entry` builds a `ListEntry` with `counts_from` set to `now` exactly when the title is already finished.
 `plan_list_changes` returns the entries to add because a user started watching a title the library holds, and the movie entries to remove because the user finished them.
 An add needs a tracked user, no entry yet, and a start that is later than the last time the title left that user's list.

@@ -99,6 +99,9 @@ pub(crate) fn user_error_message(e: &UserError) -> &'static str {
         UserError::JellyfinUnreadable => {
             "Jellyfin could not be read, so the link was not made. Try again."
         }
+        UserError::ChangedMeanwhile => {
+            "That user was changed while the link was being made, so it was not made. Try again."
+        }
         UserError::Store(text) => {
             warn!("A user change could not be saved: {text}");
             "The change could not be saved. Try again."

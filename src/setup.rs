@@ -532,7 +532,7 @@ pub async fn read_watch(
         // count as watched at the `counts_from = now` its entry gets, and the first list
         // maintenance would take the entry off as finished.
         let stamp = now.saturating_sub(1);
-        let updates = updates_for(&items, client.mount_path(), &HashMap::new(), stamp);
+        let updates = updates_for(&items, client.mount_path(), &HashMap::new(), Some(stamp));
         let titles = watch.entry(user.id.clone()).or_default();
         for u in updates {
             titles

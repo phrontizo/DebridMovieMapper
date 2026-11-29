@@ -11543,6 +11543,115 @@ mod monitor_episodes_tests {
         assert!(store.all_leaving().await.is_empty());
     }
 
+    /// `u1`'s report of `episodes` of show 7: played to the end, or in progress, or cleared (neither
+    /// played nor started, as a reading stores an episode Jellyfin reports not played), at `at`.
+    async fn report_show_7(
+        store: &Store,
+        episodes: &[(u32, u32)],
+        played: bool,
+        position_secs: u64,
+        at: Option<u64>,
+    ) {
+        let updates = episodes
+            .iter()
+            .map(|&(season, episode)| crate::watch_state::WatchUpdate {
+                media_type: MediaType::Show,
+                tmdb_id: 7,
+                item: crate::watch_state::ItemWatch {
+                    season,
+                    episode,
+                    played,
+                    position_secs,
+                    last_played_at: at,
+                },
+            })
+            .collect();
+        store.merge_watch("u1".into(), updates).await.unwrap();
+    }
+
+    /// The way a user keeps a finished show to watch it again: mark it unwatched in Jellyfin.
+    /// Show 7 has ended and u1 watched both its episodes, so the monitor takes it off u1's list and
+    /// it starts leaving. u1 marks every episode unplayed and starts episode 1 again; the list
+    /// rules put the show back on u1's list as started, which cancels its removal. Once episode 1
+    /// is played to the end the monitor leaves the entry, since episode 2 is not watched; once
+    /// both are watched again it takes the entry off.
+    #[tokio::test]
+    async fn rewatching_a_finished_show_after_marking_it_unwatched_keeps_it_until_watched_again() {
+        use crate::provider::MockProvider;
+        use crate::store::Provenance;
+        let store = Store::in_memory();
+        super::test_support::finish_setup(&store).await;
+        store
+            .put_user(crate::users::UserRecord {
+                id: "u1".into(),
+                name: "u1".into(),
+                role: crate::users::Role::User,
+                password_hash: None,
+                jellyfin_user_id: Some("jf1".into()),
+                jellyfin_username: Some("u1".into()),
+                created_at: 1,
+                tracking_since: Some(1),
+            })
+            .await
+            .unwrap();
+        store
+            .put_owned(
+                "pack7".into(),
+                show_record(
+                    7,
+                    "tt0000007",
+                    Provenance { entries: vec![] },
+                    vec![(1, 1), (1, 2)],
+                ),
+            )
+            .await
+            .unwrap();
+        super::test_support::list(&store, "u1", MediaType::Show, 7, EntryOrigin::Setup, 10).await;
+        super::test_support::watched(&store, "u1", 7, &[(1, 1), (1, 2)], 100).await;
+        show_7_status(&store, Some(ShowStatus::Ended)).await;
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: vec![listed_torrent("t7", "pack7")],
+            ..Default::default()
+        });
+        let rig = MonitorRig::new(&store, provider, show_routes(7, &[1]), vec![]).await;
+
+        rig.run(&store, NOW, 60).await;
+        assert!(store.all_list_entries().await.is_empty());
+        assert_eq!(store.all_leaving().await, vec![(MediaType::Show, 7, NOW)]);
+
+        // Marked unwatched in Jellyfin, then episode 1 started again.
+        report_show_7(&store, &[(1, 1), (1, 2)], false, 0, None).await;
+        assert!(store.all_watch().await.is_empty());
+        report_show_7(&store, &[(1, 1)], false, 600, Some(NOW + 100)).await;
+        crate::watchlist::maintain_lists(&store, NOW + 200)
+            .await
+            .unwrap();
+        let entries = store.all_list_entries().await;
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| (e.user_id.as_str(), e.origin))
+                .collect::<Vec<_>>(),
+            vec![("u1", EntryOrigin::StartedWatching)]
+        );
+        assert!(store.all_leaving().await.is_empty());
+
+        // Episode 1 watched to the end: episode 2 is not, so the entry stays.
+        report_show_7(&store, &[(1, 1)], true, 0, Some(NOW + 300)).await;
+        rig.run(&store, NOW + 400, 60).await;
+        assert_eq!(store.all_list_entries().await, entries);
+        assert!(store.all_leaving().await.is_empty());
+
+        // Both watched again: the entry comes off as finished.
+        report_show_7(&store, &[(1, 2)], true, 0, Some(NOW + 500)).await;
+        rig.run(&store, NOW + 600, 60).await;
+        assert!(store.all_list_entries().await.is_empty());
+        assert_eq!(
+            store.all_leaving().await,
+            vec![(MediaType::Show, 7, NOW + 600)]
+        );
+    }
+
     /// One monitor run at `now` with a budget of 60, searching through `scraper`.
     async fn monitor_with(
         store: &Store,

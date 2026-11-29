@@ -246,9 +246,9 @@ async fn apply(ctx: &Ctx, change: ListChange) -> Result<(), Refused> {
 /// holds the user-changes lock. Under that lock it reads the user's watch state and writes the
 /// entry, which counts watching from now when the title `counts_as_finished`; a Jellyfin link's
 /// reading cannot fall between the two. When that watch state cannot be read the add is refused
-/// ([`Refused::Unreadable`]) and writes nothing. A title already on the list changes nothing. A new entry
-/// clears the title's fetch misses and wakes the reconcile job and the episode monitor, so the
-/// fetch starts at once.
+/// ([`Refused::Unreadable`]) and writes nothing. A title already on the list changes nothing. A
+/// new entry clears the title's fetch misses and wakes the reconcile job and the episode monitor,
+/// so the fetch starts at once.
 async fn add(
     ctx: &Ctx,
     user: &UserRecord,

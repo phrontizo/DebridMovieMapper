@@ -112,7 +112,7 @@ The library form is the only one read up to `MAX_SETUP_FORM_BYTES`; the others k
 Every user id, Trakt name and title a form names is checked against the draft, the stored Trakt names and the library, and an unknown one is dropped.
 
 Each users form checks its user with `users::validate_new` against the users already in the draft, and shows the form again with the name typed, never the password, and the reason.
-A `UserError` reads as one of the sentences of `pages::user_error_message`, which the users page shares: "A name needs 1 to 40 characters.", "That name is already in use.", "A password needs at least 8 characters.", "A user needs a password or a Jellyfin account.", "That Jellyfin account is linked to another user.", "The last admin cannot be removed or demoted.", "At least one admin must keep a password of their own.", "That user no longer exists.", "Jellyfin could not be read, so the link was not made. Try again." for a link on the users page, or "The change could not be saved. Try again." for a store failure, whose own text is logged at warn and never shown.
+A `UserError` reads as one of the sentences of `pages::user_error_message`, which the users page shares: "A name needs 1 to 40 characters.", "That name is already in use.", "A password needs at least 8 characters.", "A user needs a password or a Jellyfin account.", "That Jellyfin account is linked to another user.", "The last admin cannot be removed or demoted.", "At least one admin must keep a password of their own.", "That user no longer exists.", "Jellyfin could not be read, so the link was not made. Try again." for a link on the users page, "That user was changed while the link was being made, so it was not made. Try again.", or "The change could not be saved. Try again." for a store failure, whose own text is logged at warn and never shown.
 The pages call what a user is linked to "a Jellyfin account".
 A password is hashed before the draft is written, with `auth::hash_password_limited`, which shares sign-in's limit of four hashes or checks at a time.
 A Jellyfin link is chosen from the users `JellyfinClient::users` lists, and no Jellyfin password is asked for.
@@ -160,7 +160,7 @@ The `{id}` in a path is a user id, 16 lowercase hex characters, and any other id
 | `POST /ui/users/{id}/remove` | Removes the user (`users::remove_user`). |
 | `POST /ui/users/{id}/password` | Sets a password, or clears it when the form sends `clear` (`users::set_password`). |
 | `POST /ui/users/{id}/role` | Makes the user an admin or a user (`users::set_role`); a `role` other than `admin` or `user` answers 400. |
-| `POST /ui/users/{id}/link` | Links the user to a Jellyfin account (`users::link_jellyfin_with_reading`), or unlinks them on an empty choice (`users::link_jellyfin`). The account the user already has changes nothing. |
+| `POST /ui/users/{id}/link` | Links the user to a Jellyfin account (`users::link_jellyfin_with_reading`), or unlinks them on an empty choice (`users::link_jellyfin`). The account the user already has takes no reading, and only refreshes the stored Jellyfin name (`users::refresh_jellyfin_name`). |
 | `POST /ui/users/direct-add` | Stores who receives titles added to the library directly. |
 
 The page changes a user only through those `users::` functions and never writes a user record itself.
@@ -175,9 +175,14 @@ The link forms offer the accounts `JellyfinClient::users` returns, read for the 
 When that list cannot be read, the page says so and offers no link form.
 A link to an account the list no longer has stays chosen in its form, so sending the form unchanged does not unlink.
 
-A link goes through `users::link_jellyfin_with_reading` (`users.md`), which takes the account's reading as part of the link and starts tracking at the link, so the user's history from before it neither takes a title off their list nor puts one on it.
-Sending the form with the account the user already has, or with no account for a user who has none, changes nothing and redirects to `/ui/users`, so a second press of "Link" does not move any entry's `counts_from`.
-Its redirect carries `linked=<id>&finished=<n>`, and the page then says how many titles on that user's list they have already finished, and that those stay until they remove them or watch them again.
+A link goes through `users::link_jellyfin_with_reading` (`users.md`), which takes the account's reading as part of the link and starts tracking at the link.
+The reading is the truth: an entry with no `counts_from`, not kept forever, whose title the history shows finished comes off the user's list at the link, and nothing in the history puts a title on it.
+A user changed by another request while the link read Jellyfin is refused with "That user was changed while the link was being made, so it was not made. Try again." and status 400.
+Sending the form with no account for a user who has none changes nothing and redirects to `/ui/users`.
+Sending it with the account the user already has takes no reading, ends no session and redirects to `/ui/users`, so a second press of "Link" takes nothing off.
+When the name the list read for the request gives that account differs from the stored one, the stored name follows it (`users::refresh_jellyfin_name`); a name another user has is refused with the rule's sentence, and an unreadable list changes nothing.
+A link's redirect carries `linked=<id>&finished=<n>&leaving=<m>`, and the page then says "{Name} is linked to Jellyfin.", followed, when `n` is not 0, by how many titles on their list were already finished and have come off it, and by how many of those are on no other list and leave the library on the date the removal delay gives from the page's time (`link_notice`).
+With one title the sentences read "1 title on their list was already finished and has come off it. It is on no other list and leaves the library on 3 Dec."; with several, "3 titles on their list were already finished and have come off it. 2 of them are on no other list and leave the library on 3 Dec." ("1 of them is ... and leaves" for one), and the last sentence is left out when none leaves.
 A user added with a link has their watch state read once, with `jellyfin_sync::sync_user`, straight after `users::add_user`; a new user has no entries to protect.
 When that read fails, the user stays, the redirect carries `unread=<id>`, and the page says their watch state is read at the next sync.
 Either notice shows only for a user who exists and has a Jellyfin link, so a URL made by hand cannot report a link that is not there.
