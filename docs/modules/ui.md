@@ -283,7 +283,9 @@ The page shows the signed-in user's entries in the shared title list, in the lib
 Each card adds the user's progress (`progress_text`) and how the entry got there (`origin_text`).
 Progress is "Watched", "Partway through" or "Not started" for a movie.
 For a show it is "12 of 32 watched" when the title record has an episode count, "12 watched" when it has none, and "Not started" when no regular episode is watched; specials are not counted.
-How the entry got there is "Added by you, 2 Nov", "Added when you started watching, 26 Nov", "Imported from Trakt", "Added at setup" or "Added to the library directly, 27 Nov".
+How the entry got there is "Added in the UI, 2 Nov", "Added when you started watching, 26 Nov", "Imported from Trakt", "Added at setup" or "Added to the library directly, 27 Nov".
+"Added in the UI" names nobody, because an admin can add an entry to another user's list and the entry does not record who added it.
+`origin_text` takes whose entry it is (`Whose`): for another user's entry, a title's page says "Added when they started watching, 26 Nov", and every other sentence is the same.
 A kept entry whose user has finished the title adds "Finished. It stays because it is kept forever."
 The sentence shows exactly when clearing the mark would let the next list maintenance or episode monitor run take the entry off, so both judgments count only the plays at or after the entry's `counts_from`.
 A movie is judged with `movie_finished`, and a show with `watchlist::show_probably_finished_from`: the show has ended, its record has an episode count, and at least that many regular episodes are watched since `counts_from`.
@@ -314,11 +316,14 @@ The page answers 404 when `titles::ensure_title` returns nothing and the library
 A title the library holds or a list names is shown without a title record, named as the library page names it.
 When the lists cannot be read, the page answers 503 with "The library could not be read. Try again."
 It shows the poster, the name and year, whether the title is a movie or a show, the card's reason as its status, and the overview.
+For a show whose title record has a status, the status TMDB gives stands beside the year: "Ended" (TMDB's ended or cancelled), "Still running" (returning, or in production) or "Status unknown" (planned, a pilot, or a status the service does not read).
+A movie, and a show with no status in its record, show nothing there.
 A viewer who does not list the title gets "Add to my list".
 
 "Why it is here" has one line per user who lists the title, the viewer first as "You" and then the others by name.
-A line reads "Jo: on their list since 21 Nov. Added at setup. 3 of 10 watched.", from `origin_text` and `progress_text`.
-Then comes one line per user whose entry left in the last seven days, newest first: "Alex finished it on 20 Nov, so it left their list." or "Kim removed it on 20 Nov.", with "You" for the viewer.
+The viewer's line reads "You: on your list since 21 Nov. Added in the UI, 21 Nov. Watched.", and another user's "Jo: on their list since 21 Nov. Added when they started watching, 21 Nov. 3 of 10 watched.", from `origin_text` and `progress_text`.
+Then comes one line per user whose entry left in the last seven days, newest first.
+The viewer's reads "You finished it on 20 Nov, so it left your list." or "You removed it on 20 Nov.", and another user's "Alex finished it on 20 Nov, so it left their list." or "Kim removed it on 20 Nov."
 When nobody lists the title, a last line says where it stands in the words of the watchlist page (`watchlist::fate_of`), such as "It is on no list and leaves on 3 Dec."
 A title the library neither holds nor lists, with no such left line, reads "It is on no list."
 A lister's line carries "Keep forever" or "Stop keeping" and "Remove" when the viewer is that lister or an admin.
@@ -340,6 +345,7 @@ The fragment is one `<p class="availability">` holding one sentence of plain tex
 A failed fetch, or a redirect such as the one to sign-in after the session has ended, leaves the box as it was.
 Without the script, the box has a link to `?check=1`, and the page then checks while it renders.
 The sentences are "Available now, up to 4K Remux" (the quality label of the best candidate), prefixed "First episode: " for a show, "Nothing available yet", "This title cannot be fetched because it has no IMDB id", and "Could not check just now".
+When the best candidate's label is "Unknown quality", the first sentence is "Available now" alone, still with "First episode: " for a show.
 
 `title::availability` asks what the fetch engine would try first.
 It builds the request with `tasks::build_acquire_request`, passing the title record's IMDB id as the hint and season 1 episode 1 for a show, and calls `AcquisitionEngine::rank_candidates`.

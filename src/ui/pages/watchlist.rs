@@ -410,7 +410,7 @@ async fn my_cards(ctx: &Ctx, library: &Library) -> Vec<Card> {
         };
         card.notes
             .push(progress_text(media_type, watch.as_ref(), record.as_ref()));
-        card.notes.push(origin_text(entry));
+        card.notes.push(origin_text(entry, Whose::Yours));
         if entry.keep_forever && finished(entry, watch.as_ref(), record.as_ref()) {
             card.notes.push(KEPT_FINISHED.to_string());
         }
@@ -524,12 +524,26 @@ pub(crate) fn fate_of(card: Option<&Card>) -> (String, bool) {
     }
 }
 
-/// How an entry got onto its user's list, as the watchlist page says it.
-pub(crate) fn origin_text(entry: &ListEntry) -> String {
+/// Whose entry a sentence speaks of, from where the reader stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Whose {
+    /// The reader's own entry.
+    Yours,
+    /// Another user's.
+    Theirs,
+}
+
+/// How an entry got onto its user's list. An entry added in the UI may have been added by an
+/// admin for its user, so that sentence names no one.
+pub(crate) fn origin_text(entry: &ListEntry, whose: Whose) -> String {
     let day = short_date(entry.added_at);
+    let who = match whose {
+        Whose::Yours => "you",
+        Whose::Theirs => "they",
+    };
     match entry.origin {
-        EntryOrigin::Ui => format!("Added by you, {day}"),
-        EntryOrigin::StartedWatching => format!("Added when you started watching, {day}"),
+        EntryOrigin::Ui => format!("Added in the UI, {day}"),
+        EntryOrigin::StartedWatching => format!("Added when {who} started watching, {day}"),
         EntryOrigin::Trakt => "Imported from Trakt".to_string(),
         EntryOrigin::Setup => "Added at setup".to_string(),
         EntryOrigin::DirectAdd => format!("Added to the library directly, {day}"),
@@ -1422,7 +1436,10 @@ mod tests {
         let day = short_date(10);
         let alpha = card_of(&body, "Alpha");
         assert!(alpha.contains(">Watched<"), "{alpha}");
-        assert!(alpha.contains(&format!("Added by you, {day}")), "{alpha}");
+        assert!(
+            alpha.contains(&format!("Added in the UI, {day}")),
+            "{alpha}"
+        );
         assert!(alpha.contains(">Keep forever</button>"), "{alpha}");
         assert!(alpha.contains(">Remove</button>"), "{alpha}");
         let bravo = card_of(&body, "Bravo");
@@ -1719,14 +1736,15 @@ mod tests {
     #[test]
     fn origin_and_progress_texts() {
         assert_eq!(
-            origin_text(&entry(EntryOrigin::Trakt, NOV_2)),
+            origin_text(&entry(EntryOrigin::Trakt, NOV_2), Whose::Yours),
             "Imported from Trakt"
         );
         assert_eq!(
-            origin_text(&entry(EntryOrigin::Setup, NOV_2)),
+            origin_text(&entry(EntryOrigin::Setup, NOV_2), Whose::Yours),
             "Added at setup"
         );
-        assert!(origin_text(&entry(EntryOrigin::Ui, NOV_2)).starts_with("Added by you, "));
+        assert!(origin_text(&entry(EntryOrigin::Ui, NOV_2), Whose::Yours)
+            .starts_with("Added in the UI, "));
         assert_eq!(progress_text(MediaType::Movie, None, None), "Not started");
         assert_eq!(
             progress_text(
@@ -1740,20 +1758,40 @@ mod tests {
             progress_text(MediaType::Show, Some(&watch_of(&[(1, 1)])), None),
             "1 watched"
         );
-        // Every origin, dated with the day it was added where the sentence has a date.
+        // Every origin, dated with the day it was added where the sentence has a date, for the
+        // reader's own entry and for another user's.
         let day = crate::ui::model::short_date(NOV_2);
-        assert_eq!(
-            origin_text(&entry(EntryOrigin::Ui, NOV_2)),
-            format!("Added by you, {day}")
-        );
-        assert_eq!(
-            origin_text(&entry(EntryOrigin::StartedWatching, NOV_2)),
-            format!("Added when you started watching, {day}")
-        );
-        assert_eq!(
-            origin_text(&entry(EntryOrigin::DirectAdd, NOV_2)),
-            format!("Added to the library directly, {day}")
-        );
+        for (origin, yours, theirs) in [
+            (
+                EntryOrigin::Ui,
+                format!("Added in the UI, {day}"),
+                format!("Added in the UI, {day}"),
+            ),
+            (
+                EntryOrigin::StartedWatching,
+                format!("Added when you started watching, {day}"),
+                format!("Added when they started watching, {day}"),
+            ),
+            (
+                EntryOrigin::Trakt,
+                "Imported from Trakt".to_string(),
+                "Imported from Trakt".to_string(),
+            ),
+            (
+                EntryOrigin::Setup,
+                "Added at setup".to_string(),
+                "Added at setup".to_string(),
+            ),
+            (
+                EntryOrigin::DirectAdd,
+                format!("Added to the library directly, {day}"),
+                format!("Added to the library directly, {day}"),
+            ),
+        ] {
+            let e = entry(origin, NOV_2);
+            assert_eq!(origin_text(&e, Whose::Yours), yours, "{origin:?}");
+            assert_eq!(origin_text(&e, Whose::Theirs), theirs, "{origin:?}");
+        }
         // A movie watched to the end, or partway through.
         assert_eq!(
             progress_text(MediaType::Movie, Some(&watch_of(&[(0, 0)])), None),

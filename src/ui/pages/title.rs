@@ -12,10 +12,11 @@ use crate::scraper::MediaKind;
 use crate::store::{ListSnapshot, OwnedRecord, OwnedStatus};
 use crate::tasks::{build_acquire_request, group_owned, group_owned_by_tmdb, RecordCoverage};
 use crate::titles::{ensure_title, TitleRecord};
+use crate::tmdb_client::ShowStatus;
 use crate::ui::html::{layout, list_form, title_path, Nav};
 use crate::ui::http::{media_code, page, safe_back, Form};
 use crate::ui::model::{is_poster_file, load_library, reason_text, short_date, Card, CardStatus};
-use crate::ui::pages::watchlist::{fate_of, origin_text, progress_text};
+use crate::ui::pages::watchlist::{fate_of, origin_text, progress_text, Whose};
 use crate::ui::Ctx;
 use crate::users::{Role, UserRecord};
 use crate::vfs::MediaType;
@@ -63,7 +64,7 @@ impl Availability {
 }
 
 /// The sentence the page shows for `answer`. A show is checked at its first episode, and an
-/// available one says so.
+/// available one says so. A best candidate whose quality is not known names none.
 pub(crate) fn sentence(media_type: &MediaType, answer: &Availability) -> String {
     match answer {
         Availability::Available { best } => {
@@ -71,7 +72,11 @@ pub(crate) fn sentence(media_type: &MediaType, answer: &Availability) -> String 
                 MediaType::Show => "First episode: ",
                 MediaType::Movie => "",
             };
-            format!("{first}Available now, up to {best}")
+            if *best == QualitySummary::unknown().label() {
+                format!("{first}Available now")
+            } else {
+                format!("{first}Available now, up to {best}")
+            }
         }
         Availability::Nothing => "Nothing available yet".to_string(),
         Availability::NoImdbId => {
@@ -318,7 +323,7 @@ struct WhyLine {
 
 /// The lines of the "Why it is here" box: one per user who lists the title, the viewer first as
 /// "You" and then by name, and one per user whose entry left in the last seven days, newest
-/// first.
+/// first. The viewer's own lines speak of "your list", anyone else's of "their list".
 async fn why_lines(
     ctx: &Ctx,
     lists: &ListSnapshot,
@@ -326,12 +331,20 @@ async fn why_lines(
     record: Option<&TitleRecord>,
     users: &HashMap<String, UserRecord>,
 ) -> (Vec<WhyLine>, Vec<String>) {
-    let who = |user: &UserRecord| {
+    let whose = |user: &UserRecord| {
         if user.id == ctx.user.id {
-            "You".to_string()
+            Whose::Yours
         } else {
-            user.name.clone()
+            Whose::Theirs
         }
+    };
+    let who = |user: &UserRecord| match whose(user) {
+        Whose::Yours => "You".to_string(),
+        Whose::Theirs => user.name.clone(),
+    };
+    let list = |user: &UserRecord| match whose(user) {
+        Whose::Yours => "your list",
+        Whose::Theirs => "their list",
     };
     let mut entries: Vec<_> = lists
         .entries
@@ -348,10 +361,11 @@ async fn why_lines(
             .get_watch(user.id.clone(), title.0.clone(), title.1)
             .await;
         let text = format!(
-            "{}: on their list since {}. {}. {}.",
+            "{}: on {} since {}. {}. {}.",
             who(user),
+            list(user),
             short_date(entry.added_at),
-            origin_text(entry),
+            origin_text(entry, whose(user)),
             progress_text(title.0.clone(), watch.as_ref(), record)
         );
         let may_change = ctx.user.role == Role::Admin || user.id == ctx.user.id;
@@ -373,14 +387,27 @@ async fn why_lines(
         .map(|(l, user)| {
             let day = short_date(l.left_at);
             match l.reason {
-                LeftReason::Finished => {
-                    format!("{} finished it on {day}, so it left their list.", who(user))
-                }
+                LeftReason::Finished => format!(
+                    "{} finished it on {day}, so it left {}.",
+                    who(user),
+                    list(user)
+                ),
                 LeftReason::Removed => format!("{} removed it on {day}.", who(user)),
             }
         })
         .collect();
     (listers, left)
+}
+
+/// A show's own status from TMDB, as the page shows it beside the year. `Other` is a show TMDB
+/// lists as planned or as a pilot, or a status the service does not read, so the page does not
+/// claim more than that it is not known.
+fn show_status_text(status: ShowStatus) -> &'static str {
+    match status {
+        ShowStatus::Ended => "Ended",
+        ShowStatus::Returning => "Still running",
+        ShowStatus::Other => "Status unknown",
+    }
 }
 
 /// What a show copy holds: "13 episodes, seasons 1 to 2", "1 episode, season 3", or, for a copy
@@ -545,6 +572,10 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
         MediaType::Movie => "Movie",
         MediaType::Show => "Show",
     };
+    let show_status = match title.0 {
+        MediaType::Show => record.as_ref().and_then(|r| r.status).map(show_status_text),
+        MediaType::Movie => None,
+    };
     let back = safe_back(Some(path.as_str()), "/ui/library");
 
     page(
@@ -569,6 +600,9 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
                             (name)
                             @if let Some(year) = &year {
                                 " " span.year { "(" (year) ")" }
+                            }
+                            @if let Some(text) = show_status {
+                                " " span.show-status { (text) }
                             }
                         }
                         p.kind { (kind) }
@@ -853,6 +887,8 @@ mod tests {
         let scraper = Arc::new(HeldScraper::new());
         let r = rig(scraper.clone()).await;
         known(&r.store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
+        // Show 2 would reach the scraper: its record holds an IMDB id and TMDB knows its details.
+        known(&r.store, MediaType::Show, 2, "Bravo", Some("tt0000002")).await;
         let wait = Duration::from_millis(200);
         let checks = Arc::new(AvailabilityChecks::new(wait));
         let first = tokio::spawn({
@@ -864,11 +900,17 @@ mod tests {
             .expect("the first check scrapes");
 
         let asked_at = Instant::now();
-        let second = availability(&r.app, &checks, MediaType::Movie, 5).await;
+        // A check that scraped after the wait would block on the held scraper.
+        let second = tokio::time::timeout(
+            Duration::from_secs(5),
+            availability(&r.app, &checks, MediaType::Show, 2),
+        )
+        .await
+        .expect("the check that waited answers without scraping");
         assert!(asked_at.elapsed() >= wait, "{:?}", asked_at.elapsed());
         assert_eq!(second, Some(Availability::Unknown));
         assert_eq!(
-            sentence(&MediaType::Movie, &Availability::Unknown),
+            sentence(&MediaType::Show, &Availability::Unknown),
             "Could not check just now"
         );
         assert_eq!(scraper.calls(), 1, "the check that waited scraped nothing");
@@ -1100,7 +1142,7 @@ mod tests {
         assert_eq!(
             why_lines(&body),
             vec![
-                format!("You: on their list since {d10}. Added by you, {d10}. Watched."),
+                format!("You: on your list since {d10}. Added in the UI, {d10}. Watched."),
                 format!("Jo: on their list since {d10}. Added at setup. Not started."),
                 format!(
                     "Alex finished it on {}, so it left their list.",
@@ -1684,5 +1726,191 @@ mod tests {
             body.contains("&lt;i&gt;Jo&lt;/i&gt;: on their list since"),
             "{body}"
         );
+    }
+
+    // ── fix round 1 ──────────────────────────────────────────────────────────
+
+    /// `user`'s entry for movie `id`, added at 10, leaves at `at`, finished or removed.
+    async fn left_at(store: &Store, user: &UserRecord, id: u64, reason: LeftReason, at: u64) {
+        let change = match reason {
+            LeftReason::Finished => ListChange::RemoveFinished {
+                user_id: user.id.clone(),
+                media_type: MediaType::Movie,
+                tmdb_id: id,
+                added_at: 10,
+                counts_from: None,
+            },
+            LeftReason::Removed => ListChange::Remove {
+                user_id: user.id.clone(),
+                media_type: MediaType::Movie,
+                tmdb_id: id,
+                reason: LeftReason::Removed,
+            },
+        };
+        store.apply_list_changes(vec![change], at).await.unwrap();
+    }
+
+    // Fix round 1, finding 2
+    #[tokio::test]
+    async fn who_added_a_title_and_whose_entry_left_is_said_in_the_readers_terms() {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        let store = &r.store;
+        let jo = person(store, "Jo", Role::User).await;
+        let kim = person(store, "Kim", Role::User).await;
+        let d = short_date(10);
+        let origins = [
+            (
+                1,
+                EntryOrigin::Ui,
+                format!("Added in the UI, {d}"),
+                format!("Added in the UI, {d}"),
+            ),
+            (
+                2,
+                EntryOrigin::StartedWatching,
+                format!("Added when you started watching, {d}"),
+                format!("Added when they started watching, {d}"),
+            ),
+            (
+                3,
+                EntryOrigin::Trakt,
+                "Imported from Trakt".to_string(),
+                "Imported from Trakt".to_string(),
+            ),
+            (
+                4,
+                EntryOrigin::Setup,
+                "Added at setup".to_string(),
+                "Added at setup".to_string(),
+            ),
+            (
+                5,
+                EntryOrigin::DirectAdd,
+                format!("Added to the library directly, {d}"),
+                format!("Added to the library directly, {d}"),
+            ),
+        ];
+        for (id, origin, yours, theirs) in origins {
+            known(store, MediaType::Movie, id, "Title", Some("tt0000001")).await;
+            listed(store, &r.sam, (MediaType::Movie, id), origin, 10).await;
+            listed(store, &jo, (MediaType::Movie, id), origin, 10).await;
+            let (_, body) = r.page(&format!("/ui/title/m/{id}")).await;
+            assert_eq!(
+                why_lines(&body),
+                vec![
+                    format!("You: on your list since {d}. {yours}. Not started."),
+                    format!("Jo: on their list since {d}. {theirs}. Not started."),
+                ],
+                "{origin:?}"
+            );
+        }
+
+        // The viewer's entry that left, and another user's. Kim still lists both titles.
+        let now = crate::now_unix_secs();
+        let (yesterday, before) = (short_date(now - DAY), short_date(now - 2 * DAY));
+        for (id, sams, jos) in [
+            (6, LeftReason::Finished, LeftReason::Removed),
+            (7, LeftReason::Removed, LeftReason::Finished),
+        ] {
+            known(store, MediaType::Movie, id, "Title", Some("tt0000001")).await;
+            for user in [&r.sam, &jo, &kim] {
+                listed(store, user, (MediaType::Movie, id), EntryOrigin::Ui, 10).await;
+            }
+            left_at(store, &r.sam, id, sams, now - DAY).await;
+            left_at(store, &jo, id, jos, now - 2 * DAY).await;
+        }
+        let kims = format!("Kim: on their list since {d}. Added in the UI, {d}. Not started.");
+        let (_, body) = r.page("/ui/title/m/6").await;
+        assert_eq!(
+            why_lines(&body),
+            vec![
+                kims.clone(),
+                format!("You finished it on {yesterday}, so it left your list."),
+                format!("Jo removed it on {before}."),
+            ]
+        );
+        let (_, body) = r.page("/ui/title/m/7").await;
+        assert_eq!(
+            why_lines(&body),
+            vec![
+                kims,
+                format!("You removed it on {yesterday}."),
+                format!("Jo finished it on {before}, so it left their list."),
+            ]
+        );
+    }
+
+    // Fix round 1, finding 3
+    #[tokio::test]
+    async fn a_show_says_beside_its_year_whether_it_has_ended() {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        let record = |status: Option<ShowStatus>| TitleRecord {
+            title: "Bravo".into(),
+            year: Some("2011".into()),
+            status,
+            overview: String::new(),
+            poster_path: None,
+            imdb_id: Some("tt0000002".into()),
+            episode_count: Some(10),
+            fetched_at: crate::now_unix_secs(),
+        };
+        let year = r#"<span class="year">(2011)</span>"#;
+        for (id, status, says) in [
+            (2, Some(ShowStatus::Ended), Some("Ended")),
+            (4, Some(ShowStatus::Returning), Some("Still running")),
+            (6, Some(ShowStatus::Other), Some("Status unknown")),
+            (8, None, None),
+        ] {
+            r.store
+                .put_title(MediaType::Show, id, record(status))
+                .await
+                .unwrap();
+            let (status_code, body) = r.page(&format!("/ui/title/s/{id}")).await;
+            assert_eq!(status_code, StatusCode::OK);
+            match says {
+                Some(text) => assert!(
+                    body.contains(&format!(
+                        r#"{year} <span class="show-status">{text}</span>"#
+                    )),
+                    "{text}: {body}"
+                ),
+                None => assert!(!body.contains("show-status"), "{body}"),
+            }
+        }
+        // A movie shows none, whatever its record holds.
+        r.store
+            .put_title(MediaType::Movie, 2, record(Some(ShowStatus::Ended)))
+            .await
+            .unwrap();
+        let (_, body) = r.page("/ui/title/m/2").await;
+        assert!(body.contains(year), "{body}");
+        assert!(!body.contains("show-status"), "{body}");
+    }
+
+    // Fix round 1, finding 4
+    #[tokio::test]
+    async fn an_available_title_of_unknown_quality_says_available_now_alone() {
+        let unknown = Availability::Available {
+            best: QualitySummary::unknown().label(),
+        };
+        assert_eq!(sentence(&MediaType::Movie, &unknown), "Available now");
+        assert_eq!(
+            sentence(&MediaType::Show, &unknown),
+            "First episode: Available now"
+        );
+        // A candidate whose name gives neither a resolution nor a source.
+        let untagged = RawCandidate {
+            name: "Torrentio".into(),
+            description: "Alpha\nRD+".into(),
+            info_hash: "a0".into(),
+            file_idx: Some(0),
+            file_name: Some("Alpha.mkv".into()),
+        };
+        let case = Case {
+            scraper: scraping(vec![untagged]),
+            title: (MediaType::Movie, 1),
+            imdb: Some("tt0000001"),
+        };
+        assert_eq!(text_for(case).await, "Available now");
     }
 }

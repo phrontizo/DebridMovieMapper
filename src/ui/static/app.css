@@ -708,6 +708,7 @@ form.row input[type="password"] {
 }
 
 .title-page .year,
+.title-page .show-status,
 .title-page .kind {
   color: var(--text-dim);
   font-weight: 400;
