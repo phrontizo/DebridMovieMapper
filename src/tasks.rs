@@ -2112,9 +2112,17 @@ pub(crate) struct RecordCoverage {
 pub(crate) async fn group_owned_by_tmdb(
     store: &Store,
 ) -> std::collections::BTreeMap<(MediaType, u64), OwnedGroup> {
+    group_owned(&store.all_owned().await)
+}
+
+/// [`group_owned_by_tmdb`] over owned records already read, as `(hash, record)`. First-start
+/// setup groups the records of its one read (`Store::setup_snapshot`) with it.
+pub(crate) fn group_owned(
+    records: &[(String, OwnedRecord)],
+) -> std::collections::BTreeMap<(MediaType, u64), OwnedGroup> {
     use std::collections::BTreeMap;
     let mut owned_by: BTreeMap<(MediaType, u64), OwnedGroup> = BTreeMap::new();
-    for (hash, rec) in store.all_owned().await {
+    for (hash, rec) in records {
         // Key by (media_type, tmdb_id): a movie and a show with the same numeric id are distinct
         // titles and must not be grouped together.
         let mt = media_type_of(rec.request.kind);

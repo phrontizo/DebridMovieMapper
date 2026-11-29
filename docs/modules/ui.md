@@ -84,7 +84,10 @@ A UI service started again over the same store shows the step the draft is on.
 
 `GET /ui/setup` shows the step the draft is on, and a GET of any other setup path redirects to it.
 The steps are the admin, the other users, the stored Trakt lists, the titles already in the library, and the confirmation.
-The Trakt step is shown only when `Store::trakt_usernames` is not empty.
+The Trakt step is shown only when Trakt names are stored.
+Every setup request reads what setup plans from first (`Store::setup_snapshot`, see `store.md`): the steps, the Trakt names and the Trakt rows come from it, and the library step and the confirmation plan from it again.
+When that read fails, every setup page answers 503 with "The library could not be read, and nothing has been changed." and a link to try again, and no POST writes anything.
+That covers the Trakt, library and confirm steps the read matters most to, and the admin and users steps too, since which step follows depends on the Trakt names.
 Each POST but the confirmation redirects to `/ui/setup` when it is done, and a POST for a step the draft has not reached redirects there without changing anything.
 
 | Route | What it does |
@@ -99,7 +102,7 @@ Each POST but the confirmation redirects to `/ui/setup` when it is done, and a P
 | `POST /ui/setup/back` | Goes one step back, past an absent Trakt step, and stops at the admin step. |
 
 The library form is the only one read up to `MAX_SETUP_FORM_BYTES`; the others keep `MAX_FORM_BYTES`.
-Every user id, Trakt name and title a form names is checked against the draft, `trakt_usernames` and the library, and an unknown one is dropped.
+Every user id, Trakt name and title a form names is checked against the draft, the stored Trakt names and the library, and an unknown one is dropped.
 
 Each users form checks its user with `users::validate_new` against the users already in the draft, and shows the form again with the name typed, never the password, and the reason.
 A password is hashed before the draft is written, with `auth::hash_password_limited`, which shares sign-in's limit of four hashes or checks at a time.

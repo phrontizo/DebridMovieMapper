@@ -615,6 +615,49 @@ impl std::fmt::Debug for SetupCommit {
     }
 }
 
+/// What first-start setup plans from, read in one read transaction ([`Store::setup_snapshot`]).
+#[derive(Debug, Clone, Default)]
+pub struct SetupSnapshot {
+    /// Every owned record with its key, as `all_owned` returns them.
+    pub owned: Vec<(String, OwnedRecord)>,
+    /// Every title record, as `all_titles` returns them.
+    pub titles: Vec<(crate::vfs::MediaType, u64, TitleRecord)>,
+    /// Every stored Trakt row, as `all_wanted` returns them.
+    pub wanted: Vec<WantedRecord>,
+    /// `(slug, user name)` of every stored Trakt name, sorted by slug, as `trakt_usernames`
+    /// returns them. Never a token.
+    pub trakt_names: Vec<(String, String)>,
+}
+
+/// One of the tables [`Store::setup_snapshot`] reads, for its tests.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SetupTable {
+    Owned,
+    Titles,
+    Wanted,
+    TraktTokens,
+}
+
+#[cfg(test)]
+impl SetupTable {
+    pub(crate) const ALL: [SetupTable; 4] = [
+        SetupTable::Owned,
+        SetupTable::Titles,
+        SetupTable::Wanted,
+        SetupTable::TraktTokens,
+    ];
+
+    fn definition(self) -> BytesTable {
+        match self {
+            SetupTable::Owned => OWNED_TABLE,
+            SetupTable::Titles => TITLES_TABLE,
+            SetupTable::Wanted => WANTED_TABLE,
+            SetupTable::TraktTokens => TRAKT_TOKENS_TABLE,
+        }
+    }
+}
+
 /// Why opening the on-disk database failed, split by recovery strategy.
 enum OpenFailure {
     /// The file is genuinely damaged/unreadable (bad magic, truncated, redb repair aborted) — safe
@@ -2978,6 +3021,96 @@ impl Store {
         })
         .await;
         Self::flatten_join_app(result)
+    }
+
+    /// What first-start setup plans from: the owned records, the title records, the stored Trakt
+    /// rows and the stored Trakt names, in one read transaction, so they are one view.
+    ///
+    /// A transaction, table or row read that fails fails the whole call: setup must not plan from
+    /// part of a table, since a title missing from it would look unowned, unfinished or never on a
+    /// Trakt list. A row that is read but does not decode is skipped and logged by its key only, so
+    /// one bad row cannot make setup impossible to finish.
+    pub async fn setup_snapshot(&self) -> Result<SetupSnapshot, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || Self::setup_snapshot_in(&db)).await;
+        Self::flatten_join_app(result)
+    }
+
+    /// The blocking part of [`Self::setup_snapshot`], split out so a test can run it on its own
+    /// thread and capture what it logs.
+    fn setup_snapshot_in(db: &Database) -> Result<SetupSnapshot, AppError> {
+        /// Every row of `def` that decodes as `T`, with its key.
+        fn rows<T: serde::de::DeserializeOwned>(
+            txn: &redb::ReadTransaction,
+            def: BytesTable,
+            label: &str,
+        ) -> Result<Vec<(String, T)>, AppError> {
+            let table = txn.open_table(def).map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in table.iter().map_err(db_err)? {
+                let (k, v) = row.map_err(db_err)?;
+                match serde_json::from_slice::<T>(v.value()) {
+                    Ok(rec) => out.push((k.value().to_string(), rec)),
+                    Err(_) => error!("{label} row {} does not decode (skipped)", k.value()),
+                }
+            }
+            Ok(out)
+        }
+        let txn = db.begin_read().map_err(db_err)?;
+        let owned = rows::<OwnedRecord>(&txn, OWNED_TABLE, "owned_hashes")?;
+        let titles = rows::<TitleRecord>(&txn, TITLES_TABLE, "titles")?
+            .into_iter()
+            .filter_map(|(k, rec)| match parse_title_key(&k) {
+                Some((media_type, id)) => Some((media_type, id, rec)),
+                None => {
+                    error!("titles row {k} has an unreadable key (skipped)");
+                    None
+                }
+            })
+            .collect();
+        let wanted = rows::<WantedRecord>(&txn, WANTED_TABLE, "wanted")?
+            .into_iter()
+            .map(|(_, rec)| rec)
+            .collect();
+        let mut trakt_names: Vec<(String, String)> =
+            rows::<TraktTokens>(&txn, TRAKT_TOKENS_TABLE, "trakt_tokens")?
+                .into_iter()
+                .map(|(slug, tokens)| (slug, tokens.username))
+                .collect();
+        trakt_names.sort();
+        Ok(SetupSnapshot {
+            owned,
+            titles,
+            wanted,
+            trakt_names,
+        })
+    }
+
+    /// Test helper: replace `table` with one of another value type, so no reader can open it.
+    #[cfg(test)]
+    pub(crate) fn make_setup_table_unreadable(&self, table: SetupTable) {
+        let txn = self.db.begin_write().unwrap();
+        txn.delete_table(table.definition()).unwrap();
+        let name = match table {
+            SetupTable::Owned => "owned_hashes",
+            SetupTable::Titles => "titles",
+            SetupTable::Wanted => "wanted",
+            SetupTable::TraktTokens => "trakt_tokens",
+        };
+        let other: TableDefinition<&str, u64> = TableDefinition::new(name);
+        txn.open_table(other).unwrap().insert("x", 1).unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// Test helper: write `bytes` under `key` in `table`, as they are.
+    #[cfg(test)]
+    pub(crate) fn put_raw_setup_row(&self, table: SetupTable, key: &str, bytes: &[u8]) {
+        let txn = self.db.begin_write().unwrap();
+        txn.open_table(table.definition())
+            .unwrap()
+            .insert(key, bytes)
+            .unwrap();
+        txn.commit().unwrap();
     }
 
     // ── what first-start setup reads from the retired Trakt tables ────────────
@@ -7597,6 +7730,95 @@ mod setup_commit_tests {
             None
         );
         assert_eq!(store.setup_finished_at().await, Some(7));
+    }
+
+    // Pre-review fix
+    #[tokio::test]
+    async fn the_setup_snapshot_reads_the_four_tables_and_skips_a_row_that_does_not_decode() {
+        use crate::setup::test_support::{own, tokens};
+        let store = Store::in_memory();
+        own(&store, MediaType::Movie, 1).await;
+        store
+            .put_title(
+                MediaType::Movie,
+                1,
+                TitleRecord {
+                    title: "One".into(),
+                    year: None,
+                    status: None,
+                    overview: String::new(),
+                    poster_path: None,
+                    imdb_id: None,
+                    episode_count: None,
+                    fetched_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let row = WantedRecord {
+            user: "sam-trakt".into(),
+            tmdb_id: 2,
+            media_type: MediaType::Movie,
+            sources: WantedSources {
+                watchlist: true,
+                in_progress: false,
+            },
+            watched_state: WatchedState::Movie { watched: false },
+            show_status: None,
+            imdb_id: None,
+        };
+        store.put_wanted(row.clone()).await.unwrap();
+        store
+            .put_trakt_tokens("sam-trakt".into(), tokens("sam"))
+            .await
+            .unwrap();
+        for table in SetupTable::ALL {
+            store.put_raw_setup_row(table, "bad-row", b"\"secret-text\"");
+        }
+        let mut snapshot = None;
+        let logs = crate::test_log::capture(tracing::Level::ERROR, || {
+            snapshot = Some(Store::setup_snapshot_in(&store.db));
+        });
+        let snapshot = snapshot.unwrap().unwrap();
+        assert_eq!(
+            snapshot
+                .owned
+                .iter()
+                .map(|(_, r)| r.request.tmdb_id)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(
+            snapshot
+                .titles
+                .iter()
+                .map(|(m, id, r)| (m.clone(), *id, r.title.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(MediaType::Movie, 1, "One")]
+        );
+        assert_eq!(snapshot.wanted, vec![row]);
+        assert_eq!(
+            snapshot.trakt_names,
+            vec![("sam-trakt".to_string(), "sam".to_string())]
+        );
+        assert_eq!(logs.matches("bad-row").count(), 4, "{logs}");
+        assert!(
+            !logs.contains("secret-text"),
+            "a row is logged by its key only: {logs}"
+        );
+        // The async reader returns the same view.
+        let again = store.setup_snapshot().await.unwrap();
+        assert_eq!((again.owned.len(), again.titles.len()), (1, 1));
+    }
+
+    // Pre-review fix
+    #[tokio::test]
+    async fn the_setup_snapshot_fails_when_any_of_its_tables_cannot_be_read() {
+        for table in SetupTable::ALL {
+            let store = Store::in_memory();
+            store.make_setup_table_unreadable(table);
+            assert!(store.setup_snapshot().await.is_err(), "{table:?}");
+        }
     }
 
     #[test]

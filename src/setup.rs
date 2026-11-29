@@ -9,7 +9,7 @@
 use crate::error::AppError;
 use crate::jellyfin_client::JellyfinClient;
 use crate::jellyfin_sync::updates_for;
-use crate::store::{title_key, SetupCommit, Store, WantedRecord, WatchedState};
+use crate::store::{title_key, SetupCommit, SetupSnapshot, Store, WantedRecord, WatchedState};
 use crate::titles::TitleRecord;
 use crate::users::{Role, UserRecord};
 use crate::vfs::MediaType;
@@ -242,30 +242,31 @@ pub(crate) struct Plan {
     pub watch: SetupWatch,
 }
 
-/// What the store holds that the plan reads: the library, the title records and the Trakt rows.
-pub(crate) async fn gather(store: &Store) -> SetupInputs {
-    let groups = crate::tasks::group_owned_by_tmdb(store).await;
-    let titles: HashMap<(MediaType, u64), TitleRecord> = store
-        .all_titles()
-        .await
+/// What the store holds that the plan reads: the library, the title records and the Trakt rows,
+/// from one read ([`Store::setup_snapshot`]). Fails when that read fails, so nothing is planned
+/// from a table read as empty.
+pub(crate) async fn gather(store: &Store) -> Result<SetupInputs, AppError> {
+    Ok(inputs_from(store.setup_snapshot().await?))
+}
+
+/// [`SetupInputs`] from the records of one read.
+pub(crate) fn inputs_from(snapshot: SetupSnapshot) -> SetupInputs {
+    let groups = crate::tasks::group_owned(&snapshot.owned);
+    let titles: HashMap<(MediaType, u64), TitleRecord> = snapshot
+        .titles
         .into_iter()
         .map(|(media_type, id, rec)| ((media_type, id), rec))
         .collect();
-    // The name each owned title was identified as, read only when some title has no record.
-    let unnamed = groups
-        .keys()
-        .any(|t| titles.get(t).is_none_or(|r| r.title.trim().is_empty()));
+    // The name each owned title was identified as, for a title with no title record.
     let mut identified: HashMap<(MediaType, u64), (String, Option<String>)> = HashMap::new();
-    if unnamed {
-        for (_, rec) in store.all_owned().await {
-            let meta = rec.request.metadata;
-            if meta.title.trim().is_empty() {
-                continue;
-            }
-            identified
-                .entry((meta.media_type.clone(), rec.request.tmdb_id))
-                .or_insert((meta.title, meta.year));
+    for (_, rec) in snapshot.owned {
+        let meta = rec.request.metadata;
+        if meta.title.trim().is_empty() {
+            continue;
         }
+        identified
+            .entry((meta.media_type.clone(), rec.request.tmdb_id))
+            .or_insert((meta.title, meta.year));
     }
     let library = groups
         .into_iter()
@@ -286,7 +287,7 @@ pub(crate) async fn gather(store: &Store) -> SetupInputs {
     SetupInputs {
         library,
         titles,
-        wanted: store.all_wanted().await,
+        wanted: snapshot.wanted,
     }
 }
 
@@ -538,8 +539,8 @@ pub async fn library_rows(
     store: &Store,
     draft: &SetupDraft,
     watch: &SetupWatch,
-) -> Vec<LibraryRow> {
-    let inputs = gather(store).await;
+) -> Result<Vec<LibraryRow>, AppError> {
+    let inputs = gather(store).await?;
     let planned = plan(draft, &inputs, watch, crate::now_unix_secs());
     let mut rows: Vec<LibraryRow> = planned
         .rows
@@ -578,7 +579,7 @@ pub async fn library_rows(
                 b.tmdb_id,
             ))
     });
-    rows
+    Ok(rows)
 }
 
 /// What confirming now would do, for the confirmation page.
@@ -588,14 +589,14 @@ pub async fn summarise(
     watch: &SetupWatch,
     now: u64,
     removal_delay_secs: u64,
-) -> SetupSummary {
-    let inputs = gather(store).await;
-    summary_of(
+) -> Result<SetupSummary, AppError> {
+    let inputs = gather(store).await?;
+    Ok(summary_of(
         &plan(draft, &inputs, watch, now),
         &inputs,
         now,
         removal_delay_secs,
-    )
+    ))
 }
 
 /// Count what a plan lists, leaves and fetches.
@@ -697,7 +698,7 @@ pub async fn confirm(
             "setup's first user must be an admin with a local password".into(),
         ));
     };
-    let inputs = gather(store).await;
+    let inputs = gather(store).await?;
     let plan = plan(draft, &inputs, watch, now);
     let users = draft
         .users
@@ -1538,7 +1539,9 @@ mod tests {
                 .rows
                 .insert(key(MediaType::Movie, id), row(&[], false));
         }
-        let s = summarise(&store, &draft, &watch, 1000, 604_800).await;
+        let s = summarise(&store, &draft, &watch, 1000, 604_800)
+            .await
+            .unwrap();
         assert_eq!(
             (s.on_a_list, s.leaving, s.leaving_on),
             (1, 2, 1000 + 604_800)
@@ -1583,7 +1586,9 @@ mod tests {
                 played(1, 10, Some(10)),
             ],
         );
-        let s = summarise(&store, &draft, &watch, 1000, 604_800).await;
+        let s = summarise(&store, &draft, &watch, 1000, 604_800)
+            .await
+            .unwrap();
         assert_eq!(
             (s.movies_to_fetch, s.shows_to_fetch, s.episodes_to_fetch),
             (1, 2, 10)
@@ -1622,7 +1627,7 @@ mod tests {
             (MediaType::Show, 7),
             (3..=6).map(|e| played(1, e, Some(10))).collect(),
         );
-        let s = summarise(&store, &draft, &watch, 1000, 0).await;
+        let s = summarise(&store, &draft, &watch, 1000, 0).await.unwrap();
         assert_eq!((s.shows_to_fetch, s.episodes_to_fetch), (1, 8));
     }
 
@@ -1684,6 +1689,60 @@ mod tests {
         ] {
             assert!(listed.contains(&t), "{t:?}");
         }
+    }
+
+    // Pre-review fix
+    #[tokio::test]
+    async fn a_confirmation_whose_setup_read_fails_writes_nothing() {
+        use crate::store::SetupTable;
+        for broken in SetupTable::ALL {
+            let store = Store::in_memory();
+            own(&store, MediaType::Movie, 1).await;
+            store
+                .put_trakt_tokens("sam-trakt".into(), tokens("sam"))
+                .await
+                .unwrap();
+            store
+                .put_wanted(wanted_movie("sam-trakt", 2, false, None))
+                .await
+                .unwrap();
+            let mut d = draft(vec![admin()]);
+            d.trakt_map.insert("sam-trakt".into(), Some(ADMIN.into()));
+            store
+                .set_ui_setting(SETUP_DRAFT, serde_json::to_string(&d).unwrap())
+                .await
+                .unwrap();
+            store.make_setup_table_unreadable(broken);
+            assert!(
+                confirm(&store, &d, &SetupWatch::new(), 1000).await.is_err(),
+                "{broken:?}"
+            );
+            assert!(store.all_users().await.is_empty(), "{broken:?}");
+            assert!(store.all_list_entries().await.is_empty(), "{broken:?}");
+            assert!(store.all_leaving().await.is_empty(), "{broken:?}");
+            assert_eq!(store.setup_finished_at().await, None, "{broken:?}");
+            assert!(store.ui_setting(SETUP_DRAFT).await.is_some(), "{broken:?}");
+            if !matches!(broken, SetupTable::Wanted) {
+                assert_eq!(store.all_wanted().await.len(), 1, "{broken:?}");
+            }
+            if !matches!(broken, SetupTable::TraktTokens) {
+                assert_eq!(store.trakt_usernames().await.len(), 1, "{broken:?}");
+            }
+        }
+    }
+
+    // Pre-review fix
+    #[tokio::test]
+    async fn the_table_and_the_summary_fail_when_the_setup_read_fails() {
+        // Read as empty, the title records would make every finished show look unfinished.
+        let store = Store::in_memory();
+        own(&store, MediaType::Show, 1).await;
+        store.make_setup_table_unreadable(crate::store::SetupTable::Titles);
+        let d = draft(vec![admin()]);
+        assert!(library_rows(&store, &d, &SetupWatch::new()).await.is_err());
+        assert!(summarise(&store, &d, &SetupWatch::new(), 1000, 0)
+            .await
+            .is_err());
     }
 
     // Notes ruling 3
@@ -1808,7 +1867,9 @@ mod tests {
         put_title(&store, MediaType::Movie, 1, None, None).await;
         let mut draft = draft(vec![admin()]);
         draft.rows.insert(key(MediaType::Movie, 2), row(&[], false));
-        let rows = library_rows(&store, &draft, &SetupWatch::new()).await;
+        let rows = library_rows(&store, &draft, &SetupWatch::new())
+            .await
+            .unwrap();
         assert_eq!(rows.len(), 2);
         let one = rows.iter().find(|r| r.tmdb_id == 1).unwrap();
         assert_eq!(

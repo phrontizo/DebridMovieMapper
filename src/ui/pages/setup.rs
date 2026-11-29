@@ -15,7 +15,7 @@ use crate::setup::{
     self, DraftUser, Known, LibraryRow, RowChoice, SetupDraft, SetupStep, SetupSummary, SetupWatch,
     SETUP_DRAFT,
 };
-use crate::store::{title_key, Store};
+use crate::store::{title_key, Store, WantedRecord};
 use crate::ui::html::{layout, Nav};
 use crate::ui::http::{page, read_form, redirect, Form, MAX_FORM_BYTES, MAX_SETUP_FORM_BYTES};
 use crate::ui::UiService;
@@ -81,13 +81,10 @@ pub(crate) fn date_text(secs: u64) -> String {
         .unwrap_or_default()
 }
 
-/// The watch reading for `draft`: the held one while [`reusable`], otherwise a new one, which is
-/// then held. A failed read is not held, so the next request tries again.
-async fn watch_reading(
-    ui: &UiService,
-    draft: &SetupDraft,
-    now: u64,
-) -> Result<SetupWatch, AppError> {
+/// The watch reading for the request's draft: the held one while [`reusable`], otherwise a new one,
+/// which is then held. A failed read is not held, so the next request tries again.
+async fn watch_reading(ui: &UiService, s: &Setup, now: u64) -> Result<SetupWatch, AppError> {
+    let draft = &s.draft;
     let mut held = ui.setup_watch.lock().await;
     if let Some(h) = held.as_ref() {
         if reusable(h, draft, tokio::time::Instant::now()) {
@@ -95,8 +92,7 @@ async fn watch_reading(
         }
     }
     *held = None;
-    let wanted = ui.app.store.all_wanted().await;
-    match setup::read_watch(ui.app.jellyfin_client.as_deref(), draft, &wanted, now).await {
+    match setup::read_watch(ui.app.jellyfin_client.as_deref(), draft, &s.wanted, now).await {
         Ok(watch) => {
             *held = Some(HeldWatch {
                 read_at: tokio::time::Instant::now(),
@@ -131,18 +127,24 @@ async fn load_draft(store: &Store) -> SetupDraft {
     })
 }
 
-/// What a setup request works from: the draft and the stored Trakt names `(slug, user name)`.
+/// What a setup request works from: the draft, and the stored Trakt names `(slug, user name)` and
+/// Trakt rows from one read of what setup plans from (`Store::setup_snapshot`).
 struct Setup {
     draft: SetupDraft,
     trakt: Vec<(String, String)>,
+    wanted: Vec<WantedRecord>,
 }
 
 impl Setup {
-    async fn load(ui: &UiService) -> Self {
-        Self {
+    /// Fails when the read fails: the steps and the Trakt step's lists depend on what it holds,
+    /// and an empty read would hide the Trakt step.
+    async fn load(ui: &UiService) -> Result<Self, AppError> {
+        let snapshot = ui.app.store.setup_snapshot().await?;
+        Ok(Self {
             draft: load_draft(&ui.app.store).await,
-            trakt: ui.app.store.trakt_usernames().await,
-        }
+            trakt: snapshot.trakt_names,
+            wanted: snapshot.wanted,
+        })
     }
 
     fn has_trakt(&self) -> bool {
@@ -231,7 +233,10 @@ where
         if path != SETUP {
             return redirect(SETUP);
         }
-        return show(ui, &Setup::load(ui).await, now).await;
+        return match Setup::load(ui).await {
+            Ok(s) => show(ui, &s, now).await,
+            Err(e) => library_unreadable(&e),
+        };
     }
     if req.method() != Method::POST {
         return super::not_found(None);
@@ -247,7 +252,10 @@ where
         Err(e) => return form_error(e, None),
     };
     let _draft = ui.setup_draft.lock().await;
-    let mut s = Setup::load(ui).await;
+    let mut s = match Setup::load(ui).await {
+        Ok(s) => s,
+        Err(e) => return library_unreadable(&e),
+    };
     match path.as_str() {
         "/ui/setup/admin" => post_admin(ui, s, &form).await,
         "/ui/setup/users/add" => post_add_user(ui, s, &form).await,
@@ -291,7 +299,7 @@ async fn show(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
             admin_page(ui, s, name, None).await
         }
         SetupStep::Users => users_page(ui, s, "", None).await,
-        SetupStep::Trakt => trakt_page(ui, s).await,
+        SetupStep::Trakt => trakt_page(s),
         SetupStep::Library => library_page(ui, s, now).await,
         SetupStep::Confirm => confirm_page(ui, s, now).await,
     }
@@ -497,11 +505,14 @@ async fn post_library(ui: &UiService, mut s: Setup, form: &Form, now: u64) -> Re
     if !s.reached(SetupStep::Library) {
         return redirect(SETUP);
     }
-    let watch = match watch_reading(ui, &s.draft, now).await {
+    let watch = match watch_reading(ui, &s, now).await {
         Ok(watch) => watch,
         Err(_) => return unreadable(&s, SetupStep::Library),
     };
-    let rows = setup::library_rows(&ui.app.store, &s.draft, &watch).await;
+    let rows = match setup::library_rows(&ui.app.store, &s.draft, &watch).await {
+        Ok(rows) => rows,
+        Err(e) => return library_unreadable(&e),
+    };
     let by_key: HashMap<String, &LibraryRow> = rows
         .iter()
         .map(|r| (form_key(&r.media_type, r.tmdb_id), r))
@@ -579,7 +590,7 @@ async fn post_confirm(ui: &UiService, s: Setup, now: u64) -> Response<Body> {
     if !s.reached(SetupStep::Confirm) {
         return redirect(SETUP);
     }
-    let watch = match watch_reading(ui, &s.draft, now).await {
+    let watch = match watch_reading(ui, &s, now).await {
         Ok(watch) => watch,
         Err(_) => return unreadable(&s, SetupStep::Confirm),
     };
@@ -844,10 +855,9 @@ fn title_counts(movies: usize, shows: usize) -> String {
 }
 
 /// The Trakt step: each stored Trakt name, how many titles it holds, and whom it goes to.
-async fn trakt_page(ui: &UiService, s: &Setup) -> Response<Body> {
+fn trakt_page(s: &Setup) -> Response<Body> {
     let mut counts: HashMap<&str, (usize, usize)> = HashMap::new();
-    let wanted = ui.app.store.all_wanted().await;
-    for row in &wanted {
+    for row in &s.wanted {
         let c = counts.entry(row.user.as_str()).or_default();
         match row.media_type {
             MediaType::Movie => c.0 += 1,
@@ -993,6 +1003,20 @@ fn leaves_after(secs: u64) -> String {
     format!("it leaves {delay} after setup")
 }
 
+/// The answer when what setup plans from could not be read. Nothing has been written.
+fn library_unreadable(e: &AppError) -> Response<Body> {
+    warn!("Setup could not read the library: {e}");
+    message(
+        StatusCode::SERVICE_UNAVAILABLE,
+        None,
+        "Library not read",
+        html! {
+            "The library could not be read, and nothing has been changed. "
+            a href=(SETUP) { "Try again" }
+        },
+    )
+}
+
 /// A page saying the watch state could not be read, for the library and confirm steps.
 fn unreadable(s: &Setup, step: SetupStep) -> Response<Body> {
     setup_page(
@@ -1014,11 +1038,14 @@ fn unreadable(s: &Setup, step: SetupStep) -> Response<Body> {
 /// The library step: every title in the library, what is known about it, the lists it goes on
 /// and "Keep forever".
 async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
-    let watch = match watch_reading(ui, &s.draft, now).await {
+    let watch = match watch_reading(ui, s, now).await {
         Ok(watch) => watch,
         Err(_) => return unreadable(s, SetupStep::Library),
     };
-    let rows = setup::library_rows(&ui.app.store, &s.draft, &watch).await;
+    let rows = match setup::library_rows(&ui.app.store, &s.draft, &watch).await {
+        Ok(rows) => rows,
+        Err(e) => return library_unreadable(&e),
+    };
     let delay = ui.app.config.watchlist.removal_delay_secs;
     let leaving = rows.iter().filter(|r| r.choice.lists.is_empty()).count();
     let heading = match rows.len() {
@@ -1104,12 +1131,15 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
 /// The confirm step: how many titles go on a list, how many leave and on what date, and what will
 /// be fetched.
 async fn confirm_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
-    let watch = match watch_reading(ui, &s.draft, now).await {
+    let watch = match watch_reading(ui, s, now).await {
         Ok(watch) => watch,
         Err(_) => return unreadable(s, SetupStep::Confirm),
     };
     let delay = ui.app.config.watchlist.removal_delay_secs;
-    let summary = setup::summarise(&ui.app.store, &s.draft, &watch, now, delay).await;
+    let summary = match setup::summarise(&ui.app.store, &s.draft, &watch, now, delay).await {
+        Ok(summary) => summary,
+        Err(e) => return library_unreadable(&e),
+    };
     setup_page(
         StatusCode::OK,
         s,
@@ -1645,6 +1675,52 @@ mod tests {
             .trakt_map
             .insert("sam-trakt".into(), Some(ADMIN.into()));
         assert!(!reusable(&held, &mapped, held.read_at));
+    }
+
+    // Pre-review fix
+    #[tokio::test]
+    async fn when_the_library_cannot_be_read_the_trakt_library_and_confirm_steps_say_so_and_write_nothing(
+    ) {
+        for step in [SetupStep::Trakt, SetupStep::Library, SetupStep::Confirm] {
+            let f = before_setup(None).await;
+            own(&f.store, MediaType::Movie, 1).await;
+            f.store
+                .put_trakt_tokens("sam-trakt".into(), tokens("sam"))
+                .await
+                .unwrap();
+            let mut d = draft(vec![admin()]);
+            d.step = step;
+            put_draft(&f.store, &d).await;
+            f.store
+                .make_setup_table_unreadable(crate::store::SetupTable::Titles);
+            let resp = f.ui.handle(get("/ui/setup")).await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{step:?}");
+            let body = body_text(resp).await;
+            assert!(
+                body.contains("The library could not be read"),
+                "{step:?}: {body}"
+            );
+            assert!(
+                body.contains("href=\"/ui/setup\">Try again</a>"),
+                "{step:?}: {body}"
+            );
+            for (path, form) in [
+                ("/ui/setup/trakt", format!("trakt.sam-trakt={ADMIN}")),
+                ("/ui/setup/library", "row=m.1&action=next".to_string()),
+                ("/ui/setup/confirm", String::new()),
+            ] {
+                let resp = f.ui.handle(post(path, &form)).await;
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{step:?} {path}"
+                );
+                assert_eq!(stored_draft(&f.store).await, d, "{step:?} {path}");
+            }
+            assert_eq!(f.store.setup_finished_at().await, None, "{step:?}");
+            assert!(f.store.all_users().await.is_empty(), "{step:?}");
+            assert_eq!(f.store.trakt_usernames().await.len(), 1, "{step:?}");
+        }
     }
 
     #[tokio::test]

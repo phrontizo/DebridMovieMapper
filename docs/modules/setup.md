@@ -54,8 +54,12 @@ The plan adds the mapped Trakt rows again the same way, so a reading made withou
 
 ## The plan
 
-`plan` turns a draft, the library (`tasks::group_owned_by_tmdb`), the title records and the stored Trakt rows into what the confirmation writes.
-`library_rows`, `summarise` and `confirm` each read the store afresh and go through it, so the table, the summary and the commit agree.
+`plan` turns a draft, the library, the title records and the stored Trakt rows into what the confirmation writes.
+`library_rows`, `summarise` and `confirm` each plan from one read, `Store::setup_snapshot`, which holds the owned records, the title records, the stored Trakt rows and the stored Trakt names from one read transaction (`store.md`).
+The owned records are grouped into titles by `tasks::group_owned`, the grouping `tasks::group_owned_by_tmdb` uses.
+When that read fails, all three return the error, and nothing is planned or written.
+A table read as empty would make every title look unowned, every finished show look unfinished, or every Trakt list look empty, and a finished show given an entry with no `counts_from` would start leaving after the first list maintenance.
+Because all three go through `plan`, the table, the summary and the commit agree.
 
 - A title in the library goes on exactly the lists of its row, or of its suggestion when the draft has no valid row for it.
 - "Keep forever" on a row sets `keep_forever` on every entry that row creates.
@@ -78,13 +82,11 @@ A listed show with no `episode_count` counts in `shows_to_fetch` only.
 ## Confirming
 
 `confirm(store, draft, watch, now)` returns `Ok(false)` and changes nothing when setup is already finished.
-It fails and writes nothing when the draft's first user is not an admin with a password hash.
+It fails and writes nothing when the draft's first user is not an admin with a password hash, or when the read it plans from fails.
 Otherwise it computes the plan from the library as it is at that moment, builds a `store::SetupCommit` and writes it with `Store::commit_setup`, in one transaction (`store.md`).
 Users get `created_at = now`, and `tracking_since = now` when they are linked, as `users::add_user` would give them.
 The first user becomes the designated user for titles added to the library directly, and the webhook secret is a new `auth::new_token()`.
 The log line it writes holds counts only.
-
-`Store::all_wanted` reads a table it cannot read as empty, so a failed read at the confirmation imports no Trakt rows, and the commit still empties the Trakt tables.
 
 Setup never calls `users::add_user`, `titles::ensure_title` or the Jellyfin sync, and it leaves the engine's fetch switch alone.
 The reconcile job and the episode monitor turn fetching on once they find setup finished, and the pages nudge both after a confirmation.

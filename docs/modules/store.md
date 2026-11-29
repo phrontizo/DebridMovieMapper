@@ -21,6 +21,10 @@ It applies the watch updates to each user's stored state as `merge_watch` does.
 It sets each IMDB id on a title record that has none; a title with no record gets one holding only the id, with `fetched_at = 0`, which the next title refresh fills in and whose id the refresh keeps.
 It stores the designated user under `watchlist::DIRECT_ADD_USER` and the webhook secret under `jellyfin_sync::WEBHOOK_SECRET`, removes `setup::SETUP_DRAFT`, sets `setup_finished_at = now`, and empties the `trakt_tokens` and `wanted` tables.
 `SetupCommit`'s `Debug` prints the webhook secret as `<redacted>`.
+`setup_snapshot` is what setup plans from: a `SetupSnapshot` of the owned records, the title records, the stored Trakt rows and the stored Trakt names (sorted by slug, never a token), read in one read transaction so they are one view.
+A transaction, table or row read that fails fails the whole call, where `all_owned`, `all_titles`, `all_wanted` and `trakt_usernames` read as empty; setup must not plan from part of a table.
+A row that is read but does not decode is skipped and logged by its key only, so one bad row cannot make setup impossible to finish.
+`make_setup_table_unreadable` and `put_raw_setup_row` are its `#[cfg(test)]` helpers: the first replaces one of the four tables with one of another value type, so no reader can open it.
 `title_key` (public) is the `<m|s>|<tmdb_id>` key that identifies a title, the former `upgrade_check_key`.
 Three more tables hold the watchlists, created by `ensure_schema` with no migration step.
 The `watchlist` table holds `ListEntry`s keyed by `<user id>|<m|s>|<tmdb id>` (`all_list_entries`).
