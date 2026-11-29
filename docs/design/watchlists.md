@@ -167,7 +167,7 @@ A copy the user adds back is therefore adopted at most that much later, goes on 
 While a title is leaving nothing new is fetched for it: the upgrade pass leaves it out, and when `observe` reaps a dead or rejected copy of it no replacement is searched for (`docs/modules/upgrade.md`, `docs/modules/acquire.md`).
 The upgrade pass also fetches nothing while the leaving times cannot be read.
 The reap reads only its own title's leaving time, and when that cannot be read it still replaces the copy of a title some user lists; it fetches nothing for a title nobody lists, or when the lists cannot be read either.
-While a leaving time cannot be read the reconcile job fetches nothing, since its list rules fail first, but the episode monitor never reads the leaving times and still fetches a listed show's missing episodes.
+While a leaving time cannot be read the reconcile job fetches nothing, since its list rules fail first, but the episode monitor, which plans without consulting the leaving times, still fetches a listed show's missing episodes.
 
 A copy with `Manual` provenance (legacy records only) is removed with its title like any other copy.
 Setup suggests "keep forever" for a title that holds one.

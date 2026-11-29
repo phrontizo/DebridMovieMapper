@@ -76,7 +76,7 @@ The scan loop instead runs under `supervise` with its own internal cadence and s
   Implemented in `tasks.rs`.
 - **Reconcile job** = `scheduler::reconcile_job` (every `WATCHLIST_SYNC_INTERVAL_SECS`, or at once on a nudge).
   It applies the list rules (`watchlist::maintain_lists`), then `reconcile_wanted` fetches listed movies and removes every copy of a title nobody has listed for `REMOVAL_DELAY_SECS`, once the library is idle.
-  Last, it starts a pass on its own task, one at a time, that fetches the record of each listed title whose record is missing or has no name (`scheduler::TitleNamer`), so a listed title is named on the cards without waiting for the scan loop's daily pass.
+  Last, it starts a pass on its own task, one at a time, that fetches the record of each listed title whose record is missing or has no name (`scheduler::TitleNamer`), so a listed title is named on the cards without waiting for the scan loop's daily pass, unless TMDB refuses it permanently or answers without a name.
   The pass's wait on a slow TMDB holds up no run, though a run's own fetches still ask TMDB as they go, and a run that finds a pass still going starts none and has that pass take the lists once more before it ends.
 - **Episode monitor** = `monitor_episodes` (every `EPISODE_CHECK_INTERVAL_SECS`, or at once on a nudge).
   It fetches the aired episodes of listed shows, and takes a show off the list of each user who has finished it.

@@ -10,7 +10,7 @@ The pass fetches the record of each listed title whose record is missing or has 
 A record with a name costs one store read and no request however old it is, since the daily pass refreshes ageing records.
 The pass runs on its own task, so its wait on a slow or failing TMDB holds up neither the run that started it nor the next one, nor a nudge; a run's own fetches still ask TMDB as they go.
 Only one pass runs at a time.
-A run that finds one still going starts none, and has that pass take the lists once more, at the run's time, before it ends, so a title listed meanwhile, by the add whose wake-up started the run for one, is named by that pass.
+A run that finds one still going starts none, and has that pass take the lists once more, at the run's time, before it ends, so a title listed meanwhile is named by that pass, even when the add that listed it is what woke the run.
 Several such runs during one look fold into one more look, as `periodic_or_nudged` folds wake-ups together, and the pass's decision to end and a run's request share one lock, so no request is lost.
 A permanent failure (a 4xx other than 401, 403 and 429) skips that title, and the first transient failure ends the look in progress; the pass then ends unless a run has asked for another look.
 The titles TMDB refused permanently, or answered without a name, are remembered for as long as the process runs and left to the daily pass, so they cost no request on every run.

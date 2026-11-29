@@ -47,7 +47,7 @@ It and `list_snapshot` read the table through one helper (`leaving_rows`), so bo
 `try_title_is_listed` says whether any user lists a title, from the `watchlist` keys alone, so an entry whose value does not decode still counts.
 It answers `true` as soon as a row that reads lists the title, and fails when the table cannot be opened, or when no row read lists the title and some row could not be read.
 `observe`'s re-acquire reads both (`docs/modules/acquire.md`).
-`make_leaving_table_unreadable` is their `#[cfg(test)]` helper for a `leaving` table no reader can open.
+`make_leaving_table_unreadable` is the `#[cfg(test)]` helper for a `leaving` table no reader can open, which `try_leaving_since`'s test uses; `try_title_is_listed`'s test uses `make_watchlist_table_unreadable`.
 `apply_list_changes` applies a batch of `ListChange`s in one write transaction and keeps that rule for every title it touches: a new entry clears the row, and removing the last entry writes one holding the call's `now`.
 An `Add` also deletes that user's `list_left` row for the title, a `Remove` of an existing entry writes one, and a `Remove` or `SetKeep` of an entry that does not exist changes nothing.
 A `RemoveFinished` takes an entry off only while the stored entry is the one the decision was made on: the same `added_at` and `counts_from`, and not kept forever.

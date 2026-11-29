@@ -239,9 +239,10 @@ pub(crate) async fn reconcile_job(app: &AppState, namer: &TitleNamer, now: u64) 
 
 /// The reconcile job's naming of listed titles: after each run whose list rules succeed it fetches
 /// the record of every listed title whose record is missing or has no name
-/// ([`titles::name_unnamed_titles`]), so a card names a title soon after it is listed. Setup's commit writes a title from a stored Trakt list a
-/// record with no name, and the scan loop's daily pass may not come for a day. A record that has a
-/// name is left to that daily pass however old it is.
+/// ([`titles::name_unnamed_titles`]), so a card names a title soon after it is listed. Setup's
+/// commit writes a title from a stored Trakt list a record with no name, and the scan loop's daily
+/// pass may not come for a day. A record that has a name is left to that daily pass however old
+/// it is.
 ///
 /// A pass runs on its own task, so waiting on a slow or failing TMDB holds up neither the run that
 /// started it nor the next one, and only one pass is in progress at a time. A run that finds one

@@ -280,6 +280,25 @@ pub struct AcquisitionEngine {
     info_fail_since: Arc<Mutex<HashMap<String, Instant>>>,
     /// Whether the engine may start a fetch (see [`Self::set_fetching_enabled`]). On by default.
     fetching_enabled: std::sync::atomic::AtomicBool,
+    /// Test only: run once right after [`Self::fail_and_reacquire`] forgets a reaped record, so a
+    /// test can land another job's store write at that point (see [`Self::run_after_forget`]).
+    #[cfg(test)]
+    after_forget: std::sync::Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
+}
+
+/// What [`AcquisitionEngine::leaving_verdict`] found of a reaped copy's title. Only the first two
+/// let the copy be replaced.
+enum LeavingVerdict {
+    /// The title has no leaving time.
+    NotLeaving,
+    /// Its leaving time could not be read, but a user lists it.
+    Listed(AppError),
+    /// The title has a leaving time.
+    Leaving,
+    /// Its leaving time could not be read, and no user lists it.
+    MayBeLeaving(AppError),
+    /// Neither its leaving time nor the lists could be read.
+    Unknown { leaving: AppError, lists: AppError },
 }
 
 /// Whether `rec`, an owned record of the requested title, already supplies `req`. A movie copy
@@ -461,7 +480,18 @@ impl AcquisitionEngine {
             validate_fails: Arc::new(Mutex::new(HashMap::new())),
             info_fail_since: Arc::new(Mutex::new(HashMap::new())),
             fetching_enabled: std::sync::atomic::AtomicBool::new(true),
+            #[cfg(test)]
+            after_forget: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Test only: run `step` once, right after the next reaped record is forgotten.
+    #[cfg(test)]
+    pub(crate) fn run_after_forget(
+        &self,
+        step: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        *self.after_forget.lock().unwrap() = Some(Box::pin(step));
     }
 
     /// Allow or stop new fetches. While they are stopped, [`Self::acquire`] scrapes and adds
@@ -1739,12 +1769,26 @@ impl AcquisitionEngine {
             .store
             .blacklist_add(req.kind, req.tmdb_id, hash.to_string(), reason, now_secs())
             .await;
+        // Whether the title is leaving is read here, while the reaped record still exists, and acted
+        // on below. Once the record is forgotten the title may have none left, and a reconcile run
+        // (`Store::clear_leaving_where_unowned`) may then drop its leaving time: a read after that
+        // would take a leaving title for one that is not, and fetch a copy nothing would remove.
+        let leaving = self
+            .leaving_verdict(media_type_of(req.kind), req.tmdb_id)
+            .await;
         // Drop the owned record, its authoritative id and every selection slot naming the hash (so
         // the VFS stops showing the dead release), in one transaction: a failure leaves all three
         // in place, never a slot serving a forgotten record. The torrent is already gone, so a kept
         // record is reaped again on a later tick.
         if let Err(e) = self.store.forget_owned(hash.to_string()).await {
             warn!("observe: dropping the records of reaped {hash} failed: {e}");
+        }
+        #[cfg(test)]
+        {
+            let step = self.after_forget.lock().unwrap().take();
+            if let Some(step) = step {
+                step.await;
+            }
         }
         // Re-acquire ONLY once the dead record was actually cleared (a failed delete returned above
         // with the record kept for the retry): adding a replacement then would leave the dead hash
@@ -1779,57 +1823,68 @@ impl AcquisitionEngine {
             return true;
         }
         // A title on no list is leaving, and is removed once its delay is over, so it gets no
-        // replacement. The reap asks about this one title only: it reads the title's own leaving
-        // row, so a row of another title that cannot be read does not matter. When that row cannot
-        // be read, a title some user lists is replaced, since the store keeps a leaving time only
-        // while nobody lists the title, and a title nobody lists gets none, since it may be
-        // leaving. When the lists cannot be read either, nothing is fetched; no other job fetches
-        // for the title then, and the reconcile job fetches it once the tables read again.
-        let media_type = media_type_of(req.kind);
-        match self
-            .store
-            .try_leaving_since(media_type.clone(), req.tmdb_id)
-            .await
-        {
-            Ok(Some(_)) => {
+        // replacement (the verdict read above, see [`Self::leaving_verdict`]).
+        match leaving {
+            LeavingVerdict::NotLeaving => {}
+            LeavingVerdict::Listed(e) => {
+                debug!(
+                    "observe: tmdb {} reaped {}; its leaving time could not be read ({e}), but a user lists it, so it is not leaving and is replaced",
+                    req.tmdb_id, hash
+                );
+            }
+            LeavingVerdict::Leaving => {
                 debug!(
                     "observe: tmdb {} reaped {}; the title is on no list and leaving, so no replacement is fetched",
                     req.tmdb_id, hash
                 );
                 return true;
             }
-            Ok(None) => {}
-            Err(e) => match self
-                .store
-                .try_title_is_listed(media_type, req.tmdb_id)
-                .await
-            {
-                Ok(true) => {
-                    debug!(
-                        "observe: tmdb {} reaped {}; its leaving time could not be read ({e}), but a user lists it, so it is not leaving and is replaced",
-                        req.tmdb_id, hash
-                    );
-                }
-                Ok(false) => {
-                    warn!(
-                        "observe: tmdb {} reaped {}; its leaving time could not be read ({e}) and no user lists it, so it may be leaving and no replacement is fetched",
-                        req.tmdb_id, hash
-                    );
-                    return true;
-                }
-                Err(lists) => {
-                    warn!(
-                        "observe: tmdb {} reaped {}; neither its leaving time ({e}) nor the lists ({lists}) could be read, so no replacement is fetched now",
-                        req.tmdb_id, hash
-                    );
-                    return true;
-                }
-            },
+            LeavingVerdict::MayBeLeaving(e) => {
+                warn!(
+                    "observe: tmdb {} reaped {}; its leaving time could not be read ({e}) and no user lists it, so it may be leaving and no replacement is fetched",
+                    req.tmdb_id, hash
+                );
+                return true;
+            }
+            LeavingVerdict::Unknown { leaving, lists } => {
+                warn!(
+                    "observe: tmdb {} reaped {}; neither its leaving time ({leaving}) nor the lists ({lists}) could be read, so no replacement is fetched now",
+                    req.tmdb_id, hash
+                );
+                return true;
+            }
         }
         let mut req = req.clone();
         self.fill_missing_languages(&mut req).await;
         let _ = self.acquire(req, provenance.clone()).await; // promotes the next candidate (bad hash now blacklisted)
         true
+    }
+
+    /// Whether the title of a reaped copy is leaving, for [`Self::fail_and_reacquire`]. It asks
+    /// about this one title only: it reads the title's own leaving row, so a row of another title
+    /// that cannot be read does not matter. When that row cannot be read, a title some user lists is
+    /// not leaving, since the store keeps a leaving time only while nobody lists the title, and a
+    /// title nobody lists may be. When the lists cannot be read either, the verdict is unknown; no
+    /// other job fetches for the title then, and once the tables read again the reconcile job
+    /// fetches a listed movie the library lacks, and the episode monitor a listed show's episode.
+    async fn leaving_verdict(
+        &self,
+        media_type: crate::vfs::MediaType,
+        tmdb_id: u64,
+    ) -> LeavingVerdict {
+        match self
+            .store
+            .try_leaving_since(media_type.clone(), tmdb_id)
+            .await
+        {
+            Ok(Some(_)) => LeavingVerdict::Leaving,
+            Ok(None) => LeavingVerdict::NotLeaving,
+            Err(leaving) => match self.store.try_title_is_listed(media_type, tmdb_id).await {
+                Ok(true) => LeavingVerdict::Listed(leaving),
+                Ok(false) => LeavingVerdict::MayBeLeaving(leaving),
+                Err(lists) => LeavingVerdict::Unknown { leaving, lists },
+            },
+        }
     }
 
     /// Complete a stored request recorded without the title's TMDB languages (an account-mirror
@@ -3026,6 +3081,70 @@ mod tests {
             dead_copies_reaped(&[Movie, Show], &[Lists::List(Movie), Lists::Leave(Show)]).await;
         assert_eq!(deleted.len(), 2, "{deleted:?}");
         assert_eq!(scraper.asked(), vec!["tt1".to_string()], "the film's only");
+    }
+
+    /// A leaving title's last copy dies, and a reconcile run clears the title's leaving time once
+    /// the record is forgotten (the title then has none left). The reap read the leaving time while
+    /// the record still existed, so it fetches nothing: a copy fetched then would have no leaving
+    /// time, for a title nobody lists, and would never be removed.
+    #[tokio::test]
+    async fn a_leaving_time_cleared_once_the_record_is_forgotten_still_stops_the_replacement() {
+        let st = store();
+        st.put_owned(
+            "deadfilm".into(),
+            OwnedRecord {
+                request: req(),
+                provenance: Provenance::watchlist("u1"),
+                added_at: 1,
+                status: OwnedStatus::Verified,
+                provides: vec![],
+                quality: None,
+            },
+        )
+        .await
+        .unwrap();
+        st.set_leaving_if_unlisted(vec![(MediaType::Movie, 27205)], 100)
+            .await
+            .unwrap();
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![cand("h1", true)],
+            ..Default::default()
+        });
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            add_magnet: Some(AddMagnetResponse {
+                id: "tid_h1".into(),
+                uri: String::new(),
+            }),
+            deleted: deleted.clone(),
+            added: added.clone(),
+            ..Default::default()
+        });
+        let eng = engine(
+            provider,
+            scraper.clone(),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+        );
+        let cleared = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (reconcile_store, seen) = (st.clone(), cleared.clone());
+        eng.run_after_forget(async move {
+            *seen.lock().unwrap() = reconcile_store.clear_leaving_where_unowned().await.unwrap();
+        });
+
+        eng.observe(&[dead_torrent("t-deadfilm", "deadfilm")]).await;
+
+        assert_eq!(
+            *cleared.lock().unwrap(),
+            vec![(MediaType::Movie, 27205)],
+            "the reconcile run cleared the leaving time after the forget"
+        );
+        let deleted = deleted.lock().unwrap().clone();
+        assert!(film_copy_reaped(&st, &deleted).await, "{deleted:?}");
+        assert_eq!(scraper.call_count(), 0, "no search for a leaving title");
+        assert!(added.lock().unwrap().is_empty());
     }
 
     /// A `Pending` copy of a leaving title that `observe` rejects (it resolved no video file past
