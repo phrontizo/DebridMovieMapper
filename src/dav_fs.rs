@@ -421,6 +421,12 @@ impl ProxiedMediaFile {
                 );
                 self.attempt_instant_repair().await
             }
+            // No provider is set: the readiness warning says so once, and a media server's scan
+            // would otherwise write one warning per file it reads.
+            Err(e) if crate::connections::is_no_provider(&e) => {
+                tracing::debug!("Resolve failed for {} (not repairing): {}", self.name, e);
+                Err(FsError::GeneralFailure)
+            }
             Err(e) => {
                 tracing::warn!("Resolve failed for {} (not repairing): {}", self.name, e);
                 Err(FsError::GeneralFailure)
@@ -1959,6 +1965,68 @@ mod provider_abstraction_tests {
                 }
             }
         }
+    }
+
+    /// A read that fails because no provider is set writes no warning: the readiness warning has
+    /// said so once, and a media server's scan would otherwise write one per file. A read whose
+    /// resolve fails for another reason (here a throttled provider) still warns.
+    #[tokio::test]
+    async fn a_read_with_no_provider_set_writes_no_warning_and_another_failed_resolve_does() {
+        /// A provider whose every resolve is throttled.
+        #[derive(Debug)]
+        struct Throttled;
+        #[async_trait::async_trait]
+        impl DebridProvider for Throttled {
+            fn name(&self) -> &'static str {
+                "throttled"
+            }
+            async fn get_torrents(&self) -> Result<Vec<crate::rd_client::Torrent>, reqwest::Error> {
+                Ok(Vec::new())
+            }
+            async fn get_torrent_info(
+                &self,
+                _id: &str,
+            ) -> Result<crate::rd_client::TorrentInfo, reqwest::Error> {
+                Ok(Default::default())
+            }
+            async fn add_magnet(
+                &self,
+                _m: &str,
+            ) -> Result<crate::rd_client::AddMagnetResponse, reqwest::Error> {
+                Ok(Default::default())
+            }
+            async fn select_files(&self, _t: &str, _f: &str) -> Result<(), reqwest::Error> {
+                Ok(())
+            }
+            async fn delete_torrent(&self, _t: &str) -> Result<(), reqwest::Error> {
+                Ok(())
+            }
+            async fn resolve_url(
+                &self,
+                _l: &crate::provider::FileLocator,
+            ) -> Result<String, crate::error::AppError> {
+                Err(crate::error::AppError::RateLimited)
+            }
+            async fn invalidate(&self, _l: &crate::provider::FileLocator) {}
+        }
+        let holder = Arc::new(crate::connections::SwitchProvider::new(None));
+        let read = |provider: Arc<dyn DebridProvider>| async move {
+            let mut f = proxied(provider, crate::provider::FileLocator::default(), 10);
+            crate::test_log::capture_async(tracing::Level::WARN, async move {
+                f.read_bytes(4).await.is_err()
+            })
+            .await
+        };
+
+        let (failed, logs) = read(holder.clone()).await;
+        assert!(failed);
+        assert!(!logs.contains("WARN"), "{logs}");
+
+        holder.set(Some(Arc::new(Throttled)));
+        let (failed, logs) = read(holder).await;
+        assert!(failed);
+        assert!(logs.contains("WARN"), "{logs}");
+        assert!(logs.contains("Resolve failed"), "{logs}");
     }
 
     /// A read while no provider is set fails and starts no instant repair: the empty holder's

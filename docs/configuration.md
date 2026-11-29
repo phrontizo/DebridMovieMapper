@@ -27,7 +27,9 @@ The record holds the tokens and keys as text, so a copy of `metadata.db` carries
 - `TMDB_API_KEY` — TMDB API key
 
 The service needs both to do anything, but it starts without them.
-While the settings record holds no token or no TMDB key, it serves the web UI, and the library scan, the watchlist jobs and the upgrade pass do nothing; the log says once what is missing (`docs/modules/connections.md`).
+While the settings record holds no token or no TMDB key, it serves the web UI and the library as the database last held it, and the library scan, the watchlist jobs and the upgrade pass do nothing; the log says once what is missing (`docs/modules/connections.md`).
+With no provider, no file in that library can be read.
+A stored token or release search that no client can be built from counts as missing, and the log says which, never its value.
 The first start writes the record whatever it lacks, so after a start that lacked one, adding it to the environment changes nothing: only a new database is seeded again.
 
 ## Optional

@@ -17,12 +17,15 @@ A search with no release search fails with `AppError::Config("no release search 
 No error names a token, and the holder's `Debug` prints only the name of the client it holds (`with_no_provider_every_call_fails_and_names_no_secret`).
 
 The provider error is chosen so that no caller reads it as a torrent gone.
-A 404 from a file-list lookup can mean a torrent is gone (`provider::torrent_info_retrying_not_found` retries it), a 429 means a busy provider (`provider::is_provider_busy`), and `AppError::Unavailable` from a resolve sends a WebDAV read to the instant repair; every caller treats any other error as a failure to try again later.
-So with the holder empty:
+A 404 from a file-list lookup can mean a torrent is gone (`provider::torrent_info_retrying_not_found` retries it), a 429 means a busy provider (`provider::is_provider_busy`), and `AppError::Unavailable` from a resolve sends a WebDAV read to the instant repair.
+With a provider set, other errors can add up too: `observe` reaps a `Pending` copy whose file-list lookups have failed for `ACQUIRE_DEAD_TIMEOUT_SECS`, deleting it through the provider.
+With the holder empty no delete can go through, so each caller ends up trying again later:
 
 - `observe` keeps every record whose delete fails, and a failed file-list lookup only starts that record's timer, so it forgets, blacklists and replaces nothing, and the same holds when the provider is cleared during a run (`observe_with_no_provider_set_forgets_and_deletes_nothing`, `observe_with_the_provider_cleared_mid_run_forgets_and_deletes_nothing`, in `acquire.rs`).
 - `acquire` adds nothing: when its search does not fail first, it needs a listing before any add, and the listing fails.
 - A WebDAV read fails and starts no repair (`a_read_with_no_provider_set_fails_without_starting_a_repair`, in `dav_fs.rs`).
+  The library the database last held is still listed, since the scan loop pre-populates it from the stored identifications before any check, so a media server keeps its items; their files cannot be read until a provider is set.
+  `is_no_provider` tells the empty holder's resolve error apart (an `AppError::Config` carrying "no debrid provider is set", which no real client's resolve returns: theirs give only `AppError::Http` and `AppError::Unavailable`), and the read logs it at debug, since the readiness warning has said it once; any other resolve error keeps its warning (`a_read_with_no_provider_set_writes_no_warning_and_another_failed_resolve_does`).
 - A repair that a CDN error started on an address resolved before the provider was cleared fails its first lookup, which leaves the torrent visible with its attempts reset (`repair.md`).
 - The upgrade pass, the reconcile run and the episode monitor end at their failed listing, though they do not get that far while the service is not ready (below).
 
@@ -35,28 +38,30 @@ The release search is built when `scraper::search_base_url` gives an address: th
 It gets its own HTTP client (`scraper::build_http_client`, with the proxy) and its minimum interval.
 The TMDB client gets the key, or none.
 The Jellyfin client comes from `JellyfinClient::from_config`.
-A provider client or a release search that cannot be built, such as one with a proxy address that is not http(s), is the error, and start-up stops on it as it always has.
-A Jellyfin connection the client refuses leaves the holder empty, with the warning "Failed to create Jellyfin client", so a stored value that no longer works does not stop the start.
+A stored value no client can be built from counts as not set, so it never stops the start (rule 23).
+A provider token the client refuses (one holding a character no HTTP header can carry) or a release search whose HTTP client cannot be built (a proxy address that is not http(s), which the seed refuses but a stored record can hold) leaves that holder empty, with one warning that names the connection and gives the client's reason, which holds neither the token nor an address (`a_stored_token_no_client_can_be_built_from_does_not_stop_the_start`, `a_stored_release_search_that_cannot_be_built_does_not_stop_the_start`, in `app_state.rs`).
+A Jellyfin connection the client refuses leaves the holder empty, with the warning "Failed to create Jellyfin client".
+Such a value is still recorded as what the holder was built from, so a save that leaves it alone keeps the holder empty, and one that changes it builds again.
+Only the TMDB client's own construction can still fail, and no stored value can make it.
 
-`Connections::apply(config)` builds every client whose values changed, and puts them in place only once all of them are built.
-A client that cannot be built is the error, and then no holder has changed (`apply_that_cannot_build_one_client_changes_none`); here a Jellyfin connection the client refuses is an error too.
+`Connections::build(config)` builds every client whose values changed and changes no holder, and `Connections::swap` then puts them all in place in one step (rule 18).
+A client that cannot be built is the error, and then nothing is to change (`apply_that_cannot_build_one_client_changes_none`); here a refused provider token, release search or Jellyfin connection is an error, so a save that would leave a connection unusable is refused.
 Neither error quotes a proxy address or a key: `build_http_client`'s messages leave the address out, and the Jellyfin client's refusals name the URL but not the key.
 The provider client is rebuilt when the provider or its token changes.
-The release search is rebuilt when its address, its proxy or its minimum interval changes, and its address holds the token when no `SCRAPER_ADDON_URL` is set, so a new token reaches it in the same apply (`a_new_token_reaches_the_release_search_in_the_same_apply`).
+The release search is rebuilt when its address, its proxy or its minimum interval changes, and its address holds the token when no `SCRAPER_ADDON_URL` is set, so a new token reaches it in the same save (`a_new_token_reaches_the_release_search_in_the_same_apply`).
 With an address set, a new token leaves the release search in place.
-The Jellyfin client is rebuilt when any of its three values changes, and the TMDB key is set in place on every apply.
+The Jellyfin client is rebuilt when any of its three values changes, and the TMDB key is set in place on every swap.
 A client whose values did not change is kept with its rate limiter, its caches and its pacing (`a_save_of_an_unrelated_setting_keeps_every_client`).
 
-`apply` holds the record of what the clients were built from under a `std::sync::Mutex` across its build and swap, which never await.
-Its two halves are also `pub(crate)` as `build`, which builds the clients and changes no holder, and `swap`, which puts them in place.
+`build` and `swap` each take the record of what the clients were built from under a `std::sync::Mutex`, and neither awaits.
 `AppState::apply_settings` saves the settings record between them and holds `Connections::saves`, a `tokio` mutex, from the build to its `ConfigHandle::set`, so two saves never interleave (`app_state.md`).
-Nothing in the running service calls `apply` itself; it changes its connections through `apply_settings`.
+That is how the running service changes its connections; `Connections::apply`, the two halves under one hold of that record, is for tests only.
 The jobs learn of a change from the configuration's next `ConfigHandle::set`, which `apply_settings` makes once the new clients are in place.
 The engine and `RepairManager` keep their in-memory state by torrent id when the provider changes.
 
 `ready()` is true while a provider client and a TMDB key are both set: what the library scan, the watchlist jobs and the upgrade pass need.
 `ready_to_run()` is the check those jobs make at the start of each run, and each does nothing when it is false (rule 23): `tasks::scan_tick`, `scheduler::reconcile_job`, the episode monitor's `scheduler::episode_job` and `upgrade::run_upgrade_once`.
-The first check that finds the service not ready warns once, naming what is missing ("No debrid provider token is set", "No TMDB key is set", or "No debrid provider token and no TMDB key are set"), and the first that finds it ready again says so once at info, whichever job checks (`the_change_to_not_ready_and_back_is_logged_once_each`).
+`Connections` keeps what the last check found missing, and each check that finds something else missing logs once, whichever job checks: at warn what is missing now ("No debrid provider token is set", "No TMDB key is set", or "No debrid provider token and no TMDB key are set"), or at info that both are set again (`the_change_to_not_ready_and_back_is_logged_once_each`, `a_change_of_what_is_missing_is_logged_once`).
 The Jellyfin job needs neither, and runs while the Jellyfin holder has a client (`scheduler.md`).
 
 For tests, `Connections::with_clients` builds connections over given clients, recorded as built from a given configuration, and the test apps build theirs with it.

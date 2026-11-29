@@ -1,6 +1,6 @@
 //! The service's four connections: the debrid provider, TMDB, Jellyfin and the release search.
 //! Each is held in a holder whose client can be replaced while the service runs
-//! ([`Connections::apply`]), and each holder may hold none.
+//! ([`Connections::build`], [`Connections::swap`]), and each holder may hold none.
 //!
 //! A call asks its holder for the client at that moment and keeps that client to the call's end, so
 //! a call in flight finishes on the client it started with (rule 20 of the settings design) and the
@@ -17,7 +17,7 @@ use crate::release::RawCandidate;
 use crate::scraper::{MediaKind, Scraper, TorrentioScraper};
 use crate::tmdb_client::TmdbClient;
 use crate::torbox_client::TorBoxClient;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 use tracing::{info, warn};
@@ -27,6 +27,24 @@ const NO_PROVIDER: &str = "no debrid provider is set";
 
 /// What a search through the release search holder says while it holds no client.
 const NO_RELEASE_SEARCH: &str = "no release search is set";
+
+/// [`missing`]'s bit for no provider token.
+const NO_TOKEN: u8 = 1;
+
+/// [`missing`]'s bit for no TMDB key.
+const NO_KEY: u8 = 2;
+
+/// What the jobs need that is not set, as [`NO_TOKEN`] and [`NO_KEY`] bits: 0 when nothing is.
+fn missing(provider: bool, tmdb_key: bool) -> u8 {
+    (if provider { 0 } else { NO_TOKEN }) | (if tmdb_key { 0 } else { NO_KEY })
+}
+
+/// Whether `e` is the error a resolve through an empty [`SwitchProvider`] returns. The real
+/// clients' resolves return only `AppError::Http` and `AppError::Unavailable`, so no other
+/// resolve gives it.
+pub(crate) fn is_no_provider(e: &AppError) -> bool {
+    matches!(e, AppError::Config(message) if message == NO_PROVIDER)
+}
 
 /// A holder's client. The lock is taken only to clone the client out or to replace it.
 struct Slot<T: ?Sized>(RwLock<Option<Arc<T>>>);
@@ -378,11 +396,13 @@ pub struct Connections {
     pub tmdb: Arc<TmdbClient>,
     pub jellyfin: JellyfinHolder,
     pub scraper: Arc<SwitchScraper>,
-    /// What the clients in the holders were built from, so an apply rebuilds only those whose
-    /// values changed. Held across [`Connections::apply`]'s build and swap, which never await.
+    /// What the clients in the holders were built from, so a save rebuilds only those whose
+    /// values changed. Taken by [`Connections::build`] and [`Connections::swap`], which never
+    /// await.
     built: std::sync::Mutex<Inputs>,
-    /// What the last [`Connections::ready_to_run`] found, so each change is logged once.
-    was_ready: AtomicBool,
+    /// What the last [`Connections::ready_to_run`] found missing ([`missing`]), so each change of
+    /// it is logged once.
+    was_missing: AtomicU8,
     /// Taken by `AppState::apply_settings` from its build to its configuration set, so two saves
     /// never interleave.
     pub(crate) saves: tokio::sync::Mutex<()>,
@@ -392,15 +412,31 @@ pub struct Connections {
 }
 
 impl Connections {
-    /// The connections `config` holds, each holder empty where it holds none. A provider client or
-    /// a release search that cannot be built is the error, as at every start before. A Jellyfin
-    /// connection the client refuses leaves the holder empty, with the warning "Failed to create
-    /// Jellyfin client" (`JellyfinClient::from_config`), so a stored value that no longer works
-    /// does not stop the start.
+    /// The connections `config` holds, each holder empty where it holds none. A stored value no
+    /// client can be built from counts as not set, so it never stops the start (rule 23): the
+    /// holder is left empty, with a warning that names the connection and never its value. For the
+    /// provider and the release search the warning gives the client's reason, which holds neither
+    /// the token nor an address; a Jellyfin connection the client refuses gets the warning "Failed
+    /// to create Jellyfin client" (`JellyfinClient::from_config`). The values are still recorded
+    /// as what the holders were built from, so a later save that leaves them alone keeps the holder
+    /// empty, and one that changes them builds again, strictly ([`Self::build`]). Only the TMDB
+    /// client's own construction can fail, and no stored value can make it.
     pub fn new(config: &Config) -> Result<Self, AppError> {
         let inputs = Inputs::of(config);
-        let provider = provider_client(&inputs.provider)?;
-        let search = search_client(&inputs.search)?;
+        let provider = provider_client(&inputs.provider).unwrap_or_else(|e| {
+            warn!(
+                "The stored debrid provider token cannot be used ({e}), so no provider is set until \
+                 it is changed"
+            );
+            None
+        });
+        let search = search_client(&inputs.search).unwrap_or_else(|e| {
+            warn!(
+                "The stored release search cannot be used ({e}), so no release search is set until \
+                 it is changed"
+            );
+            None
+        });
         // A blank key is no key.
         let tmdb = TmdbClient::new(config.tmdb_api_key.clone().unwrap_or_default())?;
         let jellyfin = config
@@ -442,7 +478,7 @@ impl Connections {
             jellyfin: JellyfinHolder::new(jellyfin),
             scraper: Arc::new(SwitchScraper::new(scraper)),
             built: std::sync::Mutex::new(built),
-            was_ready: AtomicBool::new(true),
+            was_missing: AtomicU8::new(0),
             saves: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             ready_checks: std::sync::atomic::AtomicUsize::new(0),
@@ -453,31 +489,34 @@ impl Connections {
         self.built.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Replace the clients whose values in `config` differ from those they were built from, all
-    /// in one step: every client that has to change is built first, and only when all are built
-    /// are they put in place (rule 18). A client that cannot be built is the error, and then no
-    /// holder has changed. A client whose values are unchanged is kept, with its rate limiter, its
-    /// caches and its pacing. The provider client is rebuilt when the provider or its token
-    /// changes, the release search when its base address (which holds the token when no address
-    /// is set), its proxy or its minimum interval changes, and the Jellyfin client when any of its
-    /// three values changes. The TMDB key is set in place. A call in flight finishes on the client
-    /// it started with. The jobs learn of the change from the configuration's next
-    /// `ConfigHandle::set`; `AppState::apply_settings` sets it once the clients are in place.
-    pub fn apply(&self, config: &Config) -> Result<(), AppError> {
+    /// [`Self::build`] then [`Self::swap`], for the tests, under one hold of the record of what
+    /// the clients were built from. The service changes its connections through
+    /// `AppState::apply_settings`, which holds [`Self::saves`] across both.
+    #[cfg(test)]
+    pub(crate) fn apply(&self, config: &Config) -> Result<(), AppError> {
         let mut built = self.lock_built();
         let replacement = Replacement::new(&built, config)?;
         self.put_in_place(replacement, &mut built);
         Ok(())
     }
 
-    /// [`Self::apply`]'s first half: the clients `config` needs, built, with no holder changed.
-    /// `AppState::apply_settings` saves the record between it and [`Self::swap`], holding
-    /// [`Self::saves`] across both, so no other save comes between them.
+    /// Build the clients whose values in `config` differ from those they were built from, and
+    /// change no holder. Every client that has to change is built here, so [`Self::swap`] puts
+    /// them all in place in one step (rule 18). A client that cannot be built is the error, and
+    /// then nothing is to change. A client whose values are unchanged is kept, with its rate
+    /// limiter, its caches and its pacing. The provider client is rebuilt when the provider or its
+    /// token changes, the release search when its base address (which holds the token when no
+    /// address is set), its proxy or its minimum interval changes, and the Jellyfin client when any
+    /// of its three values changes. The TMDB key is set in place. `AppState::apply_settings` saves
+    /// the record between this and [`Self::swap`], holding [`Self::saves`] across both, so no
+    /// other save comes between them.
     pub(crate) fn build(&self, config: &Config) -> Result<Replacement, AppError> {
         Replacement::new(&self.lock_built(), config)
     }
 
-    /// [`Self::apply`]'s second half: put `replacement`'s clients in place.
+    /// Put `replacement`'s clients in place. A call in flight finishes on the client it started
+    /// with. The jobs learn of the change from the configuration's next `ConfigHandle::set`, which
+    /// `AppState::apply_settings` makes once the clients are in place.
     pub(crate) fn swap(&self, replacement: Replacement) {
         self.put_in_place(replacement, &mut self.lock_built());
     }
@@ -510,29 +549,24 @@ impl Connections {
     }
 
     /// [`Self::ready`], for a job about to start a run, which does nothing when it is false (rule
-    /// 23). The first check that finds the service not ready logs, at warn, what is missing, and
-    /// the first that finds it ready again logs that at info: once each, whichever job checks.
+    /// 23). Each check that finds something else missing than the last one did logs once: at warn
+    /// what is missing now, or at info that nothing is, whichever job checks.
     pub fn ready_to_run(&self) -> bool {
         #[cfg(test)]
         self.ready_checks.fetch_add(1, Ordering::SeqCst);
-        let (provider, tmdb) = (self.provider.get().is_some(), self.tmdb.has_api_key());
-        let ready = provider && tmdb;
-        if self.was_ready.swap(ready, Ordering::SeqCst) != ready {
+        let missing = missing(self.provider.get().is_some(), self.tmdb.has_api_key());
+        if self.was_missing.swap(missing, Ordering::SeqCst) != missing {
             const JOBS: &str = "the library scan, the watchlist jobs and the upgrade pass";
-            match (provider, tmdb) {
-                (true, true) => {
-                    info!("A debrid provider token and a TMDB key are set: {JOBS} run again")
-                }
-                (false, false) => warn!(
+            match missing {
+                0 => info!("A debrid provider token and a TMDB key are set: {JOBS} run again"),
+                NO_TOKEN => warn!("No debrid provider token is set: {JOBS} wait until one is"),
+                NO_KEY => warn!("No TMDB key is set: {JOBS} wait until one is"),
+                _ => warn!(
                     "No debrid provider token and no TMDB key are set: {JOBS} wait until both are"
                 ),
-                (false, true) => {
-                    warn!("No debrid provider token is set: {JOBS} wait until one is")
-                }
-                (true, false) => warn!("No TMDB key is set: {JOBS} wait until one is"),
             }
         }
-        ready
+        missing == 0
     }
 
     /// How many times a job asked [`Self::ready_to_run`].
@@ -701,12 +735,17 @@ mod tests {
             let provider = provider.clone();
             async move { listed(&provider).await }
         });
-        entered.notified().await;
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the first call reaches the old client");
         provider.set(Some(named("new")));
         assert_eq!(listed(&provider).await.unwrap(), vec!["new"]);
         provider.set(None);
         release.notify_one();
-        assert_eq!(in_flight.await.unwrap().unwrap(), vec!["old"]);
+        let finished = tokio::time::timeout(Duration::from_secs(5), in_flight)
+            .await
+            .expect("the call in flight finishes");
+        assert_eq!(finished.unwrap().unwrap(), vec!["old"]);
         assert!(listed(&provider).await.is_err());
     }
 
@@ -818,6 +857,7 @@ mod tests {
         for (what, new) in [("proxy", bad_proxy), ("jellyfin", bad_jellyfin)] {
             let e = c.apply(&new).unwrap_err();
             assert!(!e.to_string().contains("pa55word"), "{what}: {e}");
+            assert!(!e.to_string().contains("jf-key"), "{what}: {e}");
             let after = clients(&c);
             assert!(same(&after.0, &before.0), "{what}: the provider");
             assert!(same(&after.1, &before.1), "{what}: the release search");
@@ -947,6 +987,40 @@ mod tests {
         assert_eq!(logs.matches("WARN").count(), 1, "{logs}");
         assert!(logs.contains("No debrid provider token is set"), "{logs}");
         assert_eq!(c.ready_checks(), 8);
+    }
+
+    /// The readiness warning follows what is missing: with nothing set it names both; once the
+    /// token is set and the key is not, one line names the key alone; further checks in that state
+    /// log nothing.
+    #[tokio::test]
+    async fn a_change_of_what_is_missing_is_logged_once() {
+        let mut empty = config("tb-secret-9", None);
+        empty.provider = None;
+        empty.tmdb_api_key = None;
+        let c = Connections::new(&empty).unwrap();
+        let checks = |n: usize| {
+            crate::test_log::capture(tracing::Level::INFO, || {
+                for _ in 0..n {
+                    assert!(!c.ready_to_run());
+                }
+            })
+        };
+        let logs = checks(2);
+        assert_eq!(logs.lines().count(), 1, "{logs}");
+        assert!(
+            logs.contains("No debrid provider token and no TMDB key are set"),
+            "{logs}"
+        );
+
+        let mut token_only = config("tb-secret-9", None);
+        token_only.tmdb_api_key = None;
+        c.apply(&token_only).unwrap();
+        let logs = checks(3);
+        assert_eq!(logs.lines().count(), 1, "{logs}");
+        assert!(logs.contains("WARN"), "{logs}");
+        assert!(logs.contains("No TMDB key is set"), "{logs}");
+        assert!(!logs.contains("tb-secret-9"), "{logs}");
+        assert!(checks(2).is_empty(), "the same state logs nothing again");
     }
 
     /// A test app's connections hold the clients it is given, so the jobs find them ready.

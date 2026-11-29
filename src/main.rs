@@ -344,9 +344,10 @@ async fn serve<H, Fut>(
 }
 
 /// What `main` prints for an error that stops the start once the store is open. A configuration
-/// error (an environment the seed refuses, or a client the record's values cannot build) prints as
-/// "Configuration error: …", as it always has. A settings record that cannot be read or written
-/// prints its own sentence, which says what happened and what to do.
+/// error (an environment the seed refuses, or the TMDB or CDN client failing to build, which no
+/// stored value can cause) prints as "Configuration error: …", as it always has. A settings record
+/// that cannot be read or written prints its own sentence, which says what happened and what to
+/// do.
 fn start_up_error_text(e: &AppError) -> String {
     match e {
         AppError::SettingsRecord(_) => e.to_string(),

@@ -87,7 +87,7 @@ The Settings page groups the rest:
 
 ### A start with no connections
 
-23. With no provider token or no TMDB key in the record, the service still starts. It serves the web UI and an empty library, and runs no job that needs what is missing.
+23. With no provider token or no TMDB key in the record, the service still starts. It serves the web UI and the library as the database last held it, which is empty on a fresh install, and runs no job that needs what is missing. With no provider, a file in that library cannot be read. A stored connection that no client can be built from counts as missing: the log says which, never its value.
 24. Setup then asks in this order: the admin, the connections, the users, the stored Trakt data when there is any, the library, the finished titles, the settings, the confirmation.
 25. The library step needs the library read once. While that first read runs, the step says how far it has got and does not let the admin continue.
 26. Setup is open to anyone who can reach it until it is finished, as it is today. That now includes entering tokens, which the page says.

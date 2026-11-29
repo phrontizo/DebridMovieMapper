@@ -11,8 +11,9 @@ It takes the password reset (from `RESET_PASSWORD_USER` and `RESET_PASSWORD`) ou
 `settings::load_or_seed` gives the settings record, writing one from the environment when the database has none (`settings.md`).
 `settings::warn_env_differing` then warns once, naming each moved variable the environment sets to a value the record does not hold.
 `AppState::build` then builds the `Config`, the connections, the engine and the rest of the shared state from the record and the kept `EnvOnly` (`app_state.md`).
-A record with no provider token or no TMDB key starts too: its holders are empty, the web UI is served, and the jobs that need what is missing do nothing until it is set (rule 23, `connections.md`).
-An environment the seed refuses (both provider tokens set, or a proxy address that is not http(s)), and a record from which a client cannot be built, each print a `Configuration error` to stderr and exit 1.
+A record with no provider token or no TMDB key starts too: its holders are empty, the web UI and the library as the database last held it are served (with no provider, none of its files can be read), and the jobs that need what is missing do nothing until it is set (rule 23, `connections.md`).
+A stored connection no client can be built from counts as missing too, with a warning that names it and never its value.
+An environment the seed refuses (both provider tokens set, or a proxy address that is not http(s)) prints a `Configuration error` to stderr and exits 1, as would the TMDB or CDN client failing to build, which no stored value can cause.
 A settings record that cannot be read, or a seed that cannot be written, prints its own sentence instead (`start_up_error_text`), which says which of the two happened and what the operator can do, and exits 1.
 `exit_on_start_up_error` drops the store before it exits, since `process::exit` runs no destructors and a database left open would need a repair at the next open.
 The configuration is behind a `config::ConfigHandle`, which the acquisition engine, the `AppState` and the WebDAV file system (`DebridFileSystem::with_config`) share, and each reads it through the handle.

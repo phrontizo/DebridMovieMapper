@@ -60,9 +60,11 @@ impl AppState {
     /// (`Connections::new`, each holder empty where the record holds none), the engine, the
     /// repair manager and the WebDAV file system's shared parts, all built with the holders. A
     /// record with no provider token or no TMDB key builds as any other (rule 23): the jobs that
-    /// need what is missing do nothing until it is set. A password reset in `env` is dropped, so
-    /// the values kept never hold the password; `main` takes it out first and applies it itself.
-    /// A client that cannot be built is the error.
+    /// need what is missing do nothing until it is set. A stored connection no client can be built
+    /// from counts as missing, with a warning that names it and never its value
+    /// (`Connections::new`). A password reset in `env` is dropped, so the values kept never hold
+    /// the password; `main` takes it out first and applies it itself. Only a client no stored value
+    /// can break (the TMDB client, the CDN client) failing to build is the error.
     pub fn build(store: Store, stored: &Settings, env: EnvOnly) -> Result<Self, AppError> {
         let (_, env) = env.take_password_reset();
         let config = stored.to_config(&env);
@@ -73,8 +75,9 @@ impl AppState {
         } else {
             info!("Jellyfin notification disabled (the settings need JELLYFIN_URL, JELLYFIN_API_KEY and JELLYFIN_RCLONE_MOUNT_PATH)");
         }
-        if config.acquisition.scraper_proxy_url.is_some() {
-            // Don't log the URL — it may contain proxy credentials.
+        if config.acquisition.scraper_proxy_url.is_some() && connections.scraper.get().is_some() {
+            // Only when a release search was built to use it. Don't log the URL — it may contain
+            // proxy credentials.
             info!("Scraper requests routed through the configured HTTP proxy");
         }
         // reqwest's builder essentially never fails, but an error keeps start-up failures uniform
@@ -306,6 +309,51 @@ mod tests {
         assert_eq!(config.watchlist.removal_delay_secs, 1);
         assert!(changed.has_changed().unwrap(), "the jobs are woken");
         assert_eq!(crate::settings::load(&store).await.unwrap(), Some(new));
+    }
+
+    /// A stored token no provider client can be built from (one with a line break, which no
+    /// HTTP header holds) does not stop the start: it counts as not set. The provider holder is
+    /// empty, the service is not ready, and one warning names the provider connection and holds no
+    /// part of the token.
+    #[test]
+    fn a_stored_token_no_client_can_be_built_from_does_not_stop_the_start() {
+        let stored = settings("s3cr3t\nt0ken", None);
+        let mut built = None;
+        let logs = crate::test_log::capture(tracing::Level::WARN, || {
+            built = Some(AppState::build(Store::in_memory(), &stored, env()));
+        });
+        let app = built.unwrap().expect("the service starts");
+        assert!(app.connections.provider.get().is_none());
+        assert!(!app.connections.ready());
+        assert_eq!(logs.matches("WARN").count(), 1, "{logs}");
+        assert!(logs.contains("debrid provider token"), "{logs}");
+        assert!(
+            !logs.contains("s3cr3t") && !logs.contains("t0ken"),
+            "{logs}"
+        );
+    }
+
+    /// A stored release search no client can be built from (a proxy address that is not
+    /// http(s), which the seed refuses but a stored record can hold) does not stop the start
+    /// either: the release search holder is empty, and one warning names the release search and
+    /// holds no part of the address.
+    #[test]
+    fn a_stored_release_search_that_cannot_be_built_does_not_stop_the_start() {
+        let mut stored = settings("tok1", None);
+        stored.debrid.scraper_proxy_url = Some("socks5://user:pa55word@proxy:1080".into());
+        let mut built = None;
+        let logs = crate::test_log::capture(tracing::Level::WARN, || {
+            built = Some(AppState::build(Store::in_memory(), &stored, env()));
+        });
+        let app = built.unwrap().expect("the service starts");
+        assert!(app.connections.scraper.get().is_none());
+        assert!(app.connections.provider.get().is_some());
+        assert_eq!(logs.matches("WARN").count(), 1, "{logs}");
+        assert!(logs.contains("release search"), "{logs}");
+        assert!(
+            !logs.contains("pa55word") && !logs.contains("socks5"),
+            "{logs}"
+        );
     }
 
     /// Rule 23: a database with no settings and an environment with none start the service. The

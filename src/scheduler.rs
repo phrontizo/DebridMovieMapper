@@ -439,14 +439,16 @@ async fn wait_until_on(
 /// The Jellyfin job: `job` runs while `jellyfin` holds a client, and waits for a configuration
 /// change while it holds none, with no timer. A client is used as soon as one is there: at
 /// start-up, or at the first change that finds one (rule 20, and the configuration is set only once
-/// the new clients are in place), the first run comes at once, and the runs then follow every
-/// `JELLYFIN_SYNC_INTERVAL_SECS`, read before each wait, as in [`periodic`]. A change that finds
+/// the new clients are in place), `turned_on` is called and the first run comes at once, and the
+/// runs then follow every `JELLYFIN_SYNC_INTERVAL_SECS`, read before each wait, as in
+/// [`periodic`]. A change from one client to another starts nothing early. A change that finds
 /// the holder empty ends the wait in progress, and no run follows until one finds a client again;
 /// a run in progress ends on the client it started with, and no run follows it.
 async fn jellyfin_schedule<F, Fut>(
     config: crate::config::ConfigHandle,
     jellyfin: crate::connections::JellyfinHolder,
     mut shutdown: watch::Receiver<bool>,
+    mut turned_on: impl FnMut(),
     mut job: F,
 ) where
     F: FnMut() -> Fut,
@@ -469,6 +471,7 @@ async fn jellyfin_schedule<F, Fut>(
             "Jellyfin watch sync enabled: every {}s",
             interval().as_secs()
         );
+        turned_on();
         match schedule(
             FirstRun::Now,
             &interval,
@@ -484,6 +487,29 @@ async fn jellyfin_schedule<F, Fut>(
             Ended::TurnedOff => {}
         }
     }
+}
+
+/// The Jellyfin job as `run` spawns it: [`jellyfin_job`] on [`jellyfin_schedule`], over `app`'s
+/// configuration and Jellyfin holder, with the time of the last full read kept between its runs.
+/// That time is forgotten each time the schedule turns on, so a connection set while none was
+/// gets a full read at once, whatever webhook events have arrived: it may name another server.
+async fn jellyfin_task(app: AppState, shutdown: watch::Receiver<bool>) {
+    // In memory only, so the first wake after a restart always reads.
+    let last_full_read = Arc::new(AtomicU64::new(0));
+    let forget = last_full_read.clone();
+    let (config, holder) = (app.config.clone(), app.jellyfin_client.clone());
+    jellyfin_schedule(
+        config,
+        holder,
+        shutdown,
+        move || forget.store(0, Ordering::SeqCst),
+        move || {
+            let app = app.clone();
+            let last_full_read = last_full_read.clone();
+            async move { jellyfin_job(&app, &last_full_read, crate::now_unix_secs()).await }
+        },
+    )
+    .await;
 }
 
 /// How long the upgrade job waits before its first pass: what is left of the read-activity start-up
@@ -888,19 +914,7 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
     )));
 
     // The Jellyfin job runs whether Jellyfin is set or not, and reads only while it is.
-    let jellyfin_app = app.clone();
-    // In memory only, so the first wake after a restart always reads.
-    let last_full_read = Arc::new(AtomicU64::new(0));
-    handles.push(tokio::spawn(jellyfin_schedule(
-        app.config.clone(),
-        app.jellyfin_client.clone(),
-        shutdown.clone(),
-        move || {
-            let app = jellyfin_app.clone();
-            let last_full_read = last_full_read.clone();
-            async move { jellyfin_job(&app, &last_full_read, crate::now_unix_secs()).await }
-        },
-    )));
+    handles.push(tokio::spawn(jellyfin_task(app.clone(), shutdown.clone())));
 
     // The upgrade job runs whether the engine is on or not, and passes only while it is on.
     let delay_app = app.clone();
@@ -1610,6 +1624,7 @@ mod tests {
             app.config.clone(),
             app.jellyfin_client.clone(),
             rx,
+            || {},
             counting_job(&runs),
         ));
         settle().await;
@@ -2917,6 +2932,52 @@ mod tests {
             4,
             "the last event is over an hour old, so every wake reads again"
         );
+    }
+
+    /// Whether `server` has been asked for `n` full reads within five seconds.
+    async fn full_reads_reach(server: &crate::test_loopback::Loopback, n: usize) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while full_reads(server) < n {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// A Jellyfin connection set while the service runs, after it was cleared, gets a full read at
+    /// once, even while webhook events are arriving and the last full read is under an hour old:
+    /// the server it names may be another one.
+    #[tokio::test]
+    async fn a_connection_set_again_gets_a_full_read_at_once_whatever_events_arrived() {
+        use crate::test_loopback::{serve_fn, Reply};
+        let server = serve_fn(|_| Reply::json(200, r#"{"Items":[],"TotalRecordCount":0}"#)).await;
+        let app = jellyfin_app(&server).await;
+        let mut c = (*app.config.get()).clone();
+        c.watchlist.jellyfin_sync_interval_secs = 3600;
+        app.config.set(c);
+        let saved = || app.config.set((*app.config.get()).clone());
+        let (tx, rx) = watch::channel(false);
+        let job = tokio::spawn(jellyfin_task(app.clone(), rx));
+        assert!(full_reads_reach(&server, 1).await, "the first run reads");
+
+        app.jellyfin_events
+            .store(crate::now_unix_secs(), Ordering::SeqCst);
+        let client = app.jellyfin_client.get();
+        app.jellyfin_client.set(None);
+        saved();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        app.jellyfin_client.set(client);
+        saved();
+        assert!(
+            full_reads_reach(&server, 2).await,
+            "set again: a full read at once, whatever events arrived"
+        );
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), job)
+            .await
+            .expect("shutdown ends the job")
+            .unwrap();
     }
 
     // Task 22 notes, ruling 7

@@ -397,8 +397,8 @@ async fn refresh_fileless_infos(
 enum TickEnd {
     /// Shutdown was requested during identification (the progress so far was saved).
     Shutdown,
-    /// The listing failed (nothing after it ran), or was a suspect wholesale-empty one (only
-    /// `observe` ran).
+    /// The service was not ready (no provider or no TMDB key: nothing ran), the listing failed
+    /// (nothing after it ran), or it was a suspect wholesale-empty one (only `observe` ran).
     Skipped,
     /// The library was refreshed from this tick's listing: what the VFS was built from.
     #[cfg_attr(not(test), allow(dead_code))]

@@ -107,7 +107,8 @@ The jobs:
 
 Every job always runs: the upgrade job passes only while `UPGRADE_INTERVAL_SECS` is not 0, and the Jellyfin watch sync reads only while a Jellyfin client is set.
 The scan tick, the reconcile run, the episode monitor's run and the upgrade pass each ask `Connections::ready_to_run` first, and do nothing while no provider or no TMDB key is set.
-The service starts without them and serves the web UI, and while no provider is set a WebDAV read fails without starting a repair (`docs/modules/connections.md`).
+The service starts without them and serves the web UI and the library as the database last held it, which is empty on a fresh install; while no provider is set none of its files can be read, and a read fails without starting a repair (`docs/modules/connections.md`).
+A stored token or release search that no client can be built from counts as missing, and the log says which, never its value.
 
 ## The setup gate
 

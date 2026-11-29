@@ -11,11 +11,12 @@ It is kept in memory, so a restart starts with none.
 
 `AppState::build(store, stored, env)` is what start-up builds once the settings record is loaded (`main.md`).
 It drops any password reset `env` holds, builds the `Config` from the record (`Settings::to_config`), and the connections it holds (`Connections::new`), each holder empty where the record holds none.
-It logs the scan interval, whether Jellyfin notification is on, and whether the release search goes through a proxy, without the proxy's address.
+It logs the scan interval, whether Jellyfin notification is on, and, when a release search was built and a proxy is set, that the search goes through the proxy, without its address.
 It builds the CDN HTTP client, the title validator over the TMDB client, the prober, the configuration handle, the engine and the repair manager, the last two over the provider holder, so none of them changes type and each call they make goes to the client set at that moment.
 A record with no provider token or no TMDB key builds as any other (rule 23): the jobs that need them do nothing until both are set (`connections.md`).
+A stored connection no client can be built from counts as missing: its holder is left empty with a warning that names it and never its value, and the state builds (`a_stored_token_no_client_can_be_built_from_does_not_stop_the_start`, `a_stored_release_search_that_cannot_be_built_does_not_stop_the_start`).
 `the_service_starts_with_an_empty_record` builds the state from the record an empty environment seeds, runs the scheduler, and checks that the WebDAV root lists empty `Movies/` and `Shows/`, that `/ui` leads to setup, and that the scan loop, the reconcile job and the episode monitor looked and asked neither the provider, TMDB nor the release search anything.
-A client that cannot be built is the error.
+Only the TMDB or the CDN client failing to build, which no stored value can cause, is an error.
 `dav_handler()` gives the WebDAV handler over the state: a `dav_fs::DebridFileSystem` over the provider holder, the VFS, the repair manager, the CDN client and the read tracker, which reads `CDN_FIRST_READ_MB` from the configuration at each open, with the 2 MB read buffer.
 
 `apply_settings(new)` saves `new` as the settings record and runs on it.
