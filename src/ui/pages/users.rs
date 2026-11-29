@@ -120,7 +120,9 @@ where
                     post_password(&ctx, id, &form, cookie(&headers, SESSION_COOKIE)).await
                 }
                 Route::User(id, Action::Role) => post_role(&ctx, id, &form).await,
-                Route::User(id, Action::Link) => post_link(&ctx, id, &form).await,
+                Route::User(id, Action::Link) => {
+                    post_link(&ctx, id, &form, cookie(&headers, SESSION_COOKIE)).await
+                }
             }
         }
         _ => not_found(Some(&ctx.user)),
@@ -185,33 +187,49 @@ async fn post_add(ctx: &Ctx, form: &Form) -> Response<Body> {
 /// user's sessions apart from the one that sent the form, since sessions opened with the old
 /// password must not survive a reset.
 async fn post_password(ctx: &Ctx, id: &str, form: &Form, session: Option<&str>) -> Response<Body> {
-    let store = &ctx.app.store;
     let password = match form.get("clear") {
         Some(_) => None,
         None => Some(form.get("password").unwrap_or_default()),
     };
-    if let Err(e) = users::set_password(store, id, password).await {
+    if let Err(e) = users::set_password(&ctx.app.store, id, password).await {
         return refused(ctx, &e, "").await;
     }
-    match store
+    end_other_sessions(ctx, id, session, USERS, "The password was changed").await
+}
+
+/// After a change to how user `id` signs in, end their sessions apart from `session`, the one that
+/// sent the form, and go to `to`. When they cannot be ended, the page says that `changed`, and that
+/// the sessions opened before it were not ended.
+async fn end_other_sessions(
+    ctx: &Ctx,
+    id: &str,
+    session: Option<&str>,
+    to: &str,
+    changed: &str,
+) -> Response<Body> {
+    match ctx
+        .app
+        .store
         .remove_sessions_of(id.to_string(), session.map(str::to_string))
         .await
     {
         Ok(ended) => {
             if ended > 0 {
-                info!("Ended {ended} session(s) of user {id} after a password change");
+                info!("Ended {ended} session(s) of user {id} after a change to how they sign in");
             }
-            redirect(USERS)
+            redirect(to)
         }
         Err(e) => {
-            warn!("The sessions of user {id} were not ended after a password change: {e}");
+            warn!(
+                "The sessions of user {id} were not ended after a change to how they sign in: {e}"
+            );
             message(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Some(&ctx.user),
                 "Sessions not ended",
                 html! {
-                    "The password was changed, but the sessions opened with the old one could not "
-                    "be ended. " a href=(USERS) { "Set the password again" } " to try once more."
+                    (changed) ", but the sessions opened before the change could not be ended. "
+                    a href=(USERS) { "Make the change again" } " to try once more."
                 },
             )
         }
@@ -234,11 +252,21 @@ async fn post_role(ctx: &Ctx, id: &str, form: &Form) -> Response<Body> {
 }
 
 /// `POST /ui/users/{id}/link`: link the user to the Jellyfin account the form chose from the list
-/// read for this request, taking their first reading with the link
-/// ([`users::link_jellyfin_with_reading`]), or unlink them on an empty choice. After a link the
-/// page says how many titles on their list they have already finished.
-async fn post_link(ctx: &Ctx, id: &str, form: &Form) -> Response<Body> {
+/// read for this request, taking that account's reading with the link
+/// ([`users::link_jellyfin_with_reading`]), or unlink them on an empty choice. The account the user
+/// already has, or no account for a user with none, changes nothing. Removing a link, or moving it
+/// to another account, ends the user's sessions apart from the one that sent the form. After a link
+/// the page says how many titles on their list they have already finished.
+async fn post_link(ctx: &Ctx, id: &str, form: &Form, session: Option<&str>) -> Response<Body> {
     let store = &ctx.app.store;
+    let current = store
+        .get_user(id.to_string())
+        .await
+        .map(|u| u.jellyfin_user_id);
+    let posted = form.get("jellyfin").filter(|j| !j.is_empty());
+    if current.as_ref().is_some_and(|c| c.as_deref() == posted) {
+        return redirect(USERS);
+    }
     let client = ctx.app.jellyfin_client.as_deref();
     let link = match chosen_link(client, form).await {
         Ok(link) => link,
@@ -257,6 +285,9 @@ async fn post_link(ctx: &Ctx, id: &str, form: &Form) -> Response<Body> {
         (Some(_), None) => Err(UserError::JellyfinUnreadable),
     };
     match result {
+        Ok(to) if current.flatten().is_some() => {
+            end_other_sessions(ctx, id, session, &to, "The Jellyfin link was changed").await
+        }
         Ok(to) => redirect(&to),
         Err(e) => refused(ctx, &e, "").await,
     }
@@ -305,18 +336,23 @@ fn titles(n: usize) -> String {
 
 /// What the page says after a change that succeeded, from the query its redirect carried: a link
 /// (`linked=<id>&finished=<n>`), or a user added whose watch state could not be read
-/// (`unread=<id>`). Anything else, or a user who no longer exists, says nothing.
+/// (`unread=<id>`). Either names a user who exists and has a Jellyfin link, so a URL made by hand
+/// cannot report a link that is not there; anything else says nothing.
 async fn notice(ctx: &Ctx, query: Option<&str>) -> Option<String> {
     let query = Form::parse(query?.as_bytes()).ok()?;
-    let named = |field: &str| {
-        query
+    let linked_user = |field: &str| {
+        let id = query
             .get(field)
             .filter(|id| is_user_id(id))
-            .map(str::to_string)
+            .map(str::to_string);
+        async move {
+            let user = ctx.app.store.get_user(id?).await?;
+            user.jellyfin_user_id.is_some().then_some(user.name)
+        }
     };
-    if let Some(id) = named("linked") {
+    if query.get("linked").is_some() {
         let finished: usize = query.get("finished")?.parse().ok()?;
-        let name = ctx.app.store.get_user(id).await?.name;
+        let name = linked_user("linked").await?;
         let what = match finished {
             0 => format!("{name} has not finished any of the titles on their list."),
             1 => format!(
@@ -330,7 +366,7 @@ async fn notice(ctx: &Ctx, query: Option<&str>) -> Option<String> {
         };
         return Some(format!("{name} is linked to Jellyfin. {what}"));
     }
-    let name = ctx.app.store.get_user(named("unread")?).await?.name;
+    let name = linked_user("unread").await?;
     Some(format!(
         "{name} was added, but Jellyfin could not be read just now. Their watch state is read at \
          the next sync."
@@ -1210,6 +1246,104 @@ mod tests {
             ),
             "{body}"
         );
+    }
+
+    // Fix round 1, finding 2
+    #[tokio::test]
+    async fn linking_a_user_to_the_jellyfin_account_they_have_changes_nothing() {
+        let jellyfin = fake_jellyfin(false).await;
+        let f = fixture(Some(&jellyfin.base)).await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        let link = format!("/ui/users/{}/link", jo.id);
+        let resp = f.post(&link, "jellyfin=jf-jo").await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let linked = f.store.get_user(jo.id.clone()).await.unwrap();
+        let jo_token = session(&f.store, &jo).await;
+        let asked = jellyfin.heads().len();
+
+        let resp = f.post(&link, "jellyfin=jf-jo").await;
+
+        assert_eq!(location(&resp), "/ui/users");
+        assert_eq!(jellyfin.heads().len(), asked, "Jellyfin is not asked again");
+        assert_eq!(f.store.get_user(jo.id.clone()).await.unwrap(), linked);
+        assert!(f.store.get_session(jo_token.clone()).await.is_some());
+        // "Not linked" sent for a user who has no link changes nothing either.
+        let kim = person(&f.store, "Kim", Role::User).await;
+        let kim_token = session(&f.store, &kim).await;
+        let resp = f
+            .post(&format!("/ui/users/{}/link", kim.id), "jellyfin=")
+            .await;
+        assert_eq!(location(&resp), "/ui/users");
+        assert_eq!(f.store.get_user(kim.id.clone()).await.unwrap(), kim);
+        assert!(f.store.get_session(kim_token).await.is_some());
+    }
+
+    // Fix round 1, finding 6
+    #[tokio::test]
+    async fn removing_or_changing_a_users_jellyfin_link_ends_their_other_sessions() {
+        let jellyfin = fake_jellyfin(false).await;
+        let f = fixture(Some(&jellyfin.base)).await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        let link = format!("/ui/users/{}/link", jo.id);
+        let before_any = session(&f.store, &jo).await;
+        let resp = f.post(&link, "jellyfin=jf-jo").await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert!(
+            f.store.get_session(before_any.clone()).await.is_some(),
+            "a first link ends no session"
+        );
+
+        // Moved to another account.
+        let resp = f.post(&link, "jellyfin=jf-sam").await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let moved = f.store.get_user(jo.id.clone()).await.unwrap();
+        assert_eq!(moved.jellyfin_user_id.as_deref(), Some("jf-sam"));
+        assert!(f.store.get_session(before_any).await.is_none());
+
+        // Removed.
+        let after_move = session(&f.store, &jo).await;
+        let resp = f.post(&link, "jellyfin=").await;
+        assert_eq!(location(&resp), "/ui/users");
+        assert_eq!(
+            f.store.get_user(jo.id).await.unwrap().jellyfin_user_id,
+            None
+        );
+        assert!(f.store.get_session(after_move).await.is_none());
+        assert!(f.store.get_session(f.token.clone()).await.is_some());
+
+        // An admin who removes their own link keeps the session that sent the form.
+        let resp = f
+            .post(&format!("/ui/users/{}/link", f.alex.id), "jellyfin=jf-sam")
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let alex_other = session(&f.store, &f.alex).await;
+        let resp = f
+            .post(&format!("/ui/users/{}/link", f.alex.id), "jellyfin=")
+            .await;
+        assert_eq!(location(&resp), "/ui/users");
+        assert!(f.store.get_session(alex_other).await.is_none());
+        assert!(f.store.get_session(f.token.clone()).await.is_some());
+    }
+
+    // Fix round 1, finding 4
+    #[tokio::test]
+    async fn a_notice_shows_only_for_a_user_who_exists_and_has_a_jellyfin_link() {
+        let f = fixture(None).await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        for query in [
+            format!("linked={}&finished=2", jo.id),
+            format!("unread={}", jo.id),
+            "linked=ffffffffffffffff&finished=1".to_string(),
+            "unread=ffffffffffffffff".to_string(),
+        ] {
+            let (status, body) = f.get(&format!("/ui/users?{query}")).await;
+            assert_eq!(status, StatusCode::OK, "{query}");
+            assert!(!body.contains("class=\"notice\""), "{query}: {body}");
+            assert!(
+                !body.contains("is linked to Jellyfin") && !body.contains("was added"),
+                "{query}: {body}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -8,8 +8,9 @@ The record types for per-user watchlists.
 `Remove` is a removal the user asks for.
 `RemoveFinished` takes an entry off because its user finished the title, and carries the `added_at` and `counts_from` of the entry the decision was made on.
 The store applies it only while the stored entry still has those values and is not kept forever.
-`CountFrom` makes an entry count watching from a time, because its user had already finished the title by watch state the entry was made without: a Jellyfin link made after the entry (`users::link_jellyfin_with_reading`).
-It carries the entry's `added_at`, and the store applies it only while the stored entry has that `added_at` and no `counts_from`; it changes nothing else about the entry and never touches the leaving table.
+`CountFrom` makes an entry count watching from a time, because watch state the entry was made without would otherwise count against it: the reading a Jellyfin link brings (`users::link_jellyfin_with_reading`).
+It carries the entry's `added_at` and the `counts_from` it had when the decision was made (`was`), and the store applies it only while the stored entry still has both, as it does for `RemoveFinished`.
+It changes nothing else about the entry and never touches the leaving table.
 `Store::apply_list_changes` applies a batch of them (see `store.md`).
 
 The list rules are pure functions over data.

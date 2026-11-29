@@ -36,7 +36,7 @@ The `leaving` table maps a `title_key` to the time its last entry left, and a ti
 An `Add` also deletes that user's `list_left` row for the title, a `Remove` of an existing entry writes one, and a `Remove` or `SetKeep` of an entry that does not exist changes nothing.
 A `RemoveFinished` takes an entry off only while the stored entry is the one the decision was made on: the same `added_at` and `counts_from`, and not kept forever.
 It then writes the `list_left` row with `LeftReason::Finished` and keeps the leaving rule as a `Remove` does; otherwise it changes nothing.
-A `CountFrom` sets an entry's `counts_from` only while the stored entry has the `added_at` it names and no `counts_from`, changes nothing else, and touches no leaving row.
+A `CountFrom` sets an entry's `counts_from` only while the stored entry has the `added_at` it names and the `counts_from` it names as `was`, changes nothing else, and touches no leaving row.
 `set_leaving_if_unlisted` starts the clock for titles nobody lists and keeps an older clock, and `clear_leaving` drops one.
 `clear_leaving_where_unowned` clears, in one write transaction, the leaving row and the fetch misses of every title that has a leaving row and no owned record at all, and returns those titles sorted.
 A storage error on the owned table fails the call and changes nothing, since an owned record left unread would make its title look unowned.

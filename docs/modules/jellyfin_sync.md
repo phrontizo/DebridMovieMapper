@@ -22,7 +22,7 @@ An item that is neither played nor started is left out when the store holds no s
 When the store does hold state for it, the update is kept, which is how marking an item unplayed in Jellyfin clears it.
 An item with no `last_played_at` that is played or has a resume position keeps the stored time when its played mark and position are unchanged, and takes the time of the pass otherwise.
 
-`sync_user` reads the user's items first, then the stored state of the titles they map to, then calls `Store::merge_watch` once.
+`sync_user` reads the user's items first, then the stored state of the titles they map to (`stored_state_of`, which `users::link_jellyfin_with_reading` uses too), then calls `Store::merge_watch` once.
 If the read fails it returns the error and writes nothing.
 On a user's first reading, when the store holds no watch state for them at all (`Store::has_watch_state`), an undated item is timed one second before their `tracking_since`, or before the sync when that is unset.
 Everything a first reading reports happened before tracking began, and an undated item timed at the sync would count as the user having just started the title, putting it on their list.

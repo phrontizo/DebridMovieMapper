@@ -147,6 +147,31 @@ pub(crate) fn updates_for(
     updates
 }
 
+/// The user's stored watch state of each title `items` map to: the state [`updates_for`] times an
+/// undated change against. A title with no stored state is left out.
+pub(crate) async fn stored_state_of(
+    store: &Store,
+    user_id: &str,
+    items: &[JellyfinItem],
+    mount_path: &str,
+) -> HashMap<(MediaType, u64), TitleWatch> {
+    let titles: HashSet<(MediaType, u64)> = items
+        .iter()
+        .flat_map(|i| titles_of_item(i, mount_path))
+        .map(|(mt, id, _)| (mt, id))
+        .collect();
+    let mut stored = HashMap::new();
+    for (media_type, tmdb_id) in titles {
+        if let Some(w) = store
+            .get_watch(user_id.to_string(), media_type.clone(), tmdb_id)
+            .await
+        {
+            stored.insert((media_type, tmdb_id), w);
+        }
+    }
+    stored
+}
+
 /// The time an undated item takes in a sync at `now`. On the user's first reading, when the store
 /// holds no watch state for them at all, everything Jellyfin reports happened before tracking
 /// began, so it is timed one second before `tracking_since` (or before `now` when that is unset).
@@ -174,20 +199,7 @@ pub async fn sync_user(
     let items = jellyfin.user_items(jellyfin_user_id).await?;
     let first_reading = !store.has_watch_state(user.id.clone()).await?;
     let mount = jellyfin.mount_path();
-    let titles: HashSet<(MediaType, u64)> = items
-        .iter()
-        .flat_map(|i| titles_of_item(i, mount))
-        .map(|(mt, id, _)| (mt, id))
-        .collect();
-    let mut previous = HashMap::new();
-    for (media_type, tmdb_id) in titles {
-        if let Some(w) = store
-            .get_watch(user.id.clone(), media_type.clone(), tmdb_id)
-            .await
-        {
-            previous.insert((media_type, tmdb_id), w);
-        }
-    }
+    let previous = stored_state_of(store, &user.id, &items, mount).await;
     let stamp = undated_stamp(user, first_reading, now);
     let updates = updates_for(&items, mount, &previous, stamp);
     let count = updates.len();

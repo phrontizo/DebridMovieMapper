@@ -366,12 +366,13 @@ fn apply_list_changes_in(
                     media_type,
                     tmdb_id,
                     added_at,
+                    was,
                     counts_from,
                 } => {
-                    // Only the entry the decision was made on, and only while it has no time.
+                    // Only the entry the decision was made on.
                     let key = list_key(&user_id, &media_type, tmdb_id);
                     if let Some(mut entry) = stored(&entries, &key)?
-                        .filter(|e| e.added_at == added_at && e.counts_from.is_none())
+                        .filter(|e| e.added_at == added_at && e.counts_from == was)
                     {
                         entry.counts_from = Some(counts_from);
                         let bytes = serde_json::to_vec(&entry).map_err(json_err)?;
@@ -2206,7 +2207,8 @@ impl Store {
     /// `leaving` row exactly when no user lists it, and the row holds `now`. An `Add` drops that
     /// user's `list_left` row for the title, a `Remove` of an existing entry writes one, and a
     /// `Remove` or `SetKeep` of an entry that does not exist changes nothing. A `CountFrom` changes
-    /// only the entry's `counts_from` and touches no `leaving` row.
+    /// only the `counts_from` of the entry it names, while that entry still has the `added_at` and
+    /// `counts_from` it was decided on, and touches no `leaving` row.
     pub async fn apply_list_changes(
         &self,
         changes: Vec<ListChange>,
@@ -6215,40 +6217,63 @@ mod tests {
         }
     }
 
-    fn count_from(added_at: u64, counts_from: u64) -> ListChange {
+    /// u1's movie 7 entry, added at `added_at` and counting from `was`, to count from `counts_from`.
+    fn count_from(added_at: u64, was: Option<u64>, counts_from: u64) -> ListChange {
         ListChange::CountFrom {
             user_id: "u1".into(),
             media_type: MediaType::Movie,
             tmdb_id: 7,
             added_at,
+            was,
             counts_from,
         }
     }
 
-    // Task 17 notes, ruling 5
+    // Task 17 notes, ruling 5, and fix round 1, finding 1
     #[tokio::test]
     async fn count_from_sets_counts_from_only_on_the_entry_it_was_decided_on() {
-        let st = Store::in_memory();
-        st.apply_list_changes(vec![ListChange::Add(entry_7(10, None))], 10)
-            .await
-            .unwrap();
-        st.apply_list_changes(vec![count_from(10, 300)], 300)
-            .await
-            .unwrap();
-        assert_eq!(st.all_list_entries().await, vec![entry_7(10, Some(300))]);
-        assert!(st.all_left().await.is_empty());
-        assert!(st.all_leaving().await.is_empty());
+        for (label, stored, change) in [
+            ("no time", entry_7(10, None), count_from(10, None, 300)),
+            (
+                "a time",
+                entry_7(10, Some(20)),
+                count_from(10, Some(20), 300),
+            ),
+        ] {
+            let st = Store::in_memory();
+            st.apply_list_changes(vec![ListChange::Add(stored)], 10)
+                .await
+                .unwrap();
+            st.apply_list_changes(vec![change], 300).await.unwrap();
+            assert_eq!(
+                st.all_list_entries().await,
+                vec![entry_7(10, Some(300))],
+                "{label}"
+            );
+            assert!(st.all_left().await.is_empty(), "{label}");
+            assert!(st.all_leaving().await.is_empty(), "{label}");
+        }
 
         for (label, stored, change) in [
             (
                 "already counts from a time",
                 entry_7(10, Some(20)),
-                count_from(10, 300),
+                count_from(10, None, 300),
+            ),
+            (
+                "counts from another time",
+                entry_7(10, Some(20)),
+                count_from(10, Some(21), 300),
+            ),
+            (
+                "counts from no time",
+                entry_7(10, None),
+                count_from(10, Some(20), 300),
             ),
             (
                 "added at another time",
                 entry_7(11, None),
-                count_from(10, 300),
+                count_from(10, None, 300),
             ),
         ] {
             let st = Store::in_memory();
@@ -6266,7 +6291,7 @@ mod tests {
         st.set_leaving_if_unlisted(vec![(MediaType::Movie, 7)], 50)
             .await
             .unwrap();
-        st.apply_list_changes(vec![count_from(10, 300)], 300)
+        st.apply_list_changes(vec![count_from(10, None, 300)], 300)
             .await
             .unwrap();
         assert!(st.all_list_entries().await.is_empty());

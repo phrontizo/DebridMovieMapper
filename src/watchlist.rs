@@ -80,15 +80,17 @@ pub enum ListChange {
         added_at: u64,
         counts_from: Option<u64>,
     },
-    /// Make an entry count watching from `counts_from`, because its user has already finished the
-    /// title by watch state the entry was made without (a Jellyfin link made after the entry).
-    /// Applied only while the stored entry has this `added_at` and no `counts_from`; otherwise it
-    /// changes nothing. It changes nothing else about the entry and never touches the leaving table.
+    /// Make an entry count watching from `counts_from`, because watch state the entry was made
+    /// without would otherwise count against it (a Jellyfin link made after the entry). Applied
+    /// only while the stored entry is the one the decision was made on: this `added_at` and the
+    /// `counts_from` it had then (`was`). Otherwise it changes nothing. It changes nothing else
+    /// about the entry and never touches the leaving table.
     CountFrom {
         user_id: String,
         media_type: MediaType,
         tmdb_id: u64,
         added_at: u64,
+        was: Option<u64>,
         counts_from: u64,
     },
 }

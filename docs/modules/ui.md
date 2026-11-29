@@ -153,7 +153,7 @@ The `{id}` in a path is a user id, 16 lowercase hex characters, and any other id
 | `POST /ui/users/{id}/remove` | Removes the user (`users::remove_user`). |
 | `POST /ui/users/{id}/password` | Sets a password, or clears it when the form sends `clear` (`users::set_password`). |
 | `POST /ui/users/{id}/role` | Makes the user an admin or a user (`users::set_role`); a `role` other than `admin` or `user` answers 400. |
-| `POST /ui/users/{id}/link` | Links the user to a Jellyfin account (`users::link_jellyfin_with_reading`), or unlinks them on an empty choice (`users::link_jellyfin`). |
+| `POST /ui/users/{id}/link` | Links the user to a Jellyfin account (`users::link_jellyfin_with_reading`), or unlinks them on an empty choice (`users::link_jellyfin`). The account the user already has changes nothing. |
 | `POST /ui/users/direct-add` | Stores who receives titles added to the library directly. |
 
 The page changes a user only through those `users::` functions and never writes a user record itself.
@@ -168,12 +168,15 @@ The link forms offer the accounts `JellyfinClient::users` returns, read for the 
 When that list cannot be read, the page says so and offers no link form.
 A link to an account the list no longer has stays chosen in its form, so sending the form unchanged does not unlink.
 
-A link goes through `users::link_jellyfin_with_reading` (`users.md`), which takes the user's first watch reading as part of the link, so their history from before the link never takes a title off their list.
+A link goes through `users::link_jellyfin_with_reading` (`users.md`), which takes the account's reading as part of the link and starts tracking at the link, so the user's history from before it neither takes a title off their list nor puts one on it.
+Sending the form with the account the user already has, or with no account for a user who has none, changes nothing and redirects to `/ui/users`, so a second press of "Link" does not move any entry's `counts_from`.
 Its redirect carries `linked=<id>&finished=<n>`, and the page then says how many titles on that user's list they have already finished, and that those stay until they remove them or watch them again.
 A user added with a link has their watch state read once, with `jellyfin_sync::sync_user`, straight after `users::add_user`; a new user has no entries to protect.
 When that read fails, the user stays, the redirect carries `unread=<id>`, and the page says their watch state is read at the next sync.
+Either notice shows only for a user who exists and has a Jellyfin link, so a URL made by hand cannot report a link that is not there.
 
 Setting or clearing a password ends that user's sessions apart from the one that sent the form (`Store::remove_sessions_of`), so a session opened with a leaked password does not survive the reset.
+Removing a user's Jellyfin link, or moving it to another account, ends their sessions the same way, since a session opened with the old Jellyfin password must not outlast the link; a first link ends none.
 When the sessions cannot be ended, the page answers 500 and says so.
 An admin who demotes themselves is sent to `/ui/library`, since the users page is no longer theirs.
 
