@@ -299,6 +299,8 @@ mod tests {
     use crate::test_loopback::routes::{spawn, Reply};
     use crate::tmdb_client::TmdbClient;
     use crate::ui::model::test_support::*;
+    // The library's own `person`, a user with no role to choose, over the UI's.
+    use crate::ui::model::test_support::person;
     use crate::ui::test_support::*;
     use crate::ui::{UiService, SESSION_COOKIE};
     use crate::users::{SessionRecord, UserRecord};

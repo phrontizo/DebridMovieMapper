@@ -18,8 +18,8 @@ use crate::vfs::MediaType;
 use crate::wanted::is_regular_episode;
 use crate::watch_state::{TitleWatch, MOVIE_ITEM};
 use crate::watchlist::{
-    counts_as_finished, movie_finished, new_entry, show_probably_finished, EntryOrigin, LeftReason,
-    LeftRecord, ListChange, ListEntry,
+    counts_as_finished, movie_finished, new_entry, show_probably_finished_from, EntryOrigin,
+    LeftReason, LeftRecord, ListChange, ListEntry,
 };
 use dav_server::body::Body;
 use hyper::{Request, Response, StatusCode};
@@ -89,6 +89,7 @@ where
     let done = match action {
         Action::Add => add(&ctx, &user, media_type, tmdb_id).await,
         Action::Remove => {
+            let before = stored_entry(&ctx, &user, &media_type, tmdb_id).await;
             let change = ListChange::Remove {
                 user_id: user.id.clone(),
                 media_type,
@@ -96,7 +97,7 @@ where
                 reason: LeftReason::Removed,
             };
             let done = apply(&ctx, change).await;
-            if done.is_ok() {
+            if done.is_ok() && before.is_some() {
                 info!(
                     "User {} removed {title} from the list of {}",
                     ctx.user.id, user.id
@@ -105,13 +106,28 @@ where
             done
         }
         Action::Keep => {
+            let before = stored_entry(&ctx, &user, &media_type, tmdb_id).await;
             let change = ListChange::SetKeep {
                 user_id: user.id.clone(),
                 media_type,
                 tmdb_id,
                 keep,
             };
-            apply(&ctx, change).await
+            let done = apply(&ctx, change).await;
+            if done.is_ok() && before.is_some_and(|e| e.keep_forever != keep) {
+                if keep {
+                    info!(
+                        "User {} kept {title} forever on the list of {}",
+                        ctx.user.id, user.id
+                    );
+                } else {
+                    info!(
+                        "User {} stopped keeping {title} on the list of {}",
+                        ctx.user.id, user.id
+                    );
+                }
+            }
+            done
         }
     };
     match done {
@@ -125,6 +141,23 @@ fn kind(media_type: &MediaType) -> &'static str {
         MediaType::Movie => "movie",
         MediaType::Show => "show",
     }
+}
+
+/// `user`'s entry for the title as the store holds it just before a change, so the change's log
+/// line is written only when it changed something. A change another request makes in between can
+/// make that line wrong; the change itself is applied by the store either way.
+async fn stored_entry(
+    ctx: &Ctx,
+    user: &UserRecord,
+    media_type: &MediaType,
+    tmdb_id: u64,
+) -> Option<ListEntry> {
+    ctx.app
+        .store
+        .all_list_entries()
+        .await
+        .into_iter()
+        .find(|e| e.user_id == user.id && e.media_type == *media_type && e.tmdb_id == tmdb_id)
 }
 
 /// Why a list change was not made.
@@ -386,13 +419,14 @@ async fn my_cards(ctx: &Ctx, library: &Library) -> Vec<Card> {
     cards
 }
 
-/// Whether `entry` would come off as finished were it not kept forever: a movie
-/// `movie_finished` judges played from the entry's `counts_from`, as the list maintenance does,
-/// or a show `show_probably_finished` judges done from its title record.
+/// Whether `entry` would come off as finished were it not kept forever. Both count only the plays
+/// at or after the entry's `counts_from`, as the list maintenance and the episode monitor do: a
+/// movie `movie_finished` judges played, or a show `show_probably_finished_from` judges done from
+/// its title record.
 fn finished(entry: &ListEntry, watch: Option<&TitleWatch>, record: Option<&TitleRecord>) -> bool {
     match entry.media_type {
         MediaType::Movie => movie_finished(watch, entry.counts_from),
-        MediaType::Show => show_probably_finished(watch, record),
+        MediaType::Show => show_probably_finished_from(watch, entry.counts_from, record),
     }
 }
 
@@ -583,13 +617,12 @@ mod tests {
     // ── the list routes ───────────────────────────────────────────────────────
 
     use crate::app_state::AppState;
-    use crate::auth::new_token;
     use crate::store::{episode_slot, movie_slot, Store};
     use crate::tmdb_client::ShowStatus;
     use crate::ui::model::test_support::{hold, list};
     use crate::ui::test_support::*;
-    use crate::ui::{UiService, SESSION_COOKIE};
-    use crate::users::{add_user, NewUser, Role, SessionRecord, UserRecord};
+    use crate::ui::UiService;
+    use crate::users::{Role, UserRecord};
     use crate::watch_state::WatchUpdate;
     use crate::watchlist::{LeftReason, LeftRecord, ListChange};
     use dav_server::body::Body;
@@ -618,32 +651,6 @@ mod tests {
             sam,
             token,
         }
-    }
-
-    /// A user with the password "password1".
-    async fn person(store: &Store, name: &str, role: Role) -> UserRecord {
-        let new = NewUser {
-            name: name.into(),
-            role,
-            password: Some("password1".into()),
-            jellyfin: None,
-        };
-        add_user(store, new, 2).await.unwrap()
-    }
-
-    /// A new session for `user`, and its token.
-    async fn session(store: &Store, user: &UserRecord) -> String {
-        let token = new_token();
-        let rec = SessionRecord {
-            user_id: user.id.clone(),
-            expires_at: crate::now_unix_secs() + 3600,
-        };
-        store.put_session(token.clone(), rec).await.unwrap();
-        token
-    }
-
-    fn signed(req: Req, token: &str) -> Req {
-        with_header(req, "cookie", &format!("{SESSION_COOKIE}={token}"))
     }
 
     /// The title record TMDB gives, fetched just now, so an add asks TMDB nothing.
@@ -729,6 +736,47 @@ mod tests {
                 .find(|e| e.user_id == user.id && e.tmdb_id == id)
                 .cloned()
         }
+
+        /// What a POST as Sam logs at info level or above.
+        async fn logged(&self, path: &str, form: &str) -> String {
+            let (_, logs) =
+                crate::test_log::capture_async(tracing::Level::INFO, self.post(path, form)).await;
+            assert!(!logs.contains(&self.token), "{logs}");
+            logs
+        }
+    }
+
+    // Fix round 1, finding 2
+    #[tokio::test]
+    async fn a_remove_or_a_keep_is_logged_only_when_it_changed_an_entry() {
+        let f = fixture().await;
+        list(&f.store, &f.sam, MediaType::Movie, 1, false).await;
+        let sam = &f.sam.id;
+        let kept = format!("User {sam} kept movie 1 forever on the list of {sam}");
+        let unkept = format!("User {sam} stopped keeping movie 1 on the list of {sam}");
+        let removed = format!("User {sam} removed movie 1 from the list of {sam}");
+
+        let keep = "media_type=m&tmdb_id=1&keep=1";
+        let logs = f.logged("/ui/list/keep", keep).await;
+        assert!(logs.contains(&kept), "{logs}");
+        let logs = f.logged("/ui/list/keep", keep).await;
+        assert!(!logs.contains("kept movie 1"), "already kept: {logs}");
+        let stop = "media_type=m&tmdb_id=1&keep=0";
+        let logs = f.logged("/ui/list/keep", stop).await;
+        assert!(logs.contains(&unkept), "{logs}");
+        let logs = f.logged("/ui/list/keep", stop).await;
+        assert!(!logs.contains("stopped keeping"), "not kept: {logs}");
+        let logs = f
+            .logged("/ui/list/keep", "media_type=m&tmdb_id=9&keep=1")
+            .await;
+        assert!(!logs.contains("kept movie 9"), "not on the list: {logs}");
+
+        let logs = f.logged("/ui/list/remove", "media_type=m&tmdb_id=9").await;
+        assert!(!logs.contains("removed movie 9"), "not on the list: {logs}");
+        let logs = f.logged("/ui/list/remove", "media_type=m&tmdb_id=1").await;
+        assert!(logs.contains(&removed), "{logs}");
+        let logs = f.logged("/ui/list/remove", "media_type=m&tmdb_id=1").await;
+        assert!(!logs.contains("removed movie 1"), "already gone: {logs}");
     }
 
     #[tokio::test]
@@ -1149,6 +1197,9 @@ mod tests {
             "&back=https://evil.example",
             "&back=//evil.example",
             "&back=/Movies/x.mkv",
+            // Fix round 1, finding 4: a backslash, sent as it is and escaped.
+            "&back=/ui/\\evil.example",
+            "&back=/ui/%5Cevil.example",
             "",
         ] {
             for (path, extra) in [
@@ -1183,6 +1234,8 @@ mod tests {
             "media_type=m&tmdb_id=abc",
             "media_type=m&tmdb_id=-1",
             "media_type=m&tmdb_id=",
+            // Fix round 1, finding 4: one past `u64::MAX`.
+            "media_type=m&tmdb_id=18446744073709551616",
             "media_type=x&tmdb_id=1",
             "tmdb_id=1",
         ] {
@@ -1619,6 +1672,47 @@ mod tests {
         );
         assert!(line.contains("It is on no list and leaves on "), "{line}");
         assert!(puts_back(line, "m", 1), "{line}");
+    }
+
+    // Fix round 1, finding 1
+    #[tokio::test]
+    async fn a_kept_show_says_it_is_finished_only_by_the_plays_its_entry_counts() {
+        let f = fixture().await;
+        known(
+            &f.store,
+            MediaType::Show,
+            2,
+            "Bravo",
+            Some(ShowStatus::Ended),
+            Some(2),
+        )
+        .await;
+        // Added again to watch again: the entry counts from 2000, and every play was at 1000.
+        let mut rewatch = new_entry(&f.sam.id, MediaType::Show, 2, EntryOrigin::Ui, 2_000, true);
+        rewatch.keep_forever = true;
+        f.store
+            .apply_list_changes(vec![ListChange::Add(rewatch)], 2_000)
+            .await
+            .unwrap();
+        played(
+            &f.store,
+            &f.sam,
+            MediaType::Show,
+            2,
+            &[(1, 1), (1, 2)],
+            1_000,
+        )
+        .await;
+        let (_, body) = f.page().await;
+        assert!(!card_of(&body, "Bravo").contains(KEPT_FINISHED), "{body}");
+        // One episode watched again is not enough.
+        played(&f.store, &f.sam, MediaType::Show, 2, &[(1, 1)], 3_000).await;
+        let (_, body) = f.page().await;
+        assert!(!card_of(&body, "Bravo").contains(KEPT_FINISHED), "{body}");
+        // Every regular episode watched again after the entry counts from.
+        played(&f.store, &f.sam, MediaType::Show, 2, &[(1, 2)], 3_000).await;
+        let (_, body) = f.page().await;
+        assert!(card_of(&body, "Bravo").contains(KEPT_FINISHED), "{body}");
     }
 
     #[test]

@@ -662,12 +662,11 @@ async fn remove_page(ctx: &Ctx, id: &str) -> Response<Body> {
 
 #[cfg(test)]
 mod tests {
-    use crate::auth::new_token;
     use crate::store::Store;
     use crate::test_loopback::{serve_fn, Reply};
     use crate::ui::test_support::*;
-    use crate::ui::{UiService, SESSION_COOKIE};
-    use crate::users::{add_user, NewUser, Role, SessionRecord, UserRecord};
+    use crate::ui::UiService;
+    use crate::users::{Role, UserRecord};
     use crate::vfs::MediaType;
     use crate::watchlist::{new_entry, EntryOrigin, ListChange, DIRECT_ADD_USER};
     use hyper::StatusCode;
@@ -693,32 +692,6 @@ mod tests {
             alex,
             token,
         }
-    }
-
-    /// A user with the password "password1".
-    async fn person(store: &Store, name: &str, role: Role) -> UserRecord {
-        let new = NewUser {
-            name: name.into(),
-            role,
-            password: Some("password1".into()),
-            jellyfin: None,
-        };
-        add_user(store, new, 2).await.unwrap()
-    }
-
-    /// A new session for `user`, and its token.
-    async fn session(store: &Store, user: &UserRecord) -> String {
-        let token = new_token();
-        let rec = SessionRecord {
-            user_id: user.id.clone(),
-            expires_at: crate::now_unix_secs() + 3600,
-        };
-        store.put_session(token.clone(), rec).await.unwrap();
-        token
-    }
-
-    fn signed(req: Req, token: &str) -> Req {
-        with_header(req, "cookie", &format!("{SESSION_COOKIE}={token}"))
     }
 
     /// Put each of `titles` on `user`'s list, as added in the UI.

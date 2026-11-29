@@ -281,7 +281,9 @@ Progress is "Watched", "Partway through" or "Not started" for a movie.
 For a show it is "12 of 32 watched" when the title record has an episode count, "12 watched" when it has none, and "Not started" when no regular episode is watched; specials are not counted.
 How the entry got there is "Added by you, 2 Nov", "Added when you started watching, 26 Nov", "Imported from Trakt", "Added at setup" or "Added to the library directly, 27 Nov".
 A kept entry whose user has finished the title adds "Finished. It stays because it is kept forever."
-It is judged as the list maintenance would judge it without the mark: with `movie_finished` from the entry's `counts_from` for a movie, and with `show_probably_finished` for a show.
+The sentence shows exactly when clearing the mark would let the next list maintenance or episode monitor run take the entry off, so both judgments count only the plays at or after the entry's `counts_from`.
+A movie is judged with `movie_finished`, and a show with `watchlist::show_probably_finished_from`: the show has ended, its record has an episode count, and at least that many regular episodes are watched since `counts_from`.
+A show added again to watch again therefore carries no sentence until its episodes are watched again.
 A list with no entries says "Nothing on your list yet."
 
 Below the entries, "Left your list in the last 7 days" lists the user's left records from the last seven days, newest first.

@@ -220,13 +220,15 @@ impl UiService {
 /// Requests, responses and a UI before setup, for the UI's tests.
 #[cfg(test)]
 pub(crate) mod test_support {
-    use super::UiService;
+    use super::{UiService, SESSION_COOKIE};
     use crate::app_state::AppState;
+    use crate::auth::new_token;
     use crate::jellyfin_client::JellyfinClient;
     use crate::provider::{DebridProvider, MockProvider};
     use crate::setup::{SetupDraft, SETUP_DRAFT};
     use crate::store::Store;
     use crate::test_loopback::{serve_fn, Loopback, Reply};
+    use crate::users::{add_user, NewUser, Role, SessionRecord, UserRecord};
     use bytes::Bytes;
     use dav_server::body::Body;
     use http_body_util::Full;
@@ -276,6 +278,33 @@ pub(crate) mod test_support {
 
     pub(crate) fn location(resp: &Response<Body>) -> &str {
         resp.headers()["location"].to_str().unwrap()
+    }
+
+    /// A user with the password "password1".
+    pub(crate) async fn person(store: &Store, name: &str, role: Role) -> UserRecord {
+        let new = NewUser {
+            name: name.into(),
+            role,
+            password: Some("password1".into()),
+            jellyfin: None,
+        };
+        add_user(store, new, 2).await.unwrap()
+    }
+
+    /// A new session for `user`, and its token.
+    pub(crate) async fn session(store: &Store, user: &UserRecord) -> String {
+        let token = new_token();
+        let rec = SessionRecord {
+            user_id: user.id.clone(),
+            expires_at: crate::now_unix_secs() + 3600,
+        };
+        store.put_session(token.clone(), rec).await.unwrap();
+        token
+    }
+
+    /// `req` sent with the session cookie for `token`.
+    pub(crate) fn signed(req: Req, token: &str) -> Req {
+        with_header(req, "cookie", &format!("{SESSION_COOKIE}={token}"))
     }
 
     /// A UI over an empty library whose first-start setup is not finished.

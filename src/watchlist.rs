@@ -127,6 +127,17 @@ pub fn show_finished(
 /// The estimate used when an entry is created: Ended, and at least `episode_count` regular episodes watched.
 /// False when the count is unknown or zero.
 pub fn show_probably_finished(watch: Option<&TitleWatch>, title: Option<&TitleRecord>) -> bool {
+    show_probably_finished_from(watch, None, title)
+}
+
+/// [`show_probably_finished`] over the plays an entry counts: the regular episodes watched at or
+/// after `counts_from` when it is set. The watchlist page judges a kept show by it, since the
+/// episode monitor counts only those plays once the mark is cleared.
+pub fn show_probably_finished_from(
+    watch: Option<&TitleWatch>,
+    counts_from: Option<u64>,
+    title: Option<&TitleRecord>,
+) -> bool {
     let Some(title) = title else { return false };
     let Some(count) = title.episode_count.filter(|c| *c > 0) else {
         return false;
@@ -136,7 +147,7 @@ pub fn show_probably_finished(watch: Option<&TitleWatch>, title: Option<&TitleRe
     }
     let watched = watch
         .map(|w| {
-            w.watched(None)
+            w.watched(counts_from)
                 .iter()
                 .filter(|e| is_regular_episode(e))
                 .count()
@@ -863,6 +874,48 @@ mod tests {
         );
         let one = watch_of(&[(1, 1)]);
         assert!(!show_probably_finished(Some(&one), Some(&ended)));
+    }
+
+    // Task 19, fix round 1, finding 1
+    #[test]
+    fn the_shows_estimate_from_a_time_counts_only_the_plays_since_then() {
+        // Every item played at 10.
+        let all = watch_of(&[(0, 1), (1, 1), (1, 2)]);
+        let ended = title(Some(ShowStatus::Ended), Some(2));
+        assert!(show_probably_finished_from(
+            Some(&all),
+            Some(10),
+            Some(&ended)
+        ));
+        assert!(!show_probably_finished_from(
+            Some(&all),
+            Some(11),
+            Some(&ended)
+        ));
+        // With no time it is the estimate itself.
+        for (watch, record) in [
+            (Some(&all), Some(&ended)),
+            (Some(&all), None),
+            (None, Some(&ended)),
+        ] {
+            assert_eq!(
+                show_probably_finished_from(watch, None, record),
+                show_probably_finished(watch, record)
+            );
+        }
+        // The same tests of the record as the estimate.
+        let returning = title(Some(ShowStatus::Returning), Some(2));
+        assert!(!show_probably_finished_from(
+            Some(&all),
+            Some(10),
+            Some(&returning)
+        ));
+        let no_count = title(Some(ShowStatus::Ended), None);
+        assert!(!show_probably_finished_from(
+            Some(&all),
+            Some(10),
+            Some(&no_count)
+        ));
     }
 
     #[test]
