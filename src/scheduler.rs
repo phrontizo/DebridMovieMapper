@@ -9,9 +9,9 @@
 //!   copies only with `DEDUP_REMOVE_DUPLICATES` and setup finished.
 //! - **Reconcile task** = [`reconcile_job`]: applies the list rules (`watchlist::maintain_lists`),
 //!   then `reconcile_wanted` fetches listed movies and removes every copy of a title nobody has
-//!   listed for `REMOVAL_DELAY_SECS`, then the listed titles' missing or old title records are
-//!   fetched. Cadence: `WATCHLIST_SYNC_INTERVAL_SECS`, or at once on a nudge
-//!   (`AppState::reconcile_nudge`, [`periodic_or_nudged`]).
+//!   listed for `REMOVAL_DELAY_SECS`, then a pass that fetches the listed titles' records that have
+//!   no name is started on its own task ([`TitleNamer`]). Cadence: `WATCHLIST_SYNC_INTERVAL_SECS`,
+//!   or at once on a nudge (`AppState::reconcile_nudge`, [`periodic_or_nudged`]).
 //! - **Episode monitor task** = `monitor_episodes`: fetches the episodes of listed shows.
 //!   Cadence: `EPISODE_CHECK_INTERVAL_SECS`, or at once on the same nudge.
 //! - **Upgrade task** (SP3) = `run_upgrade_once` (daily quality-upgrade + full-season consolidation).
@@ -39,8 +39,8 @@ use crate::titles;
 use crate::upgrade::run_upgrade_once;
 use crate::vfs::MediaType;
 use crate::watchlist::maintain_lists;
-use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeSet, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -210,11 +210,12 @@ pub(crate) fn upgrade_first_run_delay(app: &AppState) -> Duration {
 
 /// One run of the reconcile job at `now`: the list rules ([`maintain_lists`]) first, so a title a
 /// user has started or finished is on or off their list before `reconcile_wanted` decides what to
-/// fetch and remove, then the records of the listed titles ([`refresh_listed_titles`]). When the
-/// list rules fail (an unreadable list or a failed write), the run ends there and is logged at
-/// warn: an entry the rules could not write may be the one that would have kept a title from
-/// removal. All three do nothing until first-start setup is finished.
-pub(crate) async fn reconcile_job(app: &AppState, now: u64) {
+/// fetch and remove, then a naming pass over the listed titles is started on its own task
+/// ([`TitleNamer::start`]), and the run ends without waiting for it. When the list rules fail (an
+/// unreadable list or a failed write), the run ends there and is logged at warn: an entry the rules
+/// could not write may be the one that would have kept a title from removal. All three do nothing
+/// until first-start setup is finished.
+pub(crate) async fn reconcile_job(app: &AppState, namer: &TitleNamer, now: u64) {
     if let Err(e) = maintain_lists(&app.store, now).await {
         tracing::warn!("Watchlist maintenance failed ({e}); skipping this reconcile run");
         return;
@@ -233,39 +234,136 @@ pub(crate) async fn reconcile_job(app: &AppState, now: u64) {
         },
     )
     .await;
-    // Last, so a slow or failing TMDB holds up none of the fetches and removals above.
-    refresh_listed_titles(app, now).await;
+    namer.start(app, now);
 }
 
-/// Fetch the record of every listed title whose record is missing or old
-/// ([`titles::refresh_titles`], which costs one store read for a record that is up to date), so a
-/// card names a title soon after it is listed: setup's commit writes a title from a stored Trakt
-/// list a record with no name, and the scan loop's daily pass may not come for a day. A failed
-/// fetch ends the refresh until the next run. Nothing is refreshed until first-start setup is
-/// finished, or when the lists cannot be read.
-async fn refresh_listed_titles(app: &AppState, now: u64) {
+/// The reconcile job's naming of listed titles: after each run it fetches the record of every
+/// listed title whose record is missing or has no name ([`titles::name_unnamed_titles`]), so a card
+/// names a title soon after it is listed. Setup's commit writes a title from a stored Trakt list a
+/// record with no name, and the scan loop's daily pass may not come for a day. A record that has a
+/// name is left to that daily pass however old it is.
+///
+/// A pass runs on its own task, so a slow or failing TMDB holds up neither the run that started it
+/// nor the next one, and only one pass is in progress at a time: a run that finds one still going
+/// starts none. The titles TMDB refused permanently, or answered without a name, are remembered for
+/// as long as the process runs and left to the daily pass, so such a title costs no request on
+/// every run. A pass stops when the scheduler's shutdown signal fires.
+pub(crate) struct TitleNamer {
+    /// Set while a pass runs.
+    running: Arc<AtomicBool>,
+    passed_over: Arc<std::sync::Mutex<HashSet<(MediaType, u64)>>>,
+    shutdown: watch::Receiver<bool>,
+    /// The task of the latest pass, for a test to wait on.
+    last: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+/// Clears [`TitleNamer::running`] when a pass ends, however it ends: done, cancelled or panicked.
+struct PassRunning(Arc<AtomicBool>);
+
+impl Drop for PassRunning {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+impl TitleNamer {
+    pub(crate) fn new(shutdown: watch::Receiver<bool>) -> Self {
+        Self {
+            running: Arc::new(AtomicBool::new(false)),
+            passed_over: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            shutdown,
+            last: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Start a naming pass at `now` on its own task, unless one is still in progress or shutdown
+    /// has fired. Returns at once.
+    pub(crate) fn start(&self, app: &AppState, now: u64) {
+        if *self.shutdown.borrow() {
+            return;
+        }
+        if self
+            .running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            tracing::debug!(
+                "reconcile: the last naming of listed titles is still running; not starting another"
+            );
+            return;
+        }
+        let running = PassRunning(self.running.clone());
+        let app = app.clone();
+        let passed_over = self.passed_over.clone();
+        let mut shutdown = self.shutdown.clone();
+        let task = tokio::spawn(async move {
+            let _running = running;
+            // A dropped sender sends no shutdown: the pass then runs to its end.
+            let stopped = async {
+                while shutdown.changed().await.is_ok() {
+                    if *shutdown.borrow() {
+                        return;
+                    }
+                }
+                std::future::pending::<()>().await
+            };
+            tokio::select! {
+                () = name_listed_titles(&app, &passed_over, now) => {}
+                () = stopped => {}
+            }
+        });
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
+    }
+
+    /// Wait for the latest pass to end.
+    #[cfg(test)]
+    pub(crate) async fn finished(&self) {
+        let task = self.last.lock().unwrap().take();
+        if let Some(task) = task {
+            task.await.unwrap();
+        }
+    }
+}
+
+/// One naming pass: [`titles::name_unnamed_titles`] over the listed titles that `passed_over` does
+/// not hold, adding to it the titles the pass reports passed over. Nothing is fetched until
+/// first-start setup is finished, or when the lists cannot be read.
+async fn name_listed_titles(
+    app: &AppState,
+    passed_over: &std::sync::Mutex<HashSet<(MediaType, u64)>>,
+    now: u64,
+) {
     if app.store.setup_finished_at().await.is_none() {
         return;
     }
     let lists = match app.store.list_snapshot().await {
         Ok(lists) => lists,
         Err(e) => {
-            tracing::debug!(
-                "reconcile: the lists could not be read ({e}); not refreshing title records"
-            );
+            tracing::debug!("reconcile: the lists could not be read ({e}); not naming titles");
             return;
         }
     };
-    let listed: BTreeSet<(MediaType, u64)> = lists
-        .entries
-        .into_iter()
-        .map(|e| (e.media_type, e.tmdb_id))
-        .collect();
+    let listed: BTreeSet<(MediaType, u64)> = {
+        let skip = passed_over.lock().unwrap_or_else(|e| e.into_inner());
+        lists
+            .entries
+            .into_iter()
+            .map(|e| (e.media_type, e.tmdb_id))
+            .filter(|t| !skip.contains(t))
+            .collect()
+    };
     let listed: Vec<(MediaType, u64)> = listed.into_iter().collect();
-    let refreshed = titles::refresh_titles(&app.store, &app.tmdb_client, &listed, now).await;
-    if refreshed > 0 {
-        tracing::debug!("reconcile: fetched the records of {refreshed} listed title(s)");
+    let naming = titles::name_unnamed_titles(&app.store, &app.tmdb_client, &listed, now).await;
+    if naming.fetched > 0 {
+        tracing::debug!(
+            "reconcile: fetched the records of {} listed title(s)",
+            naming.fetched
+        );
     }
+    passed_over
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(naming.passed_over);
 }
 
 /// One wake of the Jellyfin job at `now`. It asks [`full_read_due`] first, with `last_full_read`
@@ -389,13 +487,15 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
     // Both jobs listen for the same nudge, each on its own receiver, so neither consumes the
     // other's wake-up.
     let reconcile_app = app.clone();
+    let namer = Arc::new(TitleNamer::new(shutdown.clone()));
     handles.push(tokio::spawn(periodic_or_nudged(
         Duration::from_secs(sync_secs),
         app.reconcile_nudge.subscribe(),
         shutdown.clone(),
         move || {
             let app = reconcile_app.clone();
-            async move { reconcile_job(&app, crate::now_unix_secs()).await }
+            let namer = namer.clone();
+            async move { reconcile_job(&app, &namer, crate::now_unix_secs()).await }
         },
     )));
 
@@ -1218,7 +1318,7 @@ mod tests {
         for started in [true, false] {
             let (app, store, deleted) = leaving_movie_app(started).await;
 
-            reconcile_job(&app, 10_000_000).await;
+            run_and_name(&app, 10_000_000).await;
 
             let entries: Vec<_> = store
                 .all_list_entries()
@@ -1249,7 +1349,7 @@ mod tests {
             let (app, store, deleted) = leaving_movie_app(started).await;
             store.put_undecodable_list_row(crate::store::ListTable::Entries);
 
-            reconcile_job(&app, 10_000_000).await;
+            run_and_name(&app, 10_000_000).await;
 
             assert!(deleted.lock().unwrap().is_empty(), "{started}");
             assert!(store.get_owned("h1".into()).await.is_some(), "{started}");
@@ -1335,6 +1435,19 @@ mod tests {
 
     const SEVENTY_SEVEN: &str = r#"{"title":"Seventy-Seven","release_date":"2001-02-03","original_language":"en","spoken_languages":[]}"#;
 
+    /// A namer whose shutdown sender the test keeps, so its passes are not stopped.
+    fn namer() -> (watch::Sender<bool>, TitleNamer) {
+        let (tx, rx) = watch::channel(false);
+        (tx, TitleNamer::new(rx))
+    }
+
+    /// One reconcile run at `now`, then its naming pass to its end.
+    async fn run_and_name(app: &AppState, now: u64) {
+        let (_tx, namer) = namer();
+        reconcile_job(app, &namer, now).await;
+        namer.finished().await;
+    }
+
     /// After setup is confirmed with a title from a stored Trakt list that the library does not
     /// hold, one run of the reconcile job gives the title its record, and its card on the library
     /// page shows its name instead of "TMDB 77".
@@ -1351,7 +1464,7 @@ mod tests {
         let before = library_page(&app, &admin).await;
         assert!(before.contains("TMDB 77"), "{before}");
 
-        reconcile_job(&app, crate::now_unix_secs()).await;
+        run_and_name(&app, crate::now_unix_secs()).await;
 
         let rec = app.store.get_title(MediaType::Movie, 77).await.unwrap();
         assert_eq!(
@@ -1363,9 +1476,9 @@ mod tests {
         assert!(!after.contains("TMDB 77"), "{after}");
     }
 
-    /// A run asks TMDB for a listed title's record only when the record is missing or old, and
-    /// nothing at all before first-start setup is finished. Show 9 is listed; a reconcile run
-    /// fetches no show, so the record refresh is the only request the run could make.
+    /// A run asks TMDB for a listed title's record only when the record has no name, and nothing at
+    /// all before first-start setup is finished. Show 9 is listed; a reconcile run fetches no show,
+    /// so the naming pass is the only thing that could ask.
     #[tokio::test]
     async fn a_run_with_every_listed_titles_record_fresh_asks_tmdb_nothing() {
         use crate::test_loopback::routes::{spawn, Reply};
@@ -1384,8 +1497,8 @@ mod tests {
                 .unwrap(),
         );
         let now = crate::now_unix_secs();
-        let record = |fetched_at: u64| TitleRecord {
-            title: "Nine".into(),
+        let record = |title: &str, fetched_at: u64| TitleRecord {
+            title: title.into(),
             fetched_at,
             ..Default::default()
         };
@@ -1402,29 +1515,29 @@ mod tests {
             .await
             .unwrap();
 
-        // Before setup is finished, even an old record is left alone.
+        // Before setup is finished, even a record with no name is left alone.
         store
-            .put_title(MediaType::Show, 9, record(0))
+            .put_title(MediaType::Show, 9, record("", 0))
             .await
             .unwrap();
-        reconcile_job(&app, now).await;
+        run_and_name(&app, now).await;
         assert!(tmdb.requests().is_empty(), "{:?}", tmdb.requests());
 
-        // A fresh record costs no request.
+        // A fresh record with a name costs no request.
         crate::tasks::test_support::finish_setup(&store).await;
         store
-            .put_title(MediaType::Show, 9, record(now - 60))
+            .put_title(MediaType::Show, 9, record("Nine", now - 60))
             .await
             .unwrap();
-        reconcile_job(&app, now).await;
+        run_and_name(&app, now).await;
         assert!(tmdb.requests().is_empty(), "{:?}", tmdb.requests());
 
-        // An old one is fetched again, once.
+        // One with no name is fetched, once.
         store
-            .put_title(MediaType::Show, 9, record(0))
+            .put_title(MediaType::Show, 9, record("", now - 60))
             .await
             .unwrap();
-        reconcile_job(&app, now).await;
+        run_and_name(&app, now).await;
         assert_eq!(tmdb.hits("/tv/9"), 1, "{:?}", tmdb.requests());
         assert_eq!(
             store
@@ -1436,48 +1549,227 @@ mod tests {
         );
     }
 
-    /// While TMDB refuses the title records (a 401 here, as for a rejected key), the run still
-    /// starts the fetch it would have started: movie 77 is searched, and the miss is recorded. The
-    /// name arrives on a later run, once TMDB answers again.
+    /// Put movie `id` on the admin's list, with a fresh named record holding `tt00000<id>`, so a
+    /// run starts a fetch for it and has no record to name.
+    async fn list_named_movie(store: &crate::store::Store, id: u64) {
+        use crate::vfs::MediaType;
+        let entry = crate::watchlist::new_entry(
+            crate::setup::test_support::ADMIN,
+            MediaType::Movie,
+            id,
+            crate::watchlist::EntryOrigin::Ui,
+            10,
+            false,
+        );
+        store
+            .apply_list_changes(vec![crate::watchlist::ListChange::Add(entry)], 10)
+            .await
+            .unwrap();
+        let rec = crate::titles::TitleRecord {
+            title: format!("Movie {id}"),
+            imdb_id: Some(format!("tt00000{id}")),
+            fetched_at: crate::now_unix_secs(),
+            ..Default::default()
+        };
+        store.put_title(MediaType::Movie, id, rec).await.unwrap();
+    }
+
+    /// A TMDB that answers every request with [`SEVENTY_SEVEN`], and holds a record request (one
+    /// with `append_to_response`) until `release` is notified. Returns its base URL and every
+    /// request target it has seen, in arrival order.
+    async fn tmdb_holding_records(
+        release: Arc<tokio::sync::Notify>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (release, log) = (release.clone(), log.clone());
+                tokio::spawn(async move {
+                    let req = crate::test_loopback::read_request(&mut sock).await;
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    log.lock().unwrap().push(target.clone());
+                    if target.contains("append_to_response") {
+                        release.notified().await;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{SEVENTY_SEVEN}",
+                        SEVENTY_SEVEN.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (base, seen)
+    }
+
+    /// How many record requests (`TmdbClient::title_card`) are among `targets`.
+    fn record_requests(targets: &[String]) -> usize {
+        targets
+            .iter()
+            .filter(|t| t.contains("append_to_response"))
+            .count()
+    }
+
+    /// A listed title whose record has a name, though it is a week old, costs the reconcile job no
+    /// request: an ageing record is the daily pass's, and that pass still refreshes it.
     #[tokio::test]
-    async fn a_run_while_tmdb_refuses_the_records_still_fetches_and_the_name_comes_later() {
+    async fn a_run_leaves_a_named_record_a_week_old_to_the_daily_pass() {
         use crate::test_loopback::routes::{spawn, Reply};
         use crate::vfs::MediaType;
-        let failing = spawn(vec![
-            (card_target(77).as_str(), Reply::status(401)),
-            (details_target(77).as_str(), Reply::json(SEVENTY_SEVEN)),
-        ])
-        .await;
-        let (mut app, admin) = app_after_a_trakt_setup(&failing.base_url).await;
+        let card_9 = "/tv/9?api_key=k&append_to_response=external_ids%2Cvideos";
+        let tmdb = spawn(vec![(card_9, Reply::json(r#"{"name":"Nine"}"#))]).await;
+        let (app, _admin) = app_after_a_trakt_setup(&tmdb.base_url).await;
         let now = crate::now_unix_secs();
-
-        reconcile_job(&app, now).await;
-
-        assert_eq!(failing.hits("/movie/77"), 2, "{:?}", failing.requests());
-        assert!(
-            app.store
-                .all_fetch_misses()
-                .await
-                .contains_key(&crate::store::movie_slot(77)),
-            "the fetch was started, and its search found nothing"
+        let entry = crate::watchlist::new_entry(
+            "u1",
+            MediaType::Show,
+            9,
+            crate::watchlist::EntryOrigin::Setup,
+            10,
+            false,
         );
+        app.store
+            .apply_list_changes(vec![crate::watchlist::ListChange::Add(entry)], 10)
+            .await
+            .unwrap();
+        let week_old = crate::titles::TitleRecord {
+            title: "Nine".into(),
+            fetched_at: now - crate::titles::TITLE_MAX_AGE_SECS - 60,
+            ..Default::default()
+        };
+        app.store
+            .put_title(MediaType::Show, 9, week_old)
+            .await
+            .unwrap();
+
+        run_and_name(&app, now).await;
+
+        assert_eq!(tmdb.hits("/tv/9"), 0, "{:?}", tmdb.requests());
+        // The daily pass's refresh, over the same title, still fetches it.
+        crate::titles::refresh_titles(&app.store, &app.tmdb_client, &[(MediaType::Show, 9)], now)
+            .await;
+        assert_eq!(tmdb.hits("/tv/9"), 1, "{:?}", tmdb.requests());
+    }
+
+    /// A title TMDB does not serve (a 404) is asked for once, and not again on the next run: the
+    /// daily pass is left to try it.
+    #[tokio::test]
+    async fn a_title_tmdb_does_not_serve_is_asked_for_once_not_on_every_run() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        // Movie 77's details are served for its fetch; its record request gets the router's 404.
+        let tmdb = spawn(vec![(
+            details_target(77).as_str(),
+            Reply::json(SEVENTY_SEVEN),
+        )])
+        .await;
+        let (app, _admin) = app_after_a_trakt_setup(&tmdb.base_url).await;
+        let now = crate::now_unix_secs();
+        let (_tx, namer) = namer();
+
+        reconcile_job(&app, &namer, now).await;
+        namer.finished().await;
+        reconcile_job(&app, &namer, now + 60).await;
+        namer.finished().await;
+
         assert_eq!(
-            app.store
-                .get_title(MediaType::Movie, 77)
-                .await
-                .unwrap()
-                .title,
-            ""
+            record_requests(&tmdb.requests()),
+            1,
+            "{:?}",
+            tmdb.requests()
         );
+    }
 
-        let answering = spawn(vec![(card_target(77).as_str(), Reply::json(SEVENTY_SEVEN))]).await;
-        app.tmdb_client = Arc::new(
-            crate::tmdb_client::TmdbClient::with_base_url("k".into(), answering.base_url.clone())
-                .unwrap(),
+    /// While TMDB holds a record request, a run's fetches are started and the job is ready for its
+    /// next run at once; a wake-up during the wait starts a second run, which starts no second
+    /// naming pass. Once TMDB answers, the title is named on the cards.
+    #[tokio::test]
+    async fn a_run_fetches_and_returns_while_tmdb_holds_a_record_request() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (base, seen) = tmdb_holding_records(release.clone()).await;
+        let (app, admin) = app_after_a_trakt_setup(&base).await;
+        list_named_movie(&app.store, 88).await;
+        let (_tx, namer) = namer();
+        let now = crate::now_unix_secs();
+        let one_run =
+            |at: u64| tokio::time::timeout(Duration::from_secs(5), reconcile_job(&app, &namer, at));
+
+        assert!(
+            one_run(now).await.is_ok(),
+            "the run returned while TMDB held the record request"
         );
-        reconcile_job(&app, now + 60).await;
+        let misses = app.store.all_fetch_misses().await;
+        for id in [77, 88] {
+            assert!(
+                misses.contains_key(&crate::store::movie_slot(id)),
+                "the fetch of movie {id} was started"
+            );
+        }
+        // The naming pass is waiting on TMDB for movie 77's record.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while record_requests(&seen.lock().unwrap()) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the naming pass asked for movie 77's record");
+
+        // A wake-up while it waits: the run goes through, and starts no second pass.
+        assert!(one_run(now + 60).await.is_ok());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            record_requests(&seen.lock().unwrap()),
+            1,
+            "{:?}",
+            seen.lock().unwrap()
+        );
+        let held = library_page(&app, &admin).await;
+        assert!(held.contains("TMDB 77"), "{held}");
+
+        // TMDB answers: the pass ends, and the card has the name.
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), namer.finished())
+            .await
+            .expect("the naming pass ended once TMDB answered");
         let after = library_page(&app, &admin).await;
         assert!(after.contains("Seventy-Seven"), "{after}");
+        assert!(!after.contains("TMDB 77"), "{after}");
+    }
+
+    /// A naming pass stops when the scheduler's shutdown signal fires, though TMDB still holds its
+    /// request, and no pass starts after that.
+    #[tokio::test]
+    async fn a_naming_pass_stops_at_shutdown() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (base, seen) = tmdb_holding_records(release).await;
+        let (app, _admin) = app_after_a_trakt_setup(&base).await;
+        let (tx, namer) = namer();
+
+        reconcile_job(&app, &namer, crate::now_unix_secs()).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while record_requests(&seen.lock().unwrap()) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the naming pass asked for movie 77's record");
+        tx.send(true).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), namer.finished())
+            .await
+            .expect("the pass stopped at shutdown");
+        assert!(!namer.running.load(Ordering::SeqCst));
+        // After shutdown no pass is started.
+        namer.start(&app, crate::now_unix_secs());
+        assert!(!namer.running.load(Ordering::SeqCst));
     }
 
     /// An app whose Jellyfin client points at `server`, with one user linked to `jf1`.

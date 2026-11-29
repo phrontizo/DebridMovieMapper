@@ -4,10 +4,13 @@
 `run` always spawns the scan loop, the reconcile job (`reconcile_job`, every `WATCHLIST_SYNC_INTERVAL_SECS`) and the episode monitor (`tasks::monitor_episodes`, every `EPISODE_CHECK_INTERVAL_SECS`).
 A run of `reconcile_job` applies the list rules (`watchlist::maintain_lists`) and then calls `tasks::reconcile_wanted` with the same time, so a title a user has started or finished is on or off their list before the reconcile decides what to fetch and remove.
 When the list rules fail, because a list cannot be read or a write fails, the run is logged at warn and ends there, since an entry the rules could not write may be one that would have kept a title from removal.
-Last, the run refreshes the title records of the listed titles (`refresh_listed_titles`, through `titles::refresh_titles`), so a title setup imported from a Trakt list, whose record has no name, is named on the cards by the next run instead of at the scan loop's next daily pass.
-A record that is up to date costs one store read and no request.
-The refresh comes after the fetches and removals, so a slow or failing TMDB delays none of them; its first transient failure ends the refresh, and the names arrive on a later run.
-It also waits for first-start setup, and does nothing when the lists cannot be read.
+Last, the run starts a naming pass (`TitleNamer::start`) and ends without waiting for it.
+The pass fetches the record of each listed title whose record is missing or has no name (`titles::name_unnamed_titles`), so a title setup imported from a Trakt list, whose record has no name, is named on the cards soon after it is listed instead of at the scan loop's next daily pass.
+A record with a name costs one store read and no request however old it is, since the daily pass refreshes ageing records.
+The pass runs on its own task, so a slow or failing TMDB holds up neither the run that started it nor the next one, nor a nudge, and only one pass runs at a time: a run that finds one still going starts none.
+A permanent failure (a 4xx other than 401, 403 and 429) skips that title, and the first transient failure ends the pass.
+The titles TMDB refused permanently, or answered without a name, are remembered for as long as the process runs and left to the daily pass, so they cost no request on every run.
+A pass waits for first-start setup, does nothing when the lists cannot be read, and stops when the scheduler's shutdown signal fires; after it fires no pass starts.
 Both watchlist jobs run on `periodic_or_nudged`, each with its own receiver of `AppState::reconcile_nudge`, so one nudge runs both.
 Each of their runs is given `FETCH_BUDGET_PER_RUN` and the time from `now_unix_secs`, and the reconcile job also gets `REMOVAL_DELAY_SECS`.
 A nudge that arrives while a job runs starts its next run as soon as the current one ends, and any number of such nudges make one run.

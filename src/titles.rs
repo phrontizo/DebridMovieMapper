@@ -164,13 +164,54 @@ pub async fn refresh_titles(
     titles: &[(MediaType, u64)],
     now: u64,
 ) -> usize {
-    let mut refreshed = 0;
+    fetch_where(store, tmdb, titles, now, |rec| {
+        rec.is_some_and(|r| young(r, now))
+    })
+    .await
+    .fetched
+}
+
+/// What [`name_unnamed_titles`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Naming {
+    /// How many records it fetched.
+    pub fetched: usize,
+    /// The titles TMDB refused permanently (a 4xx such as a 404) or answered without a name, which
+    /// asking again soon would not name.
+    pub passed_over: Vec<(MediaType, u64)>,
+}
+
+/// Fetch the record of each of `titles` that has none, or one with no name, such as the record
+/// setup's commit writes for a title from a stored Trakt list. A record that has a name is left
+/// alone however old it is, which is [`refresh_titles`]' work. A permanent failure skips that
+/// title, and the first transient one ends the pass, as in [`refresh_titles`].
+pub async fn name_unnamed_titles(
+    store: &Store,
+    tmdb: &TmdbClient,
+    titles: &[(MediaType, u64)],
+    now: u64,
+) -> Naming {
+    fetch_where(store, tmdb, titles, now, |rec| {
+        rec.is_some_and(|r| !r.title.trim().is_empty())
+    })
+    .await
+}
+
+/// Fetch the record of each of `titles` for which `skip` does not hold of its stored record (`None`
+/// when it has none). A permanent failure skips that title, and the first transient one ends the
+/// pass, so a TMDB outage costs one title's retry budget, not one per title.
+async fn fetch_where(
+    store: &Store,
+    tmdb: &TmdbClient,
+    titles: &[(MediaType, u64)],
+    now: u64,
+    skip: impl Fn(Option<&TitleRecord>) -> bool,
+) -> Naming {
+    let mut naming = Naming::default();
     for (media_type, tmdb_id) in titles {
         let stored = store.get_title(media_type.clone(), *tmdb_id).await;
-        if let Some(rec) = &stored {
-            if young(rec, now) {
-                continue;
-            }
+        if skip(stored.as_ref()) {
+            continue;
         }
         match fetch_record(
             store,
@@ -182,9 +223,15 @@ pub async fn refresh_titles(
         )
         .await
         {
-            Ok(_) => refreshed += 1,
+            Ok(rec) => {
+                naming.fetched += 1;
+                if rec.title.trim().is_empty() {
+                    naming.passed_over.push((media_type.clone(), *tmdb_id));
+                }
+            }
             Err(e) if crate::tmdb_client::error_is_permanent(&e) => {
                 debug!("titles: TMDB does not serve {tmdb_id} ({e}); skipping it");
+                naming.passed_over.push((media_type.clone(), *tmdb_id));
             }
             Err(e) => {
                 debug!("titles: TMDB fetch failed ({e}); retrying on a later pass");
@@ -192,7 +239,7 @@ pub async fn refresh_titles(
             }
         }
     }
-    refreshed
+    naming
 }
 
 #[cfg(test)]
@@ -307,6 +354,62 @@ mod tests {
         assert_eq!(
             refresh_titles(&store, &tmdb, &titles, 100 + TITLE_MAX_AGE_SECS).await,
             2
+        );
+    }
+
+    /// `name_unnamed_titles` fetches a title with no record or a record with no name, leaves a
+    /// named record alone however old, and reports as passed over a title TMDB does not serve
+    /// (a 404) and one TMDB answers without a name.
+    #[tokio::test]
+    async fn name_unnamed_titles_fetches_only_nameless_records_and_reports_what_it_passed_over() {
+        let card =
+            |id: u64| format!("/movie/{id}?api_key=k&append_to_response=external_ids%2Cvideos");
+        let server = spawn(vec![
+            (card(1).as_str(), Reply::json(r#"{"title":"One"}"#)),
+            (card(2).as_str(), Reply::json(r#"{"title":"Two"}"#)),
+            (card(4).as_str(), Reply::json(r#"{"title":""}"#)),
+        ])
+        .await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let store = Store::in_memory();
+        let record = |title: &str| TitleRecord {
+            title: title.into(),
+            fetched_at: 0,
+            ..Default::default()
+        };
+        // 1: no record. 2: a record with no name. 3: a named record, years old. 4: TMDB answers
+        // with no name. 5: TMDB does not serve it.
+        store
+            .put_title(MediaType::Movie, 2, record(""))
+            .await
+            .unwrap();
+        store
+            .put_title(MediaType::Movie, 3, record("Three"))
+            .await
+            .unwrap();
+        store
+            .put_title(MediaType::Movie, 4, record(""))
+            .await
+            .unwrap();
+        store
+            .put_title(MediaType::Movie, 5, record(""))
+            .await
+            .unwrap();
+        let titles: Vec<(MediaType, u64)> = (1..=5).map(|id| (MediaType::Movie, id)).collect();
+
+        let naming = name_unnamed_titles(&store, &tmdb, &titles, 1_000_000_000).await;
+
+        assert_eq!(
+            naming,
+            Naming {
+                fetched: 3,
+                passed_over: vec![(MediaType::Movie, 4), (MediaType::Movie, 5)],
+            }
+        );
+        assert_eq!(server.hits("/movie/3"), 0, "{:?}", server.requests());
+        assert_eq!(
+            store.get_title(MediaType::Movie, 2).await.unwrap().title,
+            "Two"
         );
     }
 
