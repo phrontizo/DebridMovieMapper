@@ -128,5 +128,6 @@ An entry is dropped once its hash is missing from a trusted (non-suspect) listin
 The destructive `execute_remove` is **idle-gated** (`UPGRADE_IDLE_SECS`, like dedup/upgrade) so a lifecycle removal never interrupts an active stream, which matters in a multi-user household; a deferred removal is left intact and retried on a later run.
 It deletes every listed torrent of each hash, then records the hash as removed and drops the owned record with its authoritative id and selection slots in one transaction; a hash whose delete fails is not recorded.
 The same daily maintenance step calls `titles::refresh_titles` for every owned and every listed title, without duplicates, and `Store::prune_sessions_before` to drop expired sessions.
+The reconcile job also refreshes the listed titles' records at the end of every run (`scheduler.md`), so a listed title does not wait for this step to be named.
 After the refresh it calls `Store::prune_unnamed_titles`, which deletes the title records nothing names any more, such as a search's stubs; a failure is logged at warn.
 It logs counts only.

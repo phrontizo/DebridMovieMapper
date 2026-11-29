@@ -4,6 +4,10 @@
 `run` always spawns the scan loop, the reconcile job (`reconcile_job`, every `WATCHLIST_SYNC_INTERVAL_SECS`) and the episode monitor (`tasks::monitor_episodes`, every `EPISODE_CHECK_INTERVAL_SECS`).
 A run of `reconcile_job` applies the list rules (`watchlist::maintain_lists`) and then calls `tasks::reconcile_wanted` with the same time, so a title a user has started or finished is on or off their list before the reconcile decides what to fetch and remove.
 When the list rules fail, because a list cannot be read or a write fails, the run is logged at warn and ends there, since an entry the rules could not write may be one that would have kept a title from removal.
+Last, the run refreshes the title records of the listed titles (`refresh_listed_titles`, through `titles::refresh_titles`), so a title setup imported from a Trakt list, whose record has no name, is named on the cards by the next run instead of at the scan loop's next daily pass.
+A record that is up to date costs one store read and no request.
+The refresh comes after the fetches and removals, so a slow or failing TMDB delays none of them; its first transient failure ends the refresh, and the names arrive on a later run.
+It also waits for first-start setup, and does nothing when the lists cannot be read.
 Both watchlist jobs run on `periodic_or_nudged`, each with its own receiver of `AppState::reconcile_nudge`, so one nudge runs both.
 Each of their runs is given `FETCH_BUDGET_PER_RUN` and the time from `now_unix_secs`, and the reconcile job also gets `REMOVAL_DELAY_SECS`.
 A nudge that arrives while a job runs starts its next run as soon as the current one ends, and any number of such nudges make one run.

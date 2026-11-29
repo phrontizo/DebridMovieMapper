@@ -187,7 +187,7 @@ pub async fn refresh_titles(
                 debug!("titles: TMDB does not serve {tmdb_id} ({e}); skipping it");
             }
             Err(e) => {
-                debug!("titles: TMDB fetch failed ({e}); retrying on the next daily tick");
+                debug!("titles: TMDB fetch failed ({e}); retrying on a later pass");
                 break;
             }
         }

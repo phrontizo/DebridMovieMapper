@@ -9,8 +9,9 @@
 //!   copies only with `DEDUP_REMOVE_DUPLICATES` and setup finished.
 //! - **Reconcile task** = [`reconcile_job`]: applies the list rules (`watchlist::maintain_lists`),
 //!   then `reconcile_wanted` fetches listed movies and removes every copy of a title nobody has
-//!   listed for `REMOVAL_DELAY_SECS`. Cadence: `WATCHLIST_SYNC_INTERVAL_SECS`, or at once on a
-//!   nudge (`AppState::reconcile_nudge`, [`periodic_or_nudged`]).
+//!   listed for `REMOVAL_DELAY_SECS`, then the listed titles' missing or old title records are
+//!   fetched. Cadence: `WATCHLIST_SYNC_INTERVAL_SECS`, or at once on a nudge
+//!   (`AppState::reconcile_nudge`, [`periodic_or_nudged`]).
 //! - **Episode monitor task** = `monitor_episodes`: fetches the episodes of listed shows.
 //!   Cadence: `EPISODE_CHECK_INTERVAL_SECS`, or at once on the same nudge.
 //! - **Upgrade task** (SP3) = `run_upgrade_once` (daily quality-upgrade + full-season consolidation).
@@ -34,8 +35,11 @@
 use crate::app_state::AppState;
 use crate::jellyfin_sync::{full_read_due, sync_and_maintain_lists};
 use crate::tasks::{monitor_episodes, reconcile_wanted, run_scan_loop, ReconcileRun};
+use crate::titles;
 use crate::upgrade::run_upgrade_once;
+use crate::vfs::MediaType;
 use crate::watchlist::maintain_lists;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -206,9 +210,10 @@ pub(crate) fn upgrade_first_run_delay(app: &AppState) -> Duration {
 
 /// One run of the reconcile job at `now`: the list rules ([`maintain_lists`]) first, so a title a
 /// user has started or finished is on or off their list before `reconcile_wanted` decides what to
-/// fetch and remove. When the list rules fail (an unreadable list or a failed write), the run ends
-/// there and is logged at warn: an entry the rules could not write may be the one that would have
-/// kept a title from removal. Both do nothing until first-start setup is finished.
+/// fetch and remove, then the records of the listed titles ([`refresh_listed_titles`]). When the
+/// list rules fail (an unreadable list or a failed write), the run ends there and is logged at
+/// warn: an entry the rules could not write may be the one that would have kept a title from
+/// removal. All three do nothing until first-start setup is finished.
 pub(crate) async fn reconcile_job(app: &AppState, now: u64) {
     if let Err(e) = maintain_lists(&app.store, now).await {
         tracing::warn!("Watchlist maintenance failed ({e}); skipping this reconcile run");
@@ -228,6 +233,39 @@ pub(crate) async fn reconcile_job(app: &AppState, now: u64) {
         },
     )
     .await;
+    // Last, so a slow or failing TMDB holds up none of the fetches and removals above.
+    refresh_listed_titles(app, now).await;
+}
+
+/// Fetch the record of every listed title whose record is missing or old
+/// ([`titles::refresh_titles`], which costs one store read for a record that is up to date), so a
+/// card names a title soon after it is listed: setup's commit writes a title from a stored Trakt
+/// list a record with no name, and the scan loop's daily pass may not come for a day. A failed
+/// fetch ends the refresh until the next run. Nothing is refreshed until first-start setup is
+/// finished, or when the lists cannot be read.
+async fn refresh_listed_titles(app: &AppState, now: u64) {
+    if app.store.setup_finished_at().await.is_none() {
+        return;
+    }
+    let lists = match app.store.list_snapshot().await {
+        Ok(lists) => lists,
+        Err(e) => {
+            tracing::debug!(
+                "reconcile: the lists could not be read ({e}); not refreshing title records"
+            );
+            return;
+        }
+    };
+    let listed: BTreeSet<(MediaType, u64)> = lists
+        .entries
+        .into_iter()
+        .map(|e| (e.media_type, e.tmdb_id))
+        .collect();
+    let listed: Vec<(MediaType, u64)> = listed.into_iter().collect();
+    let refreshed = titles::refresh_titles(&app.store, &app.tmdb_client, &listed, now).await;
+    if refreshed > 0 {
+        tracing::debug!("reconcile: fetched the records of {refreshed} listed title(s)");
+    }
 }
 
 /// One wake of the Jellyfin job at `now`. It asks [`full_read_due`] first, with `last_full_read`
@@ -1116,6 +1154,19 @@ mod tests {
             .put_matches(vec![("t1".into(), info, meta)])
             .await
             .unwrap();
+        // A fresh record, so the run's refresh of listed titles asks the offline TMDB nothing.
+        store
+            .put_title(
+                MediaType::Movie,
+                10,
+                crate::titles::TitleRecord {
+                    title: "Film".into(),
+                    fetched_at: 10_000_000,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         store
             .put_user(crate::users::UserRecord {
                 id: "u1".into(),
@@ -1203,6 +1254,230 @@ mod tests {
             assert!(deleted.lock().unwrap().is_empty(), "{started}");
             assert!(store.get_owned("h1".into()).await.is_some(), "{started}");
         }
+    }
+
+    // ── listed titles get their records ───────────────────────────────────
+
+    /// The TMDB request for movie `id`'s record (`TmdbClient::title_card`).
+    fn card_target(id: u64) -> String {
+        format!("/movie/{id}?api_key=k&append_to_response=external_ids%2Cvideos")
+    }
+
+    /// The TMDB request a fetch of movie `id` makes (`TmdbClient::details`).
+    fn details_target(id: u64) -> String {
+        format!("/movie/{id}?api_key=k")
+    }
+
+    /// An app over `tmdb`, whose first-start setup was confirmed with one stored Trakt list, Sam's,
+    /// given to the admin. The list holds movie 77 (IMDB id `tt0000077`), which the library does
+    /// not hold, so setup's commit wrote it a record with the IMDB id and no name. Returns the app
+    /// and the admin.
+    async fn app_after_a_trakt_setup(tmdb: &str) -> (AppState, crate::users::UserRecord) {
+        use crate::setup::test_support::{admin, draft, tokens, ADMIN};
+        use crate::store::{WantedRecord, WantedSources, WatchedState};
+        use crate::vfs::MediaType;
+        let store = crate::store::Store::in_memory();
+        let provider: Arc<dyn crate::provider::DebridProvider> =
+            Arc::new(crate::provider::MockProvider::default());
+        let mut app =
+            crate::tasks::test_support::app_before_setup(store.clone(), provider, None, false)
+                .await;
+        app.tmdb_client = Arc::new(
+            crate::tmdb_client::TmdbClient::with_base_url("k".into(), tmdb.to_string()).unwrap(),
+        );
+        store
+            .put_trakt_tokens("sam-trakt".into(), tokens("sam"))
+            .await
+            .unwrap();
+        store
+            .put_wanted(WantedRecord {
+                user: "sam-trakt".into(),
+                tmdb_id: 77,
+                media_type: MediaType::Movie,
+                sources: WantedSources {
+                    watchlist: true,
+                    in_progress: false,
+                },
+                watched_state: WatchedState::Movie { watched: false },
+                show_status: None,
+                imdb_id: Some("tt0000077".into()),
+            })
+            .await
+            .unwrap();
+        let mut d = draft(vec![admin()]);
+        d.trakt_map.insert("sam-trakt".into(), Some(ADMIN.into()));
+        let confirmed = crate::setup::confirm(
+            &store,
+            &d,
+            &crate::setup::SetupWatch::new(),
+            crate::now_unix_secs(),
+        )
+        .await
+        .unwrap();
+        assert!(confirmed);
+        let rec = store.get_title(MediaType::Movie, 77).await.unwrap();
+        assert_eq!(
+            (rec.title.as_str(), rec.imdb_id.as_deref(), rec.fetched_at),
+            ("", Some("tt0000077"), 0),
+            "setup's commit writes the IMDB id and no name"
+        );
+        let admin = store.get_user(ADMIN.into()).await.unwrap();
+        (app, admin)
+    }
+
+    /// The library page as `user` sees it.
+    async fn library_page(app: &AppState, user: &crate::users::UserRecord) -> String {
+        use crate::ui::test_support::{body_text, get, session, signed};
+        let ui = crate::ui::UiService::new(app.clone());
+        let token = session(&app.store, user).await;
+        body_text(ui.handle(signed(get("/ui/library"), &token)).await).await
+    }
+
+    const SEVENTY_SEVEN: &str = r#"{"title":"Seventy-Seven","release_date":"2001-02-03","original_language":"en","spoken_languages":[]}"#;
+
+    /// After setup is confirmed with a title from a stored Trakt list that the library does not
+    /// hold, one run of the reconcile job gives the title its record, and its card on the library
+    /// page shows its name instead of "TMDB 77".
+    #[tokio::test]
+    async fn a_title_from_a_trakt_list_gets_its_name_at_the_next_reconcile_run() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        use crate::vfs::MediaType;
+        let tmdb = spawn(vec![
+            (card_target(77).as_str(), Reply::json(SEVENTY_SEVEN)),
+            (details_target(77).as_str(), Reply::json(SEVENTY_SEVEN)),
+        ])
+        .await;
+        let (app, admin) = app_after_a_trakt_setup(&tmdb.base_url).await;
+        let before = library_page(&app, &admin).await;
+        assert!(before.contains("TMDB 77"), "{before}");
+
+        reconcile_job(&app, crate::now_unix_secs()).await;
+
+        let rec = app.store.get_title(MediaType::Movie, 77).await.unwrap();
+        assert_eq!(
+            (rec.title.as_str(), rec.imdb_id.as_deref()),
+            ("Seventy-Seven", Some("tt0000077"))
+        );
+        let after = library_page(&app, &admin).await;
+        assert!(after.contains("Seventy-Seven"), "{after}");
+        assert!(!after.contains("TMDB 77"), "{after}");
+    }
+
+    /// A run asks TMDB for a listed title's record only when the record is missing or old, and
+    /// nothing at all before first-start setup is finished. Show 9 is listed; a reconcile run
+    /// fetches no show, so the record refresh is the only request the run could make.
+    #[tokio::test]
+    async fn a_run_with_every_listed_titles_record_fresh_asks_tmdb_nothing() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        use crate::titles::TitleRecord;
+        use crate::vfs::MediaType;
+        let card_9 = "/tv/9?api_key=k&append_to_response=external_ids%2Cvideos";
+        let tmdb = spawn(vec![(card_9, Reply::json(r#"{"name":"Nine"}"#))]).await;
+        let store = crate::store::Store::in_memory();
+        let provider: Arc<dyn crate::provider::DebridProvider> =
+            Arc::new(crate::provider::MockProvider::default());
+        let mut app =
+            crate::tasks::test_support::app_before_setup(store.clone(), provider, None, false)
+                .await;
+        app.tmdb_client = Arc::new(
+            crate::tmdb_client::TmdbClient::with_base_url("k".into(), tmdb.base_url.clone())
+                .unwrap(),
+        );
+        let now = crate::now_unix_secs();
+        let record = |fetched_at: u64| TitleRecord {
+            title: "Nine".into(),
+            fetched_at,
+            ..Default::default()
+        };
+        let entry = crate::watchlist::new_entry(
+            "u1",
+            MediaType::Show,
+            9,
+            crate::watchlist::EntryOrigin::Setup,
+            10,
+            false,
+        );
+        store
+            .apply_list_changes(vec![crate::watchlist::ListChange::Add(entry)], 10)
+            .await
+            .unwrap();
+
+        // Before setup is finished, even an old record is left alone.
+        store
+            .put_title(MediaType::Show, 9, record(0))
+            .await
+            .unwrap();
+        reconcile_job(&app, now).await;
+        assert!(tmdb.requests().is_empty(), "{:?}", tmdb.requests());
+
+        // A fresh record costs no request.
+        crate::tasks::test_support::finish_setup(&store).await;
+        store
+            .put_title(MediaType::Show, 9, record(now - 60))
+            .await
+            .unwrap();
+        reconcile_job(&app, now).await;
+        assert!(tmdb.requests().is_empty(), "{:?}", tmdb.requests());
+
+        // An old one is fetched again, once.
+        store
+            .put_title(MediaType::Show, 9, record(0))
+            .await
+            .unwrap();
+        reconcile_job(&app, now).await;
+        assert_eq!(tmdb.hits("/tv/9"), 1, "{:?}", tmdb.requests());
+        assert_eq!(
+            store
+                .get_title(MediaType::Show, 9)
+                .await
+                .unwrap()
+                .fetched_at,
+            now
+        );
+    }
+
+    /// While TMDB refuses the title records (a 401 here, as for a rejected key), the run still
+    /// starts the fetch it would have started: movie 77 is searched, and the miss is recorded. The
+    /// name arrives on a later run, once TMDB answers again.
+    #[tokio::test]
+    async fn a_run_while_tmdb_refuses_the_records_still_fetches_and_the_name_comes_later() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        use crate::vfs::MediaType;
+        let failing = spawn(vec![
+            (card_target(77).as_str(), Reply::status(401)),
+            (details_target(77).as_str(), Reply::json(SEVENTY_SEVEN)),
+        ])
+        .await;
+        let (mut app, admin) = app_after_a_trakt_setup(&failing.base_url).await;
+        let now = crate::now_unix_secs();
+
+        reconcile_job(&app, now).await;
+
+        assert_eq!(failing.hits("/movie/77"), 2, "{:?}", failing.requests());
+        assert!(
+            app.store
+                .all_fetch_misses()
+                .await
+                .contains_key(&crate::store::movie_slot(77)),
+            "the fetch was started, and its search found nothing"
+        );
+        assert_eq!(
+            app.store
+                .get_title(MediaType::Movie, 77)
+                .await
+                .unwrap()
+                .title,
+            ""
+        );
+
+        let answering = spawn(vec![(card_target(77).as_str(), Reply::json(SEVENTY_SEVEN))]).await;
+        app.tmdb_client = Arc::new(
+            crate::tmdb_client::TmdbClient::with_base_url("k".into(), answering.base_url.clone())
+                .unwrap(),
+        );
+        reconcile_job(&app, now + 60).await;
+        let after = library_page(&app, &admin).await;
+        assert!(after.contains("Seventy-Seven"), "{after}");
     }
 
     /// An app whose Jellyfin client points at `server`, with one user linked to `jf1`.

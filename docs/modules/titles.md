@@ -20,3 +20,6 @@ Any other failure ends the pass.
 A failed fetch goes through the client's retries, so an outage costs one title's retry budget per pass instead of one per title.
 `refresh_titles` returns the number of records refreshed.
 The scan loop's daily maintenance calls it for every owned and every listed title.
+The reconcile job calls it at the end of every run for every listed title (`scheduler::reconcile_job`), so a listed title has a named record by the next run after it is listed, not up to a day later.
+Setup's commit writes a title from a stored Trakt list a record with its IMDB id and no name, and a card shows "TMDB {id}" until the record is filled.
+The setup pages call it for the watched shows in the library when they take a watch reading (`setup.md`).
