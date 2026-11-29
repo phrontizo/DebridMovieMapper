@@ -4,10 +4,10 @@
 //! titles already in the library, and the confirmation. Until the confirmation, the only thing
 //! these pages write is the draft (`setup::SETUP_DRAFT`). A password is hashed before the draft is
 //! written, and it is never stored, logged, echoed into a form or put in a redirect. Every user id,
-//! Trakt name, Jellyfin user and title a form names is checked against the draft, the stored Trakt
+//! Trakt name, Jellyfin account and title a form names is checked against the draft, the stored Trakt
 //! names, the list Jellyfin returns and the library, and an unknown one is dropped.
 
-use super::{form_error, message};
+use super::{form_error, message, user_error_message};
 use crate::auth::{hash_password_limited, random_hex, MIN_PASSWORD_CHARS};
 use crate::error::AppError;
 use crate::jellyfin_client::JellyfinUser;
@@ -19,12 +19,12 @@ use crate::store::{title_key, Store, WantedRecord};
 use crate::ui::html::{layout, Nav};
 use crate::ui::http::{page, read_form, redirect, Form, MAX_FORM_BYTES, MAX_SETUP_FORM_BYTES};
 use crate::ui::UiService;
-use crate::users::{validate_new, NewUser, Role, UserError};
+use crate::users::{validate_new, NewUser, Role};
 use crate::vfs::MediaType;
 use dav_server::body::Body;
 use hyper::{Method, Request, Response, StatusCode};
 use maud::{html, Markup};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 use tracing::warn;
 
@@ -94,6 +94,11 @@ async fn watch_reading(ui: &UiService, s: &Setup, now: u64) -> Result<SetupWatch
     *held = None;
     match setup::read_watch(ui.app.jellyfin_client.as_deref(), draft, &s.wanted, now).await {
         Ok(watch) => {
+            // The title records the plan judges watched shows by, fetched once per reading
+            // through the scan loop's refresh: a fresh record costs no request, and a TMDB
+            // failure ends the pass after one title's retries.
+            let shows = setup::watched_shows(&s.library_shows, &watch);
+            crate::titles::refresh_titles(&ui.app.store, &ui.app.tmdb_client, &shows, now).await;
             *held = Some(HeldWatch {
                 read_at: tokio::time::Instant::now(),
                 linked: linked_users(draft),
@@ -133,6 +138,8 @@ struct Setup {
     draft: SetupDraft,
     trakt: Vec<(String, String)>,
     wanted: Vec<WantedRecord>,
+    /// The TMDB ids of the shows in the library.
+    library_shows: BTreeSet<u64>,
 }
 
 impl Setup {
@@ -140,10 +147,16 @@ impl Setup {
     /// and an empty read would hide the Trakt step.
     async fn load(ui: &UiService) -> Result<Self, AppError> {
         let snapshot = ui.app.store.setup_snapshot().await?;
+        let library_shows = crate::tasks::group_owned(&snapshot.owned)
+            .into_keys()
+            .filter(|(media_type, _)| *media_type == MediaType::Show)
+            .map(|(_, id)| id)
+            .collect();
         Ok(Self {
             draft: load_draft(&ui.app.store).await,
             trakt: snapshot.trakt_names,
             wanted: snapshot.wanted,
+            library_shows,
         })
     }
 
@@ -200,7 +213,11 @@ impl Setup {
 
 /// Store `draft` and go back to the setup page.
 async fn save(ui: &UiService, draft: &SetupDraft) -> Response<Body> {
-    let saved = match serde_json::to_string(draft) {
+    let draft = SetupDraft {
+        revision: random_hex(8),
+        ..draft.clone()
+    };
+    let saved = match serde_json::to_string(&draft) {
         Ok(text) => ui.app.store.set_ui_setting(SETUP_DRAFT, text).await,
         Err(e) => Err(AppError::Task(format!(
             "the setup draft did not serialise: {e}"
@@ -252,6 +269,11 @@ where
         Err(e) => return form_error(e, None),
     };
     let _draft = ui.setup_draft.lock().await;
+    // A confirmation may have finished setup while this form waited for the lock; a draft saved
+    // now, holding a password hash, would never be read or removed.
+    if ui.app.store.setup_finished_at().await.is_some() {
+        return redirect("/ui/library");
+    }
     let mut s = match Setup::load(ui).await {
         Ok(s) => s,
         Err(e) => return library_unreadable(&e),
@@ -278,7 +300,7 @@ where
         }
         "/ui/setup/trakt" => post_trakt(ui, s, &form).await,
         "/ui/setup/library" => post_library(ui, s, &form, now).await,
-        "/ui/setup/confirm" => post_confirm(ui, s, now).await,
+        "/ui/setup/confirm" => post_confirm(ui, s, &form, now).await,
         "/ui/setup/back" => {
             let back = s.previous(s.step());
             if s.draft.users.is_empty() || back == s.draft.step {
@@ -301,11 +323,11 @@ async fn show(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
         SetupStep::Users => users_page(ui, s, "", None).await,
         SetupStep::Trakt => trakt_page(s),
         SetupStep::Library => library_page(ui, s, now).await,
-        SetupStep::Confirm => confirm_page(ui, s, now).await,
+        SetupStep::Confirm => confirm_page(ui, s, now, None).await,
     }
 }
 
-/// The Jellyfin users a link can be chosen from.
+/// The Jellyfin accounts a link can be chosen from.
 enum JellyfinUsers {
     NotConfigured,
     Unreadable,
@@ -326,9 +348,9 @@ async fn jellyfin_users(ui: &UiService) -> JellyfinUsers {
 }
 
 const JELLYFIN_UNREADABLE: &str =
-    "Jellyfin could not be read, so no Jellyfin user can be linked now. A user then needs a password.";
+    "Jellyfin could not be read, so no Jellyfin account can be linked now. A user then needs a password.";
 
-/// The link the form chose: none, or a Jellyfin user from the list read for this request, with
+/// The link the form chose: none, or a Jellyfin account from the list read for this request, with
 /// the list's name for it. Err with the reason when the list has no such user or cannot be read.
 async fn chosen_link(
     ui: &UiService,
@@ -342,23 +364,8 @@ async fn chosen_link(
             .into_iter()
             .find(|u| u.id == id)
             .map(|u| Some((u.id, u.name)))
-            .ok_or("That Jellyfin user is not on the list Jellyfin gave."),
+            .ok_or("That Jellyfin account is not on the list Jellyfin gave."),
         JellyfinUsers::NotConfigured | JellyfinUsers::Unreadable => Err(JELLYFIN_UNREADABLE),
-    }
-}
-
-fn user_error_text(e: &UserError) -> String {
-    match e {
-        UserError::NameInvalid => "A name is 1 to 40 characters.".into(),
-        UserError::NameTaken => {
-            "That name is already used, as a user's name or as a Jellyfin user name.".into()
-        }
-        UserError::PasswordTooShort => {
-            format!("A password needs at least {MIN_PASSWORD_CHARS} characters.")
-        }
-        UserError::NeedsCredential => "A user needs a password, a Jellyfin user, or both.".into(),
-        UserError::JellyfinAccountTaken => "That Jellyfin user is linked to another user.".into(),
-        _ => "That user could not be added.".into(),
     }
 }
 
@@ -403,7 +410,7 @@ async fn post_admin(ui: &UiService, mut s: Setup, form: &Form) -> Response<Body>
         jellyfin: link.clone(),
     };
     if let Err(e) = validate_new(&s.others(admin_id.as_deref()), &new) {
-        return admin_page(ui, &s, name, Some(problem(user_error_text(&e)))).await;
+        return admin_page(ui, &s, name, Some(problem(user_error_message(&e).into()))).await;
     }
     let Some(password_hash) = hash(password).await else {
         return not_hashed();
@@ -449,7 +456,7 @@ async fn post_add_user(ui: &UiService, mut s: Setup, form: &Form) -> Response<Bo
         jellyfin: link.clone(),
     };
     if let Err(e) = validate_new(&s.others(None), &new) {
-        return users_page(ui, &s, name, Some(user_error_text(&e))).await;
+        return users_page(ui, &s, name, Some(user_error_message(&e).into())).await;
     }
     let password_hash = match password {
         Some(p) => match hash(p).await {
@@ -586,9 +593,14 @@ async fn post_library(ui: &UiService, mut s: Setup, form: &Form, now: u64) -> Re
 /// `POST /ui/setup/confirm`: finish setup from the library as it is now. A failed watch reading
 /// writes nothing. After a confirmation that wrote, the jobs are nudged, the held reading is
 /// dropped, and the admin is sent to the library, which asks them to sign in.
-async fn post_confirm(ui: &UiService, s: Setup, now: u64) -> Response<Body> {
+async fn post_confirm(ui: &UiService, s: Setup, form: &Form, now: u64) -> Response<Body> {
     if !s.reached(SetupStep::Confirm) {
         return redirect(SETUP);
+    }
+    // The draft changed after the summary was drawn, from another tab perhaps: show the summary
+    // of what would be written now instead of writing it.
+    if form.get("revision").unwrap_or_default() != s.draft.revision {
+        return confirm_page(ui, &s, now, Some(CHANGED)).await;
     }
     let watch = match watch_reading(ui, &s, now).await {
         Ok(watch) => watch,
@@ -683,7 +695,7 @@ fn problem_line(text: Option<&str>) -> Markup {
     }
 }
 
-/// The Jellyfin user field of a form: a choice from the list Jellyfin gave, or a line saying why
+/// The Jellyfin account field of a form: a choice from the list Jellyfin gave, or a line saying why
 /// there is none.
 fn jellyfin_field(users: &JellyfinUsers, selected: Option<&str>) -> Markup {
     match users {
@@ -692,7 +704,7 @@ fn jellyfin_field(users: &JellyfinUsers, selected: Option<&str>) -> Markup {
         },
         JellyfinUsers::Unreadable => html! { p.problem { (JELLYFIN_UNREADABLE) } },
         JellyfinUsers::Listed(list) => html! {
-            label for="jellyfin" { "Jellyfin user (optional)" }
+            label for="jellyfin" { "Jellyfin account (optional)" }
             select #jellyfin name="jellyfin" {
                 option value="" { "Not linked" }
                 @for u in list {
@@ -783,11 +795,11 @@ async fn users_page(
             h2 { "Users" }
             p {
                 "Add everyone who will use the library. Each user needs a password of their own, "
-                "a Jellyfin user, or both."
+                "a Jellyfin account, or both."
             }
             table.list {
                 thead {
-                    tr { th { "Name" } th { "Role" } th { "Own password" } th { "Jellyfin user" } th {} }
+                    tr { th { "Name" } th { "Role" } th { "Own password" } th { "Jellyfin account" } th {} }
                 }
                 tbody {
                     @for (i, u) in s.draft.users.iter().enumerate() {
@@ -823,7 +835,7 @@ async fn users_page(
                     option value="user" { "User" }
                     option value="admin" { "Admin" }
                 }
-                label for="password" { "Password (optional with a Jellyfin user)" }
+                label for="password" { "Password (optional with a Jellyfin account)" }
                 input #password type="password" name="password" minlength=(MIN_PASSWORD_CHARS)
                     autocomplete="new-password";
                 (jellyfin_field(&users, None))
@@ -1128,9 +1140,18 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
     )
 }
 
+/// Why a confirmation sent from a summary of an older draft was refused.
+const CHANGED: &str =
+    "The choices have changed since this page was shown. Check the summary again.";
+
 /// The confirm step: how many titles go on a list, how many leave and on what date, and what will
-/// be fetched.
-async fn confirm_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
+/// be fetched. With `problem`, it says why the last confirmation was refused, with status 409.
+async fn confirm_page(
+    ui: &UiService,
+    s: &Setup,
+    now: u64,
+    problem: Option<&str>,
+) -> Response<Body> {
     let watch = match watch_reading(ui, s, now).await {
         Ok(watch) => watch,
         Err(_) => return unreadable(s, SetupStep::Confirm),
@@ -1140,12 +1161,18 @@ async fn confirm_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
         Ok(summary) => summary,
         Err(e) => return library_unreadable(&e),
     };
+    let status = if problem.is_some() {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::OK
+    };
     setup_page(
-        StatusCode::OK,
+        status,
         s,
         SetupStep::Confirm,
         html! {
             h2 { "Confirm" }
+            (problem_line(problem))
             p { "When you finish setup:" }
             ul.summary {
                 li { (on_a_list_text(summary.on_a_list)) }
@@ -1157,6 +1184,7 @@ async fn confirm_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
                 "name and password."
             }
             form method="post" action="/ui/setup/confirm" {
+                input type="hidden" name="revision" value=(s.draft.revision);
                 button type="submit" { "Finish setup" }
             }
             div.actions { (back_button()) }
@@ -1337,7 +1365,7 @@ mod tests {
         assert_eq!(d.users[0].jellyfin, Some(("jf-sam".into(), "sam".into())));
         assert_eq!(d.users[1].jellyfin, Some(("jf-jo".into(), "jo".into())));
         assert_eq!(d.users[1].password_hash, None);
-        // One Jellyfin user links to one user.
+        // One Jellyfin account links to one user.
         let resp =
             f.ui.handle(post(
                 "/ui/setup/users/add",
@@ -1721,6 +1749,175 @@ mod tests {
             assert!(f.store.all_users().await.is_empty(), "{step:?}");
             assert_eq!(f.store.trakt_usernames().await.len(), 1, "{step:?}");
         }
+    }
+
+    /// A UI before setup whose TMDB is the loopback `tmdb`, with the admin linked to `jf-sam` on
+    /// `jellyfin` and the draft at the library step.
+    async fn with_tmdb(jellyfin: &str, tmdb: &str) -> BeforeSetup {
+        let mut f = before_setup(Some(jellyfin)).await;
+        f.app.tmdb_client = std::sync::Arc::new(
+            crate::tmdb_client::TmdbClient::with_base_url("k".into(), tmdb.to_string()).unwrap(),
+        );
+        f.ui = UiService::new(f.app.clone());
+        let mut sam = admin();
+        sam.jellyfin = Some(("jf-sam".into(), "sam".into()));
+        let mut d = draft(vec![sam]);
+        d.step = SetupStep::Library;
+        put_draft(&f.store, &d).await;
+        f
+    }
+
+    // Fix round 1, finding 2
+    #[tokio::test]
+    async fn a_watched_show_with_no_title_record_counts_from_setup_and_still_reads_as_partway() {
+        // TMDB serves nothing, so show 2 has no title record.
+        let tmdb = crate::test_loopback::routes::spawn(vec![]).await;
+        let jellyfin = fake_jellyfin_with_episodes(&[2]).await;
+        let f = with_tmdb(&jellyfin.base, &tmdb.base_url).await;
+        own(&f.store, MediaType::Show, 2).await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains("Sam is partway through"), "{body}");
+        let table = format!("row=s.2&on=s.2.{ADMIN}");
+        f.ui.handle(post(
+            "/ui/setup/library",
+            &format!("{table}&action=leave_finished"),
+        ))
+        .await;
+        assert_eq!(
+            stored_draft(&f.store)
+                .await
+                .rows
+                .get(&title_key(&MediaType::Show, 2)),
+            None,
+            "the bulk button leaves a show it reads as partway alone"
+        );
+        f.ui.handle(post("/ui/setup/library", &format!("{table}&action=next")))
+            .await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        let resp =
+            f.ui.handle(post(
+                "/ui/setup/confirm",
+                &format!("revision={}", revision_on(&body)),
+            ))
+            .await;
+        assert_eq!(location(&resp), "/ui/library");
+        let entry = f
+            .store
+            .all_list_entries()
+            .await
+            .into_iter()
+            .find(|e| e.tmdb_id == 2)
+            .unwrap();
+        assert_eq!(entry.counts_from, Some(entry.added_at));
+    }
+
+    // Fix round 1, finding 2
+    #[tokio::test]
+    async fn the_reading_step_fetches_the_records_of_watched_shows_once_and_judges_by_them() {
+        // TMDB serves show 2 (ended, one regular episode) and not show 3.
+        let tmdb = crate::test_loopback::routes::spawn(vec![(
+            "/tv/2?api_key=k&append_to_response=external_ids",
+            crate::test_loopback::routes::Reply::json(
+                r#"{"name":"Two","status":"Ended","seasons":[{"season_number":1,"episode_count":1}]}"#,
+            ),
+        )])
+        .await;
+        let jellyfin = fake_jellyfin_with_episodes(&[2, 3]).await;
+        let f = with_tmdb(&jellyfin.base, &tmdb.base_url).await;
+        own(&f.store, MediaType::Show, 2).await;
+        own(&f.store, MediaType::Show, 3).await;
+        // A show nobody has watched is not looked up.
+        own(&f.store, MediaType::Show, 4).await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        let two = f.store.get_title(MediaType::Show, 2).await.unwrap();
+        assert_eq!((two.title.as_str(), two.episode_count), ("Two", Some(1)));
+        assert!(
+            body.contains("Everyone who started it has finished"),
+            "{body}"
+        );
+        assert!(
+            body.contains("Sam is partway through"),
+            "show 3 keeps the estimate: {body}"
+        );
+        assert_eq!(
+            (tmdb.hits("/tv/2"), tmdb.hits("/tv/3"), tmdb.hits("/tv/4")),
+            (1, 1, 0)
+        );
+        // A second request within 5 minutes uses the held reading and asks TMDB nothing.
+        f.ui.handle(get("/ui/setup")).await;
+        assert_eq!((tmdb.hits("/tv/2"), tmdb.hits("/tv/3")), (1, 1));
+    }
+
+    // Fix round 1, finding 4
+    #[tokio::test]
+    async fn the_confirmation_is_refused_when_the_choices_changed_after_the_summary_was_shown() {
+        let f = before_setup(None).await;
+        own(&f.store, MediaType::Movie, 1).await;
+        own(&f.store, MediaType::Movie, 2).await;
+        let mut d = draft(vec![admin()]);
+        d.step = SetupStep::Library;
+        put_draft(&f.store, &d).await;
+        let both = format!("row=m.1&on=m.1.{ADMIN}&row=m.2&on=m.2.{ADMIN}&action=next");
+        f.ui.handle(post("/ui/setup/library", &both)).await;
+        let shown = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(shown.contains("Nothing leaves the library."), "{shown}");
+        let seen = revision_on(&shown);
+        assert!(
+            !seen.is_empty(),
+            "the confirm form carries the draft's revision: {shown}"
+        );
+        // Another tab sends movie 2 to no list after the summary was drawn.
+        f.ui.handle(post(
+            "/ui/setup/library",
+            &format!("row=m.1&on=m.1.{ADMIN}&row=m.2&action=next"),
+        ))
+        .await;
+        for form in [format!("revision={seen}"), String::new()] {
+            let resp = f.ui.handle(post("/ui/setup/confirm", &form)).await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "{form:?}");
+            let body = body_text(resp).await;
+            assert!(
+                body.contains(
+                    "The choices have changed since this page was shown. Check the summary again."
+                ),
+                "{body}"
+            );
+            assert!(
+                body.contains("1 title goes on no list"),
+                "the summary as it is now: {body}"
+            );
+            assert_eq!(f.store.setup_finished_at().await, None);
+            assert!(f.store.all_leaving().await.is_empty());
+        }
+        let now = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        let resp =
+            f.ui.handle(post(
+                "/ui/setup/confirm",
+                &format!("revision={}", revision_on(&now)),
+            ))
+            .await;
+        assert_eq!(location(&resp), "/ui/library");
+        assert_eq!(f.store.all_leaving().await.len(), 1);
+    }
+
+    // Fix round 1, finding 5
+    #[tokio::test]
+    async fn a_form_that_waited_behind_the_confirmation_saves_no_draft() {
+        let f = before_setup(None).await;
+        // Stands for a confirmation holding the draft lock.
+        let held = f.ui.setup_draft.lock().await;
+        let ui = f.ui.clone();
+        let waiting = tokio::spawn(async move {
+            ui.handle(post("/ui/setup/admin", "name=Sam&password=password1"))
+                .await
+        });
+        // Long enough for the form to pass the first check and wait for the lock.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        f.store.mark_setup_finished(5).await.unwrap();
+        drop(held);
+        let resp = waiting.await.unwrap();
+        assert_eq!(location(&resp), "/ui/library");
+        assert_eq!(f.store.ui_setting(SETUP_DRAFT).await, None);
     }
 
     #[tokio::test]

@@ -49,5 +49,6 @@ The limit is checked a second time once a check slot is free, because attempts s
 A local hash that does not match counts its failure before its slot is given up.
 So for a local password, a burst of attempts gets at most eight passwords checked: the five that lock the user and the three already holding the other slots.
 `hash_password_limited` hashes through `spawn_blocking` inside the same slots, for first-start setup, whose pages are open to anyone who can reach them until setup is finished.
+At both call sites the slot moves into the blocking task, so a client that hangs up mid-check or mid-hash does not free it while the work still runs; a sign-in check hands its slot back with the result and keeps it until the failure is counted.
 A Jellyfin check runs outside the slots, and its failure counts only when Jellyfin answers.
 Attempts sent together against a user with no local hash can therefore all reach Jellyfin before the first refusal counts.

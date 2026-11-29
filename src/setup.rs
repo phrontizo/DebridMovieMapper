@@ -90,6 +90,10 @@ pub struct SetupDraft {
     pub trakt_map: BTreeMap<String, Option<String>>,
     /// `title_key` → the admin's choice; absent means the suggestion.
     pub rows: BTreeMap<String, RowChoice>,
+    /// A fresh random value on every save, so the confirmation can tell that the draft it commits
+    /// is the one its summary was drawn from.
+    #[serde(default)]
+    pub revision: String,
 }
 
 impl SetupDraft {
@@ -358,7 +362,8 @@ fn with_trakt(draft: &SetupDraft, wanted: &[WantedRecord], watch: &SetupWatch) -
 }
 
 /// Whether `watch` says its user has finished the title: a played movie, or a show
-/// `show_probably_finished` judges done from its title record.
+/// `show_probably_finished` judges done from its title record. The table's labels, the
+/// suggestions and "let the finished titles leave" use this estimate.
 fn finished(
     watch: Option<&TitleWatch>,
     media_type: &MediaType,
@@ -370,6 +375,40 @@ fn finished(
     }
 }
 
+/// Whether an entry counts from `now`: the title is [`finished`], or it is a show whose record
+/// cannot tell (missing, or with no status or no episode count) and the user has watched one of
+/// its regular episodes. The episode monitor judges such a show from fresh data, and without
+/// `counts_from` it would take the entry off at once for plays made before setup.
+fn counts_as_finished(
+    watch: Option<&TitleWatch>,
+    media_type: &MediaType,
+    title: Option<&TitleRecord>,
+) -> bool {
+    if finished(watch, media_type, title) {
+        return true;
+    }
+    let unjudged = title.is_none_or(|t| t.status.is_none() || t.episode_count.unwrap_or(0) == 0);
+    *media_type == MediaType::Show
+        && unjudged
+        && watch.is_some_and(|w| w.watched(None).iter().any(is_regular_episode))
+}
+
+/// `watch` with every time at or after `now` lowered to `now - 1`, so no item the commit writes
+/// counts as watched at the `counts_from = now` an entry may get.
+fn before(mut watch: SetupWatch, now: u64) -> SetupWatch {
+    let latest = now.saturating_sub(1);
+    for titles in watch.values_mut() {
+        for state in titles.values_mut() {
+            for item in &mut state.items {
+                if item.last_played_at.is_some_and(|at| at >= now) {
+                    item.last_played_at = Some(latest);
+                }
+            }
+        }
+    }
+    watch
+}
+
 /// Turn a draft, the library and a watch reading into what the confirmation writes.
 ///
 /// A title in the library goes on exactly the lists of its row, or of its suggestion when the
@@ -378,7 +417,7 @@ fn finished(
 /// `Trakt` when its user's mapped Trakt list has the title, and `Setup` otherwise, and counts from
 /// `now` when its user has already finished the title.
 pub(crate) fn plan(draft: &SetupDraft, inputs: &SetupInputs, watch: &SetupWatch, now: u64) -> Plan {
-    let watch = with_trakt(draft, &inputs.wanted, watch);
+    let watch = before(with_trakt(draft, &inputs.wanted, watch), now);
     let admin_id = draft.users.first().map_or("", |u| u.id.as_str());
     let state_of =
         |user: &str, title: &(MediaType, u64)| watch.get(user).and_then(|w| w.get(title));
@@ -392,7 +431,7 @@ pub(crate) fn plan(draft: &SetupDraft, inputs: &SetupInputs, watch: &SetupWatch,
     let mut entries: BTreeMap<(String, MediaType, u64), ListEntry> = BTreeMap::new();
     let mut add = |user: &str, title: &(MediaType, u64), keep_forever: bool| {
         let (media_type, id) = title.clone();
-        let done = finished(state_of(user, title), &media_type, inputs.titles.get(title));
+        let done = counts_as_finished(state_of(user, title), &media_type, inputs.titles.get(title));
         let origin = if trakt_listers.get(title).is_some_and(|l| l.contains(user)) {
             EntryOrigin::Trakt
         } else {
@@ -521,7 +560,11 @@ pub async fn read_watch(
             ));
         };
         let items = client.user_items(jellyfin_id).await?;
-        let updates = updates_for(&items, client.mount_path(), &HashMap::new(), now);
+        // An undated play is stamped one second before the reading. Stamped at `now`, it would
+        // count as watched at the `counts_from = now` its entry gets, and the first list
+        // maintenance would take the entry off as finished.
+        let stamp = now.saturating_sub(1);
+        let updates = updates_for(&items, client.mount_path(), &HashMap::new(), stamp);
         let titles = watch.entry(user.id.clone()).or_default();
         for u in updates {
             titles
@@ -532,6 +575,25 @@ pub async fn read_watch(
         titles.retain(|_, w| !w.items.is_empty());
     }
     Ok(with_trakt(draft, wanted, &watch))
+}
+
+/// The shows of `library_shows` that some user in `watch` has watched a regular episode of: the
+/// ones whose title record decides whether their entries count from setup.
+pub(crate) fn watched_shows(
+    library_shows: &BTreeSet<u64>,
+    watch: &SetupWatch,
+) -> Vec<(MediaType, u64)> {
+    library_shows
+        .iter()
+        .filter(|id| {
+            watch.values().any(|titles| {
+                titles
+                    .get(&(MediaType::Show, **id))
+                    .is_some_and(|w| w.watched(None).iter().any(is_regular_episode))
+            })
+        })
+        .map(|id| (MediaType::Show, *id))
+        .collect()
 }
 
 /// `watch` is each draft user's state: what Jellyfin reports now, plus the mapped Trakt rows.
@@ -1327,6 +1389,118 @@ mod tests {
         );
     }
 
+    // Fix round 1, finding 1
+    #[test]
+    fn no_watch_item_the_commit_writes_is_at_or_after_its_time() {
+        let mut inputs = SetupInputs::default();
+        for id in [1, 2, 3] {
+            inputs
+                .library
+                .insert((MediaType::Movie, id), LibraryTitle::default());
+        }
+        let mut watch = SetupWatch::new();
+        add_watch(
+            &mut watch,
+            ADMIN,
+            (MediaType::Movie, 1),
+            vec![played(0, 0, Some(1000))],
+        );
+        add_watch(
+            &mut watch,
+            ADMIN,
+            (MediaType::Movie, 2),
+            vec![played(0, 0, Some(1500))],
+        );
+        add_watch(
+            &mut watch,
+            ADMIN,
+            (MediaType::Movie, 3),
+            vec![played(0, 0, Some(998))],
+        );
+        let p = plan(&draft(vec![admin()]), &inputs, &watch, 1000);
+        let times: Vec<Option<u64>> = [1, 2, 3]
+            .iter()
+            .map(|id| p.watch[ADMIN][&(MediaType::Movie, *id)].items[0].last_played_at)
+            .collect();
+        assert_eq!(times, vec![Some(999), Some(999), Some(998)]);
+        assert!(p.entries.iter().all(|e| e.counts_from == Some(1000)));
+    }
+
+    // Fix round 1, finding 2
+    #[test]
+    fn a_show_setup_cannot_judge_counts_from_setup_for_a_user_who_watched_a_regular_episode() {
+        let mut inputs = SetupInputs::default();
+        for id in [1, 2, 3, 4] {
+            inputs
+                .library
+                .insert((MediaType::Show, id), LibraryTitle::default());
+        }
+        let record = |status: Option<ShowStatus>, episode_count: Option<u32>| TitleRecord {
+            title: "Show".into(),
+            year: None,
+            status,
+            overview: String::new(),
+            poster_path: None,
+            imdb_id: None,
+            episode_count,
+            fetched_at: 1,
+        };
+        // Show 1 has no record, show 2 no status, show 3 no episode count, show 4 a zero count.
+        inputs
+            .titles
+            .insert((MediaType::Show, 2), record(None, Some(5)));
+        inputs
+            .titles
+            .insert((MediaType::Show, 3), record(Some(ShowStatus::Ended), None));
+        inputs.titles.insert(
+            (MediaType::Show, 4),
+            record(Some(ShowStatus::Ended), Some(0)),
+        );
+        let mut watch = SetupWatch::new();
+        for id in [1, 2, 3, 4] {
+            add_watch(
+                &mut watch,
+                ADMIN,
+                (MediaType::Show, id),
+                vec![played(1, 1, Some(10))],
+            );
+        }
+        // Jo has watched only a special of show 1.
+        add_watch(
+            &mut watch,
+            "u1",
+            (MediaType::Show, 1),
+            vec![played(0, 1, Some(10))],
+        );
+        let mut d = draft(vec![admin(), user("u1", "Jo")]);
+        d.rows
+            .insert(key(MediaType::Show, 1), row(&[ADMIN, "u1"], false));
+        let p = plan(&d, &inputs, &watch, 1000);
+        for id in [1, 2, 3, 4] {
+            let sam = p
+                .entries
+                .iter()
+                .find(|e| e.user_id == ADMIN && e.tmdb_id == id)
+                .unwrap();
+            assert_eq!(sam.counts_from, Some(1000), "show {id}");
+            let row = p
+                .rows
+                .iter()
+                .find(|r| r.title == (MediaType::Show, id))
+                .unwrap();
+            assert_eq!(
+                row.suggestion.known,
+                Known::PartWay,
+                "show {id} keeps the estimate"
+            );
+        }
+        let jo = p.entries.iter().find(|e| e.user_id == "u1").unwrap();
+        assert_eq!(
+            jo.counts_from, None,
+            "a special alone is no regular episode"
+        );
+    }
+
     // ── confirm, against a store ─────────────────────────────────────────────
 
     // Review Focus 3
@@ -1689,6 +1863,51 @@ mod tests {
         ] {
             assert!(listed.contains(&t), "{t:?}");
         }
+    }
+
+    // Fix round 1, finding 1
+    #[tokio::test]
+    async fn an_undated_jellyfin_play_read_and_confirmed_at_the_same_time_keeps_its_entry() {
+        // Jellyfin reports movie 5 as played with no LastPlayedDate.
+        let server = serve_fn(|req| {
+            let target = req.split(' ').nth(1).unwrap_or_default();
+            if target.contains("includeItemTypes=Series") || !target.contains("userId=jf-sam") {
+                return Reply::json(200, r#"{"Items":[],"TotalRecordCount":0}"#);
+            }
+            Reply::json(
+                200,
+                r#"{"Items":[{"Id":"i5","Type":"Movie","ProviderIds":{"Tmdb":"5"},
+                    "UserData":{"Played":true,"PlaybackPositionTicks":0}}],"TotalRecordCount":1}"#,
+            )
+        })
+        .await;
+        let store = Store::in_memory();
+        own(&store, MediaType::Movie, 5).await;
+        let mut sam = admin();
+        sam.jellyfin = Some(("jf-sam".into(), "sam".into()));
+        let d = draft(vec![sam]);
+        let watch = read_watch(Some(&client(&server)), &d, &[], 1000)
+            .await
+            .unwrap();
+        assert!(confirm(&store, &d, &watch, 1000).await.unwrap());
+        assert_eq!(
+            entry_for(&store, ADMIN, MediaType::Movie, 5)
+                .await
+                .counts_from,
+            Some(1000)
+        );
+        crate::watchlist::maintain_lists(&store, 2000)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .all_list_entries()
+                .await
+                .iter()
+                .any(|e| e.tmdb_id == 5),
+            "the first list maintenance must not take the entry off"
+        );
+        assert!(store.all_leaving().await.is_empty());
     }
 
     // Pre-review fix

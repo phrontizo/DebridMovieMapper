@@ -197,12 +197,16 @@ static VERIFY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(VERIFY
 
 /// Hash a password off the async workers, inside one of the [`VERIFY_SLOTS`] the password checks
 /// of sign-in use. First-start setup hashes before anyone has signed in, so its pages are open to
-/// anyone who can reach them, and each hash holds as much memory as a check.
+/// anyone who can reach them, and each hash holds as much memory as a check. The slot moves into
+/// the blocking task, so a client that hangs up does not free it while the hash still runs.
 pub(crate) async fn hash_password_limited(password: String) -> Result<String, AppError> {
-    let _slot = VERIFY.acquire().await.ok();
-    tokio::task::spawn_blocking(move || hash_password(&password))
-        .await
-        .map_err(|_| AppError::Task("password hashing did not finish".into()))?
+    let slot = VERIFY.acquire().await.ok();
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        hash_password(&password)
+    })
+    .await
+    .map_err(|_| AppError::Task("password hashing did not finish".into()))?
 }
 
 /// The password behind [`dummy_hash`]. Its check runs only for its cost, and its result is never used.
@@ -251,23 +255,28 @@ enum Local {
 /// inside one of the [`VERIFY_SLOTS`], and the limit under `key` is looked at again once a slot is
 /// free: attempts that arrive together all pass the first look before any of them has failed. A
 /// hash that does not match counts a failure under `key` before the slot is given up, so an attempt
-/// waiting for the slot sees it.
+/// waiting for the slot sees it. The slot moves into the blocking task and back out with its
+/// result, so a client that hangs up mid-check does not free it while the check still runs.
 async fn check_local(
     throttle: &SignInThrottle,
     key: &str,
     password: &str,
     hash: Option<String>,
 ) -> Result<Local, Duration> {
-    let _slot = VERIFY.acquire().await.ok();
+    let slot = VERIFY.acquire().await.ok();
     throttle.check(key, Instant::now())?;
     let has_hash = hash.is_some();
     let password = password.to_string();
-    let matched = tokio::task::spawn_blocking(move || match hash.as_deref() {
-        Some(hash) => verify_password(&password, hash),
-        None => verify_password(&password, dummy_hash()),
+    // Held until the failure below is counted.
+    let (matched, _slot) = tokio::task::spawn_blocking(move || {
+        let matched = match hash.as_deref() {
+            Some(hash) => verify_password(&password, hash),
+            None => verify_password(&password, dummy_hash()),
+        };
+        (matched, slot)
     })
     .await
-    .unwrap_or(false);
+    .unwrap_or((false, None));
     Ok(match (has_hash, matched) {
         (true, true) => Local::Matched,
         (true, false) => {

@@ -2882,8 +2882,17 @@ impl Store {
     /// entry lists gets no leaving time, whatever `leaving` says. Watch updates are applied to the
     /// stored state as `merge_watch` applies them. An IMDB id is written only to a title record that
     /// has none; a title with no record gets one holding only the id, with `fetched_at = 0`, so the
-    /// next title refresh fills in the rest.
+    /// next title refresh fills in the rest. A title or watch row that does not decode is written
+    /// over as if absent, and its key is logged at warn, so one bad row cannot block setup.
     pub async fn commit_setup(&self, commit: SetupCommit) -> Result<bool, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || Self::commit_setup_in(&db, commit)).await;
+        Self::flatten_join_app(result)
+    }
+
+    /// The blocking part of [`Self::commit_setup`], split out so a test can run it on its own
+    /// thread and capture what it logs.
+    fn commit_setup_in(db: &Database, commit: SetupCommit) -> Result<bool, AppError> {
         // Serialised before the transaction opens, so a serde failure writes nothing.
         let users: Vec<(String, Vec<u8>)> = commit
             .users
@@ -2900,8 +2909,7 @@ impl Store {
                 serde_json::to_vec(&commit.webhook_secret).map_err(json_err)?,
             ),
         ];
-        let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
+        {
             let txn = db.begin_write().map_err(db_err)?;
             let finished = txn
                 .open_table(META_TABLE)
@@ -2938,9 +2946,11 @@ impl Store {
                     let key = list_key(&user, &u.media_type, u.tmdb_id);
                     if !by_key.contains_key(&key) {
                         let stored = match table.get(key.as_str()).map_err(db_err)? {
-                            Some(v) => {
-                                serde_json::from_slice::<TitleWatch>(v.value()).map_err(json_err)?
-                            }
+                            Some(v) => serde_json::from_slice::<TitleWatch>(v.value())
+                                .unwrap_or_else(|_| {
+                                    warn!("watch_state row {key} does not decode; setup writes over it");
+                                    TitleWatch::default()
+                                }),
                             None => TitleWatch::default(),
                         };
                         by_key.insert(key.clone(), stored);
@@ -2965,9 +2975,11 @@ impl Store {
                 for (media_type, tmdb_id, imdb_id) in commit.imdb_ids {
                     let key = title_key(&media_type, tmdb_id);
                     let stored = match table.get(key.as_str()).map_err(db_err)? {
-                        Some(v) => Some(
-                            serde_json::from_slice::<TitleRecord>(v.value()).map_err(json_err)?,
-                        ),
+                        Some(v) => serde_json::from_slice::<TitleRecord>(v.value())
+                            .inspect_err(|_| {
+                                warn!("titles row {key} does not decode; setup writes over it")
+                            })
+                            .ok(),
                         None => None,
                     };
                     let rec = match stored {
@@ -3018,9 +3030,7 @@ impl Store {
                 .map_err(db_err)?;
             txn.commit().map_err(db_err)?;
             Ok(true)
-        })
-        .await;
-        Self::flatten_join_app(result)
+        }
     }
 
     /// What first-start setup plans from: the owned records, the title records, the stored Trakt
@@ -7819,6 +7829,50 @@ mod setup_commit_tests {
             store.make_setup_table_unreadable(table);
             assert!(store.setup_snapshot().await.is_err(), "{table:?}");
         }
+    }
+
+    // Fix round 1, finding 6
+    #[tokio::test]
+    async fn the_commit_writes_over_a_title_or_watch_row_that_does_not_decode() {
+        let store = Store::in_memory();
+        {
+            let txn = store.db.begin_write().unwrap();
+            txn.open_table(TITLES_TABLE)
+                .unwrap()
+                .insert("m|1", b"not a title".as_slice())
+                .unwrap();
+            txn.open_table(WATCH_STATE_TABLE)
+                .unwrap()
+                .insert("a0a0a0a0a0a0a0a0|m|1", b"not a watch".as_slice())
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        let mut c = commit(1000);
+        c.imdb_ids = vec![(MediaType::Movie, 1, "tt0000001".into())];
+        let mut wrote = None;
+        let logs = crate::test_log::capture(tracing::Level::WARN, || {
+            wrote = Some(Store::commit_setup_in(&store.db, c));
+        });
+        assert!(wrote.unwrap().unwrap(), "one bad row must not block setup");
+        let title = store.get_title(MediaType::Movie, 1).await.unwrap();
+        assert_eq!(
+            (title.imdb_id.as_deref(), title.fetched_at),
+            (Some("tt0000001"), 0)
+        );
+        let watch = store
+            .get_watch("a0a0a0a0a0a0a0a0".into(), MediaType::Movie, 1)
+            .await
+            .unwrap();
+        assert_eq!(watch.items.len(), 1);
+        assert!(logs.contains("titles row m|1"), "{logs}");
+        assert!(
+            logs.contains("watch_state row a0a0a0a0a0a0a0a0|m|1"),
+            "{logs}"
+        );
+        assert!(
+            !logs.contains("not a title") && !logs.contains("not a watch"),
+            "{logs}"
+        );
     }
 
     #[test]

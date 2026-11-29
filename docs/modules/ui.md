@@ -78,8 +78,8 @@ With no users, the form is shown and nobody can sign in.
 
 `pages/setup.rs` serves setup, whose rules and commit are in `setup.rs` (see `setup.md`).
 Anyone who can reach the page can run setup until it is confirmed, as the design accepts; the `Host` check and the same-origin check on POST run first, as on every `/ui` path.
-Until the confirmation the only thing the pages write is the draft, under `setup::SETUP_DRAFT`.
-They never call `users::add_user`, `titles::ensure_title` or the Jellyfin sync, and they create no session.
+Until the confirmation the pages write the draft, under `setup::SETUP_DRAFT`, and the title records of watched shows (below), and nothing else.
+They never call `users::add_user` or the Jellyfin sync, and they create no session.
 A UI service started again over the same store shows the step the draft is on.
 
 `GET /ui/setup` shows the step the draft is on, and a GET of any other setup path redirects to it.
@@ -98,13 +98,15 @@ Each POST but the confirmation redirects to `/ui/setup` when it is done, and a P
 | `POST /ui/setup/users/done` | Goes on to the Trakt step, or to the library step when no Trakt lists are stored. |
 | `POST /ui/setup/trakt` | Gives each stored Trakt name (field `trakt.<slug>`) to a draft user, or skips it. |
 | `POST /ui/setup/library` | Stores the admin's choice for each title the table showed, then goes on to the confirmation, or stays on the table after a bulk button. |
-| `POST /ui/setup/confirm` | Finishes setup (`setup::confirm`). |
+| `POST /ui/setup/confirm` | Finishes setup (`setup::confirm`), when the form's `revision` is the draft's. |
 | `POST /ui/setup/back` | Goes one step back, past an absent Trakt step, and stops at the admin step. |
 
 The library form is the only one read up to `MAX_SETUP_FORM_BYTES`; the others keep `MAX_FORM_BYTES`.
 Every user id, Trakt name and title a form names is checked against the draft, the stored Trakt names and the library, and an unknown one is dropped.
 
 Each users form checks its user with `users::validate_new` against the users already in the draft, and shows the form again with the name typed, never the password, and the reason.
+A `UserError` reads as one of the sentences of `pages::user_error_message`, which the users page shares: "A name needs 1 to 40 characters.", "That name is already in use.", "A password needs at least 8 characters.", "A user needs a password or a Jellyfin account.", "That Jellyfin account is linked to another user.", "The last admin cannot be removed or demoted.", "At least one admin must keep a password of their own.", "That user no longer exists.", or "The change could not be saved. Try again." for a store failure, whose own text is logged at warn and never shown.
+The pages call what a user is linked to "a Jellyfin account".
 A password is hashed before the draft is written, with `auth::hash_password_limited`, which shares sign-in's limit of four hashes or checks at a time.
 A Jellyfin link is chosen from the users `JellyfinClient::users` lists, and no Jellyfin password is asked for.
 The id a form posts must be on a list read for that request, and the stored user name is the list's, never a form field.
@@ -119,13 +121,18 @@ A row ticked for a user the draft no longer has, from a table drawn before that 
 Both apply to the rows the table showed, after the ticks sent with them.
 
 The confirmation page says how many titles go on a list, how many leave and on what date (UTC, as "6 December 2026"), and how many movies and episodes will be fetched (`setup::summarise`).
+Its form carries the draft's `revision`, which changes on every save of the draft.
+A confirmation whose `revision` is not the draft's, because the choices changed after the summary was drawn (from another tab, say), writes nothing and answers 409 with the summary as it is now and "The choices have changed since this page was shown. Check the summary again."
 After a confirmation that wrote, the page nudges the reconcile job and the episode monitor (`AppState::reconcile_nudge`), drops the held watch reading and redirects to `/ui/library`, which asks for sign-in.
 
 The library step and the confirmation use one watch reading (`setup::read_watch`), held in the `UiService` with the time it was read, the linked users and the Trakt mapping it was read for.
 It is read again when it is five minutes old (`WATCH_MAX_AGE`) or when those have changed.
 A failed reading is not held.
 While it fails, both steps answer 503 with "Jellyfin could not be read", a link to try again and a way back, and `POST /ui/setup/confirm` and `POST /ui/setup/library` write nothing.
+When a reading is taken, the pages fetch the title record of every show in the library that some user in it has watched a regular episode of (`setup::watched_shows`), with `titles::refresh_titles`, the scan loop's refresh.
+A fresh record costs no request, a TMDB failure ends the pass after one title's retries, and a reload within five minutes uses the held reading and fetches nothing.
 A second lock in the `UiService` serialises the setup forms, so two sent together cannot lose one another's change to the draft.
+Each form checks `setup_finished_at` again once it holds that lock, so a form that waited behind a confirmation redirects to `/ui/library` and saves no draft.
 
 Log lines name counts and errors, never the draft, a password or a hash.
 A draft that does not decode is logged by the line and column where it stopped decoding, and setup starts again.

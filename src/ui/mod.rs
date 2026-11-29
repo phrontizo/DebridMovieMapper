@@ -311,6 +311,54 @@ pub(crate) mod test_support {
             .unwrap();
     }
 
+    /// A fake Jellyfin on which `jf-sam` has played the first episode of each show in `shows`
+    /// (TMDB ids), on 1 January 2026.
+    pub(crate) async fn fake_jellyfin_with_episodes(shows: &[u64]) -> Loopback {
+        let series: Vec<serde_json::Value> = shows
+            .iter()
+            .map(|id| serde_json::json!({"Id": format!("ser{id}"), "ProviderIds": {"Tmdb": id.to_string()}}))
+            .collect();
+        let episodes: Vec<serde_json::Value> = shows
+            .iter()
+            .map(|id| {
+                serde_json::json!({
+                    "Id": format!("ep{id}"), "Type": "Episode", "SeriesId": format!("ser{id}"),
+                    "ParentIndexNumber": 1, "IndexNumber": 1,
+                    "UserData": {"Played": true, "PlaybackPositionTicks": 0,
+                                 "LastPlayedDate": "2026-01-01T00:00:00Z"}
+                })
+            })
+            .collect();
+        serve_fn(move |req| {
+            let target = req.split(' ').nth(1).unwrap_or_default();
+            let page = |items: &Vec<serde_json::Value>| {
+                serde_json::json!({"Items": items, "TotalRecordCount": items.len()}).to_string()
+            };
+            if target == "/Users" {
+                return Reply::json(200, r#"[{"Id":"jf-sam","Name":"sam"}]"#);
+            }
+            if target.contains("includeItemTypes=Series") {
+                return Reply::json(200, page(&series));
+            }
+            if target.contains("userId=jf-sam") {
+                return Reply::json(200, page(&episodes));
+            }
+            Reply::json(200, page(&Vec::new()))
+        })
+        .await
+    }
+
+    /// The value of the hidden `revision` field on a page, or "" when it has none.
+    pub(crate) fn revision_on(body: &str) -> String {
+        let marker = "name=\"revision\" value=\"";
+        body.find(marker)
+            .map(|at| {
+                let rest = &body[at + marker.len()..];
+                rest[..rest.find('"').unwrap_or(0)].to_string()
+            })
+            .unwrap_or_default()
+    }
+
     /// A fake Jellyfin with the users `jf-sam` ("sam") and `jf-jo` ("jo"). `jf-sam` has played
     /// movie 1. With `fail_items`, the item listing answers 404, so every watch read fails.
     pub(crate) async fn fake_jellyfin(fail_items: bool) -> Loopback {

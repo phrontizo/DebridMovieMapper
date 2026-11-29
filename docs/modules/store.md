@@ -18,6 +18,7 @@ It writes a `SetupCommit` in one write transaction, and the check that setup is 
 The transaction writes the users and adds the entries as `ListChange::Add` adds them.
 It starts a leaving row at `now` for each title in `leaving` that no entry lists, so no title ends up both listed and leaving whatever the commit says.
 It applies the watch updates to each user's stored state as `merge_watch` does.
+A title or watch row it would change that does not decode is written over as if absent, and its key is logged at warn, so one bad row cannot block setup.
 It sets each IMDB id on a title record that has none; a title with no record gets one holding only the id, with `fetched_at = 0`, which the next title refresh fills in and whose id the refresh keeps.
 It stores the designated user under `watchlist::DIRECT_ADD_USER` and the webhook secret under `jellyfin_sync::WEBHOOK_SECRET`, removes `setup::SETUP_DRAFT`, sets `setup_finished_at = now`, and empties the `trakt_tokens` and `wanted` tables.
 `SetupCommit`'s `Debug` prints the webhook secret as `<redacted>`.

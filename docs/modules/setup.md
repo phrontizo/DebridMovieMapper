@@ -11,6 +11,7 @@ A title starts leaving only when the admin set its row to no list.
 
 `SetupDraft` is kept as JSON under the `ui_settings` key `SETUP_DRAFT` (`setup_draft`), so setup survives a restart and resumes at the step it was on.
 It holds the step (`SetupStep`: `Admin`, `Users`, `Trakt`, `Library` or `Confirm`), the users to create, the Trakt mapping and the admin's row choices.
+Its `revision` is a fresh random value on every save, which binds a confirmation to the summary it was sent from (`ui.md`).
 A `DraftUser` has a 16-hex-character id, a name, a role, an Argon2id hash when the user has a password, and an optional Jellyfin link as (Jellyfin id, user name).
 Its `Debug` prints the hash as `<redacted>`.
 The first user is the admin.
@@ -40,12 +41,19 @@ A suggestion is never no list.
 
 A user started a title when their state in the watch reading holds any item for it.
 They finished it when `watchlist::movie_finished(watch, None)` holds for a movie, or `watchlist::show_probably_finished(watch, title_record)` for a show.
-The same test decides whether an entry gets `counts_from = now` from `watchlist::new_entry`.
+The labels, the suggestions and "let the finished titles leave" use that estimate as it is.
+An entry gets `counts_from = now` from `watchlist::new_entry` when its user finished the title by that test, and also for a show whose title record is missing or has no status or no episode count (none or zero) when the user has watched at least one of its regular episodes.
+The episode monitor judges such a show from fresh data on its first run, and an entry with no `counts_from` would then be taken off at once for plays made before setup.
+Such a show still reads as partway through, so it stays on its watcher's list.
 
 ## The watch reading
 
 `SetupWatch` maps a user id to the `TitleWatch` of each title.
 `read_watch` builds one: for every draft user with a Jellyfin link, `JellyfinClient::user_items` folded through `jellyfin_sync::updates_for` with no previous state, then each mapped Trakt row's watched movie or episodes as played items with no time.
+A play Jellyfin reports with no date is stamped one second before the reading.
+Stamped at the reading's own time, it would count as watched at the `counts_from` that a confirmation in the same second gives its entry, and the first list maintenance would take the entry off as finished.
+A Trakt item keeps no time, which `TitleWatch::watched` never counts against a `counts_from`.
+`watched_shows` names the library's shows that some user in a reading has watched a regular episode of; the pages fetch those shows' title records when they take a reading (`ui.md`).
 A Trakt item is added only where Jellyfin reported nothing for that item, because Jellyfin's report is the newer one.
 The reading fails as a whole when any linked user's read fails, or when a user is linked and Jellyfin is not configured.
 A failed reading stops the library step and the confirmation.
@@ -68,6 +76,7 @@ Because all three go through `plan`, the table, the summary and the commit agree
 - An entry has origin `Trakt` when its user's mapped Trakt list has the title, and `Setup` otherwise.
 - Every entry is made with `new_entry`, so a title its user has already finished counts from `now`.
 - The watch state written is the reading's for each draft user, with the mapped Trakt rows added.
+  No item it writes is timed at or after the confirmation's `now`: a later time is lowered to `now - 1`, so no item counts as watched at an entry's `counts_from = now`.
 - The IMDB id of every stored Trakt row, mapped or skipped, goes to the title record.
 
 `library_rows` returns a `LibraryRow` for each title in the library, sorted by title, with its suggestion and the choice the confirmation would use.
@@ -88,5 +97,6 @@ Users get `created_at = now`, and `tracking_since = now` when they are linked, a
 The first user becomes the designated user for titles added to the library directly, and the webhook secret is a new `auth::new_token()`.
 The log line it writes holds counts only.
 
-Setup never calls `users::add_user`, `titles::ensure_title` or the Jellyfin sync, and it leaves the engine's fetch switch alone.
+Setup never calls `users::add_user` or the Jellyfin sync, and it leaves the engine's fetch switch alone.
+Its one write besides the draft before the confirmation is the title records of watched shows, which the pages fetch through `titles::refresh_titles` into the cache the scan loop fills.
 The reconcile job and the episode monitor turn fetching on once they find setup finished, and the pages nudge both after a confirmation.
