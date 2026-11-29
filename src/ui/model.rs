@@ -294,7 +294,10 @@ pub(crate) async fn load_library(app: &AppState) -> Result<Library, AppError> {
                 .iter()
                 .any(|(h, r)| r.status == OwnedStatus::Verified && present.contains(*h)),
             leaving_since: leaving.get(&key).copied(),
-            has_collection_copy: hashes.iter().any(|h| collections.contains(h)),
+            // A show's season pack holds several large files too, but only a movie title is kept
+            // for one (`tasks::plan_reconcile_ops`).
+            has_collection_copy: key.0 == MediaType::Movie
+                && hashes.iter().any(|h| collections.contains(h)),
             missed,
         };
         // The copy dedup and the selection pass call best.
@@ -888,6 +891,56 @@ mod tests {
         assert_eq!(leaving.detail.as_deref(), Some("1080p BluRay"));
         assert!(!leaving.on_my_list);
         assert_eq!(by_id(&cards, 2).status, CardStatus::Collection);
+    }
+
+    /// A show held as a season pack of two large episode files is not a collection: on no list,
+    /// with a clock, its card says it is leaving.
+    #[tokio::test]
+    async fn a_show_held_as_a_pack_is_leaving_not_a_collection() {
+        let l = lib().await;
+        let sam = person(&l.store, "Sam").await;
+        l.store
+            .put_owned(hash(3), record(MediaType::Show, 3, OwnedStatus::Verified))
+            .await
+            .unwrap();
+        let mut pack = info(&hash(3), "Show.S01");
+        pack.files = ["Show.S01E01.1080p.mkv", "Show.S01E02.1080p.mkv"]
+            .iter()
+            .enumerate()
+            .map(|(i, p)| crate::rd_client::TorrentFile {
+                id: i as u32,
+                path: (*p).into(),
+                bytes: 1_500_000_000,
+                selected: 1,
+            })
+            .collect();
+        assert!(crate::tasks::is_multi_feature_collection(&pack));
+        let meta = MediaMetadata {
+            title: "Show".into(),
+            year: None,
+            media_type: MediaType::Show,
+            external_id: Some("tmdb:3".into()),
+        };
+        l.store
+            .put_matches(vec![("id-pack".into(), pack, meta)])
+            .await
+            .unwrap();
+        l.store
+            .set_leaving_if_unlisted(vec![(MediaType::Show, 3)], 1_000)
+            .await
+            .unwrap();
+
+        let cards = load_library(&l.app).await.unwrap().cards(&sam);
+        let show = cards
+            .iter()
+            .find(|c| c.title_ref == Some((MediaType::Show, 3)))
+            .expect("the show's card");
+        assert_eq!(
+            show.status,
+            CardStatus::Leaving {
+                on: 1_000 + 604_800
+            }
+        );
     }
 
     #[tokio::test]

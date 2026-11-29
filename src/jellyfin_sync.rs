@@ -79,7 +79,9 @@ fn titles_by_path(kind: JellyfinKind, path: &str, mount_path: &str) -> Option<Ve
     }
 }
 
-/// One update per mapped item. `previous` is the user's stored state, used to time an undated change.
+/// One update per mapped item. `previous` is the user's stored state, used to time an undated
+/// report: one that matches the stored item's played mark and position keeps the stored time,
+/// even when that is empty, and any other active one is timed at `now`.
 pub(crate) fn updates_for(
     items: &[JellyfinItem],
     mount_path: &str,
@@ -127,12 +129,17 @@ pub(crate) fn updates_for(
         if !active && stored.is_none() {
             continue;
         }
+        // An undated report of the state the store already holds is no news: it keeps the stored
+        // time, an empty one included (a play setup imported from Trakt has none). Timed at the
+        // sync, it would count as a play made now. A changed state is new since the last read.
         let last_played_at = match item.last_played_at {
             Some(at) => Some(at),
-            None if active => stored
+            None if active => match stored
                 .filter(|s| s.played == item.played && s.position_secs == item.position_secs)
-                .and_then(|s| s.last_played_at)
-                .or(Some(now)),
+            {
+                Some(same) => same.last_played_at,
+                None => Some(now),
+            },
             None => None,
         };
         updates.push(WatchUpdate {
@@ -653,6 +660,36 @@ mod tests {
             Some(3000),
             "a changed item is timed afresh"
         );
+    }
+
+    /// Setup imports a Trakt play with no time. Jellyfin reporting the same state with no date is
+    /// no news: the item keeps its empty time, so it never counts as a play after an entry's
+    /// `counts_from` or as the user just starting the title. A changed state is still timed at the
+    /// sync.
+    #[test]
+    fn an_undated_report_of_the_stored_undated_state_keeps_the_time_empty() {
+        let played = played_item_without_date(MediaType::Movie, 45745);
+        let mut stored = HashMap::new();
+        stored.insert(
+            (MediaType::Movie, 45745),
+            TitleWatch {
+                items: vec![ItemWatch {
+                    season: 0,
+                    episode: 0,
+                    played: true,
+                    position_secs: 0,
+                    last_played_at: None,
+                }],
+            },
+        );
+        let same = updates_for(std::slice::from_ref(&played), "/mnt/media", &stored, 2000);
+        assert_eq!(same.len(), 1);
+        assert_eq!(same[0].item.last_played_at, None);
+        let mut started = played;
+        started.played = false;
+        started.position_secs = 90;
+        let changed = updates_for(&[started], "/mnt/media", &stored, 3000);
+        assert_eq!(changed[0].item.last_played_at, Some(3000));
     }
 
     #[test]

@@ -18,6 +18,9 @@ They take no store, no network and no clock.
 `started_watching` is true when the newest watch time is strictly later than both `tracking_since` and the title's last `left_at`.
 A watch with no activity time is never "started".
 `movie_finished` is true when the movie's single item is played to the end, counting only marks at or after `counts_from` when one is set.
+`movie_entry_finished` judges a movie entry with it.
+An entry with origin `StartedWatching` counts the plays from its `counts_from` on, so a film the user started and then finishes comes off.
+Any other entry counts only the plays at or after both its `added_at` and its `counts_from`, so a film added after it was played stays when a later reading stores that play.
 `show_finished` needs an `Ended` show, a complete aired set with at least one regular episode, and every aired regular episode watched.
 Specials are ignored.
 `show_probably_finished` is the estimate used when an entry is created.
@@ -26,16 +29,17 @@ It is true when the show has ended, TMDB lists a non-zero `episode_count`, and a
 The watchlist page judges a kept show by it, since the episode monitor counts only those plays once the mark is cleared (`ui.md`).
 `probably_finished` is the estimate for either type: `movie_finished` with no `counts_from` for a movie, `show_probably_finished` for a show.
 `counts_as_finished` decides whether an entry made or kept against a user's watch state counts from now: the title is `probably_finished`, or it is a show whose title record cannot tell (missing, or with no status or no episode count) and the user has watched one of its regular episodes.
-First-start setup and a Jellyfin link made later share it.
+First-start setup, a Jellyfin link made later, a UI add and a direct add share it.
 `new_entry` builds a `ListEntry` with `counts_from` set to `now` exactly when the title is already finished.
 `plan_list_changes` returns the entries to add because a user started watching a title the library holds, and the movie entries to remove because the user finished them.
 An add needs a tracked user, no entry yet, and a start that is later than the last time the title left that user's list.
 A movie the user has already finished gets no entry, and shows are never removed here because the episode monitor holds the aired set.
-A movie entry is removed when it is finished and not kept forever, with a `RemoveFinished` built from that entry.
+A movie entry is removed when `movie_entry_finished` holds for it and it is not kept forever, with a `RemoveFinished` built from that entry.
 Watch rows for unknown users are ignored, and the changes come back sorted by user id, media type and TMDB id.
 
 Two functions apply the rules to the store.
-`maintain_lists` reads the users, entries, left records and watch state, and applies what `plan_list_changes` returns over the owned titles (`tasks::group_owned_by_tmdb`).
+`maintain_lists` reads the users, entries, left records and watch state, and applies what `plan_list_changes` returns over the owned titles (`tasks::try_group_owned_by_tmdb`).
+When the owned records cannot be read it returns the error and writes nothing, so an unread library never reads as an empty one.
 It then runs the safety net, which reads the entries and leaving times again and gives every owned title that is on no list and has no leaving time to the designated user.
 Because of that second read, a title whose last entry the planned changes took is leaving, and the safety net leaves it off.
 `assign_direct_adds` takes the titles the account mirror found new to the library and gives each to the designated user with origin `DirectAdd`, unless it is already on any user's list or has a leaving time.
@@ -46,8 +50,10 @@ The designated user is the user whose id the `ui_settings` key `DIRECT_ADD_USER`
 When the key is absent, or names a user who no longer exists, it is the admin with the earliest `created_at` (the lower id on a tie).
 `designated_among` holds that rule as a pure function over a list of users and the stored value, and the users page uses it to show who receives such titles now and who would once a user is removed.
 With no admin, nothing is added and one warning is logged per call.
-Each entry is built with `new_entry`, already finished when that user's stored watch state says so: `movie_finished` with no `counts_from` for a movie, and `show_probably_finished` with the title record for a show.
-A missing watch state or title record counts as not finished.
+Each entry is built with `new_entry`, counting from now when `counts_as_finished` holds for that user's stored watch state, with the title record for a show.
+A missing watch state counts as not finished, and a show whose title record is missing or cannot tell counts as finished once the user has watched one of its regular episodes.
+The watch state is read with `Store::try_get_watch`.
+A title whose watch state cannot be read is skipped with a warning and gets no entry this time; the safety net of a later list maintenance gives it to the designated user once the state reads again.
 Both read the entries, left records and leaving times through `Store::list_snapshot`, the safety net's second read included.
 When a read fails, because a table or a row cannot be read or decoded, the function returns the error and writes nothing more, so an unreadable list never makes titles look unlisted.
 Both functions return how many changes they passed to the store, which skips one that no longer matches.

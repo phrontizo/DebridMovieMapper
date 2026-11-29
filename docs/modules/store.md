@@ -6,7 +6,9 @@ Also `has_matches`, `set_imdb_id_if_empty`, `forget_owned` (drops an owned recor
 `authoritative_ids` keys are lowercased like `owned_hashes`.
 `OwnedRecord` carries the persisted `AcquireRequest` (incl. `original_language` and `spoken_languages: Option<Vec<String>>` — `#[serde(default)]`, `None` = never fetched: a pre-existing record or an account-mirror record, backfilled once by the upgrade pass via the atomic `backfill_title_languages_if_unset`, which fills only the unset language fields — `spoken_languages`, and `original_language` too when it is `None`, as on an account-mirror record), per-user `Provenance` and (SP3) `provides: Vec<(season, episode)>` — the episodes this hash supplies — and `quality: Option<QualitySummary>` — compact release snapshot for upgrade comparison, incl. `unverified: bool` (`#[serde(default)]` → `false` for a legacy record): the release's tracks could not be checked.
 The point accessors share private `get_json` / `put_json` / `remove_key` helpers (next to `scan_json` / `update_json`).
-`put_wanted`, `remove_wanted`, `get_wanted`, `put_trakt_tokens`, `is_blacklisted`, `remove_authoritative` and `remove_selection` are `#[cfg(test)]`.
+`put_wanted`, `remove_wanted`, `get_wanted`, `put_trakt_tokens`, `is_blacklisted`, `remove_authoritative`, `remove_selection` and `mark_hashes_removed` are `#[cfg(test)]`.
+`try_all_owned` reads every owned record as `all_owned` does, except that a transaction, table or row read that fails fails the call instead of reading as none; a row that does not decode is skipped and logged by its key.
+`tasks::try_group_owned_by_tmdb` groups through it for the reconcile plan, the episode monitor and the list rules.
 Tests build a fresh store with `Store::in_memory()` over the test-only `from_database` (both `#[cfg(test)]`; production opens through `Store::open`), and the test-only `store::fail_writes` module (`fail_after_arm_store` / `WriteFailSwitch`), shared by every module's tests, builds one whose writes fail from a chosen commit on.
 Schema v9 adds three tables for the web UI, created by `ensure_schema` with no migration step.
 The `users` table holds `UserRecord`s keyed by user id (`put_user`, `get_user`, `all_users`).
@@ -44,16 +46,20 @@ An owned row that is read but will not deserialise is logged and skipped, as `al
 `list_snapshot` reads the `watchlist`, `list_left` and `leaving` tables in one read transaction and returns a `ListSnapshot` of entries, left records and leaving times (sorted as `all_leaving` sorts them).
 It fails on any read error, on an entry or left record that does not decode, and on a leaving key that names no title, where the three `all_*` accessors log and skip.
 The list rules read through it, because a title missing from a partial read would look unlisted (`watchlist.md`).
-`remove_user` deletes the user, their sessions, their entries and their `list_left` rows in one transaction, and returns the titles that started leaving, sorted by type and id.
-`titles_leaving_if_removed` previews that set without writing: the titles on the user's list that no other user lists.
-Both choose them with one private function over the `watchlist` table's keys, which `remove_user` runs inside its transaction before it deletes anything, so the preview and the removal agree.
-The preview fails when the table cannot be read, so the users page never shows an unread list as nothing leaving; `make_watchlist_table_unreadable` is its `#[cfg(test)]` helper.
+`remove_user` deletes the user, their sessions, their entries and their `list_left` rows in one transaction, and gives every title only they listed a leaving row at `now`.
+It returns those titles as a `RemovalPreview`, split by whether the library holds a copy: `leaving`, the titles in the library, which are removed after the delay, and `not_in_library`, which are no longer fetched and whose leaving rows the reconcile job clears.
+`titles_leaving_if_removed` previews that split without writing.
+Both choose the titles with one private function over the `watchlist` table's keys and the owned table, which `remove_user` runs inside its transaction before it deletes anything, so the preview and the removal agree.
+The preview fails when either table cannot be read, so the users page never shows an unread list as nothing leaving; `make_watchlist_table_unreadable` is its `#[cfg(test)]` helper.
 The `removed_hashes` table, created by `ensure_schema` with no migration step, maps a lowercased hash to the unix time the reconcile job removed it.
-`mark_hashes_removed` records a batch of hashes at one time, a hash already recorded taking the new time, and `removed_hashes` returns the table as a map (a read failure reads as no removals).
+`mark_removed_and_forget` records one hash at a time and forgets its owned record, authoritative id and selection slots as `forget_owned` does, in one write transaction, so a failure leaves both the record and the table as they were.
+`removed_hashes` returns the table as a map (a read failure reads as no removals).
 `prune_removed_hashes_before` drops the rows older than its cutoff and returns how many it dropped.
 The account mirror reads the table so it never adopts a hash from a listing fetched before its removal (`tasks.md`).
 Three more tables hold watch state, title details and fetch misses, created by `ensure_schema` with no migration step.
 The `watch_state` table holds a `TitleWatch` per user and title, keyed by `<user id>|<m|s>|<tmdb id>` like the watchlist (`get_watch`, `all_watch`).
+`try_get_watch` reads one row as `get_watch` does, but fails on a read error or a row that does not decode, where `get_watch` reads as no state; the UI add, a direct add and a Jellyfin link's judging use it to decide whether an entry counts from now.
+`put_raw_watch_row` is its `#[cfg(test)]` helper.
 `has_watch_state` says whether a user has any row at all, and fails when the table cannot be read; the Jellyfin sync uses it to tell a user's first reading (`jellyfin_sync.md`).
 `merge_watch` applies a batch of `WatchUpdate`s for one user in one write transaction, reading each title's stored state, applying the updates and writing it back, and it removes the row of a title left with no items.
 The `titles` table holds the cached `TitleRecord` of a title under its `title_key` (`get_title`, `put_title`, `all_titles`).

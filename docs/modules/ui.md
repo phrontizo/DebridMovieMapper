@@ -187,9 +187,11 @@ Removing a user's Jellyfin link, or moving it to another account, ends their ses
 When the sessions cannot be ended, the page answers 500 and says so.
 An admin who demotes themselves is sent to `/ui/library`, since the users page is no longer theirs.
 
-The remove page says how many titles are on no other list and will start leaving, as "3 titles are on no other list and will start leaving."
-The number comes from `Store::titles_leaving_if_removed`, which shares its selection with `Store::remove_user`, so it is the size of the set the removal would return at that moment.
-When no title would leave, the page says "No title will start leaving." as a sentence of its own.
+The remove page says how many titles in the library are on no other list and will start leaving, as "3 titles are on no other list and will start leaving."
+A title on no other list that the library does not hold yet is counted apart, as "2 more are not in the library yet and will no longer be fetched." (or "1 more is not in the library yet and will no longer be fetched."), and the sentence is left out when there are none.
+The numbers come from `Store::titles_leaving_if_removed`, which shares its selection with `Store::remove_user`, so they are the sizes of the two sets the removal would return at that moment.
+When no title in the library would leave, the page says "No title will start leaving." as a sentence of its own.
+The log line of a removal gives both counts.
 When the lists cannot be read, it answers 503 with a link to try again, and shows neither a count nor the button.
 It also says when the user is the one who receives titles added to the library directly, and who receives them once the user is removed.
 Removing a user removes their sessions with them, so they are signed out.
@@ -234,6 +236,7 @@ A title with no title record is named as one of its copies was identified, as th
 
 `model::status_of` gives each title one status, the first rule that matches.
 A title on no list is a collection, then leaving, then not in the library.
+Only a movie title can be a collection: a show held as a season pack of large episode files is leaving like any other show.
 A listed title with no available copy is "Not found yet" when a search missed (a fetch miss for the movie, or for any of the show's episodes) and "Fetching" otherwise.
 Any other listed title is kept when a user keeps it forever, and listed otherwise.
 A title in the library that is on no list, has no leaving time and is not a collection is `Listed` with "Being added to a list".
@@ -294,6 +297,7 @@ Removing or keeping a title that is not on the list changes nothing.
 The add fetches the title's details with `titles::ensure_title` first.
 When that returns nothing, it answers 404 with "That title could not be found, or its details could not be read. Try again." and adds nothing, since `ensure_title` cannot tell a title TMDB does not know from a TMDB outage.
 It then holds `users::user_changes_guard` while it reads the user's watch state and writes the entry.
+The watch state is read with `Store::try_get_watch`; when it cannot be read, the add answers 503 with "The library could not be read. Try again.", logs the failure at warn, and adds nothing.
 No TMDB request is made under the lock, and the add cannot fall between a Jellyfin link's reading and the `counts_from` changes the link makes from it.
 The entry counts watching from the moment of the add when `watchlist::counts_as_finished` judges the title finished from the record `ensure_title` returned.
 That is a played movie, a show the record judges done, or a show the user has watched a regular episode of whose record has no status or no episode count.
@@ -315,8 +319,9 @@ How the entry got there is "Added in the UI, 2 Nov", "Added when you started wat
 "Added in the UI" names nobody, because an admin can add an entry to another user's list and the entry does not record who added it.
 `origin_text` takes whose entry it is (`Whose`): for another user's entry, a title's page says "Added when they started watching, 26 Nov", and every other sentence is the same.
 A kept entry whose user has finished the title adds "Finished. It stays because it is kept forever."
-The sentence shows exactly when clearing the mark would let the next list maintenance or episode monitor run take the entry off, so both judgments count only the plays at or after the entry's `counts_from`.
-A movie is judged with `movie_finished`, and a show with `watchlist::show_probably_finished_from`: the show has ended, its record has an episode count, and at least that many regular episodes are watched since `counts_from`.
+The sentence shows exactly when clearing the mark would let the next list maintenance or episode monitor run take the entry off, so both judgments count the plays those jobs count.
+A movie is judged with `watchlist::movie_entry_finished`: an entry made when the user started the film counts the plays at or after its `counts_from`, and any other entry only the plays at or after both its `added_at` and its `counts_from`.
+A show is judged with `watchlist::show_probably_finished_from`: the show has ended, its record has an episode count, and at least that many regular episodes are watched since `counts_from`.
 A show added again to watch again therefore carries no sentence until its episodes are watched again.
 A list with no entries says "Nothing on your list yet."
 

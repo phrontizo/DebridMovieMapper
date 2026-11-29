@@ -297,10 +297,11 @@ async fn post_link(ctx: &Ctx, id: &str, form: &Form, session: Option<&str>) -> R
 /// removes themselves is signed out.
 async fn post_remove(ctx: &Ctx, id: &str, headers: &HeaderMap) -> Response<Body> {
     match users::remove_user(&ctx.app.store, id, ctx.now).await {
-        Ok(leaving) => {
+        Ok(removed) => {
             info!(
-                "Removed user {id}; {} title(s) started leaving",
-                leaving.len()
+                "Removed user {id}; {} title(s) started leaving, {} not in the library are no longer fetched",
+                removed.leaving.len(),
+                removed.not_in_library.len()
             );
             if id == ctx.user.id {
                 let mut resp = redirect("/ui/signin");
@@ -622,19 +623,27 @@ fn link_form(u: &UserRecord, base: &str, list: &[crate::jellyfin_client::Jellyfi
     }
 }
 
-/// What the remove page says will leave.
-fn leaving_text(n: usize) -> String {
-    match n {
-        0 => "No title will start leaving.".into(),
-        1 => "1 title is on no other list and will start leaving.".into(),
+/// What the remove page says will leave: `leaving` titles in the library, and `unfetched` on no
+/// other list that the library does not hold yet.
+fn leaving_text(leaving: usize, unfetched: usize) -> String {
+    let leaving = match leaving {
+        0 => "No title will start leaving.".to_string(),
+        1 => "1 title is on no other list and will start leaving.".to_string(),
         n => format!("{n} titles are on no other list and will start leaving."),
+    };
+    match unfetched {
+        0 => leaving,
+        1 => format!("{leaving} 1 more is not in the library yet and will no longer be fetched."),
+        n => {
+            format!("{leaving} {n} more are not in the library yet and will no longer be fetched.")
+        }
     }
 }
 
 /// `GET /ui/users/{id}/remove`: what removing the user does, and the button that does it. The
-/// count of titles that start leaving comes from the selection the removal uses
-/// (`Store::titles_leaving_if_removed`); when the lists cannot be read the page offers a retry
-/// instead of a count.
+/// counts come from the selection the removal uses (`Store::titles_leaving_if_removed`): the
+/// titles in the library that start leaving, and the listed ones it does not hold, which are no
+/// longer fetched. When the lists cannot be read the page offers a retry instead of a count.
 async fn remove_page(ctx: &Ctx, id: &str) -> Response<Body> {
     let store = &ctx.app.store;
     let users = store.all_users().await;
@@ -647,8 +656,8 @@ async fn remove_page(ctx: &Ctx, id: &str) -> Response<Body> {
         );
     };
     let here = format!("{USERS}/{id}/remove");
-    let leaving = match store.titles_leaving_if_removed(id.to_string()).await {
-        Ok(titles) => titles.len(),
+    let preview = match store.titles_leaving_if_removed(id.to_string()).await {
+        Ok(preview) => preview,
         Err(e) => {
             warn!("The remove page could not read the watchlists: {e}");
             return message(
@@ -679,7 +688,7 @@ async fn remove_page(ctx: &Ctx, id: &str) -> Response<Body> {
                         "Their watchlist and what they have watched are removed with them, and they "
                         "are signed out."
                     }
-                    p { (leaving_text(leaving)) }
+                    p { (leaving_text(preview.leaving.len(), preview.not_in_library.len())) }
                     @if receives {
                         p {
                             (user.name) " receives the titles added to the library directly. "
@@ -919,6 +928,9 @@ mod tests {
             (MediaType::Show, 3),
             (MediaType::Movie, 4),
         ];
+        for (media_type, id) in &titles {
+            crate::ui::model::test_support::hold(&f.store, media_type.clone(), *id).await;
+        }
         list(&f.store, &jo, &titles).await;
         list(&f.store, &f.alex, &[(MediaType::Movie, 4)]).await;
         let (status, body) = f.get(&format!("/ui/users/{}/remove", jo.id)).await;
@@ -937,6 +949,47 @@ mod tests {
             "the page changes nothing"
         );
         assert!(f.store.get_user(jo.id).await.is_some());
+    }
+
+    /// Only a title in the library can start leaving. A title on Jo's list alone that the library
+    /// does not hold yet is counted apart: it is no longer fetched once Jo is removed.
+    #[tokio::test]
+    async fn the_remove_page_counts_only_titles_in_the_library_as_leaving() {
+        let f = fixture(None).await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        for (media_type, id) in [(MediaType::Movie, 1), (MediaType::Movie, 2)] {
+            crate::ui::model::test_support::hold(&f.store, media_type, id).await;
+        }
+        let titles = [
+            (MediaType::Movie, 1),
+            (MediaType::Movie, 2),
+            (MediaType::Show, 3),
+            (MediaType::Movie, 4),
+            (MediaType::Movie, 5),
+        ];
+        list(&f.store, &jo, &titles).await;
+        list(&f.store, &f.alex, &[(MediaType::Movie, 5)]).await;
+        let (status, body) = f.get(&format!("/ui/users/{}/remove", jo.id)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains("2 titles are on no other list and will start leaving."),
+            "{body}"
+        );
+        assert!(
+            body.contains("2 more are not in the library yet and will no longer be fetched."),
+            "{body}"
+        );
+        // With one title not in the library, and none at all.
+        let kim = person(&f.store, "Kim", Role::User).await;
+        list(&f.store, &kim, &[(MediaType::Movie, 6)]).await;
+        let (_, body) = f.get(&format!("/ui/users/{}/remove", kim.id)).await;
+        assert!(body.contains("<p>No title will start leaving."), "{body}");
+        assert!(
+            body.contains("1 more is not in the library yet and will no longer be fetched."),
+            "{body}"
+        );
+        let (_, body) = f.get(&format!("/ui/users/{}/remove", f.alex.id)).await;
+        assert!(!body.contains("not in the library yet"), "{body}");
     }
 
     // Notes ruling 7

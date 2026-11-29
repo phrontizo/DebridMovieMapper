@@ -1857,7 +1857,8 @@ impl AcquisitionEngine {
     /// below is `!has_manual_entry()`, not empty-only). `dedup`/`observe` ignore an absent hash, and
     /// the only other absent-record reaper (`reap_absent_mirror_owned`) is empty-provenance-only and
     /// daily — so an engine-provenance lapse would otherwise linger as a `Verified`-but-absent zombie
-    /// until the daily upgrade or Trigger-B, while a mirror lapse is merely cleaned sooner here than
+    /// until the daily upgrade or the removal of its title once nobody lists it, while a mirror
+    /// lapse is merely cleaned sooner here than
     /// on the next daily prune. Store-only — the torrent is already gone, so there is no provider delete and no
     /// stream to interrupt (hence no idle-gate). Conservative to avoid ever reaping a live record:
     /// only an EXACT slot supersede (a same-tmdb movie, or a singleton episode == the requested one)
@@ -4634,7 +4635,7 @@ mod tests {
         // The per-hash `validate_fails` counter (the transient-TMDB two-strikes tolerance) must be
         // bounded to currently-owned hashes each tick, exactly like `verify_attempts`/`progress`.
         // Otherwise a stale `=1` entry from a prior lifecycle of a hash survives after the title is
-        // removed (Trigger-B / dedup / lapse) and, on a later re-acquire of the SAME release, a
+        // removed (nobody lists it / dedup / lapse) and, on a later re-acquire of the SAME release, a
         // single transient validate blip bumps it straight to 2 → wrongly blacklists + reaps a
         // correct cached release on its FIRST tick, defeating the documented one-blip tolerance.
         let st = store();

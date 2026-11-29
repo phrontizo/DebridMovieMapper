@@ -236,10 +236,10 @@ fn settle_leaving(
     Ok(started)
 }
 
-/// The titles `user` lists that no other user lists, sorted by type and id: the ones that start
-/// leaving when `user` is removed. [`Store::remove_user`] removes by it and
-/// [`Store::titles_leaving_if_removed`] previews it. It reads keys only, as the removal does; a key
-/// of theirs that names no title is skipped.
+/// The titles `user` lists that no other user lists, sorted by type and id: the ones left on no
+/// list when `user` is removed. [`removal_preview`] splits them for [`Store::remove_user`] and
+/// [`Store::titles_leaving_if_removed`]. It reads keys only, as the removal does; a key of theirs
+/// that names no title is skipped.
 fn titles_only_listed_by(
     entries: &impl ReadableTable<&'static str, &'static [u8]>,
     user: &str,
@@ -263,6 +263,73 @@ fn titles_only_listed_by(
         .into_iter()
         .filter(|(mt, id)| !others.contains(&title_key(mt, *id)))
         .collect())
+}
+
+/// The `title_key` of every title with an owned record in `owned`, the owned table. A table or row
+/// read that fails fails the call, since an owned record left unread would make its title look
+/// unowned. A row that is read but will not deserialise is logged under `label` and skipped, as
+/// `all_owned` skips it, so its title counts as unowned here as it does everywhere else.
+fn owned_title_keys(
+    owned: &impl ReadableTable<&'static str, &'static [u8]>,
+    label: &str,
+) -> Result<std::collections::HashSet<String>, redb::Error> {
+    #[derive(serde::Deserialize)]
+    struct OwnedKeyReq {
+        kind: crate::scraper::MediaKind,
+        tmdb_id: u64,
+    }
+    #[derive(serde::Deserialize)]
+    struct OwnedKeyView {
+        request: OwnedKeyReq,
+    }
+    let mut keys = std::collections::HashSet::new();
+    for row in owned.iter()? {
+        let (k, v) = row?;
+        match serde_json::from_slice::<OwnedKeyView>(v.value()) {
+            Ok(view) => {
+                keys.insert(title_key(
+                    &media_kind_to_type(view.request.kind),
+                    view.request.tmdb_id,
+                ));
+            }
+            Err(e) => error!(
+                "{label}: owned row {} failed to deserialise (skipped): {e}",
+                k.value()
+            ),
+        }
+    }
+    Ok(keys)
+}
+
+/// What removing a user does to the titles only they list: [`titles_only_listed_by`], split by
+/// whether the library holds a copy. Both sets go on no list and get a leaving row, but only a
+/// title in the library is removed after the delay; one not in it is no longer fetched, and the
+/// reconcile job clears its leaving row (`Store::clear_leaving_where_unowned`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemovalPreview {
+    /// The titles in the library that start leaving, sorted by type and id.
+    pub leaving: Vec<(crate::vfs::MediaType, u64)>,
+    /// The titles not in the library, which are no longer fetched, sorted by type and id.
+    pub not_in_library: Vec<(crate::vfs::MediaType, u64)>,
+}
+
+/// [`RemovalPreview`] of `user`, read from `entries` (the watchlist table) and `owned` (the owned
+/// table). [`Store::remove_user`] and [`Store::titles_leaving_if_removed`] share it, so the removal
+/// and its preview agree.
+fn removal_preview(
+    entries: &impl ReadableTable<&'static str, &'static [u8]>,
+    owned: &impl ReadableTable<&'static str, &'static [u8]>,
+    user: &str,
+) -> Result<RemovalPreview, redb::Error> {
+    let only_theirs = titles_only_listed_by(entries, user)?;
+    let owned = owned_title_keys(owned, "removal_preview")?;
+    let (leaving, not_in_library) = only_theirs
+        .into_iter()
+        .partition(|(mt, id)| owned.contains(&title_key(mt, *id)));
+    Ok(RemovalPreview {
+        leaving,
+        not_in_library,
+    })
 }
 
 /// Drop every fetch miss of one title from `table`: its `m|<id>` slot for a movie, every
@@ -297,6 +364,26 @@ fn clear_title_fetch_misses(
 
 fn db_err<E: Into<redb::Error>>(e: E) -> AppError {
     AppError::Db(e.into())
+}
+
+/// Every row of `def` that decodes as `T`, with its key, read in `txn`. A table or row read that
+/// fails fails the call; a row that is read but does not decode is skipped and logged by its key
+/// only, under `label`.
+fn decoded_rows<T: serde::de::DeserializeOwned>(
+    txn: &redb::ReadTransaction,
+    def: BytesTable,
+    label: &str,
+) -> Result<Vec<(String, T)>, AppError> {
+    let table = txn.open_table(def).map_err(db_err)?;
+    let mut out = Vec::new();
+    for row in table.iter().map_err(db_err)? {
+        let (k, v) = row.map_err(db_err)?;
+        match serde_json::from_slice::<T>(v.value()) {
+            Ok(rec) => out.push((k.value().to_string(), rec)),
+            Err(_) => error!("{label} row {} does not decode (skipped)", k.value()),
+        }
+    }
+    Ok(out)
 }
 
 fn json_err(e: serde_json::Error) -> AppError {
@@ -1845,29 +1932,59 @@ impl Store {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<Vec<String>, redb::Error> {
             let txn = db.begin_write()?;
-            let slots = {
-                txn.open_table(OWNED_TABLE)?.remove(hash.as_str())?;
-                txn.open_table(AUTH_TABLE)?.remove(hash.as_str())?;
-                let mut selection = txn.open_table(SELECTION_TABLE)?;
-                let mut slots = Vec::new();
-                for row in selection.iter()? {
-                    let (slot, raw) = row?;
-                    let names_hash = serde_json::from_slice::<SelectionEntry>(raw.value())
-                        .is_ok_and(|entry| entry.hash.eq_ignore_ascii_case(&hash));
-                    if names_hash {
-                        slots.push(slot.value().to_string());
-                    }
-                }
-                for slot in &slots {
-                    selection.remove(slot.as_str())?;
-                }
-                slots
-            };
+            let slots = Self::forget_owned_in(&txn, &hash)?;
             txn.commit()?;
             Ok(slots)
         })
         .await;
         Self::flatten_join(result)
+    }
+
+    /// [`Store::forget_owned`] and [`Store::mark_hashes_removed`] for one `hash` in ONE write
+    /// transaction: the reconcile job's removal of a copy whose delete has succeeded. The account
+    /// mirror therefore always finds the record or the mark, never neither. On `Err` nothing
+    /// changed: the record, its identification and slots stay, and no mark is written, so the next
+    /// run tries the title again.
+    pub async fn mark_removed_and_forget(
+        &self,
+        hash: String,
+        at: u64,
+    ) -> Result<Vec<String>, AppError> {
+        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_owned)
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<Vec<String>, redb::Error> {
+            let txn = db.begin_write()?;
+            txn.open_table(REMOVED_HASHES_TABLE)?
+                .insert(hash.as_str(), at)?;
+            let slots = Self::forget_owned_in(&txn, &hash)?;
+            txn.commit()?;
+            Ok(slots)
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
+    /// The body of [`Store::forget_owned`] inside `txn`, for a lowercased `hash`.
+    fn forget_owned_in(
+        txn: &redb::WriteTransaction,
+        hash: &str,
+    ) -> Result<Vec<String>, redb::Error> {
+        txn.open_table(OWNED_TABLE)?.remove(hash)?;
+        txn.open_table(AUTH_TABLE)?.remove(hash)?;
+        let mut selection = txn.open_table(SELECTION_TABLE)?;
+        let mut slots = Vec::new();
+        for row in selection.iter()? {
+            let (slot, raw) = row?;
+            let names_hash = serde_json::from_slice::<SelectionEntry>(raw.value())
+                .is_ok_and(|entry| entry.hash.eq_ignore_ascii_case(hash));
+            if names_hash {
+                slots.push(slot.value().to_string());
+            }
+        }
+        for slot in &slots {
+            selection.remove(slot.as_str())?;
+        }
+        Ok(slots)
     }
 
     pub async fn all_owned(&self) -> Vec<(String, OwnedRecord)> {
@@ -1880,6 +1997,20 @@ impl Store {
         })
         .await;
         Self::join_or_default("all_owned", r)
+    }
+
+    /// Every owned record, as [`Store::all_owned`] reads them, except that a transaction, table or
+    /// row read that fails fails the call instead of reading as no records: a caller that fetches
+    /// or changes lists from what is owned must not take an unread library for an empty one. A row
+    /// that is read but does not decode is skipped and logged by its key, as `all_owned` skips it.
+    pub async fn try_all_owned(&self) -> Result<Vec<(String, OwnedRecord)>, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let txn = db.begin_read().map_err(db_err)?;
+            decoded_rows::<OwnedRecord>(&txn, OWNED_TABLE, "owned_hashes")
+        })
+        .await;
+        Self::flatten_join_app(result)
     }
 
     // ── authoritative_ids accessors ───────────────────────────────────────────
@@ -2226,9 +2357,13 @@ impl Store {
     /// Apply list changes in one write transaction. Afterwards a title a change touched has a
     /// `leaving` row exactly when no user lists it, and the row holds `now`. An `Add` drops that
     /// user's `list_left` row for the title, a `Remove` of an existing entry writes one, and a
-    /// `Remove` or `SetKeep` of an entry that does not exist changes nothing. A `CountFrom` changes
-    /// only the `counts_from` of the entry it names, while that entry still has the `added_at` and
-    /// `counts_from` it was decided on, and touches no `leaving` row.
+    /// `Remove` or `SetKeep` of an entry that does not exist changes nothing. A `RemoveFinished`
+    /// takes the entry it names off only while that entry still has the `added_at` and
+    /// `counts_from` it was decided on and is not kept forever; it then writes a `list_left` row
+    /// with `LeftReason::Finished` and keeps the leaving rule as a `Remove` does, and otherwise
+    /// changes nothing. A `CountFrom` changes only the `counts_from` of the entry it names, while
+    /// that entry still has the `added_at` and the `counts_from` (`was`) it was decided on, and
+    /// touches no `leaving` row.
     pub async fn apply_list_changes(
         &self,
         changes: Vec<ListChange>,
@@ -2286,36 +2421,15 @@ impl Store {
     pub async fn clear_leaving_where_unowned(
         &self,
     ) -> Result<Vec<(crate::vfs::MediaType, u64)>, AppError> {
-        #[derive(serde::Deserialize)]
-        struct OwnedKeyReq {
-            kind: crate::scraper::MediaKind,
-            tmdb_id: u64,
-        }
-        #[derive(serde::Deserialize)]
-        struct OwnedKeyView {
-            request: OwnedKeyReq,
-        }
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(
             move || -> Result<Vec<(crate::vfs::MediaType, u64)>, redb::Error> {
                 let txn = db.begin_write()?;
                 let cleared = {
-                    let mut owned = std::collections::HashSet::new();
-                    for row in txn.open_table(OWNED_TABLE)?.iter()? {
-                        let (k, v) = row?;
-                        match serde_json::from_slice::<OwnedKeyView>(v.value()) {
-                            Ok(view) => {
-                                owned.insert(title_key(
-                                    &media_kind_to_type(view.request.kind),
-                                    view.request.tmdb_id,
-                                ));
-                            }
-                            Err(e) => error!(
-                                "clear_leaving_where_unowned: owned row {} failed to deserialise (skipped): {e}",
-                                k.value()
-                            ),
-                        }
-                    }
+                    let owned = owned_title_keys(
+                        &txn.open_table(OWNED_TABLE)?,
+                        "clear_leaving_where_unowned",
+                    )?;
                     let mut leaving = txn.open_table(LEAVING_TABLE)?;
                     let mut unowned = Vec::new();
                     for row in leaving.iter()? {
@@ -2325,10 +2439,9 @@ impl Store {
                         }
                         match parse_title_key(k.value()) {
                             Some(title) => unowned.push((k.value().to_string(), title)),
-                            None => error!(
-                                "leaving row {} has a malformed key (skipped)",
-                                k.value()
-                            ),
+                            None => {
+                                error!("leaving row {} has a malformed key (skipped)", k.value())
+                            }
                         }
                     }
                     let mut misses = txn.open_table(FETCH_MISSES_TABLE)?;
@@ -2351,7 +2464,10 @@ impl Store {
     }
 
     /// Record that each of `hashes` was removed from the library at `at`, keyed by its lowercased
-    /// hash, in one write transaction. A hash already recorded takes the new time.
+    /// hash, in one write transaction. A hash already recorded takes the new time. Test-only:
+    /// production marks a hash in the transaction that forgets its record
+    /// ([`Store::mark_removed_and_forget`]).
+    #[cfg(test)]
     pub async fn mark_hashes_removed(&self, hashes: Vec<String>, at: u64) -> Result<(), AppError> {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
@@ -2527,19 +2643,20 @@ impl Store {
         txn.commit().unwrap();
     }
 
-    /// The titles that would start leaving if the user were removed now: those on their list
-    /// that no other user lists, sorted by type and id. It shares its selection with
-    /// [`Store::remove_user`] ([`titles_only_listed_by`]), so the two agree. It writes nothing, and
-    /// fails when the `watchlist` table cannot be read, so an unread list never reads as nothing
-    /// leaving.
-    pub async fn titles_leaving_if_removed(
-        &self,
-        id: String,
-    ) -> Result<Vec<(crate::vfs::MediaType, u64)>, AppError> {
+    /// What removing the user now would do to the titles on their list that no other user lists:
+    /// those in the library start leaving, and those not in it are no longer fetched
+    /// ([`RemovalPreview`]). It shares its selection with [`Store::remove_user`]
+    /// ([`removal_preview`]), so the two agree. It writes nothing, and fails when the `watchlist`
+    /// or the owned table cannot be read, so an unread list never reads as nothing leaving.
+    pub async fn titles_leaving_if_removed(&self, id: String) -> Result<RemovalPreview, AppError> {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<_, redb::Error> {
             let txn = db.begin_read()?;
-            titles_only_listed_by(&txn.open_table(WATCHLIST_TABLE)?, &id)
+            removal_preview(
+                &txn.open_table(WATCHLIST_TABLE)?,
+                &txn.open_table(OWNED_TABLE)?,
+                &id,
+            )
         })
         .await;
         Self::flatten_join(result)
@@ -2572,6 +2689,49 @@ impl Store {
     ) -> Option<TitleWatch> {
         let key = list_key(&user_id, &media_type, tmdb_id);
         self.get_json(WATCH_STATE_TABLE, key, "get_watch").await
+    }
+
+    /// [`Store::get_watch`], except that a read that fails, or a row that does not decode, fails
+    /// the call instead of reading as no watch state. A caller that decides from it whether an
+    /// entry counts watching from now must not take an unread state for an unwatched title. The
+    /// error names the row's key only.
+    pub async fn try_get_watch(
+        &self,
+        user_id: String,
+        media_type: crate::vfs::MediaType,
+        tmdb_id: u64,
+    ) -> Result<Option<TitleWatch>, AppError> {
+        let key = list_key(&user_id, &media_type, tmdb_id);
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+            let txn = db.begin_read().map_err(db_err)?;
+            let table = txn.open_table(WATCH_STATE_TABLE).map_err(db_err)?;
+            let Some(raw) = table.get(key.as_str()).map_err(db_err)? else {
+                return Ok(None);
+            };
+            serde_json::from_slice::<TitleWatch>(raw.value())
+                .map(Some)
+                .map_err(|_| AppError::Task(format!("watch_state row {key} does not decode")))
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Test helper: write `bytes` as the watch state row of one user and title, as they are.
+    #[cfg(test)]
+    pub(crate) fn put_raw_watch_row(
+        &self,
+        user_id: &str,
+        media_type: crate::vfs::MediaType,
+        tmdb_id: u64,
+        bytes: &[u8],
+    ) {
+        let txn = self.db.begin_write().unwrap();
+        txn.open_table(WATCH_STATE_TABLE)
+            .unwrap()
+            .insert(list_key(user_id, &media_type, tmdb_id).as_str(), bytes)
+            .unwrap();
+        txn.commit().unwrap();
     }
 
     /// Whether the user has any watch state at all. Fails when the table cannot be read, so a
@@ -2799,19 +2959,27 @@ impl Store {
     }
 
     /// Remove a user, their sessions, their entries, their `list_left` rows and their watch state in one write
-    /// transaction. Titles only they listed start leaving at `now`; those are returned, sorted by
-    /// type and id. [`Store::titles_leaving_if_removed`] previews them by the same selection.
-    pub async fn remove_user(
-        &self,
-        id: String,
-        now: u64,
-    ) -> Result<Vec<(crate::vfs::MediaType, u64)>, AppError> {
+    /// transaction. Every title only they listed goes on no list and gets a leaving row at `now`.
+    /// Returns those titles split as [`RemovalPreview`] splits them: the ones in the library, which
+    /// start leaving, and the ones not in it, which are no longer fetched.
+    /// [`Store::titles_leaving_if_removed`] previews them by the same selection.
+    pub async fn remove_user(&self, id: String, now: u64) -> Result<RemovalPreview, AppError> {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<_, redb::Error> {
             let txn = db.begin_write()?;
-            let started = {
+            let preview = {
                 // Read before anything is removed, by the selection the preview uses.
-                let started = titles_only_listed_by(&txn.open_table(WATCHLIST_TABLE)?, &id)?;
+                let preview = removal_preview(
+                    &txn.open_table(WATCHLIST_TABLE)?,
+                    &txn.open_table(OWNED_TABLE)?,
+                    &id,
+                )?;
+                let started: std::collections::BTreeSet<(crate::vfs::MediaType, u64)> = preview
+                    .leaving
+                    .iter()
+                    .chain(&preview.not_in_library)
+                    .cloned()
+                    .collect();
                 txn.open_table(USERS_TABLE)?.remove(id.as_str())?;
                 {
                     let mut sessions = txn.open_table(SESSIONS_TABLE)?;
@@ -2876,10 +3044,10 @@ impl Store {
                         leaving.remove(key.as_str())?;
                     }
                 }
-                started
+                preview
             };
             txn.commit()?;
-            Ok(started)
+            Ok(preview)
         })
         .await;
         Self::flatten_join(result)
@@ -3211,26 +3379,9 @@ impl Store {
     /// The blocking part of [`Self::setup_snapshot`], split out so a test can run it on its own
     /// thread and capture what it logs.
     fn setup_snapshot_in(db: &Database) -> Result<SetupSnapshot, AppError> {
-        /// Every row of `def` that decodes as `T`, with its key.
-        fn rows<T: serde::de::DeserializeOwned>(
-            txn: &redb::ReadTransaction,
-            def: BytesTable,
-            label: &str,
-        ) -> Result<Vec<(String, T)>, AppError> {
-            let table = txn.open_table(def).map_err(db_err)?;
-            let mut out = Vec::new();
-            for row in table.iter().map_err(db_err)? {
-                let (k, v) = row.map_err(db_err)?;
-                match serde_json::from_slice::<T>(v.value()) {
-                    Ok(rec) => out.push((k.value().to_string(), rec)),
-                    Err(_) => error!("{label} row {} does not decode (skipped)", k.value()),
-                }
-            }
-            Ok(out)
-        }
         let txn = db.begin_read().map_err(db_err)?;
-        let owned = rows::<OwnedRecord>(&txn, OWNED_TABLE, "owned_hashes")?;
-        let titles = rows::<TitleRecord>(&txn, TITLES_TABLE, "titles")?
+        let owned = decoded_rows::<OwnedRecord>(&txn, OWNED_TABLE, "owned_hashes")?;
+        let titles = decoded_rows::<TitleRecord>(&txn, TITLES_TABLE, "titles")?
             .into_iter()
             .filter_map(|(k, rec)| match parse_title_key(&k) {
                 Some((media_type, id)) => Some((media_type, id, rec)),
@@ -3240,12 +3391,12 @@ impl Store {
                 }
             })
             .collect();
-        let wanted = rows::<WantedRecord>(&txn, WANTED_TABLE, "wanted")?
+        let wanted = decoded_rows::<WantedRecord>(&txn, WANTED_TABLE, "wanted")?
             .into_iter()
             .map(|(_, rec)| rec)
             .collect();
         let mut trakt_names: Vec<(String, String)> =
-            rows::<TraktTokens>(&txn, TRAKT_TOKENS_TABLE, "trakt_tokens")?
+            decoded_rows::<TraktTokens>(&txn, TRAKT_TOKENS_TABLE, "trakt_tokens")?
                 .into_iter()
                 .map(|(slug, tokens)| (slug, tokens.username))
                 .collect();
@@ -3608,7 +3759,8 @@ impl Store {
 
     /// Prune `upgrade_checks` cursor rows whose `(media_type, tmdb_id)` is no longer owned. The table
     /// is otherwise append-only — `set_upgrade_checked` only ever upserts, and nothing removes a row
-    /// when a title leaves the library (Trigger-A/B removal, dedup deletion, downgrade prune) — so
+    /// when a title leaves the library (the removal of a title nobody lists, dedup deletion,
+    /// downgrade prune) — so
     /// like the append-only `blacklist` it needs a bound over a deployment's lifetime. Called ~daily
     /// from the scan loop. The keep-set is derived from the current owned set exactly as the upgrade
     /// job stamps the cursor (`title_key(media_type, tmdb_id)`). Returns rows removed.
@@ -6389,7 +6541,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             st.remove_user("u1".into(), 200).await.unwrap(),
-            vec![(MediaType::Movie, 1)]
+            RemovalPreview {
+                leaving: vec![],
+                not_in_library: vec![(MediaType::Movie, 1)],
+            }
         );
         assert!(st.get_user("u1".into()).await.is_none());
         assert!(st.get_session("tok1".into()).await.is_none());
@@ -6431,6 +6586,10 @@ mod tests {
         )
         .await
         .unwrap();
+        // The library holds movie 1 and show 1; movie 3 is not in it yet.
+        for (hash, kind, id) in [("h1", MediaKind::Movie, 1), ("s1", MediaKind::Series, 1)] {
+            st.put_owned(hash.into(), owned_of(kind, id)).await.unwrap();
+        }
         let before = st.list_snapshot().await.unwrap();
 
         let preview = st.titles_leaving_if_removed("u1".into()).await.unwrap();
@@ -6445,15 +6604,25 @@ mod tests {
         assert_eq!(preview, removed);
         assert_eq!(
             preview,
+            RemovalPreview {
+                leaving: vec![(MediaType::Movie, 1), (MediaType::Show, 1)],
+                not_in_library: vec![(MediaType::Movie, 3)],
+            }
+        );
+        // Every title the removal left on no list has a leaving row, as the leaving rule says;
+        // the reconcile job clears the one with no copy. Movie 5 has been leaving since 150.
+        assert_eq!(
+            st.all_leaving().await,
             vec![
-                (MediaType::Movie, 1),
-                (MediaType::Movie, 3),
-                (MediaType::Show, 1)
+                (MediaType::Movie, 1, 200),
+                (MediaType::Movie, 3, 200),
+                (MediaType::Movie, 5, 150),
+                (MediaType::Show, 1, 200)
             ]
         );
         assert_eq!(
             st.titles_leaving_if_removed("nobody".into()).await.unwrap(),
-            vec![]
+            RemovalPreview::default()
         );
     }
 

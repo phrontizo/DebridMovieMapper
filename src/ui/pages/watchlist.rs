@@ -18,7 +18,7 @@ use crate::vfs::MediaType;
 use crate::wanted::is_regular_episode;
 use crate::watch_state::{TitleWatch, MOVIE_ITEM};
 use crate::watchlist::{
-    counts_as_finished, movie_finished, new_entry, show_probably_finished_from, EntryOrigin,
+    counts_as_finished, movie_entry_finished, new_entry, show_probably_finished_from, EntryOrigin,
     LeftReason, LeftRecord, ListChange, ListEntry,
 };
 use dav_server::body::Body;
@@ -170,6 +170,9 @@ enum Refused {
     NoTitle,
     /// The store failed; the failure was logged where it happened.
     Unsaved,
+    /// What the change is decided from could not be read; the failure was logged where it
+    /// happened, and nothing was written.
+    Unreadable,
 }
 
 /// The page that says why a list change was not made.
@@ -190,6 +193,11 @@ fn refused(ctx: &Ctx, why: Refused) -> Response<Body> {
             StatusCode::INTERNAL_SERVER_ERROR,
             "Change not saved",
             "The change could not be saved. Try again.",
+        ),
+        Refused::Unreadable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Library unavailable",
+            "The library could not be read. Try again.",
         ),
     };
     message(
@@ -237,7 +245,8 @@ async fn apply(ctx: &Ctx, change: ListChange) -> Result<(), Refused> {
 /// The title's details come first, from `ensure_title`, so the add makes no TMDB request while it
 /// holds the user-changes lock. Under that lock it reads the user's watch state and writes the
 /// entry, which counts watching from now when the title `counts_as_finished`; a Jellyfin link's
-/// reading cannot fall between the two. A title already on the list changes nothing. A new entry
+/// reading cannot fall between the two. When that watch state cannot be read the add is refused
+/// ([`Refused::Unreadable`]) and writes nothing. A title already on the list changes nothing. A new entry
 /// clears the title's fetch misses and wakes the reconcile job and the episode monitor, so the
 /// fetch starts at once.
 async fn add(
@@ -261,9 +270,14 @@ async fn add(
         if listed {
             return Ok(());
         }
+        // An unread watch state taken for none would make a finished title look unwatched.
         let watch = store
-            .get_watch(user.id.clone(), media_type.clone(), tmdb_id)
-            .await;
+            .try_get_watch(user.id.clone(), media_type.clone(), tmdb_id)
+            .await
+            .map_err(|e| {
+                warn!("A list add could not read the user's watch state: {e}");
+                Refused::Unreadable
+            })?;
         let finished = counts_as_finished(watch.as_ref(), &media_type, Some(&record));
         let entry = new_entry(
             &user.id,
@@ -419,13 +433,14 @@ async fn my_cards(ctx: &Ctx, library: &Library) -> Vec<Card> {
     cards
 }
 
-/// Whether `entry` would come off as finished were it not kept forever. Both count only the plays
-/// at or after the entry's `counts_from`, as the list maintenance and the episode monitor do: a
-/// movie `movie_finished` judges played, or a show `show_probably_finished_from` judges done from
-/// its title record.
+/// Whether `entry` would come off as finished were it not kept forever, counting the plays the
+/// list maintenance and the episode monitor count: a movie `movie_entry_finished` judges played
+/// (for an entry the user did not make by starting it, a play at or after the entry and its
+/// `counts_from`), or a show `show_probably_finished_from` judges done from its title record over
+/// the plays at or after the entry's `counts_from`.
 fn finished(entry: &ListEntry, watch: Option<&TitleWatch>, record: Option<&TitleRecord>) -> bool {
     match entry.media_type {
-        MediaType::Movie => movie_finished(watch, entry.counts_from),
+        MediaType::Movie => movie_entry_finished(entry, watch),
         MediaType::Show => show_probably_finished_from(watch, entry.counts_from, record),
     }
 }
@@ -904,6 +919,25 @@ mod tests {
         let entries = f.store.all_list_entries().await;
         let golf = f.entry_of(&entries, &f.sam, 7).unwrap();
         assert_eq!(golf.counts_from, Some(golf.added_at));
+    }
+
+    /// An add decides from the user's watch state whether the entry counts from now. When that
+    /// state cannot be read, the add answers 503 and writes no entry, since an entry made as if the
+    /// title were unwatched could come off at once for a play made before it.
+    #[tokio::test]
+    async fn an_add_whose_watch_state_cannot_be_read_gives_503_and_no_entry() {
+        let f = fixture().await;
+        known(&f.store, MediaType::Movie, 1, "Alpha", None, None).await;
+        f.store
+            .put_raw_watch_row(&f.sam.id, MediaType::Movie, 1, b"not a watch state");
+        let resp = f.post("/ui/list/add", "media_type=m&tmdb_id=1").await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_text(resp).await;
+        assert!(
+            body.contains("The library could not be read. Try again."),
+            "{body}"
+        );
+        assert!(f.store.all_list_entries().await.is_empty());
     }
 
     #[tokio::test]
@@ -1690,6 +1724,34 @@ mod tests {
         );
         assert!(line.contains("It is on no list and leaves on "), "{line}");
         assert!(puts_back(line, "m", 1), "{line}");
+    }
+
+    /// A kept movie added in the UI counts only the plays from its entry on, as the list
+    /// maintenance does: a play older than the entry does not make it say "Finished", and one
+    /// after it does.
+    #[tokio::test]
+    async fn a_kept_movie_says_it_is_finished_only_by_a_play_after_its_entry() {
+        let f = fixture().await;
+        named(&f.store, MediaType::Movie, 4, "Delta", None).await;
+        let mut kept = new_entry(
+            &f.sam.id,
+            MediaType::Movie,
+            4,
+            EntryOrigin::Ui,
+            2_000,
+            false,
+        );
+        kept.keep_forever = true;
+        f.store
+            .apply_list_changes(vec![ListChange::Add(kept)], 2_000)
+            .await
+            .unwrap();
+        played(&f.store, &f.sam, MediaType::Movie, 4, &[(0, 0)], 1_000).await;
+        let (_, body) = f.page().await;
+        assert!(!card_of(&body, "Delta").contains(KEPT_FINISHED), "{body}");
+        played(&f.store, &f.sam, MediaType::Movie, 4, &[(0, 0)], 3_000).await;
+        let (_, body) = f.page().await;
+        assert!(card_of(&body, "Delta").contains(KEPT_FINISHED), "{body}");
     }
 
     // Fix round 1, finding 1

@@ -235,12 +235,13 @@ pub async fn add_user(store: &Store, new: NewUser, now: u64) -> Result<UserRecor
     Ok(user)
 }
 
-/// Remove a user; returns the titles that started leaving (see `Store::remove_user`).
+/// Remove a user; returns the titles in the library that started leaving and the listed ones the
+/// library does not hold, which are no longer fetched (see `Store::remove_user`).
 pub async fn remove_user(
     store: &Store,
     id: &str,
     now: u64,
-) -> Result<Vec<(MediaType, u64)>, UserError> {
+) -> Result<crate::store::RemovalPreview, UserError> {
     let _guard = USER_CHANGES.lock().await;
     let user = find(store, id).await?;
     if user.role == Role::Admin && user.password_hash.is_some() {
@@ -365,7 +366,9 @@ pub struct LinkReading {
 /// 4. Every entry of the user is judged against the state the user will then have. One with no
 ///    `counts_from` counts from `now` when its title counts as already finished
 ///    ([`counts_as_finished`], with the title record the store holds for a show). One that counts
-///    from a time counts from `now` instead when the reading adds anything it would count.
+///    from a time counts from `now` instead when the reading adds anything it would count. When
+///    the stored watch state of an entry the reading does not cover cannot be read
+///    ([`Store::try_get_watch`]), it fails and writes nothing.
 /// 5. The writes: the `counts_from` changes, then the watch state, then the user record with the
 ///    link and `tracking_since = now`. The list rules can run between any two of them, and in this
 ///    order they never see a play from the reading that an entry counts.
@@ -414,12 +417,13 @@ pub async fn link_jellyfin_with_reading(
         let counts_from_now = match entry.counts_from {
             // Judged as setup judges a new entry, by the whole state the user will have.
             None => {
+                // An unread state taken for none would make a finished title look unwatched.
                 let watch = match after.get(&title) {
                     Some(w) => Some(w.clone()),
                     None => {
                         store
-                            .get_watch(user.id.clone(), title.0.clone(), title.1)
-                            .await
+                            .try_get_watch(user.id.clone(), title.0.clone(), title.1)
+                            .await?
                     }
                 };
                 let record = match title.0 {
@@ -1092,6 +1096,29 @@ mod tests {
         assert_eq!(st.get_user(jo.id.clone()).await.unwrap(), jo);
         assert!(st.all_watch().await.is_empty());
         assert_eq!(st.all_list_entries().await, entries);
+    }
+
+    /// The link judges each entry the reading does not cover from the user's stored watch state.
+    /// When that state cannot be read, the link fails and writes nothing, since an entry judged as
+    /// if the title were unwatched could come off at once.
+    #[tokio::test]
+    async fn a_link_whose_stored_watch_state_cannot_be_read_writes_nothing() {
+        let (st, jo) = jo_with_entries(&[(MediaType::Movie, 1)]).await;
+        st.put_raw_watch_row(&jo.id, MediaType::Movie, 1, b"not a watch state");
+        let entries = st.all_list_entries().await;
+        let server = jellyfin(vec![played_movie("m2", 2, Some(TWO_YEARS_AGO))], false).await;
+
+        let err = link_jellyfin_with_reading(&st, &client(&server), &jo.id, jo_link(), LINKED_AT)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UserError::Store(_)), "{err:?}");
+        assert_eq!(st.get_user(jo.id.clone()).await.unwrap(), jo);
+        assert_eq!(st.all_list_entries().await, entries);
+        assert!(st
+            .get_watch(jo.id.clone(), MediaType::Movie, 2)
+            .await
+            .is_none());
     }
 
     #[tokio::test]

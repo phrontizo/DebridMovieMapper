@@ -108,6 +108,19 @@ pub fn movie_finished(watch: Option<&TitleWatch>, counts_from: Option<u64>) -> b
     watch.is_some_and(|w| w.watched(counts_from).contains(&MOVIE_ITEM))
 }
 
+/// Whether a movie entry is finished by `watch`, its user's watch state of the title. An entry
+/// made because the user started the film counts every play from its `counts_from` on, so a film
+/// they go on to finish comes off. Any other entry counts only the plays at or after both its
+/// `added_at` and its `counts_from`: a play older than the entry happened before the user put the
+/// film on their list, even when no reading had stored it yet when the entry was made.
+pub(crate) fn movie_entry_finished(entry: &ListEntry, watch: Option<&TitleWatch>) -> bool {
+    let counts_from = match entry.origin {
+        EntryOrigin::StartedWatching => entry.counts_from,
+        _ => Some(entry.added_at.max(entry.counts_from.unwrap_or(0))),
+    };
+    movie_finished(watch, counts_from)
+}
+
 /// Ended, the aired set is complete and has a regular episode, and every aired regular episode is watched.
 pub fn show_finished(
     watch: Option<&TitleWatch>,
@@ -224,8 +237,9 @@ pub struct ListInputs<'a> {
 ///
 /// An add needs a tracked user, a title in the library, no entry yet, and a watch newer than both
 /// `tracking_since` and the title's last `left_at`. A movie the user has already finished gets no
-/// entry. A movie entry is removed when it is finished (honouring `counts_from`) and not kept forever,
-/// with a `RemoveFinished` naming the entry's `added_at` and `counts_from`, so the store leaves an
+/// entry. A movie entry is removed when it is finished ([`movie_entry_finished`]: for an entry the
+/// user did not make by starting the film, only a play at or after the entry and its `counts_from`
+/// counts) and not kept forever, with a `RemoveFinished` naming the entry's `added_at` and `counts_from`, so the store leaves an
 /// entry that changed in the meantime. Watch rows for unknown users are ignored.
 /// The result is sorted by `(user_id, media_type, tmdb_id)` so it is deterministic. A key never
 /// has both a remove and an add: removes need an entry, adds need none.
@@ -246,10 +260,7 @@ pub fn plan_list_changes(inp: &ListInputs<'_>, now: u64) -> Vec<ListChange> {
     for e in inp.entries {
         if e.media_type == MediaType::Movie
             && !e.keep_forever
-            && movie_finished(
-                find_watch(&e.user_id, &e.media_type, e.tmdb_id),
-                e.counts_from,
-            )
+            && movie_entry_finished(e, find_watch(&e.user_id, &e.media_type, e.tmdb_id))
         {
             changes.insert(
                 (e.user_id.clone(), e.media_type.clone(), e.tmdb_id),
@@ -317,9 +328,10 @@ pub const DIRECT_ADD_USER: &str = "direct_add_user";
 /// [`assign_direct_adds`] does). The safety net reads the lists again after the planned changes, so
 /// a title whose last entry those changes took is leaving and stays off.
 ///
-/// Both reads of the lists go through [`Store::list_snapshot`]. When the first fails it returns the
-/// error and writes nothing; when the second fails it returns the error after the planned changes,
-/// and the safety net writes nothing.
+/// The owned titles are read through [`crate::tasks::try_group_owned_by_tmdb`], and both reads of
+/// the lists through [`Store::list_snapshot`]. When the owned read or the first list read fails it
+/// returns the error and writes nothing; when the second fails it returns the error after the
+/// planned changes, and the safety net writes nothing.
 ///
 /// Returns how many changes it passed to the store. The store skips one that no longer matches
 /// (an `Add` for an entry that exists, a `RemoveFinished` for an entry changed since the read).
@@ -328,8 +340,10 @@ pub async fn maintain_lists(store: &Store, now: u64) -> Result<usize, AppError> 
     if store.setup_finished_at().await.is_none() {
         return Ok(0);
     }
-    let in_library: BTreeSet<(MediaType, u64)> = crate::tasks::group_owned_by_tmdb(store)
-        .await
+    // An unread library taken for an empty one would change the lists against nothing owned, so
+    // the error goes back to the caller, which logs it and ends its run.
+    let in_library: BTreeSet<(MediaType, u64)> = crate::tasks::try_group_owned_by_tmdb(store)
+        .await?
         .into_keys()
         .collect();
     // A title missing from a partial read of the lists would look unlisted, so the lists are read
@@ -402,20 +416,30 @@ async fn designated_user(store: &Store) -> Option<String> {
     designated_among(&users, setting.as_deref()).map(|u| u.id.clone())
 }
 
-/// Whether `user_id` has already finished the title, by their stored watch state: a played movie,
-/// or a show [`show_probably_finished`] judges done from its title record. With no watch state or
-/// no title record it is not finished.
-async fn already_finished(store: &Store, user_id: &str, media_type: &MediaType, id: u64) -> bool {
+/// Whether an entry for `user_id` made now counts watching from now, by their stored watch state
+/// and, for a show, its title record: [`counts_as_finished`], as setup and a link judge it. A show
+/// whose record is missing or cannot tell counts as finished once one of its regular episodes is
+/// watched. With no watch state it is not finished. Fails when the watch state cannot be read
+/// ([`Store::try_get_watch`]), since an unread state taken for none would make a finished title
+/// look unwatched.
+async fn already_finished(
+    store: &Store,
+    user_id: &str,
+    media_type: &MediaType,
+    id: u64,
+) -> Result<bool, AppError> {
     let watch = store
-        .get_watch(user_id.to_string(), media_type.clone(), id)
-        .await;
-    match media_type {
-        MediaType::Movie => movie_finished(watch.as_ref(), None),
-        MediaType::Show => {
-            let title = store.get_title(MediaType::Show, id).await;
-            show_probably_finished(watch.as_ref(), title.as_ref())
-        }
-    }
+        .try_get_watch(user_id.to_string(), media_type.clone(), id)
+        .await?;
+    let title = match media_type {
+        MediaType::Movie => None,
+        MediaType::Show => store.get_title(MediaType::Show, id).await,
+    };
+    Ok(counts_as_finished(
+        watch.as_ref(),
+        media_type,
+        title.as_ref(),
+    ))
 }
 
 /// [`assign_direct_adds`] without the setup check: an entry on the designated user's list for each
@@ -455,7 +479,17 @@ async fn give_to_designated_user(
     };
     let mut changes = Vec::with_capacity(unlisted.len());
     for (media_type, id) in unlisted {
-        let finished = already_finished(store, &user_id, media_type, *id).await;
+        // A title whose watch state cannot be read waits: the safety net of a later list
+        // maintenance gives it to the user once the state reads again.
+        let finished = match already_finished(store, &user_id, media_type, *id).await {
+            Ok(finished) => finished,
+            Err(e) => {
+                warn!(
+                    "watchlist: {media_type:?} {id} is on no list, and {user_id}'s watch state of it could not be read ({e}); not putting it on their list this time"
+                );
+                continue;
+            }
+        };
         changes.push(ListChange::Add(new_entry(
             &user_id,
             media_type.clone(),
@@ -466,6 +500,9 @@ async fn give_to_designated_user(
         )));
     }
     let given = changes.len();
+    if given == 0 {
+        return Ok(0);
+    }
     store.apply_list_changes(changes, now).await?;
     info!("watchlist: put {given} title(s) that were on no list on {user_id}'s list");
     Ok(given)
@@ -1318,6 +1355,141 @@ mod tests {
         );
     }
 
+    /// A direct add whose watch state for the designated user cannot be read skips that title with
+    /// a warning, since an entry made as if it were unwatched could come off at once; the other
+    /// titles are added. Once the state reads again, the list maintenance's safety net gives the
+    /// skipped title to the designated user, counting from then because it is finished.
+    #[tokio::test]
+    async fn a_direct_add_whose_watch_state_cannot_be_read_skips_the_title_until_it_can() {
+        let store = Store::in_memory();
+        finish_setup(&store).await;
+        store.put_user(admin("admin1", 1)).await.unwrap();
+        own(&store, "h1", MediaType::Movie, 1).await;
+        store.put_raw_watch_row("admin1", MediaType::Movie, 1, b"not a watch state");
+        let titles = [(MediaType::Movie, 1), (MediaType::Movie, 2)];
+
+        let (added, logs) = crate::test_log::capture_async(
+            tracing::Level::WARN,
+            assign_direct_adds(&store, &titles, 500),
+        )
+        .await;
+
+        assert_eq!(added.unwrap(), 1);
+        assert_eq!(
+            entries(&store).await,
+            vec![("admin1".into(), MediaType::Movie, 2, EntryOrigin::DirectAdd)]
+        );
+        assert!(logs.contains("WARN"), "{logs}");
+        assert!(store.all_leaving().await.is_empty());
+
+        let mut played = TitleWatch::default();
+        played.apply(item(0, 0, true, 0, Some(150)));
+        store.put_raw_watch_row(
+            "admin1",
+            MediaType::Movie,
+            1,
+            &serde_json::to_vec(&played).unwrap(),
+        );
+        maintain_lists(&store, 600).await.unwrap();
+        let movie_1: Vec<_> = store
+            .all_list_entries()
+            .await
+            .into_iter()
+            .filter(|e| e.tmdb_id == 1)
+            .map(|e| (e.user_id, e.origin, e.counts_from))
+            .collect();
+        assert_eq!(
+            movie_1,
+            vec![("admin1".to_string(), EntryOrigin::DirectAdd, Some(600))]
+        );
+    }
+
+    /// A film played at 300 and added in the UI at 400, before any reading stored the play, gets
+    /// no `counts_from`. The reading that then stores the play does not take the entry off, since
+    /// the play is older than the entry.
+    #[tokio::test]
+    async fn a_film_added_after_it_was_played_stays_when_the_play_is_stored_later() {
+        let store = Store::in_memory();
+        finish_setup(&store).await;
+        store.put_user(user("u1", Some(100))).await.unwrap();
+        own(&store, "h1", MediaType::Movie, 1).await;
+        let entry = new_entry("u1", MediaType::Movie, 1, EntryOrigin::Ui, 400, false);
+        store
+            .apply_list_changes(vec![ListChange::Add(entry.clone())], 400)
+            .await
+            .unwrap();
+        record_watch(
+            &store,
+            "u1",
+            MediaType::Movie,
+            1,
+            item(0, 0, true, 0, Some(300)),
+        )
+        .await;
+
+        maintain_lists(&store, 500).await.unwrap();
+
+        assert_eq!(store.all_list_entries().await, vec![entry]);
+        assert!(store.all_left().await.is_empty());
+        assert!(store.all_leaving().await.is_empty());
+    }
+
+    /// A film added at 400 and played to the end at 450 comes off its list as finished.
+    #[tokio::test]
+    async fn a_film_played_after_it_was_added_comes_off() {
+        let store = Store::in_memory();
+        finish_setup(&store).await;
+        store.put_user(user("u1", Some(100))).await.unwrap();
+        own(&store, "h1", MediaType::Movie, 1).await;
+        let entry = new_entry("u1", MediaType::Movie, 1, EntryOrigin::Ui, 400, false);
+        store
+            .apply_list_changes(vec![ListChange::Add(entry)], 400)
+            .await
+            .unwrap();
+        record_watch(
+            &store,
+            "u1",
+            MediaType::Movie,
+            1,
+            item(0, 0, true, 0, Some(450)),
+        )
+        .await;
+
+        maintain_lists(&store, 500).await.unwrap();
+
+        assert!(store.all_list_entries().await.is_empty());
+        assert_eq!(store.all_left().await[0].reason, LeftReason::Finished);
+        assert_eq!(store.all_leaving().await, vec![(MediaType::Movie, 1, 500)]);
+    }
+
+    /// An entry made because the user started a film counts every play, as before: one the user
+    /// then reports finished comes off, even with the finishing play dated before the entry.
+    #[test]
+    fn a_started_watching_film_finished_comes_off_whatever_the_plays_date() {
+        let mut f = Fixture::with_user("u1", Some(100));
+        f.in_library(MediaType::Movie, 1);
+        f.entries.push(ListEntry {
+            user_id: "u1".into(),
+            media_type: MediaType::Movie,
+            tmdb_id: 1,
+            added_at: 400,
+            origin: EntryOrigin::StartedWatching,
+            keep_forever: false,
+            counts_from: None,
+        });
+        f.watch("u1", MediaType::Movie, 1, item(0, 0, true, 0, Some(350)));
+        assert_eq!(
+            plan_list_changes(&f.inputs(), 500),
+            vec![ListChange::RemoveFinished {
+                user_id: "u1".into(),
+                media_type: MediaType::Movie,
+                tmdb_id: 1,
+                added_at: 400,
+                counts_from: None,
+            }]
+        );
+    }
+
     /// Starting to watch a title that is leaving puts it back on the watcher's list and cancels
     /// its removal: the leaving-time rule covers only titles new to the library.
     #[tokio::test]
@@ -1351,6 +1523,50 @@ mod tests {
             )]
         );
         assert!(store.all_leaving().await.is_empty());
+    }
+
+    /// When the owned records cannot be read, the list rules fail and change no list, though they
+    /// would otherwise take u1's finished movie off and put the show u1 started on their list.
+    #[tokio::test]
+    async fn the_list_rules_fail_when_the_owned_records_cannot_be_read() {
+        let store = Store::in_memory();
+        finish_setup(&store).await;
+        store.put_user(admin("admin1", 1)).await.unwrap();
+        store.put_user(user("u1", Some(100))).await.unwrap();
+        own(&store, "h1", MediaType::Movie, 1).await;
+        list(&store, "u1", MediaType::Movie, 1).await;
+        record_watch(
+            &store,
+            "u1",
+            MediaType::Movie,
+            1,
+            item(0, 0, true, 0, Some(150)),
+        )
+        .await;
+        own(&store, "h2", MediaType::Show, 2).await;
+        record_watch(
+            &store,
+            "u1",
+            MediaType::Show,
+            2,
+            item(1, 1, false, 600, Some(150)),
+        )
+        .await;
+        store.make_setup_table_unreadable(crate::store::SetupTable::Owned);
+        let before = (
+            store.all_list_entries().await,
+            store.all_left().await,
+            store.all_leaving().await,
+        );
+
+        assert!(maintain_lists(&store, 500).await.is_err());
+
+        let after = (
+            store.all_list_entries().await,
+            store.all_left().await,
+            store.all_leaving().await,
+        );
+        assert_eq!(after, before);
     }
 
     /// With a row that does not decode in any one of the three list tables, both functions fail

@@ -22,6 +22,7 @@ The rules below apply to the folded report.
 An item that is neither played nor started is left out when the store holds no state for it, because applying it would change nothing.
 When the store does hold state for it, the update is kept, which is how marking an item unplayed in Jellyfin clears it.
 An item with no `last_played_at` that is played or has a resume position keeps the stored time when its played mark and position are unchanged, and takes the time of the pass otherwise.
+A stored time that is empty stays empty: a play first-start setup imported from Trakt has no time, and the same state reported again is no news, so it never counts as a play after an entry's `counts_from` or as the user just starting the title.
 
 `sync_user` takes a full reading of the user (`full_reading`): it reads the user's items from Jellyfin first, holding no lock.
 It then takes the user-changes lock (`users::user_changes_guard`) and reads the user again from the store (`store_reading`).

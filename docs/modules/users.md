@@ -25,7 +25,7 @@ Ids are 16 lowercase hex characters from 8 random bytes.
 One lock serialises the changes, so two admin requests cannot interleave a check and a write.
 `user_changes_guard()` returns that lock's guard to code elsewhere that must not interleave with a user change.
 A list add in the UI holds it while it reads the user's watch state and writes the entry (`ui.md`), so the add cannot fall between a link's reading and the `counts_from` changes the link writes from that reading.
-`remove_user` wraps `Store::remove_user` and returns the titles that started leaving.
+`remove_user` wraps `Store::remove_user` and returns its `RemovalPreview`: the titles in the library that started leaving, and the listed ones the library does not hold, which are no longer fetched.
 
 `link_jellyfin_with_reading(store, jellyfin, id, link, now)` links a user to a Jellyfin account and takes that account's reading of their watch state as part of the link, holding the same lock.
 Nothing the reading brings takes an entry off the user's list, whatever the entry counts from.
@@ -39,6 +39,7 @@ It works in this order:
    An undated item is timed at `now - 1`, and any time at or after `now` is lowered to `now - 1`, since everything in the reading happened before the link.
 4. Every entry of the user is judged against the state the user will have once the updates are applied.
    An entry with no `counts_from` is judged by `watchlist::counts_as_finished`, the rule first-start setup uses, with the show's title record in the store; TMDB is not asked.
+   For a title the reading does not cover, the stored state is read with `Store::try_get_watch`, and when it cannot be read the link returns `UserError::Store` and writes nothing.
    An entry that counts from a time `c` is compared on `watched(Some(c))` for its title, in the stored state and in the state after the reading.
    Either kind moves to count from `now` with a `ListChange::CountFrom`, the first when its title counts as finished and the second when the reading adds anything to what it counts.
 5. The writes come last: the `counts_from` changes, then the watch state, then the user record with the link and `tracking_since = now`.

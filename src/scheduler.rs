@@ -26,8 +26,10 @@
 //! The scan, reconcile and episode monitor tasks always run; the upgrade task runs unless
 //! `UPGRADE_INTERVAL_SECS=0`, and the Jellyfin task when a Jellyfin client is configured. Until
 //! first-start setup is finished, the list rules, the reconcile, the episode monitor and the
-//! upgrade pass return at once, and the scan loop fetches and removes nothing (see
-//! `tasks::scan_tick`).
+//! upgrade pass return at once, and the scan loop fetches nothing and removes nothing from the
+//! library (see `tasks::scan_tick`) except in two places that finish work the engine had already
+//! begun: `observe` settles acquisitions in flight and deletes a copy it rejects (without fetching
+//! a replacement), and the staging sweep deletes torrents the engine added and never recorded.
 
 use crate::app_state::AppState;
 use crate::jellyfin_sync::{full_read_due, sync_and_maintain_lists};
