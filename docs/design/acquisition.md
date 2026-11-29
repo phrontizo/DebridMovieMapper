@@ -42,14 +42,15 @@ Each run starts at most `FETCH_BUDGET_PER_RUN` searches (default 60), one per mo
 Titles a user added in the UI go first, oldest entry first.
 A search that ends in `NoAcceptableRelease` is recorded against its movie or episode and is not repeated for a day.
 After a second miss it is repeated weekly.
-`Acquired` and `Pending` clear the record, and so does a new list entry for the title.
+`Acquired` and `Pending` clear the record, and so do an add in the UI ("Put back" included) and a completed removal of the title; an entry made by started watching, a direct add or setup does not.
 A search that could not run (`TemporarilyUnavailable`, `ProviderBusy`) records nothing and is tried on the next run.
 Once an add finds the provider busy, the run adds nothing more.
 The budget counts searches started: a title the pacer refuses spends nothing, and one whose request cannot be built (no IMDB id anywhere, or a TMDB failure) still spends one unit per run.
 Only these two jobs use the pacer.
 `observe`'s re-scrape of a rejected or dead copy and the upgrade engine's searches are not limited by it.
 
-Until first-start setup is finished the engine adds nothing (`AcquisitionEngine::set_fetching_enabled`), so the jobs return before they search at all.
+Until first-start setup is finished both jobs return before they search at all, because `Store::setup_finished_at` is unset.
+The scan tick also turns the engine's fetching off meanwhile (`AcquisitionEngine::set_fetching_enabled`), so `observe` fetches no replacement for a copy it rejects.
 
 ## `--acquire` CLI removed
 

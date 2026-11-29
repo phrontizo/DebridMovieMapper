@@ -42,7 +42,8 @@ The README's environment-variable table is the user-facing version.
 - `JELLYFIN_RCLONE_MOUNT_PATH` — rclone mount path as seen by Jellyfin (e.g. `/media`)
 
   All three must be set to enable Jellyfin.
-  Without them there are no library notifications, no watch state, no sign-in with Jellyfin credentials and no Jellyfin link on a user, and lists change only in the UI.
+  Without them there are no library notifications, no Jellyfin reading of watch state, no sign-in with Jellyfin credentials and no Jellyfin link on a user.
+  Nothing then goes on a list by being watched, and only the watch history setup imported from a Trakt setup can take a title off as finished (`docs/design/watchlists.md`).
 
 ## Optional — Acquisition quality preferences (SP1)
 
@@ -73,10 +74,13 @@ The README's environment-variable table is the user-facing version.
 
 `config::RETIRED_SETTINGS` names seven settings that are no longer read: `TRAKT_CLIENT_ID`, `TRAKT_CLIENT_SECRET`, `TRAKT_SYNC_INTERVAL_SECS`, `TRAKT_EPISODE_CHECK_INTERVAL_SECS`, `TRAKT_CATCHUP_LOOKBACK`, `TRAKT_ENROL_ALLOWED_HOSTS` and `REMOVE_FINISHED_SHOWS`.
 Each is ignored.
-Start-up logs one warning that names those of them set to a non-blank value, and carries on.
+Start-up logs one warning that names those of them set to a non-blank value, and carries on (`config::warn_retired_settings`).
+When `REMOVE_FINISHED_SHOWS` is among them, the warning adds "A finished title now comes off its user's list and leaves the library after REMOVAL_DELAY_SECS; mark it Keep forever in the web UI to keep it."
 Under the shipped `compose.yml` none of them is passed into the container, so the warning does not appear there.
 `WATCHLIST_SYNC_INTERVAL_SECS` and `EPISODE_CHECK_INTERVAL_SECS` take the place of the two Trakt intervals, and `UI_ALLOWED_HOSTS` that of `TRAKT_ENROL_ALLOWED_HOSTS`.
-Nothing replaces the other four.
+Nothing replaces `TRAKT_CLIENT_ID`, `TRAKT_CLIENT_SECRET` or `TRAKT_CATCHUP_LOOKBACK`.
+`REMOVE_FINISHED_SHOWS` was a safety switch whose default, `false`, only logged the finished shows the Trakt build would remove.
+Its place is taken by the list rules: a finished title comes off its user's list and leaves after `REMOVAL_DELAY_SECS`, "Keep forever" keeps it, and since `REMOVAL_DELAY_SECS` has no upper limit, a very large value in effect stops removal by the lists.
 
 ## Optional — Watchlists and web UI
 
@@ -87,7 +91,8 @@ Nothing replaces the other four.
   It fetches the aired episodes of listed shows and takes a finished show off the lists of the users who finished it.
 - `REMOVAL_DELAY_SECS` (default `604800`, a week; `0` is allowed) — how long a title stays in the library after it left its last list.
   `0` removes it at the next reconcile run, once the library is idle.
-  A title holding several films is never removed (`docs/design/watchlists.md`).
+  A film whose copy holds several films is never removed (`docs/design/watchlists.md`).
+  There is no upper limit; the reconcile core adds the delay with `checked_add` (`wanted::removal_due`), so a value too large to add is never due.
 - `FETCH_BUDGET_PER_RUN` (default `60`, minimum `1`) — the most searches, one per movie or episode, that one run of the reconcile job or of the episode monitor starts.
   Titles added in the UI go first, and the rest wait for a later run.
 - `JELLYFIN_SYNC_INTERVAL_SECS` (default `300`, minimum `60`) — how often the Jellyfin sync runs.
@@ -99,8 +104,15 @@ Nothing replaces the other four.
   The same-origin guard compares it with the browser's `Origin` and evens out only a default port, so a rewritten Host gets every POST refused with 403.
   The guard's warn line logs the Origin, Host and Sec-Fetch-Site it compared.
   `config::parse_allowed_hosts` lowercases each entry, drops a port or a trailing dot, and warns about an entry that is not a bare host name; `WatchlistConfig` holds the result in `ui_allowed_hosts`.
+- `RESET_PASSWORD_USER` and `RESET_PASSWORD` (default: unset) — recovery from a lost admin password (`config::parse_password_reset`, `users::reset_password_from_settings`).
+  They act only when both are set and non-blank; the name is trimmed and matched as sign-in matches a typed name (`auth::find_user`), and the password is used as it is and needs at least 8 characters.
+  With one and not the other, start-up warns that no password is reset.
+  At every start while both are set, after the store opens and before the UI answers, the admin's password is set and their sessions end, with the warning "The password of admin {name} was set from RESET_PASSWORD. Remove RESET_PASSWORD_USER and RESET_PASSWORD from the environment and restart."
+  A name no user has, a user who is not an admin, a password that is too short and an unfinished setup each change nothing and warn; the first two list the admins that exist.
+  Nothing logs `RESET_PASSWORD`, but the warning for a name no user has quotes the value of `RESET_PASSWORD_USER`, and the one for a user who is not an admin gives that user's name, so swapping the two settings writes the password to the log.
+  None of these stops start-up.
 
-A value below a minimum is raised to it, and an unparseable value falls back to the default, both with a warning in the log.
+A value below a minimum is raised to it without a warning, and an unparseable value falls back to the default with a warning in the log.
 
 ## Optional — Upgrade engine (SP3)
 

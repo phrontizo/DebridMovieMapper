@@ -6,7 +6,7 @@ Guidance for Claude Code in this repository. This file is a summary and an index
 
 DebridMovieMapper is a Rust async service that bridges a debrid service (Real-Debrid or TorBox) with media servers such as Jellyfin and Plex. It fetches the torrents in the configured debrid account, identifies them through TMDB, and serves them over WebDAV as a `Movies/` and `Shows/` tree whose media bytes are proxied from the provider's CDN on demand. Exactly one provider is active per deployment, chosen at startup by which token is set. A web UI under `/ui` on the same port holds users and watchlists.
 
-Each user's watchlist decides what the library holds: a listed title is fetched, and a title on no list is removed after `REMOVAL_DELAY_SECS`. A title goes on a list when the user adds it or starts watching it, and comes off when they remove or finish it. Until an admin finishes first-start setup, nothing is fetched or removed. Whatever the lists hold, the account mirror, dedup, the selection repoint, the daily upgrade engine and `observe`'s reap of dead torrents act on the whole account.
+Each user's watchlist decides what the library holds: a listed title is fetched, and a title on no list is removed after `REMOVAL_DELAY_SECS`. A title goes on a list when the user adds it or starts watching it, and comes off when they remove or finish it. Until an admin finishes first-start setup, nothing is fetched, and nothing is removed but what `observe` and the staging sweep finish of work already in flight. Whatever the lists hold, the account mirror, dedup, the selection repoint, the daily upgrade engine and `observe`'s reap of dead torrents act on the whole account.
 
 ## Commands
 
@@ -48,25 +48,25 @@ Optional:
 - Service: `SCAN_INTERVAL_SECS`, `DB_PATH`, `PORT`, `CDN_FIRST_READ_MB`, `EPISODE_FILE_NAMES`, `RUST_LOG`
 - Jellyfin: `JELLYFIN_URL`, `JELLYFIN_API_KEY`, `JELLYFIN_RCLONE_MOUNT_PATH`
 - Acquisition: `MAX_RESOLUTION`, `AUDIO_LANGUAGE`, `SUBTITLE_LANGUAGE`, `PREFER_HEVC`, `PREFER_HDR`, `STALL_TIMEOUT_SECS`, `MAX_ACQUIRE_ATTEMPTS`, `ACQUIRE_DEAD_TIMEOUT_SECS`, `SCRAPER_ADDON_URL`, `SCRAPER_PROXY_URL`, `SCRAPER_MIN_INTERVAL_MS`
-- Watchlists and the UI: `WATCHLIST_SYNC_INTERVAL_SECS`, `EPISODE_CHECK_INTERVAL_SECS`, `REMOVAL_DELAY_SECS`, `FETCH_BUDGET_PER_RUN`, `JELLYFIN_SYNC_INTERVAL_SECS`, `UI_ALLOWED_HOSTS`
+- Watchlists and the UI: `WATCHLIST_SYNC_INTERVAL_SECS`, `EPISODE_CHECK_INTERVAL_SECS`, `REMOVAL_DELAY_SECS`, `FETCH_BUDGET_PER_RUN`, `JELLYFIN_SYNC_INTERVAL_SECS`, `UI_ALLOWED_HOSTS`, and `RESET_PASSWORD_USER` with `RESET_PASSWORD` (a lost admin password)
 - Upgrades and cleanup: `UPGRADE_INTERVAL_SECS`, `UPGRADE_BUDGET_PER_TICK`, `UPGRADE_IDLE_SECS`, `DEDUP_REMOVE_DUPLICATES`, `ALLOW_RESOLUTION_DOWNGRADE`
 
-`docs/configuration.md` gives each variable's default, limits and fallback; the README table is the user-facing version. `DEDUP_REMOVE_DUPLICATES` and `ALLOW_RESOLUTION_DOWNGRADE` default to a dry run that only logs. The upgrade engine is on by default and deletes the copies it replaces, user-added torrents included; `UPGRADE_INTERVAL_SECS=0` turns it off.
+`docs/configuration.md` gives each variable's default, limits, parser and fallback; the README table is the user-facing version. `DEDUP_REMOVE_DUPLICATES` and `ALLOW_RESOLUTION_DOWNGRADE` default to a dry run that only logs. The upgrade engine is on by default and deletes the copies it replaces, user-added torrents included; `UPGRADE_INTERVAL_SECS=0` turns it off.
 
 A variable the service reads must also be passed through `compose.yml`: the test `compose_passes_every_setting_through_to_the_container` fails otherwise (`docs/modules/config.md` lists the exceptions).
 
 ## Architecture
 
-The crate is a binary (`main.rs`) and a library (`mapper.rs`). `main.rs` spawns `scheduler::run`, which runs these jobs over the shared `AppState`:
+The crate is a binary (`main.rs`) and a library (`mapper.rs` is the lib root). `main.rs` spawns `scheduler::run`, which runs these jobs over the shared `AppState`:
 
-- Scan loop (`tasks::run_scan_loop`, every `SCAN_INTERVAL_SECS`). One tick fetches one provider listing, then runs `engine.observe`, the staging sweep, the same-hash duplicate deletion, identification and the VFS update, the account mirror, dedup, the selection repoint and the daily maintenance.
+- Scan loop (`tasks::run_scan_loop`, every `SCAN_INTERVAL_SECS`). One tick fetches one provider listing, then runs `engine.observe`, the staging sweep, the same-hash duplicate deletion, identification of new torrents and the VFS update, the account mirror, dedup, the selection repoint and the daily maintenance.
 - Reconcile job (`watchlist::maintain_lists`, then `reconcile_wanted`, every `WATCHLIST_SYNC_INTERVAL_SECS`) and episode monitor (`monitor_episodes`, every `EPISODE_CHECK_INTERVAL_SECS`); a UI add runs both at once.
-- Jellyfin watch sync (`jellyfin_sync`, every `JELLYFIN_SYNC_INTERVAL_SECS`), only when Jellyfin is configured.
-- Upgrade job (`upgrade::run_upgrade_once`, every `UPGRADE_INTERVAL_SECS`). It re-scores owned titles, stages better cached releases, swaps the `selection`, prunes the copies they replace and consolidates per-episode torrents into season packs.
+- Jellyfin watch sync (`scheduler::jellyfin_job`, every `JELLYFIN_SYNC_INTERVAL_SECS`), only when Jellyfin is configured.
+- Upgrade job (`upgrade::run_upgrade_once`, every `UPGRADE_INTERVAL_SECS`). It re-scores owned titles, stages better cached releases, swaps the `selection` and prunes the copies they replace, and consolidates per-episode torrents into full-season packs.
 
 On a WebDAV read, `dav_fs.rs` resolves the file's `FileLocator` to a CDN URL (`provider.resolve_url`) and proxies the bytes through a read-ahead buffer. When the resolve returns `AppError::Unavailable`, or the CDN keeps answering 5xx, a synchronous instant repair (`repair.rs`, bounded to 30 s) re-adds the torrent by hash.
 
-State is an embedded redb database. All access goes through `store.rs` (`Store`); modules never open transactions inline. The `owned_hashes`, `authoritative_ids`, `selection`, `users`, `watchlist`, `list_left`, `leaving` and `watch_state` tables are authoritative and exist nowhere else.
+State is an embedded redb database (`metadata.db`). All access goes through `store.rs` (`Store`); modules never open transactions inline. The `owned_hashes`, `authoritative_ids`, `selection`, `users`, `watchlist`, `list_left`, `leaving`, `watch_state` and `ui_settings` tables are authoritative and exist nowhere else.
 
 `docs/architecture.md` describes the jobs, the repair path, playback and persistence in full.
 
@@ -75,8 +75,8 @@ State is an embedded redb database. All access goes through `store.rs` (`Store`)
 | `main.rs` | Start-up, `.env` loading, the accept loop (connection limit, keepalive, `/ui` routing), `--healthcheck`, shutdown |
 | `config.rs` | `Config`: env parsing and validation, `WatchlistConfig`, `load_dotenv` |
 | `app_state.rs` | `AppState`: the shared handles the jobs carry |
-| `scheduler.rs` | `periodic` helpers, and `run`, which spawns the jobs |
-| `tasks.rs` | Scan loop (`scan_tick`), account mirror, dedup, reapers; `reconcile_wanted`, `monitor_episodes` |
+| `scheduler.rs` | `periodic` / `periodic_after`, and `run`, which spawns the jobs |
+| `tasks.rs` | Scan loop (`scan_tick`), account mirror, dedup, reapers and backfills; `reconcile_wanted`, `monitor_episodes` |
 | `provider.rs` | `DebridProvider` trait, `FileLocator`, provider selection, `MockProvider` |
 | `rd_client.rs` | Real-Debrid client |
 | `torbox_client.rs` | TorBox client |
@@ -87,13 +87,13 @@ State is an embedded redb database. All access goes through `store.rs` (`Store`)
 | `dav_fs.rs` | WebDAV view of the VFS; proxies CDN bytes; triggers repair |
 | `repair.rs` | Repair state machine and instant repair |
 | `reacquire.rs` | `materialise`, for the instant repair only |
-| `read_activity.rs` | `ReadActivity`, behind the idle gates |
+| `read_activity.rs` | `ReadActivity`: the in-memory read tracker behind the idle gates and the start-up grace |
 | `scraper.rs` | `Scraper` trait and `TorrentioScraper` |
-| `release.rs` | Release-name parser, `score`, `rank`, `quality_rank` |
+| `release.rs` | Release-name parser, `score` / `rank`, `quality_rank`, `is_target_improvement` |
 | `probe.rs` | MKV/MP4 track reader that checks audio and subtitle languages |
 | `acquire.rs` | `AcquisitionEngine`: optimistic `acquire`, and `observe`, which settles `Pending` torrents |
 | `selection.rs` | Points `selection` slots at the best copy present |
-| `upgrade.rs` | Daily upgrade, corrective downgrade, season consolidation, staging |
+| `upgrade.rs` | Daily upgrade, corrective downgrade and season consolidation; staging and the staging-intent sweep |
 | `wanted.rs` | Pure reconcile core: `reconcile_title` |
 | `watchlist.rs` | List entries, list rules, `maintain_lists` |
 | `watch_state.rs` | Per-user watch state |
@@ -126,14 +126,14 @@ State is an embedded redb database. All access goes through `store.rs` (`Store`)
 
 ## Rules that hold across modules
 
-- Destructive passes wait for an idle library. Dedup removals, `execute_remove`, the same-hash duplicate deletion and selection repoints defer while any torrent was read within `UPGRADE_IDLE_SECS` (`ReadActivity::all_idle`); an upgrade swap or prune checks the torrents it changes (`torrents_idle`). The library counts as not idle for one window after start-up.
+- Destructive passes wait for an idle library. Dedup removals, `execute_remove`, the same-hash duplicate deletion and selection repoints defer while any torrent was read within `UPGRADE_IDLE_SECS` (`ReadActivity::all_idle`); an upgrade swap or prune checks the torrents it changes (`torrents_idle`). For one window after start-up the library counts as not idle.
 - A provider listing that comes back empty while torrents were known is suspect (`tasks::listing_is_suspect`). On one, the scan loop runs only `observe`, the watchlist jobs plan no removal and the upgrade pass does nothing.
-- Nothing adds a hash that is already in the account. `acquire` and every upgrade staging site check a provider listing first, because on TorBox the add returns the existing torrent's id and a later rejection would delete that torrent. Each add also claims a staging intent (`Store::claim_staging_intent`), so the mirror never adopts a torrent still being checked and the staging sweep can delete one a cancelled job left behind.
+- Nothing adds a hash that is already in the account. `acquire` and every upgrade staging site check a provider listing first, because on TorBox the add returns the existing torrent's id and a later rejection would delete that torrent. Each add also claims a staging intent (`Store::claim_staging_intent`), so the mirror never adopts a torrent that is still being checked and the staging sweep can delete one a cancelled job left behind.
 - Account-mirror records (empty provenance: torrents the user added) are owned and upgradeable like engine copies, and the watchlist rule removes them with their title. Dedup, an upgrade that supersedes the copy and `observe`'s dead-status reap can also remove one. A `Manual` copy (legacy records only) is never removed by dedup, and the upgrade engine skips its whole title (invariant M-1).
-- Unknown quality (none recorded, or an untagged resolution or source tier) ranks lowest, but a known resolution is a floor. A copy above `MAX_RESOLUTION` is never unknown: replacing it is a corrective downgrade behind `ALLOW_RESOLUTION_DOWNGRADE`.
+- Unknown quality (none recorded, or an untagged resolution or source tier) ranks lowest, but a known resolution is a floor, and a copy above `MAX_RESOLUTION` is never unknown: replacing it is a corrective downgrade behind `ALLOW_RESOLUTION_DOWNGRADE`.
 - The upgrade engine adopts only a release whose probe returns `VerifyResult::Pass`, so it never swaps a checked copy for an unchecked one.
-- The watchlist rule: a title is kept while any user lists it, and one whose last entry left is removed `REMOVAL_DELAY_SECS` later, whoever added its copies. A title with no leaving time is never removed, and going back on a list cancels the removal. A title with a multi-film copy, or a copy not yet identified, is exempt. A list read that fails (`Store::list_snapshot`) ends the reconcile run before it removes anything.
-- The setup gate: until `Store::setup_finished_at` is set, nothing is fetched or removed: the list rules, both watchlist jobs, the upgrade pass, dedup removals, the same-hash duplicate deletion and `observe`'s reap stay off.
+- The watchlist rule: a title is kept while any user lists it, and one whose last entry left is removed `REMOVAL_DELAY_SECS` later, whoever added its copies. A title with no leaving time is never removed, and going back on a list cancels the removal. A film with a multi-film copy is exempt, and so is any title while a copy of it in the provider listing is not yet identified. A list read that fails (`Store::list_snapshot`), or an owned-records read that fails, ends the reconcile run before it removes anything.
+- The setup gate: until `Store::setup_finished_at` is set, the list rules, both watchlist jobs, the upgrade pass, dedup removals, the same-hash duplicate deletion, every new fetch and `observe`'s reap of a dead `Verified` copy stay off. Only work already begun still deletes: `observe` settles `Pending` copies (one it rejects is deleted, not replaced), and the staging sweep deletes torrents added and never recorded.
 - Fetches are paced: a reconcile or episode run starts at most `FETCH_BUDGET_PER_RUN` searches, UI-added titles first, and a search that found nothing waits a day, then a week.
 - Episode codes are parsed in one place, `vfs::parse_se_all`, so the VFS and the engine agree on which file supplies which episode.
 - A read fails over to repair only on `AppError::Unavailable` or a persistent CDN 5xx. A 401/403 or a 429 on resolve fails the read without repair.

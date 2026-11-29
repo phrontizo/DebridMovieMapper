@@ -9,11 +9,11 @@ Exactly one provider is active per deployment, selected at startup by which toke
 A web UI under `/ui`, on the same listener as the WebDAV tree, is where users sign in, search, and manage their watchlists, and where an admin manages users and runs first-start setup.
 The users' watchlists, kept in the service's own database, decide what the library holds.
 A listed movie the library lacks is fetched, and a listed show gets every aired regular episode that some listing user has not watched.
-A title on no list is leaving, and `REMOVAL_DELAY_SECS` (a week by default) after it left its last list the reconcile job removes every copy of it, whoever added it, unless one copy holds several films or a copy present in the provider listing is not identified yet.
+A title on no list is leaving, and `REMOVAL_DELAY_SECS` (a week by default) after it left its last list the reconcile job removes every copy of it, whoever added it, unless it is a film one of whose copies holds several films, or a copy of it present in the provider listing is not identified yet.
 A title with no leaving time, such as one in a database where nobody has a list yet, is never removed.
 The account mirror, dedup, the best-copy selection repoint and the daily upgrade engine run over everything already in the account.
 `observe` also still deletes and blacklists any owned torrent Real-Debrid reports as `magnet_error`/`dead`/`error`/`virus` (mirror and `Manual` records included, provided the record has an IMDB id) and replaces it with a freshly scraped release when the record names a movie or an episode.
-None of these fetches or removals happen before first-start setup is finished (see the setup gate below).
+None of these fetches or removals happen before first-start setup is finished, apart from the two deletions the setup gate below names.
 
 The project is structured as both a binary (`main.rs`) and a library (`mapper.rs` as lib root).
 
@@ -50,27 +50,32 @@ The scan loop, the reconcile job and the episode monitor always run; the upgrade
 ## The setup gate
 
 The database records when first-start setup was finished (`Store::setup_finished_at`).
-Until it is, the service fetches nothing and removes nothing from the library, so nothing leaves before an admin has finished setup.
+Until it is, the service fetches nothing, and removes nothing from the library except in the two cases below that finish work the engine had already begun, so no title is removed for being on no list before an admin has finished setup.
 `watchlist::maintain_lists`, `watchlist::assign_direct_adds`, `reconcile_wanted`, `monitor_episodes` and `run_upgrade_once` return at once.
+At start-up and once a day the scan tick warns that setup is not finished, and the upgrade engine's start-up line says it waits for setup.
 The scan tick reads the record on every tick.
 While setup is not finished, it turns the engine's fetching off right before `observe` (`AcquisitionEngine::set_fetching_enabled`), so `acquire` adds nothing and `observe` reaps no dead `Verified` copy.
 It also skips the same-hash duplicate deletion and runs `dedup_owned` as a dry run whatever `DEDUP_REMOVE_DUPLICATES` says.
 Two things still delete, because they only finish work the engine had already begun.
 `observe` settles acquisitions that were in flight, deleting a copy it rejects (a dead one included) without replacing it.
 The staging sweep deletes torrents the engine added and never recorded.
-The scan, identification, the VFS, WebDAV, repair on read, the account mirror with its reapers and backfills, the selection repoint, the daily title refresh and session pruning, and the Jellyfin read run as normal.
-Once setup is finished, the reconcile job and the episode monitor turn fetching back on at the start of their next run, and the next scan tick whose listing comes back does too.
-From then on every job runs as it did before the gate existed.
+The scan, identification, the VFS, WebDAV, repair on read, the account mirror with its reapers and backfills, the selection repoint, the daily title refresh with its prune of title records nothing names, session pruning, and the Jellyfin read run as normal.
+Once setup is finished, the reconcile job and the episode monitor turn fetching back on at the start of their next run, which the confirmation wakes at once, and the next scan tick whose listing comes back does too.
+From then on nothing is held back: the list rules and both watchlist jobs run in full, the scan tick deletes same-hash duplicates and, with `DEDUP_REMOVE_DUPLICATES`, dedup's redundant copies, and `observe` reaps dead copies and fetches replacements.
+The upgrade job's first full pass is its next scheduled one, up to `UPGRADE_INTERVAL_SECS` after the confirmation, since each pass before it returned at once.
 
 ## The web UI
 
 `main.rs` sends every path under `/ui` to `ui::UiService`, and every other path to WebDAV, which is unchanged and unauthenticated.
 The UI renders its pages as HTML on the server, with a little plain JavaScript and a stylesheet compiled into the binary, and loads nothing from other sites: posters are fetched from TMDB by the service and served from `/ui/posters`.
 Every UI route is guarded by the `Host` allowlist, the same-origin check on POST and a refusal to be framed.
-Until first-start setup is finished, every route leads to setup.
+Until first-start setup is finished, every route but the static files and the Jellyfin webhook (which answers 404 until then) leads to setup.
 After that, every route but sign-in, the static files and the Jellyfin webhook needs a session.
+When the service cannot read whether setup is finished, or a session's user, the route answers 500 and signs nobody out.
 The pages are the library, the watchlist, a title's page, search and, for an admin, users.
-The UI changes the database only through `Store` and the `users`, `watchlist` and `setup` modules, and it changes no watch state: the players are the only place a watched mark or a resume position is set.
+The UI changes the database only through `Store` and the `users`, `watchlist` and `setup` modules.
+No page sets a watched mark or a resume position.
+Watch state comes from Jellyfin, through the sync, the webhook's events and the reading a link takes, and from the played marks setup imports from a Trakt setup.
 `docs/design/watchlists.md` gives the rules the pages show and `docs/modules/ui.md` the routes.
 
 ## On-demand (synchronous, during WebDAV file reads)
@@ -95,7 +100,7 @@ The UI changes the database only through `Store` and the `users`, `watchlist` an
 ## Persistence
 
 Embedded `redb` database (`metadata.db`), created automatically on first run.
-Some tables can be rebuilt: `matches` (the TMDB identification cache), `blacklist` (TTL'd; losing it only lets rejected releases be tried again), `upgrade_checks` (the upgrade cursor), `sessions` (losing it signs everyone out), `titles` (TMDB's details of each title, fetched again), `fetch_misses` (losing it lets a search that found nothing run again), `staging` (open staging intents of upgrade candidates and acquisitions; losing it only forgets adds cut off before they were checked or recorded, which the account mirror may then adopt) and `removed_hashes` (the reconcile job's removals of the last day; losing it only lets the mirror adopt a deleted copy from a listing fetched before its removal).
+Some tables can be rebuilt: `matches` (the TMDB identification cache), `blacklist` (TTL'd; losing it only lets rejected releases be tried again), `upgrade_checks` (the upgrade cursor), `sessions` (losing it signs everyone out), `titles` (TMDB's details of each title, fetched again, except an IMDB id setup imported from Trakt that TMDB does not return, which is lost with the table; the daily maintenance drops a record nothing names unless it holds an IMDB id), `fetch_misses` (losing it lets a search that found nothing run again), `staging` (open staging intents of upgrade candidates and acquisitions; losing it only forgets adds cut off before they were checked or recorded, which the account mirror may then adopt) and `removed_hashes` (the reconcile job's removals of the last day; losing it only lets the mirror adopt a deleted copy from a listing fetched before its removal).
 The rest are authoritative and exist nowhere else: `owned_hashes` (provenance, `provides`, quality), `authoritative_ids`, `selection`, `users`, `watchlist`, `list_left`, `leaving`, `watch_state`, `ui_settings` (the setup draft, the designated user and the webhook secret) and the time setup finished in `meta`.
 `trakt_tokens` and `wanted` hold what a Trakt setup stored, which only setup's import reads and confirming setup empties (`docs/design/database.md`).
 Deleting the file loses the users, the watchlists, the leaving times, the watch state and the provenance.

@@ -17,14 +17,15 @@ This is an evolution of v2: the existing reconcile core and jobs are changed in 
 
 ## Stages
 
-The full request is four projects, built in this order.
+The full request is five projects, built in this order.
 This document designs stage 1 and records what was agreed about the others.
 
 1. Users, sign-in, first-start setup, watchlists, the watch-state store fed from Jellyfin, the library, watchlist, title and search pages, and the removal of Trakt.
 2. Re-match of a wrongly identified movie, show or episode, and "mark as bad" to fetch a different copy.
 3. A direct Kodi connection and writing watch state back to Kodi and Jellyfin.
    The service then keeps the two in step, in place of a script that copies Kodi's watches into Jellyfin.
-4. Recommendations per user, from TMDB.
+4. Sign-in: a second factor (TOTP), the lock after failed attempts, and how failed attempts made through this service count towards Jellyfin's own lock.
+5. Recommendations per user, from TMDB.
 
 Agreed so far for the later stages:
 
@@ -33,7 +34,8 @@ Agreed so far for the later stages:
   Kodi items are matched by file path.
   Each box, or Kodi profile, is assigned to one user.
   When both sides changed, a watched mark is never undone by a sync and the newest resume position wins.
-- Stage 4 uses TMDB's per-title recommendation lists. Torrentio has nothing comparable.
+- Stage 4 was added after stage 1's final review: until then a user is locked for one minute after five failed sign-ins, with no second factor.
+- Stage 5 uses TMDB's per-title recommendation lists. Torrentio has nothing comparable.
 - The recommendation pages reuse the shared title list described below.
 
 ## Goals for stage 1

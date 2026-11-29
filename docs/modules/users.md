@@ -45,7 +45,7 @@ A name no admin has logs that nobody's password was changed, followed by "The ad
 A user who is not an admin logs "{name} is not an admin, and RESET_PASSWORD sets only an admin's password, so nothing was changed." with the admins' names.
 A password under 8 characters logs that it has fewer than 8 characters and the password was not changed.
 Before first-start setup is finished it logs that there are no users yet and no password was changed.
-No line holds the password.
+No line holds `RESET_PASSWORD`, but the line for a name no user has quotes `RESET_PASSWORD_USER` as given, so a password set there by mistake reaches the log (`config.md`).
 
 `link_jellyfin_with_reading(store, jellyfin, id, link, now)` links a user to a Jellyfin account and takes that account's reading of their watch state as part of the link.
 The reading is the truth: an entry on the user's list whose title it shows finished comes off as finished at the link, and starts leaving when nobody else lists it.
@@ -59,10 +59,11 @@ It works in this order:
    A user removed meanwhile is `UserError::NotFound`, one whose record changed meanwhile is `UserError::ChangedMeanwhile`, and the checks of step 1 are made again; each writes nothing.
 4. `jellyfin_sync::updates_for` turns the items into updates against the user's stored state of the titles they cover (`jellyfin_sync::stored_state_of`, which the sync uses too).
    The history keeps its real dates, except that a time at or after `now` is lowered to `now - 1`.
-   A play with no date for an item whose state the store does not hold is stored with no time at all, so it counts as watched for an entry with no `counts_from`, never counts against a `counts_from`, and never counts as newly started.
+   A play with no date is stored with no time at all, unless the store already holds the item with the same played mark and position, which keeps its stored time.
+   A play with no time counts as watched for an entry with no `counts_from`, never counts against a `counts_from`, and never counts as newly started.
 5. Every entry of the user that has no `counts_from` and is not kept forever is judged against the state the user will have once the updates are applied (`finished_by_history`).
    A movie is finished when `watchlist::movie_finished` holds with no time, whenever the play was made, and a show when `watchlist::show_probably_finished` holds with the show's title record in the store; TMDB is not asked.
-   A show the estimate cannot judge is left as it is, and the episode monitor's exact rule decides it within the hour.
+   A show the estimate cannot judge is left as it is, and the episode monitor's exact rule decides it at its next run.
    For a title the reading does not cover, the stored state is read with `Store::try_get_watch`, and when it cannot be read the link returns `UserError::Store` and writes nothing.
    Each finished entry leaves through a `ListChange::RemoveFinished` naming the entry as it was read.
    An entry with a `counts_from` is left to the normal rules, which count only the plays since then: it was made on purpose for a title already finished, kept at setup or added again in the UI to watch again.

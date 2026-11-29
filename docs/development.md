@@ -50,14 +50,17 @@ cargo test --test jellyfin_live_test -- --ignored --show-output
 
 # Acquisition is driven by the watchlists in the database (the temporary --acquire CLI was removed
 # in SP2): the reconcile job fetches listed movies and the episode monitor the episodes of listed
-# shows. With no lists they fetch and remove nothing, but the account mirror, dedup, the selection
-# repoint and the upgrade engine (unless UPGRADE_INTERVAL_SECS=0) still act on what is already in
-# the account, and observe still replaces
-# a torrent Real-Debrid reports dead when its record names a movie or an episode (a dead
-# account-mirror show torrent, whose record names no episode, is deleted with no replacement).
-# A database whose first-start setup is not finished fetches and removes nothing at all, and the
-# upgrade pass, dedup removals and observe's dead-torrent reap wait too. Open http://localhost:8080/ui
-# to run setup on a scratch DB_PATH, and sign in there afterwards.
+# shows. A title on no list is removed once its leaving time is REMOVAL_DELAY_SECS old, and one on
+# no list with no leaving time goes on the designated user's list. The account mirror, dedup, the
+# selection repoint and the upgrade engine (unless UPGRADE_INTERVAL_SECS=0) act on what is already
+# in the account, and observe replaces a torrent Real-Debrid reports dead when its record names a
+# movie or an episode (a dead account-mirror show torrent, whose record names no episode, is
+# deleted with no replacement).
+# Until first-start setup is finished nothing is fetched, and the list rules, the upgrade pass,
+# dedup removals, the same-hash duplicate deletion and observe's dead-torrent reap wait. Only
+# observe's settling of an acquisition in flight (a rejected one is deleted, not replaced) and the
+# staging sweep still delete. Open http://localhost:8080/ui to run setup on a scratch DB_PATH, and
+# sign in there afterwards.
 
 # Docker (single platform, local)
 docker build -t debridmoviemapper .
@@ -156,7 +159,7 @@ Do not commit if any test fails.
   `execute_remove` deletes only what its own listing shows and forgets the record either way, so a later listing without the copy proves nothing on its own.
   The test therefore asserts that the removing run's deletes are exactly the copy's listed ids.
   It then waits up to 30 s for the listing to drop the copy (`common::poll_until_gone`), checks that the store no longer owns it, and asserts that the wrapper refused and adopted nothing.
-  The reconcile job removes no title while a listed copy of it has no persisted identification, since that copy might hold several films, and only a scan tick writes one.
+  The reconcile job removes no title while a copy of it in the provider listing has no persisted identification, since that copy might hold several films, and only a scan tick writes one.
   So the test writes, with `Store::put_matches`, the identification a tick would write for its own copy and for no other torrent.
   The tick's side of that hand-off has its own unit test, `a_scan_tick_identifies_an_engine_copy_so_its_leaving_title_is_removed` in `src/tasks.rs`.
   The cleanup deletes by id the recorded torrents of the store's Sintel records, then sweeps the hashes of those records and the hash the first run fetched, since the removing run drops that copy's record.

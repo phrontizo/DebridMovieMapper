@@ -3,7 +3,7 @@
 First-start setup: the draft the setup pages keep, the suggestion for each title already in the library, the watch reading the suggestions come from, and the confirmation that finishes setup.
 The pages are in `ui/pages/setup.rs` (see `ui.md`).
 
-Until setup is finished the service removes nothing and fetches nothing (`tasks.md`), and only `confirm` sets `setup_finished_at`.
+Until setup is finished the service fetches nothing, and removes nothing but what `observe` and the staging sweep finish of work already begun (`tasks.md`), and only `confirm` sets `setup_finished_at`.
 By default every title in the library goes on a list.
 A title starts leaving only when the admin set its row to no list.
 
@@ -44,7 +44,7 @@ They finished it when `watchlist::movie_finished(watch, None)` holds for a movie
 The labels, the suggestions and "let the finished titles leave" use that estimate as it is.
 An entry gets `counts_from = now` from `watchlist::new_entry` when its user finished the title by that test, and also for a show whose title record is missing or has no status or no episode count (none or zero) when the user has watched at least one of its regular episodes.
 The episode monitor judges such a show from fresh data on its first run, and an entry with no `counts_from` would then be taken off at once for plays made before setup.
-That rule is `watchlist::counts_as_finished`, which a Jellyfin link made after setup shares (`users.md`).
+That rule is `watchlist::counts_as_finished`, which a UI add and a direct add share; a Jellyfin link made after setup sets no `counts_from` and judges by `users::finished_by_history` instead, taking finished entries off (`users.md`).
 Such a show still reads as partway through, so it stays on its watcher's list.
 
 ## The watch reading

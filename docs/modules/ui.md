@@ -56,7 +56,8 @@ A session is the `dmm_session` cookie, set as `HttpOnly; SameSite=Strict; Path=/
 Its value is the 64-hex-character token that keys a `sessions` row, and the token appears nowhere else: not in a log line, a redirect or a page.
 A cookie value that is not 64 hex characters is not looked up.
 A row that has expired, whose user no longer exists, or whose `credentials_version` is not the user's, counts as no session, and the row is removed.
-Sign-in stores the version of the user record it checked the password against, and every change of how a user signs in raises the user's version (`users.md`), so a session opened before the change, or stored after it by a sign-in that checked the old password, is no session.
+Sign-in stores the version of the user record it checked the password against, and a password set or cleared, or a Jellyfin link removed or moved to another account, raises the user's version (`users.md`), so a session opened before such a change, or stored after it by a sign-in that checked the old password, is no session.
+A first Jellyfin link and a refresh of the Jellyfin user name raise nothing.
 A row stored by an earlier build has no version and reads as 0, which is every user's version until their credentials first change.
 The session's user is read with `Store::try_get_user`; when that read fails, the request answers 500 with the same plain page and the row is kept, so a fault in reading the users signs nobody out.
 `POST /ui/signout` removes the row the cookie names, clears the cookie with `Max-Age=0`, and redirects to `/ui/signin`; it does the same with no session.
@@ -311,7 +312,7 @@ The add fetches the title's details with `titles::ensure_title` first.
 When that returns nothing, it answers 404 with "That title could not be found, or its details could not be read. Try again." and adds nothing, since `ensure_title` cannot tell a title TMDB does not know from a TMDB outage.
 It then holds `users::user_changes_guard` while it reads the user's watch state and writes the entry.
 The watch state is read with `Store::try_get_watch`; when it cannot be read, the add answers 503 with "The library could not be read. Try again.", logs the failure at warn, and adds nothing.
-No TMDB request is made under the lock, and the add cannot fall between a Jellyfin link's reading and the `counts_from` changes the link makes from it.
+No TMDB request is made under the lock, and the add cannot fall between a Jellyfin link's judging of the user's entries and its write (`users::link_jellyfin_with_reading` holds the same lock for both): an entry added before the link is judged against the history with the user's others, and an add after it reads the watch state the link wrote.
 The entry counts watching from the moment of the add when `watchlist::counts_as_finished` judges the title finished from the record `ensure_title` returned.
 That is a played movie, a show the record judges done, or a show the user has watched a regular episode of whose record has no status or no episode count.
 The next list maintenance therefore leaves a title the user has finished and adds again to watch it again.
@@ -320,7 +321,7 @@ A new entry clears the title's fetch misses (`Store::clear_fetch_misses_for`) an
 
 "Stop keeping" sends `SetKeep` and nothing else, and is never refused for a finished title.
 The entry is then under the normal rules again.
-For a title its user has already finished, the next list maintenance takes the entry off as finished, and the title starts leaving if nobody else lists it.
+For a title its user has already finished, the entry comes off as finished, a movie's at the next list maintenance and a show's at the next episode check, and the title starts leaving if nobody else lists it.
 Beforehand the page marks such an entry with "Finished. It stays because it is kept forever."; afterwards it shows the title among those that left, with "Put back".
 "Remove" asks for no confirmation: the title then shows as leaving with its date, and "Put back" undoes it until the removal delay is over.
 

@@ -33,9 +33,10 @@ The page for a title says "Added in the UI" for every `Ui` entry, because an adm
    Going back on any list cancels the removal.
 6. A torrent the service cannot identify has no title to list.
    It is left alone and shown as "Unmatched".
-7. A title with a copy that holds several films (`tasks::is_multi_feature_collection`) is never removed by rule 5, its single-film copies included.
+7. A film with a copy that holds several films (`tasks::is_multi_feature_collection`) is never removed by rule 5, its single-film copies included.
    The mirror records such a torrent as one film's copy, so removing that film would delete the others with it.
-   A title is also kept while a copy of it in the provider listing has no persisted identification, since that copy might hold several films.
+   The rule holds for movie titles only: a show's season pack also holds several large video files, but they are its own episodes, so a show held as a pack leaves like any other show.
+   Any title, movie or show, is also kept while a copy of it in the provider listing has no persisted identification, since that copy might hold several films.
    The library shows a collection as "Collection" in place of "Leaving".
 
 Rule 5 starts only from a title's last entry leaving.
@@ -65,15 +66,31 @@ A user who finishes a title in one sitting without it on their list gets no entr
 
 ### Re-watching
 
-An entry created for a title its user has already finished gets `counts_from` set to the moment it was added.
-Watch marks older than that time are ignored for the entry, both for "finished" and for which episodes to fetch.
-The entry therefore stays until the user watches the title again or removes it.
-This holds for every way an entry is created, and `watchlist::counts_as_finished` decides it.
-It also covers a show whose title record cannot say whether it is finished (no status, or no episode count) when the user has watched one of its regular episodes.
+Which plays an entry counts depends on how it was made, and differs between films and shows.
+
+An entry made at setup (origin `Setup` or `Trakt`), by an add in the UI ("Put back" included) or by a direct add gets `counts_from` set to the moment it was made when `watchlist::counts_as_finished` judges its user to have finished the title already.
+That is a played film, a show `show_probably_finished` judges done from its title record, or a show whose record cannot say (none, no status, or no episode count) of which the user has watched a regular episode.
+An entry made by started watching (`StartedWatching`) never gets a `counts_from`.
+A Jellyfin link sets none either: it takes off the entries the history shows finished (see "Users and sign-in").
+
+For a show, watch marks older than `counts_from` are ignored, both for "finished" and for which episodes to fetch, and an entry with no `counts_from` counts every mark.
+For a film, a started-watching entry counts every play, so a film its user goes on to finish comes off.
+Any other film entry counts only a play at or after the later of its `added_at` and its `counts_from` (`watchlist::movie_entry_finished`), so a play made before the entry stays uncounted even when a reading stores it after the entry was made.
+An entry made for a title its user had already finished therefore stays until they watch it again or remove it.
+
+A started-watching entry for a show counts the marks made before it, and that decides a re-watch.
+Starting an episode of a show the user has finished puts the show back on their list.
+When that episode has been played to the end every episode is watched again, so the episode monitor takes the show off and it starts leaving.
+To re-watch the whole show, the user marks it unwatched in Jellyfin first, or while the first episode is playing.
+A report of an item as unplayed with no resume position removes it from the stored state (`watch_state::TitleWatch::apply`, fed by `jellyfin_sync::updates_for`), so the show then stays on the list until every episode has been watched again.
+Marking a show unwatched does not by itself put it back on a list, because a cleared mark is no new activity for `watchlist::started_watching`.
+If the show has already come off, starting an episode or "Put back" before its leaving date puts it back.
+The service learns of the change from Jellyfin at once through the Webhook plugin, and otherwise at the next full read.
+`tasks::monitor_episodes_tests::rewatching_a_finished_show_after_marking_it_unwatched_keeps_it_until_watched_again` runs this sequence end to end.
 
 A kept title is a separate case.
-"Stop keeping" on a title its user has finished lets the entry come off at the next list maintenance.
-The page for the entry says "Finished. It stays because it is kept forever." beforehand.
+"Stop keeping" on a title its user has finished lets the entry come off as finished: a movie at the next list maintenance and a show at the next episode check.
+The page for the entry says "Finished. It stays because it is kept forever." beforehand, judged by the same rule as the entry.
 
 ### Which episodes are fetched
 
@@ -96,7 +113,8 @@ Two limits keep the number of searches down (`fetch_pacing.rs`).
 - A search that finds no acceptable release (`NoAcceptableRelease`) is not repeated for a day, and after a second miss it is repeated weekly.
   The record is kept per movie and per episode and survives a restart.
   A search that could not run, and a busy provider, change nothing and are retried on the next run.
-  A new entry for a title clears its misses.
+  An add in the UI, "Put back" included, clears the title's misses, and so does a completed removal (`Store::clear_leaving_where_unowned`).
+  An entry made by started watching, a direct add or setup leaves them.
 
 The budget counts searches started.
 A title whose request cannot be built (no IMDB id anywhere, or a TMDB failure) still spends one unit per run.
@@ -114,8 +132,11 @@ It is idle-gated (`ReadActivity::all_idle`), so a removal never interrupts a str
 A suspect provider listing plans no removal.
 The list rules read the lists through `Store::list_snapshot`, which fails on any table or row it cannot read, so an unreadable list never makes a title look unlisted.
 When that read or a write of the rules fails, the reconcile job logs it and ends the run before it removes anything, and a failed clearing of leaving times does the same (`docs/modules/scheduler.md`, `docs/modules/tasks.md`).
-Once a hash's delete has succeeded it is recorded in `removed_hashes` before its record is forgotten, so the account mirror does not adopt the copy again from a listing fetched before the delete.
-A copy the user adds back afterwards goes on the designated user's list and is not removed again.
+A read of the owned records that fails also ends the run, with a warn, as it does the episode monitor's and the list rules' (`tasks::try_group_owned_by_tmdb`).
+Just before a title's deletes the run reads the lists again (`tasks::still_due_for_removal`), and skips a title put back on a list since it planned, or one whose lists cannot be read.
+Once a hash's delete has succeeded, one write records it in `removed_hashes` and forgets its owned record (`Store::mark_removed_and_forget`); when that write fails, both stay and the title is tried again.
+The account mirror refuses a removed hash in a listing fetched before the removal or up to 10 minutes after it (`listing_at <= removed_at + MIRROR_REMOVAL_LAG_SECS`), since the provider's listing can lag a delete.
+A copy the user adds back is therefore adopted at most that much later, goes on the designated user's list and is not removed again.
 
 A copy with `Manual` provenance (legacy records only) is removed with its title like any other copy.
 Setup suggests "keep forever" for a title that holds one.
@@ -125,9 +146,10 @@ Dedup never removes a `Manual` copy, and the upgrade engine still skips its titl
 
 A torrent added to the debrid account outside the UI appears through the account mirror.
 When that brings a title into the library that was not there before, and the title is on no list and has no leaving time, it goes on the designated user's list with origin `DirectAdd` (`watchlist::assign_direct_adds`).
-The designated user is the user named by the `ui_settings` key `DIRECT_ADD_USER`, or the admin created first when the key is absent or names a user who no longer exists.
+The designated user is the user named by the `ui_settings` key `direct_add_user` (the constant `watchlist::DIRECT_ADD_USER`), or the admin created first when the key is absent or names a user who no longer exists.
 An admin changes it on the users page.
 A direct add of another copy of a title already in the library changes no list.
+A direct add whose user's watch state cannot be read skips that title with a warn, and the safety net in `maintain_lists` adds it on a later run.
 
 ## Watch state
 
@@ -139,11 +161,14 @@ The store has no source-specific fields.
 The store is the service's own record.
 Jellyfin stops reporting an item when its title leaves the library, and the service keeps what it knew.
 Only a report about an item Jellyfin still holds changes the stored state, and that includes a user marking it unplayed.
-Without Jellyfin no watch state exists, lists change only in the UI, and nothing comes off a list by itself.
+A reading that repeats what is stored writes nothing (`Store::merge_watch`).
+Without Jellyfin the service learns of no new plays.
+The only watch state is then what setup imported from a Trakt setup, so nothing goes on a list by being watched, and only that imported history can finish a title.
+Lists still change through the UI, a direct add and the safety net.
 
 ### Reading Jellyfin
 
-Watch state is read only when `JELLYFIN_URL` and `JELLYFIN_API_KEY` are set, and only for users linked to a Jellyfin account (`jellyfin_sync.rs`).
+Watch state is read only when `JELLYFIN_URL`, `JELLYFIN_API_KEY` and `JELLYFIN_RCLONE_MOUNT_PATH` are all set, since the client is built only then, and only for users linked to a Jellyfin account (`jellyfin_sync.rs`).
 
 - A full read of each linked user's played and in-progress movies and episodes runs at start-up and every `JELLYFIN_SYNC_INTERVAL_SECS` (default 300).
 - Jellyfin's Webhook plugin is optional.
@@ -165,19 +190,27 @@ Watch marks on such an item are recorded, but they put a title on a list only if
 Every user is a service user with a name and a role, admin or user.
 A local password and a link to a Jellyfin account are optional attachments, and a user can have both (`users.rs`, `auth.rs`).
 
-- Sign-in is one form with a name and a password.
-  The service checks the local password if one is set, and otherwise checks the password against Jellyfin for a linked user.
-  Failed sign-ins are limited per user, whichever of their names is typed.
+- Sign-in is one form with a name and a password (`auth::sign_in`).
+  A local password that matches signs the user in; otherwise a linked user's password is checked against Jellyfin, also when the user has a local password.
+  Failed sign-ins are counted per user, whichever of their names is typed, and five within 15 minutes lock that user out for a minute from the last one.
+  Anyone who can reach the page can cause that lock.
 - A user's name may not equal another user's Jellyfin user name.
 - One Jellyfin account links to at most one user.
-- Linking a user reads that account's history as part of the link.
-  The link is refused when Jellyfin cannot be read.
-  Nothing that reading brings takes a title off the user's list, and the page says how many titles on their list the user has already finished.
+- Linking a user reads that account's history as part of the link (`users::link_jellyfin_with_reading`).
+  The link is refused when Jellyfin cannot be read, and Jellyfin is read before the lock on user changes is taken.
+  The history counts as the truth: each entry of the user with no `counts_from` that is not kept forever, whose title the history shows finished, comes off at the link as finished, and its title starts leaving when nobody else lists it.
+  A movie counts as finished when it was played, whenever that was, and a show when `show_probably_finished` judges it done from its stored title record; a show it cannot judge is left to the episode monitor.
+  An entry with a `counts_from` was made on purpose for a title already finished, such as one kept at setup or added again in the UI, and is left to the normal rules, which count only the plays since then.
+  The users page then says how many entries came off and how many of their titles are in the library and now on no list, with the date their removal delay ends; a collection or a title with an unidentified copy is counted there although the reconcile job keeps it.
+  Choosing the account a user already has only stores Jellyfin's current user name for it, with no reading.
 - At least one admin must have a local password, so a Jellyfin outage cannot lock everyone out.
-  The last such admin cannot be removed or demoted.
+  The last such admin cannot be removed or demoted, nor have their password cleared.
+- `RESET_PASSWORD_USER` and `RESET_PASSWORD` set an admin's password at every start while both are set, and end that admin's sessions each time (`users::reset_password_from_settings`).
 - Removing a user removes their entries.
-  Titles then on no list start leaving, and the page that confirms the removal says how many.
+  Titles then on no list start leaving, and the page that confirms the removal says how many of them the library holds and how many more are not in the library yet and will no longer be fetched.
 - Changing or clearing a password ends that user's other sessions, and so does removing a Jellyfin link or moving it to another account.
+  Each session carries the user's credentials version from the record its sign-in checked, so a session a sign-in opened while the change was being made ends too.
+  The user who makes the change to their own credentials stays signed in.
 - Passwords are stored as Argon2id hashes.
   A session is a random token in an `HttpOnly`, `SameSite=Strict` cookie, held server-side with an expiry of 30 days.
 
@@ -186,26 +219,30 @@ A local password and a link to a Jellyfin account are optional attachments, and 
 | Browse the library, open a title, search | yes | yes |
 | Add to, remove from and keep forever on their own list | yes | yes |
 | Put back a leaving title, which adds it to their own list | yes | yes |
-| See who lists a title | yes | yes |
+| See who lists a title and how far each of them has got | yes | yes |
 | Change another user's list, from that title's page | no | yes |
 | Users page, linking, the designated user, the webhook URL | no | yes |
 | First-start setup | n/a | yes |
 
 Every UI route carries three guards: the `Host` allowlist (`UI_ALLOWED_HOSTS` adds names to it), the same-origin check on POST, and the refusal to be framed.
 Passwords travel over plain HTTP on the local network, as the Jellyfin API key and the WebDAV traffic do.
-A TLS proxy in front is the way to reach the service from outside.
+A TLS proxy in front is the way to reach the service from outside, and it forwards only `/ui/`: the WebDAV tree at `/` shares the port and has no credentials.
 
 ## First-start setup
 
 The database records whether setup is finished (`Store::setup_finished_at`).
-Until it is, every UI route leads to setup, and anyone who can reach the page can run it.
+Until it is, every UI route but the static files and the Jellyfin webhook (which answers 404 until then) leads to setup, and anyone who can reach the page can run it.
+When the service cannot read whether setup is finished, every UI route but the static files answers 500 ("Library unavailable") rather than leading to setup.
 Only `setup::confirm` finishes it.
 
 Until setup is finished the service removes nothing from the library and starts no new fetch.
 The gate covers the watchlist removals, the upgrade pass, dedup removals, the same-hash duplicate deletion, the dead-torrent reap in `observe` and every new acquisition.
 Two things still delete, because they only finish work the engine had already begun: `observe` settles acquisitions that were in flight (a copy it rejects is not replaced), and the staging sweep deletes torrents the engine added and never recorded.
 The scan, identification, the account mirror, the selection pass, the VFS, WebDAV and repair on read run as normal.
-A v1 install that is upgraded and left alone therefore keeps behaving as it did.
+While setup waits, the scan loop warns at start-up and once a day that it is not finished.
+A 1.x install that is upgraded and left alone holds nothing in flight, so it loses nothing, though some of what it serves changes.
+`EPISODE_FILE_NAMES` did not exist in 1.x and defaults to `canonical`, so the first scan renames every episode file and the media server sees new files (`Store::served_episode_names`, `tasks::prepopulate_vfs`); `EPISODE_FILE_NAMES=original` set before the upgrade keeps the old names.
+1.x also deleted a second entry for the same torrent at once, and this version keeps it until setup is finished.
 `docs/architecture.md` lists the jobs the gate stops.
 
 The steps are:
@@ -257,9 +294,9 @@ After a confirmation, setup removes the stored Trakt accounts and lists.
 | `list_left` | a `LeftRecord` for each entry that left, keyed the same way |
 | `leaving` | the time a title's last entry left, while nobody lists it |
 | `watch_state` | a `TitleWatch` per user and title, keyed the same way |
-| `titles` | the cached `TitleRecord` of a title, from TMDB |
+| `titles` | the cached `TitleRecord` of a title, from TMDB, with an IMDB id setup imported kept when TMDB has none |
 | `fetch_misses` | a `FetchMiss` per movie or episode slot |
 | `removed_hashes` | the time the reconcile job removed each hash, for a day |
 
-A title has a `leaving` row exactly while no user lists it.
+A title has a `leaving` row only while no user lists it; a title nobody lists that never had an entry, such as one in the library before setup, has none, and is never removed.
 The `users`, `watchlist`, `list_left`, `leaving` and `watch_state` tables exist nowhere else.

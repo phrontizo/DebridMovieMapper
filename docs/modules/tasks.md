@@ -4,7 +4,7 @@
 Two kinds of hash are never mirrored: one the engine has blacklisted for ANY title (hash-wide, `all_blacklisted_hashes`) and one with an open staging intent (an upgrade candidate or an acquisition being added, or cut off mid-add).
 Nor is a torrent whose cached info lists no emittable video file (a lapsed TorBox entry, one listed with `files: null`, or an archive-only torrent): its record would count its title as owned and available though nothing can be played.
 Unowned, its title is acquired as missing, while `acquire` and the upgrade engine still never add a hash already in the account.
-Nor is a hash the reconcile job removed after, or less than `MIRROR_REMOVAL_LAG_SECS` before, `listing_at`, the time `scan_tick` took just before it asked the provider for the listing (`Store::removed_hashes`): that listing may predate the delete, or lag it as TorBox's does, and still show the deleted torrent.
+Nor is a hash the reconcile job removed after, or at most `MIRROR_REMOVAL_LAG_SECS` before, `listing_at` (refused while `listing_at <= removed_at + MIRROR_REMOVAL_LAG_SECS`), the time `scan_tick` took just before it asked the provider for the listing (`Store::removed_hashes`): that listing may predate the delete, or lag it as TorBox's does, and still show the deleted torrent.
 `MIRROR_REMOVAL_LAG_SECS` is the upgrade engine's `STAGING_LISTING_LAG_SECS` (10 min).
 A later tick, whose listing was fetched after that window, adopts the hash if the torrent is really there, so a user who adds the same torrent back is adopted at most 10 minutes later.
 An earlier build's record of such a torrent (`Verified`, empty provenance, no quality, no `provides`) is dropped in the same pass, and the torrent is adopted once its files are back.
@@ -36,7 +36,7 @@ The per-tick body is `scan_tick` (state in `ScanState`), which the tests drive d
 The hashes `observe` deleted this tick (it returns them) are dropped from the listing before the VFS, mirror, dedup, repoint and reaper see it, so a release rejected after it was shown leaves the VFS in the same tick.
 `record_mirror_owned` returns the titles its pass brought into the library: each title it wrote a new record for that had no owned record in the pass's snapshot, once however many new copies it has, in the order it first recorded them.
 The tick hands them to `watchlist::assign_direct_adds`, which puts each on the designated user's list unless it is listed or leaving, and logs a failure at warn.
-Until first-start setup is finished (`Store::setup_finished_at` is `None`, read once per tick), the tick fetches nothing and removes nothing from the library.
+Until first-start setup is finished (`Store::setup_finished_at` is `None`, read once per tick), the tick fetches nothing, and removes nothing from the library except what `observe` and the staging sweep finish of work already begun (below).
 On its first tick and on every daily prune tick it says so at warn: "First-start setup is not finished: nothing is fetched, upgraded or removed until an admin finishes it at /ui."
 Right before `observe` it calls `AcquisitionEngine::set_fetching_enabled` with whether setup is finished, so `observe` reaps no dead torrent and fetches no replacement for a copy it rejects, though it still settles `Pending` copies.
 It also skips the same-hash duplicate deletion, and passes `dedup_owned` its removal switch off whatever `DEDUP_REMOVE_DUPLICATES` says, so dedup only logs its plan.
