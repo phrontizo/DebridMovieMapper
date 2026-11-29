@@ -55,12 +55,13 @@ pub enum AppError {
 /// so it can carry no token, key, address or account detail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ConnectionFailure {
-    /// The service answered and turned the request down: a status from 400 to 499 other than 429
-    /// (a token, key or address it does not accept), or a value no request can be built from.
+    /// The service answered and turned the request down: a status from 400 to 499 other than 408
+    /// and 429 (a token, key or address it does not accept), or a blank value or one no request
+    /// can be built from.
     #[error("the service refused the token, key or address")]
     Refused,
     /// No answer came within the test's time, the request could not be sent, or the service
-    /// answered with trouble of its own: a 429, a 5xx, or an answer that could not be read.
+    /// answered with trouble of its own: a 408, a 429, a 5xx, or an answer that could not be read.
     #[error("the service could not be reached")]
     Unreachable,
 }
@@ -68,12 +69,10 @@ pub enum ConnectionFailure {
 impl ConnectionFailure {
     /// The failure an answer of `status` stands for, `None` being no answer at all.
     pub fn of_status(status: Option<reqwest::StatusCode>) -> Self {
+        use reqwest::StatusCode;
         match status {
-            Some(status)
-                if status.is_client_error() && status != reqwest::StatusCode::TOO_MANY_REQUESTS =>
-            {
-                Self::Refused
-            }
+            Some(StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS) => Self::Unreachable,
+            Some(status) if status.is_client_error() => Self::Refused,
             _ => Self::Unreachable,
         }
     }
@@ -143,7 +142,8 @@ mod tests {
                 "{status}"
             );
         }
-        for unreachable in [429, 500, 502, 503, 504] {
+        // A 408 says the request took too long, which says nothing against the value sent.
+        for unreachable in [408, 429, 500, 502, 503, 504] {
             let status = StatusCode::from_u16(unreachable).unwrap();
             assert_eq!(
                 ConnectionFailure::of_status(Some(status)),

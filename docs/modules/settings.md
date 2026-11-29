@@ -62,16 +62,22 @@ Two pure functions say whether a new connection is the one the record holds or a
 No page calls them yet.
 
 `debrid_change(stored, old, new_provider, new_account, library)` is rule 14, and answers `DebridChange::Same` or `DebridChange::Move`.
+`new_provider` is a `ProviderKind`, so the record's spelling (`"realdebrid"`) and a client's name (`"real-debrid"`) cannot be confused.
 While `library` is `LibraryIn::Empty` it is `Same`, since there is nothing to move.
-Otherwise a provider other than `old`'s, or a record with no provider, is a `Move`, because the other provider is always another account.
-With the same provider, a stored account id decides: the same id is `Same`, another is a `Move` (`a_token_for_another_account_or_provider_is_a_move_while_the_library_holds_a_copy`).
-With none stored, the new token's listing decides: `HeldByNewAccount` is `Same` and `NotHeldByNewAccount` a `Move` (`with_no_stored_account_the_new_accounts_listing_decides`).
+Otherwise, when `old` names the other provider, it is a `Move`, because the other provider is always another account.
+When `old` names the new provider or none, a stored account id decides: the same id is `Same`, another is a `Move` (`a_token_for_another_account_or_provider_is_a_move_while_the_library_holds_a_copy`).
+A record names no provider when the database's first start under this version found no token, and its admin may then type the token of the account the library is already in; a provider name this build does not know reads as none, as `to_config` reads it.
+With no account stored, the new token's listing decides: `HeldByNewAccount` is `Same` and `NotHeldByNewAccount` a `Move` (`with_no_stored_account_the_new_accounts_listing_decides`).
 `connections::library_in` works `library` out.
 Whatever it answers, the caller records `new_account` as the identity once the change is saved.
 
-`jellyfin_change(stored, new_server, an_admin_has_no_password)` is rules 16 and 17, and answers `JellyfinChange::Same`, `JellyfinChange::Move` or the refusal.
-A new address or key for the stored server is `Same`, the ids compared as `jellyfin_client::same_id` compares them, without regard to case or dashes.
-With no server stored, any server is `Same`, and the caller records its id.
-Another server is a `Move`, and clearing Jellyfin (`new_server` `None`) is `Same`, since there is no server to move to (`another_jellyfin_server_is_a_move_and_the_same_one_is_not`).
-While an admin has no local password, clearing and a move are refused with `JELLYFIN_CHANGE_REFUSED`, the sentence the page shows, because that admin signs in through Jellyfin and might not be linked again on another server.
-A new address or key for the same server is still allowed then, since that admin still signs in through it (`clearing_or_moving_jellyfin_is_refused_while_an_admin_has_no_password`).
+`jellyfin_change(stored, old, new_server, an_admin_has_no_password)` is rules 16 and 17, and answers `JellyfinChange::Same`, `JellyfinChange::Move` or the refusal.
+A new address or key for the stored server is `Same`, the ids compared as `jellyfin_client::same_id` compares them, without regard to case or dashes, and another server is a `Move`.
+With no server stored, a first connection (`old` holds none, as `to_config` reads it) is `Same`, since there is nothing to move from.
+A server that replaces a connection whose server was never recorded is a `Move`.
+That connection has not answered since this version first started, so it is most likely a dead server being replaced, and calling the replacement the same server would keep links to accounts of the old server and let the new one's unplayed reports clear the stored marks.
+A caller should first try to read and record the present server's id through the client it holds, so that this answer is given only when that server does not answer.
+Clearing Jellyfin (`new_server` `None`) is `Same`, since there is no server to move to (`another_jellyfin_server_is_a_move_and_the_same_one_is_not`).
+While an admin has no local password, clearing and every `Move` are refused with `JELLYFIN_CHANGE_REFUSED`, the sentence the page shows, because that admin signs in through Jellyfin and might not be linked again on another server.
+A new address or key for the stored server, and a first connection, are still allowed then (`clearing_or_moving_jellyfin_is_refused_while_an_admin_has_no_password`).
+Whatever it answers, the caller records the new server's id once the change is saved.

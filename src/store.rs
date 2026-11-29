@@ -2144,6 +2144,34 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
+    /// The hash of every owned record that decodes, and how many rows of `owned_hashes` do not,
+    /// read in one transaction, for `connections::library_in`, which counts a row that does not
+    /// decode as a copy the new account does not hold. A read that fails fails the call. A row that
+    /// does not decode is logged by its key, as `try_all_owned` logs it.
+    pub async fn try_owned_hashes(&self) -> Result<(Vec<String>, usize), AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let txn = db.begin_read().map_err(db_err)?;
+            let table = txn.open_table(OWNED_TABLE).map_err(db_err)?;
+            let (mut hashes, mut unreadable) = (Vec::new(), 0);
+            for row in table.iter().map_err(db_err)? {
+                let (k, v) = row.map_err(db_err)?;
+                if serde_json::from_slice::<OwnedRecord>(v.value()).is_ok() {
+                    hashes.push(k.value().to_string());
+                } else {
+                    error!(
+                        "owned_hashes row {} does not decode (counted as not held)",
+                        k.value()
+                    );
+                    unreadable += 1;
+                }
+            }
+            Ok((hashes, unreadable))
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
     // ── authoritative_ids accessors ───────────────────────────────────────────
 
     pub async fn put_authoritative(
@@ -3588,6 +3616,17 @@ impl Store {
         })
         .await;
         Self::flatten_join_app(result)
+    }
+
+    /// Test helper: write `bytes` as the `owned_hashes` row of `key`, as they are.
+    #[cfg(test)]
+    pub(crate) fn put_raw_owned_row(&self, key: &str, bytes: &[u8]) {
+        let txn = self.db.begin_write().unwrap();
+        txn.open_table(OWNED_TABLE)
+            .unwrap()
+            .insert(key, bytes)
+            .unwrap();
+        txn.commit().unwrap();
     }
 
     /// Test helper: write `bytes` as the `ui_settings` row of `key`, as they are.

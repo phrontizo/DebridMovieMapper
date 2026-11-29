@@ -39,7 +39,9 @@ Each needs only its own connection, so a service still waiting for a TMDB key re
 `AppState::record_identity` then writes what was read, only into a field that is unset, and only while the holder still holds the client the id came from (`app_state.md`).
 A record that holds both ids, or a database with no record, makes no request (`a_tick_with_both_identities_stored_makes_no_account_or_server_request`).
 A read that fails leaves the id unset for the next tick, and is logged at debug, since it repeats every tick while a provider or a server is down (`a_provider_that_is_down_leaves_them_unset_and_tries_again_next_tick`).
-No log line holds an id (`the_first_tick_with_a_working_connection_records_the_account_and_the_server_when_the_record_has_none`, `a_tick_whose_clients_are_replaced_between_the_read_and_the_write_records_nothing`, `a_stored_identity_is_not_overwritten_when_the_account_id_read_returns_a_different_value`).
+No log line holds an id (`the_first_tick_with_a_working_connection_records_the_account_and_the_server_when_the_record_has_none`).
+An id read from a client a save replaced meanwhile is not recorded, and a stored id is never written over (`a_tick_whose_clients_are_replaced_between_the_read_and_the_write_records_nothing`, `a_stored_identity_is_not_overwritten_when_the_account_id_read_returns_a_different_value`).
+Shutdown ends the reads at once, recording nothing, and the tick ends `Shutdown` (`shutdown_ends_the_identity_step_at_once`).
 The tick then asks `Connections::ready_to_run`, and while no provider or no TMDB key is set it does nothing more and ends `Skipped`: no listing, no daily maintenance, and the repair replacements and the VFS stay as they were (`a_scan_tick_with_no_provider_does_nothing_and_logs_once`, `connections.md`).
 When the VFS update finds files changed, it tells the Jellyfin client the holder has at that moment (`AppState::jellyfin_client`), if any; the start-up pre-populate tells none.
 The pre-populate comes before any readiness check, so with no provider set the stored tree is still listed, and its files cannot be read until a provider is set (`connections.md`).

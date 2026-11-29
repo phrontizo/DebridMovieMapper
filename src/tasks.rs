@@ -395,7 +395,8 @@ async fn refresh_fileless_infos(
 
 /// How a [`scan_tick`] ended.
 enum TickEnd {
-    /// Shutdown was requested during identification (the progress so far was saved).
+    /// Shutdown was requested during the identity reads (nothing was recorded) or during
+    /// identification (the progress so far was saved).
     Shutdown,
     /// The service was not ready (no provider or no TMDB key: nothing ran), the listing failed
     /// (nothing after it ran), or it was a suspect wholesale-empty one (only `observe` ran).
@@ -449,14 +450,18 @@ const IDENTITY_READ_BOUND: Duration = Duration::from_secs(10);
 /// `AppState::record_identity` then writes it. A record that holds both ids, or a database with no
 /// record, makes no request. A read that fails leaves the id unset for the next tick to try, and is
 /// logged at debug, since it repeats every tick while a provider or server is down. No log line
-/// holds an id.
-async fn record_missing_identity(app: &AppState) {
+/// holds an id. Shutdown ends the reads at once, recording nothing: `false` then, so the tick ends
+/// too.
+async fn record_missing_identity(
+    app: &AppState,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
     let stored = match crate::settings::load(&app.store).await {
         Ok(Some(record)) => record.identity,
-        Ok(None) => return,
+        Ok(None) => return true,
         Err(e) => {
             debug!("scan: the settings record could not be read for its identity: {e}");
-            return;
+            return true;
         }
     };
     let provider = stored
@@ -470,7 +475,7 @@ async fn record_missing_identity(app: &AppState) {
         .then(|| app.connections.jellyfin.get())
         .flatten();
     if provider.is_none() && jellyfin.is_none() {
-        return;
+        return true;
     }
     let account = async {
         let client = provider?;
@@ -514,13 +519,20 @@ async fn record_missing_identity(app: &AppState) {
             }
         }
     };
-    let (account, server) = tokio::join!(account, server);
+    let (account, server) = tokio::select! {
+        read = async { tokio::join!(account, server) } => read,
+        _ = shutdown.changed() => {
+            info!("Scan task: shutdown while reading the identity of a connection");
+            return false;
+        }
+    };
     if account.is_none() && server.is_none() {
-        return;
+        return true;
     }
     if let Err(e) = app.record_identity(account, server).await {
         warn!("scan: the identity read could not be saved in the settings record: {e}");
     }
+    true
 }
 
 /// One scan tick: list the provider, resolve pending acquisitions (`observe`), and — on a trusted
@@ -530,7 +542,8 @@ async fn record_missing_identity(app: &AppState) {
 /// removes nothing from the library: the engine's fetching is off, and the same-hash duplicate
 /// deletion and dedup's removals are skipped. The staging sweep, and `observe`'s deletion of a
 /// `Pending` copy it rejects, still run. Each tick first records the identity of a connection the
-/// settings record lacks ([`record_missing_identity`]), which needs only that connection. Then,
+/// settings record lacks ([`record_missing_identity`]), which needs only that connection, and
+/// ends `Shutdown` if shutdown comes while it reads. Then,
 /// while no provider or no TMDB key is set, the tick does nothing more and is `Skipped`
 /// (`Connections::ready_to_run`, which logs the change once).
 async fn scan_tick(
@@ -538,7 +551,9 @@ async fn scan_tick(
     state: &mut ScanState,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
 ) -> TickEnd {
-    record_missing_identity(app).await;
+    if !record_missing_identity(app, shutdown).await {
+        return TickEnd::Shutdown;
+    }
     if !app.connections.ready_to_run() {
         return TickEnd::Skipped;
     }
@@ -14100,6 +14115,8 @@ mod scan_tick_tests {
         ),
         /// A save stores `account` as the record's account.
         StoreAccount(Store, &'static str),
+        /// The read says it has started, then never ends.
+        Hang(Arc<tokio::sync::Notify>),
     }
 
     /// A provider that answers as `inner`, except that its account read first lets `during`
@@ -14155,6 +14172,10 @@ mod scan_tick_tests {
                     record.identity.debrid_account = Some(account.to_string());
                     crate::settings::save(&store, &record).await.unwrap();
                 }
+                Some(During::Hang(started)) => {
+                    started.notify_one();
+                    std::future::pending::<()>().await;
+                }
                 None => {}
             }
             Ok(self.id.to_string())
@@ -14206,6 +14227,35 @@ mod scan_tick_tests {
             stored_identity(&store).await,
             identity(Some("acct-new"), Some("srv-new"))
         );
+    }
+
+    /// Shutdown ends the identity step at once, and the tick with it, though a read is still
+    /// waiting for its answer: the tick records nothing and ends `Shutdown`.
+    #[tokio::test]
+    async fn shutdown_ends_the_identity_step_at_once() {
+        let (tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let provider = Arc::new(DuringAccountRead {
+            inner: account_provider(None).0,
+            id: "acct-never",
+            during: Mutex::new(Some(During::Hang(started.clone()))),
+        });
+        let app = app(store.clone(), provider, None, false).await;
+        with_identity(&app, Identity::default(), None).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        let tick = scan_tick(&app, &mut state, &mut shutdown);
+        let stop = async {
+            started.notified().await;
+            tx.send(true).unwrap();
+        };
+        let (end, ()) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(tick, stop) })
+                .await
+                .expect("the tick ends at once on shutdown, not after the read's bound");
+        assert!(matches!(end, TickEnd::Shutdown));
+        assert_eq!(stored_identity(&store).await, Identity::default());
     }
 
     /// A stored account is never written over: here a save stores one while the tick reads a

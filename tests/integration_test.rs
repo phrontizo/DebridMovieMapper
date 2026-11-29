@@ -250,12 +250,11 @@ async fn refresh_fileless(
     }
 }
 
-/// Test 1: Torrent fetching and TMDB identification only. No VFS, no unrestrict.
-/// Uses the identification cache so repeat runs are fast.
 /// The account read (`DebridProvider::account_id`) names the same account twice in a row, for
 /// every provider whose token is set: the settings record keeps it to tell a token for another
 /// account from one for the same. It only reads the account, through `common::ReadOnlyProvider`.
-/// The id names a person's account, so the output is "ok" alone, and no message formats the id.
+/// The id names a person's account, so the output is "<provider>: ok" alone, and no message
+/// formats the id.
 #[tokio::test]
 #[ignore]
 async fn the_account_id_is_stable_across_two_reads() {
@@ -278,6 +277,8 @@ async fn the_account_id_is_stable_across_two_reads() {
     }
 }
 
+/// Test 1: Torrent fetching and TMDB identification only. No VFS, no unrestrict.
+/// Uses the identification cache so repeat runs are fast.
 #[tokio::test]
 #[ignore]
 async fn test_identification() {

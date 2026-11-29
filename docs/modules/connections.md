@@ -73,26 +73,29 @@ Each builds a client of its own for the values it is given, so it never waits on
 A test still running then fails as unreachable.
 
 - `test_debrid(kind, token)` reads the account the token belongs to (`DebridProvider::account_id`) and returns its id.
-- `test_tmdb(key)` makes one request that needs a valid key and changes nothing (`TmdbClient::check_key`, TMDB's `GET /authentication`).
-  A blank key is refused without a request.
+- `test_tmdb(key)` sends a request that needs a valid key and changes nothing (`TmdbClient::check_key`, TMDB's `GET /authentication`).
+  The TMDB client's retry loop can send it again after a 429 or a 5xx, up to ten times, inside the bound.
 - `test_jellyfin(url, key, mount)` reads the users (`GET /Users`), then the server's id (`JellyfinClient::server_id`, `GET /System/Info`), and returns the id.
   It sends GET requests only and never signs in.
 
+A blank token, key or address is refused by every test without a request (`a_blank_token_key_or_address_is_refused_without_a_request`).
 A failed test is a `ConnectionFailure` (`error.md`), whose type tells the page which of two things to say without quoting an error.
-`Refused` is an answer from 400 to 499 other than 429, which turns the token, key or address down, or a value no request can be built from.
-`Unreachable` is everything else: no answer within the bound, a request that could not be sent, a 429, a 5xx, or an answer that could not be read.
+`Refused` is an answer from 400 to 499 other than 408 and 429, which turns the token, key or address down, or a value that is blank or that no request can be built from.
+`Unreachable` is everything else: no answer within the bound, a request that could not be sent, a 408, a 429, a 5xx, or an answer that could not be read.
 It holds nothing the service answered, so it carries no token, key, address or account detail.
 The id a test returns is the record's identity for the caller to keep, and it is never logged or shown (`settings.md`).
 `test_debrid_at`, `test_tmdb_at` and `library_in_at` are the forms the tests point at a loopback server; `test_jellyfin` already takes its base address.
 The tests check the refusals and the unreachable cases of each, and that a provider or a Jellyfin server that takes the connection and never answers ends the test within the bound (`test_debrid_gives_the_account_and_tells_a_refused_token_from_an_unreachable_provider`, `a_test_of_a_provider_that_never_answers_ends_within_the_bound`, `test_tmdb_tells_a_refused_key_from_an_unreachable_tmdb`, `test_jellyfin_reads_the_users_and_the_server_id_with_gets_only`, `test_jellyfin_tells_an_unreachable_server_and_ends_within_the_bound`).
 
 `library_in(store, kind, token)` is rule 14's pre-flight ruling for `settings::debrid_change`, which needs it only when the record holds no account id to compare.
-With no owned record it is `LibraryIn::Empty` at once, with no request.
-Otherwise it lists the new token's account with a client of its own, within `TEST_BOUND`, and `library_in_listing` compares that listing with the owned records' hashes, ignoring case.
-More than half of the owned hashes listed is `HeldByNewAccount`, and half or fewer is `NotHeldByNewAccount`.
+`Store::has_owned` decides whether the library is empty: with no owned record it is `LibraryIn::Empty` at once, with no request.
+Otherwise it lists the new token's account with a client of its own, within `LIBRARY_IN_BOUND`, 60 seconds.
+That bound is longer than the tests' because Real-Debrid lists 100 copies a page, its pages 250 ms apart, so an account of a few thousand copies can take longer than 15 seconds to list; a listing still running at 60 seconds reads as unreachable (`library_in_waits_for_a_slow_listing_up_to_its_own_bound`).
+An empty listing is listed once more, inside the same bound, before it is believed, since a provider can answer a spurious empty listing and a new account is empty too (`an_empty_listing_over_a_library_with_copies_is_listed_once_more`).
+`library_in_listing` then compares the listing with the owned records' hashes, ignoring case (`Store::try_owned_hashes`).
+More than half of the owned records listed is `HeldByNewAccount`, and half or fewer is `NotHeldByNewAccount`; a record that does not decode counts as a copy the new account does not hold (`a_record_that_does_not_decode_is_a_copy_the_new_account_does_not_hold`).
 All of them would call the same account another one whenever a single copy had lapsed from it, and any one of them would call another account the same whenever both happened to hold one popular release (`the_new_account_holds_the_library_when_it_lists_more_than_half_of_its_copies`).
 A store read that fails is the store's error; a listing that fails is an `AppError::Connection` holding the same two kinds of failure (`library_in_lists_the_new_account_against_the_owned_records`).
-An account whose listing takes longer than the bound, which a Real-Debrid account of several thousand torrents can at its 250 ms pacing, reads as unreachable.
 
 ## For tests
 

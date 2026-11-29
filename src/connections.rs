@@ -9,8 +9,9 @@
 //! says what is not set and holds no secret.
 //!
 //! It also holds the tests the Settings page runs on a connection before it is saved
-//! ([`test_debrid`], [`test_tmdb`], [`test_jellyfin`], [`library_in`]), each with a client of its
-//! own and within [`TEST_BOUND`].
+//! ([`test_debrid`], [`test_tmdb`], [`test_jellyfin`], each within [`TEST_BOUND`]) and the listing
+//! comparison a change of debrid account needs ([`library_in`], within [`LIBRARY_IN_BOUND`]), each
+//! with a client of its own.
 
 use crate::config::{Config, JellyfinConfig};
 use crate::error::{AppError, ConnectionFailure};
@@ -402,31 +403,47 @@ fn jellyfin_client(
     .map_err(AppError::Config)
 }
 
-/// How long a connection test ([`test_debrid`], [`test_tmdb`], [`test_jellyfin`]) or
-/// [`library_in`] takes at most, whatever the other side does: an admin waits for it on the
-/// Settings page. A test still running then has failed as `ConnectionFailure::Unreachable`.
+/// How long a connection test ([`test_debrid`], [`test_tmdb`], [`test_jellyfin`]) takes at
+/// most, whatever the other side does: an admin waits for it on the Settings page. A test still
+/// running then has failed as `ConnectionFailure::Unreachable`.
 pub const TEST_BOUND: Duration = Duration::from_secs(15);
 
+/// How long [`library_in`]'s listing of the new token's account takes at most, the same way. It
+/// is longer than [`TEST_BOUND`] because Real-Debrid lists 100 copies a page, its pages 250 ms
+/// apart, so an account of a few thousand copies can take longer than 15 s to list.
+pub const LIBRARY_IN_BOUND: Duration = Duration::from_secs(60);
+
 /// `check`'s answer, or the failure its error stands for (`ConnectionFailure::of_error`), and
-/// `Unreachable` once [`TEST_BOUND`] has passed without one.
+/// `Unreachable` once `bound` has passed without one.
 async fn within_bound<T>(
+    bound: Duration,
     check: impl std::future::Future<Output = Result<T, AppError>>,
 ) -> Result<T, ConnectionFailure> {
-    match tokio::time::timeout(TEST_BOUND, check).await {
+    match tokio::time::timeout(bound, check).await {
         Ok(Ok(answer)) => Ok(answer),
         Ok(Err(e)) => Err(ConnectionFailure::of_error(&e)),
         Err(_) => Err(ConnectionFailure::Unreachable),
     }
 }
 
+/// `value`, or a refusal when it is blank: every connection test refuses a blank token, key or
+/// address without a request.
+fn not_blank(value: &str) -> Result<&str, ConnectionFailure> {
+    if value.trim().is_empty() {
+        Err(ConnectionFailure::Refused)
+    } else {
+        Ok(value)
+    }
+}
+
 /// A provider client of its own for a connection test, so the test never waits on the rate
-/// limiter or the retry budget of the client the jobs use. A token no client can be built from
-/// is refused.
+/// limiter or the retry budget of the client the jobs use. A blank token, or one no client can be
+/// built from, is refused.
 fn test_client(
     kind: ProviderKind,
     token: &str,
 ) -> Result<Arc<dyn DebridProvider>, ConnectionFailure> {
-    match provider_client(&Some((kind, token.to_string()))) {
+    match provider_client(&Some((kind, not_blank(token)?.to_string()))) {
         Ok(Some(client)) => Ok(client),
         _ => Err(ConnectionFailure::Refused),
     }
@@ -439,6 +456,7 @@ fn test_client_at(
     token: &str,
     base: &str,
 ) -> Result<Arc<dyn DebridProvider>, ConnectionFailure> {
+    let token = not_blank(token)?;
     let refused = |_| ConnectionFailure::Refused;
     let client: Arc<dyn DebridProvider> = match kind {
         ProviderKind::RealDebrid => Arc::new(
@@ -460,7 +478,7 @@ fn test_client_at(
 /// record's identity and never shows; or why the token cannot be used, which holds nothing of
 /// the token or the account.
 pub async fn test_debrid(kind: ProviderKind, token: &str) -> Result<String, ConnectionFailure> {
-    within_bound(test_client(kind, token)?.account_id()).await
+    within_bound(TEST_BOUND, test_client(kind, token)?.account_id()).await
 }
 
 /// [`test_debrid`] against `base`.
@@ -470,38 +488,47 @@ pub(crate) async fn test_debrid_at(
     token: &str,
     base: &str,
 ) -> Result<String, ConnectionFailure> {
-    within_bound(test_client_at(kind, token, base)?.account_id()).await
+    within_bound(TEST_BOUND, test_client_at(kind, token, base)?.account_id()).await
 }
 
-/// Rule 12 for the TMDB key: one request that needs a valid key and changes nothing
-/// (`TmdbClient::check_key`), with a client of its own, within [`TEST_BOUND`].
+/// Rule 12 for the TMDB key: a request that needs a valid key and changes nothing
+/// (`TmdbClient::check_key`), with a client of its own, within [`TEST_BOUND`]. The client's
+/// retry loop can send it again after a 429 or a 5xx, up to ten times, inside that bound. A blank
+/// key is refused without a request.
 pub async fn test_tmdb(key: &str) -> Result<(), ConnectionFailure> {
-    check_tmdb(TmdbClient::new(key.to_string())).await
+    check_tmdb(TmdbClient::new(not_blank(key)?.to_string())).await
 }
 
 /// [`test_tmdb`] against `base`.
 #[cfg(test)]
 pub(crate) async fn test_tmdb_at(key: &str, base: &str) -> Result<(), ConnectionFailure> {
-    check_tmdb(TmdbClient::with_base_url(key.to_string(), base.to_string())).await
+    check_tmdb(TmdbClient::with_base_url(
+        not_blank(key)?.to_string(),
+        base.to_string(),
+    ))
+    .await
 }
 
-/// The key check of [`test_tmdb`] on `client`. A blank key leaves the client with none, which TMDB
-/// is not asked about: it fails at once as a refusal. A client that cannot be built (no HTTP client)
-/// is the service's trouble, not the key's.
+/// The key check of [`test_tmdb`] on `client`. A client that cannot be built (no HTTP client) is
+/// the service's trouble, not the key's.
 async fn check_tmdb(client: Result<TmdbClient, AppError>) -> Result<(), ConnectionFailure> {
     let client = client.map_err(|_| ConnectionFailure::Unreachable)?;
-    within_bound(async { client.check_key().await.map_err(AppError::Http) }).await
+    within_bound(TEST_BOUND, async {
+        client.check_key().await.map_err(AppError::Http)
+    })
+    .await
 }
 
 /// Rule 12 for Jellyfin: read its users, then the server's id (`JellyfinClient::server_id`), with
 /// a client of its own and GET requests only, within [`TEST_BOUND`]. It never signs in. The
 /// server's id, which the caller keeps as the record's identity and never shows; or why the
-/// address or key cannot be used. `url` is the base address, so the tests point it at a loopback
-/// server.
+/// address or key cannot be used. A blank address or key is refused without a request. `url` is
+/// the base address, so the tests point it at a loopback server.
 pub async fn test_jellyfin(url: &str, key: &str, mount: &str) -> Result<String, ConnectionFailure> {
+    let (url, key) = (not_blank(url)?, not_blank(key)?);
     let client = JellyfinClient::new(url.to_string(), key.to_string(), mount.to_string())
         .map_err(|_| ConnectionFailure::Refused)?;
-    within_bound(async {
+    within_bound(TEST_BOUND, async {
         client.users().await?;
         client.server_id().await
     })
@@ -509,23 +536,30 @@ pub async fn test_jellyfin(url: &str, key: &str, mount: &str) -> Result<String, 
 }
 
 /// Rule 14's pre-flight ruling, for a token whose account the record cannot compare by id: what
-/// the library holds against `owned` (the owned records' hashes) and `listed` (the hashes in the
-/// new token's account), compared ignoring case. `Empty` with no owned hash, `HeldByNewAccount`
-/// when more than half of them are listed, otherwise `NotHeldByNewAccount`. More than half,
-/// because all of them would call the same account another one whenever a single copy had lapsed
-/// from it, and any one of them would call another account the same whenever both happened to
-/// hold one popular release.
-pub(crate) fn library_in_listing(owned: &[String], listed: &[String]) -> LibraryIn {
+/// the library holds against `owned` (the hashes of the owned records that decode), `unreadable`
+/// (how many owned records do not decode) and `listed` (the hashes in the new token's account),
+/// compared ignoring case. `Empty` with no owned record at all; `HeldByNewAccount` when more than
+/// half of the owned records are listed, a record that does not decode counting as one the new
+/// account does not hold; otherwise `NotHeldByNewAccount`. More than half, because all of them
+/// would call the same account another one whenever a single copy had lapsed from it, and any one
+/// of them would call another account the same whenever both happened to hold one popular
+/// release.
+pub(crate) fn library_in_listing(
+    owned: &[String],
+    unreadable: usize,
+    listed: &[String],
+) -> LibraryIn {
     let lower = |hashes: &[String]| -> std::collections::HashSet<String> {
         hashes.iter().map(|h| h.to_ascii_lowercase()).collect()
     };
     let owned = lower(owned);
-    if owned.is_empty() {
+    let copies = owned.len() + unreadable;
+    if copies == 0 {
         return LibraryIn::Empty;
     }
     let listed = lower(listed);
     let held = owned.iter().filter(|h| listed.contains(*h)).count();
-    if held * 2 > owned.len() {
+    if held * 2 > copies {
         LibraryIn::HeldByNewAccount
     } else {
         LibraryIn::NotHeldByNewAccount
@@ -533,19 +567,22 @@ pub(crate) fn library_in_listing(owned: &[String], listed: &[String]) -> Library
 }
 
 /// What the library holds against the account of `kind`'s `token` ([`library_in_listing`]),
-/// for `settings::debrid_change`. With no owned record it is `Empty` at once; otherwise the
-/// account is listed with a client of its own ([`test_client`]), within [`TEST_BOUND`]. A store
-/// read that fails is the store's error, and a listing that fails is an `AppError::Connection`
-/// that says whether the token was refused or the provider could not be reached.
+/// for `settings::debrid_change`. When `Store::has_owned` says the library holds no copy it is
+/// `Empty` at once, with no request. Otherwise the account is listed with a client of its own
+/// ([`test_client`]), within [`LIBRARY_IN_BOUND`]; an empty listing is listed once more, inside the
+/// same bound, before it is believed, since a provider can answer a spurious empty listing (the
+/// scan loop distrusts one too) and a new account is empty as well. A store read that fails is the
+/// store's error, and a listing that fails is an `AppError::Connection` that says whether the
+/// token was refused or the provider could not be reached.
 pub async fn library_in(
     store: &Store,
     kind: ProviderKind,
     token: &str,
 ) -> Result<LibraryIn, AppError> {
-    let Some(owned) = owned_hashes(store).await? else {
+    if !store.has_owned().await? {
         return Ok(LibraryIn::Empty);
-    };
-    listed_against(&owned, test_client(kind, token)?).await
+    }
+    listed_against(store, test_client(kind, token)?).await
 }
 
 /// [`library_in`] against `base`.
@@ -556,33 +593,29 @@ pub(crate) async fn library_in_at(
     token: &str,
     base: &str,
 ) -> Result<LibraryIn, AppError> {
-    let Some(owned) = owned_hashes(store).await? else {
+    if !store.has_owned().await? {
         return Ok(LibraryIn::Empty);
-    };
-    listed_against(&owned, test_client_at(kind, token, base)?).await
+    }
+    listed_against(store, test_client_at(kind, token, base)?).await
 }
 
-/// The owned records' hashes, or `None` when there are none.
-async fn owned_hashes(store: &Store) -> Result<Option<Vec<String>>, AppError> {
-    let owned: Vec<String> = store
-        .try_all_owned()
-        .await?
-        .into_iter()
-        .map(|(hash, _)| hash)
-        .collect();
-    Ok((!owned.is_empty()).then_some(owned))
-}
-
-/// [`library_in_listing`] of `owned` against what `client`'s account lists, within
-/// [`TEST_BOUND`].
+/// [`library_in_listing`] of the owned records against what `client`'s account lists, within
+/// [`LIBRARY_IN_BOUND`], an empty listing being listed once more.
 async fn listed_against(
-    owned: &[String],
+    store: &Store,
     client: Arc<dyn DebridProvider>,
 ) -> Result<LibraryIn, AppError> {
-    let listing =
-        within_bound(async { client.get_torrents().await.map_err(AppError::Http) }).await?;
+    let (owned, unreadable) = store.try_owned_hashes().await?;
+    let listing = within_bound(LIBRARY_IN_BOUND, async {
+        let first = client.get_torrents().await?;
+        if !first.is_empty() {
+            return Ok(first);
+        }
+        Ok(client.get_torrents().await?)
+    })
+    .await?;
     let listed: Vec<String> = listing.into_iter().map(|t| t.hash).collect();
-    Ok(library_in_listing(owned, &listed))
+    Ok(library_in_listing(&owned, unreadable, &listed))
 }
 
 /// The four holders, and what their clients were built from.
@@ -1422,34 +1455,53 @@ mod tests {
     }
 
     /// The ruling's edges: none owned is `Empty`; exactly half listed is not held; one more than
-    /// half is; hashes that differ only in case are the same hash; a listing's repeats count once.
+    /// half is; hashes that differ only in case are the same hash; a listing's repeats count once;
+    /// a record that does not decode counts as a copy not held, and alone is not `Empty`.
     #[test]
     fn the_new_account_holds_the_library_when_it_lists_more_than_half_of_its_copies() {
         let owned = hashes(&["aa", "bb", "cc", "dd"]);
-        assert_eq!(library_in_listing(&[], &hashes(&["aa"])), LibraryIn::Empty);
         assert_eq!(
-            library_in_listing(&owned, &hashes(&["aa", "bb", "zz"])),
+            library_in_listing(&[], 0, &hashes(&["aa"])),
+            LibraryIn::Empty
+        );
+        assert_eq!(
+            library_in_listing(&owned, 0, &hashes(&["aa", "bb", "zz"])),
             LibraryIn::NotHeldByNewAccount,
             "exactly half"
         );
         assert_eq!(
-            library_in_listing(&owned, &hashes(&["aa", "bb", "cc"])),
+            library_in_listing(&owned, 0, &hashes(&["aa", "bb", "cc"])),
             LibraryIn::HeldByNewAccount,
             "one more than half"
         );
         assert_eq!(
-            library_in_listing(&owned, &hashes(&["AA", "Bb", "cC"])),
+            library_in_listing(&owned, 0, &hashes(&["AA", "Bb", "cC"])),
             LibraryIn::HeldByNewAccount,
             "case does not matter"
         );
         assert_eq!(
-            library_in_listing(&owned, &hashes(&["aa", "aa", "AA", "bb"])),
+            library_in_listing(&owned, 0, &hashes(&["aa", "aa", "AA", "bb"])),
             LibraryIn::NotHeldByNewAccount,
             "a repeat counts once"
         );
         assert_eq!(
-            library_in_listing(&owned, &[]),
+            library_in_listing(&owned, 0, &[]),
             LibraryIn::NotHeldByNewAccount
+        );
+        assert_eq!(
+            library_in_listing(&owned, 2, &hashes(&["aa", "bb", "cc"])),
+            LibraryIn::NotHeldByNewAccount,
+            "three held of six copies"
+        );
+        assert_eq!(
+            library_in_listing(&owned, 1, &hashes(&["aa", "bb", "cc"])),
+            LibraryIn::HeldByNewAccount,
+            "three held of five copies"
+        );
+        assert_eq!(
+            library_in_listing(&[], 1, &hashes(&["aa"])),
+            LibraryIn::NotHeldByNewAccount,
+            "a library of one unreadable copy is not empty"
         );
     }
 
@@ -1539,6 +1591,188 @@ mod tests {
             matches!(e, AppError::Connection(ConnectionFailure::Unreachable)),
             "{e:?}"
         );
+    }
+
+    /// TorBox's first `mylist` page holding the torrents `AAAA` and `bbbb`.
+    const TWO_TORRENTS: &str = r#"{"success":true,"data":[
+        {"id":1,"hash":"AAAA","name":"a","download_finished":true,"files":[]},
+        {"id":2,"hash":"bbbb","name":"b","download_finished":true,"files":[]}]}"#;
+
+    /// TorBox's empty `mylist` page.
+    const NO_TORRENTS: &str = r#"{"success":true,"data":[]}"#;
+
+    /// A store whose library holds the copies `aaaa`, `bbbb` and `cccc`.
+    async fn three_copies() -> Store {
+        let store = Store::in_memory();
+        for hash in ["aaaa", "bbbb", "cccc"] {
+            own(&store, hash).await;
+        }
+        store
+    }
+
+    /// A loopback server that answers each request with what `respond` builds from it, the first
+    /// one only after `delay`.
+    async fn serve_late(
+        delay: Duration,
+        respond: impl Fn(&str) -> Reply + Send + 'static,
+    ) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut first = true;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let req = crate::test_loopback::read_request(&mut sock).await;
+                if std::mem::take(&mut first) {
+                    tokio::time::sleep(delay).await;
+                }
+                crate::test_loopback::write_reply(&mut sock, &respond(&req)).await;
+            }
+        });
+        base
+    }
+
+    /// `library_in` has a bound of its own, longer than the connection tests', since a large
+    /// account takes a while to list: a listing that answers after 20 s is read, and one that never
+    /// answers is unreachable once [`LIBRARY_IN_BOUND`] has passed.
+    #[tokio::test(start_paused = true)]
+    async fn library_in_waits_for_a_slow_listing_up_to_its_own_bound() {
+        assert_eq!(LIBRARY_IN_BOUND, Duration::from_secs(60));
+        let store = three_copies().await;
+        let slow = serve_late(Duration::from_secs(20), |req| {
+            let body = if req.contains("offset=0") {
+                TWO_TORRENTS
+            } else {
+                NO_TORRENTS
+            };
+            Reply::json(200, body)
+        })
+        .await;
+        assert_eq!(
+            library_in_at(&store, ProviderKind::TorBox, TOKEN, &slow)
+                .await
+                .unwrap(),
+            LibraryIn::HeldByNewAccount
+        );
+
+        let hang = serve(Vec::new(), Some(Step::HangUntilClosed)).await;
+        let started = tokio::time::Instant::now();
+        let e = library_in_at(&store, ProviderKind::TorBox, TOKEN, &hang.base)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e, AppError::Connection(ConnectionFailure::Unreachable)),
+            "{e:?}"
+        );
+        assert!(
+            started.elapsed() <= LIBRARY_IN_BOUND,
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// An empty listing over a library that holds copies is listed once more before it is
+    /// believed, since a provider can answer a spurious empty listing: here the second listing
+    /// holds the copies. Two empty listings in a row (a new account) are not held.
+    #[tokio::test]
+    async fn an_empty_listing_over_a_library_with_copies_is_listed_once_more() {
+        let store = three_copies().await;
+        let listings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = listings.clone();
+        let late = serve_fn(move |req| {
+            let first_page = req.contains("offset=0");
+            let body = if first_page && seen.fetch_add(1, Ordering::SeqCst) > 0 {
+                TWO_TORRENTS
+            } else {
+                NO_TORRENTS
+            };
+            Reply::json(200, body)
+        })
+        .await;
+        assert_eq!(
+            library_in_at(&store, ProviderKind::TorBox, TOKEN, &late.base)
+                .await
+                .unwrap(),
+            LibraryIn::HeldByNewAccount
+        );
+        assert_eq!(listings.load(Ordering::SeqCst), 2, "listed twice");
+
+        let empty = serve_fn(|_| Reply::json(200, NO_TORRENTS)).await;
+        assert_eq!(
+            library_in_at(&store, ProviderKind::TorBox, TOKEN, &empty.base)
+                .await
+                .unwrap(),
+            LibraryIn::NotHeldByNewAccount
+        );
+        assert_eq!(
+            empty.heads().len(),
+            2,
+            "two listings of one empty page each"
+        );
+    }
+
+    /// `Store::has_owned` decides whether the library is empty, so a library whose only record
+    /// does not decode is listed, and that record counts as a copy the new account does not hold,
+    /// even when the listing holds its hash.
+    #[tokio::test]
+    async fn a_record_that_does_not_decode_is_a_copy_the_new_account_does_not_hold() {
+        let store = Store::in_memory();
+        store.put_raw_owned_row("aaaa", b"not an owned record");
+        let listing = serve_fn(|req| {
+            let body = if req.contains("offset=0") {
+                TWO_TORRENTS
+            } else {
+                NO_TORRENTS
+            };
+            Reply::json(200, body)
+        })
+        .await;
+        assert_eq!(
+            library_in_at(&store, ProviderKind::TorBox, TOKEN, &listing.base)
+                .await
+                .unwrap(),
+            LibraryIn::NotHeldByNewAccount
+        );
+        own(&store, "bbbb").await;
+        own(&store, "eeee").await;
+        assert_eq!(
+            library_in_at(&store, ProviderKind::TorBox, TOKEN, &listing.base)
+                .await
+                .unwrap(),
+            LibraryIn::NotHeldByNewAccount,
+            "one held of three"
+        );
+    }
+
+    /// A blank token, key or address is refused without a request, by every connection test.
+    #[tokio::test]
+    async fn a_blank_token_key_or_address_is_refused_without_a_request() {
+        let server = serve_fn(|_| Reply::json(200, "{}")).await;
+        for kind in [ProviderKind::RealDebrid, ProviderKind::TorBox] {
+            for blank in ["", "   "] {
+                assert_eq!(
+                    test_debrid_at(kind, blank, &server.base).await,
+                    Err(ConnectionFailure::Refused),
+                    "{kind:?} {blank:?}"
+                );
+            }
+        }
+        for blank in ["", "  "] {
+            assert_eq!(
+                test_tmdb_at(blank, &server.base).await,
+                Err(ConnectionFailure::Refused)
+            );
+            assert_eq!(
+                test_jellyfin(&server.base, blank, "/media").await,
+                Err(ConnectionFailure::Refused),
+                "a blank key"
+            );
+            assert_eq!(
+                test_jellyfin(blank, "jf-key", "/media").await,
+                Err(ConnectionFailure::Refused),
+                "a blank address"
+            );
+        }
+        assert!(server.heads().is_empty(), "{:?}", server.heads());
     }
 
     /// A test app's connections hold the clients it is given, so the jobs find them ready.

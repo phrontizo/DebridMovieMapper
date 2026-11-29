@@ -11,7 +11,7 @@ use crate::tmdb_client::TmdbClient;
 use crate::vfs::DebridVfs;
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use tracing::info;
+use tracing::{debug, info};
 
 /// Shared application state, constructed once at startup and cloned (cheaply —
 /// every field is an `Arc`/handle) into the background tasks spawned by the
@@ -172,19 +172,23 @@ impl AppState {
 
     /// Fill in the identity the settings record lacks from what a scan tick read: `account`, the
     /// debrid account's id with the provider client it was read from, and `server`, the Jellyfin
-    /// server's id with the Jellyfin client it was read from. It holds the saves lock
-    /// (`Connections::saves`), loads the stored record afresh, and fills in only a field that is
-    /// unset and whose client its holder still holds: one a save replaced since the read could
-    /// belong to another account or server, so the next tick reads it again. A stored identity is
-    /// never replaced here. It saves the record when it filled anything,
-    /// swaps no client and sets no configuration, so it wakes no job. A database with no record
-    /// gets none. Nothing it logs holds an id.
+    /// server's id with the Jellyfin client it was read from. It takes the saves lock
+    /// (`Connections::saves`) only when it is free: while a save holds it, nothing is recorded and
+    /// the next tick tries again, so a tick never waits on a save. Under the lock it loads the
+    /// stored record afresh, and fills in only a field that is unset and whose client its holder
+    /// still holds: one a save replaced since the read could belong to another account or server,
+    /// so the next tick reads it again. A stored identity is never replaced here. It saves the
+    /// record when it filled anything, swaps no client and sets no configuration, so it wakes no
+    /// job. A database with no record gets none. Nothing it logs holds an id.
     pub(crate) async fn record_identity(
         &self,
         account: Option<(Arc<dyn DebridProvider>, String)>,
         server: Option<(Arc<crate::jellyfin_client::JellyfinClient>, String)>,
     ) -> Result<(), AppError> {
-        let _one_at_a_time = self.connections.saves.lock().await;
+        let Ok(_one_at_a_time) = self.connections.saves.try_lock() else {
+            debug!("A save is under way, so the identity read is recorded at the next scan");
+            return Ok(());
+        };
         let Some(mut record) = crate::settings::load(&self.store).await? else {
             return Ok(());
         };
@@ -404,6 +408,39 @@ mod tests {
             !logs.contains("pa55word") && !logs.contains("socks5"),
             "{logs}"
         );
+    }
+
+    /// While a save holds the saves lock, `record_identity` waits for nothing: it records nothing
+    /// and returns at once, and the next tick's call, with the lock free, records the ids.
+    #[tokio::test]
+    async fn record_identity_records_nothing_while_a_save_holds_the_lock() {
+        let store = Store::in_memory();
+        let stored = settings("tok1", Some("http://jellyfin-a:8096"));
+        crate::settings::save(&store, &stored).await.unwrap();
+        let app = AppState::build(store.clone(), &stored, env()).unwrap();
+        let (provider, _, jellyfin) = clients(&app);
+        let read = || {
+            (
+                Some((provider.clone(), "acct-12".to_string())),
+                Some((jellyfin.clone(), "srv-12".to_string())),
+            )
+        };
+
+        let save = app.connections.saves.lock().await;
+        let (account, server) = read();
+        tokio::time::timeout(Duration::from_secs(2), app.record_identity(account, server))
+            .await
+            .expect("it does not wait for the save")
+            .unwrap();
+        let during = crate::settings::load(&store).await.unwrap().unwrap();
+        assert_eq!(during.identity, crate::settings::Identity::default());
+
+        drop(save);
+        let (account, server) = read();
+        app.record_identity(account, server).await.unwrap();
+        let after = crate::settings::load(&store).await.unwrap().unwrap();
+        assert_eq!(after.identity.debrid_account.as_deref(), Some("acct-12"));
+        assert_eq!(after.identity.jellyfin_server.as_deref(), Some("srv-12"));
     }
 
     /// `record_identity` fills in each id the record lacks, from the client the holder still holds,
