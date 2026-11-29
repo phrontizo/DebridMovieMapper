@@ -396,12 +396,13 @@ const ADMIN_ID: &str = "a1b2c3d4e5f60718";
 /// before the removing run checks that the store holds the one Sintel copy the first run fetched
 /// and nothing else. Before the guard, a run with a removal delay of a day must delete nothing.
 ///
-/// Everything but the pre-clean goes through [`common::OwnAddsOnlyProvider`]: the engine, both
-/// reconcile runs, the `observe` loop and the cleanup can delete, or select files on, only a
-/// torrent this run's adds returned. The test asserts that the removing run's deletes are exactly
-/// the fetched copy's listed ids (a listing that leaves the copy out proves nothing, since
+/// Everything but the pre-clean goes through [`common::OwnAddsOnlyProvider`], seeded with a listing
+/// taken right after the pre-clean: the engine, the three reconcile runs, the `observe` loop and
+/// the cleanup can delete, or select files on, only an id that an add of this run returned and that
+/// no listing had shown before that add. The test asserts that the removing run's deletes are
+/// exactly the fetched copy's listed ids (a listing that leaves the copy out proves nothing, since
 /// `execute_remove` then deletes nothing and still forgets the record), and that the wrapper
-/// refused nothing.
+/// refused and adopted nothing.
 async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) {
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
@@ -443,6 +444,13 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
     // Delete any Sintel copy an earlier, interrupted run left: the reconcile job's acquire would
     // skip it as already in the account and add another release.
     common::preclean_sintel_candidates(&plain, scraper.as_ref()).await;
+    // Seed the wrapper with every id in the account before this run adds anything, so an add that
+    // returns one of them (TorBox's answer to an add of a hash already there) is adopted, and the
+    // torrent stays one this run may not change. Nothing is added yet, so a failure needs no
+    // cleanup.
+    provider.get_torrents().await.unwrap_or_else(|e| {
+        panic!("[{label}] the listing that seeds the test provider failed: {e}")
+    });
 
     // The ids of the listed torrents of the store's Sintel records that the body sees, and the hash
     // of the copy the first reconcile run fetched: the removing run drops that copy's owned record,
@@ -670,6 +678,11 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
         // made are checked, through the wrapper that made them.
         let mut removed = own_adds.deleted().split_off(deletes_before_removal);
         removed.sort();
+        // The removing run deleted these, whether or not the assertion below passes; the cleanup
+        // needn't delete them again (TorBox answers that with a 500).
+        for id in &removed {
+            common::forget_added_id(&added, id);
+        }
         let mut expected = ids.clone();
         expected.sort();
         assert_eq!(
@@ -677,11 +690,6 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
             "[{label}] the removing run should delete Sintel's copy {hash} under each id it is \
              listed as"
         );
-        // The removing run deleted these; the cleanup needn't delete them again (TorBox answers
-        // that with a 500).
-        for id in &removed {
-            common::forget_added_id(&added, id);
-        }
         if let Err(why) = common::poll_until_gone(
             || find_ids_by_hash(&provider, &hash),
             16,
@@ -702,6 +710,11 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
             own_adds.refused().is_empty(),
             "[{label}] the test provider refused to change {:?}, which this run did not add",
             own_adds.refused()
+        );
+        assert!(
+            own_adds.adopted().is_empty(),
+            "[{label}] an add returned {:?}, which a listing showed before this run added it",
+            own_adds.adopted()
         );
     };
 
@@ -1110,18 +1123,31 @@ async fn poll_until_gone_waits_at_most_its_window() {
 
 // --- Offline checks of `common::OwnAddsOnlyProvider` (what the watchlist test may change) ---
 
-/// A provider with no account behind it. Each add returns the next id ("1", "2", ...), and it
-/// records every id it is asked to delete or to select files on. With `fail_deletes`, every delete
-/// fails.
+/// A provider with no account behind it. Its listing holds the ids [`list`](Self::list) last set.
+/// Each add returns the id [`add_returns`](Self::add_returns) last set, once, else the next id
+/// ("1", "2", ...), as TorBox returns an existing torrent's id for an add of a hash already in the
+/// account. It records every id it is asked to delete or to select files on. With `fail_adds`
+/// every add fails, and with `fail_deletes` every delete.
 #[derive(Debug, Default)]
 struct FakeAccount {
     adds: std::sync::atomic::AtomicU32,
+    listed: std::sync::Mutex<Vec<String>>,
+    next_add_id: std::sync::Mutex<Option<String>>,
     deleted: std::sync::Mutex<Vec<String>>,
     selected: std::sync::Mutex<Vec<String>>,
+    fail_adds: bool,
     fail_deletes: bool,
 }
 
 impl FakeAccount {
+    fn list(&self, ids: &[&str]) {
+        *self.listed.lock().unwrap() = ids.iter().map(|id| id.to_string()).collect();
+    }
+
+    fn add_returns(&self, id: &str) {
+        *self.next_add_id.lock().unwrap() = Some(id.to_string());
+    }
+
     fn deleted(&self) -> Vec<String> {
         self.deleted.lock().unwrap().clone()
     }
@@ -1129,6 +1155,14 @@ impl FakeAccount {
     fn selected(&self) -> Vec<String> {
         self.selected.lock().unwrap().clone()
     }
+}
+
+/// The error the fake's failing calls return, built without any I/O.
+fn fake_error() -> reqwest::Error {
+    reqwest::Client::new()
+        .get("http://[")
+        .build()
+        .expect_err("an unparseable URL can't build a request")
 }
 
 #[async_trait::async_trait]
@@ -1139,7 +1173,13 @@ impl DebridProvider for FakeAccount {
     async fn get_torrents(
         &self,
     ) -> Result<Vec<debridmoviemapper::rd_client::Torrent>, reqwest::Error> {
-        Ok(Vec::new())
+        Ok(self
+            .listed
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|id| listed_torrent(id, OTHER_HASH, "Other.Film.2010.1080p"))
+            .collect())
     }
     async fn get_torrent_info(
         &self,
@@ -1154,9 +1194,15 @@ impl DebridProvider for FakeAccount {
         &self,
         _magnet: &str,
     ) -> Result<debridmoviemapper::rd_client::AddMagnetResponse, reqwest::Error> {
-        let n = self.adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if self.fail_adds {
+            return Err(fake_error());
+        }
+        let id = match self.next_add_id.lock().unwrap().take() {
+            Some(id) => id,
+            None => (self.adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1).to_string(),
+        };
         Ok(debridmoviemapper::rd_client::AddMagnetResponse {
-            id: n.to_string(),
+            id,
             uri: String::new(),
         })
     }
@@ -1167,10 +1213,7 @@ impl DebridProvider for FakeAccount {
     async fn delete_torrent(&self, torrent_id: &str) -> Result<(), reqwest::Error> {
         self.deleted.lock().unwrap().push(torrent_id.to_string());
         if self.fail_deletes {
-            return Err(reqwest::Client::new()
-                .get("http://[")
-                .build()
-                .expect_err("an unparseable URL can't build a request"));
+            return Err(fake_error());
         }
         Ok(())
     }
@@ -1245,6 +1288,60 @@ async fn own_adds_only_does_not_record_a_delete_that_failed() {
         "a delete that failed is not recorded"
     );
     assert!(provider.refused().is_empty());
+}
+
+#[tokio::test]
+async fn own_adds_only_adopts_an_add_that_returns_an_id_already_listed() {
+    let fake = Arc::new(FakeAccount::default());
+    let provider = common::OwnAddsOnlyProvider::new(fake.clone());
+    // The torrent was in the account before this run added anything, and TorBox answers an add of
+    // its hash with its id.
+    fake.list(&["7"]);
+    provider.get_torrents().await.unwrap();
+    fake.add_returns("7");
+    assert_eq!(provider.add_magnet(SOME_MAGNET).await.unwrap().id, "7");
+    assert_eq!(provider.adopted(), vec!["7".to_string()]);
+    assert!(provider.added().is_empty(), "an adopted id is not added");
+    assert!(provider.delete_torrent("7").await.is_err());
+    assert!(provider.select_files("7", "1").await.is_err());
+    assert!(
+        fake.deleted().is_empty() && fake.selected().is_empty(),
+        "neither call reaches the provider"
+    );
+    assert_eq!(provider.refused(), vec!["7".to_string(), "7".to_string()]);
+}
+
+#[tokio::test]
+async fn own_adds_only_keeps_an_added_id_a_later_listing_shows() {
+    let fake = Arc::new(FakeAccount::default());
+    let provider = common::OwnAddsOnlyProvider::new(fake.clone());
+    fake.list(&["7"]);
+    provider.get_torrents().await.unwrap();
+    let id = provider.add_magnet(SOME_MAGNET).await.unwrap().id;
+    fake.list(&["7", &id]);
+    provider.get_torrents().await.unwrap();
+    provider.delete_torrent(&id).await.unwrap();
+    assert_eq!(fake.deleted(), vec![id.clone()]);
+    assert_eq!(provider.added(), vec![id]);
+    assert!(provider.adopted().is_empty());
+    assert!(provider.refused().is_empty());
+}
+
+#[tokio::test]
+async fn own_adds_only_records_nothing_for_a_failed_add() {
+    let fake = Arc::new(FakeAccount {
+        fail_adds: true,
+        ..Default::default()
+    });
+    let provider = common::OwnAddsOnlyProvider::new(fake.clone());
+    assert!(provider.add_magnet(SOME_MAGNET).await.is_err());
+    assert!(provider.added().is_empty());
+    assert!(provider.adopted().is_empty());
+    assert!(provider.delete_torrent("1").await.is_err());
+    assert!(
+        fake.deleted().is_empty(),
+        "nothing was added, so nothing may be deleted"
+    );
 }
 
 // --- Offline check of `movie_hashes` (what the watchlist test's cleanup sweeps) ---

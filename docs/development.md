@@ -133,6 +133,7 @@ Do not commit if any test fails.
   A failed scrape still deletes `SINTEL_HASH`, and a failed listing still sweeps it.
   The live gate adds and deletes Sintel in whatever account the token names, and a deployment sharing that account mirrors the copy (and notifies Jellyfin) while the tests run.
   If a cleanup WARNING appears, delete the named torrent by hand; that deployment's mirror reaper then drops its record on its next daily prune.
+  A torrent that is also named in an `own-adds-only test provider: refused` line was not added by the test, so leave it in the account.
   Better still, run the gate against a separate test account. libtest captures a passing test's stderr, so these WARNINGs show only with `--show-output` (which the gate passes) or `--nocapture`.
   Each `lifecycle_acquire_sintel_by_imdb_*` test builds its VFS from the acquired torrent alone and asserts that torrent is under `Movies/`; with a provider token set, a missing `TMDB_API_KEY` or a TMDB failure fails it.
   Right after an add, TorBox's backend can be briefly inconsistent: the listing may leave out a torrent whose own lookup already reports `downloaded` (the same lag behind its spurious `mylist?id=` 404s).
@@ -145,11 +146,13 @@ Do not commit if any test fails.
   A removing run deletes every listed torrent of each copy the store owns of a removed title, so the test never mirrors the account into its store and runs no scan tick, account mirror, dedup, upgrade or selection pass.
   Right before the removing run, a guard asserts that the store holds exactly one owned record (Sintel's, with the hash the first run fetched) and that the copy is listed under ids this run's adds returned.
   If the guard fails, the test panics before the removing run, and the cleanup deletes only Sintel's copies.
-  Every call except the pre-clean's goes through `common::OwnAddsOnlyProvider`, which refuses to delete or select files on a torrent whose id no add through it returned, and records the deletes it lets through.
-  So the engine, the three reconcile runs, the `observe` loop and the cleanup can change only what this run added.
+  Every call except the pre-clean's goes through `common::OwnAddsOnlyProvider`, which records the deletes it lets through and refuses to delete or select files on a torrent this run did not add.
+  The test seeds it with one listing right after the pre-clean, and it remembers every id its listings show.
+  An add that returns one of those ids (TorBox answers an add of a hash already in the account with that torrent's id) is recorded as adopted, and the torrent stays one this run may not change.
+  So the engine, the three reconcile runs, the `observe` loop and the cleanup can delete or select files on only an id that an add of this run returned and that no listing had shown before that add.
   `execute_remove` deletes only what its own listing shows and forgets the record either way, so a later listing without the copy proves nothing on its own.
   The test therefore asserts that the removing run's deletes are exactly the copy's listed ids.
-  It then waits up to 30 s for the listing to drop the copy (`common::poll_until_gone`), checks that the store no longer owns it, and asserts that the wrapper refused nothing.
+  It then waits up to 30 s for the listing to drop the copy (`common::poll_until_gone`), checks that the store no longer owns it, and asserts that the wrapper refused and adopted nothing.
   The reconcile job removes no title while a listed copy of it has no persisted identification, since that copy might hold several films, and only a scan tick writes one.
   So the test writes, with `Store::put_matches`, the identification a tick would write for its own copy and for no other torrent.
   The tick's side of that hand-off has its own unit test, `a_scan_tick_identifies_an_engine_copy_so_its_leaving_title_is_removed` in `src/tasks.rs`.

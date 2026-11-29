@@ -166,12 +166,21 @@ impl DebridProvider for ReadOnlyProvider {
 
 /// A provider wrapper for live tests that change the account, but may change only what they added.
 /// Every call reaches the wrapped provider, except a `delete_torrent` or `select_files` for an id
-/// that no add through this wrapper returned: that call is refused with an error, its id is
-/// recorded in [`refused`](Self::refused), and a line on stderr names it. The id of each successful
-/// add is recorded in [`added`](Self::added), and that of each successful delete in
-/// [`deleted`](Self::deleted). So code under test (the acquisition engine, a reconcile run, a
-/// cleanup sweep) cannot delete a torrent the test did not add, whatever its store or a listing
-/// says, and the test can check which deletes it made.
+/// this run did not add: that call is refused with an error, its id is recorded in
+/// [`refused`](Self::refused), and a line on stderr names it.
+///
+/// An id counts as added, and goes into [`added`](Self::added), when a successful add through the
+/// wrapper returned it and no listing the wrapper forwarded had shown it before that add. An add
+/// that returns an id a listing already showed is recorded in [`adopted`](Self::adopted) and named
+/// on stderr, and the id stays one this run may not change: TorBox answers an add of a hash already
+/// in the account with that torrent's id. A test seeds the listed ids with one listing through the
+/// wrapper before it adds anything. Each delete that goes through and succeeds is recorded in
+/// [`deleted`](Self::deleted).
+///
+/// So the code under test (the acquisition engine, a reconcile run, a cleanup sweep) can delete, or
+/// select files on, only an id that an add of this run returned and that no listing had shown
+/// before that add, whatever its store or a listing says, and the test can check which deletes it
+/// made.
 #[derive(Debug)]
 pub struct OwnAddsOnlyProvider {
     inner: Arc<dyn DebridProvider>,
@@ -181,7 +190,10 @@ pub struct OwnAddsOnlyProvider {
 /// What an [`OwnAddsOnlyProvider`] has recorded, each list in call order.
 #[derive(Debug, Default)]
 struct OwnAddsRecord {
+    /// Every id a forwarded listing has shown.
+    listed: std::collections::HashSet<String>,
     added: Vec<String>,
+    adopted: Vec<String>,
     deleted: Vec<String>,
     refused: Vec<String>,
 }
@@ -198,9 +210,15 @@ impl OwnAddsOnlyProvider {
         self.record.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The ids the successful adds returned.
+    /// The ids this run added: each returned by a successful add, and shown by no listing before it.
     pub fn added(&self) -> Vec<String> {
         self.record().added.clone()
+    }
+
+    /// The ids a successful add returned that a listing had shown before the add: torrents that
+    /// were in the account already, which this run may not change.
+    pub fn adopted(&self) -> Vec<String> {
+        self.record().adopted.clone()
     }
 
     /// The ids whose delete went through and succeeded.
@@ -235,18 +253,35 @@ impl DebridProvider for OwnAddsOnlyProvider {
         self.inner.name()
     }
     async fn get_torrents(&self) -> Result<Vec<Torrent>, reqwest::Error> {
-        self.inner.get_torrents().await
+        let torrents = self.inner.get_torrents().await?;
+        self.record()
+            .listed
+            .extend(torrents.iter().map(|t| t.id.clone()));
+        Ok(torrents)
     }
     async fn get_torrent_info(&self, id: &str) -> Result<TorrentInfo, reqwest::Error> {
         self.inner.get_torrent_info(id).await
     }
     async fn add_magnet(&self, magnet: &str) -> Result<AddMagnetResponse, reqwest::Error> {
-        let added = self.inner.add_magnet(magnet).await?;
+        let response = self.inner.add_magnet(magnet).await?;
+        let id = &response.id;
         let mut record = self.record();
-        if !record.added.contains(&added.id) {
-            record.added.push(added.id.clone());
+        // An id this run added stays added, though listings have shown it since.
+        if !record.added.contains(id) {
+            if record.listed.contains(id) {
+                if !record.adopted.contains(id) {
+                    record.adopted.push(id.clone());
+                }
+                eprintln!(
+                    "own-adds-only test provider: adopted {id} on {}: an add returned a torrent a \
+                     listing showed before it, so this run may not change it",
+                    self.inner.name()
+                );
+            } else {
+                record.added.push(id.clone());
+            }
         }
-        Ok(added)
+        Ok(response)
     }
     async fn select_files(&self, torrent_id: &str, file_ids: &str) -> Result<(), reqwest::Error> {
         self.allow("select_files", torrent_id)?;
