@@ -164,7 +164,8 @@ pub fn show_probably_finished_from(
 
 /// Whether `watch` says its user has finished the title: a played movie, or a show
 /// [`show_probably_finished`] judges done from its title record. First-start setup's labels and its
-/// suggestions use this estimate.
+/// suggestions use this estimate, and so do a Jellyfin link and the "Finished titles" screen,
+/// through `users::finished_by_history`.
 pub(crate) fn probably_finished(
     watch: Option<&TitleWatch>,
     media_type: &MediaType,
@@ -1080,7 +1081,18 @@ mod tests {
         assert!(!film_offered(&[], &[("u1", played_film())], &["u1"]));
         // An entry for another title does not list this one.
         let other = entry_made("u1", MediaType::Show, 1, EntryOrigin::Setup);
-        assert!(!film_offered(&[other], &[("u1", played_film())], &["u1"]));
+        assert!(!film_offered(
+            std::slice::from_ref(&other),
+            &[("u1", played_film())],
+            &["u1"]
+        ));
+        // Listed, the same title with the same history is offered.
+        let listed = entry_made("u1", MediaType::Movie, 1, EntryOrigin::Setup);
+        assert!(film_offered(
+            &[other, listed],
+            &[("u1", played_film())],
+            &["u1"]
+        ));
     }
 
     #[test]
@@ -1090,7 +1102,15 @@ mod tests {
         let finished = entry_made("u2", MediaType::Movie, 1, EntryOrigin::Setup);
         let watch = [("u1", played_film()), ("u2", played_film())];
         assert!(!film_offered(&[kept.clone()], &watch, &["u1", "u2"]));
-        assert!(!film_offered(&[kept, finished], &watch, &["u1", "u2"]));
+        assert!(!film_offered(
+            &[kept.clone(), finished.clone()],
+            &watch,
+            &["u1", "u2"]
+        ));
+        // Without the mark, the same entries are offered.
+        kept.keep_forever = false;
+        assert!(film_offered(&[kept.clone()], &watch, &["u1", "u2"]));
+        assert!(film_offered(&[kept, finished], &watch, &["u1", "u2"]));
     }
 
     #[test]
@@ -1145,12 +1165,16 @@ mod tests {
             );
         }
         // One such entry beside one made at setup is enough to keep the title off the screen.
-        let entries = [
+        let mut entries = [
             entry_made("u1", MediaType::Movie, 1, EntryOrigin::Setup),
             entry_made("u2", MediaType::Movie, 1, EntryOrigin::Ui),
         ];
         let watch = [("u1", played_film()), ("u2", played_film())];
         assert!(!film_offered(&entries, &watch, &["u1", "u2"]));
+        // Made at setup, the same entry with the same history is offered.
+        entries[1].origin = EntryOrigin::Setup;
+        assert!(film_offered(&entries, &watch, &["u1", "u2"]));
+        assert!(film_offered(&entries[1..], &watch, &["u2"]));
     }
 
     #[test]

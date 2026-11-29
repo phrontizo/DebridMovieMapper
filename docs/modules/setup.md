@@ -12,7 +12,7 @@ A title starts leaving only when the admin set its row to no list, in the librar
 `SetupDraft` is kept as JSON under the `ui_settings` key `SETUP_DRAFT` (`setup_draft`), so setup survives a restart and resumes at the step it was on.
 It holds the step (`SetupStep`: `Admin`, `Users`, `Trakt`, `Library` or `Confirm`), the users to create, the Trakt mapping and the admin's row choices.
 Its `revision` is a fresh random value on every save, which binds a confirmation to the summary it was sent from (`ui.md`).
-`finished_submitted` says whether the finished titles screen was sent since the library step last went on; that screen is no `SetupStep`, since a new variant would need a schema version step, so the draft is at `Confirm` while it shows (`ui.md`).
+`finished_submitted` says whether the finished titles screen was sent since the library table was last sent and the draft's users last changed; that screen is no `SetupStep`, since a new variant would need a schema version step, so the draft is at `Confirm` while it shows (`ui.md`).
 A draft stored before the field existed reads it as `false`.
 A `DraftUser` has a 16-hex-character id, a name, a role, an Argon2id hash when the user has a password, and an optional Jellyfin link as (Jellyfin id, user name).
 Its `Debug` prints the hash as `<redacted>`.

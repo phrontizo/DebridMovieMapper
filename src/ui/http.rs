@@ -157,6 +157,12 @@ pub(crate) fn media_code(media_type: &MediaType) -> &'static str {
     }
 }
 
+/// A title as one form field names it: `m.<id>` for a movie, `s.<id>` for a show. Setup's library
+/// table and the finished titles tables send it.
+pub(crate) fn title_value(media_type: &MediaType, tmdb_id: u64) -> String {
+    format!("{}.{tmdb_id}", media_code(media_type))
+}
+
 /// Read a request body of at most `max_bytes`. A body that declares a longer length is refused
 /// before any of it is read, and one that runs past the limit is refused at the chunk that crosses
 /// it, so a large body is never read to its end.

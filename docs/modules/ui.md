@@ -110,7 +110,7 @@ Each POST but the confirmation redirects to `/ui/setup` when it is done, and a P
 | `POST /ui/setup/users/remove` | Removes a user other than the first (`SetupDraft::remove_user`). |
 | `POST /ui/setup/users/done` | Goes on to the Trakt step, or to the library step when no Trakt lists are stored. |
 | `POST /ui/setup/trakt` | Gives each stored Trakt name (field `trakt.<slug>`) to a draft user, or skips it. |
-| `POST /ui/setup/library` | Stores the admin's choice for each title the table showed, then goes on to the finished titles screen, or stays on the table after the bulk button. |
+| `POST /ui/setup/library` | Stores the admin's choice for each title the table showed, then goes on to the finished titles screen, or to the confirmation when that screen has nothing to offer, or stays on the table after the bulk button. |
 | `POST /ui/setup/finished` | Sets the row of each ticked title the finished titles screen offers to no list, then goes on to the confirmation. |
 | `POST /ui/setup/confirm` | Finishes setup (`setup::confirm`), when the finished titles screen was sent or has nothing to offer, and the form's `revision` is the draft's. |
 | `POST /ui/setup/back` | Goes one step back, past an absent Trakt step, and stops at the admin step. |
@@ -135,6 +135,7 @@ A row ticked for a user the draft no longer has, from a table drawn before that 
 It applies to the rows the table showed, after the ticks sent with them.
 The table has no other bulk button: the finished titles screen replaced "Let the finished titles leave", and a form that still sends that button's `leave_finished` action stores the ticks it carries and stays on the table, as any action but `next` does.
 Every send of the table clears the draft's `finished_submitted`, and "Next" (`action=next`) moves the draft to `Confirm`, so the finished titles screen is due again each time the table goes on.
+Adding a user, removing one and sending the admin step again clear it too, since each changes the users the screen judges by.
 
 The finished titles screen shows the table of the admin's finished titles page (below), drawn from the draft by `setup::finished_rows`: the listers are the lists the library table chose for each title, "keep forever" is its row's mark, every lister counts as made at setup, and the watch state is the reading the library step uses.
 The titles are not linked, since no title page opens before setup is finished.
@@ -244,19 +245,22 @@ Both routes answer 403 ("Admins only") to a signed-in user who is not an admin, 
 | `POST /ui/finished` | Takes every entry of each ticked title that the rule still offers off the lists, as finished. |
 
 The page reads the lists through `model::load_library`, which also names each title as the library page does, and the watch state with `Store::try_all_watch`.
-It also reads the users and the title records, and a read of the users that does not hold the signed-in admin counts as a failed read, since nobody would then be partway through anything.
+It also reads the users and the title records, and a read of the users that does not hold the signed-in admin counts as a failed read, since a read that fails as a whole reads as no users.
+The users the rule checks for one partway through a title are those the read returned and every user id with watch state for the title, so a user whose row the read skipped, because it does not decode, still keeps a title they are partway through off the page.
 When the lists or the watch state cannot be read, either route answers 503 with "The library could not be read. Try again." and writes nothing.
 
 Above the table are the heading "Finished titles" and a paragraph: "Each title here is on the list of someone who has finished it, and nobody else is partway through it. A title someone keeps forever, or a show that is still running, is never listed."
 Each row has a tick box (field `title`, value `m.<id>` or `s.<id>`), the title linked to its page with its year, "Movie" or "Show", and the names of the users who list it; the rows are sorted by title.
-Below the table is the button "Take these off the lists", with the line "Each title ticked comes off every list and leaves the library on 6 Dec, when the removal delay ends. Until then anyone can put it back from its page." (`short_date` of now plus `REMOVAL_DELAY_SECS`).
+Below the table is the button "Take these off the lists", with the line "Each title ticked comes off every list, and one the library holds leaves it on 6 Dec, when the removal delay ends. Until then anyone can put it back from its page." (`short_date` of now plus `REMOVAL_DELAY_SECS`).
+The page can offer a listed title the library does not hold yet, and taking it off the lists stops its fetch, so the page speaks of leaving only for a title the library holds.
 With nothing to offer, the page says "There are no finished titles to take off the lists." and shows no table and no button.
 
 The POST reads the lists and the watch state again and applies the rule to each ticked title, skipping one that no longer passes, such as a title someone has marked "Keep forever" since the page was drawn.
 For the titles that pass it writes one `Store::apply_list_changes` of a `ListChange::RemoveFinished` for every entry, which the store applies only while the entry is unchanged and not kept forever, so an entry changed between the read and the write is left alone too.
 Each leaves a `LeftReason::Finished` record, and a title that no user lists then has a leaving time.
-It then wakes the reconcile job and the episode monitor (`AppState::reconcile_nudge`) and redirects to `/ui/finished?taken=<n>&skipped=<m>`.
-The page then says "1 title was taken off the lists. It leaves the library on 6 Dec." or "3 titles were taken off the lists. They leave the library on 6 Dec.", or "No title was taken off the lists.", with the date from the page's time.
+When it took any entry off, it then wakes the reconcile job and the episode monitor (`AppState::reconcile_nudge`).
+Either way it redirects to `/ui/finished?taken=<n>&skipped=<m>`.
+The page then says "1 title was taken off the lists. If the library holds it, it leaves on 6 Dec." or "3 titles were taken off the lists. Those the library holds leave it on 6 Dec.", or "No title was taken off the lists.", with the date from the page's time.
 When some ticked titles were skipped, a second sentence says "1 title was left as it is, because something about it changed." or "2 titles were left as they are, because something about them changed."
 The count is of the titles that passed the rule, so a title whose entry changed in the moment between the read and the write is counted as taken although the store left it.
 The form is read up to `MAX_SETUP_FORM_BYTES`, since it sends a field for every title the page offers.

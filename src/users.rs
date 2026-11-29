@@ -10,7 +10,7 @@ use crate::jellyfin_sync::{stored_state_of, updates_for};
 use crate::store::Store;
 use crate::vfs::MediaType;
 use crate::watch_state::TitleWatch;
-use crate::watchlist::{movie_finished, show_probably_finished, ListChange};
+use crate::watchlist::{self, ListChange};
 use tracing::warn;
 
 // `Role`, `UserRecord` and `SessionRecord` are stored as JSON rows (the `users` and `sessions`
@@ -504,19 +504,17 @@ pub struct LinkReading {
 }
 
 /// Whether `watch`, the state the user will have once a link's reading is stored, shows the title
-/// finished for an entry with no `counts_from`: `movie_finished` with no time for a movie, whenever
-/// the play was made, and `show_probably_finished` with the title record for a show. A show the
-/// estimate cannot judge is left to the episode monitor. The "Finished titles" screen judges by it
-/// too (`watchlist::offered_as_finished`).
+/// finished for an entry with no `counts_from`: [`watchlist::probably_finished`], which is
+/// `movie_finished` with no time for a movie, whenever the play was made, and
+/// `show_probably_finished` with the title record for a show. A show the estimate cannot judge is
+/// left to the episode monitor. The "Finished titles" screen judges by it too
+/// (`watchlist::offered_as_finished`).
 pub(crate) fn finished_by_history(
     watch: Option<&TitleWatch>,
     media_type: &MediaType,
     record: Option<&crate::titles::TitleRecord>,
 ) -> bool {
-    match media_type {
-        MediaType::Movie => movie_finished(watch, None),
-        MediaType::Show => show_probably_finished(watch, record),
-    }
+    watchlist::probably_finished(watch, media_type, record)
 }
 
 /// Link a user to a Jellyfin account, taking the account's reading of their watch state as part

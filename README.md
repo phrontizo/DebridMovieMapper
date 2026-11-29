@@ -360,7 +360,7 @@ The navigation has Library, My watchlist, Search and, for an admin, Users and Fi
 - Finished titles, for an admin, lists the titles that are on the lists only of users who have already finished them, with nobody else partway through.
   Every list entry of such a title was made at setup, and an entry made at setup counts only plays made after setup, so the title would otherwise stay.
   A title someone keeps forever, or a show that is still running, is never listed.
-  "Take these off the lists" takes the ticked ones off, and they leave the library after the removal delay unless someone puts one back from its page.
+  "Take these off the lists" takes the ticked ones off, and those the library holds leave it after the removal delay unless someone puts one back from its page.
 - About, linked from the foot of every page, gives the version and the credits: TMDB's logo and notice, the other services the UI relies on, and where the licences of the built-in libraries are.
 
 A title shows one status: on a list, kept forever, leaving on a date, fetching, not found yet, collection or unmatched.

@@ -105,8 +105,9 @@ pub struct SetupDraft {
     /// is the one its summary was drawn from.
     #[serde(default)]
     pub revision: String,
-    /// Whether the "Finished titles" screen was sent since the library step last went on. Until it
-    /// is, the confirmation is shown only while that screen has nothing to offer.
+    /// Whether the "Finished titles" screen was sent since the library table was last sent and the
+    /// draft's users last changed. Until it is, the confirmation is shown only while that screen
+    /// has nothing to offer.
     #[serde(default)]
     pub finished_submitted: bool,
 }
@@ -592,8 +593,8 @@ fn name_of(inputs: &SetupInputs, title: &(MediaType, u64)) -> (String, Option<St
     }
 }
 
-/// The order of setup's tables: by title, then year, type and id.
-fn table_order(
+/// The order of setup's tables and of the finished titles page: by title, then year, type and id.
+pub(crate) fn table_order(
     title: &str,
     year: &Option<String>,
     media_type: &MediaType,

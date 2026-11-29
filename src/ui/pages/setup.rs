@@ -21,7 +21,9 @@ use crate::setup::{
 };
 use crate::store::{title_key, Store, WantedRecord};
 use crate::ui::html::{layout, Nav};
-use crate::ui::http::{page, read_form, redirect, Form, MAX_FORM_BYTES, MAX_SETUP_FORM_BYTES};
+use crate::ui::http::{
+    page, read_form, redirect, title_value, Form, MAX_FORM_BYTES, MAX_SETUP_FORM_BYTES,
+};
 use crate::ui::UiService;
 use crate::users::{validate_new, NewUser, Role};
 use crate::vfs::MediaType;
@@ -291,6 +293,7 @@ where
             }
             let id = form.get("id").unwrap_or_default();
             if s.draft.remove_user(id) {
+                s.draft.finished_submitted = false;
                 return save(ui, &s.draft).await;
             }
             redirect(SETUP)
@@ -397,6 +400,7 @@ async fn post_admin(ui: &UiService, mut s: Setup, form: &Form) -> Response<Body>
         None => s.draft.users.push(admin),
     }
     s.draft.step = SetupStep::Users;
+    s.draft.finished_submitted = false;
     save(ui, &s.draft).await
 }
 
@@ -442,6 +446,7 @@ async fn post_add_user(ui: &UiService, mut s: Setup, form: &Form) -> Response<Bo
         password_hash,
         jellyfin: link,
     });
+    s.draft.finished_submitted = false;
     save(ui, &s.draft).await
 }
 
@@ -464,15 +469,6 @@ async fn post_trakt(ui: &UiService, mut s: Setup, form: &Form) -> Response<Body>
     save(ui, &s.draft).await
 }
 
-/// A title as the library form names it: `m.<id>` or `s.<id>`.
-fn form_key(media_type: &MediaType, tmdb_id: u64) -> String {
-    let disc = match media_type {
-        MediaType::Movie => 'm',
-        MediaType::Show => 's',
-    };
-    format!("{disc}.{tmdb_id}")
-}
-
 /// `POST /ui/setup/library`: the admin's choice for each title the table showed. A row that comes
 /// to its suggestion is dropped from the draft, so it keeps following the suggestion. The bulk
 /// button "mine" puts each row the table showed with no list on the admin's list. "next" goes on
@@ -492,7 +488,7 @@ async fn post_library(ui: &UiService, mut s: Setup, form: &Form, now: u64) -> Re
     };
     let by_key: HashMap<String, &LibraryRow> = rows
         .iter()
-        .map(|r| (form_key(&r.media_type, r.tmdb_id), r))
+        .map(|r| (title_value(&r.media_type, r.tmdb_id), r))
         .collect();
     // Each title's ticks, as `<title>.<user id>`; a title's form key holds one dot.
     let mut ticked: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -1095,7 +1091,7 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
                         }
                         tbody {
                             @for row in &rows {
-                                @let key = form_key(&row.media_type, row.tmdb_id);
+                                @let key = title_value(&row.media_type, row.tmdb_id);
                                 tr {
                                     td {
                                         input type="hidden" name="row" value=(key);
@@ -1773,6 +1769,60 @@ mod tests {
         assert!(f.store.setup_finished_at().await.is_some());
         // Movie 1 stays on Sam's list, as the screen was sent with nothing ticked.
         assert_eq!(f.store.all_list_entries().await.len(), 2);
+    }
+
+    /// A user added, removed or replaced after the finished titles screen was sent, from another
+    /// tab say, changes the draft the screen was drawn from, so the screen is due again.
+    #[tokio::test]
+    async fn a_change_to_the_users_after_the_finished_screen_was_sent_makes_it_due_again() {
+        let (_jellyfin, f) = sam_finished_movie_1().await;
+        f.ui.handle(post(
+            "/ui/setup/library",
+            &format!("{}&action=next", table_as_drawn()),
+        ))
+        .await;
+        let send_screen = || async {
+            f.ui.handle(post("/ui/setup/finished", "")).await;
+            assert!(stored_draft(&f.store).await.finished_submitted);
+        };
+        let shows_screen = || async {
+            let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+            body.contains("<h2>Finished titles</h2>")
+        };
+
+        send_screen().await;
+        assert!(!shows_screen().await, "sent, so the confirmation shows");
+        f.ui.handle(post(
+            "/ui/setup/users/add",
+            "name=Jo&password=password1&role=user",
+        ))
+        .await;
+        let d = stored_draft(&f.store).await;
+        assert_eq!(d.users.len(), 2);
+        assert_eq!(d.step, SetupStep::Confirm);
+        assert!(!d.finished_submitted, "adding a user");
+        assert!(shows_screen().await);
+
+        send_screen().await;
+        f.ui.handle(post(
+            "/ui/setup/users/remove",
+            &format!("id={}", d.users[1].id),
+        ))
+        .await;
+        let d = stored_draft(&f.store).await;
+        assert_eq!(d.users.len(), 1);
+        assert!(!d.finished_submitted, "removing a user");
+        assert!(shows_screen().await);
+
+        send_screen().await;
+        f.ui.handle(post(
+            "/ui/setup/admin",
+            "name=Sam&password=password1&jellyfin=jf-sam",
+        ))
+        .await;
+        let d = stored_draft(&f.store).await;
+        assert_eq!(d.step, SetupStep::Users);
+        assert!(!d.finished_submitted, "sending the admin again");
     }
 
     #[tokio::test]

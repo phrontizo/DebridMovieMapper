@@ -8,10 +8,11 @@
 
 use super::{form_error, message, not_found};
 use crate::error::AppError;
+use crate::setup::table_order;
 use crate::store::ListSnapshot;
 use crate::titles::TitleRecord;
 use crate::ui::html::{layout, title_path, Nav};
-use crate::ui::http::{media_code, page, read_form, redirect, Form, MAX_SETUP_FORM_BYTES};
+use crate::ui::http::{page, read_form, redirect, title_value, Form, MAX_SETUP_FORM_BYTES};
 use crate::ui::model::{load_library, short_date};
 use crate::ui::Ctx;
 use crate::users::{Role, UserRecord};
@@ -50,16 +51,6 @@ pub(crate) struct Row {
     pub listers: Vec<String>,
 }
 
-/// Sort `rows` by title, then year, type and id, as setup's tables are sorted.
-fn sort_rows(rows: &mut [Row]) {
-    rows.sort_by_cached_key(|r| (r.name.to_lowercase(), r.year.clone(), r.title.clone()));
-}
-
-/// The value a title's tick box sends: `m.<id>` for a movie, `s.<id>` for a show.
-fn tick_value(title: &(MediaType, u64)) -> String {
-    format!("{}.{}", media_code(&title.0), title.1)
-}
-
 /// The titles a form ticked, from its `title` fields. A value that names no title is dropped.
 pub(crate) fn ticked(form: &Form) -> BTreeSet<(MediaType, u64)> {
     form.all("title")
@@ -92,7 +83,8 @@ pub(crate) fn table(rows: &[Row], link: bool) -> Markup {
                     @for row in rows {
                         tr {
                             td {
-                                input type="checkbox" name="title" value=(tick_value(&row.title))
+                                input type="checkbox" name="title"
+                                    value=(title_value(&row.title.0, row.title.1))
                                     checked aria-label=(format!("Take {} off the lists", row.name));
                             }
                             td {
@@ -161,8 +153,8 @@ struct Reading<'a> {
 
 /// Read what the rule reads, over `lists`. Fails when the watch state cannot be read
 /// ([`crate::store::Store::try_all_watch`]), since a state taken for none would make a finished
-/// title look unwatched, and when the users read without the signed-in one, since a failed read of
-/// them reads as no users and nobody would then be partway through anything.
+/// title look unwatched, and when the users read without the signed-in one, which a read that
+/// failed as a whole does: it reads as no users.
 async fn read<'a>(ctx: &Ctx, lists: &'a ListSnapshot) -> Result<Reading<'a>, AppError> {
     let store = &ctx.app.store;
     let mut watch: HashMap<(MediaType, u64), HashMap<String, TitleWatch>> = HashMap::new();
@@ -198,14 +190,23 @@ async fn read<'a>(ctx: &Ctx, lists: &'a ListSnapshot) -> Result<Reading<'a>, App
 }
 
 impl Reading<'_> {
-    /// The titles among `among` that the rule offers, in title order.
+    /// The titles among `among` that the rule offers, in title order. The users the rule checks
+    /// for one partway through a title are those the read returned and every user id that has
+    /// watch state for the title, since the read of the users skips a row it cannot decode and
+    /// that user's progress must still keep the title off.
     fn offered(&self, among: impl Fn(&(MediaType, u64)) -> bool) -> Vec<(MediaType, u64)> {
-        let users: Vec<&str> = self.users.iter().map(|u| u.id.as_str()).collect();
         self.entries
             .iter()
             .filter(|(title, _)| among(title))
             .filter(|(title, entries)| {
                 let watch = self.watch.get(*title);
+                let users: BTreeSet<&str> = self
+                    .users
+                    .iter()
+                    .map(|u| u.id.as_str())
+                    .chain(watch.into_iter().flat_map(|w| w.keys().map(String::as_str)))
+                    .collect();
+                let users: Vec<&str> = users.into_iter().collect();
                 offered_as_finished(
                     title,
                     entries,
@@ -271,7 +272,7 @@ async fn show(ctx: &Ctx, notice: Option<String>) -> Response<Body> {
             }
         })
         .collect();
-    sort_rows(&mut rows);
+    rows.sort_by_cached_key(|r| table_order(&r.name, &r.year, &r.title.0, r.title.1));
     let leaves_on = ctx
         .now
         .saturating_add(ctx.app.config.watchlist.removal_delay_secs);
@@ -297,9 +298,9 @@ async fn show(ctx: &Ctx, notice: Option<String>) -> Response<Body> {
                                 button type="submit" { "Take these off the lists" }
                             }
                             p.hint {
-                                "Each title ticked comes off every list and leaves the library on "
-                                (short_date(leaves_on)) ", when the removal delay ends. Until then "
-                                "anyone can put it back from its page."
+                                "Each title ticked comes off every list, and one the library holds "
+                                "leaves it on " (short_date(leaves_on)) ", when the removal delay "
+                                "ends. Until then anyone can put it back from its page."
                             }
                         }
                     }
@@ -376,14 +377,19 @@ fn notice(ctx: &Ctx, query: Option<&str>) -> Option<String> {
     Some(taken_notice(taken, skipped, on))
 }
 
-/// How many titles came off the lists and the date they leave the library (`on`), then, when
-/// `skipped` is not 0, how many were left as they are.
+/// How many titles came off the lists and the date those the library holds leave it (`on`), then,
+/// when `skipped` is not 0, how many were left as they are. A title the library does not hold yet
+/// is no longer fetched, so the sentence about leaving speaks only of those it holds.
 fn taken_notice(taken: usize, skipped: usize, on: u64) -> String {
     let date = short_date(on);
     let taken = match taken {
         0 => "No title was taken off the lists.".to_string(),
-        1 => format!("1 title was taken off the lists. It leaves the library on {date}."),
-        n => format!("{n} titles were taken off the lists. They leave the library on {date}."),
+        1 => format!(
+            "1 title was taken off the lists. If the library holds it, it leaves on {date}."
+        ),
+        n => format!(
+            "{n} titles were taken off the lists. Those the library holds leave it on {date}."
+        ),
     };
     match skipped {
         0 => taken,
@@ -558,8 +564,8 @@ mod tests {
         }
         assert!(
             body.contains(&format!(
-                "Each title ticked comes off every list and leaves the library on {}, when the \
-                 removal delay ends. Until then anyone can put it back from its page.",
+                "Each title ticked comes off every list, and one the library holds leaves it on \
+                 {}, when the removal delay ends. Until then anyone can put it back from its page.",
                 leaving_date()
             )),
             "{body}"
@@ -631,7 +637,7 @@ mod tests {
         let (_, body) = f.get(&to).await;
         assert!(
             body.contains(&format!(
-                "2 titles were taken off the lists. They leave the library on {}.",
+                "2 titles were taken off the lists. Those the library holds leave it on {}.",
                 leaving_date()
             )),
             "{body}"
@@ -689,8 +695,8 @@ mod tests {
         let (_, body) = f.get(location(&resp)).await;
         assert!(
             body.contains(&format!(
-                "1 title was taken off the lists. It leaves the library on {}. 1 title was left \
-                 as it is, because something about it changed.",
+                "1 title was taken off the lists. If the library holds it, it leaves on {}. 1 \
+                 title was left as it is, because something about it changed.",
                 leaving_date()
             )),
             "{body}"
@@ -730,6 +736,50 @@ mod tests {
         // Still offered.
         let (_, body) = f.get(FINISHED).await;
         assert!(body.contains("value=\"m.2\" checked"), "{body}");
+    }
+
+    /// A user the read of the users missed (a row that does not decode is skipped) still has
+    /// watch state, and their being partway through a title keeps it off the page and the POST.
+    #[tokio::test]
+    async fn a_user_missing_from_the_users_read_who_is_partway_through_keeps_the_title_off() {
+        let f = fixture().await;
+        finished_film(&f.store, 1, "Alpha", &[&f.alex]).await;
+        finished_film(&f.store, 2, "Bravo", &[&f.alex]).await;
+        let partway = WatchUpdate {
+            media_type: MediaType::Movie,
+            tmdb_id: 1,
+            item: ItemWatch {
+                season: 0,
+                episode: 0,
+                played: false,
+                position_secs: 600,
+                last_played_at: Some(50),
+            },
+        };
+        f.store
+            .merge_watch("b2b2b2b2b2b2b2b2".into(), vec![partway])
+            .await
+            .unwrap();
+        let alpha: Vec<ListEntry> = f
+            .lists()
+            .await
+            .entries
+            .into_iter()
+            .filter(|e| e.tmdb_id == 1)
+            .collect();
+
+        let (_, body) = f.get(FINISHED).await;
+        assert!(!body.contains("value=\"m.1\""), "{body}");
+        assert!(body.contains("value=\"m.2\" checked"), "{body}");
+        f.post("title=m.1").await;
+        let lists = f.lists().await;
+        let still: Vec<ListEntry> = lists
+            .entries
+            .into_iter()
+            .filter(|e| e.tmdb_id == 1)
+            .collect();
+        assert_eq!(still, alpha);
+        assert!(lists.leaving.is_empty(), "{:?}", lists.leaving);
     }
 
     #[tokio::test]
