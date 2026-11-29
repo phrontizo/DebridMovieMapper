@@ -34,7 +34,7 @@ The inputs most likely to bite, each pinned by a test in the task named:
 1. **A settings record that cannot be read or decoded at start-up.** The service must stop, not seed a new record from the environment over it. A record written by an older shape, with fields missing, must read with the defaults for those fields. (Task 1)
 2. **A contradictory or half-set environment at the seed.** Both provider tokens set, or a proxy address that is not `http`, stops the first start with today's message. A Jellyfin group with two of its three values set seeds as "no Jellyfin", as today. A missing token is not an error. (Task 1)
 3. **A save while a job is mid-run.** A run sees one configuration from start to end, never half of each. (Task 2)
-4. **A secret in an error path.** A form shown again after a refused save, a failed connection test whose error text quotes a URL, a release search address that holds the token. (Tasks 7 and 8)
+4. **A secret in an error path.** A form shown again after a refused save, a failed connection test whose error text quotes a URL, a release search address that holds the token, a failed write to Jellyfin. (Tasks 7, 9 and 10)
 5. **A token for another account, a provider that is down during the test, and a record with no identity yet.** A move must never start by accident, and a token for the same account must never start one. (Tasks 4, 7 and 8)
 
 ---
@@ -153,14 +153,15 @@ The inputs most likely to bite, each pinned by a test in the task named:
   - `connections::test_debrid(kind: ProviderKind, token: &str) -> Result<String, AppError>` (the account id), `test_tmdb(key: &str) -> Result<(), AppError>`, `test_jellyfin(url: &str, key: &str, mount: &str) -> Result<String, AppError>` (the server id). Each has a form that takes a base address, for the tests.
   - `Store::has_owned(&self) -> Result<bool, AppError>`.
   - `pub enum DebridChange { Same, Move }` and `settings::debrid_change(stored: &Identity, old: &DebridSettings, new_provider: &str, new_account: &str, library: LibraryIn) -> DebridChange`, pure. `LibraryIn` is `Empty`, `HeldByNewAccount` or `NotHeldByNewAccount`: whether the library holds a copy and, if so, whether the new token's own listing has the library's copies.
-  - `settings::jellyfin_change(stored: &Identity, new_server: Option<&str>, any_user_linked: bool, an_admin_has_no_password: bool) -> Result<(), &'static str>`, pure, returning the sentence the page shows.
+  - `pub enum JellyfinChange { Same, Move }` and `settings::jellyfin_change(stored: &Identity, new_server: Option<&str>, an_admin_has_no_password: bool) -> Result<JellyfinChange, &'static str>`, pure. `Err` carries the sentence the page shows when rule 17 refuses.
+  - `connections::library_in(store: &Store, kind: ProviderKind, token: &str) -> Result<LibraryIn, AppError>`, which lists the new token's account and compares it with the owned records (a pre-flight ruling: the page cannot work `LibraryIn` out from an account id).
 
 - [ ] **Step 1: Find the two endpoints.** Check each provider's API documentation for the request that returns the account's own id, and Jellyfin's for one that returns the server's id without changing anything. The research names `GET /user` (Real-Debrid), `GET /user/me` (TorBox) and `GET /System/Info/Public` (Jellyfin) from memory only. Say in the report what you checked and where.
 - [ ] **Step 2: Write the failing tests:**
   - Each client, against the loopback server: `account_id_reads_the_id_the_provider_returns`, `account_id_maps_a_401_to_an_error_that_names_no_token`.
   - `server_id_reads_the_servers_id`.
   - `settings::debrid_change` (rule 14): the same provider and account is `Same`. Another account, or the other provider, while the library holds a copy is `Move`. Either while the library is empty is `Same`, since there is nothing to move. With no stored identity (Review focus 5) the listing decides: a new token whose listing has the library's copies is `Same`, and one whose listing lacks them is `Move`. The caller records the new identity in every case.
-  - `settings::jellyfin_change`: another server while a user is linked: refused. Cleared while an admin has no local password: refused. Same server, new key: allowed.
+  - `settings::jellyfin_change` (rules 16 and 17): the same server with a new address or key is `Same`. Another server is `Move`. No stored identity is `Same`, and the caller records the new one. Clearing Jellyfin, or a move, while an admin has no local password is `Err` with the sentence.
   - `src/tasks.rs`: `the_first_tick_with_a_working_connection_records_the_account_and_the_server_when_the_record_has_none`, and `a_provider_that_is_down_leaves_them_unset_and_tries_again_next_tick`.
   - Live, read-only: `tests/integration_test.rs` gains `the_account_id_is_stable_across_two_reads` for whichever provider is configured, printing only "ok"; `tests/jellyfin_live_test.rs` gains the same for `server_id`. Neither prints the id.
 - [ ] **Step 3: See them fail, implement, run the unit suite.**
@@ -221,7 +222,8 @@ The inputs most likely to bite, each pinned by a test in the task named:
   - The provider can be chosen at any time; choosing the other one is a move like any other.
   - The confirmation in this task only records the choice and hands over to Task 8; until Task 8 lands, confirming answers that the move is not available, and saves nothing.
   - A changed token while a release search address is set is refused until the address is typed again or cleared (rule 15), and a failed proxy address shows a message that does not contain the address.
-  - A change to another Jellyfin server while a user is linked is refused (rule 16); clearing Jellyfin while an admin has no local password is refused (rule 17); both sentences are shown.
+  - A change to another Jellyfin server is not saved: the page answers with a confirmation that says what a move does (rules 37 to 43), and until Task 9 lands, confirming answers that the move is not available, and saves nothing.
+  - Clearing Jellyfin, or moving it, while an admin has no local password is refused, and the sentence is shown (rule 17).
   - A saved connection is in use at once: the next call through `app.provider` reaches the new fake, with no restart.
 - [ ] **Step 2: See them fail, implement, run the unit suite.**
 - [ ] **Step 3: Commit** `feat(ui): edit and test the connections on the Settings page`.
@@ -255,7 +257,36 @@ The inputs most likely to bite, each pinned by a test in the task named:
 - [ ] **Step 2: See them fail, implement, run the unit suite.** Before setup is finished there is no move: the library step of setup has not put anything on a list yet, so the connections screen saves a different account as any other value.
 - [ ] **Step 3: Commit** `feat(account): move the library to another debrid account by asking it for the same releases`.
 
-### Task 9: Setup asks for the connections and the settings
+### Task 9: A new Jellyfin server gets the watch state
+
+**Files:**
+- Modify: `src/jellyfin_client.rs`, `src/jellyfin_sync.rs`, `src/watch_state.rs`, `src/store.rs`, `src/users.rs`, `src/ui/pages/settings.rs`, `src/ui/pages/users.rs`, `docs/modules/jellyfin_client.md`, `docs/modules/jellyfin_sync.md`, `docs/modules/watch_state.md`, `docs/modules/users.md`, `docs/modules/ui.md`, `docs/design/watchlists.md`
+- Read first: the spec's rules 37 to 44; `docs/design/watchlists.md`, "Watch state"; `docs/modules/jellyfin_sync.md`.
+
+**Interfaces:**
+- Consumes: `JellyfinChange::Move` (Task 4), the confirmation on the Settings page (Task 7), `AppState::apply_settings` (Task 3), `JellyfinClient::users`, `users::link_jellyfin_with_reading`.
+- Produces:
+  - `JellyfinClient::mark_played(&self, user_id: &str, item_id: &str, played_at: Option<u64>) -> Result<(), AppError>` and `JellyfinClient::set_resume(&self, user_id: &str, item_id: &str, position_secs: u64) -> Result<(), AppError>`.
+  - In the watch state the store keeps for a user: a record of which stored marks have still to be written to the server the user is linked to, behind a field with `#[serde(default)]`, and the identity of the server the state was last in step with.
+  - `users::relink_by_name(store: &Store, jellyfin_users: &[JellyfinUser], now: u64) -> Result<Relinked, AppError>`, with `Relinked { linked: Vec<String>, unlinked: Vec<String> }` holding user names.
+  - `jellyfin_sync::write_outstanding(app: &AppState, now: u64) -> usize`, run by the Jellyfin job after each read, returning how many items it wrote.
+
+- [ ] **Step 1: Find the two requests.** Check Jellyfin's API documents for the request that marks an item played for a user with a date, and the one that sets a resume position, for server version 10.11. Say in the report what you checked and where. The standing rule for the owner's real server is GET requests only: write no live test that sends either request, unless the dispatch for this task says the owner has allowed one.
+- [ ] **Step 2: Write the failing tests:**
+  - The client, against the loopback server: each request is sent as the documents give it, and a failure names no key.
+  - `relink_by_name`: a user whose Jellyfin user name is on the new server is linked to that account; one whose name is not is left unlinked; two users never end up linked to one account (rule 37).
+  - A move confirmed on the Settings page: the links are made again by name, the page lists who was linked and who was not, and each linked user's stored marks are noted as still to be written.
+  - A move while an admin has no local password is refused (rule 38).
+  - `write_outstanding`: for an item the new server holds, a stored played mark is written with its date and a stored resume position is written, and the item is no longer outstanding (rule 39); for a title the server does not hold, nothing is sent and the item stays outstanding, and it is written on the first sync that reports the item (rule 40).
+  - The trap: an unplayed report from the new server for an item still outstanding does not clear the stored mark, and after the write an unplayed report clears it as today (rule 41).
+  - Where the new server already has state: a played mark there is kept though the store has none, a stored played mark is written though the server has none, and of two resume positions the later wins on both sides (rule 42).
+  - A write that fails leaves the item outstanding and the stored state untouched, and the next sync tries it again (rule 43).
+  - A user unlinked and then linked on another server through the users page gets the same writing (rule 44), and a user linked again on the same server gets none.
+  - No log line of a failed write carries the key or the address.
+- [ ] **Step 3: See them fail, implement, run the unit suite.**
+- [ ] **Step 4: Commit** `feat(jellyfin): write the stored watch state to a new Jellyfin server`.
+
+### Task 10: Setup asks for the connections and the settings
 
 **Files:**
 - Modify: `src/setup.rs`, `src/ui/pages/setup.rs`, `src/ui/pages/settings.rs`, `src/app_state.rs`, `src/tasks.rs`, `docs/modules/setup.md`, `docs/modules/ui.md`, `docs/design/watchlists.md`
@@ -277,7 +308,7 @@ The inputs most likely to bite, each pinned by a test in the task named:
 - [ ] **Step 2: See them fail, implement, run the unit suite.**
 - [ ] **Step 3: Commit** `feat(setup): ask for the connections and the settings at first start`.
 
-### Task 10: Compose, the README and the reference pages
+### Task 11: Compose, the README and the reference pages
 
 **Files:**
 - Modify: `compose.yml`, `README.md`, `CLAUDE.md`, `docs/configuration.md`, `docs/architecture.md`, `docs/development.md`, `docs/design/database.md`, `src/config.rs` (the compose test only if its rule must change)

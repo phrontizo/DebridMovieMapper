@@ -21,6 +21,7 @@ The owner wants the settings chosen in the web UI at first start and changed the
   A record seeded from an environment that sets the variable keeps the value set there.
 - Encrypting the database, or settings that differ per user.
 - Copying anything out of the old debrid account when the service moves to another one. The move asks the new account for the same releases; it reads nothing from the old one.
+- Keeping Jellyfin and other players in step with each other, which is stage 3 of the watchlists design. This work writes watch state to Jellyfin only where a change of server makes it necessary.
 
 ## What must not happen
 
@@ -73,7 +74,7 @@ The Settings page groups the rest:
 13. The release search address and proxy are checked for form only, because a real test costs a search.
 14. The record keeps the identity of the debrid account the token belongs to. A token for the same account is saved as any other value. A token for another account, or for the other provider, is a move, and it is saved only after the admin confirms a page that says what a move does (rules 30 to 36). While the library holds no copy there is nothing to move, and no confirmation is asked.
 15. The provider token and the release search are one form, saved together. When a release search address is set and the token changes, the form asks for the address again or for it to be cleared, because the address can hold the old token.
-16. The record keeps the identity of the Jellyfin server. A change to another server is refused while any user is linked to a Jellyfin account, because the links name accounts of the old server.
+16. The record keeps the identity of the Jellyfin server. A new address or key for the same server is saved as any other value. A change to another server is a move, and it is saved only after the admin confirms a page that says what a move does (rules 37 to 44).
 17. Clearing or changing the Jellyfin connection is refused while an admin has no local password, because that admin signs in through Jellyfin.
 18. A connection change replaces everything that depends on it in one step.
 
@@ -109,6 +110,22 @@ The owner decided this on 29 November 2026, in place of a refusal: it makes a mo
 35. The users, the lists and the watch state are untouched. Until a title's copy arrives it shows as being fetched, and a media server sees its files go and come back.
 36. The noted releases survive a restart. The Settings page shows how far the move has got: how many were brought over, how many given up, how many still wait. A second move made while one is running starts again from what the library holds then and what was still waiting.
 
+### Moving to another Jellyfin server
+
+The owner decided this on 29 November 2026, in place of a refusal: "I want the new jellyfin server to get the watch state."
+The service stores each user's watch state per film and episode: whether it was played, when, and a resume position.
+Until this work it only reads that from Jellyfin, and a new server would do harm: it reports every item it holds as unplayed, and an unplayed report clears the stored mark.
+Writing to players in general is stage 3 of the watchlists design; this brings forward the part a change of server needs.
+
+37. Each user's link names an account of the old server, so on a move the links are made again. A user whose Jellyfin user name exists on the new server is linked to that account at once, and the page lists who was linked and who was not. A user with no match is left unlinked, for the admin to link on the users page.
+38. Rule 17 still holds: the move is refused while an admin has no local password, because that admin might not be matched.
+39. For each user linked to the new server, the service writes that user's stored watch state to it: a played mark with its date, and a resume position, for every item the new server holds.
+40. A title the new server does not hold yet has nowhere to take the state, because Jellyfin keeps watch state per item of its own library. The service keeps the state and writes it when the server first reports that item.
+41. Until an item's state has been written, an unplayed report for it from the new server does not clear the stored mark. After it has been written, an unplayed report means what it means today: the user marked the item unplayed there.
+42. Where the new server already has state for an item, a played mark is never undone and the later resume position wins, which is the rule the watchlists design agreed for stage 3.
+43. A failed write is tried again at the next sync, and nothing is cleared on a failure.
+44. The same writing happens whenever a user is linked to an account on a server other than the one their stored state was read from, so unlinking a user and linking them on another server behaves the same way.
+
 ## Approaches to applying a change without a restart
 
 1. Keep one current-settings handle that every job reads at the start of each run, and make each connection a holder whose client can be swapped. Chosen. A save touches only what changed, and a stream in flight keeps the client it started with.
@@ -133,7 +150,10 @@ A reviewer read the first draft as a builder and found places where a plan would
 - Rule 30: a copy whose title is leaving is not moved.
 - Rule 32: a moved release is checked like a fetched one, so a hand-added copy that was never checked is checked on the way.
 - Rule 15: a token change asks for the release search address again when one is set.
-- Rules 16 and 17: the two Jellyfin refusals.
+- Rule 16 at first refused a change to another Jellyfin server while a user was linked. The owner overturned that: see "Moving to another Jellyfin server".
+- Rule 17: clearing or changing Jellyfin is refused while an admin has no local password.
+- Rule 37: users are linked again by their Jellyfin user name.
+- Rule 40: state for a title the new server does not hold is kept and written when the item appears.
 - Rule 21: a change of episode file names waits for an idle library.
 - Rule 27: at setup the defaults that are on need no tick.
 
