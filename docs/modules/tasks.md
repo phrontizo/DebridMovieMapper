@@ -103,6 +103,8 @@ Nor is a title while a copy of it that is in the provider listing has no persist
 A fetch records one `Watchlist` provenance entry per lister (`provenance_from_listers`) merged with the group's provenance.
 It takes its IMDB id from the first non-empty `request.imdb_id` of the title's owned group, else from its `titles` record, else from TMDB's `external_ids`.
 `monitor_episodes` reads each listed show's aired episodes from TMDB and fetches what `plan_episode_actions` plans for the show's listers.
+It reads the list entries with `Store::all_list_entries`, which skips a row it cannot read, and never reads the leaving times.
+So while the leaving times cannot be read, and the reconcile job's list rules fail and end its runs, the monitor still fetches a listed show's missing episodes.
 Before it plans, it takes the show off the list of each lister who has finished it (`take_finished_listers_off`): `watchlist::show_finished` holds for the entry, and the entry is not kept forever.
 That needs a complete aired set and a show that has ended, by the status `titles::ensure_title` returns.
 The monitor asks for the status only when some lister would have finished the show were it ended.

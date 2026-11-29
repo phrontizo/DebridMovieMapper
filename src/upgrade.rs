@@ -6966,9 +6966,14 @@ mod tests {
 
     /// Put movie `tmdb_id` on user a's list.
     async fn list_movie(store: &Store, tmdb_id: u64) {
+        list_title(store, MediaType::Movie, tmdb_id).await
+    }
+
+    /// Put title `tmdb_id` of `media_type` on user a's list.
+    async fn list_title(store: &Store, media_type: MediaType, tmdb_id: u64) {
         let entry = crate::watchlist::new_entry(
             "a",
-            MediaType::Movie,
+            media_type,
             tmdb_id,
             crate::watchlist::EntryOrigin::Ui,
             1,
@@ -7105,6 +7110,128 @@ mod tests {
             store.get_upgrade_checked(&MediaType::Movie, 500).await,
             2_000
         );
+    }
+
+    /// Run the whole pass with canned TMDB answers, so a show's visit needs no TMDB.
+    async fn run_pass_offline(app: &AppState) {
+        run_upgrade_once_with(
+            app,
+            canned_details(Arc::new(AtomicUsize::new(0)), || Ok(fi_film_details())),
+            canned_aired(&[(1, 1)], Arc::new(AtomicUsize::new(0))),
+        )
+        .await;
+    }
+
+    /// The selection of the show's S01E01.
+    async fn show_episode_selection(store: &Store) -> String {
+        store
+            .get_selection(crate::store::episode_slot(SHOW_TMDB, 1, 1))
+            .await
+            .unwrap()
+            .hash
+    }
+
+    /// A leaving show is not visited: no search, no staging, its episode copy, selection and
+    /// cursor untouched. A listed one is upgraded as before.
+    #[tokio::test]
+    async fn a_leaving_show_is_not_visited_and_a_listed_one_is_upgraded() {
+        let h = show_harness_singleton_720_ep().await;
+        h.app
+            .store
+            .set_leaving_if_unlisted(vec![(MediaType::Show, SHOW_TMDB)], 100)
+            .await
+            .unwrap();
+        run_pass_offline(&h.app).await;
+        assert!(h.added.lock().unwrap().is_empty());
+        assert_eq!(show_episode_selection(&h.app.store).await, h.old_720_hash);
+        assert!(h
+            .app
+            .store
+            .get_owned(h.old_720_hash.clone())
+            .await
+            .is_some());
+        assert_eq!(
+            h.app
+                .store
+                .get_upgrade_checked(&MediaType::Show, SHOW_TMDB)
+                .await,
+            0
+        );
+
+        let h = show_harness_singleton_720_ep().await;
+        list_title(&h.app.store, MediaType::Show, SHOW_TMDB).await;
+        run_pass_offline(&h.app).await;
+        assert_eq!(*h.added.lock().unwrap(), vec![h.cand_1080_hash.clone()]);
+        assert_eq!(show_episode_selection(&h.app.store).await, h.cand_1080_hash);
+    }
+
+    /// A film and a show sharing id [`SHOW_TMDB`], each with a copy in the listing: the film's
+    /// `hold` ([`put_movie_copy`], IMDB id `tt1`) and the show's S01E01 `e720` (IMDB id `tt9`).
+    /// The scraper offers nothing, so a visit is a search and no more.
+    async fn film_and_show_sharing_an_id() -> (Store, AppState, Arc<MockScraper>) {
+        let store = mem_store().await;
+        let film = put_movie_copy(&store, SHOW_TMDB, "tt1", "hold").await;
+        store
+            .put_owned("e720".into(), ep_record(1, 1, q720_web()))
+            .await
+            .unwrap();
+        store
+            .put_selection(
+                crate::store::episode_slot(SHOW_TMDB, 1, 1),
+                SelectionEntry {
+                    hash: "e720".into(),
+                    file_path: "old720.mkv".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let scraper = Arc::new(MockScraper::default());
+        let show = Torrent {
+            id: "told720".into(),
+            hash: "e720".into(),
+            status: "downloaded".into(),
+            ..Default::default()
+        };
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: vec![film, show],
+            ..Default::default()
+        });
+        let app = app_with(scraper.clone(), provider, store.clone());
+        (store, app, scraper)
+    }
+
+    /// A film and a show of the same id, one leaving and the other listed: only the listed one is
+    /// visited, and the leaving one's cursor is left as it was.
+    #[tokio::test]
+    async fn a_film_and_a_show_sharing_an_id_are_judged_apart() {
+        let (store, app, scraper) = film_and_show_sharing_an_id().await;
+        store
+            .set_leaving_if_unlisted(vec![(MediaType::Movie, SHOW_TMDB)], 100)
+            .await
+            .unwrap();
+        list_title(&store, MediaType::Show, SHOW_TMDB).await;
+        run_pass_offline(&app).await;
+        assert_eq!(scraper.asked(), vec!["tt9".to_string()], "the show only");
+        assert_eq!(
+            store
+                .get_upgrade_checked(&MediaType::Movie, SHOW_TMDB)
+                .await,
+            0
+        );
+
+        let (store, app, scraper) = film_and_show_sharing_an_id().await;
+        list_title(&store, MediaType::Movie, SHOW_TMDB).await;
+        store
+            .set_leaving_if_unlisted(vec![(MediaType::Show, SHOW_TMDB)], 100)
+            .await
+            .unwrap();
+        run_pass_offline(&app).await;
+        assert_eq!(scraper.asked(), vec!["tt1".to_string()], "the film only");
+        assert_eq!(
+            store.get_upgrade_checked(&MediaType::Show, SHOW_TMDB).await,
+            0
+        );
+        assert_eq!(show_episode_selection(&store).await, "e720");
     }
 
     fn mirror() -> Provenance {

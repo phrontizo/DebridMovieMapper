@@ -13,7 +13,8 @@ A candidate whose materialise *fails* (provider "already queued", or an add whos
 (5) **File-probe** — `HttpProber` fetches the first 4 MB of the CDN URL and uses the hand-rolled `probe::probe_tracks` (MKV/MP4) to extract audio/subtitle language codes; corrupt probes are blacklisted, wrong-language probes are blacklisted, unknown formats are accepted unless the release's own name tags only a wrong audio language (`AcquisitionEngine::named_wrong_audio`), in which case it is blacklisted as `BadAudio`.
 (6) **Outcome** — `Acquired` (cached + verified), `Pending` (downloading or probe deferred), `NoAcceptableRelease`, or `TemporarilyUnavailable`.
 `observe` monitors Pending torrents each scan tick: stall detection (no progress for `STALL_TIMEOUT_SECS`), deferred probe retry (up to `MAX_VERIFY_ATTEMPTS`), and fail-and-reacquire.
-The re-acquire is skipped for a title that is leaving (it has a leaving time: on no list, waiting for its removal) and whenever the leaving times cannot be read; the rejected copy is deleted and blacklisted either way.
+The re-acquire is skipped for a title that is leaving (it has a leaving time: on no list, waiting for its removal), judged from that title's own leaving time; the rejected copy is deleted and blacklisted either way.
+When that time cannot be read, a title some user lists is still replaced, since a listed title is never leaving, and a title nobody lists, or one whose lists cannot be read either, is not (`docs/modules/acquire.md`).
 The `authoritative_ids` table overrides filename identification for engine-owned torrents; the `blacklist` table prevents re-adding rejected hashes.
 
 ## SP3 — Optimistic-add + asynchronous reconcile (always-on robustness + daily quality)

@@ -216,6 +216,24 @@ fn listed_titles(
     Ok(out)
 }
 
+/// Every row of the `leaving` table, sorted. Fails when the table or a row cannot be read, or a
+/// key names no title. [`Store::try_all_leaving`] and [`Store::list_snapshot`] share it.
+fn leaving_rows(
+    txn: &redb::ReadTransaction,
+) -> Result<Vec<(crate::vfs::MediaType, u64, u64)>, AppError> {
+    let table = txn.open_table(LEAVING_TABLE).map_err(db_err)?;
+    let mut out = Vec::new();
+    for row in table.iter().map_err(db_err)? {
+        let (k, v) = row.map_err(db_err)?;
+        let (media_type, id) = parse_title_key(k.value()).ok_or_else(|| {
+            AppError::Task(format!("leaving row {} has a malformed key", k.value()))
+        })?;
+        out.push((media_type, id, v.value()));
+    }
+    out.sort();
+    Ok(out)
+}
+
 /// Bring the `leaving` table in line with the watchlist for the touched titles: a listed title
 /// loses its row, an unlisted one gets a row holding `now`. Returns the unlisted ones, sorted.
 fn settle_leaving(
@@ -2461,18 +2479,60 @@ impl Store {
     ) -> Result<Vec<(crate::vfs::MediaType, u64, u64)>, AppError> {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+            leaving_rows(&db.begin_read().map_err(db_err)?)
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// The leaving time of one title, read by its key, or `None` when it has none. Fails when the
+    /// table or that row cannot be read; a malformed row of another title does not matter here,
+    /// where it fails [`Store::try_all_leaving`].
+    pub async fn try_leaving_since(
+        &self,
+        media_type: crate::vfs::MediaType,
+        tmdb_id: u64,
+    ) -> Result<Option<u64>, AppError> {
+        let db = self.db.clone();
+        let key = title_key(&media_type, tmdb_id);
+        let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
             let txn = db.begin_read().map_err(db_err)?;
             let table = txn.open_table(LEAVING_TABLE).map_err(db_err)?;
-            let mut out = Vec::new();
+            Ok(table.get(key.as_str()).map_err(db_err)?.map(|v| v.value()))
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Whether any user lists the title, judged from the keys of the `watchlist` table alone, so
+    /// an entry whose value does not decode still counts. A row that reads and lists the title
+    /// answers `true` whatever the other rows hold. Fails when the table cannot be read, or when no
+    /// row read lists the title and some row could not be read.
+    pub async fn try_title_is_listed(
+        &self,
+        media_type: crate::vfs::MediaType,
+        tmdb_id: u64,
+    ) -> Result<bool, AppError> {
+        let db = self.db.clone();
+        let key = title_key(&media_type, tmdb_id);
+        let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+            let txn = db.begin_read().map_err(db_err)?;
+            let table = txn.open_table(WATCHLIST_TABLE).map_err(db_err)?;
+            let mut unread = None;
             for row in table.iter().map_err(db_err)? {
-                let (k, v) = row.map_err(db_err)?;
-                let (media_type, id) = parse_title_key(k.value()).ok_or_else(|| {
-                    AppError::Task(format!("leaving row {} has a malformed key", k.value()))
-                })?;
-                out.push((media_type, id, v.value()));
+                match row {
+                    Ok((k, _)) => {
+                        if k.value()
+                            .split_once('|')
+                            .is_some_and(|(_, title)| title == key)
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    Err(e) => unread = Some(db_err(e)),
+                }
             }
-            out.sort();
-            Ok(out)
+            unread.map_or(Ok(false), Err)
         })
         .await;
         Self::flatten_join_app(result)
@@ -2703,20 +2763,7 @@ impl Store {
                 })?;
                 left.push(record);
             }
-            let mut leaving = Vec::new();
-            for row in txn
-                .open_table(LEAVING_TABLE)
-                .map_err(db_err)?
-                .iter()
-                .map_err(db_err)?
-            {
-                let (k, v) = row.map_err(db_err)?;
-                let (media_type, id) = parse_title_key(k.value()).ok_or_else(|| {
-                    AppError::Task(format!("leaving row {} has a malformed key", k.value()))
-                })?;
-                leaving.push((media_type, id, v.value()));
-            }
-            leaving.sort();
+            let leaving = leaving_rows(&txn)?;
             Ok(ListSnapshot {
                 entries,
                 left,
@@ -2762,6 +2809,20 @@ impl Store {
         txn.delete_table(WATCHLIST_TABLE).unwrap();
         let other: TableDefinition<&str, u64> = TableDefinition::new("watchlist");
         txn.open_table(other).unwrap().insert("x", 1).unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// Test helper: replace the `leaving` table with one of another value type, so no reader can
+    /// open it and no row of it can be read.
+    #[cfg(test)]
+    pub(crate) fn make_leaving_table_unreadable(&self) {
+        let txn = self.db.begin_write().unwrap();
+        txn.delete_table(LEAVING_TABLE).unwrap();
+        let other: TableDefinition<&str, &[u8]> = TableDefinition::new("leaving");
+        txn.open_table(other)
+            .unwrap()
+            .insert("x", b"not a time".as_slice())
+            .unwrap();
         txn.commit().unwrap();
     }
 
@@ -6992,6 +7053,39 @@ mod tests {
         st.put_undecodable_list_row(ListTable::Leaving);
         assert!(st.try_all_leaving().await.is_err());
         assert_eq!(st.all_leaving().await.len(), 2, "all_leaving skips the row");
+    }
+
+    /// `try_leaving_since` reads one title's row by its key: a malformed row of another title does
+    /// not matter, a film and a show of one id are told apart, and an unreadable table fails.
+    #[tokio::test]
+    async fn try_leaving_since_reads_one_titles_row() {
+        let st = Store::in_memory();
+        leaving_at_100(&st, &[(MediaType::Show, 3)]).await;
+        st.put_undecodable_list_row(ListTable::Leaving);
+        assert_eq!(
+            st.try_leaving_since(MediaType::Show, 3).await.unwrap(),
+            Some(100)
+        );
+        assert_eq!(
+            st.try_leaving_since(MediaType::Movie, 3).await.unwrap(),
+            None
+        );
+        st.make_leaving_table_unreadable();
+        assert!(st.try_leaving_since(MediaType::Show, 3).await.is_err());
+    }
+
+    /// `try_title_is_listed` judges from the entry keys alone, so an entry whose value does not
+    /// decode still lists its title; a film and a show of one id are told apart, and an unreadable
+    /// table fails.
+    #[tokio::test]
+    async fn try_title_is_listed_reads_the_entry_keys() {
+        let st = Store::in_memory();
+        assert!(!st.try_title_is_listed(MediaType::Movie, 9).await.unwrap());
+        st.put_undecodable_list_row(ListTable::Entries);
+        assert!(st.try_title_is_listed(MediaType::Movie, 9).await.unwrap());
+        assert!(!st.try_title_is_listed(MediaType::Show, 9).await.unwrap());
+        st.make_watchlist_table_unreadable();
+        assert!(st.try_title_is_listed(MediaType::Movie, 9).await.is_err());
     }
 
     #[tokio::test]

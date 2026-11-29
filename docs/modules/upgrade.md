@@ -3,7 +3,7 @@
 Daily quality-upgrade/downgrade + full-season consolidation engine (SP3).
 `run_upgrade_once` visits every owned title each pass, except a title with `Manual` provenance (never auto-managed, M-1, its mirror and engine copies included), a title that is leaving, and a title whose representative owned record (its lexicographically-first hash) is not yet `Verified`; that title waits, all its copies included, until the record settles.
 A title is leaving while it has a leaving time (on no list, waiting out `REMOVAL_DELAY_SECS`), and it is left out before the queue is built: no stage of the pass searches for it or touches its copies, it takes no budget slot, and its cursor is left as it was, so the next pass after it goes back on a list visits it as soon as its turn allows.
-The pass reads the leaving times with `Store::try_all_leaving`, and when they cannot be read it does nothing (cursors unchanged), since any title might be leaving.
+The pass reads the leaving times with `Store::try_all_leaving`, after the quality backfill and the provider listing, and when they cannot be read it ends there: it searches for nothing, stages nothing and leaves every cursor as it was, since any title might be leaving.
 Until first-start setup is finished (`Store::setup_finished_at`), `run_upgrade_once` returns at once, before the quality backfill and before it lists the provider, because a swap deletes the copies it replaces.
 It takes one provider listing per pass, before it builds the queue, and does nothing on a failed or suspect one (`tasks::listing_is_suspect`).
 Only owned copies in that listing, or `Pending` ones, count as a title's.

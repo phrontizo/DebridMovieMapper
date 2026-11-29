@@ -154,8 +154,6 @@ Setup carries over the IMDB id stored with each Trakt row, so a title that depen
 ### Removal
 
 Removal deletes every copy of the title, engine-acquired and account-mirror alike, through `execute_remove`.
-While a title is leaving nothing new is fetched for it: the upgrade pass leaves it out, and when `observe` reaps a dead or rejected copy of it no replacement is searched for (`docs/modules/upgrade.md`, `docs/modules/acquire.md`).
-Both also fetch nothing when the leaving times cannot be read.
 It is idle-gated (`ReadActivity::all_idle`), so a removal never interrupts a stream, and a deferred removal is retried on a later run.
 A suspect provider listing plans no removal.
 The list rules read the lists through `Store::list_snapshot`, which fails on any table or row it cannot read, so an unreadable list never makes a title look unlisted.
@@ -165,6 +163,11 @@ Just before a title's deletes the run reads the lists again (`tasks::still_due_f
 Once a hash's delete has succeeded, one write records it in `removed_hashes` and forgets its owned record (`Store::mark_removed_and_forget`); when that write fails, both stay and the title is tried again.
 The account mirror refuses a removed hash in a listing fetched before the removal or up to 10 minutes after it (`listing_at <= removed_at + MIRROR_REMOVAL_LAG_SECS`), since the provider's listing can lag a delete.
 A copy the user adds back is therefore adopted at most that much later, goes on the designated user's list and is not removed again.
+
+While a title is leaving nothing new is fetched for it: the upgrade pass leaves it out, and when `observe` reaps a dead or rejected copy of it no replacement is searched for (`docs/modules/upgrade.md`, `docs/modules/acquire.md`).
+The upgrade pass also fetches nothing while the leaving times cannot be read.
+The reap reads only its own title's leaving time, and when that cannot be read it still replaces the copy of a title some user lists; it fetches nothing for a title nobody lists, or when the lists cannot be read either.
+While a leaving time cannot be read the reconcile job fetches nothing, since its list rules fail first, but the episode monitor never reads the leaving times and still fetches a listed show's missing episodes.
 
 A copy with `Manual` provenance (legacy records only) is removed with its title like any other copy.
 Setup suggests "keep forever" for a title that holds one.

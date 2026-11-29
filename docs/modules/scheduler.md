@@ -4,6 +4,7 @@
 `run` always spawns the scan loop, the reconcile job (`reconcile_job`, every `WATCHLIST_SYNC_INTERVAL_SECS`) and the episode monitor (`tasks::monitor_episodes`, every `EPISODE_CHECK_INTERVAL_SECS`).
 A run of `reconcile_job` applies the list rules (`watchlist::maintain_lists`) and then calls `tasks::reconcile_wanted` with the same time, so a title a user has started or finished is on or off their list before the reconcile decides what to fetch and remove.
 When the list rules fail, because a list cannot be read or a write fails, the run is logged at warn and ends there, since an entry the rules could not write may be one that would have kept a title from removal.
+The rules read the leaving times as well (`Store::list_snapshot`), so while one of them cannot be read the run ends there and fetches nothing; `observe` replaces a listed title's dead copy itself then (`docs/modules/acquire.md`).
 Last, the run starts a naming pass (`TitleNamer::start`) and ends without waiting for it.
 The pass fetches the record of each listed title whose record is missing or has no name (`titles::name_unnamed_titles`), so a title setup imported from a Trakt list, whose record has no name, is named on the cards soon after it is listed instead of at the scan loop's next daily pass.
 A record with a name costs one store read and no request however old it is, since the daily pass refreshes ageing records.

@@ -41,7 +41,13 @@ Three more tables hold the watchlists, created by `ensure_schema` with no migrat
 The `watchlist` table holds `ListEntry`s keyed by `<user id>|<m|s>|<tmdb id>` (`all_list_entries`).
 The `list_left` table holds a `LeftRecord` for each entry that left, under the same key (`all_left`).
 The `leaving` table maps a `title_key` to the time its last entry left, and a title has a row only while no user lists it (`all_leaving`); a title nobody lists that never had an entry, such as one in the library before setup, has none.
-`try_all_leaving` reads the same rows, but fails on a read error or a key that names no title, where `all_leaving` skips the row or reads as none; the upgrade pass and `observe`'s re-acquire read it before they fetch, and fetch nothing when it fails.
+`try_all_leaving` reads the same rows, but fails on a read error or a key that names no title, where `all_leaving` skips the row or reads as none; the upgrade pass reads it before it fetches, and fetches nothing when it fails.
+It and `list_snapshot` read the table through one helper (`leaving_rows`), so both fail on the same rows.
+`try_leaving_since` reads one title's row by its key, so a malformed row of another title does not fail it; it fails only when the table or that row cannot be read.
+`try_title_is_listed` says whether any user lists a title, from the `watchlist` keys alone, so an entry whose value does not decode still counts.
+It answers `true` as soon as a row that reads lists the title, and fails when the table cannot be opened, or when no row read lists the title and some row could not be read.
+`observe`'s re-acquire reads both (`docs/modules/acquire.md`).
+`make_leaving_table_unreadable` is their `#[cfg(test)]` helper for a `leaving` table no reader can open.
 `apply_list_changes` applies a batch of `ListChange`s in one write transaction and keeps that rule for every title it touches: a new entry clears the row, and removing the last entry writes one holding the call's `now`.
 An `Add` also deletes that user's `list_left` row for the title, a `Remove` of an existing entry writes one, and a `Remove` or `SetKeep` of an entry that does not exist changes nothing.
 A `RemoveFinished` takes an entry off only while the stored entry is the one the decision was made on: the same `added_at` and `counts_from`, and not kept forever.

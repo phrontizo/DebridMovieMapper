@@ -1779,30 +1779,52 @@ impl AcquisitionEngine {
             return true;
         }
         // A title on no list is leaving, and is removed once its delay is over, so it gets no
-        // replacement. Unread leaving times may hide such a title, so they fetch nothing either: a
-        // listed title's copy comes back through the reconcile job or the episode monitor, which
-        // fetch what a listed title lacks.
-        let title = (media_type_of(req.kind), req.tmdb_id);
-        match self.store.try_all_leaving().await {
-            Ok(leaving)
-                if leaving
-                    .iter()
-                    .any(|(mt, id, _)| (mt, *id) == (&title.0, title.1)) =>
-            {
+        // replacement. The reap asks about this one title only: it reads the title's own leaving
+        // row, so a row of another title that cannot be read does not matter. When that row cannot
+        // be read, a title some user lists is replaced, since the store keeps a leaving time only
+        // while nobody lists the title, and a title nobody lists gets none, since it may be
+        // leaving. When the lists cannot be read either, nothing is fetched; no other job fetches
+        // for the title then, and the reconcile job fetches it once the tables read again.
+        let media_type = media_type_of(req.kind);
+        match self
+            .store
+            .try_leaving_since(media_type.clone(), req.tmdb_id)
+            .await
+        {
+            Ok(Some(_)) => {
                 debug!(
                     "observe: tmdb {} reaped {}; the title is on no list and leaving, so no replacement is fetched",
                     req.tmdb_id, hash
                 );
                 return true;
             }
-            Ok(_) => {}
-            Err(e) => {
-                warn!(
-                    "observe: tmdb {} reaped {}; the leaving times could not be read ({e}), so no replacement is fetched now",
-                    req.tmdb_id, hash
-                );
-                return true;
-            }
+            Ok(None) => {}
+            Err(e) => match self
+                .store
+                .try_title_is_listed(media_type, req.tmdb_id)
+                .await
+            {
+                Ok(true) => {
+                    debug!(
+                        "observe: tmdb {} reaped {}; its leaving time could not be read ({e}), but a user lists it, so it is not leaving and is replaced",
+                        req.tmdb_id, hash
+                    );
+                }
+                Ok(false) => {
+                    warn!(
+                        "observe: tmdb {} reaped {}; its leaving time could not be read ({e}) and no user lists it, so it may be leaving and no replacement is fetched",
+                        req.tmdb_id, hash
+                    );
+                    return true;
+                }
+                Err(lists) => {
+                    warn!(
+                        "observe: tmdb {} reaped {}; neither its leaving time ({e}) nor the lists ({lists}) could be read, so no replacement is fetched now",
+                        req.tmdb_id, hash
+                    );
+                    return true;
+                }
+            },
         }
         let mut req = req.clone();
         self.fill_missing_languages(&mut req).await;
@@ -2776,56 +2798,91 @@ mod tests {
 
     // ── a title that is leaving gets no replacement ──────────────────────
 
-    /// What the lists say of movie 27205 in [`dead_copy_reaped`].
-    #[derive(Debug, Clone, Copy)]
+    /// One step that sets up the lists in [`dead_copies_reaped`], applied in order.
+    #[derive(Debug, Clone)]
     enum Lists {
-        /// On u1's list.
-        Listed,
-        /// On no list, leaving since 100.
-        Leaving,
-        /// The leaving table holds a row nobody can read.
-        Unreadable,
+        /// Put the title on u1's list.
+        List(MediaType),
+        /// Start the title leaving at 100 (it must be on no list).
+        Leave(MediaType),
+        /// Write a leaving row whose key names no title: another title's row that cannot be read.
+        MalformedRowElsewhere,
+        /// Make the whole leaving table unreadable.
+        BreakLeaving,
+        /// Make the whole watchlist table unreadable.
+        BreakWatchlist,
     }
 
-    /// Movie 27205's `Verified` copy `deadhash`, which the provider reports dead, with the lists
-    /// as `lists` says, through one `observe` with fetching on. Returns the store, the torrent ids
-    /// deleted, the torrents added and the scraper.
-    async fn dead_copy_reaped(lists: Lists) -> (Store, Vec<String>, Vec<String>, Arc<MockScraper>) {
-        let st = store();
-        st.put_owned(
-            "deadhash".into(),
-            OwnedRecord {
-                request: req(),
-                provenance: Provenance::watchlist("u1"),
-                added_at: 1,
-                status: OwnedStatus::Verified,
-                provides: vec![],
-                quality: None,
+    /// The request of show 27205's S01E01, with IMDB id `tt2`: a show sharing the film's id.
+    fn show_req() -> AcquireRequest {
+        AcquireRequest {
+            imdb_id: "tt2".into(),
+            kind: MediaKind::Series,
+            season: Some(1),
+            episode: Some(1),
+            metadata: MediaMetadata {
+                media_type: MediaType::Show,
+                ..meta()
             },
-        )
-        .await
-        .unwrap();
-        match lists {
-            Lists::Listed => {
-                let entry = crate::watchlist::new_entry(
-                    "u1",
-                    MediaType::Movie,
-                    27205,
-                    crate::watchlist::EntryOrigin::Ui,
-                    1,
-                    false,
-                );
-                st.apply_list_changes(vec![crate::watchlist::ListChange::Add(entry)], 1)
-                    .await
-                    .unwrap();
-            }
-            Lists::Leaving => {
-                st.set_leaving_if_unlisted(vec![(MediaType::Movie, 27205)], 100)
-                    .await
-                    .unwrap();
-            }
-            Lists::Unreadable => {
-                st.put_undecodable_list_row(crate::store::ListTable::Leaving);
+            ..req()
+        }
+    }
+
+    /// `Verified` copies of title 27205, the film's (`deadfilm`, [`req`]) and/or the show's
+    /// (`deadshow`, [`show_req`]) as `copies` names them, which the provider reports dead, with the
+    /// lists set up by `lists`, through one `observe` with fetching on. Returns the store, the
+    /// torrent ids deleted, the torrents added and the scraper.
+    async fn dead_copies_reaped(
+        copies: &[MediaType],
+        lists: &[Lists],
+    ) -> (Store, Vec<String>, Vec<String>, Arc<MockScraper>) {
+        let st = store();
+        let mut listing = Vec::new();
+        for media_type in copies {
+            let (hash, request) = match media_type {
+                MediaType::Movie => ("deadfilm", req()),
+                MediaType::Show => ("deadshow", show_req()),
+            };
+            st.put_owned(
+                hash.into(),
+                OwnedRecord {
+                    request,
+                    provenance: Provenance::watchlist("u1"),
+                    added_at: 1,
+                    status: OwnedStatus::Verified,
+                    provides: vec![],
+                    quality: None,
+                },
+            )
+            .await
+            .unwrap();
+            listing.push(dead_torrent(&format!("t-{hash}"), hash));
+        }
+        for step in lists {
+            match step {
+                Lists::List(media_type) => {
+                    let entry = crate::watchlist::new_entry(
+                        "u1",
+                        media_type.clone(),
+                        27205,
+                        crate::watchlist::EntryOrigin::Ui,
+                        1,
+                        false,
+                    );
+                    st.apply_list_changes(vec![crate::watchlist::ListChange::Add(entry)], 1)
+                        .await
+                        .unwrap();
+                }
+                Lists::Leave(media_type) => {
+                    st.set_leaving_if_unlisted(vec![(media_type.clone(), 27205)], 100)
+                        .await
+                        .unwrap();
+                }
+                Lists::MalformedRowElsewhere => {
+                    st.put_undecodable_list_row(crate::store::ListTable::Leaving)
+                }
+                Lists::BreakLeaving => st.make_leaving_table_unreadable(),
+                Lists::BreakWatchlist => st.make_watchlist_table_unreadable(),
             }
         }
         let scraper = Arc::new(MockScraper {
@@ -2851,24 +2908,37 @@ mod tests {
             st.clone(),
         );
 
-        eng.observe(&[dead_torrent("d1", "deadhash")]).await;
+        eng.observe(&listing).await;
 
         let deleted = deleted.lock().unwrap().clone();
         let added = added.lock().unwrap().clone();
         (st, deleted, added, scraper)
     }
 
+    /// The film's dead copy reaped with the lists set up by `lists`.
+    async fn dead_copy_reaped(
+        lists: &[Lists],
+    ) -> (Store, Vec<String>, Vec<String>, Arc<MockScraper>) {
+        dead_copies_reaped(&[MediaType::Movie], lists).await
+    }
+
+    /// Whether the film's dead copy was deleted, forgotten and blacklisted, as every reap does.
+    async fn film_copy_reaped(st: &Store, deleted: &[String]) -> bool {
+        deleted == ["t-deadfilm".to_string()]
+            && st.get_owned("deadfilm".into()).await.is_none()
+            && st
+                .is_blacklisted(MediaKind::Movie, 27205, "deadfilm".into())
+                .await
+    }
+
+    use MediaType::{Movie, Show};
+
     /// A dead copy of a leaving title is deleted, blacklisted and forgotten as any dead copy is,
     /// and nothing is searched for in its place.
     #[tokio::test]
     async fn a_dead_copy_of_a_leaving_title_is_reaped_and_not_replaced() {
-        let (st, deleted, added, scraper) = dead_copy_reaped(Lists::Leaving).await;
-        assert_eq!(deleted, vec!["d1".to_string()]);
-        assert!(st.get_owned("deadhash".into()).await.is_none());
-        assert!(
-            st.is_blacklisted(crate::scraper::MediaKind::Movie, 27205, "deadhash".into())
-                .await
-        );
+        let (st, deleted, added, scraper) = dead_copy_reaped(&[Lists::Leave(Movie)]).await;
+        assert!(film_copy_reaped(&st, &deleted).await, "{deleted:?}");
         assert_eq!(scraper.call_count(), 0, "no search for a leaving title");
         assert!(added.is_empty(), "{added:?}");
     }
@@ -2877,27 +2947,85 @@ mod tests {
     /// candidate.
     #[tokio::test]
     async fn a_dead_copy_of_a_listed_title_is_replaced_as_before() {
-        let (st, deleted, added, scraper) = dead_copy_reaped(Lists::Listed).await;
-        assert_eq!(deleted, vec!["d1".to_string()]);
-        assert!(st.get_owned("deadhash".into()).await.is_none());
+        let (st, deleted, added, scraper) = dead_copy_reaped(&[Lists::List(Movie)]).await;
+        assert!(film_copy_reaped(&st, &deleted).await, "{deleted:?}");
         assert_eq!(scraper.call_count(), 1);
         assert_eq!(added.len(), 1, "{added:?}");
     }
 
-    /// When the leaving table cannot be read, the dead copy is still reaped, and nothing is
-    /// searched for: the title may be leaving. A listed title's copy comes back through the
-    /// reconcile job or the episode monitor, which fetch what a listed title lacks.
+    /// The reap reads the title's own leaving row, so a row of another title that cannot be read
+    /// does not matter: a title with no leaving time is replaced, and one with a leaving time is
+    /// not.
     #[tokio::test]
-    async fn with_the_leaving_table_unreadable_a_reap_searches_for_nothing() {
-        let (st, deleted, added, scraper) = dead_copy_reaped(Lists::Unreadable).await;
-        assert_eq!(deleted, vec!["d1".to_string()]);
-        assert!(st.get_owned("deadhash".into()).await.is_none());
+    async fn the_reap_judges_a_title_by_its_own_leaving_row_whatever_another_row_holds() {
+        let (st, deleted, _, scraper) = dead_copy_reaped(&[Lists::MalformedRowElsewhere]).await;
+        assert!(film_copy_reaped(&st, &deleted).await, "{deleted:?}");
+        assert_eq!(scraper.call_count(), 1, "not leaving, so replaced");
+
+        let (st, deleted, _, scraper) =
+            dead_copy_reaped(&[Lists::Leave(Movie), Lists::MalformedRowElsewhere]).await;
+        assert!(film_copy_reaped(&st, &deleted).await, "{deleted:?}");
+        assert_eq!(scraper.call_count(), 0, "leaving, so not replaced");
+    }
+
+    /// When the leaving table cannot be read at all, a title any user lists is replaced, since a
+    /// listed title is never leaving. A title nobody lists may be leaving, so it is not.
+    #[tokio::test]
+    async fn with_the_leaving_table_unreadable_a_listed_title_is_replaced() {
+        let (st, deleted, _, scraper) =
+            dead_copy_reaped(&[Lists::List(Movie), Lists::BreakLeaving]).await;
+        assert!(film_copy_reaped(&st, &deleted).await, "{deleted:?}");
+        assert_eq!(scraper.call_count(), 1);
+
+        let (st, deleted, _, scraper) = dead_copy_reaped(&[Lists::BreakLeaving]).await;
+        assert!(film_copy_reaped(&st, &deleted).await, "{deleted:?}");
+        assert_eq!(scraper.call_count(), 0);
+    }
+
+    /// When neither the leaving table nor the watchlist can be read, the dead copy is still reaped
+    /// and nothing is searched for, though the title is listed: the reap cannot tell.
+    #[tokio::test]
+    async fn with_neither_the_leaving_times_nor_the_lists_readable_nothing_is_searched() {
+        let (st, deleted, added, scraper) = dead_copy_reaped(&[
+            Lists::List(Movie),
+            Lists::BreakLeaving,
+            Lists::BreakWatchlist,
+        ])
+        .await;
+        assert!(film_copy_reaped(&st, &deleted).await, "{deleted:?}");
+        assert_eq!(scraper.call_count(), 0);
+        assert!(added.is_empty(), "{added:?}");
+    }
+
+    /// A dead episode copy of a leaving show gets no replacement, and one of a listed show does.
+    #[tokio::test]
+    async fn a_dead_episode_copy_of_a_leaving_show_is_not_replaced() {
+        let (st, deleted, _, scraper) = dead_copies_reaped(&[Show], &[Lists::Leave(Show)]).await;
+        assert_eq!(deleted, vec!["t-deadshow".to_string()]);
+        assert!(st.get_owned("deadshow".into()).await.is_none());
         assert!(
-            st.is_blacklisted(crate::scraper::MediaKind::Movie, 27205, "deadhash".into())
+            st.is_blacklisted(MediaKind::Series, 27205, "deadshow".into())
                 .await
         );
         assert_eq!(scraper.call_count(), 0);
-        assert!(added.is_empty(), "{added:?}");
+
+        let (_, _, _, scraper) = dead_copies_reaped(&[Show], &[Lists::List(Show)]).await;
+        assert_eq!(scraper.asked(), vec!["tt2".to_string()]);
+    }
+
+    /// A film and a show share id 27205, one leaving and the other listed: each dead copy is judged
+    /// by its own title, so only the listed one's is replaced.
+    #[tokio::test]
+    async fn a_film_and_a_show_sharing_an_id_are_judged_apart() {
+        let (_, deleted, _, scraper) =
+            dead_copies_reaped(&[Movie, Show], &[Lists::Leave(Movie), Lists::List(Show)]).await;
+        assert_eq!(deleted.len(), 2, "{deleted:?}");
+        assert_eq!(scraper.asked(), vec!["tt2".to_string()], "the show's only");
+
+        let (_, deleted, _, scraper) =
+            dead_copies_reaped(&[Movie, Show], &[Lists::List(Movie), Lists::Leave(Show)]).await;
+        assert_eq!(deleted.len(), 2, "{deleted:?}");
+        assert_eq!(scraper.asked(), vec!["tt1".to_string()], "the film's only");
     }
 
     /// A `Pending` copy of a leaving title that `observe` rejects (it resolved no video file past
@@ -2957,6 +3085,11 @@ mod tests {
 
         assert_eq!(*deleted.lock().unwrap(), vec!["tbad".to_string()]);
         assert!(st.get_owned("hbad".into()).await.is_none());
+        assert!(
+            st.is_blacklisted(MediaKind::Movie, 27205, "hbad".into())
+                .await,
+            "a rejected copy is blacklisted as before"
+        );
         assert_eq!(scraper.call_count(), 0);
     }
 

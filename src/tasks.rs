@@ -9958,13 +9958,12 @@ mod reconcile_wanted_tests {
         assert_eq!(rig.scraper.call_count(), 2);
     }
 
-    /// A listed movie whose dead copy `observe` reaps while the leaving table holds a row nobody can
-    /// read gets no replacement from the reap, which cannot tell whether the movie is leaving. The
-    /// next reconcile run fetches it, as it fetches any listed movie the library lacks, so a listed
-    /// title loses nothing by the reap's caution.
+    /// While another title's leaving row cannot be read, the reconcile job fetches nothing: its
+    /// list rules read every leaving row, fail, and end the run before it reconciles. So the reap
+    /// of a listed movie's dead copy must replace it itself, and it does, since it judges the movie
+    /// by the movie's own leaving row.
     #[tokio::test]
-    async fn a_listed_movie_reaped_while_the_leaving_times_are_unreadable_is_fetched_by_the_next_run(
-    ) {
+    async fn a_listed_movie_reaped_while_a_leaving_row_is_unreadable_is_replaced_by_the_reap() {
         let store = mem_store();
         list_movie(&store, 1, EntryOrigin::Ui, 10).await;
         let mut dead = owned_record(1, MediaKind::Movie, Provenance::watchlist("u1"));
@@ -9972,22 +9971,34 @@ mod reconcile_wanted_tests {
         dead.status = OwnedStatus::Verified;
         store.put_owned("deadhash".into(), dead).await.unwrap();
         store.put_undecodable_list_row(crate::store::ListTable::Leaving);
-        let rig = ReconcileRig::new(&store, Arc::new(MockProvider::default()), &[1]).await;
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
+        let scraper = Arc::new(crate::scraper::MockScraper::default());
+        let mut app =
+            super::test_support::app_before_setup(store.clone(), provider.clone(), None, false)
+                .await;
+        let tmdb = app.tmdb_client.clone();
+        app.engine = Arc::new(
+            super::test_support::test_engine(provider, store.clone(), scraper.clone(), None, tmdb)
+                .await,
+        );
+        let (_shutdown, rx) = tokio::sync::watch::channel(false);
+        let namer = crate::scheduler::TitleNamer::new(rx);
+
+        // The real job, in this state, fetches nothing.
+        crate::scheduler::reconcile_job(&app, &namer, 1000).await;
+        assert_eq!(scraper.call_count(), 0, "the job ended at its list rules");
+
+        // The reap replaces the copy.
         let listing = vec![Torrent {
             id: "d1".into(),
             hash: "deadhash".into(),
             status: "dead".into(),
             ..Default::default()
         }];
-
-        rig.engine.observe(&listing).await;
+        app.engine.observe(&listing).await;
 
         assert!(store.get_owned("deadhash".into()).await.is_none());
-        assert_eq!(rig.scraper.call_count(), 0, "the reap fetches nothing");
-
-        rig.run(&store, 1000, 60).await;
-
-        assert_eq!(rig.scraper.asked(), vec!["tt0000001".to_string()]);
+        assert_eq!(scraper.asked(), vec!["tt0000001".to_string()]);
     }
 
     /// A title that has a leaving time and no owned record left loses both its leaving time and
@@ -11421,6 +11432,49 @@ mod monitor_episodes_tests {
         rig.run(&store, NOW + 1, 60).await;
         assert_eq!(rig.scraper.call_count(), 4, "only S01E02 of show 80 is due");
         assert!(missed().await.contains(&episode_slot(80, 1, 2)));
+    }
+
+    /// While the leaving times cannot be read, whether one row of them or the whole table, the
+    /// episode monitor still fetches a listed show's missing episodes: it reads the list entries on
+    /// their own and never the leaving times, so a show's episode a reap could not replace comes
+    /// back through it.
+    #[tokio::test]
+    async fn the_monitor_fetches_a_listed_shows_episodes_while_the_leaving_times_are_unreadable() {
+        use crate::provider::MockProvider;
+        for whole_table in [false, true] {
+            let store = Store::in_memory();
+            super::test_support::list(&store, "u1", MediaType::Show, 80, EntryOrigin::Setup, 10)
+                .await;
+            store
+                .put_title(
+                    MediaType::Show,
+                    80,
+                    super::test_support::title_with_imdb("tt0000080"),
+                )
+                .await
+                .unwrap();
+            if whole_table {
+                store.make_leaving_table_unreadable();
+            } else {
+                store.put_undecodable_list_row(crate::store::ListTable::Leaving);
+            }
+            assert!(store.try_all_leaving().await.is_err());
+            let rig = MonitorRig::new(
+                &store,
+                Arc::new(MockProvider::default()),
+                show_routes(80, &[1]),
+                vec![],
+            )
+            .await;
+
+            rig.run(&store, NOW, 60).await;
+
+            assert_eq!(
+                rig.scraper.asked(),
+                vec!["tt0000080".to_string(), "tt0000080".to_string()],
+                "both aired episodes are searched for (whole table: {whole_table})"
+            );
+        }
     }
 
     /// A show with no IMDB id anywhere cannot be searched. It spends one search of the run's
