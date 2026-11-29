@@ -295,6 +295,8 @@ The suggestion in step 4:
 | Everyone who started it has finished it | The admin's list |
 | It has a legacy `Manual` copy | The admin's list, kept forever |
 
+Since 29 November 2026 a title everyone who started it has finished is suggested for the lists of the users who finished it instead of the admin's (`docs/design/watchlists.md`, "First-start setup").
+
 The admin can change any row to other users or to "no list".
 Two bulk actions exist: "put everything with no list on mine" and "let the finished titles leave".
 A "Finished titles" screen between this step and the confirmation replaced the second one on 29 November 2026 (`docs/design/watchlists.md`, "Finished titles").
@@ -339,7 +341,7 @@ Pages therefore load nothing from other sites.
 The footer links to an About page, which carries the logo and the attribution notice TMDB's terms require.
 
 Mockups from the design conversation are in `.superpowers/brainstorm/2845883-1795881421/content/` (not committed).
-Where a mockup differs from this document, the document is right: the mockups predate the "Collection" status, the wording "added in the UI", and the default that finished titles go on the admin's list.
+Where a mockup differs from this document, the document is right: the mockups predate the "Collection" status, the wording "added in the UI", and the default, since replaced, that finished titles go on the admin's list.
 
 ## Settings
 

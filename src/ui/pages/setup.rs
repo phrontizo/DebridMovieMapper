@@ -945,7 +945,10 @@ fn known_text(s: &Setup, row: &LibraryRow) -> String {
             format!("{} {verb} partway through", and_list(&names))
         }
         Known::NobodyStarted => "Nobody has started it".into(),
-        Known::AllFinished => "Everyone who started it has finished".into(),
+        Known::AllFinished => {
+            let verb = if names.len() == 1 { "has" } else { "have" };
+            format!("{} {verb} finished it", and_list(&names))
+        }
     }
 }
 
@@ -1771,6 +1774,67 @@ mod tests {
         assert_eq!(f.store.all_list_entries().await.len(), 2);
     }
 
+    /// The admin has not watched movie 1, and Jo (linked to `jf-sam`) has played it, so the table
+    /// suggests it for Jo's list alone, and the finished titles screen then offers it, since its
+    /// one lister has finished it. Movie 2, which nobody has started, stays on the admin's list
+    /// and is not offered.
+    #[tokio::test]
+    async fn a_film_only_another_user_played_is_suggested_for_their_list_and_then_offered() {
+        let jellyfin = fake_jellyfin(false).await;
+        let f = before_setup(Some(&jellyfin.base)).await;
+        own(&f.store, MediaType::Movie, 1).await;
+        own(&f.store, MediaType::Movie, 2).await;
+        let jo = "b1b1b1b1b1b1b1b1";
+        let mut jo_user = user(jo, "Jo");
+        jo_user.jellyfin = Some(("jf-sam".into(), "sam".into()));
+        let mut d = draft(vec![admin(), jo_user]);
+        d.step = SetupStep::Library;
+        put_draft(&f.store, &d).await;
+
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains("Jo has finished it"), "{body}");
+        assert!(
+            body.contains(&format!("value=\"m.1.{jo}\" checked")),
+            "{body}"
+        );
+        assert!(
+            !body.contains(&format!("value=\"m.1.{ADMIN}\" checked")),
+            "{body}"
+        );
+        assert!(body.contains("Nobody has started it"), "{body}");
+        assert!(
+            body.contains(&format!("value=\"m.2.{ADMIN}\" checked")),
+            "{body}"
+        );
+        assert!(
+            !body.contains(&format!("value=\"m.2.{jo}\" checked")),
+            "{body}"
+        );
+
+        // The table as drawn goes on.
+        let table = format!("row=m.1&on=m.1.{jo}&row=m.2&on=m.2.{ADMIN}&action=next");
+        f.ui.handle(post("/ui/setup/library", &table)).await;
+        assert!(
+            stored_draft(&f.store).await.rows.is_empty(),
+            "both as suggested"
+        );
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains("<h2>Finished titles</h2>"), "{body}");
+        assert!(body.contains("value=\"m.1\" checked"), "{body}");
+        assert!(body.contains("<td>Jo</td>"), "{body}");
+        assert!(!body.contains("value=\"m.2\""), "{body}");
+
+        f.ui.handle(post("/ui/setup/finished", "title=m.1")).await;
+        assert_eq!(
+            stored_draft(&f.store)
+                .await
+                .rows
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec![(title_key(&MediaType::Movie, 1), no_list())]
+        );
+    }
+
     /// A user added, removed or replaced after the finished titles screen was sent, from another
     /// tab say, changes the draft the screen was drawn from, so the screen is due again.
     #[tokio::test]
@@ -1829,10 +1893,7 @@ mod tests {
     async fn the_library_step_no_longer_has_the_old_button_and_its_old_action_changes_nothing() {
         let (_jellyfin, f) = sam_finished_movie_1().await;
         let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
-        assert!(
-            body.contains("Everyone who started it has finished"),
-            "{body}"
-        );
+        assert!(body.contains("Sam has finished it"), "{body}");
         assert!(!body.contains("Let the finished titles leave"), "{body}");
         assert!(!body.contains("leave_finished"), "{body}");
         assert!(
@@ -2100,10 +2161,7 @@ mod tests {
         let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
         let two = f.store.get_title(MediaType::Show, 2).await.unwrap();
         assert_eq!((two.title.as_str(), two.episode_count), ("Two", Some(1)));
-        assert!(
-            body.contains("Everyone who started it has finished"),
-            "{body}"
-        );
+        assert!(body.contains("Sam has finished it"), "{body}");
         assert!(
             body.contains("Sam is partway through"),
             "show 3 keeps the estimate: {body}"

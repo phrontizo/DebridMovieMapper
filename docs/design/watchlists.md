@@ -293,8 +293,10 @@ The suggestion for a title in the library (`setup::suggest`) takes the first row
 | A stored list that step 3 gave to a user has it | that user's |
 | Some user started it and has not finished | those users' |
 | Nobody has started it | the admin's |
-| Everyone who started it has finished it | the admin's |
+| Everyone who started it has finished it | those users' |
 
+A finished title thus goes on the lists of the people who finished it, which need not include the admin's.
+Every user who lists it has then finished it, so the finished titles screen offers it.
 A title with a `Manual` copy is also suggested "keep forever".
 A suggestion is never no list.
 

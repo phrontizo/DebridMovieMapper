@@ -127,7 +127,7 @@ The id a form posts must be on a list read for that request, and the stored user
 `pages::chosen_link` makes that check, and `pages::jellyfin_field` draws the choice; the users page uses both too.
 When Jellyfin is not configured, or its list cannot be read, the forms offer no link and say why, and a user then needs a password.
 
-The library step's table shows each title with its year and type, what is known about it ("On Sam's Trakt list", "Sam is partway through", "Nobody has started it", "Everyone who started it has finished"), a tick per draft user, "Keep forever", and "No list: leaves" for a title on no list.
+The library step's table shows each title with its year and type, what is known about it ("On Sam's Trakt list", "Sam is partway through", "Nobody has started it", or "Jo has finished it" for a title everyone who started it has finished, naming those users, whose lists it is suggested for), a tick per draft user, "Keep forever", and "No list: leaves" for a title on no list.
 Each row posts `row=<m|s>.<id>`, each tick `on=<m|s>.<id>.<user id>` and each "Keep forever" `keep=<m|s>.<id>`.
 A row that comes to its suggestion is dropped from the draft, so it keeps following the suggestion; any other row is stored.
 A row ticked for a user the draft no longer has, from a table drawn before that user was removed, is left as it was, so it cannot come to no list that way.

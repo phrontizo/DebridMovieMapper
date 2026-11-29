@@ -28,16 +28,18 @@ A row that names a user the draft does not have is ignored, both in the table an
 
 ## Suggestions
 
-`suggest(admin_id, trakt_listers, part_way, started, has_manual_copy)` picks the lists like this:
+`suggest(admin_id, trakt_listers, part_way, finished, has_manual_copy)` picks the lists like this:
 
 | What is known (`Known`) | Suggested lists |
 |---|---|
 | `OnTraktList`: a mapped Trakt list has the title | those users' |
 | `PartWay`: some user started it and has not finished | those users' |
+| `AllFinished`: everyone who started it has finished | the lists of the users who finished it |
 | `NobodyStarted`: nobody has started it | the admin's |
-| `AllFinished`: everyone who started it has finished | the admin's |
 
 The rows are checked in that order, so a Trakt list wins over progress.
+A title only other users finished therefore goes on their lists and not on the admin's, so the finished titles screen can offer it: every user who lists it has finished it.
+The table names them, as "Jo has finished it" or "Jo and Kim have finished it".
 `keep_forever` is suggested for a title with a legacy `Manual` copy.
 A suggestion is never no list.
 

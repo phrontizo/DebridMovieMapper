@@ -168,23 +168,25 @@ pub struct Suggestion {
 }
 
 /// The suggestion for one title. The lists are the users whose mapped Trakt lists have it when
-/// there are any, otherwise the users partway through it, otherwise the admin's. `keep_forever`
-/// is suggested for a title with a legacy `Manual` copy.
+/// there are any, otherwise the users partway through it, otherwise the users who have finished
+/// it, and the admin's when nobody has started it. A finished title therefore goes on the lists of
+/// the people who finished it, which need not include the admin's, so the finished titles screen
+/// can offer it. `keep_forever` is suggested for a title with a legacy `Manual` copy.
 pub fn suggest(
     admin_id: &str,
     trakt_listers: &[String],
     part_way: &[String],
-    started: usize,
+    finished: &[String],
     has_manual_copy: bool,
 ) -> Suggestion {
     let (known, lists) = if !trakt_listers.is_empty() {
         (Known::OnTraktList, trakt_listers.to_vec())
     } else if !part_way.is_empty() {
         (Known::PartWay, part_way.to_vec())
-    } else if started == 0 {
-        (Known::NobodyStarted, vec![admin_id.to_string()])
+    } else if !finished.is_empty() {
+        (Known::AllFinished, finished.to_vec())
     } else {
-        (Known::AllFinished, vec![admin_id.to_string()])
+        (Known::NobodyStarted, vec![admin_id.to_string()])
     };
     Suggestion {
         known,
@@ -442,19 +444,27 @@ pub(crate) fn plan(draft: &SetupDraft, inputs: &SetupInputs, watch: &SetupWatch,
             })
             .map(|u| u.id.clone())
             .collect();
-        let mut started = 0;
+        // Every user who started the title is partway through it or has finished it.
         let mut part_way = Vec::new();
+        let mut finished = Vec::new();
         for u in &draft.users {
             let state = state_of(&u.id, title);
             if !has_started(state) {
                 continue;
             }
-            started += 1;
-            if !probably_finished(state, &title.0, inputs.titles.get(title)) {
+            if probably_finished(state, &title.0, inputs.titles.get(title)) {
+                finished.push(u.id.clone());
+            } else {
                 part_way.push(u.id.clone());
             }
         }
-        let suggestion = suggest(admin_id, &listers, &part_way, started, info.has_manual_copy);
+        let suggestion = suggest(
+            admin_id,
+            &listers,
+            &part_way,
+            &finished,
+            info.has_manual_copy,
+        );
         let choice = match draft.rows.get(&title_key(&title.0, title.1)) {
             Some(row) if draft.row_is_valid(row) => {
                 let mut lists: Vec<String> = Vec::new();
@@ -1140,11 +1150,11 @@ mod tests {
 
     #[test]
     fn the_suggestion_table() {
-        let s = |trakt: &[&str], part: &[&str], started, manual| {
-            suggest("admin", &ids(trakt), &ids(part), started, manual)
+        let s = |trakt: &[&str], part: &[&str], finished: &[&str], manual| {
+            suggest("admin", &ids(trakt), &ids(part), &ids(finished), manual)
         };
         assert_eq!(
-            s(&["u2"], &["u3"], 1, false),
+            s(&["u2"], &["u3"], &["u4"], false),
             Suggestion {
                 known: Known::OnTraktList,
                 lists: ids(&["u2"]),
@@ -1152,7 +1162,7 @@ mod tests {
             }
         );
         assert_eq!(
-            s(&[], &["u3"], 1, false),
+            s(&[], &["u3"], &["u4"], false),
             Suggestion {
                 known: Known::PartWay,
                 lists: ids(&["u3"]),
@@ -1160,7 +1170,7 @@ mod tests {
             }
         );
         assert_eq!(
-            s(&[], &[], 0, false),
+            s(&[], &[], &[], false),
             Suggestion {
                 known: Known::NobodyStarted,
                 lists: ids(&["admin"]),
@@ -1168,14 +1178,15 @@ mod tests {
             }
         );
         assert_eq!(
-            s(&[], &[], 2, false),
+            s(&[], &[], &["u4", "u5"], false),
             Suggestion {
                 known: Known::AllFinished,
-                lists: ids(&["admin"]),
+                lists: ids(&["u4", "u5"]),
                 keep_forever: false
             }
         );
-        assert!(s(&[], &[], 0, true).keep_forever);
+        assert!(s(&[], &[], &[], true).keep_forever);
+        assert!(s(&[], &[], &["u4"], true).keep_forever);
     }
 
     // ── the plan ─────────────────────────────────────────────────────────────
@@ -1271,9 +1282,10 @@ mod tests {
             (r.suggestion.known, r.suggestion.lists.clone())
         };
         assert_eq!(known((MediaType::Movie, 1)), (Known::PartWay, ids(&["u1"])));
+        // Jo finished movie 2 and show 4, so they go on Jo's list, not the admin's.
         assert_eq!(
             known((MediaType::Movie, 2)),
-            (Known::AllFinished, ids(&[ADMIN]))
+            (Known::AllFinished, ids(&["u1"]))
         );
         assert_eq!(
             known((MediaType::Movie, 3)),
@@ -1281,16 +1293,31 @@ mod tests {
         );
         assert_eq!(
             known((MediaType::Show, 4)),
-            (Known::AllFinished, ids(&[ADMIN]))
+            (Known::AllFinished, ids(&["u1"]))
         );
-        // The same test of finished decides `counts_from`: the admin has not finished anything.
-        assert!(p.entries.iter().all(|e| e.counts_from.is_none()));
-        // A finished title that its row gives to Jo counts from now.
+        // The same test of finished decides `counts_from`: Jo's entries for the titles Jo
+        // finished count from now, and no other entry does.
+        let counted: Vec<(&str, u64, Option<u64>)> = p
+            .entries
+            .iter()
+            .map(|e| (e.user_id.as_str(), e.tmdb_id, e.counts_from))
+            .collect();
+        assert_eq!(
+            counted,
+            vec![
+                (ADMIN, 3, None),
+                ("u1", 1, None),
+                ("u1", 2, Some(1000)),
+                ("u1", 4, Some(1000)),
+            ]
+        );
+        // A finished title that its row gives to the admin, who has not finished it, does not.
         let mut d = d;
-        d.rows.insert(key(MediaType::Movie, 2), row(&["u1"], false));
+        d.rows
+            .insert(key(MediaType::Movie, 2), row(&[ADMIN], false));
         let p = plan(&d, &inputs, &watch, 1000);
-        let jo = p.entries.iter().find(|e| e.tmdb_id == 2).unwrap();
-        assert_eq!((jo.user_id.as_str(), jo.counts_from), ("u1", Some(1000)));
+        let admin = p.entries.iter().find(|e| e.tmdb_id == 2).unwrap();
+        assert_eq!((admin.user_id.as_str(), admin.counts_from), (ADMIN, None));
     }
 
     // Notes ruling 6
@@ -2158,6 +2185,57 @@ mod tests {
         );
         assert_eq!(two.suggestion.known, Known::NobodyStarted);
         assert_eq!(two.choice, row(&[], false));
+    }
+
+    /// A title nobody is partway through, that some users have finished, is suggested for the
+    /// lists of every user who finished it, in draft order, and for no one else's: not the
+    /// admin's, who has not watched it. A title nobody has started still goes to the admin.
+    #[tokio::test]
+    async fn a_title_some_users_finished_is_suggested_for_the_lists_of_those_who_finished_it() {
+        let store = Store::in_memory();
+        for id in [1, 2, 3] {
+            own(&store, MediaType::Movie, id).await;
+        }
+        let d = draft(vec![
+            admin(),
+            user("u1", "Jo"),
+            user("u2", "Kim"),
+            user("u3", "Lee"),
+        ]);
+        let mut watch = SetupWatch::new();
+        for (who, id) in [("u2", 1), ("u1", 1), ("u2", 2)] {
+            add_watch(
+                &mut watch,
+                who,
+                (MediaType::Movie, id),
+                vec![played(0, 0, Some(10))],
+            );
+        }
+        let rows = library_rows(&store, &d, &watch).await.unwrap();
+        let suggested = |id: u64| {
+            let r = rows.iter().find(|r| r.tmdb_id == id).unwrap();
+            (
+                r.suggestion.known,
+                r.suggestion.lists.clone(),
+                r.choice.clone(),
+            )
+        };
+        assert_eq!(
+            suggested(1),
+            (
+                Known::AllFinished,
+                ids(&["u1", "u2"]),
+                row(&["u1", "u2"], false)
+            )
+        );
+        assert_eq!(
+            suggested(2),
+            (Known::AllFinished, ids(&["u2"]), row(&["u2"], false))
+        );
+        assert_eq!(
+            suggested(3),
+            (Known::NobodyStarted, ids(&[ADMIN]), row(&[ADMIN], false))
+        );
     }
 
     // ── the watch reading ────────────────────────────────────────────────────
