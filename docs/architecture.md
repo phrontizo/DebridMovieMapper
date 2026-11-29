@@ -17,6 +17,50 @@ None of these fetches or removals happen before first-start setup is finished, a
 
 The project is structured as both a binary (`main.rs`) and a library (`mapper.rs` as lib root).
 
+## Modules
+
+Each module has a page under `docs/modules/`, named after it.
+
+| Module | Purpose |
+|--------|---------|
+| `main.rs` | Start-up, `.env` loading, the accept loop (connection limit, keepalive, `/ui` routing), `--healthcheck`, shutdown |
+| `config.rs` | `Config`: env parsing and validation, `WatchlistConfig`, `load_dotenv` |
+| `app_state.rs` | `AppState`: the shared handles the jobs carry |
+| `scheduler.rs` | `periodic` / `periodic_after`, and `run`, which spawns the jobs |
+| `tasks.rs` | Scan loop (`scan_tick`), account mirror, dedup, reapers and backfills; `reconcile_wanted`, `monitor_episodes` |
+| `provider.rs` | `DebridProvider` trait, `FileLocator`, provider selection, `MockProvider` |
+| `rd_client.rs` | Real-Debrid client |
+| `torbox_client.rs` | TorBox client |
+| `ratelimit.rs` | `AdaptiveRateLimiter` |
+| `identification.rs` | File-name cleaning and TMDB scoring that identify a torrent |
+| `tmdb_client.rs` | TMDB search, details, show status, air dates |
+| `vfs.rs` | In-memory `Movies/` and `Shows/` tree, episode names, `parse_se_all` |
+| `dav_fs.rs` | WebDAV view of the VFS; proxies CDN bytes; triggers repair |
+| `repair.rs` | Repair state machine and instant repair |
+| `reacquire.rs` | `materialise`, for the instant repair only |
+| `read_activity.rs` | `ReadActivity`: the in-memory read tracker behind the idle gates and the start-up grace |
+| `scraper.rs` | `Scraper` trait and `TorrentioScraper` |
+| `release.rs` | Release-name parser, `score` / `rank`, `quality_rank`, `is_target_improvement` |
+| `probe.rs` | MKV/MP4 track reader that checks audio and subtitle languages |
+| `acquire.rs` | `AcquisitionEngine`: optimistic `acquire`, and `observe`, which settles `Pending` torrents |
+| `selection.rs` | Points `selection` slots at the best copy present |
+| `upgrade.rs` | Daily upgrade, corrective downgrade and season consolidation; staging and the staging-intent sweep |
+| `wanted.rs` | Pure reconcile core: `reconcile_title` |
+| `watchlist.rs` | List entries, list rules, `maintain_lists` |
+| `watch_state.rs` | Per-user watch state |
+| `fetch_pacing.rs` | Search budget and back-off |
+| `titles.rs` | Cached TMDB details of a title |
+| `users.rs` | Users, roles, sessions, Jellyfin link |
+| `auth.rs` | Passwords, sessions, sign-in |
+| `setup.rs` | First-start setup |
+| `jellyfin_sync.rs` | Jellyfin watch state, Webhook events |
+| `ui/` | The web UI under `/ui` |
+| `jellyfin_client.rs` | Optional Jellyfin client |
+| `store.rs` | `Store`: redb tables, schema v9 and migrations, typed accessors |
+| `error.rs` | `AppError` (`thiserror`) |
+| `mapper.rs` | Library root, `now_unix_secs()` |
+| `test_log.rs`, `test_loopback.rs` | Test-only log capture and loopback HTTP server |
+
 ## Background tasks (the scheduler model, SP2)
 
 `main.rs` spawns `scheduler::run`, which spins up cooperating independent jobs over the shared `AppState`.
