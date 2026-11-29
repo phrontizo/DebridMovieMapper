@@ -203,7 +203,7 @@ impl TmdbClient {
     /// that answers `404` at once (a client error, so nothing is retried or slept on).
     #[cfg(test)]
     pub(crate) async fn offline() -> Self {
-        let server = crate::trakt_client::test_http::spawn(Vec::new()).await;
+        let server = crate::test_loopback::routes::spawn(Vec::new()).await;
         Self::with_base_url("k".into(), server.base_url).unwrap()
     }
 
@@ -778,7 +778,7 @@ mod tests {
 
     #[tokio::test]
     async fn title_card_makes_one_request_with_external_ids() {
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         let server = spawn(vec![(
             "/movie/45745?api_key=k&append_to_response=external_ids",
             Reply::json(r#"{"title":"Sintel","release_date":"2010-09-27","external_ids":{"imdb_id":"tt1727587"}}"#),
@@ -792,7 +792,7 @@ mod tests {
 
     #[tokio::test]
     async fn poster_fetches_bytes_and_errors_on_a_bad_status() {
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         let server = spawn(vec![("/w185/abc.jpg", Reply::json("IMG"))]).await;
         let mut c = TmdbClient::offline().await;
         c.image_base = server.base_url.clone();
@@ -803,7 +803,7 @@ mod tests {
 
     #[tokio::test]
     async fn poster_refuses_a_path_that_could_leave_the_image_directory() {
-        use crate::trakt_client::test_http::spawn;
+        use crate::test_loopback::routes::spawn;
         let server = spawn(Vec::new()).await;
         let mut c = TmdbClient::offline().await;
         c.image_base = server.base_url.clone();
@@ -824,7 +824,7 @@ mod tests {
     /// a search outside its scope (or in another task) is not counted.
     #[tokio::test]
     async fn track_search_failures_reports_a_failed_search_but_not_an_empty_result() {
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         let ok = spawn(vec![(
             "/search/movie?api_key=k&query=Zzqx",
             Reply::json(r#"{"results":[]}"#),
@@ -903,7 +903,7 @@ mod tests {
     async fn find_by_imdb_rejects_a_malformed_id_without_a_request() {
         // A malformed id short-circuits to Ok(None) before any request — no path interpolation.
         // The client points at a loopback server, which must see no request at all.
-        let server = crate::trakt_client::test_http::spawn(Vec::new()).await;
+        let server = crate::test_loopback::routes::spawn(Vec::new()).await;
         let c = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
         assert_eq!(c.find_by_imdb("../evil").await.unwrap(), None);
         assert_eq!(c.find_by_imdb("").await.unwrap(), None);

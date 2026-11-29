@@ -1029,8 +1029,8 @@ impl PackPrune {
     /// provider `listing`, or adopted earlier this tick. A `Verified`-but-absent record (its torrent
     /// lapsed off the provider) still names its slot, but the VFS then falls back to whichever present
     /// torrent holds the episode — typically this pack — so counting it as coverage would delete the
-    /// only present copy of that episode. For a show nobody tracks on Trakt nothing would bring it
-    /// back (no file left to read, so on-read repair has nothing to repair); for a tracked one,
+    /// only present copy of that episode. For a show no user's list wants nothing would bring it
+    /// back (no file left to read, so on-read repair has nothing to repair); for a wanted one,
     /// `monitor_episodes` (which counts coverage per episode) would re-acquire it needlessly.
     fn resolve(&self, listing: &[crate::rd_client::Torrent]) -> Vec<String> {
         if self.holds_codeless {
@@ -4449,7 +4449,6 @@ mod tests {
             http_client: reqwest::Client::new(),
             scraper,
             engine,
-            trakt_client: None,
             read_activity: Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
             reconcile_nudge: tokio::sync::watch::channel(0).0,
         }

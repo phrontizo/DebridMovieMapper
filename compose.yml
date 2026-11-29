@@ -10,9 +10,8 @@ services:
       # exists only for host-local access/debugging. PORT (in .env) sets the published HOST
       # port; the container always listens on 8080 (rclone and the healthcheck expect it), so
       # do not set a PORT env var below — changing the in-container port breaks the mount.
-      # The Trakt enrolment page (and the future web UI) are served on this SAME port, so they
-      # are reachable only from the host for now (e.g. via an SSH tunnel or a reverse proxy you
-      # add). SP4 splits the UI onto its own authenticated port so the proxy stays host-local.
+      # The web UI is served on this SAME port, so it is reachable only from the host for now
+      # (e.g. via an SSH tunnel or a reverse proxy you add). SP4 splits the UI onto its own authenticated port so the proxy stays host-local.
       - "127.0.0.1:${PORT:-8080}:8080"
     # The settings reach the container ONLY through this list: compose substitutes each ${VAR:-}
     # from .env (next to this file) or the shell environment, and the app's own .env lookup finds
@@ -52,9 +51,9 @@ services:
 
       # ── Acquisition engine ────────────────────────────────────────────────────
       # Tunes how releases are scraped, scored and verified for content the service
-      # acquires (driven by Trakt sync below). An empty value = the documented default.
-      # (Note: ACQUIRE_DEAD_TIMEOUT_SECS / DEDUP_REMOVE_DUPLICATES / REMOVE_FINISHED_SHOWS
-      # below are SP3/Trakt-lifecycle knobs, grouped here for convenience.)
+      # acquires (driven by the users' watchlists). An empty value = the documented default.
+      # (Note: ACQUIRE_DEAD_TIMEOUT_SECS / DEDUP_REMOVE_DUPLICATES below are SP3 knobs, grouped
+      # here for convenience.)
       # Override the scraper addon; default auto-templates Torrentio from the provider token.
       - SCRAPER_ADDON_URL=${SCRAPER_ADDON_URL:-}
       # Route the SCRAPER's traffic (Torrentio/addon) through an HTTP(S) proxy, e.g.
@@ -79,33 +78,6 @@ services:
       - SCRAPER_MIN_INTERVAL_MS=${SCRAPER_MIN_INTERVAL_MS:-}
       # true = actually delete redundant duplicate torrents (default false: dry-run, log only).
       - DEDUP_REMOVE_DUPLICATES=${DEDUP_REMOVE_DUPLICATES:-}
-      # true = auto-remove fully-watched ended non-watchlisted shows (default false: preview, log only).
-      - REMOVE_FINISHED_SHOWS=${REMOVE_FINISHED_SHOWS:-}
-
-      # ── Trakt sync (SP2) ──────────────────────────────────────────────────────
-      # Set BOTH id + secret (from a Trakt API app) to drive the library from users'
-      # watchlists/history. Absent, nothing is acquired from watchlists or watch history, but the
-      # account mirror, dedup and the upgrade engine still work on what is already in the account
-      # (UPGRADE_INTERVAL_SECS=0 stops the upgrade engine replacing and deleting existing copies).
-      # Then link accounts at the /trakt/accounts page on the published port.
-      - TRAKT_CLIENT_ID=${TRAKT_CLIENT_ID:-}
-      - TRAKT_CLIENT_SECRET=${TRAKT_CLIENT_SECRET:-}
-      # Sync + reconcile cadence (secs; default 900, min 60).
-      - TRAKT_SYNC_INTERVAL_SECS=${TRAKT_SYNC_INTERVAL_SECS:-}
-      # Episode-monitor cadence (secs; default 3600, min 300).
-      - TRAKT_EPISODE_CHECK_INTERVAL_SECS=${TRAKT_EPISODE_CHECK_INTERVAL_SECS:-}
-      # Catch-up: a show you've watched that Trakt reports as behind, last watched within this
-      # window, gets every aired episode you haven't watched (including ones that aired before
-      # your last watch). Window: a number of days, weeks, months (30 days) or years, e.g. 90d,
-      # 12w, 6mo (or 6m / "6 months"), 1y; a bare number = days. unset/0 = all-time (default),
-      # which can mean many torrents for a large watch history; an unrecognised value also means
-      # all-time (with a warning in the log).
-      - TRAKT_CATCHUP_LOOKBACK=${TRAKT_CATCHUP_LOOKBACK:-}
-      # Extra host names (comma-separated, no scheme or port) the /trakt pages answer for, e.g. a
-      # reverse proxy's FQDN. IP addresses, localhost, single-label names (debridmoviemapper) and
-      # .local/.lan/.internal/.home.arpa names always work; any other Host is refused (guards
-      # against DNS rebinding).
-      - TRAKT_ENROL_ALLOWED_HOSTS=${TRAKT_ENROL_ALLOWED_HOSTS:-}
 
       # ── Watchlists and web UI ─────────────────────────────────────────────────
       # Watchlist sync cadence (secs; default 900, min 60).

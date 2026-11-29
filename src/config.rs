@@ -49,7 +49,7 @@ fn dotenv_failure(result: &Result<std::path::PathBuf, dotenvy::Error>) -> Option
         Err(dotenvy::Error::LineParse(..)) => Some(
             "Configuration error: a line of .env could not be parsed, and it and every setting \
              after it would be ignored. Quote a value that contains spaces (e.g. \
-             TRAKT_CATCHUP_LOOKBACK=\"6 months\"), and check for an unclosed quote or a stray \
+             SOME_SETTING=\"two words\"), and check for an unclosed quote or a stray \
              backslash. The line is not shown, since it may hold a token."
                 .to_string(),
         ),
@@ -320,87 +320,10 @@ impl QualityPrefs {
     }
 }
 
-/// Trakt sync configuration (SP2). Held by `Config` as `Option<TraktConfig>`.
-///
-/// Present only when both `TRAKT_CLIENT_ID` and `TRAKT_CLIENT_SECRET` are set;
-/// absent means Trakt sync is disabled: the Trakt cycle and episode monitor aren't spawned, while
-/// the scan loop and the upgrade job still run.
-#[derive(Clone, PartialEq, Eq)]
-pub struct TraktConfig {
-    pub client_id: String,
-    pub client_secret: String,
-    /// How often (seconds) to sync the Trakt watched-set. Default 900, min 60.
-    pub sync_interval_secs: u64,
-    /// How often (seconds) to check for new episodes of tracked shows. Default 3600, min 300.
-    pub episode_check_interval_secs: u64,
-    /// Catch-up lookback window (seconds): a show you've watched that Trakt reports as behind gets
-    /// every aired episode you haven't watched acquired (including ones that aired before your last
-    /// watch), but only if you last watched it within this many seconds. `None` = all-time (the
-    /// default) — every show you've ever watched with unwatched aired episodes qualifies.
-    /// Parsed from `TRAKT_CATCHUP_LOOKBACK` by [`parse_lookback`] (e.g. `90d`, `12w`, `6mo`/`6m`,
-    /// `1y`, `6 months`; `0`/unset = all-time).
-    pub catchup_lookback_secs: Option<u64>,
-    /// Extra hostnames the `/trakt` enrolment routes answer for, on top of the built-in
-    /// local-network names (IP literals, `localhost`, single-label names, `.local`/`.lan`/
-    /// `.internal`/`.home.arpa`) — e.g. a reverse proxy's FQDN. Lowercase, no port. Parsed from
-    /// `TRAKT_ENROL_ALLOWED_HOSTS` (comma-separated); empty by default.
-    pub enrol_allowed_hosts: Vec<String>,
-}
-
-// Manual Debug redacts `client_secret` so a `debug!("{config:?}")` (or a panic message) can never
-// leak the Trakt app secret into the logs.
-impl std::fmt::Debug for TraktConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TraktConfig")
-            .field("client_id", &self.client_id)
-            .field("client_secret", &"<redacted>")
-            .field("sync_interval_secs", &self.sync_interval_secs)
-            .field(
-                "episode_check_interval_secs",
-                &self.episode_check_interval_secs,
-            )
-            .field("catchup_lookback_secs", &self.catchup_lookback_secs)
-            .field("enrol_allowed_hosts", &self.enrol_allowed_hosts)
-            .finish()
-    }
-}
-
-/// Parse a catch-up lookback like `90d`, `12w`, `6mo`, `1y` (or a bare number = days) into seconds.
-/// The unit may follow the number after spaces and is case-insensitive: `d`/`day`/`days`,
-/// `w`/`wk`/`week`/`weeks`, `m`/`mo`/`mon`/`month`/`months` (30 days; `m` is a month, never a
-/// minute) and `y`/`yr`/`year`/`years` (365 days). Empty / unset / `0` → `None` (all-time, no
-/// limit). Any other value warns and is treated as all-time rather than failing startup.
-pub fn parse_lookback(raw: &str) -> Option<u64> {
-    const DAY: u64 = 86_400;
-    let s = raw.trim().to_ascii_lowercase();
-    if s.is_empty() {
-        return None;
-    }
-    let digits_end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-    let (num, unit) = s.split_at(digits_end);
-    let unit_secs = match unit.trim_start() {
-        "" | "d" | "day" | "days" => Some(DAY), // bare number → days
-        "w" | "wk" | "week" | "weeks" => Some(7 * DAY),
-        "m" | "mo" | "mon" | "month" | "months" => Some(30 * DAY),
-        "y" | "yr" | "year" | "years" => Some(365 * DAY),
-        _ => None,
-    };
-    match (num.parse::<u64>(), unit_secs) {
-        (Ok(0), Some(_)) => None,
-        (Ok(n), Some(unit_secs)) => Some(n.saturating_mul(unit_secs)),
-        _ => {
-            warn!(
-                "Invalid TRAKT_CATCHUP_LOOKBACK value '{raw}'; treating as all-time. Use a number of \
-                 days, weeks, months or years, e.g. 90d, 12w, 6mo or 1y"
-            );
-            None
-        }
-    }
-}
-
-/// Parse `TRAKT_ENROL_ALLOWED_HOSTS`: comma-separated hostnames, each trimmed, lowercased and stripped
-/// of a trailing root dot; blank entries are skipped. An entry that isn't a bare hostname (a URL, a
-/// port, a path, a space) could never equal a request's hostname, so it is warned about and dropped.
+/// Parse `UI_ALLOWED_HOSTS`: comma-separated host names, each trimmed, lowercased and stripped of a
+/// trailing root dot and of a `:port` suffix (a `Host` header can carry a port); blank entries are
+/// skipped. An entry that isn't a bare host name (a URL, a path, a space) could never equal a
+/// request's host name, so it is warned about and dropped.
 pub fn parse_allowed_hosts(raw: Option<String>) -> Vec<String> {
     let Some(raw) = raw else {
         return Vec::new();
@@ -408,7 +331,13 @@ pub fn parse_allowed_hosts(raw: Option<String>) -> Vec<String> {
     let mut out = Vec::new();
     for entry in raw.split(',') {
         let host = entry.trim().to_ascii_lowercase();
-        let host = host.strip_suffix('.').unwrap_or(&host);
+        let host = match host.rsplit_once(':') {
+            Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+                name
+            }
+            _ => host.as_str(),
+        };
+        let host = host.strip_suffix('.').unwrap_or(host);
         if host.is_empty() {
             continue;
         }
@@ -422,13 +351,34 @@ pub fn parse_allowed_hosts(raw: Option<String>) -> Vec<String> {
             out.push(host.to_string());
         } else {
             warn!(
-                "Ignoring TRAKT_ENROL_ALLOWED_HOSTS entry '{}': expected a bare hostname \
-                 (no scheme, port or path)",
+                "Ignoring UI_ALLOWED_HOSTS entry '{}': expected a bare host name \
+                 (no scheme or path)",
                 entry.trim()
             );
         }
     }
     out
+}
+
+/// Settings the service no longer reads (the Trakt integration and finish-removal). Each is ignored;
+/// start-up warns when one is still set.
+pub const RETIRED_SETTINGS: [&str; 7] = [
+    "TRAKT_CLIENT_ID",
+    "TRAKT_CLIENT_SECRET",
+    "TRAKT_SYNC_INTERVAL_SECS",
+    "TRAKT_EPISODE_CHECK_INTERVAL_SECS",
+    "TRAKT_CATCHUP_LOOKBACK",
+    "TRAKT_ENROL_ALLOWED_HOSTS",
+    "REMOVE_FINISHED_SHOWS",
+];
+
+/// The retired settings that are set to something other than blank, in the order of
+/// [`RETIRED_SETTINGS`]. Reads each name through `lookup`.
+pub fn retired_settings_in_use(lookup: impl Fn(&str) -> Option<String>) -> Vec<&'static str> {
+    RETIRED_SETTINGS
+        .into_iter()
+        .filter(|name| lookup(name).is_some_and(|v| !v.trim().is_empty()))
+        .collect()
 }
 
 /// Settings for the per-user watchlists and the web UI.
@@ -457,24 +407,6 @@ impl WatchlistConfig {
         jellyfin: Option<String>,
         hosts: Option<String>,
     ) -> Self {
-        // A `Host` header can carry a port, so accept `name:8080` here and keep only the name.
-        // `parse_allowed_hosts` itself rejects a port, so strip it first.
-        let hosts = hosts.map(|raw| {
-            raw.split(',')
-                .map(|entry| {
-                    let entry = entry.trim();
-                    match entry.rsplit_once(':') {
-                        Some((name, port))
-                            if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) =>
-                        {
-                            name
-                        }
-                        _ => entry,
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(",")
-        });
         Self {
             sync_interval_secs: parse_num(sync, "WATCHLIST_SYNC_INTERVAL_SECS", 900, 60, None),
             episode_check_interval_secs: parse_num(
@@ -505,94 +437,6 @@ impl WatchlistConfig {
             std::env::var("FETCH_BUDGET_PER_RUN").ok(),
             std::env::var("JELLYFIN_SYNC_INTERVAL_SECS").ok(),
             std::env::var("UI_ALLOWED_HOSTS").ok(),
-        )
-    }
-}
-
-/// `Some((present, missing))` env-var names when exactly one of `TRAKT_CLIENT_ID` /
-/// `TRAKT_CLIENT_SECRET` is non-blank after trimming: Trakt sync is then disabled, which the
-/// operator almost certainly didn't intend. `None` when both or neither are set.
-fn trakt_half_configured(
-    client_id: Option<&str>,
-    client_secret: Option<&str>,
-) -> Option<(&'static str, &'static str)> {
-    let set = |v: Option<&str>| v.is_some_and(|s| !s.trim().is_empty());
-    match (set(client_id), set(client_secret)) {
-        (true, false) => Some(("TRAKT_CLIENT_ID", "TRAKT_CLIENT_SECRET")),
-        (false, true) => Some(("TRAKT_CLIENT_SECRET", "TRAKT_CLIENT_ID")),
-        _ => None,
-    }
-}
-
-impl TraktConfig {
-    /// Pure construction from raw optional values (env-independent, for tests).
-    ///
-    /// Returns `None` unless both `client_id` and `client_secret` are present and
-    /// non-empty after trimming; when only one of them is, it warns naming the missing variable.
-    /// Interval values default and clamp as documented.
-    pub fn from_parts(
-        client_id: Option<String>,
-        client_secret: Option<String>,
-        sync_interval_secs: Option<String>,
-        episode_check_interval_secs: Option<String>,
-        catchup_lookback: Option<String>,
-        enrol_allowed_hosts: Option<String>,
-    ) -> Option<TraktConfig> {
-        if let Some((present, missing)) =
-            trakt_half_configured(client_id.as_deref(), client_secret.as_deref())
-        {
-            warn!("{present} is set but {missing} is not; Trakt sync is disabled");
-        }
-        let client_id = client_id
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())?;
-        let client_secret = client_secret
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())?;
-
-        const DEFAULT_SYNC: u64 = 900;
-        const MIN_SYNC: u64 = 60;
-        const DEFAULT_EPISODE: u64 = 3600;
-        const MIN_EPISODE: u64 = 300;
-
-        let sync_interval_secs = parse_num(
-            sync_interval_secs,
-            "TRAKT_SYNC_INTERVAL_SECS",
-            DEFAULT_SYNC,
-            MIN_SYNC,
-            None,
-        );
-        let episode_check_interval_secs = parse_num(
-            episode_check_interval_secs,
-            "TRAKT_EPISODE_CHECK_INTERVAL_SECS",
-            DEFAULT_EPISODE,
-            MIN_EPISODE,
-            None,
-        );
-
-        let catchup_lookback_secs = catchup_lookback.as_deref().and_then(parse_lookback);
-
-        Some(TraktConfig {
-            client_id,
-            client_secret,
-            sync_interval_secs,
-            episode_check_interval_secs,
-            catchup_lookback_secs,
-            enrol_allowed_hosts: parse_allowed_hosts(enrol_allowed_hosts),
-        })
-    }
-
-    /// Read `TRAKT_CLIENT_ID`, `TRAKT_CLIENT_SECRET`, `TRAKT_SYNC_INTERVAL_SECS`,
-    /// `TRAKT_EPISODE_CHECK_INTERVAL_SECS`, `TRAKT_CATCHUP_LOOKBACK` and
-    /// `TRAKT_ENROL_ALLOWED_HOSTS` from the process environment, then delegate to `from_parts`.
-    pub fn from_env() -> Option<TraktConfig> {
-        Self::from_parts(
-            std::env::var("TRAKT_CLIENT_ID").ok(),
-            std::env::var("TRAKT_CLIENT_SECRET").ok(),
-            std::env::var("TRAKT_SYNC_INTERVAL_SECS").ok(),
-            std::env::var("TRAKT_EPISODE_CHECK_INTERVAL_SECS").ok(),
-            std::env::var("TRAKT_CATCHUP_LOOKBACK").ok(),
-            std::env::var("TRAKT_ENROL_ALLOWED_HOSTS").ok(),
         )
     }
 }
@@ -885,8 +729,6 @@ pub struct Config {
     pub db_path: String,
     pub port: u16,
     pub acquisition: AcquisitionConfig,
-    /// Trakt sync config. `None` when `TRAKT_CLIENT_ID`/`TRAKT_CLIENT_SECRET` are absent.
-    pub trakt: Option<TraktConfig>,
     /// Watchlist and web UI settings. Always present.
     pub watchlist: WatchlistConfig,
     /// Upgrade-engine config (SP3). Always present; `upgrade.enabled()` gates the job.
@@ -895,15 +737,10 @@ pub struct Config {
     /// Default `false` = dry-run (logs the plan only). Set `DEDUP_REMOVE_DUPLICATES=true` to enable
     /// destructive removal once the logged plan has been reviewed.
     pub dedup_remove_duplicates: bool,
-    /// When `true`, a fully-watched ENDED show that isn't watchlisted is auto-removed (Trigger-A
-    /// finish cleanup) — including ones already in the library. Default `false` only *logs* the
-    /// finish-removal candidates (a preview) without removing. Set `REMOVE_FINISHED_SHOWS=true` to
-    /// enable removal once the logged candidates have been reviewed.
-    pub remove_finished_shows: bool,
     /// When `true`, the upgrade engine may perform a CORRECTIVE DOWNGRADE — replacing an owned copy
     /// that is now above `MAX_RESOLUTION` with a ceiling-conforming cached release (deleting the
     /// higher-res copy). Default `false` only *logs* the planned downgrades (a preview). Pure quality
-    /// upgrades are unaffected by this flag. Mirrors `DEDUP_REMOVE_DUPLICATES` / `REMOVE_FINISHED_SHOWS`.
+    /// upgrades are unaffected by this flag. Mirrors `DEDUP_REMOVE_DUPLICATES`.
     pub allow_resolution_downgrade: bool,
     /// Size (bytes) of the FIRST read-ahead fetch when a media file is opened — front-loads the
     /// container header + early index so a player's open/ffprobe burst needs fewer cold CDN
@@ -964,8 +801,8 @@ fn parse_cdn_first_read_bytes(raw: Option<String>) -> u64 {
 }
 
 // Manual Debug redacts the provider token and TMDB API key so a `debug!("{config:?}")` (or a panic
-// message carrying the Config) can never leak credentials. `AcquisitionConfig`/`TraktConfig` have
-// their own redacting Debug impls (proxy URL / Trakt secret).
+// message carrying the Config) can never leak credentials. `AcquisitionConfig` has its
+// own redacting Debug impl (proxy URL).
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
@@ -976,11 +813,9 @@ impl std::fmt::Debug for Config {
             .field("db_path", &self.db_path)
             .field("port", &self.port)
             .field("acquisition", &self.acquisition)
-            .field("trakt", &self.trakt)
             .field("watchlist", &self.watchlist)
             .field("upgrade", &self.upgrade)
             .field("dedup_remove_duplicates", &self.dedup_remove_duplicates)
-            .field("remove_finished_shows", &self.remove_finished_shows)
             .field(
                 "allow_resolution_downgrade",
                 &self.allow_resolution_downgrade,
@@ -1003,7 +838,6 @@ impl Config {
             std::env::var("PORT").ok(),
         )?;
         cfg.acquisition = AcquisitionConfig::from_env();
-        cfg.trakt = TraktConfig::from_env();
         cfg.watchlist = WatchlistConfig::from_env();
         cfg.upgrade = UpgradeConfig::from_env();
         cfg.cdn_first_read_bytes =
@@ -1022,7 +856,6 @@ impl Config {
     fn apply_household_flags(&mut self, lookup: impl Fn(&str) -> Option<String>) {
         let flag = |name: &str| AcquisitionConfig::parse_bool(lookup(name), name, false);
         self.dedup_remove_duplicates = flag("DEDUP_REMOVE_DUPLICATES");
-        self.remove_finished_shows = flag("REMOVE_FINISHED_SHOWS");
         self.allow_resolution_downgrade = flag("ALLOW_RESOLUTION_DOWNGRADE");
     }
 
@@ -1081,11 +914,9 @@ impl Config {
             db_path,
             port,
             acquisition: AcquisitionConfig::default(),
-            trakt: None,
             watchlist: WatchlistConfig::from_parts(None, None, None, None, None, None),
             upgrade: UpgradeConfig::default(),
             dedup_remove_duplicates: false,
-            remove_finished_shows: false,
             allow_resolution_downgrade: false,
             // Default window; `from_env` overrides from `CDN_FIRST_READ_MB`. (Not a `from_parts`
             // parameter — it's a perf knob, not part of the core provider/port/db wiring.)
@@ -1196,14 +1027,6 @@ mod tests {
             None,
         )
         .unwrap();
-        c.trakt = TraktConfig::from_parts(
-            Some("trakt-client-id".into()),
-            Some("trakt-SECRET-secret".into()),
-            None,
-            None,
-            None,
-            None,
-        );
         c.acquisition.scraper_proxy_url = Some("http://user:SECRETpw@proxy:8080".into());
         // A custom Torrentio addon URL embeds the debrid token (`realdebrid=<TOKEN>`), so it too
         // must never be printed verbatim.
@@ -1215,10 +1038,6 @@ mod tests {
             "provider token leaked: {dbg}"
         );
         assert!(!dbg.contains("tmdb-SECRET-key"), "tmdb key leaked: {dbg}");
-        assert!(
-            !dbg.contains("trakt-SECRET-secret"),
-            "trakt secret leaked: {dbg}"
-        );
         assert!(!dbg.contains("SECRETpw"), "proxy creds leaked: {dbg}");
         assert!(
             !dbg.contains("rd-SECRET-addontok"),
@@ -1230,7 +1049,6 @@ mod tests {
         );
         // Non-secret fields are still printed.
         assert!(dbg.contains("RealDebrid"));
-        assert!(dbg.contains("trakt-client-id"));
         assert!(dbg.contains("cdn_first_read_bytes"));
     }
 
@@ -1829,7 +1647,7 @@ mod tests {
 
     #[test]
     fn parse_bool_accepts_all_synonyms_and_falls_back() {
-        // The single crate-wide bool parser backs DEDUP_REMOVE_DUPLICATES / REMOVE_FINISHED_SHOWS,
+        // The single crate-wide bool parser backs DEDUP_REMOVE_DUPLICATES and ALLOW_RESOLUTION_DOWNGRADE,
         // documented to accept true/1/yes/on (and false/0/no/off), case-insensitively.
         for t in ["true", "1", "yes", "on", "ON", "Yes"] {
             assert!(
@@ -1891,130 +1709,58 @@ mod tests {
         );
     }
 
-    // ── TraktConfig tests ────────────────────────────────────────────────────
-
-    fn trakt(
-        id: Option<&str>,
-        secret: Option<&str>,
-        sync: Option<&str>,
-        episode: Option<&str>,
-    ) -> Option<TraktConfig> {
-        TraktConfig::from_parts(
-            id.map(String::from),
-            secret.map(String::from),
-            sync.map(String::from),
-            episode.map(String::from),
-            None, // catchup lookback: covered by its own tests
-            None, // enrol allowed hosts: covered by its own tests
-        )
+    #[test]
+    fn retired_settings_are_reported_only_when_set_to_something() {
+        let env = |name: &str| match name {
+            "TRAKT_CLIENT_ID" => Some("abc".to_string()),
+            "REMOVE_FINISHED_SHOWS" => Some("  ".to_string()),
+            _ => None,
+        };
+        assert_eq!(retired_settings_in_use(env), vec!["TRAKT_CLIENT_ID"]);
     }
 
     #[test]
-    fn parse_lookback_units_and_defaults() {
-        assert_eq!(parse_lookback(""), None); // unset → all-time
-        assert_eq!(parse_lookback("  "), None);
-        assert_eq!(parse_lookback("0"), None); // explicit 0 → all-time
-        assert_eq!(parse_lookback("90"), Some(90 * 86_400)); // bare → days
-        assert_eq!(parse_lookback("90d"), Some(90 * 86_400));
-        assert_eq!(parse_lookback("12w"), Some(12 * 7 * 86_400));
-        assert_eq!(parse_lookback("6mo"), Some(6 * 30 * 86_400));
-        assert_eq!(parse_lookback("3MO"), Some(3 * 30 * 86_400)); // case-insensitive
-        assert_eq!(parse_lookback("garbage"), None); // unparseable → all-time
-
-        // A bare unit with no number (an empty digit run) is unparseable → all-time, not a panic.
-        assert_eq!(parse_lookback("d"), None);
-        assert_eq!(parse_lookback("w"), None);
-        assert_eq!(parse_lookback("mo"), None);
-        // A negative number can't parse as u64 → all-time (never a startup failure).
-        assert_eq!(parse_lookback("-5"), None);
-        assert_eq!(parse_lookback("-5d"), None);
-    }
-
-    #[test]
-    fn parse_lookback_accepts_the_common_unit_spellings() {
-        // An operator who sets the lookback means to BOUND catch-up, and the all-time fallback is
-        // the most expensive setting, so the natural spellings of a bounded window must parse.
-        const DAY: u64 = 86_400;
-        assert_eq!(parse_lookback("6m"), Some(6 * 30 * DAY)); // m = month, not minute
-        assert_eq!(parse_lookback("6 months"), Some(6 * 30 * DAY));
-        assert_eq!(parse_lookback("1month"), Some(30 * DAY));
-        assert_eq!(parse_lookback("2mon"), Some(2 * 30 * DAY));
-        assert_eq!(parse_lookback("1y"), Some(365 * DAY));
-        assert_eq!(parse_lookback("2yr"), Some(2 * 365 * DAY));
-        assert_eq!(parse_lookback("1 year"), Some(365 * DAY));
-        assert_eq!(parse_lookback("2Years"), Some(2 * 365 * DAY));
-        assert_eq!(parse_lookback("90days"), Some(90 * DAY));
-        assert_eq!(parse_lookback("1 day"), Some(DAY));
-        assert_eq!(parse_lookback("12 weeks"), Some(12 * 7 * DAY));
-        assert_eq!(parse_lookback("3wk"), Some(3 * 7 * DAY));
-        assert_eq!(parse_lookback("1week"), Some(7 * DAY));
-        assert_eq!(parse_lookback(" 90 d "), Some(90 * DAY));
-        assert_eq!(parse_lookback("0 months"), None); // 0 → all-time, whatever the unit
-
-        // A unit that is still unknown keeps the documented warn-and-all-time fallback.
-        assert_eq!(parse_lookback("6x"), None);
-        assert_eq!(parse_lookback("6 fortnights"), None);
-        assert_eq!(parse_lookback("months"), None);
-        assert_eq!(parse_lookback("1.5y"), None);
-    }
-
-    #[test]
-    fn parse_lookback_warning_lists_the_accepted_forms() {
-        let logs = captured_warnings(|| {
-            assert_eq!(parse_lookback("6x"), None);
-        });
-        assert!(
-            logs.contains("Invalid TRAKT_CATCHUP_LOOKBACK value '6x'")
-                && logs.contains("treating as all-time"),
-            "an unknown unit must warn, naming the variable: {logs:?}"
+    fn retired_settings_are_reported_in_declared_order() {
+        let env = |name: &str| match name {
+            "REMOVE_FINISHED_SHOWS" => Some("true".to_string()),
+            "TRAKT_CATCHUP_LOOKBACK" => Some("6mo".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            retired_settings_in_use(env),
+            vec!["TRAKT_CATCHUP_LOOKBACK", "REMOVE_FINISHED_SHOWS"]
         );
-        for form in ["90d", "12w", "6mo", "1y"] {
-            assert!(
-                logs.contains(form),
-                "the warning should list the accepted form {form}: {logs:?}"
-            );
+    }
+
+    #[test]
+    fn compose_carries_no_retired_setting() {
+        let compose = include_str!("../compose.yml");
+        for name in RETIRED_SETTINGS {
+            assert!(!compose.contains(name), "{name}");
         }
     }
 
     #[test]
-    fn trakt_catchup_lookback_parsed_into_config() {
-        let t = TraktConfig::from_parts(
-            Some("id".into()),
-            Some("sec".into()),
-            None,
-            None,
-            Some("6mo".into()),
-            None,
-        )
-        .unwrap();
-        assert_eq!(t.catchup_lookback_secs, Some(6 * 30 * 86_400));
-        // unset → all-time (None)
-        let t2 = trakt(Some("id"), Some("sec"), None, None).unwrap();
-        assert_eq!(t2.catchup_lookback_secs, None);
+    fn a_bad_allowed_host_warns_under_the_ui_setting_name() {
+        let logs = captured_warnings(|| {
+            assert_eq!(
+                parse_allowed_hosts(Some("https://a.example, ok.example".into())),
+                vec!["ok.example".to_string()]
+            );
+        });
+        assert!(
+            logs.contains("UI_ALLOWED_HOSTS entry 'https://a.example'"),
+            "{logs:?}"
+        );
+        assert!(!logs.contains("TRAKT"), "{logs:?}");
     }
 
     #[test]
-    fn trakt_enrol_allowed_hosts_parsed_into_config() {
-        let t = TraktConfig::from_parts(
-            Some("id".into()),
-            Some("sec".into()),
-            None,
-            None,
-            None,
-            Some(" Media.Example.com , ,proxy.example.org. ".into()),
-        )
-        .unwrap();
+    fn allowed_hosts_accept_and_drop_a_port() {
         assert_eq!(
-            t.enrol_allowed_hosts,
-            vec![
-                "media.example.com".to_string(),
-                "proxy.example.org".to_string()
-            ],
-            "trimmed, lowercased, root dot dropped, blanks skipped"
+            parse_allowed_hosts(Some("media.example:8080, Other.Example.:443".into())),
+            vec!["media.example".to_string(), "other.example".to_string()]
         );
-        // Unset → no extra hosts (the built-in local-network names still apply).
-        let t2 = trakt(Some("id"), Some("sec"), None, None).unwrap();
-        assert!(t2.enrol_allowed_hosts.is_empty());
     }
 
     #[test]
@@ -2023,7 +1769,7 @@ mod tests {
         // entry is warned about and dropped rather than silently never matching.
         assert_eq!(
             parse_allowed_hosts(Some(
-                "https://a.example, b.example:443, c example, d.example/x, ok.example".into()
+                "https://a.example, c example, d.example/x, ok.example".into()
             )),
             vec!["ok.example".to_string()]
         );
@@ -2032,182 +1778,19 @@ mod tests {
     }
 
     #[test]
-    fn trakt_both_present_uses_defaults() {
-        let t = trakt(Some("id123"), Some("secret456"), None, None).unwrap();
-        assert_eq!(t.client_id, "id123");
-        assert_eq!(t.client_secret, "secret456");
-        assert_eq!(t.sync_interval_secs, 900);
-        assert_eq!(t.episode_check_interval_secs, 3600);
-    }
-
-    #[test]
-    fn trakt_id_absent_gives_none() {
-        assert!(trakt(None, Some("secret"), None, None).is_none());
-    }
-
-    #[test]
-    fn trakt_secret_absent_gives_none() {
-        assert!(trakt(Some("id"), None, None, None).is_none());
-    }
-
-    #[test]
-    fn trakt_both_absent_gives_none() {
-        assert!(trakt(None, None, None, None).is_none());
-    }
-
-    #[test]
-    fn trakt_empty_id_gives_none() {
-        assert!(trakt(Some("  "), Some("secret"), None, None).is_none());
-    }
-
-    #[test]
-    fn trakt_empty_secret_gives_none() {
-        assert!(trakt(Some("id"), Some(""), None, None).is_none());
-    }
-
-    #[test]
-    fn trakt_half_configured_names_the_present_and_missing_variables() {
-        assert_eq!(
-            trakt_half_configured(Some("id"), None),
-            Some(("TRAKT_CLIENT_ID", "TRAKT_CLIENT_SECRET"))
-        );
-        assert_eq!(
-            trakt_half_configured(None, Some("secret")),
-            Some(("TRAKT_CLIENT_SECRET", "TRAKT_CLIENT_ID"))
-        );
-        // Blank counts as unset (compose passes `${TRAKT_CLIENT_SECRET:-}` as an empty value).
-        assert_eq!(
-            trakt_half_configured(Some("id"), Some("  ")),
-            Some(("TRAKT_CLIENT_ID", "TRAKT_CLIENT_SECRET"))
-        );
-        assert_eq!(trakt_half_configured(Some("id"), Some("secret")), None);
-        assert_eq!(trakt_half_configured(None, None), None);
-        assert_eq!(trakt_half_configured(Some(" "), Some("")), None);
-    }
-
-    #[test]
-    fn trakt_half_configured_warns_and_stays_disabled() {
-        // A missing or typo'd secret must be visible, not just the generic "Trakt sync disabled"
-        // info line, while the operator believes Trakt is on.
-        let logs = captured_warnings(|| {
-            assert!(trakt(Some("id"), None, None, None).is_none());
-        });
-        assert!(
-            logs.contains(
-                "TRAKT_CLIENT_ID is set but TRAKT_CLIENT_SECRET is not; Trakt sync is disabled"
-            ),
-            "a half-configured Trakt must warn, naming both variables: {logs:?}"
-        );
-        let logs = captured_warnings(|| {
-            assert!(trakt(None, Some("secret"), None, None).is_none());
-        });
-        assert!(
-            logs.contains("TRAKT_CLIENT_SECRET is set but TRAKT_CLIENT_ID is not"),
-            "{logs:?}"
-        );
-        // Neither set (or both blank, compose's default) is the normal Trakt-off deployment: silent.
-        let logs = captured_warnings(|| {
-            assert!(trakt(None, None, None, None).is_none());
-            assert!(trakt(Some(""), Some("  "), None, None).is_none());
-            assert!(trakt(Some("id"), Some("secret"), None, None).is_some());
-        });
-        assert!(logs.is_empty(), "must not warn: {logs:?}");
-    }
-
-    #[test]
-    fn trakt_sync_interval_clamped() {
-        // Below min → clamped to 60
-        assert_eq!(
-            trakt(Some("id"), Some("s"), Some("5"), None)
-                .unwrap()
-                .sync_interval_secs,
-            60
-        );
-        // Exactly at min → kept as-is (boundary)
-        assert_eq!(
-            trakt(Some("id"), Some("s"), Some("60"), None)
-                .unwrap()
-                .sync_interval_secs,
-            60
-        );
-        // Invalid → default 900
-        assert_eq!(
-            trakt(Some("id"), Some("s"), Some("abc"), None)
-                .unwrap()
-                .sync_interval_secs,
-            900
-        );
-        // Valid above min → kept
-        assert_eq!(
-            trakt(Some("id"), Some("s"), Some("1200"), None)
-                .unwrap()
-                .sync_interval_secs,
-            1200
-        );
-    }
-
-    #[test]
-    fn trakt_episode_check_interval_clamped() {
-        // Below min → clamped to 300
-        assert_eq!(
-            trakt(Some("id"), Some("s"), None, Some("100"))
-                .unwrap()
-                .episode_check_interval_secs,
-            300
-        );
-        // Exactly at min → kept as-is (boundary)
-        assert_eq!(
-            trakt(Some("id"), Some("s"), None, Some("300"))
-                .unwrap()
-                .episode_check_interval_secs,
-            300
-        );
-        // Invalid → default 3600
-        assert_eq!(
-            trakt(Some("id"), Some("s"), None, Some("xyz"))
-                .unwrap()
-                .episode_check_interval_secs,
-            3600
-        );
-        // Valid above min → kept
-        assert_eq!(
-            trakt(Some("id"), Some("s"), None, Some("7200"))
-                .unwrap()
-                .episode_check_interval_secs,
-            7200
-        );
-    }
-
-    #[test]
-    fn config_from_parts_has_trakt_none() {
-        let c = parts(Some("rd"), None, Some("tmdb"), None, None, None).unwrap();
-        assert_eq!(c.trakt, None);
-    }
-
-    #[test]
     fn household_flags_map_each_env_name_to_its_own_field() {
         // Guards against a NAME SWAP that would silently enable destructive duplicate deletion when
-        // the operator meant finished-show removal (or vice-versa). Pure lookup → no env mutation.
+        // the operator meant the resolution downgrade (or vice-versa). Pure lookup, no env mutation.
         let mut c = parts(Some("rd"), None, Some("tmdb"), None, None, None).unwrap();
-        assert!(!c.dedup_remove_duplicates && !c.remove_finished_shows);
-        // Only DEDUP set → only dedup flips.
+        assert!(!c.dedup_remove_duplicates && !c.allow_resolution_downgrade);
+        // Only DEDUP set: only dedup flips.
         c.apply_household_flags(|n| (n == "DEDUP_REMOVE_DUPLICATES").then(|| "yes".to_string()));
         assert!(c.dedup_remove_duplicates, "DEDUP_REMOVE_DUPLICATES → dedup");
         assert!(
-            !c.remove_finished_shows,
-            "DEDUP must NOT set remove_finished_shows"
+            !c.allow_resolution_downgrade,
+            "DEDUP must NOT set allow_resolution_downgrade"
         );
-        // Only REMOVE_FINISHED set → only finished flips (and dedup resets to false).
-        c.apply_household_flags(|n| (n == "REMOVE_FINISHED_SHOWS").then(|| "1".to_string()));
-        assert!(
-            !c.dedup_remove_duplicates,
-            "REMOVE_FINISHED must NOT set dedup"
-        );
-        assert!(
-            c.remove_finished_shows,
-            "REMOVE_FINISHED_SHOWS → remove_finished_shows"
-        );
-        // ALLOW_RESOLUTION_DOWNGRADE wires to allow_resolution_downgrade (and nothing else).
+        // Only ALLOW_RESOLUTION_DOWNGRADE set: only that flips (and dedup resets to false).
         c.apply_household_flags(|n| {
             (n == "ALLOW_RESOLUTION_DOWNGRADE").then(|| "true".to_string())
         });
@@ -2216,14 +1799,12 @@ mod tests {
             "ALLOW_RESOLUTION_DOWNGRADE → allow_resolution_downgrade"
         );
         assert!(
-            !c.dedup_remove_duplicates && !c.remove_finished_shows,
-            "ALLOW_RESOLUTION_DOWNGRADE must not enable the other household flags"
+            !c.dedup_remove_duplicates,
+            "ALLOW_RESOLUTION_DOWNGRADE must not enable dedup"
         );
         // Unset → all default false.
         c.apply_household_flags(|_| None);
-        assert!(
-            !c.dedup_remove_duplicates && !c.remove_finished_shows && !c.allow_resolution_downgrade
-        );
+        assert!(!c.dedup_remove_duplicates && !c.allow_resolution_downgrade);
     }
 
     #[test]

@@ -25,9 +25,6 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     pub scraper: Arc<dyn Scraper>,
     pub engine: Arc<AcquisitionEngine>,
-    /// The Trakt client, present only when Trakt is configured. It serves the `/trakt`
-    /// enrolment page; no job uses it.
-    pub trakt_client: Option<Arc<dyn crate::trakt_client::TraktClient>>,
     /// Proxy read-activity tracker (SP3) — stamped by `dav_fs` reads; read by every idle-gated
     /// destructive pass (the upgrade engine's `torrents_idle`, and `all_idle` for dedup removals,
     /// `execute_remove`, the scan loop's same-hash duplicate deletion and selection repoints).

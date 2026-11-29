@@ -24,9 +24,8 @@ pub enum AppError {
     RateLimited,
 
     /// An upstream API gave an answer the caller can't use: a status it doesn't expect (a Jellyfin
-    /// read or sign-in, a Trakt device-token poll's 5xx), or a successful answer that is incoherent
-    /// (e.g. a Trakt list read whose pagination headers changed between pages, or a page body that
-    /// is not a JSON array). Surfaced as an error so a caller never acts on a silently
+    /// read or sign-in), or a successful answer that is incoherent (e.g. a page body that is not
+    /// the JSON the caller expects). Surfaced as an error so a caller never acts on a silently
     /// truncated/partial read.
     #[error("Unexpected upstream response: {0}")]
     Upstream(String),
@@ -44,8 +43,7 @@ mod tests {
 
     #[test]
     fn rate_limited_variant_displays() {
-        // This variant is the "transient throttle, not an auth failure" signal the Trakt refresh
-        // path returns for a persistent 429 so `refresh_account` does NOT flag needs_reenrolment.
+        // This variant is the "transient throttle, not an auth failure" signal.
         let e = AppError::RateLimited;
         assert_eq!(e.to_string(), "Upstream API rate limit exceeded");
     }
@@ -53,7 +51,7 @@ mod tests {
     #[test]
     fn string_variants_display_with_their_payload() {
         // The hand-written `#[error(...)]` format strings must interpolate the payload, since these
-        // messages reach logs and the enrolment page; a regression here would hide the cause.
+        // messages reach logs and the UI; a regression here would hide the cause.
         assert_eq!(
             AppError::Repair("no candidate".into()).to_string(),
             "Repair failed: no candidate"

@@ -459,7 +459,6 @@ fn make_test_app() -> crate::app_state::AppState {
         http_client: reqwest::Client::new(),
         scraper,
         engine,
-        trakt_client: None,
         read_activity: Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
         reconcile_nudge: tokio::sync::watch::channel(0).0,
     }

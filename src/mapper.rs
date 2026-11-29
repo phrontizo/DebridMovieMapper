@@ -1,5 +1,5 @@
 /// Seconds since the Unix epoch (saturating to 0 if the system clock is before 1970 — never panics).
-/// The single canonical "now" used across the acquisition/upgrade/Trakt timestamp logic.
+/// The single canonical "now" used across the acquisition, upgrade and watchlist timestamp logic.
 pub fn now_unix_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -12,7 +12,6 @@ pub mod app_state;
 pub mod auth;
 pub mod config;
 pub mod dav_fs;
-pub mod enrolment;
 pub mod error;
 pub mod fetch_pacing;
 pub mod identification;
@@ -38,7 +37,6 @@ pub(crate) mod test_loopback;
 pub mod titles;
 pub mod tmdb_client;
 pub mod torbox_client;
-pub mod trakt_client;
 pub mod ui;
 pub mod upgrade;
 pub mod users;

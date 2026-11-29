@@ -118,8 +118,8 @@ pub async fn refresh_titles(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_loopback::routes::{spawn, Reply};
     use crate::tmdb_client::TmdbClient;
-    use crate::trakt_client::test_http::{spawn, Reply};
 
     const MOVIE: &str = "/movie/45745?api_key=k&append_to_response=external_ids";
 

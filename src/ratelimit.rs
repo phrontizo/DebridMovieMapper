@@ -54,7 +54,7 @@ impl Default for AdaptiveRateLimiter {
 
 impl AdaptiveRateLimiter {
     /// The default 100 ms baseline (10 req/s), used by TorBox (which also paces from its rate-limit
-    /// headers via `observe_rate_limit`) and the Trakt client.
+    /// headers via `observe_rate_limit`).
     pub fn new() -> Self {
         Self::with_min_interval(Duration::from_millis(MIN_INTERVAL_MS))
     }

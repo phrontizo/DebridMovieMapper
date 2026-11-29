@@ -44,7 +44,6 @@ The scan loop instead runs under `supervise` with its own internal cadence and s
   Implemented in `upgrade.rs`.
 
 The scan loop, the reconcile job and the episode monitor always run; the upgrade job runs unless `UPGRADE_INTERVAL_SECS=0`, and the Jellyfin watch sync when a Jellyfin client is configured.
-The local-network Trakt enrolment routes (`/trakt/accounts`) are still served on the existing WebDAV listener, but no job reads from Trakt.
 
 ## The setup gate
 
@@ -83,9 +82,9 @@ From then on every job runs as it did before the gate existed.
 ## Persistence
 
 Embedded `redb` database (`metadata.db`), created automatically on first run.
-Some tables can be rebuilt: `matches` (the TMDB identification cache), `blacklist` (TTL'd; losing it only lets rejected releases be tried again), `upgrade_checks` (the upgrade cursor), `wanted` (the last Trakt sync's result, which no job writes or reads any more), `staging` (open staging intents of upgrade candidates and acquisitions; losing it only forgets adds cut off before they were checked or recorded, which the account mirror may then adopt) and `removed_hashes` (the reconcile job's removals of the last day; losing it only lets the mirror adopt a deleted copy from a listing fetched before its removal).
-The rest are authoritative and exist nowhere else: `owned_hashes` (provenance, `provides`, quality), `authoritative_ids`, `selection` and `trakt_tokens`.
-Deleting the file loses every Trakt enrolment, the watchlists, the leaving times and the provenance: every copy is re-adopted as an empty-provenance mirror record, and with no list and no leaving time the watchlist jobs then fetch and remove nothing.
+Some tables can be rebuilt: `matches` (the TMDB identification cache), `blacklist` (TTL'd; losing it only lets rejected releases be tried again), `upgrade_checks` (the upgrade cursor), `wanted` (the last Trakt sync's result, which nothing writes or reads any more except first-start setup's import), `staging` (open staging intents of upgrade candidates and acquisitions; losing it only forgets adds cut off before they were checked or recorded, which the account mirror may then adopt) and `removed_hashes` (the reconcile job's removals of the last day; losing it only lets the mirror adopt a deleted copy from a listing fetched before its removal).
+The rest are authoritative and exist nowhere else: `owned_hashes` (provenance, `provides`, quality), `authoritative_ids`, `selection` and `trakt_tokens` (a leftover of the Trakt integration, which only setup's import reads).
+Deleting the file loses the stored Trakt accounts, the watchlists, the leaving times and the provenance: every copy is re-adopted as an empty-provenance mirror record, and with no list and no leaving time the watchlist jobs then fetch and remove nothing.
 Managed selections fall back to the VFS default.
 All `redb` access goes through `store.rs` (the `Store` type); modules never open transactions inline.
 

@@ -23,7 +23,6 @@ The web UI, served under `/ui` on the WebDAV listener.
 6. `GET /ui` redirects to `/ui/library`.
    No other page exists yet, so any other path answers 404, with the navigation for the signed-in user.
 
-`enrolment.rs` imports the same two guards for the `/trakt` pages.
 Both guards log the values they compared at warn level, never a cookie or a form field.
 
 ## Headers on every response

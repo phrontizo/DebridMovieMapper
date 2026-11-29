@@ -2,7 +2,6 @@ use dav_server::DavHandler;
 use debridmoviemapper::app_state::AppState;
 use debridmoviemapper::config::Config;
 use debridmoviemapper::dav_fs::DebridFileSystem;
-use debridmoviemapper::enrolment::EnrolmentService;
 use debridmoviemapper::provider::{DebridProvider, ProviderKind};
 use debridmoviemapper::rd_client::RealDebridClient;
 use debridmoviemapper::repair::RepairManager;
@@ -110,14 +109,6 @@ fn is_benign_connection_error(err: &hyper::Error) -> bool {
     io_benign || dbg_is_ignorable_disconnect(&format!("{err:?}"))
 }
 
-/// Whether a request path is routed to the Trakt enrolment service rather than WebDAV. Matches the
-/// exact `/trakt` collection plus anything under `/trakt/` — but NOT an unrelated sibling such as
-/// `/traktor` (a bare `starts_with("/trakt")` would misroute it). Extracted so it is unit-testable;
-/// `route` uses it.
-fn is_trakt_path(p: &str) -> bool {
-    p == "/trakt" || p.starts_with("/trakt/")
-}
-
 /// A plain-text 404, built infallibly (Response::new + status_mut), so the per-request path
 /// carries no panic site.
 fn not_found(text: &str) -> hyper::Response<dav_server::body::Body> {
@@ -126,15 +117,12 @@ fn not_found(text: &str) -> hyper::Response<dav_server::body::Body> {
     resp
 }
 
-/// Route one request: the web UI's paths (`is_ui_path`) to `ui`, the local-network Trakt
-/// enrolment paths (`is_trakt_path`) to `enrolment`, and everything else to WebDAV. A missing
-/// service answers its paths 404: enrolment is off when Trakt is not configured, and production
-/// always passes a UI. Generic over the request body, as the handlers are, so a test can route a
-/// `Request<Body>`.
+/// Route one request: the web UI's paths (`is_ui_path`) to `ui`, and everything else to WebDAV. A
+/// missing UI answers its paths 404; production always passes one. Generic over the request body,
+/// as the handlers are, so a test can route a `Request<Body>`.
 async fn route<B>(
     req: Request<B>,
     dav: &DavHandler,
-    enrolment: Option<&EnrolmentService>,
     ui: Option<&UiService>,
 ) -> hyper::Response<dav_server::body::Body>
 where
@@ -149,13 +137,7 @@ where
             None => not_found("The web UI is not enabled"),
         };
     }
-    if !is_trakt_path(path) {
-        return dav.handle(req).await;
-    }
-    match enrolment {
-        Some(enrolment) => enrolment.handle(req).await,
-        None => not_found("Trakt enrolment is not enabled"),
-    }
+    dav.handle(req).await
 }
 
 /// The shared HTTP/1 server-connection builder. Extracted so a test can drive a real
@@ -394,6 +376,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::warn!("Invalid RUST_LOG directive {directive:?} ({e}); falling back to info");
     }
 
+    let retired =
+        debridmoviemapper::config::retired_settings_in_use(|name| std::env::var(name).ok());
+    if !retired.is_empty() {
+        tracing::warn!(
+            "Ignoring retired settings that are still set: {}",
+            retired.join(", ")
+        );
+    }
+
     let config = Config::from_env().unwrap_or_else(|e| {
         eprintln!("Configuration error: {}", e);
         std::process::exit(1);
@@ -476,17 +467,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    // Construct the Trakt client only when Trakt sync is configured. Read `config.trakt`
-    // here, before `config` is moved into the `AppState` (`config: Arc::new(config)`).
-    let trakt_client: Option<Arc<dyn debridmoviemapper::trakt_client::TraktClient>> =
-        config.trakt.as_ref().map(|t| {
-            Arc::new(debridmoviemapper::trakt_client::TraktClientImpl::new(
-                t.client_id.clone(),
-                t.client_secret.clone(),
-                http_client.clone(),
-            )) as Arc<dyn debridmoviemapper::trakt_client::TraktClient>
-        });
-
     let read_activity = Arc::new(debridmoviemapper::read_activity::ReadActivity::new());
 
     let app_state = AppState {
@@ -500,7 +480,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         http_client: http_client.clone(),
         scraper: scraper.clone(),
         engine: engine.clone(),
-        trakt_client,
         read_activity: read_activity.clone(),
         reconcile_nudge: tokio::sync::watch::channel(0).0,
     };
@@ -530,24 +509,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // returns more of the existing refcounted slice.
         .read_buf_size(debridmoviemapper::dav_fs::BUFFER_SIZE)
         .build_handler();
-
-    // Local-network Trakt enrolment routes (no auth — trusted LAN), present only when Trakt is
-    // configured. Served on the same listener; `/trakt*` requests are routed here below.
-    let enrol_allowed_hosts = app_state
-        .config
-        .trakt
-        .as_ref()
-        .map(|t| t.enrol_allowed_hosts.clone())
-        .unwrap_or_default();
-    let enrolment: Option<Arc<EnrolmentService>> = app_state.trakt_client.clone().map(|t| {
-        Arc::new(
-            EnrolmentService::new(t, app_state.store.clone())
-                .with_allowed_hosts(enrol_allowed_hosts),
-        )
-    });
-    if enrolment.is_some() {
-        info!("Trakt enrolment page available at /trakt/accounts");
-    }
 
     // The web UI, served on the same listener under `/ui`.
     let ui = Arc::new(UiService::new(app_state.clone()));
@@ -588,13 +549,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    // Every request is routed by `route`: the `/ui` paths to the web UI, the `/trakt*` paths to the
-    // enrolment service (or a 404 when Trakt isn't configured), everything else to WebDAV.
+    // Every request is routed by `route`: the `/ui` paths to the web UI, everything else to WebDAV.
     let handler = move |req: Request<hyper::body::Incoming>| {
         let dav_handler = dav_handler.clone();
-        let enrolment = enrolment.clone();
         let ui = ui.clone();
-        async move { route(req, &dav_handler, enrolment.as_deref(), Some(&ui)).await }
+        async move { route(req, &dav_handler, Some(&ui)).await }
     };
     serve(
         listener,
@@ -613,7 +572,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // media proxy under `docker stop`: a player simply re-requests the byte range on restart, and a
     // bounded-grace drain would only delay shutdown for connections that are about to be re-opened
     // anyway. We DO wait for the background scheduler to stop, but its jobs are not drained: the
-    // periodic Trakt / episode / upgrade jobs are cancelled at the await point they are parked on as
+    // periodic reconcile / episode / upgrade jobs are cancelled at the await point they are parked on as
     // soon as the shutdown signal flips (`scheduler::periodic`), and only the scan loop runs on to
     // its own next shutdown check. An upgrade candidate cut off mid-staging, or an acquisition cut
     // off between its add and its `Pending` record, keeps its staging intent, so the next start's
@@ -643,7 +602,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::{
         dbg_is_ignorable_disconnect, healthcheck, http1_builder, is_benign_connection_error,
-        is_trakt_path, log_directive, route, serve, set_tcp_keepalive,
+        log_directive, route, serve, set_tcp_keepalive,
     };
     use dav_server::DavHandler;
     use hyper::Request;
@@ -667,19 +626,6 @@ mod tests {
             "SO_KEEPALIVE must be enabled on the accepted connection"
         );
         drop(client);
-    }
-
-    #[test]
-    fn is_trakt_path_matches_enrolment_routes_only() {
-        assert!(is_trakt_path("/trakt"));
-        assert!(is_trakt_path("/trakt/"));
-        assert!(is_trakt_path("/trakt/accounts"));
-        assert!(is_trakt_path("/trakt/enrol"));
-        // Must NOT misroute WebDAV paths, including a sibling that merely shares the prefix.
-        assert!(!is_trakt_path("/"));
-        assert!(!is_trakt_path("/Movies/x.mkv"));
-        assert!(!is_trakt_path("/traktor"));
-        assert!(!is_trakt_path("/trakt-backup"));
     }
 
     #[tokio::test]
@@ -1044,7 +990,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn route_answers_404_on_the_trakt_paths_when_enrolment_is_off() {
+    async fn route_hands_the_old_trakt_paths_to_webdav() {
         // A DavHandler with no filesystem answers every non-OPTIONS request 405, so anything but
         // a 404 shows the request reached WebDAV.
         let dav = DavHandler::builder().build_handler();
@@ -1055,11 +1001,7 @@ mod tests {
                 .unwrap()
         };
         for path in ["/trakt", "/trakt/accounts"] {
-            let resp = route(request(path), &dav, None, None).await;
-            assert_eq!(resp.status(), hyper::StatusCode::NOT_FOUND, "{path}");
-        }
-        for path in ["/", "/Movies/x.mkv", "/traktor"] {
-            let resp = route(request(path), &dav, None, None).await;
+            let resp = route(request(path), &dav, None).await;
             assert_ne!(resp.status(), hyper::StatusCode::NOT_FOUND, "{path}");
         }
     }
@@ -1078,11 +1020,11 @@ mod tests {
                 .unwrap()
         };
         for path in ["/ui", "/ui/signin"] {
-            let resp = route(request(path), &dav, None, None).await;
+            let resp = route(request(path), &dav, None).await;
             assert_eq!(resp.status(), hyper::StatusCode::NOT_FOUND, "{path}");
         }
         for path in ["/", "/Movies/x.mkv", "/uix"] {
-            let resp = route(request(path), &dav, None, None).await;
+            let resp = route(request(path), &dav, None).await;
             assert_ne!(resp.status(), hyper::StatusCode::NOT_FOUND, "{path}");
         }
     }

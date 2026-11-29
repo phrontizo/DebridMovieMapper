@@ -1,13 +1,14 @@
 # `main.rs`
 
-Initializes shared state, spawns the scheduler (`scheduler::run`, which runs the scan loop + the Trakt/episode/upgrade jobs), starts the WebDAV server on `PORT` (default 8080), listening on every interface (`0.0.0.0`; there is no bind-address setting).
+Initializes shared state, spawns the scheduler (`scheduler::run`, which runs the scan loop + the reconcile/episode/upgrade jobs), starts the WebDAV server on `PORT` (default 8080), listening on every interface (`0.0.0.0`; there is no bind-address setting).
 Before anything else, `--healthcheck` included, it loads `.env` through dotenvy.
 If a `.env` exists but can't be loaded (a line dotenvy can't parse, such as an unquoted value containing a space, or a read error), it prints a `Configuration error` to stderr and exits 1 (`config::load_dotenv`, whose `dotenv_failure` builds the message). dotenvy stops at the first bad line, so every later setting would otherwise silently take its default.
 The message never repeats the line, which may hold a token.
 A missing `.env` is fine.
+Once the logger is up, `main` warns once, naming the retired settings that are still set to a non-blank value (`config::retired_settings_in_use`), and carries on.
 The accept loop is `serve(listener, max_connections, max_rejecters, handler, shutdown)`.
 It holds the connection semaphore, the 503 rejecter (capped by `MAX_REJECTERS`) and the keepalive setup.
-`main` builds one `ui::UiService` over the `AppState`, and `route` sends `/ui` and anything under `/ui/` (`ui::is_ui_path`, so not `/uix`) to it, `/trakt*` to the enrolment service (a 404 when Trakt is off) and everything else to WebDAV.
+`main` builds one `ui::UiService` over the `AppState`, and `route` sends `/ui` and anything under `/ui/` (`ui::is_ui_path`, so not `/uix`) to it, and everything else, `/trakt` paths included, to WebDAV.
 `route` takes the UI as an `Option`, and production always passes one.
 Without one, `route` answers a UI path 404 itself, which is how `route_sends_ui_paths_to_the_ui_and_the_rest_to_webdav` shows that `/ui` and `/ui/signin` never reach WebDAV while `/`, `/Movies/x.mkv` and `/uix` do.
 Loopback unit tests cover both, including the healthcheck contract: with the pool full the server answers 503 and reads healthy, and a dropped connection reads unhealthy.
@@ -22,5 +23,5 @@ Plain Docker/Compose never restart an unhealthy container (`restart:` policies a
 Benign connection errors (client disconnects, our own header-read timeout) are classified by `is_benign_connection_error` (io-kind source check, then the `dbg_is_ignorable_disconnect` Debug-string fallback) and dropped silently; `real_header_read_timeout_is_classified_ignorable` drives a real hyper timeout through that same function.
 It resolves `PORT` via the shared `config::resolve_port` (same logic as the server) so the probe can never target the wrong port.
 On shutdown the wait for the scheduler is bounded by an 8s `tokio::time::timeout`, so a scan loop parked in a slow provider call or rate-limiter backpressure can't push graceful shutdown past `docker stop`'s ~10s grace into a SIGKILL.
-The periodic Trakt/episode/upgrade jobs are not drained: `scheduler::periodic` cancels them at the await point they are parked on as soon as shutdown is signalled.
+The periodic reconcile/episode/upgrade jobs are not drained: `scheduler::periodic` cancels them at the await point they are parked on as soon as shutdown is signalled.
 An upgrade candidate cut off mid-staging keeps its staging intent open, so the account mirror never adopts it and the scan loop's staging sweep deletes it (`upgrade::sweep_staging_intents`).

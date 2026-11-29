@@ -1254,7 +1254,7 @@ mod tests {
             !cleaned.is_empty() && normalize_title(&cleaned).is_empty(),
             "precondition: '()' must clean non-empty yet normalize to empty (got cleaned={cleaned:?})"
         );
-        let server = crate::trakt_client::test_http::spawn(Vec::new()).await;
+        let server = crate::test_loopback::routes::spawn(Vec::new()).await;
         let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
         assert!(
             matches!(
@@ -1270,7 +1270,7 @@ mod tests {
     /// covers a match with and without a failed search.
     #[tokio::test]
     async fn a_failed_tmdb_search_is_unavailable_matched_or_not() {
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         // Nothing matched and every search answered: a genuine "no such title".
         let empty = spawn(vec![
             (
@@ -1332,7 +1332,7 @@ mod tests {
     async fn a_match_picked_after_a_failed_search_is_no_verdict() {
         use crate::acquire::{TitleCheck, TitleValidator, TmdbTitleValidator};
         use crate::scraper::MediaKind;
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         const UNRELATED: &str = r#"{"results":[{"id":99,"title":"Unrelated Film",
             "release_date":"2001-05-01","popularity":20.0,"vote_count":500,"vote_average":7.5}]}"#;
         // `/search/tv` is not routed, so it answers 404: a failed search.
@@ -2471,7 +2471,7 @@ mod tests {
     /// the episode title never reaches the TMDB query, where a fallback matched an unrelated title.
     #[tokio::test]
     async fn a_dash_coded_season_pack_is_identified_by_its_show_name() {
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         let server = spawn(vec![
             (
                 "/search/tv?api_key=k&query=Some+Show",
@@ -3140,8 +3140,8 @@ mod tests {
     /// A loopback TMDB answering a `Some Show` search with `(tv, movie)`.
     async fn some_show_tmdb(
         (tv, movie): (&str, &str),
-    ) -> (crate::trakt_client::test_http::Server, TmdbClient) {
-        use crate::trakt_client::test_http::{spawn, Reply};
+    ) -> (crate::test_loopback::routes::Server, TmdbClient) {
+        use crate::test_loopback::routes::{spawn, Reply};
         let server = spawn(vec![
             ("/search/tv?api_key=k&query=Some+Show", Reply::json(tv)),
             (
@@ -3230,7 +3230,7 @@ mod tests {
     async fn the_title_check_identifies_a_title_less_file_by_its_folder_or_torrent() {
         use crate::acquire::{TitleCheck, TitleValidator, TmdbTitleValidator};
         use crate::scraper::MediaKind;
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         const NONE: &str = r#"{"results":[]}"#;
         let server = spawn(vec![
             (
@@ -3333,7 +3333,7 @@ mod tests {
     /// matches to some other title. A file that names a title is still identified by itself.
     #[tokio::test]
     async fn a_torrent_whose_file_names_no_title_is_identified_by_its_folder_or_name() {
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         const NONE: &str = r#"{"results":[]}"#;
         let tv = |id: u64, title: &str| {
             Reply::json(&format!(
@@ -3408,7 +3408,7 @@ mod tests {
     async fn a_single_digit_title_with_a_year_is_searched() {
         use crate::acquire::{TitleCheck, TitleValidator, TmdbTitleValidator};
         use crate::scraper::MediaKind;
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         let server = spawn(vec![
             (
                 "/search/movie?api_key=k&query=9&primary_release_year=2009",

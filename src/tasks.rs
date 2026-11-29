@@ -3929,7 +3929,6 @@ pub(crate) mod test_support {
             http_client: reqwest::Client::new(),
             scraper,
             engine,
-            trakt_client: None,
             read_activity: Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
             reconcile_nudge: tokio::sync::watch::channel(0).0,
         }
@@ -4958,7 +4957,7 @@ mod tests {
         use crate::provider::MockProvider;
         use std::sync::atomic::{AtomicBool, Ordering};
         // Every TMDB request fails (an unrouted path is a 404, answered at once).
-        let server = crate::trakt_client::test_http::spawn(Vec::new()).await;
+        let server = crate::test_loopback::routes::spawn(Vec::new()).await;
         let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
         let store = mirror_test_store();
         let info = |id: &str, name: &str| crate::rd_client::TorrentInfo {
@@ -5049,7 +5048,7 @@ mod tests {
     async fn a_torrent_tmdb_could_not_be_asked_about_shows_its_no_match_title() {
         use crate::provider::MockProvider;
         use std::sync::atomic::AtomicBool;
-        let server = crate::trakt_client::test_http::spawn(Vec::new()).await;
+        let server = crate::test_loopback::routes::spawn(Vec::new()).await;
         let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
         let info = crate::rd_client::TorrentInfo {
             id: "t1".into(),
@@ -5181,7 +5180,7 @@ mod tests {
     /// the backfill to fill later.
     #[tokio::test]
     async fn record_mirror_owned_does_not_cache_a_transient_imdb_failure() {
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         let server = spawn(vec![(
             "/movie/603/external_ids?api_key=k",
             // `Retry-After: 0` keeps the 10 retries instant.
@@ -5219,7 +5218,7 @@ mod tests {
     /// A permanent TMDB answer (a 404 for one title) is no outage: the next title is still looked up.
     #[tokio::test]
     async fn a_permanent_imdb_lookup_failure_does_not_stop_the_mirror_asking_tmdb() {
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         let server = spawn(vec![(
             "/movie/606/external_ids?api_key=k",
             Reply::json(r#"{"imdb_id":"tt0000606"}"#),
@@ -5244,7 +5243,7 @@ mod tests {
     /// pass and reused for every torrent of that title.
     #[tokio::test]
     async fn record_mirror_owned_reuses_a_definitive_imdb_answer() {
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         let server = spawn(vec![
             (
                 "/movie/603/external_ids?api_key=k",
@@ -5308,7 +5307,7 @@ mod tests {
     /// definitively doesn't know (a 4xx) and carries on past it.
     #[tokio::test]
     async fn backfill_missing_imdb_ids_fills_present_verified_records() {
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         let server = spawn(vec![(
             "/movie/603/external_ids?api_key=k",
             Reply::json(r#"{"imdb_id":"tt0133093"}"#),
@@ -5367,7 +5366,7 @@ mod tests {
     /// rather than one per record; everything is retried on the next daily tick.
     #[tokio::test]
     async fn backfill_missing_imdb_ids_stops_at_a_transient_failure() {
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         let server = spawn(vec![
             (
                 "/movie/800/external_ids?api_key=k",
@@ -9230,7 +9229,7 @@ mod reconcile_wanted_tests {
     /// removals still run.
     #[tokio::test]
     async fn reconcile_wanted_stops_acquiring_once_the_provider_is_busy() {
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         let details = r#"{"title":"Some Title","release_date":"2020-01-01","original_language":"en","spoken_languages":[]}"#;
         let server = spawn(vec![
             ("/movie/10?api_key=k", Reply::json(details)),
@@ -9328,7 +9327,7 @@ mod reconcile_wanted_tests {
 
     impl ReconcileRig {
         async fn new(store: &Store, provider: Arc<dyn DebridProvider>, movie_ids: &[u64]) -> Self {
-            use crate::trakt_client::test_http::{spawn, Reply};
+            use crate::test_loopback::routes::{spawn, Reply};
             let details = r#"{"title":"Some Title","release_date":"2020-01-01","original_language":"en","spoken_languages":[]}"#;
             let targets: Vec<String> = movie_ids
                 .iter()
@@ -9549,7 +9548,7 @@ mod reconcile_wanted_tests {
     /// the run starts the movie leaving again. A movie still listed gets no leaving time.
     #[tokio::test]
     async fn a_fetch_that_lands_after_the_last_entry_left_starts_the_title_leaving() {
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         for removed_meanwhile in [true, false] {
             let store = mem_store();
             list_movie(&store, 10, EntryOrigin::Ui, 5).await;
@@ -9652,7 +9651,7 @@ mod reconcile_wanted_tests {
     /// finished, the same runs fetch both and remove the movie.
     #[tokio::test]
     async fn before_setup_the_jobs_remove_and_fetch_nothing() {
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         use std::sync::atomic::Ordering;
         let server = spawn(vec![
             (
@@ -9729,7 +9728,7 @@ mod reconcile_wanted_tests {
     #[tokio::test]
     async fn the_watchlist_jobs_turn_fetching_on_once_setup_is_finished() {
         use crate::acquire::AcquireOutcome;
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         let server = spawn(vec![
             (
                 "/movie/10?api_key=k",
@@ -10012,7 +10011,7 @@ mod monitor_episodes_tests {
     /// season's lookup fails (that season's pairs are missing) or the show's does (empty).
     #[tokio::test]
     async fn aired_episodes_flags_a_failed_lookup_as_incomplete() {
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         let server = spawn(vec![
             (
                 "/tv/7?api_key=k",
@@ -10055,7 +10054,7 @@ mod monitor_episodes_tests {
     /// no IMDB id anywhere is a quiet `Ok(None)`, and a TMDB failure is an `Err`.
     #[tokio::test]
     async fn build_acquire_request_prefers_the_stored_imdb_id() {
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         let details = r#"{"title":"Ten","release_date":"2001-02-03","original_language":"en","spoken_languages":[{"iso_639_1":"en"},{"iso_639_1":"fr"}]}"#;
         let server = spawn(vec![
             ("/movie/10?api_key=k", Reply::json(details)),
@@ -10169,7 +10168,7 @@ mod monitor_episodes_tests {
     async fn monitor_episodes_only_fetches_for_listed_shows_and_removes_nothing() {
         use crate::provider::MockProvider;
         use crate::store::Provenance;
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         let server = spawn(vec![
             (
                 "/tv/51?api_key=k",
@@ -10256,7 +10255,7 @@ mod monitor_episodes_tests {
     #[tokio::test]
     async fn monitor_episodes_skips_the_run_when_the_listing_fails() {
         use crate::provider::MockProvider;
-        let server = crate::trakt_client::test_http::spawn(Vec::new()).await;
+        let server = crate::test_loopback::routes::spawn(Vec::new()).await;
         let tmdb =
             Arc::new(TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap());
         let store = Store::in_memory();
@@ -10304,7 +10303,7 @@ mod monitor_episodes_tests {
     ) {
         use crate::provider::MockProvider;
         use crate::store::Provenance;
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         use std::sync::atomic::Ordering;
         let server = spawn(vec![
             (
@@ -10399,7 +10398,7 @@ mod monitor_episodes_tests {
     #[tokio::test]
     async fn monitor_episodes_stops_acquiring_once_the_provider_is_busy() {
         use crate::provider::MockProvider;
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         let season = r#"{"episodes":[{"episode_number":1,"air_date":"2020-01-01"},{"episode_number":2,"air_date":"2020-01-08"}]}"#;
         let show = r#"{"name":"Some Show","seasons":[{"season_number":1}]}"#;
         let server = spawn(vec![
@@ -10467,8 +10466,8 @@ mod monitor_episodes_tests {
 
     // ── monitor_episodes: pacing, and shows that finish ──────────────────────
 
+    use crate::test_loopback::routes::{Reply, Server};
     use crate::tmdb_client::ShowStatus;
-    use crate::trakt_client::test_http::{Reply, Server};
     use crate::watchlist::{EntryOrigin, LeftReason, ListChange};
 
     /// The time the finish tests run at.
@@ -10491,7 +10490,7 @@ mod monitor_episodes_tests {
             routes: Vec<(String, Reply)>,
             candidates: Vec<crate::release::RawCandidate>,
         ) -> Self {
-            let server = crate::trakt_client::test_http::spawn(
+            let server = crate::test_loopback::routes::spawn(
                 routes
                     .iter()
                     .map(|(t, r)| (t.as_str(), r.clone()))
@@ -10943,7 +10942,7 @@ mod monitor_episodes_tests {
         scraper: Arc<dyn crate::scraper::Scraper>,
         now: u64,
     ) {
-        let server = crate::trakt_client::test_http::spawn(
+        let server = crate::test_loopback::routes::spawn(
             routes
                 .iter()
                 .map(|(t, r)| (t.as_str(), r.clone()))
@@ -12059,7 +12058,7 @@ mod scan_tick_tests {
         });
         let mut app = app(store.clone(), provider, None, false).await;
         // A TMDB that fails every request (404), recording each.
-        let tmdb = crate::trakt_client::test_http::spawn(Vec::new()).await;
+        let tmdb = crate::test_loopback::routes::spawn(Vec::new()).await;
         app.tmdb_client =
             Arc::new(TmdbClient::with_base_url("k".into(), tmdb.base_url.clone()).unwrap());
         let seen = HashMap::from([("t1".to_string(), (info("t1", "h1", &[]), movie_meta(1)))]);
@@ -12090,7 +12089,7 @@ mod scan_tick_tests {
     /// show pack moves to the series; an engine copy keeps its authoritative identification.
     #[tokio::test]
     async fn a_refreshed_torrent_is_identified_again_from_its_files() {
-        use crate::trakt_client::test_http::{spawn, Reply};
+        use crate::test_loopback::routes::{spawn, Reply};
         let server = spawn(vec![
             (
                 "/search/tv?api_key=k&query=Some+Show",

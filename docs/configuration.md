@@ -27,7 +27,7 @@ The README's environment-variable table is the user-facing version.
   `canonical` serves `Show (Year) - S01E02.mkv`, built from the episode the service reads the file as (see `docs/modules/vfs.md`), so Kodi, Jellyfin and Plex read the same episode; Kodi's default rules otherwise read more episodes out of an episode title such as `Inside the Episode S2 E1`.
   `original` serves the torrents' own file names.
   A file the service can't number keeps its own name either way.
-  Switching renames the library's episode files: every media server sees them as new files, and Kodi, which keys watched state by path, loses its watched marks unless it syncs them (e.g. through Trakt).
+  Switching renames the library's episode files: every media server sees them as new files, and Kodi, which keys watched state by path, loses its watched marks unless it syncs them.
   Parsed by `config::parse_episode_file_names` (anything else falls back to `canonical` with a warning).
   Because the default is `canonical`, upgrading a deployment from a version without it renames its episode files once; set `EPISODE_FILE_NAMES=original` before upgrading to keep the old names.
   The database records the naming the VFS last served (`Store::served_episode_names`, a `meta` key; none recorded reads as original names), and a restart pre-populates the VFS in it (`tasks::prepopulate_vfs`), so the first scan after a change diffs every renamed folder and tells Jellyfin, then records the new naming.
@@ -35,7 +35,7 @@ The README's environment-variable table is the user-facing version.
   Unset → `info` (unchanged behaviour); a malformed directive falls back to `info` rather than crashing startup.
   Scope it to this crate to avoid dependency noise, e.g. `RUST_LOG=debridmoviemapper=debug`, or target one module: `RUST_LOG=debridmoviemapper::acquire=debug,info`.
   Takes effect on (re)start.
-  The acquisition lifecycle is instrumented for `debug`: `acquire` (scrape count, ranked top-3 with cached/resolution/source/seeders, the candidate added, idempotent/lapsed/NoAcceptableRelease outcomes), `observe` (per-tick reason a Pending torrent is still waiting — absent/no-files/selecting/downloading/probe-deferring — plus reaps at `warn` and `Verified` at `info`), `scraper` (candidate counts; never the token-bearing URL), and `tasks` (Trakt wanted-set sizes, reconcile op counts).
+  The acquisition lifecycle is instrumented for `debug`: `acquire` (scrape count, ranked top-3 with cached/resolution/source/seeders, the candidate added, idempotent/lapsed/NoAcceptableRelease outcomes), `observe` (per-tick reason a Pending torrent is still waiting — absent/no-files/selecting/downloading/probe-deferring — plus reaps at `warn` and `Verified` at `info`), `scraper` (candidate counts; never the token-bearing URL), and `tasks` (reconcile op counts).
   `dav_fs` playback resolves log at `trace`, since they fire on every file open (e.g. `RUST_LOG=debridmoviemapper::dav_fs=trace`; never the CDN URL).
 - `JELLYFIN_URL` — Jellyfin server URL (e.g. `http://jellyfin:8096`)
 - `JELLYFIN_API_KEY` — Jellyfin API key
@@ -66,33 +66,12 @@ The README's environment-variable table is the user-facing version.
   Torrentio sends no rate-limit headers and answered 429 once ~80–100 requests arrived within a minute (the hourly episode check can scrape 100–200 episodes back to back), so every scrape is paced through the scraper's own `AdaptiveRateLimiter`; a 429 doubles the interval (honouring `Retry-After`) and is retried, up to 3 requests per scrape, before surfacing as the retriable error.
   Lower it for a self-hosted addon.
 
-## Optional — Trakt sync (SP2)
+## Retired settings
 
-- `TRAKT_CLIENT_ID`, `TRAKT_CLIENT_SECRET` — both required to ENABLE Trakt sync (from a Trakt API app).
-  If either is absent, Trakt sync is disabled (setting only one of them logs a warning naming the missing variable, e.g. `TRAKT_CLIENT_ID is set but TRAKT_CLIENT_SECRET is not; Trakt sync is disabled`) and nothing is acquired from watchlists or watch history (`observe` still deletes and blacklists a torrent Real-Debrid reports dead, and replaces it when its record names a movie or an episode).
-  The scan loop's account mirror, best-copy selection repoint, same-hash duplicate deletion (always on) and dedup (dry-run by default) still run over everything already in the account, and so does the daily upgrade engine (on by default), which adds better cached releases and deletes the copies they replace, user-added torrents included.
-  `UPGRADE_INTERVAL_SECS=0` stops that.
-- `TRAKT_SYNC_INTERVAL_SECS` (default: 900, minimum: 60) is still accepted but has no effect; `WATCHLIST_SYNC_INTERVAL_SECS` sets how often the reconcile job runs.
-- `TRAKT_EPISODE_CHECK_INTERVAL_SECS` (default: 3600, minimum: 300) is still accepted but has no effect; `EPISODE_CHECK_INTERVAL_SECS` sets how often the episode monitor runs.
-- `TRAKT_CATCHUP_LOOKBACK` (default: unset = all-time) — **catch-up** lookback window.
-  A show you've *watched* (not just watchlisted/in-progress) that Trakt reports as behind is auto-acquired, but only if you last watched it within this window: every aired regular episode not watched by all of its catch-up wanters (`reconcile_title` skips the intersection of their watched sets), including episodes that aired before the last watch.
-  The default all-time window therefore covers every partly watched show in the user's whole history, which can be a large number of torrents.
-  Accepts a number followed (optionally after spaces, case-insensitively) by a unit: `d`/`day`/`days`, `w`/`wk`/`week`/`weeks`, `m`/`mo`/`mon`/`month`/`months` (30 days; `m` is a month, not a minute) or `y`/`yr`/`year`/`years` (365 days), e.g. `90d`, `12w`, `6mo`, `6m`, `6 months`, `1y`; a bare number = days; `0`/unset = all-time (every watched show with unwatched aired episodes qualifies).
-  Anchored on Trakt's per-show `last_watched_at`.
-  Any other value is treated as all-time (logged at warn with examples of the accepted forms), never a startup failure.
-
-  **Operational cost:** each catch-up candidate costs one Trakt `show_progress` call (plus a TMDB `show_status` call) per sync cycle, so an all-time window over a large watch history issues that many extra requests every `TRAKT_SYNC_INTERVAL_SECS` (the shared rate limiter paces them, so it's absorbed, not an error).
-  Set a bounded lookback (e.g. `90d`/`6mo`) to scope the catch-up set — and the per-cycle API load — to recently-watched shows.
-
-  **Note:** because it gates the shared per-show `show_progress` check, this window *also* scopes `REMOVE_FINISHED_SHOWS` finish-cleanup — a show last watched outside the window is not a finish-removal candidate (see that option).
-- `TRAKT_ENROL_ALLOWED_HOSTS` (default: unset) — extra host names accepted in the `Host` header of the `/trakt` enrolment routes, on top of IP literals, `localhost`/`*.localhost`, single-label names and `.local`/`.lan`/`.internal`/`.home.arpa` names.
-  Any other `Host` gets `421 Misdirected Request` (a DNS-rebinding guard, checked before the CSRF guard, for every method; a request with no `Host` header is allowed).
-  A reverse proxy must also forward the browser's `Host` header unchanged, port included (nginx: `proxy_set_header Host $http_host;`).
-  The CSRF guard compares it with the browser's `Origin` and evens out only a default port, so a rewritten Host gets every POST refused with 403.
-  The guard's warn line logs the Origin, Host and Sec-Fetch-Site it compared.
-  Parsed by `config::parse_allowed_hosts` into `TraktConfig.enrol_allowed_hosts`.
-
-  Accounts are linked via the local-network enrolment page (`/trakt/accounts` on the WebDAV listener), not a static list.
+`TRAKT_CLIENT_ID`, `TRAKT_CLIENT_SECRET`, `TRAKT_SYNC_INTERVAL_SECS`, `TRAKT_EPISODE_CHECK_INTERVAL_SECS`, `TRAKT_CATCHUP_LOOKBACK`, `TRAKT_ENROL_ALLOWED_HOSTS` and `REMOVE_FINISHED_SHOWS` are no longer read.
+Each is ignored.
+Start-up logs one warning that names those of them set to a non-blank value, and carries on.
+`WATCHLIST_SYNC_INTERVAL_SECS` and `EPISODE_CHECK_INTERVAL_SECS` set the cadence the Trakt intervals used to, and `UI_ALLOWED_HOSTS` the host names the old enrolment page accepted.
 
 ## Optional — Watchlists and web UI
 
@@ -135,7 +114,6 @@ A value below a minimum is raised to it, and an unparseable value falls back to 
   This flag doesn't govern the scan loop's same-hash duplicate deletion, which is always on (see `docs/modules/tasks.md`).
   Nor does the dry run keep several copies of a film: an adopted movie upgrade prunes every within-ceiling owned copy of the film (`upgrade::supersede_hashes`), editions and dubs under the same TMDB id included, whatever this flag says.
   Only `UPGRADE_INTERVAL_SECS=0` stops that.
-- `REMOVE_FINISHED_SHOWS` (default: unset/`false`) is still accepted but has no effect, and no other setting takes its place.
 - `ALLOW_RESOLUTION_DOWNGRADE` (default unset/`false`) — when `true`/`1`/`yes`/`on`, the upgrade engine may perform a **corrective downgrade**: when `MAX_RESOLUTION` is lowered below an owned copy, it replaces that above-ceiling copy with a ceiling-conforming CACHED release and prunes the higher-res copy (idle-gated, and only when such a replacement exists — a sole over-ceiling copy with no conforming cached release is kept).
   It applies to engine-acquired copies (acquired under a previously-higher ceiling) and pre-existing account-mirror copies alike: a mirrored over-ceiling file has its real resolution recorded (older mirror records stored `quality: None` and are re-derived from their file names — see `docs/design/account-mirror.md`), so it is **never treated as unknown-lowest quality** — replacing it is always this gated corrective downgrade.
   Default is a **dry-run** that only logs the planned downgrades (`upgrade: … would downgrade …`).

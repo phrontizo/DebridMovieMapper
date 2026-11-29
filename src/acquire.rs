@@ -1722,8 +1722,8 @@ impl AcquisitionEngine {
         // Re-acquire ONLY once the dead record was actually cleared (a failed delete returned above
         // with the record kept for the retry): adding a replacement then would leave the dead hash
         // present alongside a second torrent for the title, re-scraped on every stuck tick until the
-        // delete succeeds. Sticky provenance: re-acquire preserves the failed record's origin
-        // (Trigger B correctness).
+        // delete succeeds. Sticky provenance: re-acquire preserves the failed record's origin, so
+        // the copy keeps the users whose lists wanted it.
         //
         // SCOPE for a multi-episode pack: `req` carries only the single episode the record names
         // (the one an acquired pack was added for, a consolidated pack's S{n}E01 sentinel, or the
@@ -1732,9 +1732,9 @@ impl AcquisitionEngine {
         // OTHER episodes (whose selection slots were cleared above) are left un-selected here — but
         // the pack is only reaped when the provider actually lost it, so those episodes were
         // already gone. Only `monitor_episodes` re-acquires the rest of the season (owned-episode
-        // coverage via the `provides` union), and it runs only with Trakt configured and for a show
-        // someone wants: then the gap is bounded latency; without Trakt nothing brings those
-        // episodes back. A show record naming no episode (an account-mirror season pack) is left to
+        // coverage via the `provides` union), and it runs only for a show a user's list wants and
+        // only once first-start setup is finished: then the gap is bounded latency; for a show no
+        // list wants nothing brings those episodes back. A show record naming no episode (an account-mirror season pack) is left to
         // it entirely: there is no single episode to restore (see `acquire`).
         if requests_no_episode(req) {
             debug!(

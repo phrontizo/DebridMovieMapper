@@ -12,15 +12,15 @@ cargo build --release
 # Run locally. The binary loads .env from the working directory (or a parent) through dotenvy, and
 # an exported value wins, even a blank one. Setting both provider tokens is a startup error, so with
 # a TorBox key in .env, blank RD_API_TOKEN or use the TORBOX_API_KEY form below.
-# A .env value containing spaces must be quoted (TRAKT_CATCHUP_LOOKBACK="6 months"): a line dotenvy
+# A .env value containing spaces must be quoted (SOME_SETTING="two words"): a line dotenvy
 # can't parse stops startup with a Configuration error.
 # A local run is a full instance acting on the configured account: it mirrors every torrent, observe
 # reaps and re-acquires, and once the UPGRADE_IDLE_SECS grace is over the same-hash duplicate
 # deletion and the upgrade pass delete torrents (the upgrade pass stages releases and prunes the
 # copies they replace). Never run it against a debrid account another deployment manages. For a
 # smoke run use a test account, UPGRADE_INTERVAL_SECS=0 and a scratch DB_PATH under target/ (or
-# named metadata.db*), where .gitignore covers it: the file holds the account's library and any
-# Trakt tokens enrolled during the run.
+# named metadata.db*), where .gitignore covers it: the file holds the account's library and the
+# users' lists.
 RD_API_TOKEN=<token> TMDB_API_KEY=<key> cargo run
 RD_API_TOKEN= TORBOX_API_KEY=<test-account-key> TMDB_API_KEY=<key> DB_PATH=target/smoke.db UPGRADE_INTERVAL_SECS=0 cargo run
 

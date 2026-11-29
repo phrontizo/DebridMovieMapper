@@ -40,9 +40,6 @@ impl Reply {
 pub(crate) enum Step {
     /// Read the request, then answer it.
     Reply(Reply),
-    /// Close the connection at once, before reading the request: the client sees a reset or an
-    /// EOF before any response.
-    DropBeforeRead,
     /// Read the request, then close the connection without answering it.
     DropAfterRead,
     /// Read the request, then never answer: hold the connection until the client closes it (its
@@ -73,8 +70,7 @@ pub(crate) struct Loopback {
     pub base: String,
     /// Connections accepted so far.
     pub connections: Arc<AtomicUsize>,
-    /// Each request read so far (head and body), in arrival order. A connection closed by
-    /// [`Step::DropBeforeRead`] records nothing.
+    /// Each request read so far (head and body), in arrival order.
     pub requests: Arc<Mutex<Vec<String>>>,
 }
 
@@ -113,9 +109,6 @@ pub(crate) async fn serve(steps: Vec<Step>, then: Option<Step>) -> Loopback {
                 break;
             };
             count.fetch_add(1, Ordering::SeqCst);
-            if matches!(step, Step::DropBeforeRead) {
-                continue;
-            }
             let req = read_request(&mut sock).await;
             log.lock().unwrap().push(req);
             match step {
@@ -124,7 +117,7 @@ pub(crate) async fn serve(steps: Vec<Step>, then: Option<Step>) -> Loopback {
                     let mut sink = [0u8; 1024];
                     while matches!(sock.read(&mut sink).await, Ok(n) if n > 0) {}
                 }
-                Step::DropBeforeRead | Step::DropAfterRead => {}
+                Step::DropAfterRead => {}
             }
         }
     });
@@ -191,4 +184,137 @@ pub(crate) async fn write_reply(sock: &mut TcpStream, reply: &Reply) {
     let _ = sock.write_all(head.as_bytes()).await;
     let _ = sock.write_all(reply.body.as_bytes()).await;
     let _ = sock.flush().await;
+}
+
+/// A path-routing loopback HTTP/1.1 server for the TMDB, provider and Jellyfin client tests. Each
+/// route matches a request path plus its query parameters (order-insensitive) and may be hit any
+/// number of times; an unmatched request gets a `404` so a test that issues an unexpected request
+/// fails loudly. Every request target is logged in arrival order.
+pub(crate) mod routes {
+    use super as test_loopback;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug, Clone)]
+    pub(crate) struct Reply {
+        pub status: u16,
+        pub headers: Vec<(String, String)>,
+        pub body: String,
+    }
+
+    impl Reply {
+        /// A `200` JSON body.
+        pub(crate) fn json(body: &str) -> Self {
+            Self {
+                status: 200,
+                headers: Vec::new(),
+                body: body.to_string(),
+            }
+        }
+
+        /// A bare status (empty body), e.g. a `503`.
+        pub(crate) fn status(status: u16) -> Self {
+            Self {
+                status,
+                headers: Vec::new(),
+                body: String::new(),
+            }
+        }
+
+        pub(crate) fn header(mut self, name: &str, value: &str) -> Self {
+            self.headers.push((name.to_string(), value.to_string()));
+            self
+        }
+    }
+
+    struct Route {
+        path: String,
+        query: Vec<(String, String)>,
+        reply: Reply,
+    }
+
+    /// Split a request target into its path and its (sorted) query pairs.
+    fn split_target(target: &str) -> (String, Vec<(String, String)>) {
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let mut pairs: Vec<(String, String)> = query
+            .split('&')
+            .filter(|kv| !kv.is_empty())
+            .map(|kv| {
+                let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+                (k.to_string(), v.to_string())
+            })
+            .collect();
+        pairs.sort();
+        (path.to_string(), pairs)
+    }
+
+    pub(crate) struct Server {
+        pub base_url: String,
+        pub requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Server {
+        /// Every request target received so far, in arrival order.
+        pub(crate) fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        /// How many requests hit `path` (any query).
+        pub(crate) fn hits(&self, path: &str) -> usize {
+            self.requests()
+                .iter()
+                .filter(|t| t.split('?').next() == Some(path))
+                .count()
+        }
+    }
+
+    /// Spawn the router. `routes` = `(request target incl. query, reply)`.
+    pub(crate) async fn spawn(routes: Vec<(&str, Reply)>) -> Server {
+        let routes: Arc<Vec<Route>> = Arc::new(
+            routes
+                .into_iter()
+                .map(|(target, reply)| {
+                    let (path, query) = split_target(target);
+                    Route { path, query, reply }
+                })
+                .collect(),
+        );
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = requests.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let routes = routes.clone();
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let req = test_loopback::read_request(&mut sock).await;
+                    if !req.contains("\r\n\r\n") {
+                        return; // closed before a whole request head arrived
+                    }
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    log.lock().unwrap().push(target.clone());
+                    let (path, query) = split_target(&target);
+                    let reply = routes
+                        .iter()
+                        .find(|r| r.path == path && r.query == query)
+                        .map(|r| r.reply.clone())
+                        .unwrap_or_else(|| Reply::status(404));
+                    let mut out = test_loopback::Reply::json(reply.status, reply.body);
+                    for (k, v) in &reply.headers {
+                        out = out.header(k, v);
+                    }
+                    test_loopback::write_reply(&mut sock, &out).await;
+                });
+            }
+        });
+        Server {
+            base_url: format!("http://{addr}"),
+            requests,
+        }
+    }
 }
