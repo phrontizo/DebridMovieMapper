@@ -29,6 +29,15 @@ This document designs stage 1 and records what was agreed about the others.
 
 Agreed so far for the later stages:
 
+- Stage 2 also gives a title's page the releases behind it: which ones are available, which one was chosen, and the scores that decided it.
+  An admin can pick a particular release in place of the chosen one, and can blacklist a release from the same place.
+  A picked release still takes part in upgrades, so it needs a record of its own kind and cannot reuse `Manual`.
+  A blacklisting made by hand should not expire as the automatic ones do; the stage's design settles how long it lasts.
+- Stage 2 removes the `Manual` kind of copy.
+  Nothing creates one on purpose: an owned record written before the service recorded why it fetched something reads as `Manual` by default (`Default for Provenance` in `src/store.rs`).
+  It still changes four things for a title that has one: dedup never removes that copy, the upgrade engine skips the whole title, `acquire` does not clear its record when the copy has lapsed, and setup suggests "keep forever".
+  "Keep forever" on a list is how a title is protected now.
+  The removal is a schema version step that rewrites each remaining `Manual` record as an ordinary one, then the four special cases and invariant M-1 go.
 - Stage 3 uses Kodi's built-in JSON-RPC interface, with no add-on.
   The service keeps a TCP connection to each box (port 9090), receives `Player.OnStop` and `VideoLibrary.OnUpdate`, reads the one item that changed, and does one full read on every connect.
   Kodi items are matched by file path.
