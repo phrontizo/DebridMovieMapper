@@ -227,6 +227,56 @@ where
     ))
 }
 
+/// Call `list` (a listing of one hash's torrent ids, e.g. [`find_ids_by_hash`]) up to `attempts`
+/// times, `every` apart, until a listing succeeds without an id: the counterpart of
+/// [`poll_until_listed`] for a torrent something is deleting. A listing that errors shows nothing,
+/// so it never counts as the torrent being gone. On giving up, the error says how many listings
+/// still showed the torrent (with the ids the last of them showed) and how many failed (with the
+/// last error).
+pub async fn poll_until_gone<F, Fut, E>(
+    mut list: F,
+    attempts: u32,
+    every: Duration,
+) -> Result<(), String>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Vec<String>, E>>,
+    E: std::fmt::Display,
+{
+    let (mut listed, mut errored) = (0u32, 0u32);
+    let (mut last_ids, mut last_error) = (Vec::new(), None);
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            tokio::time::sleep(every).await;
+        }
+        match list().await {
+            Ok(ids) if ids.is_empty() => return Ok(()),
+            Ok(ids) => {
+                listed += 1;
+                last_ids = ids;
+            }
+            Err(e) => {
+                errored += 1;
+                last_error = Some(e.to_string());
+            }
+        }
+    }
+    let outcome = match (listed, errored) {
+        (_, 0) => format!("the torrent was still listed in all {listed} listings, the last as {last_ids:?}"),
+        (0, _) => format!("all {errored} listings errored"),
+        _ => format!(
+            "the torrent was still listed in {listed} listings, the last as {last_ids:?}, and {errored} listings errored"
+        ),
+    };
+    let last = last_error
+        .map(|e| format!("; last listing error: {e}"))
+        .unwrap_or_default();
+    Err(format!(
+        "{outcome} ({attempts} polls, {}s apart){last}",
+        every.as_secs()
+    ))
+}
+
 /// How many listings a cleanup sweep makes at most, and how far apart.
 const SWEEP_LISTINGS: u32 = 3;
 const SWEEP_EVERY: Duration = Duration::from_secs(2);
