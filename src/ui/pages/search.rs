@@ -91,6 +91,7 @@ async fn store_stubs(store: &Store, hits: &[Hit]) -> bool {
             imdb_id: None,
             episode_count: None,
             fetched_at: 0,
+            ..Default::default()
         };
         match store.put_title_if_absent(media_type, id, stub).await {
             Ok(written) => wrote |= written,

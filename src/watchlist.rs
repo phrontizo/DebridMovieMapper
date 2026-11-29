@@ -631,6 +631,7 @@ mod tests {
             imdb_id: None,
             episode_count,
             fetched_at: 0,
+            ..Default::default()
         }
     }
 

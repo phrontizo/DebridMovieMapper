@@ -4115,6 +4115,7 @@ pub(crate) mod test_support {
             imdb_id: Some(imdb.to_string()),
             episode_count: None,
             fetched_at: 0,
+            ..Default::default()
         }
     }
 
@@ -13604,6 +13605,7 @@ mod scan_tick_tests {
             imdb_id: None,
             episode_count: None,
             fetched_at: crate::now_unix_secs(),
+            ..Default::default()
         };
         store
             .put_title(MediaType::Movie, 1, stub("searched"))

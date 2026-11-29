@@ -1747,7 +1747,7 @@ mod tests {
     async fn the_reading_step_fetches_the_records_of_watched_shows_once_and_judges_by_them() {
         // TMDB serves show 2 (ended, one regular episode) and not show 3.
         let tmdb = crate::test_loopback::routes::spawn(vec![(
-            "/tv/2?api_key=k&append_to_response=external_ids",
+            "/tv/2?api_key=k&append_to_response=external_ids%2Cvideos",
             crate::test_loopback::routes::Reply::json(
                 r#"{"name":"Two","status":"Ended","seasons":[{"season_number":1,"episode_count":1}]}"#,
             ),

@@ -174,6 +174,20 @@ pub struct TitleCard {
     pub imdb_id: Option<String>,
     /// Regular episodes (seasons above 0) a show lists; `None` for a movie.
     pub episode_count: Option<u32>,
+    /// A show's next episode, when TMDB lists one with a date; `None` for a movie.
+    pub next_episode: Option<NextEpisode>,
+    /// The YouTube id of the title's trailer, when TMDB lists one.
+    pub trailer_key: Option<String>,
+}
+
+/// A show's next episode, from TMDB's `next_episode_to_air`. It is stored in a title record
+/// (`titles::TitleRecord`), so its fields follow the rule on stored types in `store.rs`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NextEpisode {
+    pub season: u32,
+    pub episode: u32,
+    /// The day it airs, `YYYY-MM-DD` as TMDB gives it, checked to be a real date.
+    pub air_date: String,
 }
 
 pub struct TmdbClient {
@@ -314,7 +328,8 @@ impl TmdbClient {
         Ok(parse_details(&v, kind))
     }
 
-    /// Fetch what the UI shows of a title: `/movie/{id}` or `/tv/{id}` with the external ids appended.
+    /// Fetch what the UI shows of a title: `/movie/{id}` or `/tv/{id}` with the external ids and
+    /// the videos appended, in one request.
     pub async fn title_card(
         &self,
         tmdb_id: u64,
@@ -329,7 +344,7 @@ impl TmdbClient {
             .fetch_with_retry::<serde_json::Value>(|| {
                 self.client.get(&url).query(&[
                     ("api_key", self.api_key.as_str()),
-                    ("append_to_response", "external_ids"),
+                    ("append_to_response", "external_ids,videos"),
                 ])
             })
             .await?;
@@ -685,8 +700,56 @@ pub(crate) fn parse_show_status(v: &serde_json::Value) -> ShowStatus {
     }
 }
 
-/// Parse a TMDB `/movie/{id}` or `/tv/{id}` response (with `external_ids` appended) into a
-/// [`TitleCard`]. Missing fields become empty; an empty IMDB id or poster path is `None`.
+/// A show's `next_episode_to_air`, when it has a season, an episode and a real date.
+fn parse_next_episode(v: &serde_json::Value) -> Option<NextEpisode> {
+    let next = v.get("next_episode_to_air")?;
+    let air_date = next.get("air_date")?.as_str()?.trim();
+    chrono::NaiveDate::parse_from_str(air_date, "%Y-%m-%d").ok()?;
+    Some(NextEpisode {
+        season: u32::try_from(next.get("season_number")?.as_u64()?).ok()?,
+        episode: u32::try_from(next.get("episode_number")?.as_u64()?).ok()?,
+        air_date: air_date.to_string(),
+    })
+}
+
+/// Whether `key` could be a YouTube video id: its characters only, and no longer than 20. The key
+/// goes into a link, so anything else is not taken from TMDB.
+pub(crate) fn is_youtube_key(key: &str) -> bool {
+    (1..=20).contains(&key.len())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The YouTube id of a title's trailer, from the appended `videos`: the first trailer TMDB marks
+/// official, else the first trailer, in TMDB's order.
+fn parse_trailer_key(v: &serde_json::Value) -> Option<String> {
+    let trailers: Vec<(&str, bool)> = v
+        .get("videos")?
+        .get("results")?
+        .as_array()?
+        .iter()
+        .filter_map(|video| {
+            let text = |key: &str| video.get(key).and_then(|x| x.as_str());
+            let key = text("key")?;
+            (text("site")?.eq_ignore_ascii_case("YouTube")
+                && text("type")?.eq_ignore_ascii_case("Trailer")
+                && is_youtube_key(key))
+            .then(|| {
+                let official = video.get("official").and_then(|o| o.as_bool());
+                (key, official.unwrap_or(false))
+            })
+        })
+        .collect();
+    trailers
+        .iter()
+        .find(|(_, official)| *official)
+        .or(trailers.first())
+        .map(|(key, _)| key.to_string())
+}
+
+/// Parse a TMDB `/movie/{id}` or `/tv/{id}` response (with `external_ids` and `videos` appended)
+/// into a [`TitleCard`]. Missing fields become empty; an empty IMDB id or poster path is `None`.
 pub(crate) fn parse_title_card(v: &serde_json::Value, kind: crate::vfs::MediaType) -> TitleCard {
     let text = |key: &str| {
         v.get(key)
@@ -723,6 +786,8 @@ pub(crate) fn parse_title_card(v: &serde_json::Value, kind: crate::vfs::MediaTyp
         poster_path: text("poster_path"),
         imdb_id: v.get("external_ids").and_then(parse_external_ids),
         episode_count,
+        next_episode: is_show.then(|| parse_next_episode(v)).flatten(),
+        trailer_key: parse_trailer_key(v),
     }
 }
 
@@ -791,6 +856,96 @@ mod tests {
             ),
             (Some("/abc.jpg"), Some("tt0944947"), Some(20))
         );
+        assert_eq!((c.next_episode, c.trailer_key), (None, None));
+    }
+
+    /// `next_episode_to_air` gives a show's next episode when it has a season, an episode and a
+    /// real date. A movie has none, whatever the response holds.
+    #[test]
+    fn parse_title_card_reads_the_next_episode_of_a_show() {
+        let next = |v: serde_json::Value| {
+            parse_title_card(
+                &serde_json::json!({"name":"Show","next_episode_to_air":v}),
+                MediaType::Show,
+            )
+            .next_episode
+        };
+        let full =
+            serde_json::json!({"season_number":1,"episode_number":5,"air_date":"2026-11-30"});
+        assert_eq!(
+            next(full.clone()),
+            Some(NextEpisode {
+                season: 1,
+                episode: 5,
+                air_date: "2026-11-30".into()
+            })
+        );
+        for gap in [
+            serde_json::Value::Null,
+            serde_json::json!({"season_number":1,"episode_number":5,"air_date":null}),
+            serde_json::json!({"season_number":1,"episode_number":5,"air_date":"soon"}),
+            serde_json::json!({"season_number":1,"episode_number":5,"air_date":"2026-13-40"}),
+            serde_json::json!({"season_number":1,"air_date":"2026-11-30"}),
+            serde_json::json!({"episode_number":5,"air_date":"2026-11-30"}),
+        ] {
+            assert_eq!(next(gap.clone()), None, "{gap}");
+        }
+        let movie = parse_title_card(
+            &serde_json::json!({"title":"Film","next_episode_to_air":full}),
+            MediaType::Movie,
+        );
+        assert_eq!(movie.next_episode, None);
+    }
+
+    /// The trailer is the first official YouTube trailer TMDB lists, else the first YouTube
+    /// trailer. Other sites, other kinds of video and a key that is no YouTube id are passed over.
+    #[test]
+    fn parse_title_card_picks_the_official_youtube_trailer() {
+        let key = |videos: serde_json::Value| {
+            parse_title_card(
+                &serde_json::json!({"title":"Film","videos":{"results":videos}}),
+                MediaType::Movie,
+            )
+            .trailer_key
+        };
+        let video = |site: &str, kind: &str, key: &str, official: bool| serde_json::json!({"site":site,"type":kind,"key":key,"official":official});
+        assert_eq!(
+            key(serde_json::json!([
+                video("YouTube", "Teaser", "teaser00001", true),
+                video("Vimeo", "Trailer", "12345678", true),
+                video("YouTube", "Trailer", "fanmade0001", false),
+                video("YouTube", "Trailer", "official_-1", true),
+                video("YouTube", "Trailer", "official002", true),
+            ]))
+            .as_deref(),
+            Some("official_-1")
+        );
+        assert_eq!(
+            key(serde_json::json!([
+                video("YouTube", "Featurette", "feature0001", true),
+                video("YouTube", "Trailer", "fanmade0001", false),
+                video("YouTube", "Trailer", "fanmade0002", false),
+            ]))
+            .as_deref(),
+            Some("fanmade0001")
+        );
+        for bad in [
+            "",
+            "a b",
+            "x\"y",
+            "abc?list=1",
+            "a/b",
+            "waytoolongforayoutubeid",
+        ] {
+            assert_eq!(
+                key(serde_json::json!([video("YouTube", "Trailer", bad, true)])),
+                None,
+                "{bad}"
+            );
+        }
+        assert_eq!(key(serde_json::json!([])), None);
+        let none = parse_title_card(&serde_json::json!({"title":"Film"}), MediaType::Movie);
+        assert_eq!(none.trailer_key, None);
     }
 
     #[test]
@@ -809,16 +964,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn title_card_makes_one_request_with_external_ids() {
+    async fn title_card_makes_one_request_with_external_ids_and_videos() {
         use crate::test_loopback::routes::{spawn, Reply};
         let server = spawn(vec![(
-            "/movie/45745?api_key=k&append_to_response=external_ids",
-            Reply::json(r#"{"title":"Sintel","release_date":"2010-09-27","external_ids":{"imdb_id":"tt1727587"}}"#),
+            "/movie/45745?api_key=k&append_to_response=external_ids%2Cvideos",
+            Reply::json(r#"{"title":"Sintel","release_date":"2010-09-27","external_ids":{"imdb_id":"tt1727587"},
+                "videos":{"results":[{"site":"YouTube","type":"Trailer","key":"eRsGyueVLvQ","official":true}]}}"#),
         )])
         .await;
         let c = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
         let card = c.title_card(45745, MediaType::Movie).await.unwrap();
         assert_eq!(card.imdb_id.as_deref(), Some("tt1727587"));
+        assert_eq!(card.trailer_key.as_deref(), Some("eRsGyueVLvQ"));
         assert_eq!(server.requests().len(), 1);
     }
 

@@ -8,8 +8,17 @@ use tracing::debug;
 /// A cached record younger than this is served without asking TMDB again.
 pub const TITLE_MAX_AGE_SECS: u64 = 7 * 86_400;
 
+/// What a record fetched by this build holds. A record below it was written before the next
+/// episode and the trailer were fetched, so a title's own page fetches it again
+/// ([`ensure_title_for_page`]).
+pub const TITLE_DETAILS_VERSION: u8 = 1;
+
 /// TMDB details of one title, cached by `Store`. A movie and a show share this shape.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+///
+/// The last three fields were added after the first rows were written. Each is
+/// `#[serde(default)]`, so an older row reads with none of them and needs no schema step (the rule
+/// on stored types is in `store.rs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TitleRecord {
     pub title: String,
     pub year: Option<String>,
@@ -20,6 +29,47 @@ pub struct TitleRecord {
     /// Regular episodes TMDB lists for a show; `None` for a movie.
     pub episode_count: Option<u32>,
     pub fetched_at: u64,
+    /// A show's next episode as TMDB listed it at `fetched_at`. `None` for a movie and for a show
+    /// TMDB lists none for.
+    #[serde(default)]
+    pub next_episode: Option<crate::tmdb_client::NextEpisode>,
+    /// The YouTube id of the title's trailer, when TMDB lists one.
+    #[serde(default)]
+    pub trailer_key: Option<String>,
+    /// [`TITLE_DETAILS_VERSION`] in a record fetched from TMDB; 0 in a row written before the
+    /// field existed and in a record made without a fetch.
+    #[serde(default)]
+    pub details_version: u8,
+}
+
+/// `unix` as a `YYYY-MM-DD` date in UTC, the form TMDB gives an air date in. Two such dates
+/// compare as text.
+pub(crate) fn utc_date(unix: u64) -> String {
+    i64::try_from(unix)
+        .ok()
+        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+        .map(|t| t.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
+
+/// Whether a record is young enough to serve without asking TMDB again.
+fn young(rec: &TitleRecord, now: u64) -> bool {
+    now.saturating_sub(rec.fetched_at) < TITLE_MAX_AGE_SECS
+}
+
+/// Whether a title's own page can show `rec` as it is: young, fetched with the details the page
+/// shows, and not naming a next episode that has aired since the record was fetched. The last
+/// holds once the record is fetched after that episode's day, so a show TMDB has not moved on
+/// costs one request, not one per page view.
+fn current_for_page(rec: &TitleRecord, now: u64) -> bool {
+    if !young(rec, now) || rec.details_version < TITLE_DETAILS_VERSION {
+        return false;
+    }
+    rec.next_episode.as_ref().is_none_or(|next| {
+        let aired = next.air_date < utc_date(now);
+        let fetched_before_it_aired = utc_date(rec.fetched_at) <= next.air_date;
+        !(aired && fetched_before_it_aired)
+    })
 }
 
 /// Fetch a fresh record from TMDB, keeping the stored IMDB id when TMDB has none.
@@ -43,6 +93,9 @@ async fn fetch_record(
             .or_else(|| stored.and_then(|s| s.imdb_id.clone())),
         episode_count: card.episode_count,
         fetched_at: now,
+        next_episode: card.next_episode,
+        trailer_key: card.trailer_key,
+        details_version: TITLE_DETAILS_VERSION,
     };
     if let Err(e) = store.put_title(media_type, tmdb_id, rec.clone()).await {
         debug!("titles: could not store tmdb {tmdb_id}: {e}");
@@ -59,9 +112,36 @@ pub async fn ensure_title(
     tmdb_id: u64,
     now: u64,
 ) -> Option<TitleRecord> {
+    ensure(store, tmdb, media_type, tmdb_id, now, young).await
+}
+
+/// [`ensure_title`] for a title's own page, which shows the next episode and the trailer. It also
+/// fetches again a record written before those were fetched, and one whose next episode has aired
+/// since (`current_for_page`). The list rules and the other pages use [`ensure_title`], so neither
+/// costs them a request.
+pub async fn ensure_title_for_page(
+    store: &Store,
+    tmdb: &TmdbClient,
+    media_type: MediaType,
+    tmdb_id: u64,
+    now: u64,
+) -> Option<TitleRecord> {
+    ensure(store, tmdb, media_type, tmdb_id, now, current_for_page).await
+}
+
+/// The stored record when `fresh` accepts it, otherwise a fetched one, or the stored one again
+/// when the fetch fails.
+async fn ensure(
+    store: &Store,
+    tmdb: &TmdbClient,
+    media_type: MediaType,
+    tmdb_id: u64,
+    now: u64,
+    fresh: fn(&TitleRecord, u64) -> bool,
+) -> Option<TitleRecord> {
     let stored = store.get_title(media_type.clone(), tmdb_id).await;
     if let Some(rec) = &stored {
-        if now.saturating_sub(rec.fetched_at) < TITLE_MAX_AGE_SECS {
+        if fresh(rec, now) {
             return stored;
         }
     }
@@ -88,7 +168,7 @@ pub async fn refresh_titles(
     for (media_type, tmdb_id) in titles {
         let stored = store.get_title(media_type.clone(), *tmdb_id).await;
         if let Some(rec) = &stored {
-            if now.saturating_sub(rec.fetched_at) < TITLE_MAX_AGE_SECS {
+            if young(rec, now) {
                 continue;
             }
         }
@@ -121,7 +201,7 @@ mod tests {
     use crate::test_loopback::routes::{spawn, Reply};
     use crate::tmdb_client::TmdbClient;
 
-    const MOVIE: &str = "/movie/45745?api_key=k&append_to_response=external_ids";
+    const MOVIE: &str = "/movie/45745?api_key=k&append_to_response=external_ids%2Cvideos";
 
     #[tokio::test]
     async fn ensure_title_fetches_once_then_serves_the_cache_until_it_is_a_week_old() {
@@ -160,7 +240,7 @@ mod tests {
     #[tokio::test]
     async fn ensure_title_keeps_a_stored_imdb_id_tmdb_does_not_have_and_survives_an_outage() {
         let server = spawn(vec![(
-            "/tv/9?api_key=k&append_to_response=external_ids",
+            "/tv/9?api_key=k&append_to_response=external_ids%2Cvideos",
             Reply::json(r#"{"name":"Show","first_air_date":"2001-01-01","status":"Ended","external_ids":{"imdb_id":null}}"#),
         )])
         .await;
@@ -179,6 +259,7 @@ mod tests {
                     imdb_id: Some("tt7654321".into()),
                     episode_count: None,
                     fetched_at: 0,
+                    ..Default::default()
                 },
             )
             .await
@@ -208,11 +289,11 @@ mod tests {
     async fn refresh_titles_fetches_only_absent_or_old_records() {
         let server = spawn(vec![
             (
-                "/movie/1?api_key=k&append_to_response=external_ids",
+                "/movie/1?api_key=k&append_to_response=external_ids%2Cvideos",
                 Reply::json(r#"{"title":"One"}"#),
             ),
             (
-                "/movie/2?api_key=k&append_to_response=external_ids",
+                "/movie/2?api_key=k&append_to_response=external_ids%2Cvideos",
                 Reply::json(r#"{"title":"Two"}"#),
             ),
         ])
@@ -234,7 +315,7 @@ mod tests {
         // First-start setup writes a record holding only the IMDB id a Trakt row carried, with
         // `fetched_at = 0`. TMDB has no IMDB id for the title.
         let server = spawn(vec![(
-            "/movie/7?api_key=k&append_to_response=external_ids",
+            "/movie/7?api_key=k&append_to_response=external_ids%2Cvideos",
             Reply::json(
                 r#"{"title":"Seven","release_date":"1995-09-22","external_ids":{"imdb_id":null}}"#,
             ),
@@ -251,6 +332,7 @@ mod tests {
             imdb_id: Some("tt0114369".into()),
             episode_count: None,
             fetched_at: 0,
+            ..Default::default()
         };
         store.put_title(MediaType::Movie, 7, started).await.unwrap();
         let titles = [(MediaType::Movie, 7)];
@@ -268,19 +350,19 @@ mod tests {
         let ok = |t: &str| Reply::json(&format!(r#"{{"title":"{t}"}}"#));
         let server = spawn(vec![
             (
-                "/movie/2?api_key=k&append_to_response=external_ids",
+                "/movie/2?api_key=k&append_to_response=external_ids%2Cvideos",
                 ok("Two"),
             ),
             (
-                "/movie/3?api_key=k&append_to_response=external_ids",
+                "/movie/3?api_key=k&append_to_response=external_ids%2Cvideos",
                 ok("Three"),
             ),
             (
-                "/movie/4?api_key=k&append_to_response=external_ids",
+                "/movie/4?api_key=k&append_to_response=external_ids%2Cvideos",
                 ok("Four"),
             ),
             (
-                "/movie/5?api_key=k&append_to_response=external_ids",
+                "/movie/5?api_key=k&append_to_response=external_ids%2Cvideos",
                 ok("Five"),
             ),
         ])
@@ -302,7 +384,7 @@ mod tests {
             (1..=5)
                 .map(|id| {
                     (
-                        format!("/movie/{id}?api_key=k&append_to_response=external_ids"),
+                        format!("/movie/{id}?api_key=k&append_to_response=external_ids%2Cvideos"),
                         Reply::status(401),
                     )
                 })
@@ -317,5 +399,106 @@ mod tests {
         let titles: Vec<_> = (1..=5).map(|id| (MediaType::Movie, id)).collect();
         assert_eq!(refresh_titles(&store, &tmdb, &titles, 100).await, 0);
         assert_eq!(server.requests().len(), 1);
+    }
+
+    /// Midday UTC on a day of November 2026.
+    fn nov(day: u32) -> u64 {
+        chrono::NaiveDate::from_ymd_opt(2026, 11, day)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp() as u64
+    }
+
+    const SHOW: &str = "/tv/9?api_key=k&append_to_response=external_ids%2Cvideos";
+
+    fn show_json(next_air_date: &str) -> String {
+        format!(
+            r#"{{"name":"Show","status":"Returning Series",
+                "next_episode_to_air":{{"season_number":1,"episode_number":5,"air_date":"{next_air_date}"}},
+                "videos":{{"results":[{{"site":"YouTube","type":"Trailer","key":"abcDEF12345","official":true}}]}}}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn a_fetched_record_holds_the_next_episode_the_trailer_and_the_details_version() {
+        let server = spawn(vec![(SHOW, Reply::json(&show_json("2026-11-30")))]).await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let store = Store::in_memory();
+        let rec = ensure_title(&store, &tmdb, MediaType::Show, 9, nov(28))
+            .await
+            .unwrap();
+        assert_eq!(
+            rec.next_episode,
+            Some(crate::tmdb_client::NextEpisode {
+                season: 1,
+                episode: 5,
+                air_date: "2026-11-30".into()
+            })
+        );
+        assert_eq!(rec.trailer_key.as_deref(), Some("abcDEF12345"));
+        assert_eq!(rec.details_version, TITLE_DETAILS_VERSION);
+        assert_eq!(store.get_title(MediaType::Show, 9).await, Some(rec));
+    }
+
+    /// A row written before the next episode and the trailer existed still reads, with none of
+    /// them. The list rules go on using it until it is a week old, and a title's own page fetches
+    /// it again, once.
+    #[tokio::test]
+    async fn a_row_from_before_the_details_reads_and_is_fetched_again_for_the_page_only() {
+        let old: TitleRecord = serde_json::from_str(
+            r#"{"title":"Old","year":null,"status":null,"overview":"","poster_path":null,
+                "imdb_id":null,"episode_count":null,"fetched_at":5}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (&old.next_episode, &old.trailer_key, old.details_version),
+            (&None, &None, 0)
+        );
+        let server = spawn(vec![(SHOW, Reply::json(&show_json("2026-11-30")))]).await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let store = Store::in_memory();
+        let stored = TitleRecord {
+            fetched_at: nov(28),
+            ..old
+        };
+        store.put_title(MediaType::Show, 9, stored).await.unwrap();
+        let rec = ensure_title(&store, &tmdb, MediaType::Show, 9, nov(28) + 60)
+            .await
+            .unwrap();
+        assert_eq!((rec.title.as_str(), server.hits("/tv/9")), ("Old", 0));
+        let rec = ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 60)
+            .await
+            .unwrap();
+        assert_eq!((rec.title.as_str(), server.hits("/tv/9")), ("Show", 1));
+        ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 120).await;
+        assert_eq!(server.hits("/tv/9"), 1);
+    }
+
+    /// The page's record is fetched again once the next episode it names has aired, and only
+    /// once: when TMDB still names that episode, the record is kept until it is a week old.
+    #[tokio::test]
+    async fn the_page_fetches_a_show_again_once_its_next_episode_has_aired() {
+        let server = spawn(vec![(SHOW, Reply::json(&show_json("2026-11-25")))]).await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let store = Store::in_memory();
+        let page = |now: u64| ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, now);
+        page(nov(24)).await.unwrap();
+        assert_eq!(server.hits("/tv/9"), 1, "the first fetch");
+        page(nov(25)).await.unwrap();
+        assert_eq!(server.hits("/tv/9"), 1, "the day it airs");
+        // The list rules do not look at the next episode.
+        ensure_title(&store, &tmdb, MediaType::Show, 9, nov(26)).await;
+        assert_eq!(server.hits("/tv/9"), 1, "the list rules");
+        let rec = page(nov(26)).await.unwrap();
+        assert_eq!(server.hits("/tv/9"), 2, "the day after it aired");
+        assert_eq!(rec.fetched_at, nov(26));
+        page(nov(27)).await.unwrap();
+        assert_eq!(
+            server.hits("/tv/9"),
+            2,
+            "TMDB still names the aired episode"
+        );
     }
 }

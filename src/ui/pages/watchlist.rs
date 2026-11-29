@@ -643,6 +643,7 @@ mod tests {
             imdb_id: None,
             episode_count: Some(n),
             fetched_at: 1,
+            ..Default::default()
         }
     }
 
@@ -703,6 +704,7 @@ mod tests {
             imdb_id: Some(format!("tt{id:07}")),
             episode_count,
             fetched_at: crate::now_unix_secs(),
+            ..Default::default()
         };
         store.put_title(media_type, id, rec).await.unwrap();
     }

@@ -543,6 +543,7 @@ pub(crate) mod test_support {
             imdb_id: None,
             episode_count: None,
             fetched_at: 5,
+            ..Default::default()
         };
         store.put_title(media_type, id, rec).await.unwrap();
     }

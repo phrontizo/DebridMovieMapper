@@ -959,6 +959,7 @@ mod tests {
                     imdb_id: None,
                     episode_count,
                     fetched_at: 5,
+                    ..Default::default()
                 },
             )
             .await
@@ -1163,6 +1164,7 @@ mod tests {
                 imdb_id: None,
                 episode_count: Some(2),
                 fetched_at: 1,
+                ..Default::default()
             },
         );
         let d = draft(vec![admin(), user("u1", "Jo")]);
@@ -1421,6 +1423,7 @@ mod tests {
             imdb_id: None,
             episode_count,
             fetched_at: 1,
+            ..Default::default()
         };
         // Show 1 has no record, show 2 no status, show 3 no episode count, show 4 a zero count.
         inputs

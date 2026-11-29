@@ -1567,6 +1567,7 @@ mod tests {
                     imdb_id: None,
                     episode_count: Some(10),
                     fetched_at: 1,
+                    ..Default::default()
                 },
             )
             .await

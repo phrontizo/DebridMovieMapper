@@ -2,10 +2,17 @@
 
 The details of a title that the UI shows, cached from TMDB.
 `TitleRecord` holds the title, year, show status (`None` for a movie), overview, poster path, IMDB id, episode count (`None` for a movie) and `fetched_at`.
+It also holds a show's next episode (`tmdb_client::NextEpisode`: season, episode and air date), the YouTube id of the title's trailer, and `details_version`.
+Those three are `#[serde(default)]`, so a row written before they existed reads with none of them and needs no schema step.
+`details_version` is `TITLE_DETAILS_VERSION` (1) in a record fetched from TMDB, and 0 in an older row and in a record made without a fetch.
 `Store` keeps one record per title in the `titles` table (see `store.md`).
 `TITLE_MAX_AGE_SECS` is seven days.
 `ensure_title` returns the cached record while it is younger than that, and otherwise fetches a fresh one with `TmdbClient::title_card` and stores it.
 A failed fetch returns the stale record, or `None` when there is none.
+`ensure_title_for_page` is the same for a title's own page, which shows the next episode and the trailer.
+It also fetches again a record whose `details_version` is below `TITLE_DETAILS_VERSION`, and one whose next episode has aired since the record was fetched (`current_for_page`, comparing dates in UTC).
+A record fetched after that episode's day is kept, so a show TMDB has not moved on costs a single request however often its page is opened.
+The list rules and the other pages use `ensure_title`, so neither rule costs them a request.
 When TMDB returns no IMDB id and the stored record has one, the stored id is kept.
 `refresh_titles` fetches only the titles whose record is absent or at least `TITLE_MAX_AGE_SECS` old.
 A permanent failure (`tmdb_client::error_is_permanent`, a 4xx other than 401, 403 and 429, such as a 404 for a title TMDB has removed) skips that title, and the pass goes on to the next.

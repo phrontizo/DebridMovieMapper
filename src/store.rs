@@ -3597,6 +3597,7 @@ impl Store {
                             imdb_id: Some(imdb_id),
                             episode_count: None,
                             fetched_at: 0,
+                            ..Default::default()
                         },
                     };
                     let bytes = serde_json::to_vec(&rec).map_err(json_err)?;
@@ -6703,6 +6704,7 @@ mod tests {
             imdb_id: None,
             episode_count: None,
             fetched_at: 0,
+            ..Default::default()
         }
     }
 
@@ -7284,6 +7286,7 @@ mod tests {
             imdb_id: None,
             episode_count: None,
             fetched_at: 9,
+            ..Default::default()
         };
         st.put_title(MediaType::Movie, 7, rec("Film"))
             .await
@@ -8803,6 +8806,7 @@ mod setup_commit_tests {
                     imdb_id: None,
                     episode_count: None,
                     fetched_at: 1,
+                    ..Default::default()
                 },
             )
             .await

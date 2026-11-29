@@ -11,8 +11,8 @@ use crate::release::{quality_rank, QualitySummary};
 use crate::scraper::MediaKind;
 use crate::store::{ListSnapshot, OwnedRecord, OwnedStatus};
 use crate::tasks::{build_acquire_request, group_owned, group_owned_by_tmdb, RecordCoverage};
-use crate::titles::{ensure_title, TitleRecord};
-use crate::tmdb_client::ShowStatus;
+use crate::titles::{ensure_title_for_page, TitleRecord};
+use crate::tmdb_client::{is_youtube_key, NextEpisode, ShowStatus};
 use crate::ui::html::{layout, list_form, title_path, Nav};
 use crate::ui::http::{media_code, page, safe_back, Form};
 use crate::ui::model::{is_poster_file, load_library, reason_text, short_date, Card, CardStatus};
@@ -399,15 +399,32 @@ async fn why_lines(
     (listers, left)
 }
 
-/// A show's own status from TMDB, as the page shows it beside the year. `Other` is a show TMDB
-/// lists as planned or as a pilot, or a status the service does not read, so the page does not
-/// claim more than that it is not known.
-fn show_status_text(status: ShowStatus) -> &'static str {
-    match status {
-        ShowStatus::Ended => "Ended",
-        ShowStatus::Returning => "Still running",
-        ShowStatus::Other => "Status unknown",
+/// What a title is, as the line under its name says it: "Movie", "Show (ended)" (TMDB's ended or
+/// cancelled), "Show (still running)" (returning, or in production), or "Show" alone when TMDB
+/// lists the show as planned or as a pilot, gives a status the service does not read, or the
+/// record has none.
+fn kind_text(media_type: &MediaType, status: Option<ShowStatus>) -> &'static str {
+    match (media_type, status) {
+        (MediaType::Movie, _) => "Movie",
+        (MediaType::Show, Some(ShowStatus::Ended)) => "Show (ended)",
+        (MediaType::Show, Some(ShowStatus::Returning)) => "Show (still running)",
+        (MediaType::Show, Some(ShowStatus::Other) | None) => "Show",
     }
+}
+
+/// When a show's next episode airs: "S01E05 airs on 30 Nov 2026", or "S01E05 airs today". `None`
+/// once its day has passed, by the date in UTC, which is the day TMDB gives.
+fn next_episode_text(next: &NextEpisode, now: u64) -> Option<String> {
+    let today = crate::titles::utc_date(now);
+    if next.air_date < today {
+        return None;
+    }
+    let code = format!("S{:02}E{:02}", next.season, next.episode);
+    if next.air_date == today {
+        return Some(format!("{code} airs today"));
+    }
+    let date = chrono::NaiveDate::parse_from_str(&next.air_date, "%Y-%m-%d").ok()?;
+    Some(format!("{code} airs on {}", date.format("%-d %b %Y")))
 }
 
 /// What a show copy holds: "13 episodes, seasons 1 to 2", "1 episode, season 3", or, for a copy
@@ -501,7 +518,7 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
         }
     };
     let store = &ctx.app.store;
-    let record = ensure_title(
+    let record = ensure_title_for_page(
         store,
         &ctx.app.tmdb_client,
         title.0.clone(),
@@ -568,14 +585,19 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
     );
     let on_my_list = card.as_ref().is_some_and(|c: &Card| c.on_my_list);
     let overview = record.as_ref().map_or("", |r| r.overview.trim());
-    let kind = match title.0 {
-        MediaType::Movie => "Movie",
-        MediaType::Show => "Show",
-    };
-    let show_status = match title.0 {
-        MediaType::Show => record.as_ref().and_then(|r| r.status).map(show_status_text),
+    let kind = kind_text(&title.0, record.as_ref().and_then(|r| r.status));
+    let next_episode = match title.0 {
+        MediaType::Show => record
+            .as_ref()
+            .and_then(|r| r.next_episode.as_ref())
+            .and_then(|next| next_episode_text(next, ctx.now)),
         MediaType::Movie => None,
     };
+    // A key that is no YouTube id is never put in a link, whoever wrote the record.
+    let trailer = record
+        .as_ref()
+        .and_then(|r| r.trailer_key.as_deref())
+        .filter(|key| is_youtube_key(key));
     let back = safe_back(Some(path.as_str()), "/ui/library");
 
     page(
@@ -601,14 +623,22 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
                             @if let Some(year) = &year {
                                 " " span.year { "(" (year) ")" }
                             }
-                            @if let Some(text) = show_status {
-                                " " span.show-status { (text) }
-                            }
                         }
                         p.kind { (kind) }
+                        @if let Some(text) = &next_episode {
+                            p.next-episode { (text) }
+                        }
                         p.status { (status) }
                         @if !overview.is_empty() {
                             p.overview { (overview) }
+                        }
+                        @if let Some(key) = trailer {
+                            p.trailer {
+                                a href=(format!("https://www.youtube.com/watch?v={key}"))
+                                    target="_blank" rel="noopener noreferrer" {
+                                    "Trailer on YouTube"
+                                }
+                            }
                         }
                         @if !on_my_list {
                             div.buttons {
@@ -793,6 +823,7 @@ mod tests {
             imdb_id: imdb.map(str::to_string),
             episode_count: None,
             fetched_at: crate::now_unix_secs(),
+            ..Default::default()
         };
         store.put_title(media_type, id, rec).await.unwrap();
     }
@@ -1718,6 +1749,7 @@ mod tests {
             imdb_id: Some("tt0000001".into()),
             episode_count: None,
             fetched_at: crate::now_unix_secs(),
+            ..Default::default()
         };
         r.store.put_title(MediaType::Movie, 1, rec).await.unwrap();
         let jo = person(&r.store, "<i>Jo</i>", Role::User).await;
@@ -1855,9 +1887,10 @@ mod tests {
         );
     }
 
-    // Fix round 1, finding 3
+    /// A show's status from TMDB stands after "Show", on the line under the name, and nothing
+    /// follows the year in the heading.
     #[tokio::test]
-    async fn a_show_says_beside_its_year_whether_it_has_ended() {
+    async fn a_show_says_after_its_kind_whether_it_has_ended() {
         let r = rig(Arc::new(MockScraper::default())).await;
         let record = |status: Option<ShowStatus>| TitleRecord {
             title: "Bravo".into(),
@@ -1868,13 +1901,15 @@ mod tests {
             imdb_id: Some("tt0000002".into()),
             episode_count: Some(10),
             fetched_at: crate::now_unix_secs(),
+            details_version: crate::titles::TITLE_DETAILS_VERSION,
+            ..Default::default()
         };
-        let year = r#"<span class="year">(2011)</span>"#;
-        for (id, status, says) in [
-            (2, Some(ShowStatus::Ended), Some("Ended")),
-            (4, Some(ShowStatus::Returning), Some("Still running")),
-            (6, Some(ShowStatus::Other), Some("Status unknown")),
-            (8, None, None),
+        let heading = r#"<h1>Bravo <span class="year">(2011)</span></h1>"#;
+        for (id, status, kind) in [
+            (2, Some(ShowStatus::Ended), "Show (ended)"),
+            (4, Some(ShowStatus::Returning), "Show (still running)"),
+            (6, Some(ShowStatus::Other), "Show"),
+            (8, None, "Show"),
         ] {
             r.store
                 .put_title(MediaType::Show, id, record(status))
@@ -1882,24 +1917,105 @@ mod tests {
                 .unwrap();
             let (status_code, body) = r.page(&format!("/ui/title/s/{id}")).await;
             assert_eq!(status_code, StatusCode::OK);
-            match says {
-                Some(text) => assert!(
-                    body.contains(&format!(
-                        r#"{year} <span class="show-status">{text}</span>"#
-                    )),
-                    "{text}: {body}"
-                ),
-                None => assert!(!body.contains("show-status"), "{body}"),
-            }
+            assert!(body.contains(heading), "{kind}: {body}");
+            assert!(
+                body.contains(&format!(r#"<p class="kind">{kind}</p>"#)),
+                "{kind}: {body}"
+            );
         }
-        // A movie shows none, whatever its record holds.
+        // A movie says only that it is one, whatever its record holds.
         r.store
             .put_title(MediaType::Movie, 2, record(Some(ShowStatus::Ended)))
             .await
             .unwrap();
         let (_, body) = r.page("/ui/title/m/2").await;
-        assert!(body.contains(year), "{body}");
-        assert!(!body.contains("show-status"), "{body}");
+        assert!(body.contains(heading), "{body}");
+        assert!(body.contains(r#"<p class="kind">Movie</p>"#), "{body}");
+    }
+
+    /// A show's next episode stands under its kind while its day has not passed, and a movie
+    /// never has the line.
+    #[tokio::test]
+    async fn a_show_says_when_its_next_episode_airs() {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        let now = crate::now_unix_secs();
+        let day = |offset_days: i64| {
+            chrono::DateTime::from_timestamp(now as i64 + offset_days * 86_400, 0).unwrap()
+        };
+        let record = |air: Option<chrono::DateTime<chrono::Utc>>| TitleRecord {
+            title: "Bravo".into(),
+            status: Some(ShowStatus::Returning),
+            fetched_at: now,
+            next_episode: air.map(|air| crate::tmdb_client::NextEpisode {
+                season: 1,
+                episode: 5,
+                air_date: air.format("%Y-%m-%d").to_string(),
+            }),
+            details_version: crate::titles::TITLE_DETAILS_VERSION,
+            ..Default::default()
+        };
+        let line = |text: &str| format!(r#"<p class="next-episode">{text}</p>"#);
+        let later = day(3);
+        for (id, air, says) in [
+            (
+                2,
+                Some(later),
+                Some(format!("S01E05 airs on {}", later.format("%-d %b %Y"))),
+            ),
+            (4, Some(day(0)), Some("S01E05 airs today".to_string())),
+            (6, Some(day(-1)), None),
+            (8, None, None),
+        ] {
+            r.store
+                .put_title(MediaType::Show, id, record(air))
+                .await
+                .unwrap();
+            let (_, body) = r.page(&format!("/ui/title/s/{id}")).await;
+            match says {
+                Some(text) => assert!(body.contains(&line(&text)), "{text}: {body}"),
+                None => assert!(!body.contains("next-episode"), "{id}: {body}"),
+            }
+        }
+        r.store
+            .put_title(MediaType::Movie, 2, record(Some(later)))
+            .await
+            .unwrap();
+        let (_, body) = r.page("/ui/title/m/2").await;
+        assert!(!body.contains("next-episode"), "{body}");
+    }
+
+    /// A title with a trailer links to it on YouTube, in a new tab that learns nothing of this
+    /// page. A stored key that is no YouTube id is never put in the link.
+    #[tokio::test]
+    async fn a_title_links_to_its_trailer_on_youtube() {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        let record = |key: Option<&str>| TitleRecord {
+            title: "Alpha".into(),
+            fetched_at: crate::now_unix_secs(),
+            trailer_key: key.map(str::to_string),
+            details_version: crate::titles::TITLE_DETAILS_VERSION,
+            ..Default::default()
+        };
+        r.store
+            .put_title(MediaType::Movie, 2, record(Some("abcDEF_-123")))
+            .await
+            .unwrap();
+        let (_, body) = r.page("/ui/title/m/2").await;
+        assert!(
+            body.contains(
+                r#"<p class="trailer"><a href="https://www.youtube.com/watch?v=abcDEF_-123" target="_blank" rel="noopener noreferrer">Trailer on YouTube</a></p>"#
+            ),
+            "{body}"
+        );
+        for (id, key) in [(4, None), (6, Some("a&b=c")), (8, Some(""))] {
+            r.store
+                .put_title(MediaType::Movie, id, record(key))
+                .await
+                .unwrap();
+            let (_, body) = r.page(&format!("/ui/title/m/{id}")).await;
+            assert!(!body.contains("youtube"), "{key:?}: {body}");
+            assert!(!body.contains(r#"class="trailer""#), "{key:?}: {body}");
+        }
     }
 
     // Fix round 1, finding 4

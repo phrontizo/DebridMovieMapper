@@ -1315,6 +1315,7 @@ mod tests {
             imdb_id: None,
             episode_count: Some(episode_count),
             fetched_at: 1,
+            ..Default::default()
         }
     }
 

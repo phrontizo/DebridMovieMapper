@@ -360,12 +360,14 @@ Dates are written with `short_date`.
 
 `pages/title.rs` serves `GET /ui/title/{m|s}/{id}` and `GET /ui/title/{m|s}/{id}/availability`.
 The type and the id are read as `Form::title` reads them, and any other path under `/ui/title/` answers 404.
-The page answers 404 when `titles::ensure_title` returns nothing and the library neither holds nor lists the title.
+The page answers 404 when `titles::ensure_title_for_page` returns nothing and the library neither holds nor lists the title.
 A title the library holds or a list names is shown without a title record, named as the library page names it.
 When the lists cannot be read, the page answers 503 with "The library could not be read. Try again."
 It shows the poster, the name and year, whether the title is a movie or a show, the card's reason as its status, and the overview.
-For a show whose title record has a status, the status TMDB gives stands beside the year: "Ended" (TMDB's ended or cancelled), "Still running" (returning, or in production) or "Status unknown" (planned, a pilot, or a status the service does not read).
-A movie, and a show with no status in its record, show nothing there.
+The line under the name reads "Movie", "Show (ended)" (TMDB's ended or cancelled), "Show (still running)" (returning, or in production), or "Show" alone for a show TMDB lists as planned or as a pilot, one with a status the service does not read, and one with no status in its record.
+A show whose record names a next episode gets a line under that: "S01E05 airs on 30 Nov 2026", or "S01E05 airs today"; once the episode's day has passed, by the date in UTC, the line is gone.
+A title whose record has a trailer links to it under the overview, "Trailer on YouTube", opening `https://www.youtube.com/watch?v={key}` in a new tab with `rel="noopener noreferrer"`.
+A stored key that is no YouTube id (`tmdb_client::is_youtube_key`) is never put in the link.
 A viewer who does not list the title gets "Add to my list".
 
 "Why it is here" has one line per user who lists the title, the viewer first as "You" and then the others by name.

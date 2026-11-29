@@ -742,15 +742,20 @@ form.row input[type="password"] {
 }
 
 .title-page .year,
-.title-page .show-status,
-.title-page .kind {
+.title-page .kind,
+.title-page .next-episode {
   color: var(--text-dim);
   font-weight: 400;
 }
 
 .title-page .kind,
+.title-page .next-episode,
 .title-page .status {
   margin: 0;
+}
+
+.title-page .trailer {
+  margin: 0.6rem 0 0;
 }
 
 .title-page .overview {
