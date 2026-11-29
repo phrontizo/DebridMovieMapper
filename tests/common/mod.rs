@@ -115,19 +115,25 @@ pub fn provider(kind: ProviderKind, test: &str) -> Option<Arc<dyn DebridProvider
 pub struct ReadOnlyProvider(pub Arc<dyn DebridProvider>);
 
 impl ReadOnlyProvider {
-    /// The error every refused call returns: a `reqwest::Error` (the trait's error type) built
-    /// without any I/O. The refusal is logged on stderr so a failed read explains itself.
+    /// The error every refused call returns ([`refusal`]). The refusal is logged on stderr so a
+    /// failed read explains itself.
     fn refuse(&self, call: &str) -> reqwest::Error {
         eprintln!(
             "read-only test provider: refused {call} on {} (this live test must not change the \
              account)",
             self.0.name()
         );
-        reqwest::Client::new()
-            .get("http://[")
-            .build()
-            .expect_err("an unparseable URL can't build a request")
+        refusal()
     }
+}
+
+/// The error a test provider wrapper returns for a call it refuses: a `reqwest::Error` (the trait's
+/// error type) built without any I/O.
+fn refusal() -> reqwest::Error {
+    reqwest::Client::new()
+        .get("http://[")
+        .build()
+        .expect_err("an unparseable URL can't build a request")
 }
 
 #[async_trait::async_trait]
@@ -155,6 +161,108 @@ impl DebridProvider for ReadOnlyProvider {
     }
     async fn invalidate(&self, loc: &FileLocator) {
         self.0.invalidate(loc).await
+    }
+}
+
+/// A provider wrapper for live tests that change the account, but may change only what they added.
+/// Every call reaches the wrapped provider, except a `delete_torrent` or `select_files` for an id
+/// that no add through this wrapper returned: that call is refused with an error, its id is
+/// recorded in [`refused`](Self::refused), and a line on stderr names it. The id of each successful
+/// add is recorded in [`added`](Self::added), and that of each successful delete in
+/// [`deleted`](Self::deleted). So code under test (the acquisition engine, a reconcile run, a
+/// cleanup sweep) cannot delete a torrent the test did not add, whatever its store or a listing
+/// says, and the test can check which deletes it made.
+#[derive(Debug)]
+pub struct OwnAddsOnlyProvider {
+    inner: Arc<dyn DebridProvider>,
+    record: std::sync::Mutex<OwnAddsRecord>,
+}
+
+/// What an [`OwnAddsOnlyProvider`] has recorded, each list in call order.
+#[derive(Debug, Default)]
+struct OwnAddsRecord {
+    added: Vec<String>,
+    deleted: Vec<String>,
+    refused: Vec<String>,
+}
+
+impl OwnAddsOnlyProvider {
+    pub fn new(inner: Arc<dyn DebridProvider>) -> Self {
+        Self {
+            inner,
+            record: std::sync::Mutex::default(),
+        }
+    }
+
+    fn record(&self) -> std::sync::MutexGuard<'_, OwnAddsRecord> {
+        self.record.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The ids the successful adds returned.
+    pub fn added(&self) -> Vec<String> {
+        self.record().added.clone()
+    }
+
+    /// The ids whose delete went through and succeeded.
+    pub fn deleted(&self) -> Vec<String> {
+        self.record().deleted.clone()
+    }
+
+    /// The ids of the deletes and file selections it refused.
+    pub fn refused(&self) -> Vec<String> {
+        self.record().refused.clone()
+    }
+
+    /// `Ok` when `id` is one this run added, else the refusal of `call`, recorded and logged.
+    fn allow(&self, call: &str, id: &str) -> Result<(), reqwest::Error> {
+        let mut record = self.record();
+        if record.added.iter().any(|added| added == id) {
+            return Ok(());
+        }
+        record.refused.push(id.to_string());
+        eprintln!(
+            "own-adds-only test provider: refused {call}({id}) on {}: this run did not add that \
+             torrent",
+            self.inner.name()
+        );
+        Err(refusal())
+    }
+}
+
+#[async_trait::async_trait]
+impl DebridProvider for OwnAddsOnlyProvider {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    async fn get_torrents(&self) -> Result<Vec<Torrent>, reqwest::Error> {
+        self.inner.get_torrents().await
+    }
+    async fn get_torrent_info(&self, id: &str) -> Result<TorrentInfo, reqwest::Error> {
+        self.inner.get_torrent_info(id).await
+    }
+    async fn add_magnet(&self, magnet: &str) -> Result<AddMagnetResponse, reqwest::Error> {
+        let added = self.inner.add_magnet(magnet).await?;
+        let mut record = self.record();
+        if !record.added.contains(&added.id) {
+            record.added.push(added.id.clone());
+        }
+        Ok(added)
+    }
+    async fn select_files(&self, torrent_id: &str, file_ids: &str) -> Result<(), reqwest::Error> {
+        self.allow("select_files", torrent_id)?;
+        self.inner.select_files(torrent_id, file_ids).await
+    }
+    async fn delete_torrent(&self, torrent_id: &str) -> Result<(), reqwest::Error> {
+        self.allow("delete_torrent", torrent_id)?;
+        self.inner.delete_torrent(torrent_id).await?;
+        self.record().deleted.push(torrent_id.to_string());
+        Ok(())
+    }
+    async fn resolve_url(&self, loc: &FileLocator) -> Result<String, AppError> {
+        self.inner.resolve_url(loc).await
+    }
+    async fn invalidate(&self, loc: &FileLocator) {
+        self.inner.invalidate(loc).await
     }
 }
 
@@ -187,7 +295,7 @@ pub async fn find_ids_by_hash(
 /// `src/upgrade.rs`), so one listing can't show the torrent is missing. On giving up, the error
 /// says how many listings failed (with the last error) and how many left the torrent out.
 pub async fn poll_until_listed<F, Fut, E>(
-    mut list: F,
+    list: F,
     attempts: u32,
     every: Duration,
 ) -> Result<Vec<String>, String>
@@ -196,35 +304,14 @@ where
     Fut: Future<Output = Result<Vec<String>, E>>,
     E: std::fmt::Display,
 {
-    let (mut missing, mut errored) = (0u32, 0u32);
-    let mut last_error = None;
-    for attempt in 0..attempts {
-        if attempt > 0 {
-            tokio::time::sleep(every).await;
-        }
-        match list().await {
-            Ok(ids) if !ids.is_empty() => return Ok(ids),
-            Ok(_) => missing += 1,
-            Err(e) => {
-                errored += 1;
-                last_error = Some(e.to_string());
-            }
-        }
-    }
-    let outcome = match (missing, errored) {
-        (_, 0) => format!("the torrent was missing from all {missing} listings"),
-        (0, _) => format!("all {errored} listings errored"),
-        _ => format!(
-            "the torrent was missing from {missing} listings and {errored} listings errored"
-        ),
-    };
-    let last = last_error
-        .map(|e| format!("; last listing error: {e}"))
-        .unwrap_or_default();
-    Err(format!(
-        "{outcome} ({attempts} polls, {}s apart){last}",
-        every.as_secs()
-    ))
+    poll_listing(
+        list,
+        attempts,
+        every,
+        |ids| !ids.is_empty(),
+        |count, _| format!("the torrent was missing from {count} listings"),
+    )
+    .await
 }
 
 /// Call `list` (a listing of one hash's torrent ids, e.g. [`find_ids_by_hash`]) up to `attempts`
@@ -234,7 +321,7 @@ where
 /// still showed the torrent (with the ids the last of them showed) and how many failed (with the
 /// last error).
 pub async fn poll_until_gone<F, Fut, E>(
-    mut list: F,
+    list: F,
     attempts: u32,
     every: Duration,
 ) -> Result<(), String>
@@ -243,16 +330,46 @@ where
     Fut: Future<Output = Result<Vec<String>, E>>,
     E: std::fmt::Display,
 {
-    let (mut listed, mut errored) = (0u32, 0u32);
+    poll_listing(
+        list,
+        attempts,
+        every,
+        |ids| ids.is_empty(),
+        |count, last_ids| {
+            format!("the torrent was still listed in {count} listings, the last as {last_ids:?}")
+        },
+    )
+    .await
+    .map(|_| ())
+}
+
+/// The core of [`poll_until_listed`] and [`poll_until_gone`]: call `list` up to `attempts` times,
+/// `every` apart, until a listing succeeds and its ids meet `met`, and return those ids. On giving
+/// up, the error counts the listings that errored (with the last error) and describes the ones that
+/// did not meet `met` through `unmet`, given their count ("all 3", or "2" when some errored) and
+/// the ids the last of them showed.
+async fn poll_listing<F, Fut, E>(
+    mut list: F,
+    attempts: u32,
+    every: Duration,
+    met: impl Fn(&[String]) -> bool,
+    unmet: impl Fn(&str, &[String]) -> String,
+) -> Result<Vec<String>, String>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Vec<String>, E>>,
+    E: std::fmt::Display,
+{
+    let (mut unmet_count, mut errored) = (0u32, 0u32);
     let (mut last_ids, mut last_error) = (Vec::new(), None);
     for attempt in 0..attempts {
         if attempt > 0 {
             tokio::time::sleep(every).await;
         }
         match list().await {
-            Ok(ids) if ids.is_empty() => return Ok(()),
+            Ok(ids) if met(&ids) => return Ok(ids),
             Ok(ids) => {
-                listed += 1;
+                unmet_count += 1;
                 last_ids = ids;
             }
             Err(e) => {
@@ -261,11 +378,12 @@ where
             }
         }
     }
-    let outcome = match (listed, errored) {
-        (_, 0) => format!("the torrent was still listed in all {listed} listings, the last as {last_ids:?}"),
+    let outcome = match (unmet_count, errored) {
+        (_, 0) => unmet(&format!("all {unmet_count}"), &last_ids),
         (0, _) => format!("all {errored} listings errored"),
         _ => format!(
-            "the torrent was still listed in {listed} listings, the last as {last_ids:?}, and {errored} listings errored"
+            "{} and {errored} listings errored",
+            unmet(&unmet_count.to_string(), &last_ids)
         ),
     };
     let last = last_error

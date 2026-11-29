@@ -8309,6 +8309,79 @@ mod reconcile_wanted_tests {
         );
     }
 
+    /// The identification the removal waits for (above) is the scan tick's to store: a tick stores
+    /// the engine's own listed copy from the metadata the engine recorded when it added it, with no
+    /// TMDB search, so once the title has been leaving past its delay the next plan removes it. The
+    /// live watchlist test runs no scan tick and writes that identification itself; this is the
+    /// hand-off it stands in for.
+    #[tokio::test]
+    async fn a_scan_tick_identifies_an_engine_copy_so_its_leaving_title_is_removed() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = mem_store();
+        let mut record = owned_record(5, MediaKind::Movie, Provenance::watchlist("u1"));
+        record.status = OwnedStatus::Verified;
+        store.put_owned("h5".into(), record).await.unwrap();
+        // `acquire` records the copy's identification when it adds it.
+        store
+            .put_authoritative(
+                "h5".into(),
+                MediaMetadata {
+                    title: "Film".into(),
+                    year: Some("2001".into()),
+                    media_type: MediaType::Movie,
+                    external_id: Some("tmdb:5".into()),
+                },
+            )
+            .await
+            .unwrap();
+        let file = "Film.2001.1080p.BluRay.mkv";
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: vec![torrent("t5", "h5")],
+            torrent_info_by_id: HashMap::from([(
+                "t5".to_string(),
+                crate::rd_client::TorrentInfo {
+                    id: "t5".into(),
+                    hash: "h5".into(),
+                    filename: file.into(),
+                    status: "downloaded".into(),
+                    files: vec![crate::rd_client::TorrentFile {
+                        id: 0,
+                        path: file.into(),
+                        bytes: 2_000_000_000,
+                        selected: 1,
+                    }],
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        });
+        let app = super::test_support::test_app(store.clone(), provider, None, false).await;
+        assert!(store.load_all_matches().await.is_empty());
+
+        let mut state = ScanState::new(HashMap::new(), 60);
+        assert!(matches!(
+            scan_tick(&app, &mut state, &mut shutdown).await,
+            TickEnd::Done(_)
+        ));
+        assert!(
+            store
+                .load_all_matches()
+                .await
+                .values()
+                .any(|(info, _)| info.hash.eq_ignore_ascii_case("h5")),
+            "the tick stores the engine copy's identification"
+        );
+        leaving(&store, (MediaType::Movie, 5), 0).await;
+        assert_eq!(
+            plan_reconcile_ops(&store, &[torrent("t5", "h5")], 10_000_000, 604_800).await,
+            vec![ReconcileOp::Remove {
+                media_type: MediaType::Movie,
+                tmdb_id: 5,
+                hashes: vec!["h5".into()]
+            }]
+        );
+    }
+
     #[tokio::test]
     async fn plan_keeps_a_listed_show_and_removes_an_unlisted_one() {
         let store = mem_store();

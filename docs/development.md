@@ -122,8 +122,8 @@ Do not commit if any test fails.
   It runs against **both** Real-Debrid and TorBox, **modifying the live account** (adds and deletes a Creative-Commons *Sintel* torrent, cleaning up after itself).
   Each provider's sub-test **skips** if its token (`RD_API_TOKEN` / `TORBOX_API_KEY`) is unset or blank, so it is safe to run with only one provider configured.
   The binary's tests hold a shared mutex (`LIVE_ACCOUNT`), so the default parallel harness never has two of them adding and deleting Sintel in one account, and they clean up through `common::with_cleanup`, which also runs when an assertion fails.
-  A cleanup first deletes the torrent ids the body recorded (`common::AddedIds`: `add_magnet`'s id, or for `run_acquire` and `run_watchlist` the ids of listed torrents its store owns), then sweeps by hash with up to 3 listings 2 s apart (`common::delete_ids_then_sweep`), so a lagging TorBox listing doesn't leave a Sintel copy behind.
-  It never deletes a torrent twice: an id the body deleted itself (the lifecycle delete step, a release `observe` rejected, the original a Real-Debrid repair replaced) is dropped from `AddedIds` (`common::forget_added_id`), and a torrent the cleanup deleted that a lagging listing still shows is only listed again, since TorBox answers a delete of an id already deleted with `500 DATABASE_ERROR`, which its client retries five times.
+  A cleanup first deletes the torrent ids the body recorded (`common::AddedIds`: `add_magnet`'s id, or for `run_acquire` and `run_watchlist` the ids of the listed torrents of its store's Sintel records), then sweeps by hash with up to 3 listings 2 s apart (`common::delete_ids_then_sweep`), so a lagging TorBox listing doesn't leave a Sintel copy behind.
+  It never deletes a torrent twice: an id the body deleted itself (the lifecycle delete step, a release `observe` rejected, the original a Real-Debrid repair replaced, the copy the watchlist test's removing run deleted) is dropped from `AddedIds` (`common::forget_added_id`), and a torrent the cleanup deleted that a lagging listing still shows is only listed again, since TorBox answers a delete of an id already deleted with `500 DATABASE_ERROR`, which its client retries five times.
   It prints `WARNING: live-test cleanup may have left a torrent behind: …` on stderr naming any hash or id it couldn't confirm gone (one it deleted is marked "deleted but still listed").
   `probe_integration_test` and `repair_integration_test` use the same `cleanup_added`.
   Before it adds anything, each `lifecycle_test` test runs `common::preclean_sintel_candidates`.
@@ -139,14 +139,22 @@ Do not commit if any test fails.
   So the "appears in get_torrents()" step polls the listing every 2 s for up to 30 s (`common::poll_until_listed`), and its failure message says whether the listings errored or left the torrent out; `find_ids_by_hash` returns the listing error instead of reading it as no torrent.
   `lifecycle_watchlist_sintel_real_debrid` / `lifecycle_watchlist_sintel_torbox` (sharing `run_watchlist`) test the watchlist path against each live provider.
   Each finishes setup with one admin in a new, empty temporary store, puts Sintel on the admin's list, and runs `tasks::reconcile_wanted`, which adds one Sintel release to the account.
-  It drives `observe` until that copy is `Verified`, takes the entry off the list, and runs `reconcile_wanted` again with a removal delay of 0 (`ReconcileRun.removal_delay_secs`), which deletes the copy.
-  The test then waits up to 30 s for the listing to drop the copy (`common::poll_until_gone`) and checks that the store no longer owns it.
+  It drives `observe` until that copy is `Verified` and takes the entry off the list.
+  A run with a removal delay of 86,400 s then has to keep the copy: it stays owned and listed, and nothing is deleted.
+  A last run with a removal delay of 0 (`ReconcileRun.removal_delay_secs`) deletes the copy.
   A removing run deletes every listed torrent of each copy the store owns of a removed title, so the test never mirrors the account into its store and runs no scan tick, account mirror, dedup, upgrade or selection pass.
-  Right before the removing run, a guard asserts that the store holds exactly one owned record: Sintel's, with the hash the first run fetched.
-  If the guard fails, the test panics before anything is removed, and the cleanup still runs.
+  Right before the removing run, a guard asserts that the store holds exactly one owned record (Sintel's, with the hash the first run fetched) and that the copy is listed under ids this run's adds returned.
+  If the guard fails, the test panics before the removing run, and the cleanup deletes only Sintel's copies.
+  Every call except the pre-clean's goes through `common::OwnAddsOnlyProvider`, which refuses to delete or select files on a torrent whose id no add through it returned, and records the deletes it lets through.
+  So the engine, the three reconcile runs, the `observe` loop and the cleanup can change only what this run added.
+  `execute_remove` deletes only what its own listing shows and forgets the record either way, so a later listing without the copy proves nothing on its own.
+  The test therefore asserts that the removing run's deletes are exactly the copy's listed ids.
+  It then waits up to 30 s for the listing to drop the copy (`common::poll_until_gone`), checks that the store no longer owns it, and asserts that the wrapper refused nothing.
   The reconcile job removes no title while a listed copy of it has no persisted identification, since that copy might hold several films, and only a scan tick writes one.
   So the test writes, with `Store::put_matches`, the identification a tick would write for its own copy and for no other torrent.
-  Its cleanup deletes the ids it recorded, then sweeps the hashes the store still owns and the hash the first run fetched, because the removing run drops that copy's record.
+  The tick's side of that hand-off has its own unit test, `a_scan_tick_identifies_an_engine_copy_so_its_leaving_title_is_removed` in `src/tasks.rs`.
+  The cleanup deletes by id the recorded torrents of the store's Sintel records, then sweeps the hashes of those records and the hash the first run fetched, since the removing run drops that copy's record.
+  It never sweeps a record of another title.
   These tests take `LIVE_ACCOUNT` like the binary's other tests, so no other test adds or deletes Sintel in the account while they run.
 - `repair_integration_test` runs against every configured provider (each provider's tests skip when its token is unset or blank) and **modifies the live account**.
   `test_instant_repair_of_sintel_real_debrid` / `_torbox` add the Creative-Commons *Sintel* torrent, wait until the listing shows it (`common::poll_until_listed`, since TorBox's listing lags an add and its re-add recovers an existing hash through the listing), mark it broken, instant-repair it and delete every Sintel copy afterwards, also when the test fails.

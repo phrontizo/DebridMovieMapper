@@ -38,9 +38,8 @@ use std::time::Duration;
 
 /// Serialises the tests in this binary. Each adds and deletes Sintel, and a provider's
 /// `lifecycle_*`, `lifecycle_acquire_sintel_by_imdb_*` and `lifecycle_watchlist_sintel_*` tests
-/// share one account: run together,
-/// one test's cleanup could delete the torrent the other is still checking. A tokio mutex isn't
-/// poisoned by a failed test, so the rest still run.
+/// share one account: run together, one test's cleanup could delete the torrent another is still
+/// checking. A tokio mutex isn't poisoned by a failed test, so the rest still run.
 static LIVE_ACCOUNT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Recursively search the VFS for a `MediaFile` whose path ends with `suffix`.
@@ -296,7 +295,7 @@ async fn run_acquire(kind: ProviderKind, provider_token: String, label: &str) {
         eprintln!("[{label}] acquire outcome hash: {hash}");
 
         assert!(
-            observe_until_verified(&engine, &provider, &store, &added, &hash).await,
+            observe_until_verified(&engine, &provider, &store, &added, tmdb_id, &hash).await,
             "[{label}] Sintel should verify via observe within the poll window"
         );
 
@@ -315,7 +314,7 @@ async fn run_acquire(kind: ProviderKind, provider_token: String, label: &str) {
             .get_torrents()
             .await
             .expect("get_torrents for VFS build");
-        record_owned_ids(&store, &torrents, &added).await;
+        record_owned_ids(&store, &torrents, &added, tmdb_id).await;
         let mut acquired = Vec::new();
         for t in torrents
             .iter()
@@ -395,18 +394,28 @@ const ADMIN_ID: &str = "a1b2c3d4e5f60718";
 /// from the store alone. So the store is new and empty, nothing mirrors the account into it (the
 /// test runs no scan tick, account mirror, dedup, upgrade or selection pass), and a guard right
 /// before the removing run checks that the store holds the one Sintel copy the first run fetched
-/// and nothing else.
+/// and nothing else. Before the guard, a run with a removal delay of a day must delete nothing.
+///
+/// Everything but the pre-clean goes through [`common::OwnAddsOnlyProvider`]: the engine, both
+/// reconcile runs, the `observe` loop and the cleanup can delete, or select files on, only a
+/// torrent this run's adds returned. The test asserts that the removing run's deletes are exactly
+/// the fetched copy's listed ids (a listing that leaves the copy out proves nothing, since
+/// `execute_remove` then deletes nothing and still forgets the record), and that the wrapper
+/// refused nothing.
 async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) {
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .with_test_writer()
         .try_init();
     let tmdb = common::tmdb_client();
-    let provider = common::client(kind, provider_token.clone());
+    // Removing what an earlier run left is the pre-clean's job, so it alone uses the plain provider.
+    let plain = common::client(kind, provider_token.clone());
+    let own_adds = Arc::new(common::OwnAddsOnlyProvider::new(plain.clone()));
+    let provider: Arc<dyn DebridProvider> = own_adds.clone();
     let scraper = scraper_for(kind, &provider_token);
     let (store, dbp) = open_temp_store("lifecycle_watchlist", label);
-    // Checked before the cleanup is armed: the cleanup sweeps every hash the store owns, so it must
-    // never run over a store this test did not start empty.
+    // Checked before the cleanup is armed: the cleanup sweeps the hashes of the store's Sintel
+    // records, so it must never run over a store this test did not start empty.
     assert!(
         store.all_owned().await.is_empty() && store.setup_finished_at().await.is_none(),
         "[{label}] the test's store must start empty"
@@ -433,11 +442,11 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
 
     // Delete any Sintel copy an earlier, interrupted run left: the reconcile job's acquire would
     // skip it as already in the account and add another release.
-    common::preclean_sintel_candidates(&provider, scraper.as_ref()).await;
+    common::preclean_sintel_candidates(&plain, scraper.as_ref()).await;
 
-    // The ids of the owned torrents the body sees listed, and the hash of the copy the first
-    // reconcile run fetched: the removing run drops that copy's owned record, so after it the store
-    // alone can't tell the cleanup which hash to sweep.
+    // The ids of the listed torrents of the store's Sintel records that the body sees, and the hash
+    // of the copy the first reconcile run fetched: the removing run drops that copy's owned record,
+    // so after it the store alone can't tell the cleanup which hash to sweep.
     let added = AddedIds::default();
     let fetched: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let body = async {
@@ -499,7 +508,7 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
             .get_torrents()
             .await
             .expect("get_torrents after the fetch");
-        record_owned_ids(&store, &listing, &added).await;
+        record_owned_ids(&store, &listing, &added, tmdb_id).await;
         let owned = store.all_owned().await;
         let hash = match owned.as_slice() {
             [(hash, rec)]
@@ -518,7 +527,7 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
 
         // 4. observe verifies it.
         assert!(
-            observe_until_verified(&engine, &provider, &store, &added, &hash).await,
+            observe_until_verified(&engine, &provider, &store, &added, tmdb_id, &hash).await,
             "[{label}] Sintel ({hash}) should verify via observe within the poll window"
         );
         eprintln!("[{label}] observe verified it ✓");
@@ -580,9 +589,52 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
         );
         eprintln!("[{label}] the entry is removed and Sintel is leaving ✓");
 
+        // The delay holds the removal back: Sintel left its list just now, so a run with a day's
+        // delay keeps the copy and deletes nothing.
+        let deletes_before = own_adds.deleted();
+        reconcile_wanted(
+            &engine,
+            &provider,
+            &tmdb,
+            &store,
+            &read_activity,
+            Duration::ZERO,
+            ReconcileRun {
+                removal_delay_secs: 86_400,
+                ..run()
+            },
+        )
+        .await;
+        assert!(
+            store.get_owned(hash.clone()).await.is_some(),
+            "[{label}] a run with a removal delay of 86400 s should keep Sintel's owned record"
+        );
+        let ids = common::poll_until_listed(
+            || find_ids_by_hash(&provider, &hash),
+            16,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_or_else(|why| {
+            panic!(
+                "[{label}] a run with a removal delay of 86400 s should leave Sintel's copy {hash} \
+                 listed: {why}"
+            )
+        });
+        for id in &ids {
+            common::record_added_id(&added, id);
+        }
+        assert_eq!(
+            own_adds.deleted(),
+            deletes_before,
+            "[{label}] a run with a removal delay of 86400 s should delete nothing"
+        );
+        eprintln!("[{label}] a run with a removal delay of a day keeps it ✓");
+
         // 6. The guard: the removing run deletes every copy the store owns of a title it removes,
         // so it is reached only while the store holds exactly the Sintel copy the first run
-        // fetched. A failure here panics before it, and the cleanup still runs.
+        // fetched, listed under ids this run's adds returned. A failure here panics before it, and
+        // the cleanup still runs.
         let owned = store.all_owned().await;
         let recorded = fetched.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert!(
@@ -596,6 +648,13 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
              {recorded:?} the first run fetched, but holds {}",
             describe_owned(&owned)
         );
+        let added_by_run = own_adds.added();
+        assert!(
+            ids.iter().all(|id| added_by_run.contains(id)),
+            "[{label}] refusing the removing run: Sintel's copy {hash} is listed as {ids:?}, but \
+             this run's adds returned {added_by_run:?}"
+        );
+        let deletes_before_removal = own_adds.deleted().len();
         reconcile_wanted(
             &engine,
             &provider,
@@ -606,6 +665,23 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
             run(),
         )
         .await;
+        // A listing without the hash proves nothing on its own: with the copy missing from its own
+        // listing, the removing run deletes nothing and still forgets the record. So the deletes it
+        // made are checked, through the wrapper that made them.
+        let mut removed = own_adds.deleted().split_off(deletes_before_removal);
+        removed.sort();
+        let mut expected = ids.clone();
+        expected.sort();
+        assert_eq!(
+            removed, expected,
+            "[{label}] the removing run should delete Sintel's copy {hash} under each id it is \
+             listed as"
+        );
+        // The removing run deleted these; the cleanup needn't delete them again (TorBox answers
+        // that with a 500).
+        for id in &removed {
+            common::forget_added_id(&added, id);
+        }
         if let Err(why) = common::poll_until_gone(
             || find_ids_by_hash(&provider, &hash),
             16,
@@ -613,12 +689,7 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
         )
         .await
         {
-            panic!("[{label}] the removing run should delete Sintel's copy {hash}: {why}");
-        }
-        // The removing run deleted these; the cleanup needn't delete them again (TorBox answers
-        // that with a 500).
-        for id in &ids {
-            common::forget_added_id(&added, id);
+            panic!("[{label}] Sintel's copy {hash} should leave the listing once deleted: {why}");
         }
         let owned = store.all_owned().await;
         assert!(
@@ -627,18 +698,19 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
             describe_owned(&owned)
         );
         eprintln!("[{label}] the removing run deleted it ✓");
+        assert!(
+            own_adds.refused().is_empty(),
+            "[{label}] the test provider refused to change {:?}, which this run did not add",
+            own_adds.refused()
+        );
     };
 
-    // Cleanup, also after a failed assertion: delete the owned torrents the body saw listed by id,
-    // then sweep by hash every copy the store still owns and the copy the first run fetched, then
-    // the temp store.
+    // Cleanup, also after a failed assertion, through the wrapper: delete by id the torrents of the
+    // store's Sintel records the body saw listed, then sweep by hash those records and the copy the
+    // first run fetched, then the temp store. A record for any other title is left alone: the guard
+    // would not let the removing run touch it, so neither does the cleanup.
     let cleanup = async {
-        let mut hashes: Vec<String> = store
-            .all_owned()
-            .await
-            .into_iter()
-            .map(|(h, _)| h)
-            .collect();
+        let mut hashes = movie_hashes(&store.all_owned().await, tmdb_id);
         let recorded = fetched.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(h) = recorded {
             if !hashes.contains(&h) {
@@ -697,19 +769,21 @@ fn acquisition_engine(
 }
 
 /// Drive `observe` over a fresh listing every 2 s, for up to 20 listings, until the store records
-/// the copy with `hash` as `Verified`. Each listing's ids of torrents the store owns go into
-/// `added`, and the ids of torrents `observe` deleted come out of it. Sintel is a small,
-/// widely-cached torrent, so it should verify within a few listings. Returns whether it verified.
+/// the copy with `hash` as `Verified`. Each listing's ids of the torrents of the store's records for
+/// the movie `tmdb_id` go into `added`, and the ids of torrents `observe` deleted come out of it.
+/// Sintel is a small, widely-cached torrent, so it should verify within a few listings. Returns
+/// whether it verified.
 async fn observe_until_verified(
     engine: &AcquisitionEngine,
     provider: &Arc<dyn DebridProvider>,
     store: &Store,
     added: &AddedIds,
+    tmdb_id: u64,
     hash: &str,
 ) -> bool {
     for _ in 0..20 {
         let torrents = provider.get_torrents().await.expect("get_torrents");
-        record_owned_ids(store, &torrents, added).await;
+        record_owned_ids(store, &torrents, added, tmdb_id).await;
         let deleted = engine.observe(&torrents).await;
         forget_deleted_ids(&torrents, &deleted, added);
         if matches!(
@@ -735,16 +809,27 @@ fn describe_owned(owned: &[(String, OwnedRecord)]) -> String {
         .join(", ")
 }
 
-/// Record in `added` the id of every listed torrent whose hash the test's own (fresh) store owns.
+/// The hashes of the records in `owned` whose request is the movie `tmdb_id`, in `owned`'s order.
+fn movie_hashes(owned: &[(String, OwnedRecord)], tmdb_id: u64) -> Vec<String> {
+    owned
+        .iter()
+        .filter(|(_, rec)| rec.request.tmdb_id == tmdb_id && rec.request.kind == MediaKind::Movie)
+        .map(|(hash, _)| hash.clone())
+        .collect()
+}
+
+/// Record in `added` the id of every listed torrent that carries the hash of one of the test's own
+/// (fresh) store's records for the movie `tmdb_id` (Sintel's, in these tests).
 async fn record_owned_ids(
     store: &debridmoviemapper::store::Store,
     torrents: &[debridmoviemapper::rd_client::Torrent],
     added: &AddedIds,
+    tmdb_id: u64,
 ) {
-    let owned = store.all_owned().await;
+    let hashes = movie_hashes(&store.all_owned().await, tmdb_id);
     for t in torrents
         .iter()
-        .filter(|t| owned.iter().any(|(h, _)| t.hash.eq_ignore_ascii_case(h)))
+        .filter(|t| hashes.iter().any(|h| t.hash.eq_ignore_ascii_case(h)))
     {
         common::record_added_id(added, &t.id);
     }
@@ -1021,6 +1106,192 @@ async fn poll_until_gone_waits_at_most_its_window() {
     )
     .await;
     assert_eq!(start.elapsed(), Duration::from_secs(30));
+}
+
+// --- Offline checks of `common::OwnAddsOnlyProvider` (what the watchlist test may change) ---
+
+/// A provider with no account behind it. Each add returns the next id ("1", "2", ...), and it
+/// records every id it is asked to delete or to select files on. With `fail_deletes`, every delete
+/// fails.
+#[derive(Debug, Default)]
+struct FakeAccount {
+    adds: std::sync::atomic::AtomicU32,
+    deleted: std::sync::Mutex<Vec<String>>,
+    selected: std::sync::Mutex<Vec<String>>,
+    fail_deletes: bool,
+}
+
+impl FakeAccount {
+    fn deleted(&self) -> Vec<String> {
+        self.deleted.lock().unwrap().clone()
+    }
+
+    fn selected(&self) -> Vec<String> {
+        self.selected.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl DebridProvider for FakeAccount {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+    async fn get_torrents(
+        &self,
+    ) -> Result<Vec<debridmoviemapper::rd_client::Torrent>, reqwest::Error> {
+        Ok(Vec::new())
+    }
+    async fn get_torrent_info(
+        &self,
+        id: &str,
+    ) -> Result<debridmoviemapper::rd_client::TorrentInfo, reqwest::Error> {
+        Ok(debridmoviemapper::rd_client::TorrentInfo {
+            id: id.to_string(),
+            ..Default::default()
+        })
+    }
+    async fn add_magnet(
+        &self,
+        _magnet: &str,
+    ) -> Result<debridmoviemapper::rd_client::AddMagnetResponse, reqwest::Error> {
+        let n = self.adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        Ok(debridmoviemapper::rd_client::AddMagnetResponse {
+            id: n.to_string(),
+            uri: String::new(),
+        })
+    }
+    async fn select_files(&self, torrent_id: &str, _file_ids: &str) -> Result<(), reqwest::Error> {
+        self.selected.lock().unwrap().push(torrent_id.to_string());
+        Ok(())
+    }
+    async fn delete_torrent(&self, torrent_id: &str) -> Result<(), reqwest::Error> {
+        self.deleted.lock().unwrap().push(torrent_id.to_string());
+        if self.fail_deletes {
+            return Err(reqwest::Client::new()
+                .get("http://[")
+                .build()
+                .expect_err("an unparseable URL can't build a request"));
+        }
+        Ok(())
+    }
+    async fn resolve_url(
+        &self,
+        _loc: &debridmoviemapper::provider::FileLocator,
+    ) -> Result<String, debridmoviemapper::error::AppError> {
+        Ok(String::new())
+    }
+    async fn invalidate(&self, _loc: &debridmoviemapper::provider::FileLocator) {}
+}
+
+const SOME_MAGNET: &str = "magnet:?xt=urn:btih:1111111111111111111111111111111111111111";
+
+#[tokio::test]
+async fn own_adds_only_deletes_an_id_this_run_added_and_records_it() {
+    let fake = Arc::new(FakeAccount::default());
+    let provider = common::OwnAddsOnlyProvider::new(fake.clone());
+    let id = provider.add_magnet(SOME_MAGNET).await.unwrap().id;
+    provider.delete_torrent(&id).await.unwrap();
+    assert_eq!(fake.deleted(), vec![id.clone()]);
+    assert_eq!(provider.added(), vec![id.clone()]);
+    assert_eq!(provider.deleted(), vec![id]);
+    assert!(provider.refused().is_empty());
+}
+
+#[tokio::test]
+async fn own_adds_only_refuses_to_delete_an_id_this_run_did_not_add() {
+    let fake = Arc::new(FakeAccount::default());
+    let provider = common::OwnAddsOnlyProvider::new(fake.clone());
+    provider.add_magnet(SOME_MAGNET).await.unwrap();
+    assert!(provider.delete_torrent("7").await.is_err());
+    assert!(
+        fake.deleted().is_empty(),
+        "a refused delete never reaches the provider"
+    );
+    assert_eq!(provider.refused(), vec!["7".to_string()]);
+    assert!(provider.deleted().is_empty());
+}
+
+#[tokio::test]
+async fn own_adds_only_refuses_to_select_files_on_an_id_this_run_did_not_add() {
+    let fake = Arc::new(FakeAccount::default());
+    let provider = common::OwnAddsOnlyProvider::new(fake.clone());
+    let id = provider.add_magnet(SOME_MAGNET).await.unwrap().id;
+    assert!(provider.select_files("7", "1").await.is_err());
+    assert!(
+        fake.selected().is_empty(),
+        "a refused selection never reaches the provider"
+    );
+    assert_eq!(provider.refused(), vec!["7".to_string()]);
+    provider.select_files(&id, "1").await.unwrap();
+    assert_eq!(fake.selected(), vec![id]);
+}
+
+#[tokio::test]
+async fn own_adds_only_does_not_record_a_delete_that_failed() {
+    let fake = Arc::new(FakeAccount {
+        fail_deletes: true,
+        ..Default::default()
+    });
+    let provider = common::OwnAddsOnlyProvider::new(fake.clone());
+    let id = provider.add_magnet(SOME_MAGNET).await.unwrap().id;
+    assert!(provider.delete_torrent(&id).await.is_err());
+    assert_eq!(
+        fake.deleted(),
+        vec![id],
+        "an allowed delete reaches the provider"
+    );
+    assert!(
+        provider.deleted().is_empty(),
+        "a delete that failed is not recorded"
+    );
+    assert!(provider.refused().is_empty());
+}
+
+// --- Offline check of `movie_hashes` (what the watchlist test's cleanup sweeps) ---
+
+fn owned_movie(tmdb_id: u64, kind: MediaKind) -> OwnedRecord {
+    let media_type = match kind {
+        MediaKind::Movie => MediaType::Movie,
+        MediaKind::Series => MediaType::Show,
+    };
+    OwnedRecord {
+        request: debridmoviemapper::store::AcquireRequest {
+            imdb_id: "tt0000001".to_string(),
+            tmdb_id,
+            kind,
+            season: None,
+            episode: None,
+            original_language: None,
+            spoken_languages: None,
+            metadata: debridmoviemapper::vfs::MediaMetadata {
+                title: String::new(),
+                year: None,
+                media_type,
+                external_id: None,
+            },
+        },
+        provenance: Default::default(),
+        added_at: 0,
+        status: OwnedStatus::Verified,
+        provides: Vec::new(),
+        quality: None,
+    }
+}
+
+#[test]
+fn movie_hashes_keeps_only_that_movies_records() {
+    let owned = vec![
+        ("aaaa".to_string(), owned_movie(45745, MediaKind::Movie)),
+        // A show can share a movie's numeric TMDB id.
+        ("bbbb".to_string(), owned_movie(45745, MediaKind::Series)),
+        ("cccc".to_string(), owned_movie(603, MediaKind::Movie)),
+        ("dddd".to_string(), owned_movie(45745, MediaKind::Movie)),
+    ];
+    assert_eq!(
+        movie_hashes(&owned, 45745),
+        vec!["aaaa".to_string(), "dddd".to_string()]
+    );
+    assert!(movie_hashes(&[], 45745).is_empty());
 }
 
 #[tokio::test]
