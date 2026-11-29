@@ -12,10 +12,13 @@ The point accessors share private `get_json` / `put_json` / `remove_key` helpers
 Tests build a fresh store with `Store::in_memory()` over the test-only `from_database` (both `#[cfg(test)]`; production opens through `Store::open`), and the test-only `store::fail_writes` module (`fail_after_arm_store` / `WriteFailSwitch`), shared by every module's tests, builds one whose writes fail from a chosen commit on.
 Schema v9 adds three tables for the web UI, created by `ensure_schema` with no migration step.
 The `users` table holds `UserRecord`s keyed by user id (`put_user`, `get_user`, `all_users`).
+`try_get_user` reads one as `get_user` does, but fails on a read error or a row that does not decode where `get_user` reads as no user; the UI reads a session's user with it.
+`make_ui_table_unreadable` (`UiTable::Users` or `UiTable::Meta`) and `put_raw_session_row` are `#[cfg(test)]` helpers for the UI's tests.
 The `sessions` table holds `SessionRecord`s keyed by session token (`put_session`, `get_session`, `remove_session`, and `prune_sessions_before`, which deletes every session that expired before a given time in one transaction).
 `remove_sessions_of` ends every session of one user except the one a given token names, in one transaction, and returns how many it ended; a row that does not decode is left for `prune_sessions_before`.
 The `ui_settings` table holds string values keyed by setting name (`ui_setting`, `set_ui_setting`).
-`setup_finished_at` reads the `meta` key of the same name and returns `None` while it is absent or 0.
+`setup_finished_at` reads the `meta` key of the same name and returns `None` while it is absent or 0, and logs a read that fails as an error and returns `None`.
+`try_setup_finished_at` is the same read that returns the failure instead; the UI uses it, so an unread mark never leads its pages to setup.
 `commit_setup` is the one write that finishes first-start setup (`setup.md`), and the only code outside `users.rs` that writes a user record.
 It writes a `SetupCommit` in one write transaction, and the check that setup is not finished runs inside it, so two confirmations sent together write once and the second gets `Ok(false)` with nothing written.
 The transaction writes the users and adds the entries as `ListChange::Add` adds them.

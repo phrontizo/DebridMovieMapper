@@ -1086,6 +1086,7 @@ mod tests {
                 jellyfin_username: None,
                 created_at: 1,
                 tracking_since: Some(1),
+                credentials_version: 0,
             })
             .await
             .unwrap();
@@ -1185,6 +1186,7 @@ mod tests {
                 jellyfin_username: Some("jo".into()),
                 created_at: 1,
                 tracking_since: Some(1),
+                credentials_version: 0,
             })
             .await
             .unwrap();

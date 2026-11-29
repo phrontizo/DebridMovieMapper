@@ -3,28 +3,30 @@
 Password hashing, session tokens, the sign-in throttle and sign-in itself.
 Nothing in it logs or formats a password, a hash or a token.
 
-`hash_password` makes an Argon2id PHC string with a random 16-byte salt and the crate's default parameters.
+`hash_password` makes an Argon2id PHC string with a random 16-byte salt and the crate's default parameters, which `production_hasher` holds: version 19, 19456 KiB of memory, 2 passes and 1 lane.
 Test builds use the cheapest valid parameters instead, because debug builds make the defaults slow and many tests create users.
+A test makes a hash with `production_hasher` and reads those four parameters back from its PHC string.
 `verify_password` reads the parameters from the PHC string, so a hash made with either set verifies, and a malformed hash is a mismatch.
 Salt and token bytes come from the `rand` crate.
 
 `new_token` returns 32 random bytes as 64 hex characters.
 `SESSION_TTL_SECS` is 30 days and `MIN_PASSWORD_CHARS` is 8.
 
-`SignInThrottle` locks a name for 60 seconds after its fifth failure inside 15 minutes.
+`SignInThrottle` locks a key for 60 seconds after its fifth failure inside 15 minutes.
+A key is per user: sign-in passes the user's id, and the typed name only when it matches nobody (below).
 `check` returns the wait left, counted from the last failure.
-Names are trimmed and lowercased, so `Sam` and ` sam ` share one count.
-A name is keyed by its first 100 characters, because the sign-in form can carry a name of up to 64 KiB.
-`record_success` clears a name.
+Keys are trimmed and lowercased, so `Sam` and ` sam ` typed for nobody share one count.
+A key is cut to its first 100 characters, because the sign-in form can carry a name of up to 64 KiB.
+`record_success` clears a key.
 The state is in memory only, behind a `std::sync::Mutex`.
-Failures older than 15 minutes are dropped, and the map never holds more than 10,000 names; the ones whose last failure is oldest go first.
+Failures older than 15 minutes are dropped, and the map never holds more than 10,000 keys; the ones whose last failure is oldest go first.
 
 ## Sign-in
 
 `sign_in(store, jellyfin, throttle, name, password, now)` returns a `SignIn`: `Ok { user, token }`, `WrongCredentials`, `Throttled(wait)`, `JellyfinUnreachable` or `SessionNotStored`.
 `SignIn` has no `Debug`, so a token cannot be printed by accident.
 
-1. The name is matched against each user's `name`, and failing that against each user's `jellyfin_username`, without regard to case or surrounding spaces.
+1. The name is matched against each user's `name`, and failing that against each user's `jellyfin_username`, without regard to case or surrounding spaces (`find_user`, which the start-up password reset shares, `users.md`).
    Names are unique and so are Jellyfin links, so each step finds at most one user.
 2. The attempt limit is checked next, before any password check.
    It is kept under the matched user's id, so a user's name and Jellyfin user name share one count of five; a name that matches nobody is counted under the name as typed.
@@ -41,6 +43,7 @@ A local hash that was checked and did not match counts a failure at once, whatev
 For a user with both credentials, an unreachable Jellyfin still gives `JellyfinUnreachable`, because the password typed may have been the Jellyfin one, but the failure stays counted, so the local password cannot be guessed without limit during an outage.
 Any other `WrongCredentials` counts its failure when the attempt ends.
 A success stores a session that expires `SESSION_TTL_SECS` after `now` and clears the user's count, a failure its own local check counted included.
+The session carries the `credentials_version` of the user record the password was checked against, so a session a sign-in stores after a password reset it did not see is no session (`ui.md`).
 An unreachable Jellyfin adds nothing of its own, so for a user with no local hash it records nothing.
 `SessionNotStored`, which means the password was right but the store could not save the session, records nothing either.
 

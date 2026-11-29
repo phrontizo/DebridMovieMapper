@@ -11511,6 +11511,7 @@ mod monitor_episodes_tests {
                 jellyfin_username: None,
                 created_at: 1,
                 tracking_since: Some(1),
+                credentials_version: 0,
             })
             .await
             .unwrap();
@@ -11591,6 +11592,7 @@ mod monitor_episodes_tests {
                 jellyfin_username: Some("u1".into()),
                 created_at: 1,
                 tracking_since: Some(1),
+                credentials_version: 0,
             })
             .await
             .unwrap();
@@ -13632,6 +13634,7 @@ mod scan_tick_tests {
                     jellyfin_username: None,
                     created_at: 1,
                     tracking_since: None,
+                    credentials_version: 0,
                 })
                 .await
                 .unwrap();
@@ -13788,6 +13791,7 @@ mod scan_tick_tests {
                 jellyfin_username: None,
                 created_at: 1,
                 tracking_since: None,
+                credentials_version: 0,
             })
             .await
             .unwrap();

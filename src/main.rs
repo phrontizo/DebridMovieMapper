@@ -392,10 +392,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let config = Config::from_env().unwrap_or_else(|e| {
+    let mut config = Config::from_env().unwrap_or_else(|e| {
         eprintln!("Configuration error: {}", e);
         std::process::exit(1);
     });
+    // Taken out before the config is shared, so the password lives no longer than its use below.
+    let password_reset = config.password_reset.take();
 
     // Construct the selected provider from the chosen token. Either client surfaces
     // a clear configuration error here (via `?`) rather than tripping a later panic.
@@ -423,6 +425,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // recreated; an intact-but-unusable one (newer schema, older redb format, locked by another
     // instance, I/O/permission error) fails startup here rather than being discarded.
     let store = debridmoviemapper::store::Store::open(&config.db_path)?;
+
+    // A way back from a lost admin password, set before the UI answers. It never stops start-up.
+    if let Some(reset) = password_reset {
+        debridmoviemapper::users::reset_password_from_settings(
+            &store,
+            &reset.user,
+            &reset.password,
+        )
+        .await;
+    }
 
     // Surface a build failure as a startup error (consistent with the TMDB/provider/scraper clients)
     // rather than panicking — reqwest's builder essentially never fails, but `?` keeps startup

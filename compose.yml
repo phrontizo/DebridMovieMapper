@@ -94,6 +94,11 @@ services:
       # Extra host names (comma-separated, no scheme) the web UI answers for, e.g. a reverse
       # proxy's FQDN. A port is ignored.
       - UI_ALLOWED_HOSTS=${UI_ALLOWED_HOSTS:-}
+      # Recovery only, for a lost admin password: with both set, the admin of that name gets that
+      # password at every start (at least 8 characters). Remove both from .env once you have
+      # signed in, then run `docker compose up -d` again.
+      - RESET_PASSWORD_USER=${RESET_PASSWORD_USER:-}
+      - RESET_PASSWORD=${RESET_PASSWORD:-}
 
       # ── Upgrade engine (SP3) ──────────────────────────────────────────────────
       # Daily quality-upgrade + full-season consolidation. On by default; it adds better cached

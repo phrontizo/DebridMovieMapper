@@ -749,6 +749,51 @@ pub struct Config {
     pub cdn_first_read_bytes: u64,
     /// How the VFS names episode files, from `EPISODE_FILE_NAMES` (default canonical).
     pub episode_file_names: crate::vfs::EpisodeNames,
+    /// `RESET_PASSWORD_USER` and `RESET_PASSWORD`: an admin's password to set at start-up, a way
+    /// back from a lost one (`users::reset_password_from_settings`). Its `Debug` redacts the
+    /// password.
+    pub password_reset: Option<PasswordReset>,
+}
+
+/// An admin's password to set at start-up, from `RESET_PASSWORD_USER` (the admin's name) and
+/// `RESET_PASSWORD` (the new password). Its `Debug` prints the password as `<redacted>`.
+#[derive(Clone)]
+pub struct PasswordReset {
+    pub user: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for PasswordReset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasswordReset")
+            .field("user", &self.user)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Parse `RESET_PASSWORD_USER` and `RESET_PASSWORD`. Both set and non-blank give a reset, the user
+/// name trimmed and the password as it is. Neither gives none. One without the other gives none
+/// and a warning naming the missing one. Nothing here logs the password.
+fn parse_password_reset(user: Option<String>, password: Option<String>) -> Option<PasswordReset> {
+    let user = user.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+    let password = password.filter(|p| !p.trim().is_empty());
+    match (user, password) {
+        (Some(user), Some(password)) => Some(PasswordReset { user, password }),
+        (None, None) => None,
+        (Some(_), None) => {
+            warn!(
+                "RESET_PASSWORD_USER is set but RESET_PASSWORD is not set, so no password is reset"
+            );
+            None
+        }
+        (None, Some(_)) => {
+            warn!(
+                "RESET_PASSWORD is set but RESET_PASSWORD_USER is not set, so no password is reset"
+            );
+            None
+        }
+    }
 }
 
 /// Parse `EPISODE_FILE_NAMES`: `canonical` (also unset or blank) or `original`, case-insensitive.
@@ -802,7 +847,7 @@ fn parse_cdn_first_read_bytes(raw: Option<String>) -> u64 {
 
 // Manual Debug redacts the provider token and TMDB API key so a `debug!("{config:?}")` (or a panic
 // message carrying the Config) can never leak credentials. `AcquisitionConfig` has its
-// own redacting Debug impl (proxy URL).
+// own redacting Debug impl (proxy URL), and so has `PasswordReset` (the password).
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
@@ -822,6 +867,7 @@ impl std::fmt::Debug for Config {
             )
             .field("cdn_first_read_bytes", &self.cdn_first_read_bytes)
             .field("episode_file_names", &self.episode_file_names)
+            .field("password_reset", &self.password_reset)
             .finish()
     }
 }
@@ -844,6 +890,10 @@ impl Config {
             parse_cdn_first_read_bytes(std::env::var("CDN_FIRST_READ_MB").ok());
         cfg.episode_file_names = parse_episode_file_names(std::env::var("EPISODE_FILE_NAMES").ok());
         cfg.apply_household_flags(|name| std::env::var(name).ok());
+        cfg.password_reset = parse_password_reset(
+            std::env::var("RESET_PASSWORD_USER").ok(),
+            std::env::var("RESET_PASSWORD").ok(),
+        );
         Ok(cfg)
     }
 
@@ -922,6 +972,7 @@ impl Config {
             // parameter — it's a perf knob, not part of the core provider/port/db wiring.)
             cdn_first_read_bytes: CDN_FIRST_READ_MB_DEFAULT * 1024 * 1024,
             episode_file_names: crate::vfs::EpisodeNames::default(),
+            password_reset: None,
         })
     }
 }
@@ -2030,6 +2081,52 @@ mod tests {
         );
     }
 
+    /// `RESET_PASSWORD_USER` and `RESET_PASSWORD` do something only together and non-blank; one
+    /// without the other warns, naming the one missing. The password reaches no log line and is
+    /// redacted in `Config`'s `Debug`.
+    #[test]
+    fn a_password_reset_needs_both_settings_and_never_shows_the_password() {
+        const PW: &str = "n3w-secret-pass";
+        let parse = |user: Option<&str>, password: Option<&str>| {
+            let mut out = None;
+            let logs = crate::test_log::capture(tracing::Level::WARN, || {
+                out = parse_password_reset(user.map(str::to_string), password.map(str::to_string));
+            });
+            assert!(!logs.contains(PW), "{logs}");
+            (out, logs)
+        };
+        let (out, logs) = parse(Some("Sam"), None);
+        assert!(out.is_none());
+        assert!(logs.contains("RESET_PASSWORD is not set"), "{logs}");
+        let (out, logs) = parse(Some("Sam"), Some("   "));
+        assert!(out.is_none());
+        assert!(logs.contains("RESET_PASSWORD is not set"), "{logs}");
+        let (out, logs) = parse(None, Some(PW));
+        assert!(out.is_none());
+        assert!(logs.contains("RESET_PASSWORD_USER is not set"), "{logs}");
+        let (out, logs) = parse(Some(" "), Some(PW));
+        assert!(out.is_none());
+        assert!(logs.contains("RESET_PASSWORD_USER is not set"), "{logs}");
+        let (out, logs) = parse(None, None);
+        assert!(out.is_none());
+        assert!(logs.is_empty(), "{logs}");
+
+        let (out, logs) = parse(Some(" Sam "), Some(PW));
+        assert!(logs.is_empty(), "{logs}");
+        let reset = out.expect("both set");
+        assert_eq!((reset.user.as_str(), reset.password.as_str()), ("Sam", PW));
+        let mut cfg =
+            Config::from_parts(None, Some("tb".into()), Some("k".into()), None, None, None)
+                .unwrap();
+        cfg.password_reset = Some(reset);
+        let shown = format!("{cfg:?}");
+        assert!(!shown.contains(PW), "{shown}");
+        assert!(
+            shown.contains("Sam") && shown.contains("<redacted>"),
+            "{shown}"
+        );
+    }
+
     /// In the container the app reads no `.env` (its working directory is `/data`), so compose.yml's
     /// `environment:` list is the only way a setting reaches it. Every variable the service reads
     /// must be there: a pass-through (`- NAME=${NAME:-}`; empty means the documented default) or,
@@ -2060,7 +2157,9 @@ mod tests {
                 "UPGRADE_INTERVAL_SECS",
                 "DEDUP_REMOVE_DUPLICATES",
                 "RUST_LOG",
-                "JELLYFIN_URL"
+                "JELLYFIN_URL",
+                "RESET_PASSWORD_USER",
+                "RESET_PASSWORD"
             ]
             .iter()
             .all(|n| names.contains(n)),

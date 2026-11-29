@@ -1690,6 +1690,21 @@ mod tests {
         }
     }
 
+    /// A lazy poster that has not started loading is `complete` with no width too, so the script
+    /// treats an image as failed only once it has a source it tried (`currentSrc`).
+    #[test]
+    fn the_script_hides_only_a_poster_that_tried_to_load_and_failed() {
+        let js = crate::ui::APP_JS;
+        assert!(
+            js.contains("image.complete && image.currentSrc && image.naturalWidth === 0"),
+            "{js}"
+        );
+        assert!(
+            !js.contains("image.complete && image.naturalWidth === 0"),
+            "{js}"
+        );
+    }
+
     // Notes ruling 10
     #[tokio::test]
     async fn a_title_an_overview_and_a_name_like_markup_are_escaped() {

@@ -263,6 +263,7 @@ mod tests {
         let rec = SessionRecord {
             user_id: sam.id.clone(),
             expires_at: crate::now_unix_secs() + 3600,
+            credentials_version: 0,
         };
         f.store.put_session(token.clone(), rec).await.unwrap();
         Fixture {

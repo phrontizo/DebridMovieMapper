@@ -2,9 +2,13 @@
 
 The record types for web UI accounts and sessions.
 `Role` is `Admin` or `User`.
-`UserRecord` holds a 16-character hex id, the name, the role, an optional Argon2id password hash, the optional Jellyfin user id and name, `created_at` and `tracking_since` (when watch tracking began for the user).
+`UserRecord` holds a 16-character hex id, the name, the role, an optional Argon2id password hash, the optional Jellyfin user id and name, `created_at`, `tracking_since` (when watch tracking began for the user) and `credentials_version`.
 Its `Debug` prints `password_hash` as `<redacted>` whether or not one is set.
-`SessionRecord` holds the owning `user_id` and an `expires_at` time.
+`SessionRecord` holds the owning `user_id`, an `expires_at` time and the `credentials_version` the user had when the session was opened.
+Both versions are `#[serde(default)]`, so a record from an earlier build reads as version 0.
+`credentials_version` rises in the same write as each change of how the user signs in: a password set or cleared (`set_password`), and a Jellyfin link removed or moved to another account (`link_jellyfin`, `link_jellyfin_with_reading`).
+A first link, a link to the account the user already has, a name refreshed and a role change leave it.
+A session whose version is not its user's is no session (`ui.md`), so every session opened before such a change ends with it.
 `Store` persists both (see `store.md`).
 
 The functions `add_user`, `remove_user`, `set_password`, `set_role`, `link_jellyfin` and `link_jellyfin_with_reading` check the rules before they write.
@@ -19,7 +23,7 @@ A user's own name may be their own Jellyfin user name.
 First-start setup checks each user it adds to its draft with it (`setup.md`).
 `link_jellyfin` sets `tracking_since` to the time of the link when it was unset, `link_jellyfin_with_reading` sets it to the time of every link it makes, and a new user created with a link starts tracking at creation.
 At least one admin must keep a local password.
-Removing or demoting the last such admin fails with `LastAdmin`, and clearing the last such admin's password fails with `AdminNeedsLocalPassword`.
+Removing or demoting the last such admin fails with `LastAdmin` when no other admin exists, and with `AdminNeedsLocalPassword` when other admins exist but none of them has a local password; clearing the last such admin's password fails with `AdminNeedsLocalPassword`.
 The same error stops the first admin being created with only a Jellyfin link; a later admin may have only a link while another admin keeps a password.
 Ids are 16 lowercase hex characters from 8 random bytes.
 One lock serialises the changes, so two admin requests cannot interleave a check and a write.
@@ -31,6 +35,17 @@ No holder of the lock makes a Jellyfin request while it holds it.
 It holds the lock and makes the checks a link makes, so the new name may not be another user's name; it takes no reading, leaves `tracking_since` alone and ends no session.
 It changes nothing for a user no longer linked to that account, or whose stored name already matches.
 The users page calls it when an admin chooses the account the user already has (`ui.md`).
+
+`reset_password_from_settings(store, name, password)` applies `RESET_PASSWORD_USER` and `RESET_PASSWORD` at start-up, after the store opens and before the UI answers (`main.md`): a way back from a lost admin password.
+It looks `name` up as sign-in looks a typed name up (`auth::find_user`), and the user must be an admin.
+It sets the password through `set_password`, so the length rule holds, the hash is made as any other and the credentials version rises, which ends that admin's sessions; it then removes their session rows.
+Every outcome is logged at warn, and none stops the service.
+A success logs "The password of admin {name} was set from RESET_PASSWORD. Remove RESET_PASSWORD_USER and RESET_PASSWORD from the environment and restart.", and does so at every start while the settings are there.
+A name no admin has logs that nobody's password was changed, followed by "The admins are {names}." (sorted), or "There is no admin.".
+A user who is not an admin logs "{name} is not an admin, and RESET_PASSWORD sets only an admin's password, so nothing was changed." with the admins' names.
+A password under 8 characters logs that it has fewer than 8 characters and the password was not changed.
+Before first-start setup is finished it logs that there are no users yet and no password was changed.
+No line holds the password.
 
 `link_jellyfin_with_reading(store, jellyfin, id, link, now)` links a user to a Jellyfin account and takes that account's reading of their watch state as part of the link.
 The reading is the truth: an entry on the user's list whose title it shows finished comes off as finished at the link, and starts leaving when nobody else lists it.

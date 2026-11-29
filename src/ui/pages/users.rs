@@ -198,9 +198,12 @@ async fn post_password(ctx: &Ctx, id: &str, form: &Form, session: Option<&str>) 
     end_other_sessions(ctx, id, session, USERS, "The password was changed").await
 }
 
-/// After a change to how user `id` signs in, end their sessions apart from `session`, the one that
-/// sent the form, and go to `to`. When they cannot be ended, the page says that `changed`, and that
-/// the sessions opened before it were not ended.
+/// After a change to how user `id` signs in, which raised their credentials version and so ended
+/// every session opened before it, tidy up and go to `to`. When the change is the signed-in user's
+/// own, `session`, the one that sent the form, is rewritten with the new version, so they stay
+/// signed in. Their other sessions' rows are then removed. Either failure is logged at warn
+/// (`changed` says what changed) and the page goes on: a session with the old version is already
+/// no session.
 async fn end_other_sessions(
     ctx: &Ctx,
     id: &str,
@@ -208,33 +211,39 @@ async fn end_other_sessions(
     to: &str,
     changed: &str,
 ) -> Response<Body> {
-    match ctx
-        .app
-        .store
+    let store = &ctx.app.store;
+    if let (true, Some(token)) = (id == ctx.user.id, session) {
+        let kept = match (
+            store.get_user(id.to_string()).await,
+            store.get_session(token.to_string()).await,
+        ) {
+            (Some(user), Some(mut own)) => {
+                own.credentials_version = user.credentials_version;
+                store
+                    .put_session(token.to_string(), own)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            _ => Err("the user or the session could not be read".to_string()),
+        };
+        if let Err(e) = kept {
+            warn!("{changed}, but the session that made the change was not kept: {e}");
+        }
+    }
+    match store
         .remove_sessions_of(id.to_string(), session.map(str::to_string))
         .await
     {
-        Ok(ended) => {
-            if ended > 0 {
-                info!("Ended {ended} session(s) of user {id} after a change to how they sign in");
-            }
-            redirect(to)
+        Ok(ended) if ended > 0 => {
+            info!("Ended {ended} session(s) of user {id} after a change to how they sign in");
         }
-        Err(e) => {
-            warn!(
-                "The sessions of user {id} were not ended after a change to how they sign in: {e}"
-            );
-            message(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Some(&ctx.user),
-                "Sessions not ended",
-                html! {
-                    (changed) ", but the sessions opened before the change could not be ended. "
-                    a href=(USERS) { "Make the change again" } " to try once more."
-                },
-            )
-        }
+        Ok(_) => {}
+        Err(e) => warn!(
+            "{changed}; the rows of user {id}'s other sessions were not removed, though those \
+             sessions no longer sign in: {e}"
+        ),
     }
+    redirect(to)
 }
 
 /// `POST /ui/users/{id}/role`: make the user an admin or a user. An admin who demotes themselves

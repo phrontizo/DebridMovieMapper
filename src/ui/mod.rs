@@ -159,8 +159,15 @@ impl UiService {
             _ => {}
         }
 
-        // Until first-start setup is finished, every page leads to it; afterwards it is gone.
-        let setup_finished = self.app.store.setup_finished_at().await.is_some();
+        // Until first-start setup is finished, every page leads to it; afterwards it is gone. A
+        // mark that cannot be read is not taken for an unfinished setup.
+        let setup_finished = match self.app.store.try_setup_finished_at().await {
+            Ok(at) => at.is_some(),
+            Err(e) => {
+                warn!("A UI request could not read whether first-start setup is finished: {e}");
+                return store_unreadable();
+            }
+        };
         // The webhook needs no session, and does not lead to setup.
         if let Some(given) = path.strip_prefix(WEBHOOK_PATH) {
             return self.webhook(req, given, setup_finished, now).await;
@@ -177,7 +184,10 @@ impl UiService {
 
         match (&method, path.as_str()) {
             (&Method::GET, "/ui/signin") => {
-                let signed_in = self.session_user(req.headers(), now).await.is_some();
+                let signed_in = match self.session_user(req.headers(), now).await {
+                    Ok(user) => user.is_some(),
+                    Err(()) => return store_unreadable(),
+                };
                 let jellyfin = self.app.jellyfin_client.is_some();
                 return pages::signin::show(req.uri().query(), signed_in, jellyfin);
             }
@@ -188,7 +198,11 @@ impl UiService {
             _ => {}
         }
 
-        let Some(user) = self.session_user(req.headers(), now).await else {
+        let user = match self.session_user(req.headers(), now).await {
+            Ok(user) => user,
+            Err(()) => return store_unreadable(),
+        };
+        let Some(user) = user else {
             if method == Method::GET {
                 let back = req
                     .uri()
@@ -218,23 +232,37 @@ impl UiService {
         .await
     }
 
-    /// The user whose session the request's cookie names. A session that has expired, or whose
-    /// user no longer exists, is no session, and its row is removed.
-    async fn session_user(&self, headers: &HeaderMap, now: u64) -> Option<UserRecord> {
-        let token = http::cookie(headers, SESSION_COOKIE)?;
+    /// The user whose session the request's cookie names. A session that has expired, whose user
+    /// no longer exists, or whose `credentials_version` is not the user's (their credentials
+    /// changed after it was opened), is no session, and its row is removed. `Err` when the
+    /// session's user cannot be read ([`Store::try_get_user`]): the failure is logged at warn and
+    /// the session is left as it is, so a fault in reading the users signs nobody out.
+    async fn session_user(&self, headers: &HeaderMap, now: u64) -> Result<Option<UserRecord>, ()> {
+        let Some(token) = http::cookie(headers, SESSION_COOKIE) else {
+            return Ok(None);
+        };
         if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
+            return Ok(None);
         }
-        let session = self.app.store.get_session(token.to_string()).await?;
+        let Some(session) = self.app.store.get_session(token.to_string()).await else {
+            return Ok(None);
+        };
         if session.expires_at > now {
-            if let Some(user) = self.app.store.get_user(session.user_id).await {
-                return Some(user);
+            match self.app.store.try_get_user(session.user_id).await {
+                Ok(Some(user)) if user.credentials_version == session.credentials_version => {
+                    return Ok(Some(user));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    warn!("A session's user could not be read: {e}");
+                    return Err(());
+                }
             }
         }
         if let Err(e) = self.app.store.remove_session(token.to_string()).await {
             warn!("Could not remove a session that has ended: {e}");
         }
-        None
+        Ok(None)
     }
 
     /// `POST /ui/api/jellyfin/webhook/{secret}`: an event from Jellyfin's Webhook plugin, `given`
@@ -308,6 +336,17 @@ impl UiService {
         }
         no_content()
     }
+}
+
+/// The plain page a request gets when what every request reads (whether setup is finished, the
+/// session's user) cannot be read. It changes nothing.
+fn store_unreadable() -> Response<Body> {
+    pages::message(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        None,
+        "Library unavailable",
+        html! { "The library could not be read. Try again." },
+    )
 }
 
 /// An empty 204.
@@ -451,6 +490,7 @@ pub(crate) mod test_support {
         let rec = SessionRecord {
             user_id: user.id.clone(),
             expires_at: crate::now_unix_secs() + 3600,
+            credentials_version: 0,
         };
         store.put_session(token.clone(), rec).await.unwrap();
         token
@@ -660,6 +700,149 @@ mod tests {
             .to_string()
     }
 
+    /// A sign-in reads the user and their password hash, then checks the password. When a reset
+    /// lands between the two and ends the user's sessions, the sign-in still verifies against the
+    /// old hash and stores its session afterwards; that session carries the old credentials
+    /// version, so its next request is not signed in and its row is removed.
+    #[tokio::test]
+    async fn a_sign_in_that_verified_before_a_reset_does_not_survive_it() {
+        let f = fixture(None).await;
+        let checks = crate::auth::hold_password_checks().await;
+        let signing_in = tokio::spawn({
+            let ui = f.ui.clone();
+            async move {
+                ui.handle(post("/ui/signin", "name=Sam&password=password1"))
+                    .await
+            }
+        });
+        // Long enough for the sign-in to read Sam and reach the held password check.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        crate::users::set_password(&f.store, &f.sam.id, Some("password2"))
+            .await
+            .unwrap();
+        f.store
+            .remove_sessions_of(f.sam.id.clone(), None)
+            .await
+            .unwrap();
+        drop(checks);
+        let resp = signing_in.await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::SEE_OTHER,
+            "the old hash verified"
+        );
+        let cookie = set_cookie(&resp).expect("a session cookie");
+        let token = cookie["dmm_session=".len()..]
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let resp = f.ui.handle(with_session(get("/ui/library"), &token)).await;
+        assert_eq!(location(&resp), "/ui/signin?next=%2Fui%2Flibrary");
+        assert!(f.store.get_session(token).await.is_none());
+    }
+
+    /// An admin who changes their own password stays signed in with the session that sent the
+    /// form, while their other sessions end.
+    #[tokio::test]
+    async fn an_admin_who_changes_their_own_password_stays_signed_in() {
+        let f = fixture(None).await;
+        let token = sign_in_sam(&f.ui).await;
+        let other = sign_in_sam(&f.ui).await;
+        let resp =
+            f.ui.handle(with_session(
+                post(
+                    &format!("/ui/users/{}/password", f.sam.id),
+                    "password=password2",
+                ),
+                &token,
+            ))
+            .await;
+        assert_eq!(location(&resp), "/ui/users");
+
+        let resp = f.ui.handle(with_session(get("/ui/users"), &token)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = f.ui.handle(with_session(get("/ui/users"), &other)).await;
+        assert_eq!(location(&resp), "/ui/signin?next=%2Fui%2Fusers");
+    }
+
+    /// After a reset from the settings, Sam signs in with the new password and not the old one,
+    /// and the session Sam had before it no longer signs in.
+    #[tokio::test]
+    async fn a_password_reset_from_the_settings_takes_the_new_password_and_ends_old_sessions() {
+        let f = fixture(None).await;
+        let before = sign_in_sam(&f.ui).await;
+        crate::users::reset_password_from_settings(&f.store, "Sam", "n3w-secret-pass").await;
+
+        let resp = f.ui.handle(with_session(get("/ui/users"), &before)).await;
+        assert_eq!(location(&resp), "/ui/signin?next=%2Fui%2Fusers");
+        let old =
+            f.ui.handle(post("/ui/signin", "name=Sam&password=password1"))
+                .await;
+        assert_ne!(old.status(), StatusCode::SEE_OTHER);
+        assert!(set_cookie(&old).is_none());
+        let new =
+            f.ui.handle(post("/ui/signin", "name=Sam&password=n3w-secret-pass"))
+                .await;
+        assert_eq!(new.status(), StatusCode::SEE_OTHER);
+        assert!(set_cookie(&new).is_some());
+    }
+
+    /// When whether setup is finished cannot be read, every page answers 500 with a plain page,
+    /// where it used to lead to setup's pages.
+    #[tokio::test]
+    async fn an_unreadable_setup_mark_answers_500_and_does_not_lead_to_setup() {
+        let f = fixture(None).await;
+        let token = sign_in_sam(&f.ui).await;
+        f.store
+            .make_ui_table_unreadable(crate::store::UiTable::Meta);
+        for path in ["/ui/library", "/ui/setup", "/ui/signin"] {
+            let resp = f.ui.handle(with_session(get(path), &token)).await;
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "{path}");
+            let body = body_text(resp).await;
+            assert!(
+                body.contains("The library could not be read. Try again."),
+                "{path}: {body}"
+            );
+        }
+    }
+
+    /// When a session's user cannot be read, the request answers 500 and the session stays: a
+    /// fault in reading the users does not sign anyone out.
+    #[tokio::test]
+    async fn an_unreadable_user_answers_500_and_keeps_the_session() {
+        let f = fixture(None).await;
+        let token = sign_in_sam(&f.ui).await;
+        f.store
+            .make_ui_table_unreadable(crate::store::UiTable::Users);
+        let resp = f.ui.handle(with_session(get("/ui/library"), &token)).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = body_text(resp).await;
+        assert!(
+            body.contains("The library could not be read. Try again."),
+            "{body}"
+        );
+        assert!(f.store.get_session(token).await.is_some());
+    }
+
+    /// A session row an older build stored has no credentials version; it is accepted for a user
+    /// whose version is 0, as every user's is until their credentials change.
+    #[tokio::test]
+    async fn a_session_stored_before_versions_is_accepted_for_a_user_at_version_0() {
+        let f = fixture(None).await;
+        assert_eq!(f.sam.credentials_version, 0);
+        let token = crate::auth::new_token();
+        let old = format!(
+            r#"{{"user_id":"{}","expires_at":{}}}"#,
+            f.sam.id,
+            crate::now_unix_secs() + 3600
+        );
+        f.store.put_raw_session_row(&token, old.as_bytes());
+        let resp = f.ui.handle(with_session(get("/ui/users"), &token)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
     #[test]
     fn ui_paths_are_ui_and_its_siblings_are_not() {
         for p in ["/ui", "/ui/", "/ui/signin", "/ui/static/app.css"] {
@@ -843,6 +1026,7 @@ mod tests {
                 SessionRecord {
                     user_id: f.sam.id.clone(),
                     expires_at: crate::now_unix_secs() - 1,
+                    credentials_version: 0,
                 },
             )
             .await
@@ -873,6 +1057,7 @@ mod tests {
                 SessionRecord {
                     user_id: "0123456789abcdef".into(),
                     expires_at: crate::now_unix_secs() + 3600,
+                    credentials_version: 0,
                 },
             )
             .await
@@ -1127,6 +1312,7 @@ mod tests {
             jellyfin_username: None,
             created_at: 0,
             tracking_since: None,
+            credentials_version: 0,
         }
     }
 
@@ -1554,6 +1740,7 @@ mod tests {
                 jellyfin_username: Some("sam".into()),
                 created_at: 1,
                 tracking_since: Some(100),
+                credentials_version: 0,
             })
             .await
             .unwrap();

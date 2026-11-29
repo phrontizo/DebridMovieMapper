@@ -20,13 +20,13 @@ pub const SESSION_TTL_SECS: u64 = 30 * 86_400;
 /// The shortest password a user may set, in characters.
 pub const MIN_PASSWORD_CHARS: usize = 8;
 
-/// Failures inside `FAILURE_WINDOW` that lock a name.
+/// Failures inside `FAILURE_WINDOW` that lock a key.
 const MAX_FAILURES: usize = 5;
 const FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
 const LOCK_WAIT: Duration = Duration::from_secs(60);
-/// The throttle never tracks more names than this.
+/// The throttle never tracks more keys than this.
 const MAX_TRACKED_NAMES: usize = 10_000;
-/// The throttle keys a name by this many of its first characters.
+/// The throttle keeps this many of a key's first characters.
 const MAX_KEY_CHARS: usize = 100;
 
 /// The hasher used to create new hashes.
@@ -48,8 +48,15 @@ fn hasher() -> Argon2<'static> {
     }
     #[cfg(not(test))]
     {
-        Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::default())
+        production_hasher()
     }
+}
+
+/// The hasher a production build makes new hashes with: Argon2id, version 0x13, the crate's
+/// default parameters (19 MiB of memory, 2 passes, 1 lane). A test checks the parameters a hash it
+/// makes carries.
+fn production_hasher() -> Argon2<'static> {
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::default())
 }
 
 /// `bytes` random bytes as lowercase hex.
@@ -84,11 +91,13 @@ pub fn new_token() -> String {
     random_hex(32)
 }
 
-/// Locks a name out for a minute after five failed sign-ins inside fifteen minutes.
+/// Locks a key out for a minute after five failed sign-ins inside fifteen minutes.
 ///
-/// State is per lowercased, trimmed name, cut to its first 100 characters, and lives in memory only.
-/// Memory is bounded: a failure older than 15 minutes is dropped, and the map never holds more than
-/// 10,000 names (the ones whose last failure is oldest go first).
+/// A key is per user: [`sign_in`] passes the user's id, so both of a user's names share one, and
+/// the typed name only when it matches nobody. State is per lowercased, trimmed key, cut to its
+/// first 100 characters, and lives in memory only. Memory is bounded: a failure older than 15
+/// minutes is dropped, and the map never holds more than 10,000 keys (the ones whose last failure
+/// is oldest go first).
 pub struct SignInThrottle {
     failures: Mutex<HashMap<String, Vec<Instant>>>,
 }
@@ -99,10 +108,10 @@ impl Default for SignInThrottle {
     }
 }
 
-/// A name's key in the map: trimmed, lowercased and cut to [`MAX_KEY_CHARS`] characters, so a long
-/// name typed into the form cannot make an entry large.
-fn throttle_key(name: &str) -> String {
-    name.trim()
+/// A key as the map holds it: trimmed, lowercased and cut to [`MAX_KEY_CHARS`] characters, so a
+/// long name typed into the form cannot make an entry large.
+fn throttle_key(key: &str) -> String {
+    key.trim()
         .to_lowercase()
         .chars()
         .take(MAX_KEY_CHARS)
@@ -120,10 +129,11 @@ impl SignInThrottle {
         self.failures.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// `Err(wait)` once a name has 5 failures inside 15 minutes; the wait is 60 seconds from the last failure.
-    pub fn check(&self, name: &str, now: Instant) -> Result<(), Duration> {
+    /// `Err(wait)` once `key` has 5 failures inside 15 minutes; the wait is 60 seconds from the
+    /// last failure.
+    pub fn check(&self, key: &str, now: Instant) -> Result<(), Duration> {
         let map = self.lock();
-        let Some(times) = map.get(&throttle_key(name)) else {
+        let Some(times) = map.get(&throttle_key(key)) else {
             return Ok(());
         };
         let recent: Vec<Instant> = times
@@ -143,13 +153,14 @@ impl SignInThrottle {
         }
     }
 
-    pub fn record_failure(&self, name: &str, now: Instant) {
+    /// Count a failed sign-in under `key` at `now`.
+    pub fn record_failure(&self, key: &str, now: Instant) {
         let mut map = self.lock();
         map.retain(|_, times| {
             times.retain(|t| now.saturating_duration_since(*t) < FAILURE_WINDOW);
             !times.is_empty()
         });
-        let entry = map.entry(throttle_key(name)).or_default();
+        let entry = map.entry(throttle_key(key)).or_default();
         entry.push(now);
         if entry.len() > MAX_FAILURES {
             entry.remove(0);
@@ -166,8 +177,9 @@ impl SignInThrottle {
         }
     }
 
-    pub fn record_success(&self, name: &str) {
-        self.lock().remove(&throttle_key(name));
+    /// Forget the failures counted under `key`.
+    pub fn record_success(&self, key: &str) {
+        self.lock().remove(&throttle_key(key));
     }
 
     #[cfg(test)]
@@ -209,6 +221,16 @@ pub(crate) async fn hash_password_limited(password: String) -> Result<String, Ap
     .map_err(|_| AppError::Task("password hashing did not finish".into()))?
 }
 
+/// Test helper: hold every password-check slot, so a sign-in waits between reading its user and
+/// checking the password until the permit is dropped.
+#[cfg(test)]
+pub(crate) async fn hold_password_checks() -> tokio::sync::SemaphorePermit<'static> {
+    VERIFY
+        .acquire_many(VERIFY_SLOTS as u32)
+        .await
+        .expect("the semaphore is never closed")
+}
+
 /// The password behind [`dummy_hash`]. Its check runs only for its cost, and its result is never used.
 const DUMMY_PASSWORD: &str = "no such user";
 
@@ -226,7 +248,7 @@ fn dummy_hash() -> &'static str {
 /// The user a typed name signs in as: the one whose name it is, or else the one whose Jellyfin
 /// user name it is, without regard to case or surrounding spaces. Names are unique, and so are
 /// Jellyfin links, so each step finds at most one.
-fn find_user(mut users: Vec<UserRecord>, name: &str) -> Option<UserRecord> {
+pub(crate) fn find_user(mut users: Vec<UserRecord>, name: &str) -> Option<UserRecord> {
     let typed = name.trim().to_lowercase();
     if typed.is_empty() {
         return None;
@@ -331,7 +353,9 @@ async fn jellyfin_verdict(jellyfin: &JellyfinClient, user: UserRecord, password:
 /// Jellyfin decides. An empty password never reaches Jellyfin, because Jellyfin signs a
 /// passwordless account in with one. An unknown name still costs one password check, against a
 /// fixed hash made the way a real one is. A success stores a session that lasts
-/// [`SESSION_TTL_SECS`] from `now`.
+/// [`SESSION_TTL_SECS`] from `now` and carries the `credentials_version` of the user record the
+/// password was checked against, so a session stored after a reset that the check did not see is
+/// no session (`UiService::session_user`).
 ///
 /// Each failed attempt counts once. A local hash that does not match counts at once, whatever
 /// Jellyfin then answers, so an unreachable Jellyfin cannot leave the local password open to
@@ -367,9 +391,12 @@ pub async fn sign_in(
     match verdict {
         Verdict::Right(user) => {
             let token = new_token();
+            // The version of the record the password was checked against: a reset since then
+            // makes this session no session.
             let session = SessionRecord {
                 user_id: user.id.clone(),
                 expires_at: now.saturating_add(SESSION_TTL_SECS),
+                credentials_version: user.credentials_version,
             };
             if let Err(e) = store.put_session(token.clone(), session).await {
                 warn!("Could not store the session for {:?}: {e}", user.name);
@@ -403,6 +430,26 @@ mod tests {
         assert!(verify_password("correct horse", &a));
         assert!(!verify_password("wrong", &a));
         assert!(!verify_password("correct horse", "not-a-hash"));
+    }
+
+    /// The parameters a production build hashes with, read back from a hash the production hasher
+    /// made: Argon2id version 19, 19456 KiB of memory, 2 passes and 1 lane.
+    #[test]
+    fn the_production_hasher_makes_argon2id_hashes_with_the_recommended_parameters() {
+        let phc = production_hasher()
+            .hash_password_with_salt("correct horse".as_bytes(), b"somesaltsomesalt")
+            .unwrap()
+            .to_string();
+        let parsed = PasswordHash::new(&phc).unwrap();
+        assert_eq!(parsed.algorithm.as_str(), "argon2id", "{phc}");
+        assert_eq!(parsed.version, Some(0x13), "{phc}");
+        let param = |name: &str| parsed.params.get_decimal(name);
+        assert_eq!(
+            (param("m"), param("t"), param("p")),
+            (Some(19_456), Some(2), Some(1)),
+            "{phc}"
+        );
+        assert!(verify_password("correct horse", &phc));
     }
 
     #[test]
@@ -585,6 +632,7 @@ mod tests {
             Some(SessionRecord {
                 user_id: sam.id,
                 expires_at: 1000 + SESSION_TTL_SECS,
+                credentials_version: 0,
             })
         );
     }

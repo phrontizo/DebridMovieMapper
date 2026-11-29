@@ -6,6 +6,8 @@ If a `.env` exists but can't be loaded (a line dotenvy can't parse, such as an u
 The message never repeats the line, which may hold a token.
 A missing `.env` is fine.
 Once the logger is up, `main` warns once, naming the retired settings that are still set to a non-blank value (`config::retired_settings_in_use`), and carries on.
+It takes `Config::password_reset` (from `RESET_PASSWORD_USER` and `RESET_PASSWORD`) out of the config before the config is shared, so the password is not kept in the `AppState`.
+Right after the store opens, and before the UI or the scheduler starts, it applies that reset with `users::reset_password_from_settings`, which logs its outcome at warn and never stops start-up (`users.md`).
 The accept loop is `serve(listener, max_connections, max_rejecters, handler, shutdown)`.
 It holds the connection semaphore, the 503 rejecter (capped by `MAX_REJECTERS`) and the keepalive setup.
 `main` builds one `ui::UiService` over the `AppState`, and `route` sends `/ui` and anything under `/ui/` (`ui::is_ui_path`, so not `/uix`) to it, and everything else, `/trakt` paths included, to WebDAV.

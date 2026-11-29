@@ -833,6 +833,15 @@ pub struct SetupSnapshot {
     pub trakt_names: Vec<(String, String)>,
 }
 
+/// One of the tables every UI request reads, for the tests of a failed read
+/// ([`Store::make_ui_table_unreadable`]).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum UiTable {
+    Users,
+    Meta,
+}
+
 /// One of the tables [`Store::setup_snapshot`] reads, for its tests.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy)]
@@ -3127,6 +3136,25 @@ impl Store {
         self.get_json(USERS_TABLE, id, "get_user").await
     }
 
+    /// [`Store::get_user`], except that a read that fails, or a row that does not decode, fails the
+    /// call instead of reading as no user. The UI reads a session's user with it, since a session
+    /// whose user reads as gone is removed. The error names the row's key only.
+    pub async fn try_get_user(&self, id: String) -> Result<Option<UserRecord>, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+            let txn = db.begin_read().map_err(db_err)?;
+            let table = txn.open_table(USERS_TABLE).map_err(db_err)?;
+            let Some(raw) = table.get(id.as_str()).map_err(db_err)? else {
+                return Ok(None);
+            };
+            serde_json::from_slice::<UserRecord>(raw.value())
+                .map(Some)
+                .map_err(|_| AppError::Task(format!("users row {id} does not decode")))
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
     /// Every user, ordered by id.
     pub async fn all_users(&self) -> Vec<UserRecord> {
         let db = self.db.clone();
@@ -3150,6 +3178,36 @@ impl Store {
 
     pub async fn remove_session(&self, token: String) -> Result<(), AppError> {
         self.remove_key(SESSIONS_TABLE, token).await
+    }
+
+    /// Test helper: replace `table` with one of another value type, so no reader can open it.
+    #[cfg(test)]
+    pub(crate) fn make_ui_table_unreadable(&self, table: UiTable) {
+        let txn = self.db.begin_write().unwrap();
+        let name = match table {
+            UiTable::Users => {
+                txn.delete_table(USERS_TABLE).unwrap();
+                "users"
+            }
+            UiTable::Meta => {
+                txn.delete_table(META_TABLE).unwrap();
+                "meta"
+            }
+        };
+        let other: TableDefinition<u64, u64> = TableDefinition::new(name);
+        txn.open_table(other).unwrap().insert(1, 1).unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// Test helper: write `bytes` as the session row of `token`, as they are.
+    #[cfg(test)]
+    pub(crate) fn put_raw_session_row(&self, token: &str, bytes: &[u8]) {
+        let txn = self.db.begin_write().unwrap();
+        txn.open_table(SESSIONS_TABLE)
+            .unwrap()
+            .insert(token, bytes)
+            .unwrap();
+        txn.commit().unwrap();
     }
 
     /// End every session of `user_id` except the one `except_token` names, in one write
@@ -3229,6 +3287,17 @@ impl Store {
 
     /// When first-run setup finished; `None` while the `meta` key is absent or 0.
     pub async fn setup_finished_at(&self) -> Option<u64> {
+        self.try_setup_finished_at()
+            .await
+            .inspect_err(|e| error!("setup_finished_at: {e}"))
+            .ok()
+            .flatten()
+    }
+
+    /// [`Store::setup_finished_at`], except that a read that fails fails the call instead of
+    /// reading as not finished. The UI uses it, since an unread mark taken for an unfinished setup
+    /// would lead every page to setup's.
+    pub async fn try_setup_finished_at(&self) -> Result<Option<u64>, AppError> {
         let db = self.db.clone();
         let r = tokio::task::spawn_blocking(move || -> Result<Option<u64>, redb::Error> {
             let txn = db.begin_read()?;
@@ -3236,17 +3305,7 @@ impl Store {
             Ok(table.get(SETUP_FINISHED_KEY)?.map(|v| v.value()))
         })
         .await;
-        match r {
-            Ok(Ok(v)) => v.filter(|&at| at != 0),
-            Ok(Err(e)) => {
-                error!("setup_finished_at: {e}");
-                None
-            }
-            Err(e) => {
-                error!("setup_finished_at: task failed: {e}");
-                None
-            }
-        }
+        Ok(Self::flatten_join(r)?.filter(|&at| at != 0))
     }
 
     /// Test helper; production sets the value in `commit_setup`.
@@ -6143,6 +6202,7 @@ mod tests {
             jellyfin_username: Some("sam".into()),
             created_at: 5,
             tracking_since: Some(9),
+            credentials_version: 0,
         }
     }
 
@@ -6486,6 +6546,7 @@ mod tests {
             SessionRecord {
                 user_id: "u1".into(),
                 expires_at: 999,
+                credentials_version: 0,
             },
         )
         .await
@@ -6495,6 +6556,7 @@ mod tests {
             SessionRecord {
                 user_id: "u2".into(),
                 expires_at: 999,
+                credentials_version: 0,
             },
         )
         .await
@@ -6632,6 +6694,7 @@ mod tests {
                 SessionRecord {
                     user_id: user.into(),
                     expires_at: 999,
+                    credentials_version: 0,
                 },
             )
             .await
@@ -6868,6 +6931,7 @@ mod tests {
             SessionRecord {
                 user_id: "u".into(),
                 expires_at: 100,
+                credentials_version: 0,
             },
         )
         .await
@@ -6877,6 +6941,7 @@ mod tests {
             SessionRecord {
                 user_id: "u".into(),
                 expires_at: 300,
+                credentials_version: 0,
             },
         )
         .await
@@ -8208,6 +8273,7 @@ mod setup_commit_tests {
                 jellyfin_username: None,
                 created_at: now,
                 tracking_since: None,
+                credentials_version: 0,
             }],
             entries: vec![ListEntry {
                 user_id: "a0a0a0a0a0a0a0a0".into(),

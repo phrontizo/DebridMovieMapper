@@ -1,7 +1,9 @@
 //! First-start setup: the draft the setup pages keep, what they suggest for each title already in
 //! the library, and the one write that finishes setup.
 //!
-//! Until the admin confirms, the only thing setup writes is the draft ([`SETUP_DRAFT`]). The
+//! Until the admin confirms, setup writes the draft ([`SETUP_DRAFT`]) and, when its pages take a
+//! watch reading, the title records of the watched shows in the library (the scan loop's
+//! `titles::refresh_titles`), which judge whether a show is finished; it writes nothing else. The
 //! confirmation computes everything else from the library as it is at that moment and writes it in
 //! one transaction ([`Store::commit_setup`]). By default every title in the library goes on a list;
 //! a title starts leaving only when the admin set its row to no list.
@@ -742,6 +744,7 @@ pub async fn confirm(
             jellyfin_username: u.jellyfin.as_ref().map(|(_, name)| name.clone()),
             created_at: now,
             tracking_since: u.jellyfin.as_ref().map(|_| now),
+            credentials_version: 0,
         })
         .collect();
     let mut watch_updates = Vec::new();

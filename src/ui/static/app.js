@@ -122,9 +122,10 @@ window.addEventListener("pageshow", function () {
       group.hidden = false;
     });
     show(stored());
-    // An image that failed before this script ran.
+    // An image that failed before this script ran. A lazy image that has not started loading is
+    // complete with no width too, but has no current source yet.
     document.querySelectorAll(".poster img").forEach(function (image) {
-      if (image.complete && image.naturalWidth === 0) {
+      if (image.complete && image.currentSrc && image.naturalWidth === 0) {
         missing(image);
       }
     });

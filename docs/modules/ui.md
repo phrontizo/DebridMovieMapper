@@ -20,6 +20,7 @@ The web UI, served under `/ui` on the WebDAV listener.
 4. Every path under `/ui/api/jellyfin/webhook/` goes to the Jellyfin webhook (below), for any method, which needs no session and never leads to setup.
 5. The setup pages, `/ui/setup` and anything under `/ui/setup/` (`pages::setup::is_setup_path`), need no session while first-start setup is not finished, and redirect to `/ui/library` once it is.
    Until it is finished, every other path, sign-in and sign-out included, redirects to `/ui/setup` for any method.
+   Whether it is finished is read with `Store::try_setup_finished_at`, and when that read fails every path from here on, the webhook included, answers 500 with a plain page, "The library could not be read. Try again.", and leads nowhere.
 6. `GET /ui/signin`, `POST /ui/signin` and `POST /ui/signout` need no session.
 7. Every other route needs a session.
    Without one, a GET is redirected to `/ui/signin?next=<path and query>`, and any other method answers 401.
@@ -54,7 +55,10 @@ A session is the `dmm_session` cookie, set as `HttpOnly; SameSite=Strict; Path=/
 `; Secure` is added when the request carries `X-Forwarded-Proto: https` (the first value of a list), as a TLS proxy in front sends.
 Its value is the 64-hex-character token that keys a `sessions` row, and the token appears nowhere else: not in a log line, a redirect or a page.
 A cookie value that is not 64 hex characters is not looked up.
-A row that has expired, or whose user no longer exists, counts as no session, and the row is removed.
+A row that has expired, whose user no longer exists, or whose `credentials_version` is not the user's, counts as no session, and the row is removed.
+Sign-in stores the version of the user record it checked the password against, and every change of how a user signs in raises the user's version (`users.md`), so a session opened before the change, or stored after it by a sign-in that checked the old password, is no session.
+A row stored by an earlier build has no version and reads as 0, which is every user's version until their credentials first change.
+The session's user is read with `Store::try_get_user`; when that read fails, the request answers 500 with the same plain page and the row is kept, so a fault in reading the users signs nobody out.
 `POST /ui/signout` removes the row the cookie names, clears the cookie with `Max-Age=0`, and redirects to `/ui/signin`; it does the same with no session.
 
 ## Sign-in
@@ -166,6 +170,7 @@ The `{id}` in a path is a user id, 16 lowercase hex characters, and any other id
 The page changes a user only through those `users::` functions and never writes a user record itself.
 A POST that succeeds redirects to `/ui/users`.
 One that a rule refuses shows the page again with status 400, the rule's sentence from `pages::user_error_message` and the name typed into the add form, and changes nothing.
+Removing or demoting the only admin with a password says "The last admin cannot be removed or demoted." when no other admin exists, and "At least one admin must keep a password of their own." when other admins exist without one.
 "Jellyfin could not be read, so the link was not made. Try again." answers 503 instead, and a store failure 500 with "The change could not be saved. Try again.", the store's own text going to the log at warn.
 Password fields are `type="password"` with `autocomplete="new-password"`, and a password is never put back into a form, a redirect or a log line.
 
@@ -187,9 +192,11 @@ A user added with a link has their watch state read once, with `jellyfin_sync::s
 When that read fails, the user stays, the redirect carries `unread=<id>`, and the page says their watch state is read at the next sync.
 Either notice shows only for a user who exists and has a Jellyfin link, so a URL made by hand cannot report a link that is not there.
 
-Setting or clearing a password ends that user's sessions apart from the one that sent the form (`Store::remove_sessions_of`), so a session opened with a leaked password does not survive the reset.
-Removing a user's Jellyfin link, or moving it to another account, ends their sessions the same way, since a session opened with the old Jellyfin password must not outlast the link; a first link ends none.
-When the sessions cannot be ended, the page answers 500 and says so.
+Setting or clearing a password raises the user's credentials version, which ends every session opened before it, so a session opened with a leaked password does not survive the reset.
+Removing a user's Jellyfin link, or moving it to another account, does the same, since a session opened with the old Jellyfin password must not outlast the link; a first link ends none.
+When the change is the signed-in user's own, the session that sent the form is rewritten with the new version, so they stay signed in.
+The rows of the user's other sessions are then removed (`Store::remove_sessions_of`) as tidying.
+When the own session cannot be kept or the other rows cannot be removed, the failure is logged at warn and the page goes on as after a success, since the old sessions no longer sign in.
 An admin who demotes themselves is sent to `/ui/library`, since the users page is no longer theirs.
 
 The remove page says how many titles in the library are on no other list and will start leaving, as "3 titles are on no other list and will start leaving."
@@ -273,6 +280,7 @@ A success carries the content type of the extension and `Cache-Control: private,
 A failed fetch, or an image over the size limit, answers 404, is not cached, and puts nothing about the upstream error in the response.
 The image tag carries `loading="lazy"`, the title as `alt`, and a width and height.
 A title with no poster, or whose image fails to load, shows a plain block with its name; `app.js` handles the failure, with no inline handler.
+An image that failed before the script ran is one that is `complete`, has a `currentSrc` and has no width, so a lazy image that has not started loading is never hidden.
 
 ## Watchlist page and list routes
 

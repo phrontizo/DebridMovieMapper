@@ -457,6 +457,7 @@ mod tests {
             jellyfin_username: None,
             created_at: 0,
             tracking_since: None,
+            credentials_version: 0,
         }
     }
 

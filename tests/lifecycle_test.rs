@@ -469,6 +469,7 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
             jellyfin_username: None,
             created_at: now,
             tracking_since: None,
+            credentials_version: 0,
         };
         let committed = store
             .commit_setup(SetupCommit {

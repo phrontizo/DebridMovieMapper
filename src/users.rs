@@ -34,6 +34,12 @@ pub struct UserRecord {
     pub created_at: u64,
     /// When watch tracking began for this user.
     pub tracking_since: Option<u64>,
+    /// Raised by every change of the user's credentials: a password set or cleared, a Jellyfin
+    /// link removed or moved to another account. A session carries the version it was opened
+    /// under, and one that no longer matches is no session. 0 for a record from a build that did
+    /// not store it.
+    #[serde(default)]
+    pub credentials_version: u64,
 }
 
 // Manual `Debug` redacting the password hash, set or not, so a stray `{user:?}` never leaks it
@@ -49,6 +55,7 @@ impl std::fmt::Debug for UserRecord {
             .field("jellyfin_username", &self.jellyfin_username)
             .field("created_at", &self.created_at)
             .field("tracking_since", &self.tracking_since)
+            .field("credentials_version", &self.credentials_version)
             .finish()
     }
 }
@@ -58,6 +65,11 @@ impl std::fmt::Debug for UserRecord {
 pub struct SessionRecord {
     pub user_id: String,
     pub expires_at: u64,
+    /// The user's `credentials_version` when the session was opened: sign-in copies it from the
+    /// user record it verified the password against. 0 for a session from a build that did not
+    /// store it.
+    #[serde(default)]
+    pub credentials_version: u64,
 }
 
 /// Why a user change was refused.
@@ -233,6 +245,7 @@ pub async fn add_user(store: &Store, new: NewUser, now: u64) -> Result<UserRecor
         jellyfin_user_id,
         jellyfin_username,
         created_at: now,
+        credentials_version: 0,
     };
     store.put_user(user.clone()).await?;
     Ok(user)
@@ -250,10 +263,20 @@ pub async fn remove_user(
     if user.role == Role::Admin && user.password_hash.is_some() {
         let users = store.all_users().await;
         if !another_admin_has_password(&users, id) {
-            return Err(UserError::LastAdmin);
+            return Err(last_admin_refusal(&users, id));
         }
     }
     Ok(store.remove_user(id.to_string(), now).await?)
+}
+
+/// Why removing or demoting admin `id`, the last admin with a local password, is refused: they
+/// are the last admin, or other admins exist but none of them has a password of their own.
+fn last_admin_refusal(users: &[UserRecord], id: &str) -> UserError {
+    if users.iter().any(|u| u.id != id && u.role == Role::Admin) {
+        UserError::AdminNeedsLocalPassword
+    } else {
+        UserError::LastAdmin
+    }
 }
 
 /// Set a password, or clear it with `None` (the user then needs a Jellyfin link).
@@ -280,6 +303,7 @@ pub async fn set_password(
             user.password_hash = None;
         }
     }
+    raise_credentials_version(&mut user);
     store.put_user(user).await?;
     Ok(())
 }
@@ -287,12 +311,11 @@ pub async fn set_password(
 pub async fn set_role(store: &Store, id: &str, role: Role) -> Result<(), UserError> {
     let _guard = USER_CHANGES.lock().await;
     let mut user = find(store, id).await?;
-    if user.role == Role::Admin
-        && role == Role::User
-        && user.password_hash.is_some()
-        && !another_admin_has_password(&store.all_users().await, id)
-    {
-        return Err(UserError::LastAdmin);
+    if user.role == Role::Admin && role == Role::User && user.password_hash.is_some() {
+        let users = store.all_users().await;
+        if !another_admin_has_password(&users, id) {
+            return Err(last_admin_refusal(&users, id));
+        }
     }
     user.role = role;
     store.put_user(user).await?;
@@ -330,6 +353,9 @@ pub async fn link_jellyfin(
     match jellyfin {
         Some((jf_id, jf_name)) => {
             check_link(store, &user, &(jf_id.clone(), jf_name.clone())).await?;
+            if link_moves(&user, Some(&jf_id)) {
+                raise_credentials_version(&mut user);
+            }
             user.jellyfin_user_id = Some(jf_id);
             user.jellyfin_username = Some(jf_name);
             user.tracking_since.get_or_insert(now);
@@ -338,12 +364,102 @@ pub async fn link_jellyfin(
             if user.password_hash.is_none() {
                 return Err(UserError::NeedsCredential);
             }
+            if link_moves(&user, None) {
+                raise_credentials_version(&mut user);
+            }
             user.jellyfin_user_id = None;
             user.jellyfin_username = None;
         }
     }
     store.put_user(user).await?;
     Ok(())
+}
+
+/// `RESET_PASSWORD_USER` and `RESET_PASSWORD`, applied at start-up after the store opens and
+/// before the UI answers: a way back from a lost admin password. `name` is looked up as sign-in
+/// looks a typed name up (`auth::find_user`), and must be an admin's. The password is set with
+/// [`set_password`], so the length rule holds, it is hashed as any other, and the credentials
+/// version rises, which ends that admin's sessions; their session rows are then removed.
+///
+/// Every outcome is logged at warn and none stops the service: the success (set again on every
+/// start while the settings are there), no admin by that name (with the admins' names), a user who
+/// is not an admin, a password that is too short, a store failure, and setup not yet finished
+/// (there are no users then). Nothing here logs the password.
+pub async fn reset_password_from_settings(store: &Store, name: &str, password: &str) {
+    if store.setup_finished_at().await.is_none() {
+        warn!(
+            "RESET_PASSWORD_USER and RESET_PASSWORD are set, but first-start setup is not \
+             finished, so there are no users yet; no password was changed"
+        );
+        return;
+    }
+    let users = store.all_users().await;
+    let mut admins: Vec<&str> = users
+        .iter()
+        .filter(|u| u.role == Role::Admin)
+        .map(|u| u.name.as_str())
+        .collect();
+    admins.sort_unstable_by_key(|n| n.to_lowercase());
+    let admins = if admins.is_empty() {
+        "There is no admin.".to_string()
+    } else {
+        format!("The admins are {}.", admins.join(", "))
+    };
+    let Some(user) = crate::auth::find_user(users.clone(), name) else {
+        warn!(
+            "No admin is named {name:?} (RESET_PASSWORD_USER), so nobody's password was changed. \
+             {admins}"
+        );
+        return;
+    };
+    if user.role != Role::Admin {
+        warn!(
+            "{} is not an admin, and RESET_PASSWORD sets only an admin's password, so nothing was \
+             changed. {admins}",
+            user.name
+        );
+        return;
+    }
+    match set_password(store, &user.id, Some(password)).await {
+        Ok(()) => {
+            if let Err(e) = store.remove_sessions_of(user.id.clone(), None).await {
+                warn!(
+                    "The session rows of admin {} were not removed after RESET_PASSWORD, though \
+                     those sessions no longer sign in: {e}",
+                    user.name
+                );
+            }
+            warn!(
+                "The password of admin {} was set from RESET_PASSWORD. Remove RESET_PASSWORD_USER \
+                 and RESET_PASSWORD from the environment and restart.",
+                user.name
+            );
+        }
+        Err(UserError::PasswordTooShort) => warn!(
+            "RESET_PASSWORD has fewer than {MIN_PASSWORD_CHARS} characters, so the password of \
+             admin {} was not changed",
+            user.name
+        ),
+        Err(e) => warn!(
+            "The password of admin {} could not be set from RESET_PASSWORD: {e:?}",
+            user.name
+        ),
+    }
+}
+
+/// Count one more change of `user`'s credentials, which ends every session opened before it
+/// (`UserRecord::credentials_version`).
+fn raise_credentials_version(user: &mut UserRecord) {
+    user.credentials_version = user.credentials_version.saturating_add(1);
+}
+
+/// Whether linking `user` to `to` (none to unlink) removes their Jellyfin link or moves it to
+/// another account: a change of credentials. A first link is not one, and neither is the account
+/// they already have.
+fn link_moves(user: &UserRecord, to: Option<&str>) -> bool {
+    user.jellyfin_user_id
+        .as_deref()
+        .is_some_and(|current| to.is_none_or(|to| !crate::jellyfin_client::same_id(current, to)))
 }
 
 /// Store `link`'s Jellyfin user name for a user already linked to that account, when Jellyfin's
@@ -496,6 +612,9 @@ pub async fn link_jellyfin_with_reading(
     let items = updates.len();
     let mut linked = user.clone();
     let (jellyfin_id, jellyfin_name) = link;
+    if link_moves(&linked, Some(&jellyfin_id)) {
+        raise_credentials_version(&mut linked);
+    }
     linked.jellyfin_user_id = Some(jellyfin_id);
     linked.jellyfin_username = Some(jellyfin_name);
     linked.tracking_since = Some(now);
@@ -531,6 +650,7 @@ mod tests {
             jellyfin_username: None,
             created_at: 1,
             tracking_since: None,
+            credentials_version: 0,
         }
     }
 
@@ -631,6 +751,138 @@ mod tests {
         assert_eq!(jo.jellyfin_user_id.as_deref(), Some("jf9"));
     }
 
+    // ── RESET_PASSWORD_USER and RESET_PASSWORD ───────────────────────────────
+
+    const RESET_PW: &str = "n3w-secret-pass";
+
+    /// A store after setup with two admins, Sam and Kim, each with a password, and a user, Jo.
+    async fn reset_store() -> (Store, UserRecord, UserRecord) {
+        let st = Store::in_memory();
+        crate::tasks::test_support::finish_setup(&st).await;
+        let sam = add_user(&st, new_admin("Sam", Some("password1"), None), 1)
+            .await
+            .unwrap();
+        add_user(&st, new_admin("Kim", Some("password2"), None), 1)
+            .await
+            .unwrap();
+        let jo = add_user(&st, new_user("Jo", Some("password3")), 1)
+            .await
+            .unwrap();
+        (st, sam, jo)
+    }
+
+    /// What a reset logs at warn, after checking it never holds the new password.
+    async fn reset_logs(st: &Store, name: &str, password: &str) -> String {
+        let ((), logs) = crate::test_log::capture_async(
+            tracing::Level::WARN,
+            reset_password_from_settings(st, name, password),
+        )
+        .await;
+        assert!(!logs.contains(RESET_PW), "{logs}");
+        logs
+    }
+
+    #[tokio::test]
+    async fn a_reset_sets_the_named_admins_password_and_says_to_remove_the_settings() {
+        let (st, sam, _) = reset_store().await;
+        let logs = reset_logs(&st, " sam ", RESET_PW).await;
+        assert!(
+            logs.contains(
+                "The password of admin Sam was set from RESET_PASSWORD. Remove RESET_PASSWORD_USER \
+                 and RESET_PASSWORD from the environment and restart."
+            ),
+            "{logs}"
+        );
+        let reset = st.get_user(sam.id.clone()).await.unwrap();
+        assert!(crate::auth::verify_password(
+            RESET_PW,
+            reset.password_hash.as_deref().unwrap()
+        ));
+        assert_eq!(reset.credentials_version, sam.credentials_version + 1);
+        // Set again on the next start while the settings are there, and said again.
+        let logs = reset_logs(&st, "Sam", RESET_PW).await;
+        assert!(logs.contains("was set from RESET_PASSWORD"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn a_reset_of_a_name_no_admin_has_changes_nobody_and_lists_the_admins() {
+        let (st, _, _) = reset_store().await;
+        let before = st.all_users().await;
+        let logs = reset_logs(&st, "Nobody", RESET_PW).await;
+        assert!(logs.contains("Nobody"), "{logs}");
+        assert!(logs.contains("The admins are Kim, Sam."), "{logs}");
+        assert_eq!(st.all_users().await, before);
+    }
+
+    #[tokio::test]
+    async fn a_reset_of_a_user_who_is_not_an_admin_changes_nothing() {
+        let (st, _, _) = reset_store().await;
+        let before = st.all_users().await;
+        let logs = reset_logs(&st, "Jo", RESET_PW).await;
+        assert!(logs.contains("Jo is not an admin"), "{logs}");
+        assert_eq!(st.all_users().await, before);
+    }
+
+    #[tokio::test]
+    async fn a_reset_with_a_short_password_changes_nothing() {
+        let (st, _, _) = reset_store().await;
+        let before = st.all_users().await;
+        let logs = reset_logs(&st, "Sam", "short").await;
+        assert!(logs.contains("fewer than 8 characters"), "{logs}");
+        assert!(!logs.contains("short"), "{logs}");
+        assert_eq!(st.all_users().await, before);
+    }
+
+    #[tokio::test]
+    async fn a_reset_before_setup_is_finished_changes_nothing() {
+        let st = Store::in_memory();
+        let logs = reset_logs(&st, "Sam", RESET_PW).await;
+        assert!(logs.contains("setup is not finished"), "{logs}");
+        assert!(st.all_users().await.is_empty());
+    }
+
+    /// A password set or cleared, and a Jellyfin link removed or moved, raise the credentials
+    /// version in the same write; a first link, a link to the same account and a role change
+    /// leave it.
+    #[tokio::test]
+    async fn credentials_changes_raise_the_credentials_version() {
+        let st = Store::in_memory();
+        add_user(&st, new_admin("Sam", Some("password1"), None), 1)
+            .await
+            .unwrap();
+        let jo = add_user(&st, new_user("Jo", Some("password2")), 1)
+            .await
+            .unwrap();
+        let version = || async {
+            st.get_user(jo.id.clone())
+                .await
+                .unwrap()
+                .credentials_version
+        };
+        assert_eq!(version().await, 0);
+        link_jellyfin(&st, &jo.id, Some(("jf1".into(), "jo".into())), 2)
+            .await
+            .unwrap();
+        assert_eq!(version().await, 0, "a first link");
+        link_jellyfin(&st, &jo.id, Some(("jf1".into(), "jo".into())), 3)
+            .await
+            .unwrap();
+        assert_eq!(version().await, 0, "the same account");
+        set_role(&st, &jo.id, Role::Admin).await.unwrap();
+        assert_eq!(version().await, 0, "a role change");
+        set_password(&st, &jo.id, Some("password3")).await.unwrap();
+        assert_eq!(version().await, 1, "a password set");
+        set_password(&st, &jo.id, None).await.unwrap();
+        assert_eq!(version().await, 2, "a password cleared");
+        set_password(&st, &jo.id, Some("password4")).await.unwrap();
+        link_jellyfin(&st, &jo.id, Some(("jf2".into(), "jo2".into())), 4)
+            .await
+            .unwrap();
+        assert_eq!(version().await, 4, "a link moved");
+        link_jellyfin(&st, &jo.id, None, 5).await.unwrap();
+        assert_eq!(version().await, 5, "a link removed");
+    }
+
     #[tokio::test]
     async fn the_last_admin_with_a_local_password_is_protected() {
         let st = Store::in_memory();
@@ -689,15 +941,23 @@ mod tests {
             .await
             .unwrap();
         set_password(&st, &tmp.id, None).await.unwrap();
+        // Another admin exists, but none with a password of their own: the refusal says that.
         assert_eq!(
             remove_user(&st, &sam.id, 3).await.unwrap_err(),
-            UserError::LastAdmin
+            UserError::AdminNeedsLocalPassword
         );
         assert_eq!(
             set_role(&st, &sam.id, Role::User).await.unwrap_err(),
+            UserError::AdminNeedsLocalPassword
+        );
+        assert!(st.get_user(sam.id.clone()).await.is_some());
+        assert_eq!(st.get_user(sam.id.clone()).await.unwrap().role, Role::Admin);
+        remove_user(&st, &tmp.id, 3).await.unwrap();
+        // Sam is now the only admin: the last admin.
+        assert_eq!(
+            remove_user(&st, &sam.id, 4).await.unwrap_err(),
             UserError::LastAdmin
         );
-        remove_user(&st, &tmp.id, 3).await.unwrap();
     }
 
     #[tokio::test]
@@ -1525,6 +1785,11 @@ mod tests {
             .await
             .unwrap();
         assert!(entry(&st, MediaType::Movie, 1).await.is_some());
+        let version = |st: &Store| {
+            let (st, id) = (st.clone(), jo.id.clone());
+            async move { st.get_user(id).await.unwrap().credentials_version }
+        };
+        assert_eq!(version(&st).await, 0, "a first link changes no credentials");
 
         let b = jellyfin(vec![played_movie("m1", 1, Some(TWO_YEARS_AGO))], false).await;
         let reading = link_jellyfin_with_reading(
@@ -1542,6 +1807,7 @@ mod tests {
             st.all_leaving().await,
             vec![(MediaType::Movie, 1, LINKED_AT)]
         );
+        assert_eq!(version(&st).await, 1, "a link moved ends the old sessions");
     }
 
     // ── fix round 1, finding 3 ───────────────────────────────────────────────

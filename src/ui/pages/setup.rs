@@ -1,9 +1,11 @@
 //! First-start setup: five steps that need no session, and the confirmation that finishes setup.
 //!
 //! The steps are the admin, the other users, the stored Trakt lists (only when there are any), the
-//! titles already in the library, and the confirmation. Until the confirmation, the only thing
-//! these pages write is the draft (`setup::SETUP_DRAFT`). A password is hashed before the draft is
-//! written, and it is never stored, logged, echoed into a form or put in a redirect. Every user id,
+//! titles already in the library, and the confirmation. Until the confirmation, these pages write
+//! the draft (`setup::SETUP_DRAFT`) and, with each watch reading they take, the title records of
+//! the watched shows in the library (`titles::refresh_titles`); nothing else. A password is hashed
+//! before the draft is written, and it is never stored, logged, echoed into a form or put in a
+//! redirect. Every user id,
 //! Trakt name, Jellyfin account and title a form names is checked against the draft, the stored Trakt
 //! names, the list Jellyfin returns and the library, and an unknown one is dropped.
 
