@@ -3,8 +3,8 @@
 
 use crate::app_state::AppState;
 use crate::error::AppError;
-use crate::release::QualitySummary;
-use crate::store::{title_key, OwnedRecord, OwnedStatus};
+use crate::release::{quality_rank, QualitySummary};
+use crate::store::{title_of_miss_slot, OwnedRecord, OwnedStatus};
 use crate::tasks::{group_owned, multi_feature_hashes};
 use crate::titles::TitleRecord;
 use crate::users::UserRecord;
@@ -205,8 +205,8 @@ pub(crate) struct Library {
 }
 
 /// Read the library. Fails when the lists cannot be read, so a title is never shown as on no list
-/// because of a failed read. `_now` is the request's time, which no status needs yet.
-pub(crate) async fn load_library(app: &AppState, _now: u64) -> Result<Library, AppError> {
+/// because of a failed read.
+pub(crate) async fn load_library(app: &AppState) -> Result<Library, AppError> {
     let store = &app.store;
     let lists = store.list_snapshot().await?;
     let owned = store.all_owned().await;
@@ -216,7 +216,13 @@ pub(crate) async fn load_library(app: &AppState, _now: u64) -> Result<Library, A
         .into_iter()
         .map(|(media_type, id, rec)| ((media_type, id), rec))
         .collect();
-    let misses = store.all_fetch_misses().await;
+    // The titles a search missed: a movie's slot, or any of a show's episode slots.
+    let missed_titles: HashSet<(MediaType, u64)> = store
+        .all_fetch_misses()
+        .await
+        .keys()
+        .filter_map(|slot| title_of_miss_slot(slot))
+        .collect();
     let matches = store.load_all_matches().await;
     let users = store.all_users().await;
 
@@ -249,14 +255,14 @@ pub(crate) async fn load_library(app: &AppState, _now: u64) -> Result<Library, A
     for key in keys {
         let group = groups.get(&key);
         let hashes: &[String] = group.map_or(&[], |g| g.hashes.as_slice());
-        let copies: Vec<&OwnedRecord> = hashes
+        let copies: Vec<(&String, &OwnedRecord)> = hashes
             .iter()
-            .filter_map(|h| by_hash.get(h).copied())
+            .filter_map(|h| by_hash.get(h).map(|r| (h, *r)))
             .collect();
         let record = records.get(&key).filter(|r| !r.title.trim().is_empty());
         let identified = copies
             .iter()
-            .map(|r| &r.request.metadata)
+            .map(|(_, r)| &r.request.metadata)
             .find(|m| !m.title.trim().is_empty());
         let (name, year) = match (record, identified) {
             (Some(r), _) => (r.title.clone(), r.year.clone()),
@@ -270,29 +276,23 @@ pub(crate) async fn load_library(app: &AppState, _now: u64) -> Result<Library, A
             .filter(|p| is_poster_file(p))
             .map(str::to_string);
         let who = listed.get(&key).map(Vec::as_slice).unwrap_or_default();
-        let missed = match key.0 {
-            MediaType::Movie => misses.contains_key(&title_key(&key.0, key.1)),
-            MediaType::Show => {
-                let prefix = format!("e|{}|", key.1);
-                misses.keys().any(|slot| slot.starts_with(&prefix))
-            }
-        };
+        let missed = missed_titles.contains(&key);
         let facts = TitleFacts {
             listed: !who.is_empty(),
             kept: who.iter().any(|(_, keep)| *keep),
             in_library: group.is_some(),
             available: copies
                 .iter()
-                .zip(hashes)
-                .any(|(r, h)| r.status == OwnedStatus::Verified && present.contains(h)),
+                .any(|(h, r)| r.status == OwnedStatus::Verified && present.contains(*h)),
             leaving_since: leaving.get(&key).copied(),
             has_collection_copy: hashes.iter().any(|h| collections.contains(h)),
             missed,
         };
+        // The copy dedup and the selection pass call best.
         let detail = copies
             .iter()
-            .filter_map(|r| r.quality.as_ref())
-            .max_by_key(|q| (q.resolution, q.source_tier, q.score))
+            .max_by_key(|(_, r)| quality_rank(r.quality.as_ref()))
+            .and_then(|(_, r)| r.quality.as_ref())
             .map(QualitySummary::label);
         titles.push(TitleEntry {
             key,
@@ -741,7 +741,7 @@ mod tests {
             .await
             .unwrap();
 
-        let library = load_library(&l.app, 100).await.unwrap();
+        let library = load_library(&l.app).await.unwrap();
         let cards = library.cards(&sam);
         assert_eq!(cards.len(), 5);
         let names: Vec<&str> = cards.iter().map(|c| c.title.as_str()).collect();
@@ -794,7 +794,7 @@ mod tests {
         hold(&l.store, MediaType::Movie, 4).await;
         list(&l.store, &sam, MediaType::Movie, 4, true).await;
 
-        let cards = load_library(&l.app, 100).await.unwrap().cards(&sam);
+        let cards = load_library(&l.app).await.unwrap().cards(&sam);
         assert_eq!(by_id(&cards, 1).status, CardStatus::Fetching);
         assert_eq!(by_id(&cards, 2).status, CardStatus::NotFoundYet);
         assert_eq!(by_id(&cards, 3).status, CardStatus::NotFoundYet);
@@ -860,7 +860,7 @@ mod tests {
             .await
             .unwrap();
 
-        let cards = load_library(&l.app, 5_000).await.unwrap().cards(&sam);
+        let cards = load_library(&l.app).await.unwrap().cards(&sam);
         let leaving = by_id(&cards, 1);
         assert_eq!(
             leaving.status,
@@ -882,7 +882,7 @@ mod tests {
         hold(&l.store, MediaType::Movie, 1).await;
         list(&l.store, &jo, MediaType::Movie, 1, false).await;
         list(&l.store, &sam, MediaType::Movie, 1, false).await;
-        let library = load_library(&l.app, 100).await.unwrap();
+        let library = load_library(&l.app).await.unwrap();
         let mine = library.card((MediaType::Movie, 1), &sam).unwrap();
         assert_eq!(mine.lister_names, ["Sam", "Jo"]);
         assert_eq!(mine.reason, "On your list and Jo's");
@@ -898,6 +898,6 @@ mod tests {
         let l = lib().await;
         hold(&l.store, MediaType::Movie, 1).await;
         l.store.put_undecodable_list_row(ListTable::Entries);
-        assert!(load_library(&l.app, 100).await.is_err());
+        assert!(load_library(&l.app).await.is_err());
     }
 }

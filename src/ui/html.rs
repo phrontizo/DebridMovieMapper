@@ -1,7 +1,7 @@
 //! The frame every UI page shares: the head, the navigation bar and the footer.
 
 use crate::ui::http::safe_back;
-use crate::ui::model::{short_date, Card, CardStatus};
+use crate::ui::model::{is_poster_file, short_date, Card, CardStatus};
 use crate::users::{Role, UserRecord};
 use maud::{html, Markup, DOCTYPE};
 
@@ -92,7 +92,9 @@ fn initial(name: &str) -> String {
 }
 
 fn card_markup(card: &Card) -> Markup {
-    let poster_class = if card.poster.is_some() {
+    // A poster that is not a poster file is never put in a URL, whoever built the card.
+    let poster = card.poster.as_deref().filter(|file| is_poster_file(file));
+    let poster_class = if poster.is_some() {
         "poster"
     } else {
         "poster noposter"
@@ -105,7 +107,7 @@ fn card_markup(card: &Card) -> Markup {
     html! {
         article class=(class) {
             div class=(poster_class) {
-                @if let Some(file) = &card.poster {
+                @if let Some(file) = poster {
                     img src=(format!("/ui/posters/w342/{file}")) alt=(card.title)
                         width="342" height="513" loading="lazy";
                 }
@@ -133,6 +135,17 @@ fn card_markup(card: &Card) -> Markup {
                     }
                 }
             }
+        }
+    }
+}
+
+/// The buttons that switch a title list between its views. Hidden until `app.js` shows them, so a
+/// browser without the script has no buttons that do nothing.
+pub(crate) fn view_switch() -> Markup {
+    html! {
+        div.view-switch role="group" aria-label="View" hidden {
+            button type="button" data-view="grid" { "Grid" }
+            button type="button" data-view="rows" { "Rows" }
         }
     }
 }
@@ -215,5 +228,22 @@ mod tests {
         assert!(!out.contains("<b>x"), "{out}");
         assert!(!out.contains("<i>Sam"), "{out}");
         assert!(out.contains("&lt;b&gt;x&lt;/b&gt;"), "{out}");
+    }
+
+    #[test]
+    fn the_view_switch_is_hidden_until_the_script_shows_it() {
+        let out = view_switch().into_string();
+        assert!(out.contains(r#"class="view-switch""#), "{out}");
+        assert!(out.contains("hidden"), "{out}");
+        assert!(out.contains(r#"data-view="grid""#) && out.contains(r#"data-view="rows""#));
+    }
+
+    #[test]
+    fn a_poster_that_is_not_a_poster_file_shows_the_plain_block() {
+        for bad in ["../x.jpg", "a/b.jpg", "a.gif", "", "x.jpg?y=1"] {
+            let out = title_list(&[card("Alpha", Some(bad))], "/ui/library").into_string();
+            assert!(!out.contains("<img"), "{bad}: {out}");
+            assert!(out.contains("poster noposter"), "{bad}: {out}");
+        }
     }
 }

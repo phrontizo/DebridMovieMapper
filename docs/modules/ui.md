@@ -205,11 +205,18 @@ A title with no title record is named as one of its copies was identified, as th
 A title on no list is a collection, then leaving, then not in the library.
 A listed title with no available copy is "Not found yet" when a search missed (a fetch miss for the movie, or for any of the show's episodes) and "Fetching" otherwise.
 Any other listed title is kept when a user keeps it forever, and listed otherwise.
+A title in the library that is on no list, has no leaving time and is not a collection is `Listed` with "Being added to a list".
+That lasts until the next list maintenance gives the title to a user or starts it leaving.
+The owned records and the identifications are read without a failure signal: when a read fails, it logs an error and returns nothing.
+Listed titles then show as "Fetching", and a collection that has a leaving time shows as leaving, although nothing removes a collection.
 A copy is available when it is checked (`Verified`) and the provider listing still holds it, which the persisted identifications show.
 `model::reason_text` writes the sentence for each status, and the first name in a card's `lister_names` is the viewer's when they list the title.
+The card's best copy is the one `release::quality_rank` ranks highest, as dedup and the selection pass rank it.
 `short_date` writes a date such as "3 Dec" in the server's local time.
 
-`html::title_list` draws the cards for this page and the pages that follow.
+`html::title_list` draws the cards for this page and the pages that follow, and `html::view_switch` draws the two view buttons.
+The buttons are in the page with the `hidden` attribute, and `app.js` shows them, so a browser without the script has no buttons that do nothing.
+A card whose poster is not a poster file (`model::is_poster_file`) shows the plain block, whatever built the card.
 One container holds both views, and `app.js` switches it between the classes `grid` and `rows`.
 The choice is kept in this browser under `dmm-view` in `localStorage`, every access guarded, and the grid is the default.
 A card shows the poster with a status ribbon, the name and year, the reason, the quality of the best copy, and the initials of the users who list it.

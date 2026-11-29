@@ -409,6 +409,10 @@ form.row input[type="password"] {
   color: var(--accent-text);
 }
 
+.view-switch[hidden] {
+  display: none;
+}
+
 .view-switch {
   display: flex;
   margin-left: auto;

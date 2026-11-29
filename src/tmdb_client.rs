@@ -148,6 +148,17 @@ const TMDB_API_BASE: &str = "https://api.themoviedb.org/3";
 /// The host TMDB serves poster images from; a CDN apart from the API.
 const TMDB_IMAGE_BASE: &str = "https://image.tmdb.org/t/p";
 
+/// Why [`TmdbClient::poster`] gave no image.
+#[derive(Debug, thiserror::Error)]
+pub enum PosterError {
+    /// The request was refused before it was sent, or failed, or the host answered an error.
+    #[error("the poster request failed: {0}")]
+    Request(#[from] reqwest::Error),
+    /// The image is larger than [`MAX_POSTER_BYTES`].
+    #[error("the poster is too large")]
+    TooLarge,
+}
+
 /// The largest poster [`TmdbClient::poster`] accepts, in bytes.
 pub(crate) const MAX_POSTER_BYTES: usize = 2 * 1024 * 1024;
 
@@ -330,14 +341,14 @@ impl TmdbClient {
     /// could leave the image directory is refused without a request. An image larger than
     /// [`MAX_POSTER_BYTES`] is refused too: on its `Content-Length` when it has one, and otherwise
     /// as soon as the body passes the limit, without reading the rest.
-    pub async fn poster(&self, size: &str, file: &str) -> Result<bytes::Bytes, reqwest::Error> {
+    pub async fn poster(&self, size: &str, file: &str) -> Result<bytes::Bytes, PosterError> {
         // An error without a request: a request that cannot be built.
         let refused = || self.client.get("").build().unwrap_err();
         let safe = |part: &str| {
             !part.is_empty() && !part.contains(['/', '\\', '?', '#', '%']) && !part.contains("..")
         };
         if !safe(size) || !safe(file) {
-            return Err(refused());
+            return Err(refused().into());
         }
         let url = format!("{}/{}/{}", self.image_base, size, file);
         let mut response = self.client.get(&url).send().await?.error_for_status()?;
@@ -345,12 +356,12 @@ impl TmdbClient {
             .content_length()
             .is_some_and(|len| len > MAX_POSTER_BYTES as u64)
         {
-            return Err(refused());
+            return Err(PosterError::TooLarge);
         }
         let mut body: Vec<u8> = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             if body.len() + chunk.len() > MAX_POSTER_BYTES {
-                return Err(refused());
+                return Err(PosterError::TooLarge);
             }
             body.extend_from_slice(&chunk);
         }
@@ -855,19 +866,33 @@ mod tests {
                     let _ = sock
                         .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
                         .await;
+                    // Writes until the client hangs up.
                     let chunk = vec![b'x'; 64 * 1024];
-                    // Far more than the limit; the client hangs up once it has read enough.
-                    for _ in 0..(8 * MAX_POSTER_BYTES / chunk.len()) {
-                        if sock.write_all(&chunk).await.is_err() {
-                            return;
-                        }
-                    }
+                    while sock.write_all(&chunk).await.is_ok() {}
                 });
             }
         });
         let mut c = TmdbClient::offline().await;
         c.image_base = base;
-        assert!(c.poster("w185", "endless.jpg").await.is_err());
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            c.poster("w185", "endless.jpg"),
+        )
+        .await;
+        assert!(read.expect("the read stopped at the limit").is_err());
+    }
+
+    #[tokio::test]
+    async fn an_oversized_poster_is_reported_as_too_large() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let over = "x".repeat(MAX_POSTER_BYTES + 1);
+        let server = spawn(vec![("/w185/big.jpg", Reply::json(&over))]).await;
+        let mut c = TmdbClient::offline().await;
+        c.image_base = server.base_url.clone();
+        let error = c.poster("w185", "big.jpg").await.unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
+        let missing = c.poster("w185", "none.jpg").await.unwrap_err();
+        assert!(!missing.to_string().contains("too large"), "{missing}");
     }
 
     #[tokio::test]

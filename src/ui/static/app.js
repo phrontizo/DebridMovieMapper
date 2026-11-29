@@ -82,6 +82,10 @@ window.addEventListener("pageshow", function () {
   );
 
   document.addEventListener("DOMContentLoaded", function () {
+    // The buttons are in the page hidden, since they do nothing without this script.
+    document.querySelectorAll(".view-switch").forEach(function (group) {
+      group.hidden = false;
+    });
     show(stored());
     // An image that failed before this script ran.
     document.querySelectorAll(".poster img").forEach(function (image) {

@@ -4,7 +4,8 @@
 //! demand and kept in memory, because the pages load nothing from other sites.
 
 use super::message;
-use crate::ui::html::{layout, title_list, Nav};
+use crate::tmdb_client::PosterError;
+use crate::ui::html::{layout, title_list, view_switch, Nav};
 use crate::ui::http::{harden, page, Form};
 use crate::ui::model::{is_poster_file, load_library, Card, CardStatus};
 use crate::ui::Ctx;
@@ -136,7 +137,12 @@ pub(crate) async fn poster(ctx: Ctx, path: &str) -> Response<Body> {
                 image
             }
             Err(e) => {
-                debug!("A poster could not be fetched: {}", e.without_url());
+                match e {
+                    PosterError::Request(e) => {
+                        debug!("A poster could not be fetched: {}", e.without_url())
+                    }
+                    PosterError::TooLarge => debug!("A poster was too large to keep"),
+                }
                 return bare(StatusCode::NOT_FOUND);
             }
         },
@@ -233,7 +239,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         .and_then(|q| Form::parse(q.as_bytes()).ok())
         .and_then(|form| form.get("show").map(str::to_string));
     let filter = Filter::from_value(value.as_deref());
-    let library = match load_library(&ctx.app, ctx.now).await {
+    let library = match load_library(&ctx.app).await {
         Ok(library) => library,
         Err(e) => {
             warn!("The library page could not read the library: {e}");
@@ -273,10 +279,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
                             }
                         }
                     }
-                    div.view-switch role="group" aria-label="View" {
-                        button type="button" data-view="grid" { "Grid" }
-                        button type="button" data-view="rows" { "Rows" }
-                    }
+                    (view_switch())
                 }
                 @if cards.is_empty() {
                     p.dim { "Nothing to show here." }

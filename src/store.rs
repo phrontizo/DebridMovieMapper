@@ -108,6 +108,26 @@ fn wanted_key(user: &str, media_type: &crate::vfs::MediaType, tmdb_id: u64) -> S
 pub fn title_key(media_type: &crate::vfs::MediaType, tmdb_id: u64) -> String {
     format!("{}|{}", media_type_disc(media_type), tmdb_id)
 }
+/// The title a fetch-miss slot belongs to: the movie of `m|<id>` or the show of `e|<id>|<s>|<e>`.
+/// `None` for any other shape.
+pub fn title_of_miss_slot(slot: &str) -> Option<(crate::vfs::MediaType, u64)> {
+    let number = |part: &str| {
+        (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| part.parse::<u64>().ok())
+            .flatten()
+    };
+    let parts: Vec<&str> = slot.split('|').collect();
+    match parts.as_slice() {
+        ["m", id] => Some((crate::vfs::MediaType::Movie, number(id)?)),
+        ["e", id, season, episode] => {
+            number(season)?;
+            number(episode)?;
+            Some((crate::vfs::MediaType::Show, number(id)?))
+        }
+        _ => None,
+    }
+}
+
 /// SP3 live-selection: slot ("m|tmdb" / "e|tmdb|s|e") -> serde_json(SelectionEntry).
 const SELECTION_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("selection");
 /// Web UI accounts: user id -> serde_json(UserRecord).
@@ -4011,6 +4031,29 @@ pub(crate) mod fail_writes {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_miss_slot_names_its_title() {
+        use crate::vfs::MediaType;
+        assert_eq!(
+            title_of_miss_slot(&movie_slot(5)),
+            Some((MediaType::Movie, 5))
+        );
+        assert_eq!(
+            title_of_miss_slot(&episode_slot(7, 1, 2)),
+            Some((MediaType::Show, 7))
+        );
+        // A prefix of a longer id is another title, and malformed slots name none.
+        assert_eq!(
+            title_of_miss_slot(&episode_slot(70, 1, 2)),
+            Some((MediaType::Show, 70))
+        );
+        for bad in [
+            "", "m|", "m|x", "e|7", "e|7|1", "e||1|2", "x|1", "s|7", "m|5|1",
+        ] {
+            assert_eq!(title_of_miss_slot(bad), None, "{bad}");
+        }
+    }
+
     use super::*;
     use crate::vfs::MediaType;
     use crate::watchlist::LeftReason;
