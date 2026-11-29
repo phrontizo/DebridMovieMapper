@@ -335,7 +335,7 @@ For a show the check covers the first episode.
 Posters come from TMDB.
 The service stores each title's poster path with its name, year, status and overview, and serves the images through its own route with long-lived browser caching.
 Pages therefore load nothing from other sites.
-The footer carries the attribution notice TMDB's terms require.
+The footer links to an About page, which carries the logo and the attribution notice TMDB's terms require.
 
 Mockups from the design conversation are in `.superpowers/brainstorm/2845883-1795881421/content/` (not committed).
 Where a mockup differs from this document, the document is right: the mockups predate the "Collection" status, the wording "added in the UI", and the default that finished titles go on the admin's list.

@@ -3,7 +3,7 @@
 The web UI, served under `/ui` on the WebDAV listener.
 `main.rs` sends every path that `is_ui_path` accepts (`/ui`, or anything under `/ui/`) to one `UiService`; the WebDAV tree at `/` is unchanged.
 `mod.rs` holds `UiService`, `http.rs` the browser guards and the response, form and cookie helpers, `html.rs` the frame every page shares, and `pages/` the pages.
-`static/app.css` and `static/app.js` are compiled in with `include_str!`.
+`static/app.css`, `static/app.js` and `static/tmdb.svg` (TMDB's logo, for the About page) are compiled in with `include_str!`.
 
 ## How a request is handled
 
@@ -16,7 +16,7 @@ The web UI, served under `/ui` on the WebDAV listener.
 2. A POST that `http::is_cross_origin` flags answers 403 before any route runs, sign-in and sign-out included.
    It is flagged when `Sec-Fetch-Site` is `cross-site`, or when an `Origin` is present and its host and port differ from `Host` (the scheme's default port is evened out).
    A POST with neither header is let through.
-3. `GET /ui/static/app.css` and `GET /ui/static/app.js` need no session and carry `Cache-Control: public, max-age=3600`.
+3. `GET /ui/static/app.css`, `GET /ui/static/app.js` and `GET /ui/static/tmdb.svg` need no session and carry `Cache-Control: public, max-age=3600`.
 4. Every path under `/ui/api/jellyfin/webhook/` goes to the Jellyfin webhook (below), for any method, which needs no session and never leads to setup.
 5. The setup pages, `/ui/setup` and anything under `/ui/setup/` (`pages::setup::is_setup_path`), need no session while first-start setup is not finished, and redirect to `/ui/library` once it is.
    Until it is finished, every other path, sign-in and sign-out included, redirects to `/ui/setup` for any method.
@@ -24,7 +24,7 @@ The web UI, served under `/ui` on the WebDAV listener.
 6. `GET /ui/signin`, `POST /ui/signin` and `POST /ui/signout` need no session.
 7. Every other route needs a session.
    Without one, a GET is redirected to `/ui/signin?next=<path and query>`, and any other method answers 401.
-8. `GET /ui` redirects to `/ui/library`, `GET /ui/library` and `GET /ui/posters/...` go to the library page and the poster route (below), and `/ui/users` and every path under it go to the users page.
+8. `GET /ui` redirects to `/ui/library`, `GET /ui/library` and `GET /ui/posters/...` go to the library page and the poster route (below), `/ui/users` and every path under it go to the users page, and `GET /ui/about` goes to the About page.
    `GET /ui/watchlist` goes to the watchlist page, and `POST /ui/list/add`, `/ui/list/remove` and `/ui/list/keep` go to the list routes (below).
    `GET /ui/title/{m|s}/{id}` and `GET /ui/title/{m|s}/{id}/availability` go to a title's page (below).
    Any other path answers 404, with the navigation for the signed-in user.
@@ -427,6 +427,18 @@ When a record was written, the library is read again so that the card of a title
 Each card's buttons carry `back=/ui/search?q=` and the percent-encoded query, so the add returns to the same search.
 The page changes no list: the add button posts to `/ui/list/add`.
 
+## About page
+
+`pages/about.rs` serves `GET /ui/about` to a signed-in user; anyone else is sent to sign-in first, as for any other page.
+It holds the credits TMDB asks for.
+TMDB's API terms of use (section 3) require its logo and a notice "prominently in or on Your Application", and its developer FAQ asks for the attribution to be in an "About" or "Credits" type section.
+The page shows the logo, linked to `https://www.themoviedb.org`, and the notice in the terms' wording: "This application uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB."
+The logo is `static/tmdb.svg`, TMDB's "Alt short (blue)" from its logos page, shown 20 pixels high so that it stays less prominent than the page's own heading, which the terms also ask.
+The file's one style rule is written as a `fill` attribute, because the policy the file is served under allows no inline style; a test keeps a style rule or a script out of it.
+The page also gives the version, names the other services the UI's data passes through (the debrid provider, Torrentio, Jellyfin and YouTube) with a line that none of them is affiliated with the service, and says where the licence texts of the compiled-in libraries are (`THIRD-PARTY-NOTICES`).
+None of those other services asks for attribution in the API documents and terms that could be read in November 2026; TorBox's terms page could not be read.
+The footer of every page links here, so the notice no longer stands on each page.
+
 ## Forms
 
 `http::read_form` reads a form body of at most `MAX_FORM_BYTES` (64 KiB) through `http::read_body`, which reads any request body through `http_body_util::Limited`.
@@ -442,7 +454,7 @@ A body that cannot be read, is not UTF-8, or holds a field that is not UTF-8 onc
 
 ## Page frame
 
-`html::layout(title, user, active, body)` renders a whole page: the stylesheet and the deferred script, the navigation, `body` in `<main>`, and a footer with "This product uses the TMDB API but is not endorsed or certified by TMDB."
+`html::layout(title, user, active, body)` renders a whole page: the stylesheet and the deferred script, the navigation, `body` in `<main>`, and a footer that links to the About page.
 With a signed-in user the navigation lists Library, My watchlist and Search, plus Users for an admin, then the user's name and a Sign out button.
 The entry for `active` is marked `aria-current="page"`.
 A page without a user, such as sign-in, has no navigation.

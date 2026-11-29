@@ -1,4 +1,5 @@
-//! The frame every UI page shares: the head, the navigation bar and the footer.
+//! The frame every UI page shares: the head, the navigation bar and the footer, which links to
+//! the About page.
 
 use crate::ui::http::{media_code, safe_back};
 use crate::ui::model::{is_poster_file, short_date, Card, CardStatus};
@@ -15,10 +16,6 @@ pub(crate) enum Nav {
     Users,
     None,
 }
-
-/// The notice TMDB's terms ask every page that shows its data to carry.
-const TMDB_NOTICE: &str =
-    "This product uses the TMDB API but is not endorsed or certified by TMDB.";
 
 /// A whole page around `body`. With a signed-in `user`, the page opens with the navigation (Users
 /// for an admin only), the user's name and a sign-out button. Every value is escaped by `maud`.
@@ -53,7 +50,8 @@ pub(crate) fn layout(title: &str, user: Option<&UserRecord>, active: Nav, body: 
                     }
                 }
                 main { (body) }
-                footer { p { (TMDB_NOTICE) } }
+                // The credits TMDB's terms ask for are on the About page.
+                footer { p { a href="/ui/about" { "About" } } }
             }
         }
     }

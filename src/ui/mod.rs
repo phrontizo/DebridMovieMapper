@@ -31,6 +31,8 @@ pub const SESSION_COOKIE: &str = "dmm_session";
 
 const APP_CSS: &str = include_str!("static/app.css");
 const APP_JS: &str = include_str!("static/app.js");
+/// TMDB's logo, which the About page shows as TMDB's terms ask.
+const TMDB_LOGO: &str = include_str!("static/tmdb.svg");
 
 /// Whether a path belongs to the UI: `/ui` or anything under `/ui/`, and not a sibling such as `/uix`.
 pub fn is_ui_path(p: &str) -> bool {
@@ -155,6 +157,9 @@ impl UiService {
             }
             (&Method::GET, "/ui/static/app.js") => {
                 return http::asset("text/javascript; charset=utf-8", APP_JS)
+            }
+            (&Method::GET, "/ui/static/tmdb.svg") => {
+                return http::asset("image/svg+xml", TMDB_LOGO)
             }
             _ => {}
         }
@@ -1214,6 +1219,42 @@ mod tests {
         assert_eq!(form("media_type=m").title(), None);
     }
 
+    /// The About page carries what TMDB's terms ask for: its logo, linked to its site, and the
+    /// notice in the terms' wording. A signed-in user reaches it; nobody else does.
+    #[tokio::test]
+    async fn the_about_page_credits_tmdb_and_needs_a_session() {
+        let f = fixture(None).await;
+        let resp = f.ui.handle(get("/ui/about")).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), "/ui/signin?next=%2Fui%2Fabout");
+
+        let token = sign_in_sam(&f.ui).await;
+        let resp = f.ui.handle(with_session(get("/ui/about"), &token)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_text(resp).await;
+        for part in [
+            "<h1>About</h1>",
+            r#"<a href="https://www.themoviedb.org" target="_blank" rel="noopener noreferrer"><img class="tmdb-logo" src="/ui/static/tmdb.svg" alt="TMDB""#,
+            "This application uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB.",
+            "THIRD-PARTY-NOTICES",
+            concat!("Version ", env!("CARGO_PKG_VERSION")),
+        ] {
+            assert!(body.contains(part), "{part} in {body}");
+        }
+    }
+
+    /// The logo is drawn with attributes only: a style rule or a script in it would be refused by
+    /// the policy the file is served under, and the logo would lose its colours.
+    #[test]
+    fn the_tmdb_logo_holds_no_style_rule_and_no_script() {
+        let logo = include_str!("static/tmdb.svg");
+        assert!(logo.starts_with("<svg "), "{logo}");
+        for refused in ["<style", "style=", "<script", "href="] {
+            assert!(!logo.contains(refused), "{refused}");
+        }
+        assert!(logo.contains(r##"fill="url(#linear-gradient)""##));
+    }
+
     #[tokio::test]
     async fn the_static_files_are_served_without_a_session_and_cached_for_an_hour() {
         let f = fixture(None).await;
@@ -1227,6 +1268,11 @@ mod tests {
                 "/ui/static/app.js",
                 "text/javascript; charset=utf-8",
                 include_str!("static/app.js"),
+            ),
+            (
+                "/ui/static/tmdb.svg",
+                "image/svg+xml",
+                include_str!("static/tmdb.svg"),
             ),
         ] {
             let resp = f.ui.handle(get(path)).await;
@@ -1317,7 +1363,7 @@ mod tests {
     }
 
     #[test]
-    fn the_layout_escapes_the_user_name_and_carries_the_tmdb_notice() {
+    fn the_layout_escapes_the_user_name_and_links_to_the_about_page() {
         let page = layout(
             "Library",
             Some(&user("<b>Sam</b>", Role::Admin)),
@@ -1327,8 +1373,12 @@ mod tests {
         .into_string();
         assert!(page.contains("&lt;b&gt;Sam&lt;/b&gt;"), "{page}");
         assert!(!page.contains("<b>Sam</b>"));
-        assert!(page
-            .contains("This product uses the TMDB API but is not endorsed or certified by TMDB."));
+        // The credits are on the About page, and every page's footer leads there.
+        assert!(
+            page.contains(r#"<footer><p><a href="/ui/about">About</a></p></footer>"#),
+            "{page}"
+        );
+        assert!(!page.contains("endorsed"), "{page}");
         for link in [
             "href=\"/ui/library\"",
             "href=\"/ui/watchlist\"",
@@ -1353,7 +1403,7 @@ mod tests {
         let page = layout("Sign in", None, Nav::None, maud::html! {}).into_string();
         assert!(!page.contains("href=\"/ui/library\""));
         assert!(!page.contains("/ui/signout"));
-        assert!(page.contains("This product uses the TMDB API"));
+        assert!(page.contains(r#"<a href="/ui/about">About</a>"#));
     }
 
     // ── first-start setup ─────────────────────────────────────────────────────

@@ -65,6 +65,36 @@ footer p {
   margin: 0;
 }
 
+footer a {
+  color: inherit;
+}
+
+/* The About page. */
+
+.about-page {
+  max-width: 44rem;
+}
+
+.about-page h2 {
+  margin: 1.4rem 0 0.3rem;
+  font-size: 1.05rem;
+}
+
+.about-page p {
+  margin: 0.3rem 0;
+}
+
+.about-page .version {
+  color: var(--text-dim);
+}
+
+.tmdb-logo {
+  display: block;
+  width: auto;
+  height: 1.25rem;
+  margin: 0.5rem 0;
+}
+
 /* The navigation bar. */
 
 .bar {

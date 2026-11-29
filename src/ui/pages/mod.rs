@@ -1,5 +1,6 @@
 //! The UI pages. Each answers with a whole response.
 
+pub(crate) mod about;
 pub(crate) mod library;
 pub(crate) mod search;
 pub(crate) mod setup;
@@ -48,6 +49,7 @@ where
     }
     match (req.method(), path.as_str()) {
         (&Method::GET, "/ui" | "/ui/") => redirect("/ui/library"),
+        (&Method::GET, "/ui/about") => about::show(&ctx.user),
         _ => not_found(Some(&ctx.user)),
     }
 }

@@ -355,6 +355,7 @@ The navigation has Library, My watchlist, Search and, for an admin, Users.
   Any signed-in user can open any title's page, and every signed-in user sees there who lists the title and how far each of them has got.
   An admin can add the title to, or take it off, another user's list from there.
 - Search finds movies and shows on TMDB and adds one to your list from the results.
+- About, linked from the foot of every page, gives the version and the credits: TMDB's logo and notice, the other services the UI relies on, and where the licences of the built-in libraries are.
 
 A title shows one status: on a list, kept forever, leaving on a date, fetching, not found yet, collection or unmatched.
 "Not found yet" means the title is on a list and the last search found no usable copy; the service tries again a day later, then weekly.
@@ -644,3 +645,5 @@ Some torrents deliver their video inside RAR/ZIP archives rather than as plain `
 ## Licence
 
 MIT (see LICENCE). The Docker image also ships THIRD-PARTY-NOTICES, which holds the licence texts of the third-party crates compiled into the binary; it is generated with cargo-about (see CLAUDE.md).
+
+The TMDB logo in `src/ui/static/tmdb.svg` belongs to TMDB and is not under this project's licence. The web UI shows it on its About page because TMDB's API terms of use require it. This product uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB.
