@@ -81,7 +81,42 @@ window.addEventListener("pageshow", function () {
     true
   );
 
+  // A title's page asks what is available for a title the library does not hold. The answer is
+  // one element holding one sentence, and only that sentence goes into the page, as text. When it
+  // cannot be loaded, the link that checks without the script stays.
+  var OPEN = '<p class="availability">';
+  var CLOSE = "</p>";
+
+  function sentenceOf(fragment) {
+    if (fragment.indexOf(OPEN) !== 0 || fragment.slice(-CLOSE.length) !== CLOSE) {
+      return "";
+    }
+    return fragment.slice(OPEN.length, -CLOSE.length);
+  }
+
+  function loadAvailability(box) {
+    var line = box.querySelector(".availability");
+    if (!line || !window.fetch) {
+      return;
+    }
+    // A session that has ended redirects to sign-in; that is a failure here, not an answer.
+    fetch(box.dataset.availability, { credentials: "same-origin", redirect: "error" })
+      .then(function (response) {
+        return response.ok ? response.text() : "";
+      })
+      .then(function (fragment) {
+        var text = sentenceOf(fragment.trim());
+        if (text) {
+          line.textContent = text;
+        }
+      })
+      .catch(function () {
+        // The link stays.
+      });
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
+    document.querySelectorAll("[data-availability]").forEach(loadAvailability);
     // The buttons are in the page hidden, since they do nothing without this script.
     document.querySelectorAll(".view-switch").forEach(function (group) {
       group.hidden = false;

@@ -366,7 +366,7 @@ pub(crate) async fn handle(ctx: Ctx) -> Response<Body> {
                                     " " (line.why) " " (line.fate)
                                     @if line.put_back {
                                         " "
-                                        (list_form("/ui/list/add", &line.title, None, WATCHLIST, "Put back", false))
+                                        (list_form("/ui/list/add", &line.title, &[], WATCHLIST, "Put back", false))
                                     }
                                 }
                             }
@@ -483,8 +483,9 @@ async fn left_lines(ctx: &Ctx, library: &Library) -> Vec<LeftLine> {
 
 /// What happens to a title that left the list, given its card (none when the library neither
 /// holds nor lists it), and whether it can be put back. A title another user lists stays, and so
-/// does a collection; any other is leaving or already gone, and "Put back" lists it again.
-fn fate_of(card: Option<&Card>) -> (String, bool) {
+/// does a collection; any other is leaving or already gone, and "Put back" lists it again. A
+/// title's page says the same of a title nobody lists.
+pub(crate) fn fate_of(card: Option<&Card>) -> (String, bool) {
     match card {
         Some(c) if !c.lister_names.is_empty() => {
             let lists = if c.lister_names.len() == 1 {

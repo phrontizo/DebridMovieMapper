@@ -24,6 +24,7 @@ The web UI, served under `/ui` on the WebDAV listener.
    Without one, a GET is redirected to `/ui/signin?next=<path and query>`, and any other method answers 401.
 7. `GET /ui` redirects to `/ui/library`, `GET /ui/library` and `GET /ui/posters/...` go to the library page and the poster route (below), and `/ui/users` and every path under it go to the users page.
    `GET /ui/watchlist` goes to the watchlist page, and `POST /ui/list/add`, `/ui/list/remove` and `/ui/list/keep` go to the list routes (below).
+   `GET /ui/title/{m|s}/{id}` and `GET /ui/title/{m|s}/{id}/availability` go to a title's page (below).
    Any other path answers 404, with the navigation for the signed-in user.
 
 Both guards log the values they compared at warn level, never a cookie or a form field.
@@ -32,7 +33,7 @@ Both guards log the values they compared at warn level, never a cookie or a form
 
 Every response carries these five headers, redirects and error pages included:
 
-- `Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'`
+- `Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'`
 - `X-Frame-Options: DENY`
 - `X-Content-Type-Options: nosniff`
 - `Referrer-Policy: same-origin`
@@ -40,6 +41,7 @@ Every response carries these five headers, redirects and error pages included:
 
 The page builders (`http::page`, `http::redirect`, `http::asset`) set them, and `handle` sets them again on whatever the route returned, so no route can leave them out.
 The policy allows no inline style or script, so every style rule is in `app.css` and every behaviour in `app.js`.
+`connect-src 'self'` lets `app.js` fetch what is available for a title from the service, and from nowhere else.
 The refusal to be framed covers a gap in the cross-origin check: a page that frames the UI and tricks the user into a click there sends a POST that really is same-origin.
 
 ## Sessions
@@ -221,6 +223,7 @@ A card whose poster is not a poster file (`model::is_poster_file`) shows the pla
 One container holds both views, and `app.js` switches it between the classes `grid` and `rows`.
 The choice is kept in this browser under `dmm-view` in `localStorage`, every access guarded, and the grid is the default.
 A card shows the poster with a status ribbon, the name and year, the reason, the quality of the best copy, and the initials of the users who list it.
+A card's name links to the title's page (`html::title_path`); an unmatched item's name is plain text.
 A page can add lines of its own under the reason (`Card::notes`), as the watchlist does.
 A card for a title carries small forms that change the signed-in user's own list: "Add to my list" for a title they do not list, else "Keep forever" or "Stop keeping", and "Remove".
 Each form posts to one of the list routes with hidden `media_type`, `tmdb_id` and `back` fields, and none sends a `user_id`.
@@ -252,6 +255,7 @@ A user who is not an admin and names anyone else gets 403, judged from the user 
 An admin may name any user who exists, and a user id that names nobody answers 404 with "That user no longer exists."
 None of these refusals changes anything.
 The buttons on the library and the watchlist send no `user_id`, so they act on the signed-in user's own list.
+The controls on a title's page send the `user_id` of the entry they change (below).
 A change that succeeds redirects to `back` when `safe_back` accepts it, and to `/ui/watchlist` otherwise.
 A store failure answers 500 with "The change could not be saved. Try again.", and the store's own text goes to the log at warn.
 
@@ -302,6 +306,53 @@ It cancels the leaving time, or fetches again a title that has gone, and a title
 The page reads the lists once, through `model::load_library`, and a failed read answers 503 with "The library could not be read. Try again." and no entry.
 Dates are written with `short_date`.
 
+## A title's page
+
+`pages/title.rs` serves `GET /ui/title/{m|s}/{id}` and `GET /ui/title/{m|s}/{id}/availability`.
+The type and the id are read as `Form::title` reads them, and any other path under `/ui/title/` answers 404.
+The page answers 404 when `titles::ensure_title` returns nothing and the library neither holds nor lists the title.
+A title the library holds or a list names is shown without a title record, named as the library page names it.
+When the lists cannot be read, the page answers 503 with "The library could not be read. Try again."
+It shows the poster, the name and year, whether the title is a movie or a show, the card's reason as its status, and the overview.
+A viewer who does not list the title gets "Add to my list".
+
+"Why it is here" has one line per user who lists the title, the viewer first as "You" and then the others by name.
+A line reads "Jo: on their list since 21 Nov. Added at setup. 3 of 10 watched.", from `origin_text` and `progress_text`.
+Then comes one line per user whose entry left in the last seven days, newest first: "Alex finished it on 20 Nov, so it left their list." or "Kim removed it on 20 Nov.", with "You" for the viewer.
+When nobody lists the title, a last line says where it stands in the words of the watchlist page (`watchlist::fate_of`), such as "It is on no list and leaves on 3 Dec."
+A title the library neither holds nor lists, with no such left line, reads "It is on no list."
+A lister's line carries "Keep forever" or "Stop keeping" and "Remove" when the viewer is that lister or an admin.
+These are `html::list_form` forms that post the lister's `user_id`, with the page as `back`.
+An admin also gets a form that puts the title on the list of another user who does not list it, chosen from a drop-down.
+The list routes refuse a user who is not an admin and names someone else, whatever the page shows.
+
+"What the library holds" has one line per owned copy, the best first by `release::quality_rank`.
+A movie copy reads "Movie · 4K Remux · fetched automatically", and a show copy "13 episodes, seasons 1 to 2 · 1080p BluRay · added directly".
+A show copy's episodes are the ones `tasks::group_owned` counts for its record: its `provides`, else its request's episode.
+One episode reads "1 episode, season 3", and a copy with none known reads "Episodes not known".
+A copy with empty provenance was "added directly", and any other was "fetched automatically".
+A copy with no recorded quality is "Unknown quality", and a `Pending` copy adds " · being checked".
+No line shows a hash or a file name.
+
+For a title the library does not hold, that box is replaced by what is available.
+`app.js` fetches the fragment route and puts the sentence into the box with `textContent`.
+The fragment is one `<p class="availability">` holding one sentence of plain text, and the script takes only the text between its tags, so nothing fetched is parsed as markup.
+A failed fetch, or a redirect such as the one to sign-in after the session has ended, leaves the box as it was.
+Without the script, the box has a link to `?check=1`, and the page then checks while it renders.
+The sentences are "Available now, up to 4K Remux" (the quality label of the best candidate), prefixed "First episode: " for a show, "Nothing available yet", "This title cannot be fetched because it has no IMDB id", and "Could not check just now".
+
+`title::availability` asks what the fetch engine would try first.
+It builds the request with `tasks::build_acquire_request`, passing the title record's IMDB id as the hint and season 1 episode 1 for a show, and calls `AcquisitionEngine::rank_candidates`.
+No IMDB id anywhere is `NoImdbId`, an empty ranking is `Nothing`, and a TMDB or scraper failure is `Unknown`.
+Every check is a scrape through the limiter the fetch engine shares, and any signed-in user can open any title's page, so `AvailabilityChecks` limits them.
+It is held once in the `UiService`, as the poster cache is, and handed to the pages in `Ctx`.
+An answer is kept for 10 minutes, or for 1 minute when it is `Unknown`, for at most 500 titles; answers past their time are dropped first, then the oldest.
+One check runs at a time.
+A request that finds one running waits up to 10 seconds (`CHECK_WAIT`), then answers `Unknown` without scraping, and that answer is kept like any other `Unknown`.
+A title the library holds is never checked, by either route: `availability` returns `None` for it, judged before and after the wait, and the fragment route answers 404.
+The fragment route needs a session and carries the same headers as every other response.
+A check logs its failures at debug; TMDB and scraper errors carry no URL.
+
 ## Forms
 
 `http::read_form` reads a form body of at most `MAX_FORM_BYTES` (64 KiB) through `http_body_util::Limited`.
@@ -322,10 +373,10 @@ With a signed-in user the navigation lists Library, My watchlist and Search, plu
 The entry for `active` is marked `aria-current="page"`.
 A page without a user, such as sign-in, has no navigation.
 `maud` escapes every value, and no page passes anything from a request, a user name or a title through `PreEscaped`.
-A signed-in page is handed a `Ctx`: the `AppState`, the user and the request's time.
+A signed-in page is handed a `Ctx`: the `AppState`, the user, the request's time, the poster cache and the availability checks.
 
 `app.css` gives the navigation bar, a centred sign-in card and readable defaults, and follows the browser's light or dark preference through `prefers-color-scheme`.
-`app.js` also switches the title list between its views, and stops a form being sent twice, so a double click on "Sign in" counts as one attempt, and lets a page restored from the back-forward cache send it again.
+`app.js` also switches the title list between its views, loads what is available on a title's page, and stops a form being sent twice, so a double click on "Sign in" counts as one attempt, and lets a page restored from the back-forward cache send it again.
 Every page works without the script.
 
 Pages say "the library", and never "account", "torrent", "debrid" or "cached".

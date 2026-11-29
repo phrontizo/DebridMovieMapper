@@ -92,13 +92,18 @@ fn initial(name: &str) -> String {
         .unwrap_or_default()
 }
 
-/// A form that posts one change of the viewer's own list for `title` to `action` (one of the
-/// `/ui/list/` routes), carrying the title, `extra` when given, and `back` as the way back.
-/// `back` must already have passed `safe_back`.
+/// The path of a title's page.
+pub(crate) fn title_path(title: &(MediaType, u64)) -> String {
+    format!("/ui/title/{}/{}", media_code(&title.0), title.1)
+}
+
+/// A form that posts one change of a list for `title` to `action` (one of the `/ui/list/`
+/// routes), carrying the title, the `extra` fields (a `keep`, or the `user_id` of the list an admin
+/// changes), and `back` as the way back. `back` must already have passed `safe_back`.
 pub(crate) fn list_form(
     action: &str,
     title: &(MediaType, u64),
-    extra: Option<(&str, &str)>,
+    extra: &[(&str, &str)],
     back: &str,
     label: &str,
     primary: bool,
@@ -107,7 +112,7 @@ pub(crate) fn list_form(
         form.inline method="post" action=(action) {
             input type="hidden" name="media_type" value=(media_code(&title.0));
             input type="hidden" name="tmdb_id" value=(title.1);
-            @if let Some((name, value)) = extra {
+            @for (name, value) in extra {
                 input type="hidden" name=(name) value=(value);
             }
             input type="hidden" name="back" value=(back);
@@ -130,14 +135,14 @@ fn card_buttons(card: &Card, back: &str) -> Markup {
     html! {
         div.buttons {
             @if !card.on_my_list {
-                (list_form("/ui/list/add", title, None, back, "Add to my list", true))
+                (list_form("/ui/list/add", title, &[], back, "Add to my list", true))
             } @else {
                 @if card.kept_by_me {
-                    (list_form("/ui/list/keep", title, Some(("keep", "0")), back, "Stop keeping", false))
+                    (list_form("/ui/list/keep", title, &[("keep", "0")], back, "Stop keeping", false))
                 } @else {
-                    (list_form("/ui/list/keep", title, Some(("keep", "1")), back, "Keep forever", false))
+                    (list_form("/ui/list/keep", title, &[("keep", "1")], back, "Keep forever", false))
                 }
-                (list_form("/ui/list/remove", title, None, back, "Remove", false))
+                (list_form("/ui/list/remove", title, &[], back, "Remove", false))
             }
         }
     }
@@ -170,7 +175,11 @@ fn card_markup(card: &Card, back: &str) -> Markup {
             }
             div.info {
                 h3.name {
-                    (card.title)
+                    @if let Some(title) = &card.title_ref {
+                        a href=(title_path(title)) { (card.title) }
+                    } @else {
+                        (card.title)
+                    }
                     @if let Some(year) = &card.year {
                         " " span.year { "(" (year) ")" }
                     }
@@ -368,6 +377,27 @@ mod tests {
         assert!(!out.contains("<b>x"), "{out}");
         assert!(!out.contains("<i>Sam"), "{out}");
         assert!(out.contains("&lt;b&gt;x&lt;/b&gt;"), "{out}");
+    }
+
+    #[test]
+    fn a_card_links_its_name_to_the_titles_page() {
+        let out = title_list(&[card("Alpha", None)], "/ui/library").into_string();
+        assert!(
+            out.contains(r#"<a href="/ui/title/m/1">Alpha</a>"#),
+            "{out}"
+        );
+        let mut c = card("Bravo", None);
+        c.title_ref = Some((MediaType::Show, 7));
+        let out = title_list(&[c], "/ui/library").into_string();
+        assert!(
+            out.contains(r#"<a href="/ui/title/s/7">Bravo</a>"#),
+            "{out}"
+        );
+        // An unmatched item has no page.
+        let mut c = card("Unknown", None);
+        c.title_ref = None;
+        let out = title_list(&[c], "/ui/library").into_string();
+        assert!(!out.contains("/ui/title/"), "{out}");
     }
 
     #[test]

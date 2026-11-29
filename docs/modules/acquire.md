@@ -1,6 +1,10 @@
 # `acquire.rs`
 
 `AcquisitionEngine` — **optimistic `acquire`** (SP3): scrape → rank → add the best non-blacklisted candidate → best-effort `select_files` for an already-cached add → record `Pending` → return immediately (no synchronous validation/probe; the verdict is deferred to `observe`).
+`rank_candidates` is the scrape, blacklist filter and rank that `acquire` starts with, on its own: it returns the candidates `acquire` would try, best first, and adds and records nothing.
+`acquire` runs the same steps through the private `scrape_and_rank`, which also returns how many candidates the scrape found, so its log lines read as they did before.
+`rank_candidates` does not look at the fetching flag, since a scrape adds nothing, and a failed scrape is its error; `acquire` logs that error at warn and answers `TemporarilyUnavailable`.
+A title's page uses it to say what could be fetched for a title the library does not hold (see `ui.md`).
 `acquire` fetches the provider listing once before the first add and never adds a hash already in the account that the title doesn't own (on TorBox the add would return the EXISTING torrent's id).
 If the listing can't be fetched it adds nothing (`TemporarilyUnavailable`).
 An owned `Pending` record added no more than `ACQUIRE_DEAD_TIMEOUT_SECS` ago counts as present even when the fresh listing lacks it (`acquire::in_flight`), so a pack added for one episode answers the next episode's acquire while TorBox's listing lags, and `reap_lapsed_superseded` leaves such a record alone.

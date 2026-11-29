@@ -13,13 +13,14 @@ pub(crate) const MAX_FORM_BYTES: usize = 64 * 1024;
 /// the library.
 pub const MAX_SETUP_FORM_BYTES: usize = 2 * 1024 * 1024;
 
-/// The pages load only their own stylesheet, script and images, send forms only to the service,
-/// and refuse to be framed. `frame-ancestors` does not fall back to `default-src`, and
-/// `X-Frame-Options: DENY` covers browsers without CSP 2: a page on another site could otherwise
-/// overlay a framed button with its own, and the click would send a same-origin POST that the
-/// cross-origin check lets through.
+/// The pages load only their own stylesheet, script and images, fetch only from the service (a
+/// title's page loads what is available for it), send forms only to the service, and refuse to be
+/// framed. `frame-ancestors` does not fall back to `default-src`, and `X-Frame-Options: DENY`
+/// covers browsers without CSP 2: a page on another site could otherwise overlay a framed button
+/// with its own, and the click would send a same-origin POST that the cross-origin check lets
+/// through.
 const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; style-src 'self'; script-src 'self'; \
-     img-src 'self'; form-action 'self'; frame-ancestors 'none'";
+     connect-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'";
 
 /// Add the headers every UI response carries: the content security policy, the refusal to be
 /// framed or sniffed, a same-origin referrer, and `Cache-Control: no-store` unless the response

@@ -1,0 +1,1688 @@
+//! A title's page: why it is in the library, what copies the library holds, and, for a title it
+//! does not hold, what could be fetched for it.
+//!
+//! Every check of what is available is a scrape through the limiter the fetch engine shares, and
+//! any signed-in user can open any title's page, so the checks are limited: an answer is kept for a
+//! while, one check runs at a time, and a title the library holds is never checked.
+
+use super::{message, not_found};
+use crate::app_state::AppState;
+use crate::release::{quality_rank, QualitySummary};
+use crate::scraper::MediaKind;
+use crate::store::{ListSnapshot, OwnedRecord, OwnedStatus};
+use crate::tasks::{build_acquire_request, group_owned, group_owned_by_tmdb, RecordCoverage};
+use crate::titles::{ensure_title, TitleRecord};
+use crate::ui::html::{layout, list_form, title_path, Nav};
+use crate::ui::http::{media_code, page, safe_back, Form};
+use crate::ui::model::{is_poster_file, load_library, reason_text, short_date, Card, CardStatus};
+use crate::ui::pages::watchlist::{fate_of, origin_text, progress_text};
+use crate::ui::Ctx;
+use crate::users::{Role, UserRecord};
+use crate::vfs::MediaType;
+use crate::watchlist::LeftReason;
+use dav_server::body::Body;
+use hyper::{Request, Response, StatusCode};
+use maud::{html, Markup};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+use tracing::{debug, warn};
+
+/// How long a request waits for the check that is running before it answers
+/// [`Availability::Unknown`] without scraping.
+pub(crate) const CHECK_WAIT: Duration = Duration::from_secs(10);
+
+/// How long an answer is kept: an `Unknown` is asked again sooner than the others.
+const KEEP_ANSWER: Duration = Duration::from_secs(600);
+const KEEP_UNKNOWN: Duration = Duration::from_secs(60);
+
+/// The most titles the answers are kept for.
+const KEPT_TITLES: usize = 500;
+
+/// What could be fetched for a title the library does not hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Availability {
+    /// At least one candidate passed the filters; `best` is the quality label of the one the fetch
+    /// engine would try first.
+    Available { best: String },
+    /// The scrape found nothing that passes the filters.
+    Nothing,
+    /// The title has no IMDB id, so the IMDB-keyed scraper cannot look for it.
+    NoImdbId,
+    /// TMDB or the scraper failed, or another check took too long.
+    Unknown,
+}
+
+impl Availability {
+    fn kept_for(&self) -> Duration {
+        match self {
+            Availability::Unknown => KEEP_UNKNOWN,
+            _ => KEEP_ANSWER,
+        }
+    }
+}
+
+/// The sentence the page shows for `answer`. A show is checked at its first episode, and an
+/// available one says so.
+pub(crate) fn sentence(media_type: &MediaType, answer: &Availability) -> String {
+    match answer {
+        Availability::Available { best } => {
+            let first = match media_type {
+                MediaType::Show => "First episode: ",
+                MediaType::Movie => "",
+            };
+            format!("{first}Available now, up to {best}")
+        }
+        Availability::Nothing => "Nothing available yet".to_string(),
+        Availability::NoImdbId => {
+            "This title cannot be fetched because it has no IMDB id".to_string()
+        }
+        Availability::Unknown => "Could not check just now".to_string(),
+    }
+}
+
+/// The answers of recent checks, by title.
+#[derive(Default)]
+struct AnswerCache {
+    answers: HashMap<(MediaType, u64), (Availability, Instant)>,
+}
+
+impl AnswerCache {
+    /// The answer for `title` while it is still kept at `now`.
+    fn get(&self, title: &(MediaType, u64), now: Instant) -> Option<Availability> {
+        let (answer, at) = self.answers.get(title)?;
+        (now.saturating_duration_since(*at) < answer.kept_for()).then(|| answer.clone())
+    }
+
+    /// Keep `answer` for `title` from `now`. Answers no longer kept are dropped, and then the
+    /// oldest until at most [`KEPT_TITLES`] are left.
+    fn put(&mut self, title: (MediaType, u64), answer: Availability, now: Instant) {
+        self.answers
+            .retain(|_, (kept, at)| now.saturating_duration_since(*at) < kept.kept_for());
+        self.answers.insert(title, (answer, now));
+        while self.answers.len() > KEPT_TITLES {
+            let Some(oldest) = self
+                .answers
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(title, _)| title.clone())
+            else {
+                break;
+            };
+            self.answers.remove(&oldest);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.answers.len()
+    }
+}
+
+/// The answers kept and the one check that may run, held once per process like the poster cache.
+pub(crate) struct AvailabilityChecks {
+    answers: Mutex<AnswerCache>,
+    running: tokio::sync::Mutex<()>,
+    wait: Duration,
+}
+
+impl AvailabilityChecks {
+    /// A request that finds a check running waits `wait` for it.
+    pub(crate) fn new(wait: Duration) -> Self {
+        Self {
+            answers: Mutex::new(AnswerCache::default()),
+            running: tokio::sync::Mutex::new(()),
+            wait,
+        }
+    }
+
+    fn kept(&self, title: &(MediaType, u64)) -> Option<Availability> {
+        self.answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(title, Instant::now())
+    }
+
+    fn keep(&self, title: (MediaType, u64), answer: Availability) {
+        self.answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .put(title, answer, Instant::now());
+    }
+}
+
+/// Whether the library holds a copy of `title`.
+async fn in_library(app: &AppState, title: &(MediaType, u64)) -> bool {
+    group_owned_by_tmdb(&app.store).await.contains_key(title)
+}
+
+/// What could be fetched for a title, or `None` when the library holds it: such a title is never
+/// checked. An answer kept from a recent check is given again. Otherwise the check waits up to the
+/// `checks`' wait for any other check to finish, and answers `Unknown` without scraping when that
+/// runs out.
+pub(crate) async fn availability(
+    app: &AppState,
+    checks: &AvailabilityChecks,
+    media_type: MediaType,
+    tmdb_id: u64,
+) -> Option<Availability> {
+    let title = (media_type, tmdb_id);
+    if in_library(app, &title).await {
+        return None;
+    }
+    if let Some(answer) = checks.kept(&title) {
+        return Some(answer);
+    }
+    let Ok(_running) = tokio::time::timeout(checks.wait, checks.running.lock()).await else {
+        debug!(
+            "What is available for {:?} {} was not checked: another check is still running",
+            title.0, title.1
+        );
+        if let Some(answer) = checks.kept(&title) {
+            return Some(answer);
+        }
+        checks.keep(title, Availability::Unknown);
+        return Some(Availability::Unknown);
+    };
+    // While this request waited, the title may have come into the library, or another request
+    // may have checked it.
+    if in_library(app, &title).await {
+        return None;
+    }
+    if let Some(answer) = checks.kept(&title) {
+        return Some(answer);
+    }
+    let answer = check(app, &title).await;
+    checks.keep(title, answer.clone());
+    Some(answer)
+}
+
+/// Ask the scraper what the fetch engine would try for `title`: a movie, or a show's first
+/// episode. The request is built as the fetch engine builds it, from the IMDB id the title record
+/// holds, else TMDB's.
+async fn check(app: &AppState, title: &(MediaType, u64)) -> Availability {
+    let (media_type, tmdb_id) = title.clone();
+    let (kind, season, episode) = match media_type {
+        MediaType::Movie => (MediaKind::Movie, None, None),
+        MediaType::Show => (MediaKind::Series, Some(1), Some(1)),
+    };
+    let hint = app
+        .store
+        .get_title(media_type.clone(), tmdb_id)
+        .await
+        .and_then(|r| r.imdb_id);
+    let built = build_acquire_request(&app.tmdb_client, tmdb_id, kind, season, episode, hint).await;
+    let req = match built {
+        Ok(Some(req)) => req,
+        Ok(None) => return Availability::NoImdbId,
+        Err(e) => {
+            debug!("The check of {media_type:?} {tmdb_id} could not read TMDB: {e}");
+            return Availability::Unknown;
+        }
+    };
+    match app.engine.rank_candidates(&req).await {
+        Ok(ranked) => match ranked.first() {
+            Some(best) => Availability::Available {
+                best: QualitySummary::of(best, &app.config.acquisition.prefs).label(),
+            },
+            None => Availability::Nothing,
+        },
+        Err(e) => {
+            debug!("The check of {media_type:?} {tmdb_id} could not scrape: {e}");
+            Availability::Unknown
+        }
+    }
+}
+
+// ── the page ─────────────────────────────────────────────────────────────────
+
+const TITLE_PREFIX: &str = "/ui/title/";
+
+/// How far back the page names the users whose entry left.
+const LEFT_SHOWN_SECS: u64 = 7 * 86_400;
+
+pub(crate) fn is_title_path(path: &str) -> bool {
+    path.starts_with(TITLE_PREFIX)
+}
+
+/// What a path under `/ui/title/` asks for.
+enum Target {
+    /// `/ui/title/{m|s}/{id}`.
+    Page,
+    /// `/ui/title/{m|s}/{id}/availability`.
+    Availability,
+}
+
+/// The title and the target a path names, read as `Form::title` reads a title: `m` or `s`, and
+/// an id of digits only that fits a `u64`. Any other path gives `None`.
+fn target(path: &str) -> Option<((MediaType, u64), Target)> {
+    let mut parts = path.strip_prefix(TITLE_PREFIX)?.split('/');
+    let media_type = match parts.next()? {
+        "m" => MediaType::Movie,
+        "s" => MediaType::Show,
+        _ => return None,
+    };
+    let id = parts.next()?;
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let id = id.parse().ok()?;
+    let target = match (parts.next(), parts.next()) {
+        (None, _) => Target::Page,
+        (Some("availability"), None) => Target::Availability,
+        _ => return None,
+    };
+    Some(((media_type, id), target))
+}
+
+/// Answer `GET /ui/title/{m|s}/{id}`, which checks what is available when the query carries
+/// `check=1` (the way to check without the script), and `GET /ui/title/{m|s}/{id}/availability`.
+pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
+    let Some((title, target)) = target(req.uri().path()) else {
+        return not_found(Some(&ctx.user));
+    };
+    match target {
+        Target::Availability => fragment(&ctx, title).await,
+        Target::Page => {
+            let check = req
+                .uri()
+                .query()
+                .and_then(|q| Form::parse(q.as_bytes()).ok())
+                .is_some_and(|form| form.get("check") == Some("1"));
+            show(&ctx, title, check).await
+        }
+    }
+}
+
+/// What is available, as one element holding one sentence of plain text: the fragment route's
+/// whole answer, and the page's own line once it has checked.
+fn answer_markup(media_type: &MediaType, answer: &Availability) -> Markup {
+    html! { p.availability { (sentence(media_type, answer)) } }
+}
+
+/// Answer the fragment route. A title the library holds is never checked, and answers 404.
+async fn fragment(ctx: &Ctx, title: (MediaType, u64)) -> Response<Body> {
+    match availability(&ctx.app, &ctx.checks, title.0.clone(), title.1).await {
+        Some(answer) => page(StatusCode::OK, answer_markup(&title.0, &answer)),
+        None => not_found(Some(&ctx.user)),
+    }
+}
+
+/// One line of the "Why it is here" box.
+struct WhyLine {
+    text: String,
+    /// The user whose entry the line names, and whether they keep the title forever, when the
+    /// viewer may change that entry: their own, or anyone's for an admin.
+    controls: Option<(String, bool)>,
+}
+
+/// The lines of the "Why it is here" box: one per user who lists the title, the viewer first as
+/// "You" and then by name, and one per user whose entry left in the last seven days, newest
+/// first.
+async fn why_lines(
+    ctx: &Ctx,
+    lists: &ListSnapshot,
+    title: &(MediaType, u64),
+    record: Option<&TitleRecord>,
+    users: &HashMap<String, UserRecord>,
+) -> (Vec<WhyLine>, Vec<String>) {
+    let who = |user: &UserRecord| {
+        if user.id == ctx.user.id {
+            "You".to_string()
+        } else {
+            user.name.clone()
+        }
+    };
+    let mut entries: Vec<_> = lists
+        .entries
+        .iter()
+        .filter(|e| e.media_type == title.0 && e.tmdb_id == title.1)
+        .filter_map(|e| users.get(&e.user_id).map(|user| (e, user)))
+        .collect();
+    entries.sort_by_cached_key(|(_, user)| (user.id != ctx.user.id, user.name.to_lowercase()));
+    let mut listers = Vec::with_capacity(entries.len());
+    for (entry, user) in entries {
+        let watch = ctx
+            .app
+            .store
+            .get_watch(user.id.clone(), title.0.clone(), title.1)
+            .await;
+        let text = format!(
+            "{}: on their list since {}. {}. {}.",
+            who(user),
+            short_date(entry.added_at),
+            origin_text(entry),
+            progress_text(title.0.clone(), watch.as_ref(), record)
+        );
+        let may_change = ctx.user.role == Role::Admin || user.id == ctx.user.id;
+        listers.push(WhyLine {
+            text,
+            controls: may_change.then(|| (user.id.clone(), entry.keep_forever)),
+        });
+    }
+    let since = ctx.now.saturating_sub(LEFT_SHOWN_SECS);
+    let mut left: Vec<_> = lists
+        .left
+        .iter()
+        .filter(|l| l.media_type == title.0 && l.tmdb_id == title.1 && l.left_at >= since)
+        .filter_map(|l| users.get(&l.user_id).map(|user| (l, user)))
+        .collect();
+    left.sort_by_cached_key(|(l, user)| (std::cmp::Reverse(l.left_at), user.name.to_lowercase()));
+    let left = left
+        .into_iter()
+        .map(|(l, user)| {
+            let day = short_date(l.left_at);
+            match l.reason {
+                LeftReason::Finished => {
+                    format!("{} finished it on {day}, so it left their list.", who(user))
+                }
+                LeftReason::Removed => format!("{} removed it on {day}.", who(user)),
+            }
+        })
+        .collect();
+    (listers, left)
+}
+
+/// What a show copy holds: "13 episodes, seasons 1 to 2", "1 episode, season 3", or, for a copy
+/// whose episodes could not be read from its file names, "Episodes not known".
+fn episodes_text(episodes: &[(u32, u32)]) -> String {
+    let episodes: BTreeSet<&(u32, u32)> = episodes.iter().collect();
+    let (Some(first), Some(last)) = (episodes.first(), episodes.last()) else {
+        return "Episodes not known".to_string();
+    };
+    let count = match episodes.len() {
+        1 => "1 episode".to_string(),
+        n => format!("{n} episodes"),
+    };
+    if first.0 == last.0 {
+        format!("{count}, season {}", first.0)
+    } else {
+        format!("{count}, seasons {} to {}", first.0, last.0)
+    }
+}
+
+/// One copy as "What the library holds" says it: what it holds, its quality, how it arrived, and
+/// whether it is still being checked. Nothing else of the copy is shown.
+fn copy_line(media_type: &MediaType, episodes: &[(u32, u32)], rec: &OwnedRecord) -> String {
+    let holds = match media_type {
+        MediaType::Movie => "Movie".to_string(),
+        MediaType::Show => episodes_text(episodes),
+    };
+    let quality = rec
+        .quality
+        .clone()
+        .unwrap_or_else(QualitySummary::unknown)
+        .label();
+    let arrived = if rec.provenance.entries.is_empty() {
+        "added directly"
+    } else {
+        "fetched automatically"
+    };
+    let checking = if rec.status == OwnedStatus::Pending {
+        " · being checked"
+    } else {
+        ""
+    };
+    format!("{holds} · {quality} · {arrived}{checking}")
+}
+
+/// One line per copy of `title` the library holds, the best first as dedup ranks them, or `None`
+/// when it holds none. A show copy holds the episodes its record supplies, as the episode monitor
+/// counts them (`tasks::group_owned`).
+fn holds_lines(owned: &[(String, OwnedRecord)], title: &(MediaType, u64)) -> Option<Vec<String>> {
+    let groups = group_owned(owned);
+    let group = groups.get(title)?;
+    let by_hash: HashMap<String, &OwnedRecord> = owned
+        .iter()
+        .map(|(hash, rec)| (hash.to_ascii_lowercase(), rec))
+        .collect();
+    let mut copies: Vec<(&RecordCoverage, &OwnedRecord)> = group
+        .coverage
+        .iter()
+        .filter_map(|c| by_hash.get(&c.hash).map(|rec| (c, *rec)))
+        .collect();
+    copies.sort_by(|(a, a_rec), (b, b_rec)| {
+        quality_rank(b_rec.quality.as_ref())
+            .cmp(&quality_rank(a_rec.quality.as_ref()))
+            .then_with(|| a.episodes.iter().min().cmp(&b.episodes.iter().min()))
+            .then_with(|| a.hash.cmp(&b.hash))
+    });
+    Some(
+        copies
+            .into_iter()
+            .map(|(c, rec)| copy_line(&title.0, &c.episodes, rec))
+            .collect(),
+    )
+}
+
+/// Answer the page: 404 when TMDB gives no details and the library neither holds nor lists the
+/// title; 503 when the lists cannot be read. The second box says what the library holds, or, for a
+/// title it does not hold, what is available: checked here with `check`, else by `app.js` from the
+/// fragment route, with a link to check for a browser without the script.
+async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body> {
+    let path = title_path(&title);
+    let library = match load_library(&ctx.app).await {
+        Ok(library) => library,
+        Err(e) => {
+            warn!("A title's page could not read the library: {e}");
+            return message(
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(&ctx.user),
+                "Title unavailable",
+                html! { "The library could not be read. Try again. " a href=(path) { "Back to the title." } },
+            );
+        }
+    };
+    let store = &ctx.app.store;
+    let record = ensure_title(
+        store,
+        &ctx.app.tmdb_client,
+        title.0.clone(),
+        title.1,
+        ctx.now,
+    )
+    .await;
+    let card = library.card(title.clone(), &ctx.user);
+    if record.is_none() && card.is_none() {
+        return not_found(Some(&ctx.user));
+    }
+    let holds = holds_lines(&store.all_owned().await, &title);
+    let answer = match (&holds, check) {
+        (None, true) => availability(&ctx.app, &ctx.checks, title.0.clone(), title.1).await,
+        _ => None,
+    };
+    let users: HashMap<String, UserRecord> = store
+        .all_users()
+        .await
+        .into_iter()
+        .map(|u| (u.id.clone(), u))
+        .collect();
+    let (listers, left) = why_lines(ctx, library.lists(), &title, record.as_ref(), &users).await;
+    let fate = listers.is_empty().then(|| match (&card, left.is_empty()) {
+        (None, true) => "It is on no list.".to_string(),
+        (card, _) => fate_of(card.as_ref()).0,
+    });
+    // An admin can put the title on the list of any other user who does not list it.
+    let mut add_for: Vec<&UserRecord> = Vec::new();
+    if ctx.user.role == Role::Admin {
+        add_for =
+            users
+                .values()
+                .filter(|u| u.id != ctx.user.id)
+                .filter(|u| {
+                    !library.lists().entries.iter().any(|e| {
+                        e.user_id == u.id && e.media_type == title.0 && e.tmdb_id == title.1
+                    })
+                })
+                .collect();
+        add_for.sort_by_cached_key(|u| u.name.to_lowercase());
+    }
+
+    let name = record
+        .as_ref()
+        .map(|r| r.title.trim())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .or_else(|| card.as_ref().map(|c| c.title.clone()))
+        .unwrap_or_else(|| format!("TMDB {}", title.1));
+    let year = record
+        .as_ref()
+        .and_then(|r| r.year.clone())
+        .or_else(|| card.as_ref().and_then(|c| c.year.clone()));
+    let poster = record
+        .as_ref()
+        .and_then(|r| r.poster_path.as_deref())
+        .map(|p| p.trim_start_matches('/').to_string())
+        .or_else(|| card.as_ref().and_then(|c| c.poster.clone()))
+        .filter(|p| is_poster_file(p));
+    let status = card.as_ref().map_or_else(
+        || reason_text(&CardStatus::NotInLibrary, &[], false),
+        |c| c.reason.clone(),
+    );
+    let on_my_list = card.as_ref().is_some_and(|c: &Card| c.on_my_list);
+    let overview = record.as_ref().map_or("", |r| r.overview.trim());
+    let kind = match title.0 {
+        MediaType::Movie => "Movie",
+        MediaType::Show => "Show",
+    };
+    let back = safe_back(Some(path.as_str()), "/ui/library");
+
+    page(
+        StatusCode::OK,
+        layout(
+            &name,
+            Some(&ctx.user),
+            Nav::None,
+            html! {
+                article.title-page {
+                    @if let Some(file) = &poster {
+                        div.poster {
+                            img src=(format!("/ui/posters/w342/{file}")) alt=(name)
+                                width="342" height="513";
+                            span.fallback { (name) }
+                        }
+                    } @else {
+                        div.poster.noposter { span.fallback { (name) } }
+                    }
+                    div.about {
+                        h1 {
+                            (name)
+                            @if let Some(year) = &year {
+                                " " span.year { "(" (year) ")" }
+                            }
+                        }
+                        p.kind { (kind) }
+                        p.status { (status) }
+                        @if !overview.is_empty() {
+                            p.overview { (overview) }
+                        }
+                        @if !on_my_list {
+                            div.buttons {
+                                (list_form("/ui/list/add", &title, &[], back, "Add to my list", true))
+                            }
+                        }
+                    }
+                }
+                section.box.why {
+                    h2 { "Why it is here" }
+                    ul {
+                        @for line in &listers {
+                            li {
+                                span.line { (line.text) }
+                                @if let Some((user_id, kept)) = &line.controls {
+                                    " "
+                                    @if *kept {
+                                        (list_form("/ui/list/keep", &title, &[("keep", "0"), ("user_id", user_id)], back, "Stop keeping", false))
+                                    } @else {
+                                        (list_form("/ui/list/keep", &title, &[("keep", "1"), ("user_id", user_id)], back, "Keep forever", false))
+                                    }
+                                    " "
+                                    (list_form("/ui/list/remove", &title, &[("user_id", user_id)], back, "Remove", false))
+                                }
+                            }
+                        }
+                        @for line in &left {
+                            li { span.line { (line) } }
+                        }
+                        @if let Some(fate) = &fate {
+                            li { span.line { (fate) } }
+                        }
+                    }
+                    @if !add_for.is_empty() {
+                        form.inline.add-for method="post" action="/ui/list/add" {
+                            input type="hidden" name="media_type" value=(media_code(&title.0));
+                            input type="hidden" name="tmdb_id" value=(title.1);
+                            input type="hidden" name="back" value=(back);
+                            label for="add-for" { "Add to the list of" }
+                            " "
+                            select #add-for name="user_id" {
+                                @for user in &add_for {
+                                    option value=(user.id) { (user.name) }
+                                }
+                            }
+                            " "
+                            button.secondary type="submit" { "Add" }
+                        }
+                    }
+                }
+                @if let Some(lines) = &holds {
+                    section.box.holds {
+                        h2 { "What the library holds" }
+                        ul {
+                            @for line in lines {
+                                li { (line) }
+                            }
+                        }
+                    }
+                } @else {
+                    section.box.available
+                        data-availability=[answer.is_none().then(|| format!("{path}/availability"))] {
+                        h2 { "What is available" }
+                        @if let Some(answer) = &answer {
+                            (answer_markup(&title.0, answer))
+                        } @else {
+                            p.availability {
+                                a href=(format!("{path}?check=1")) { "Check what is available" }
+                            }
+                        }
+                    }
+                }
+            },
+        ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acquire::{AcquisitionEngine, HttpProber, TmdbTitleValidator};
+    use crate::config::{AcquisitionConfig, MaxResolution, QualityPrefs};
+    use crate::error::AppError;
+    use crate::release::RawCandidate;
+    use crate::scraper::{MediaKind, MockScraper, Scraper};
+    use crate::store::Store;
+    use crate::test_loopback::routes::{spawn, Reply, Server};
+    use crate::titles::TitleRecord;
+    use crate::tmdb_client::TmdbClient;
+    use crate::ui::test_support::*;
+    use crate::ui::UiService;
+    use crate::users::{Role, UserRecord};
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// TMDB on loopback. It knows the details of movie 1 and show 2, and has no IMDB id for movie
+    /// 3; anything else answers 404.
+    async fn fake_tmdb() -> Server {
+        spawn(vec![
+            (
+                "/movie/1?api_key=k",
+                Reply::json(
+                    r#"{"title":"Alpha","release_date":"2010-01-01","original_language":"en",
+                        "spoken_languages":[{"iso_639_1":"en"}]}"#,
+                ),
+            ),
+            (
+                "/tv/2?api_key=k",
+                Reply::json(
+                    r#"{"name":"Bravo","first_air_date":"2011-01-01","original_language":"en",
+                        "spoken_languages":[{"iso_639_1":"en"}]}"#,
+                ),
+            ),
+            (
+                "/movie/3/external_ids?api_key=k",
+                Reply::json(r#"{"imdb_id":null}"#),
+            ),
+        ])
+        .await
+    }
+
+    /// A UI after setup whose engine scrapes with `scraper` up to `MAX_RESOLUTION=2160` and whose
+    /// TMDB is [`fake_tmdb`], with one signed-in user, Sam, who is not an admin.
+    struct Rig {
+        ui: UiService,
+        app: AppState,
+        store: Store,
+        sam: UserRecord,
+        token: String,
+        _tmdb: Server,
+    }
+
+    async fn rig(scraper: Arc<dyn Scraper>) -> Rig {
+        let f = before_setup(None).await;
+        crate::tasks::test_support::finish_setup(&f.store).await;
+        let tmdb = fake_tmdb().await;
+        let mut app = f.app.clone();
+        app.tmdb_client =
+            Arc::new(TmdbClient::with_base_url("k".into(), tmdb.base_url.clone()).unwrap());
+        let prefs = QualityPrefs {
+            max_resolution: MaxResolution::P2160,
+            ..AcquisitionConfig::default().prefs
+        };
+        app.engine = Arc::new(AcquisitionEngine::new(
+            app.provider.clone(),
+            scraper.clone(),
+            Arc::new(TmdbTitleValidator {
+                tmdb: app.tmdb_client.clone(),
+            }),
+            Arc::new(HttpProber {
+                http: reqwest::Client::new(),
+            }),
+            app.store.clone(),
+            prefs,
+            5,
+            Duration::from_secs(1800),
+            Duration::from_secs(600),
+        ));
+        app.scraper = scraper;
+        let sam = person(&f.store, "Sam", Role::User).await;
+        let token = session(&f.store, &sam).await;
+        Rig {
+            ui: UiService::new(app.clone()),
+            app,
+            store: f.store,
+            sam,
+            token,
+            _tmdb: tmdb,
+        }
+    }
+
+    /// A title record fetched just now, so nothing asks TMDB for it, with `imdb` as its IMDB id.
+    async fn known(store: &Store, media_type: MediaType, id: u64, name: &str, imdb: Option<&str>) {
+        let rec = TitleRecord {
+            title: name.into(),
+            year: Some("2010".into()),
+            status: None,
+            overview: format!("What happens in {name}."),
+            poster_path: None,
+            imdb_id: imdb.map(str::to_string),
+            episode_count: None,
+            fetched_at: crate::now_unix_secs(),
+        };
+        store.put_title(media_type, id, rec).await.unwrap();
+    }
+
+    /// A cached candidate of `release`, such as `Alpha.2010.2160p.REMUX.x265`, at `resolution`.
+    fn candidate(hash: &str, release: &str, resolution: &str) -> RawCandidate {
+        RawCandidate {
+            name: format!("Torrentio\n{resolution}"),
+            description: format!("{release}\nRD+"),
+            info_hash: hash.into(),
+            file_idx: Some(0),
+            file_name: Some(format!("{release}.mkv")),
+        }
+    }
+
+    fn remux_2160() -> RawCandidate {
+        candidate("a2160", "Alpha.2010.2160p.REMUX.x265", "2160p")
+    }
+
+    /// A scraper whose every scrape waits until the test lets one through. It counts the scrapes
+    /// and says when one starts.
+    struct HeldScraper {
+        through: tokio::sync::Semaphore,
+        started: tokio::sync::Notify,
+        calls: AtomicUsize,
+    }
+
+    impl HeldScraper {
+        fn new() -> Self {
+            Self {
+                through: tokio::sync::Semaphore::new(0),
+                started: tokio::sync::Notify::new(),
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl Scraper for HeldScraper {
+        async fn find(
+            &self,
+            _imdb_id: &str,
+            _kind: MediaKind,
+            _season: Option<u32>,
+            _episode: Option<u32>,
+        ) -> Result<Vec<RawCandidate>, AppError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.started.notify_one();
+            let _let_through = self.through.acquire().await;
+            Ok(vec![remux_2160()])
+        }
+    }
+
+    // ── what is available ────────────────────────────────────────────────────
+
+    // Notes ruling 4
+    #[tokio::test]
+    async fn a_second_check_of_a_title_within_ten_minutes_makes_no_second_scrape() {
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![remux_2160()],
+            ..Default::default()
+        });
+        let r = rig(scraper.clone()).await;
+        known(&r.store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
+        let checks = AvailabilityChecks::new(CHECK_WAIT);
+        let first = availability(&r.app, &checks, MediaType::Movie, 1).await;
+        assert_eq!(
+            first,
+            Some(Availability::Available {
+                best: "4K Remux".into()
+            })
+        );
+        assert_eq!(
+            availability(&r.app, &checks, MediaType::Movie, 1).await,
+            first
+        );
+        assert_eq!(scraper.call_count(), 1);
+        // Another title is a check of its own.
+        known(&r.store, MediaType::Show, 2, "Bravo", Some("tt0000002")).await;
+        availability(&r.app, &checks, MediaType::Show, 2).await;
+        assert_eq!(scraper.asked(), vec!["tt0000001", "tt0000002"]);
+    }
+
+    // Notes ruling 4
+    #[tokio::test]
+    async fn while_one_check_runs_a_check_of_another_title_waits_then_could_not_check_without_scraping(
+    ) {
+        let scraper = Arc::new(HeldScraper::new());
+        let r = rig(scraper.clone()).await;
+        known(&r.store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
+        let wait = Duration::from_millis(200);
+        let checks = Arc::new(AvailabilityChecks::new(wait));
+        let first = tokio::spawn({
+            let (app, checks) = (r.app.clone(), checks.clone());
+            async move { availability(&app, &checks, MediaType::Movie, 1).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), scraper.started.notified())
+            .await
+            .expect("the first check scrapes");
+
+        let asked_at = Instant::now();
+        let second = availability(&r.app, &checks, MediaType::Movie, 5).await;
+        assert!(asked_at.elapsed() >= wait, "{:?}", asked_at.elapsed());
+        assert_eq!(second, Some(Availability::Unknown));
+        assert_eq!(
+            sentence(&MediaType::Movie, &Availability::Unknown),
+            "Could not check just now"
+        );
+        assert_eq!(scraper.calls(), 1, "the check that waited scraped nothing");
+
+        scraper.through.add_permits(1);
+        let first = tokio::time::timeout(Duration::from_secs(5), first)
+            .await
+            .expect("the first check finishes once let through")
+            .unwrap();
+        assert_eq!(
+            first,
+            Some(Availability::Available {
+                best: "4K Remux".into()
+            })
+        );
+        assert_eq!(scraper.calls(), 1);
+    }
+
+    // Notes ruling 5
+    #[tokio::test]
+    async fn a_check_tmdb_cannot_answer_could_not_check_and_scrapes_nothing() {
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![remux_2160()],
+            ..Default::default()
+        });
+        let r = rig(scraper.clone()).await;
+        // An IMDB id is stored, but TMDB has no details for movie 6.
+        known(&r.store, MediaType::Movie, 6, "Foxtrot", Some("tt0000006")).await;
+        let checks = AvailabilityChecks::new(CHECK_WAIT);
+        assert_eq!(
+            availability(&r.app, &checks, MediaType::Movie, 6).await,
+            Some(Availability::Unknown)
+        );
+        assert_eq!(scraper.call_count(), 0);
+    }
+
+    // Notes ruling 4
+    #[test]
+    fn an_answer_is_kept_ten_minutes_an_unknown_one_a_minute_and_the_oldest_of_500_goes_first() {
+        let movie = |id: u64| (MediaType::Movie, id);
+        let at = Instant::now();
+        let secs = |n: u64| at + Duration::from_secs(n);
+        let mut cache = AnswerCache::default();
+        cache.put(movie(1), Availability::Nothing, at);
+        cache.put(movie(2), Availability::Unknown, at);
+        cache.put(movie(3), Availability::NoImdbId, at);
+        let found = Availability::Available {
+            best: "1080p WEB".into(),
+        };
+        cache.put(movie(4), found.clone(), at);
+        let kept = |cache: &AnswerCache, now| -> Vec<u64> {
+            (1..=4)
+                .filter(|id| cache.get(&movie(*id), now).is_some())
+                .collect()
+        };
+        assert_eq!(kept(&cache, secs(59)), vec![1, 2, 3, 4]);
+        assert_eq!(cache.get(&movie(4), secs(59)), Some(found));
+        assert_eq!(kept(&cache, secs(60)), vec![1, 3, 4]);
+        assert_eq!(kept(&cache, secs(599)), vec![1, 3, 4]);
+        assert_eq!(kept(&cache, secs(600)), Vec::<u64>::new());
+        // A show and a movie with the same id are two titles.
+        assert!(cache.get(&(MediaType::Show, 1), at).is_none());
+
+        let mut cache = AnswerCache::default();
+        for id in 0..=500 {
+            cache.put(
+                movie(id),
+                Availability::Nothing,
+                at + Duration::from_millis(id),
+            );
+        }
+        assert_eq!(cache.len(), 500);
+        let now = secs(1);
+        assert!(cache.get(&movie(0), now).is_none(), "the oldest went");
+        assert!(cache.get(&movie(1), now).is_some());
+        assert!(cache.get(&movie(500), now).is_some());
+    }
+
+    // ── the page ──────────────────────────────────────────────────────────────
+
+    use crate::release::QualitySummary;
+    use crate::store::{OwnedRecord, OwnedStatus, Provenance};
+    use crate::ui::model::short_date;
+    use crate::ui::model::test_support::{hash, hold, record};
+    use crate::watch_state::{ItemWatch, WatchUpdate};
+    use crate::watchlist::{new_entry, EntryOrigin, LeftReason, ListChange};
+    use dav_server::body::Body;
+    use hyper::{Response, StatusCode};
+
+    const DAY: u64 = 86_400;
+
+    impl Rig {
+        async fn get_as(&self, token: &str, path: &str) -> Response<Body> {
+            self.ui.handle(signed(get(path), token)).await
+        }
+
+        /// A page as Sam sees it.
+        async fn page(&self, path: &str) -> (StatusCode, String) {
+            let resp = self.get_as(&self.token, path).await;
+            (resp.status(), body_text(resp).await)
+        }
+    }
+
+    /// Put a title on `user`'s list as `origin`, added at `at`.
+    async fn listed(
+        store: &Store,
+        user: &UserRecord,
+        title: (MediaType, u64),
+        origin: EntryOrigin,
+        at: u64,
+    ) {
+        let entry = new_entry(&user.id, title.0, title.1, origin, at, false);
+        store
+            .apply_list_changes(vec![ListChange::Add(entry)], at)
+            .await
+            .unwrap();
+    }
+
+    /// `user` played the movie to the end.
+    async fn watched_movie(store: &Store, user: &UserRecord, id: u64) {
+        let update = WatchUpdate {
+            media_type: MediaType::Movie,
+            tmdb_id: id,
+            item: ItemWatch {
+                season: 0,
+                episode: 0,
+                played: true,
+                position_secs: 0,
+                last_played_at: Some(1_000),
+            },
+        };
+        store
+            .merge_watch(user.id.clone(), vec![update])
+            .await
+            .unwrap();
+    }
+
+    /// The text of each line of the "Why it is here" box, in order.
+    fn why_lines(body: &str) -> Vec<String> {
+        let section = body
+            .split(r#"<section class="box why">"#)
+            .nth(1)
+            .unwrap_or_else(|| panic!("no why box in {body}"));
+        let section = section.split("</section>").next().unwrap();
+        section
+            .split(r#"<span class="line">"#)
+            .skip(1)
+            .map(|s| s.split("</span>").next().unwrap().to_string())
+            .collect()
+    }
+
+    /// Each `<li>` of the box whose class is `class`, from its opening tag to its closing one.
+    fn items<'a>(body: &'a str, class: &str) -> Vec<&'a str> {
+        let marker = format!(r#"<section class="box {class}">"#);
+        let Some(section) = body.split(marker.as_str()).nth(1) else {
+            return Vec::new();
+        };
+        let section = section.split("</section>").next().unwrap();
+        section
+            .split("<li>")
+            .skip(1)
+            .map(|li| li.split("</li>").next().unwrap())
+            .collect()
+    }
+
+    /// The page under the content security policy, in the library's words.
+    fn reads_as_a_page_should(body: &str) {
+        for forbidden in [" style=", "onclick", "onerror", "onload", "<script>"] {
+            assert!(!body.contains(forbidden), "{forbidden}");
+        }
+        let lower = body.to_lowercase();
+        for word in ["torrent", "debrid", "cached", "account"] {
+            assert!(!lower.contains(word), "{word} in {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_page_names_each_lister_and_who_finished_recently() {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        let store = &r.store;
+        let jo = person(store, "Jo", Role::User).await;
+        let alex = person(store, "Alex", Role::User).await;
+        let kim = person(store, "Kim", Role::User).await;
+        let lee = person(store, "Lee", Role::User).await;
+        let alpha = (MediaType::Movie, 1);
+        known(store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
+        hold(store, MediaType::Movie, 1).await;
+        listed(store, &jo, alpha.clone(), EntryOrigin::Setup, 10).await;
+        listed(store, &r.sam, alpha.clone(), EntryOrigin::Ui, 10).await;
+        watched_movie(store, &r.sam, 1).await;
+        let now = crate::now_unix_secs();
+        for user in [&alex, &kim, &lee] {
+            listed(store, user, alpha.clone(), EntryOrigin::Ui, 10).await;
+        }
+        let finished = ListChange::RemoveFinished {
+            user_id: alex.id.clone(),
+            media_type: MediaType::Movie,
+            tmdb_id: 1,
+            added_at: 10,
+            counts_from: None,
+        };
+        store
+            .apply_list_changes(vec![finished], now - DAY)
+            .await
+            .unwrap();
+        let removed = |user: &UserRecord| ListChange::Remove {
+            user_id: user.id.clone(),
+            media_type: MediaType::Movie,
+            tmdb_id: 1,
+            reason: LeftReason::Removed,
+        };
+        store
+            .apply_list_changes(vec![removed(&kim)], now - 2 * DAY)
+            .await
+            .unwrap();
+        // Too long ago to show.
+        store
+            .apply_list_changes(vec![removed(&lee)], now - 8 * DAY)
+            .await
+            .unwrap();
+
+        let (status, body) = r.page("/ui/title/m/1").await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<h1>Alpha"), "{body}");
+        assert!(body.contains("What happens in Alpha."), "{body}");
+        assert!(body.contains("On your list and Jo's"), "{body}");
+        let d10 = short_date(10);
+        assert_eq!(
+            why_lines(&body),
+            vec![
+                format!("You: on their list since {d10}. Added by you, {d10}. Watched."),
+                format!("Jo: on their list since {d10}. Added at setup. Not started."),
+                format!(
+                    "Alex finished it on {}, so it left their list.",
+                    short_date(now - DAY)
+                ),
+                format!("Kim removed it on {}.", short_date(now - 2 * DAY)),
+            ]
+        );
+        assert!(!body.contains("Lee"), "{body}");
+        // Sam lists it, so the page offers no add.
+        assert!(!body.contains(">Add to my list</button>"), "{body}");
+        reads_as_a_page_should(&body);
+    }
+
+    /// An owned copy of `title` with `quality`, arrived with `provenance` and settled or not.
+    fn copy(
+        title: (MediaType, u64),
+        status: OwnedStatus,
+        provenance: Provenance,
+        quality: Option<(u16, i64)>,
+        provides: Vec<(u32, u32)>,
+    ) -> OwnedRecord {
+        let mut rec = record(title.0, title.1, status);
+        rec.provenance = provenance;
+        rec.quality = quality.map(|(resolution, source_tier)| QualitySummary {
+            resolution,
+            source_tier,
+            ..QualitySummary::default()
+        });
+        rec.provides = provides;
+        rec
+    }
+
+    #[tokio::test]
+    async fn each_copy_says_what_it_holds_its_quality_and_how_it_arrived() {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        let store = &r.store;
+        let (movie, show) = ((MediaType::Movie, 1), (MediaType::Show, 2));
+        known(store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
+        known(store, MediaType::Show, 2, "Bravo", Some("tt0000002")).await;
+        let fetched = Provenance::watchlist("a1b2c3d4e5f60718");
+        let direct = Provenance { entries: vec![] };
+        let copies = [
+            (
+                hash(11),
+                copy(
+                    movie.clone(),
+                    OwnedStatus::Pending,
+                    direct.clone(),
+                    Some((1080, 3_000)),
+                    vec![],
+                ),
+            ),
+            (
+                hash(12),
+                copy(
+                    movie.clone(),
+                    OwnedStatus::Verified,
+                    fetched.clone(),
+                    Some((2160, 8_000)),
+                    vec![],
+                ),
+            ),
+            (
+                hash(21),
+                copy(
+                    show.clone(),
+                    OwnedStatus::Verified,
+                    fetched.clone(),
+                    Some((1080, 6_000)),
+                    (1..=10)
+                        .map(|e| (1, e))
+                        .chain((1..=3).map(|e| (2, e)))
+                        .collect(),
+                ),
+            ),
+            (
+                hash(22),
+                copy(
+                    show.clone(),
+                    OwnedStatus::Verified,
+                    direct.clone(),
+                    None,
+                    vec![(3, 4)],
+                ),
+            ),
+        ];
+        for (h, rec) in copies {
+            store.put_owned(h, rec).await.unwrap();
+        }
+        let named_file =
+            crate::ui::model::test_support::info(&hash(12), "Alpha.2010.2160p.REMUX.mkv");
+        let meta = crate::vfs::MediaMetadata {
+            title: "Alpha".into(),
+            year: None,
+            media_type: MediaType::Movie,
+            external_id: Some("tmdb:1".into()),
+        };
+        store
+            .put_matches(vec![("id-a".into(), named_file, meta)])
+            .await
+            .unwrap();
+
+        let (status, body) = r.page("/ui/title/m/1").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<h2>What the library holds</h2>"), "{body}");
+        assert_eq!(
+            items(&body, "holds"),
+            vec![
+                "Movie · 4K Remux · fetched automatically",
+                "Movie · 1080p WEB · added directly · being checked",
+            ]
+        );
+        // Neither a hash nor a file name, and no check of what is available.
+        for h in [hash(11), hash(12)] {
+            assert!(!body.contains(&h), "{body}");
+        }
+        assert!(!body.contains("Alpha.2010.2160p.REMUX"), "{body}");
+        assert!(!body.contains("availability"), "{body}");
+        reads_as_a_page_should(&body);
+
+        let (_, body) = r.page("/ui/title/s/2").await;
+        assert_eq!(
+            items(&body, "holds"),
+            vec![
+                "13 episodes, seasons 1 to 2 · 1080p BluRay · fetched automatically",
+                "1 episode, season 3 · Unknown quality · added directly",
+            ]
+        );
+        reads_as_a_page_should(&body);
+    }
+
+    #[tokio::test]
+    async fn a_title_tmdb_does_not_know_answers_404() {
+        // The fake TMDB gives no title's details for the page, so nothing has a record but what
+        // a test stores.
+        let r = rig(Arc::new(MockScraper::default())).await;
+        for path in [
+            "/ui/title/m/404",
+            "/ui/title/s/404",
+            "/ui/title/x/1",
+            "/ui/title/m/abc",
+            "/ui/title/m/",
+            "/ui/title/m/1/other",
+            "/ui/title/m/18446744073709551616",
+        ] {
+            let (status, body) = r.page(path).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+            assert!(body.contains("There is no page at this address."), "{body}");
+        }
+        // A title the library holds or a list names is shown without a record, named as the
+        // library page names it.
+        hold(&r.store, MediaType::Movie, 3).await;
+        listed(&r.store, &r.sam, (MediaType::Show, 5), EntryOrigin::Ui, 10).await;
+        let (status, body) = r.page("/ui/title/m/3").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<h1>Identified 3"), "{body}");
+        let (status, body) = r.page("/ui/title/s/5").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<h1>TMDB 5"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_title_in_the_library_is_never_checked_with_the_scraper() {
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![remux_2160()],
+            ..Default::default()
+        });
+        let r = rig(scraper.clone()).await;
+        let alex = person(&r.store, "Alex", Role::Admin).await;
+        let alex_token = session(&r.store, &alex).await;
+        known(&r.store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
+        known(&r.store, MediaType::Show, 2, "Bravo", Some("tt0000002")).await;
+        hold(&r.store, MediaType::Movie, 1).await;
+        // A copy still being checked is in the library too.
+        r.store
+            .put_owned(hash(2), record(MediaType::Show, 2, OwnedStatus::Pending))
+            .await
+            .unwrap();
+        for token in [&r.token, &alex_token] {
+            for media in ["m", "s"] {
+                let id = if media == "m" { 1 } else { 2 };
+                for path in [
+                    format!("/ui/title/{media}/{id}"),
+                    format!("/ui/title/{media}/{id}?check=1"),
+                ] {
+                    let resp = r.get_as(token, &path).await;
+                    assert_eq!(resp.status(), StatusCode::OK, "{path}");
+                    let body = body_text(resp).await;
+                    assert!(!body.contains("Available now"), "{body}");
+                    assert!(!body.contains("?check=1"), "{body}");
+                }
+                let path = format!("/ui/title/{media}/{id}/availability");
+                let resp = r.get_as(token, &path).await;
+                assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+            }
+        }
+        let checks = AvailabilityChecks::new(CHECK_WAIT);
+        assert_eq!(
+            availability(&r.app, &checks, MediaType::Movie, 1).await,
+            None
+        );
+        assert_eq!(scraper.call_count(), 0);
+    }
+
+    /// The forms in `html`, each from its opening tag to its closing one.
+    fn forms(html: &str) -> Vec<&str> {
+        html.match_indices("<form")
+            .map(|(at, _)| &html[at..at + html[at..].find("</form>").unwrap()])
+            .collect()
+    }
+
+    /// The `<li>` of the "Why it is here" box whose line starts with `who`.
+    fn why_item<'a>(body: &'a str, who: &str) -> &'a str {
+        items(body, "why")
+            .into_iter()
+            .find(|li| li.contains(&format!(r#"<span class="line">{who}"#)))
+            .unwrap_or_else(|| panic!("no line for {who} in {body}"))
+    }
+
+    // Notes ruling 7
+    #[tokio::test]
+    async fn a_non_admin_sees_no_control_for_another_users_entry_and_an_admin_sees_them() {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        let store = &r.store;
+        let jo = person(store, "Jo", Role::User).await;
+        let kim = person(store, "Kim", Role::User).await;
+        let alex = person(store, "Alex", Role::Admin).await;
+        let alex_token = session(store, &alex).await;
+        let alpha = (MediaType::Movie, 1);
+        known(store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
+        hold(store, MediaType::Movie, 1).await;
+        listed(store, &r.sam, alpha.clone(), EntryOrigin::Ui, 10).await;
+        listed(store, &jo, alpha.clone(), EntryOrigin::Ui, 10).await;
+        store
+            .apply_list_changes(
+                vec![ListChange::SetKeep {
+                    user_id: jo.id.clone(),
+                    media_type: MediaType::Movie,
+                    tmdb_id: 1,
+                    keep: true,
+                }],
+                20,
+            )
+            .await
+            .unwrap();
+        let back = r#"name="back" value="/ui/title/m/1""#;
+        let posts_for = |form: &str, user: &UserRecord| {
+            form.contains(&format!(r#"name="user_id" value="{}""#, user.id))
+                && form.contains(back)
+                && form.contains(r#"name="media_type" value="m""#)
+                && form.contains(r#"name="tmdb_id" value="1""#)
+        };
+
+        // Sam has the controls of his own entry only.
+        let (_, body) = r.page("/ui/title/m/1").await;
+        let mine = forms(why_item(&body, "You:"));
+        assert_eq!(mine.len(), 2, "{body}");
+        assert!(
+            mine[0].contains(r#"action="/ui/list/keep""#)
+                && mine[0].contains(">Keep forever</button>")
+        );
+        assert!(mine[0].contains(r#"name="keep" value="1""#), "{}", mine[0]);
+        assert!(
+            mine[1].contains(r#"action="/ui/list/remove""#) && mine[1].contains(">Remove</button>")
+        );
+        assert!(mine.iter().all(|f| posts_for(f, &r.sam)), "{mine:?}");
+        assert!(forms(why_item(&body, "Jo:")).is_empty(), "{body}");
+        assert!(!body.contains(&jo.id), "{body}");
+        assert!(!body.contains(&kim.id), "{body}");
+
+        // Alex, an admin, has the controls of every entry and can add the title for Kim.
+        let resp = r.get_as(&alex_token, "/ui/title/m/1").await;
+        let body = body_text(resp).await;
+        let sams = forms(why_item(&body, "Sam:"));
+        assert_eq!(sams.len(), 2, "{body}");
+        assert!(sams.iter().all(|f| posts_for(f, &r.sam)), "{sams:?}");
+        let jos = forms(why_item(&body, "Jo:"));
+        assert_eq!(jos.len(), 2, "{body}");
+        assert!(
+            jos[0].contains(">Stop keeping</button>")
+                && jos[0].contains(r#"name="keep" value="0""#)
+        );
+        assert!(jos.iter().all(|f| posts_for(f, &jo)), "{jos:?}");
+        let add_for = forms(&body)
+            .into_iter()
+            .find(|f| f.contains("<select"))
+            .expect("the form that adds the title to another list");
+        assert!(add_for.contains(r#"action="/ui/list/add""#), "{add_for}");
+        assert!(add_for.contains(back), "{add_for}");
+        assert!(add_for.contains(&format!(r#"<option value="{}">Kim</option>"#, kim.id)));
+        for listing in [&r.sam, &jo, &alex] {
+            assert!(
+                !add_for.contains(&format!(r#"value="{}""#, listing.id)),
+                "{add_for}"
+            );
+        }
+        // Alex does not list it, so he can add it to his own list.
+        assert!(body.contains(">Add to my list</button>"), "{body}");
+
+        // The form Alex is shown removes Jo's entry.
+        let resp =
+            r.ui.handle(signed(
+                post(
+                    "/ui/list/remove",
+                    &format!(
+                        "media_type=m&tmdb_id=1&user_id={}&back=/ui/title/m/1",
+                        jo.id
+                    ),
+                ),
+                &alex_token,
+            ))
+            .await;
+        assert_eq!(location(&resp), "/ui/title/m/1");
+        assert!(store
+            .all_list_entries()
+            .await
+            .iter()
+            .all(|e| e.user_id != jo.id));
+    }
+
+    #[tokio::test]
+    async fn a_title_not_in_the_library_links_to_its_check_and_check_1_shows_the_answer() {
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![remux_2160()],
+            ..Default::default()
+        });
+        let r = rig(scraper.clone()).await;
+        known(&r.store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
+        let (status, body) = r.page("/ui/title/m/1").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains(r#"data-availability="/ui/title/m/1/availability""#),
+            "{body}"
+        );
+        assert!(body.contains(r#"href="/ui/title/m/1?check=1""#), "{body}");
+        assert!(body.contains(">Add to my list</button>"), "{body}");
+        assert!(body.contains("Not in the library"), "{body}");
+        assert!(!body.contains("What the library holds"), "{body}");
+        assert_eq!(scraper.call_count(), 0, "the page itself checks nothing");
+        reads_as_a_page_should(&body);
+
+        let (status, body) = r.page("/ui/title/m/1?check=1").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains(r#"<p class="availability">Available now, up to 4K Remux</p>"#),
+            "{body}"
+        );
+        assert!(!body.contains("data-availability"), "{body}");
+        assert_eq!(scraper.call_count(), 1);
+        reads_as_a_page_should(&body);
+    }
+
+    // ── the fragment route ────────────────────────────────────────────────────
+
+    /// A scraper whose every scrape fails.
+    struct FailingScraper;
+
+    #[async_trait]
+    impl Scraper for FailingScraper {
+        async fn find(
+            &self,
+            _imdb_id: &str,
+            _kind: MediaKind,
+            _season: Option<u32>,
+            _episode: Option<u32>,
+        ) -> Result<Vec<RawCandidate>, AppError> {
+            Err(AppError::Upstream("the addon is down".into()))
+        }
+    }
+
+    /// A title to check, the IMDB id its record holds, and the scraper the check meets.
+    struct Case {
+        scraper: Arc<dyn Scraper>,
+        title: (MediaType, u64),
+        imdb: Option<&'static str>,
+    }
+
+    fn scraping(candidates: Vec<RawCandidate>) -> Arc<dyn Scraper> {
+        Arc::new(MockScraper {
+            candidates,
+            ..Default::default()
+        })
+    }
+
+    fn two_candidates_best_2160_remux() -> Case {
+        Case {
+            scraper: scraping(vec![
+                candidate("a1080", "Alpha.2010.1080p.WEB-DL.x265", "1080p"),
+                remux_2160(),
+            ]),
+            title: (MediaType::Movie, 1),
+            imdb: Some("tt0000001"),
+        }
+    }
+
+    fn show_with_one_candidate_1080_web() -> Case {
+        Case {
+            scraper: scraping(vec![candidate(
+                "b1080",
+                "Bravo.S01E01.1080p.WEB-DL.x265",
+                "1080p",
+            )]),
+            title: (MediaType::Show, 2),
+            imdb: Some("tt0000002"),
+        }
+    }
+
+    fn no_candidates() -> Case {
+        Case {
+            scraper: scraping(Vec::new()),
+            title: (MediaType::Movie, 1),
+            imdb: Some("tt0000001"),
+        }
+    }
+
+    /// Movie 3: its record has no IMDB id, and TMDB has none either.
+    fn title_without_an_imdb_id() -> Case {
+        Case {
+            scraper: scraping(vec![remux_2160()]),
+            title: (MediaType::Movie, 3),
+            imdb: None,
+        }
+    }
+
+    fn scraper_that_fails() -> Case {
+        Case {
+            scraper: Arc::new(FailingScraper),
+            title: (MediaType::Movie, 1),
+            imdb: Some("tt0000001"),
+        }
+    }
+
+    /// The sentence the fragment route answers for `case`. The answer must be one element holding
+    /// one sentence of plain text.
+    async fn text_for(case: Case) -> String {
+        let r = rig(case.scraper).await;
+        known(
+            &r.store,
+            case.title.0.clone(),
+            case.title.1,
+            "Title",
+            case.imdb,
+        )
+        .await;
+        let path = format!("{}/availability", title_path(&case.title));
+        let resp = r.get_as(&r.token, &path).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        assert_eq!(resp.headers()["content-type"], "text/html; charset=utf-8");
+        let body = body_text(resp).await;
+        let text = body
+            .strip_prefix(r#"<p class="availability">"#)
+            .and_then(|rest| rest.strip_suffix("</p>"))
+            .unwrap_or_else(|| panic!("not one element: {body}"));
+        assert!(!text.contains(['<', '>', '&', '"']), "{body}");
+        text.to_string()
+    }
+
+    #[tokio::test]
+    async fn the_availability_fragment_texts() {
+        assert_eq!(
+            text_for(two_candidates_best_2160_remux()).await,
+            "Available now, up to 4K Remux"
+        );
+        assert_eq!(
+            text_for(show_with_one_candidate_1080_web()).await,
+            "First episode: Available now, up to 1080p WEB"
+        );
+        assert_eq!(text_for(no_candidates()).await, "Nothing available yet");
+        assert_eq!(
+            text_for(title_without_an_imdb_id()).await,
+            "This title cannot be fetched because it has no IMDB id"
+        );
+        assert_eq!(
+            text_for(scraper_that_fails()).await,
+            "Could not check just now"
+        );
+    }
+
+    // Notes, "Tests the brief does not list"
+    #[tokio::test]
+    async fn the_fragment_route_for_a_title_in_the_library_answers_404_and_makes_no_scrape() {
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![remux_2160()],
+            ..Default::default()
+        });
+        let r = rig(scraper.clone()).await;
+        known(&r.store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
+        hold(&r.store, MediaType::Movie, 1).await;
+        let resp = r.get_as(&r.token, "/ui/title/m/1/availability").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(resp.headers().contains_key("content-security-policy"));
+        let body = body_text(resp).await;
+        assert!(!body.contains("Available now"), "{body}");
+        assert_eq!(scraper.call_count(), 0);
+        // A title the library does not hold is checked.
+        known(&r.store, MediaType::Show, 2, "Bravo", Some("tt0000002")).await;
+        let resp = r.get_as(&r.token, "/ui/title/s/2/availability").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(scraper.asked(), vec!["tt0000002"]);
+    }
+
+    // Notes, "Tests the brief does not list"
+    #[tokio::test]
+    async fn the_fragment_route_with_no_session_answers_as_other_ui_gets_do() {
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![remux_2160()],
+            ..Default::default()
+        });
+        let r = rig(scraper.clone()).await;
+        known(&r.store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
+        for (path, next) in [
+            (
+                "/ui/title/m/1/availability",
+                "/ui/signin?next=%2Fui%2Ftitle%2Fm%2F1%2Favailability",
+            ),
+            (
+                "/ui/title/m/1?check=1",
+                "/ui/signin?next=%2Fui%2Ftitle%2Fm%2F1%3Fcheck%3D1",
+            ),
+        ] {
+            let resp = r.ui.handle(get(path)).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(location(&resp), next);
+            assert!(resp.headers().contains_key("content-security-policy"));
+        }
+        assert_eq!(scraper.call_count(), 0);
+    }
+
+    // Notes ruling 3
+    #[test]
+    fn the_script_loads_what_is_available_and_puts_it_in_as_text() {
+        let js = crate::ui::APP_JS;
+        assert!(js.contains("[data-availability]"), "{js}");
+        assert!(js.contains("textContent"), "{js}");
+        for markup in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "DOMParser",
+            "createContextualFragment",
+            "document.write",
+        ] {
+            assert!(!js.contains(markup), "{markup}");
+        }
+    }
+
+    // Notes ruling 10
+    #[tokio::test]
+    async fn a_title_an_overview_and_a_name_like_markup_are_escaped() {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        let rec = TitleRecord {
+            title: "<script>alert(1)</script>".into(),
+            year: Some("<b>2010</b>".into()),
+            status: None,
+            overview: "<img src=x onerror=alert(2)>".into(),
+            poster_path: Some("/../x.jpg".into()),
+            imdb_id: Some("tt0000001".into()),
+            episode_count: None,
+            fetched_at: crate::now_unix_secs(),
+        };
+        r.store.put_title(MediaType::Movie, 1, rec).await.unwrap();
+        let jo = person(&r.store, "<i>Jo</i>", Role::User).await;
+        listed(&r.store, &jo, (MediaType::Movie, 1), EntryOrigin::Ui, 10).await;
+        let (status, body) = r.page("/ui/title/m/1").await;
+        assert_eq!(status, StatusCode::OK);
+        for raw in [
+            "<script>alert",
+            "<b>2010",
+            "<img src=x",
+            "<i>Jo",
+            "../x.jpg",
+        ] {
+            assert!(!body.contains(raw), "{raw} in {body}");
+        }
+        assert!(
+            body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+            "{body}"
+        );
+        assert!(
+            body.contains("&lt;i&gt;Jo&lt;/i&gt;: on their list since"),
+            "{body}"
+        );
+    }
+}

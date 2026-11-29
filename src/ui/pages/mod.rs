@@ -3,6 +3,7 @@
 pub(crate) mod library;
 pub(crate) mod setup;
 pub(crate) mod signin;
+pub(crate) mod title;
 pub(crate) mod users;
 pub(crate) mod watchlist;
 
@@ -37,6 +38,9 @@ where
     }
     if watchlist::is_list_path(&path) && req.method() == Method::POST {
         return watchlist::change(ctx, req).await;
+    }
+    if title::is_title_path(&path) && req.method() == Method::GET {
+        return title::handle(ctx, req).await;
     }
     match (req.method(), path.as_str()) {
         (&Method::GET, "/ui" | "/ui/") => redirect("/ui/library"),

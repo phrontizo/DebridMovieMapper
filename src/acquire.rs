@@ -1,4 +1,5 @@
 use crate::config::QualityPrefs;
+use crate::error::AppError;
 use crate::probe::{self, ProbeError, Track, Verify};
 use crate::provider::{DebridProvider, FileLocator};
 use crate::rd_client::TorrentInfo;
@@ -238,6 +239,13 @@ fn release_summary(r: &ReleaseInfo) -> String {
     )
 }
 
+/// What one scrape for a request found: how many candidates it returned, and those left after the
+/// title's blacklist and the filters, best first.
+struct Scraped {
+    found: usize,
+    ranked: Vec<ReleaseInfo>,
+}
+
 pub struct AcquisitionEngine {
     provider: Arc<dyn DebridProvider>,
     scraper: Arc<dyn Scraper>,
@@ -473,42 +481,25 @@ impl AcquisitionEngine {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Optimistically acquire `req`: scrape, rank, add the best non-blacklisted candidate, record
-    /// it `Pending`, and return without validating or probing it (beyond a best-effort
-    /// `select_files` for an already-cached add); that is `observe`'s job once the torrent's files
-    /// resolve. A slow-to-seed release is therefore no longer judged or deleted prematurely.
-    /// `provenance` is recorded and preserved across `observe`'s re-acquire (sticky). While
-    /// fetching is off ([`Self::set_fetching_enabled`]) it does none of this and answers
-    /// `TemporarilyUnavailable`.
-    pub async fn acquire(&self, req: AcquireRequest, provenance: Provenance) -> AcquireOutcome {
-        if !self.fetching_enabled() {
-            debug!(
-                "acquire: tmdb {} — fetching is off until first-start setup is finished",
-                req.tmdb_id
-            );
-            return AcquireOutcome::TemporarilyUnavailable;
-        }
-        // A show is acquired one episode at a time. A request naming none (an account-mirror season
-        // pack's record) would scrape S1E1 — the scraper's default — whatever season it held, and
-        // every candidate added could only end in EpisodeMissing → blacklist → delete → next.
-        if requests_no_episode(&req) {
-            warn!(
-                "acquire: tmdb {} — show request names no episode; not scraping",
-                req.tmdb_id
-            );
-            return AcquireOutcome::NoAcceptableRelease;
-        }
-        let candidates = match self
+    /// The scrape, filter and rank that `acquire` starts with, on its own: the candidates
+    /// [`Self::acquire`] would try for `req`, best first, without those on the title's blacklist or
+    /// those the filters refuse. `acquire` runs these same steps. It adds and records nothing, so
+    /// it runs whether or not fetching is on ([`Self::set_fetching_enabled`]). A failed scrape is
+    /// the error.
+    pub async fn rank_candidates(
+        &self,
+        req: &AcquireRequest,
+    ) -> Result<Vec<ReleaseInfo>, AppError> {
+        Ok(self.scrape_and_rank(req).await?.ranked)
+    }
+
+    /// [`Self::rank_candidates`], with how many candidates the scrape returned, which `acquire`'s
+    /// log lines report.
+    async fn scrape_and_rank(&self, req: &AcquireRequest) -> Result<Scraped, AppError> {
+        let candidates = self
             .scraper
             .find(&req.imdb_id, req.kind, req.season, req.episode)
-            .await
-        {
-            Ok(c) => c,
-            Err(e) => {
-                warn!("scrape failed for {}: {}", req.imdb_id, e);
-                return AcquireOutcome::TemporarilyUnavailable;
-            }
-        };
+            .await?;
         debug!(
             "acquire: tmdb {} ({}) — scraped {} candidates",
             req.tmdb_id,
@@ -551,6 +542,44 @@ impl AcquisitionEngine {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
+        Ok(Scraped {
+            found: candidates.len(),
+            ranked,
+        })
+    }
+
+    /// Optimistically acquire `req`: scrape and rank ([`Self::rank_candidates`]), add the best
+    /// non-blacklisted candidate, record it `Pending`, and return without validating or probing it
+    /// (beyond a best-effort `select_files` for an already-cached add); that is `observe`'s job
+    /// once the torrent's files resolve. A slow-to-seed release is therefore no longer judged or
+    /// deleted prematurely. `provenance` is recorded and preserved across `observe`'s re-acquire
+    /// (sticky). While fetching is off ([`Self::set_fetching_enabled`]) it does none of this and
+    /// answers `TemporarilyUnavailable`.
+    pub async fn acquire(&self, req: AcquireRequest, provenance: Provenance) -> AcquireOutcome {
+        if !self.fetching_enabled() {
+            debug!(
+                "acquire: tmdb {} — fetching is off until first-start setup is finished",
+                req.tmdb_id
+            );
+            return AcquireOutcome::TemporarilyUnavailable;
+        }
+        // A show is acquired one episode at a time. A request naming none (an account-mirror season
+        // pack's record) would scrape S1E1 — the scraper's default — whatever season it held, and
+        // every candidate added could only end in EpisodeMissing → blacklist → delete → next.
+        if requests_no_episode(&req) {
+            warn!(
+                "acquire: tmdb {} — show request names no episode; not scraping",
+                req.tmdb_id
+            );
+            return AcquireOutcome::NoAcceptableRelease;
+        }
+        let Scraped { found, ranked } = match self.scrape_and_rank(&req).await {
+            Ok(scraped) => scraped,
+            Err(e) => {
+                warn!("scrape failed for {}: {}", req.imdb_id, e);
+                return AcquireOutcome::TemporarilyUnavailable;
+            }
+        };
 
         // Live provider listing (lazily fetched once: at the first candidate owned for this title,
         // or before the first add). Outer Option = "fetched?", inner = "fetch succeeded?". Used to
@@ -613,8 +642,7 @@ impl AcquisitionEngine {
         if ranked.is_empty() {
             debug!(
                 "acquire: tmdb {} — no acceptable release ({} scraped, none passed filters)",
-                req.tmdb_id,
-                candidates.len()
+                req.tmdb_id, found
             );
             return AcquireOutcome::NoAcceptableRelease;
         }
@@ -888,8 +916,7 @@ impl AcquisitionEngine {
         }
         debug!(
             "acquire: tmdb {} — no acceptable release ({} scraped, none could be added)",
-            req.tmdb_id,
-            candidates.len()
+            req.tmdb_id, found
         );
         AcquireOutcome::NoAcceptableRelease
     }
@@ -2371,6 +2398,108 @@ mod tests {
                 file_name: Some("Movie.2023.1080p.WEB.mkv".into()),
             },
         ]
+    }
+
+    /// An engine over `scraper` and `store` whose ceiling is `MAX_RESOLUTION=2160`, and the list of
+    /// hashes its provider was asked to add.
+    fn engine_to_2160(
+        scraper: Arc<dyn Scraper>,
+        store: Store,
+    ) -> (AcquisitionEngine, Arc<std::sync::Mutex<Vec<String>>>) {
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            added: added.clone(),
+            ..Default::default()
+        });
+        let prefs = QualityPrefs {
+            max_resolution: crate::config::MaxResolution::P2160,
+            ..prefs()
+        };
+        let eng = AcquisitionEngine::new(
+            provider,
+            scraper,
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            store,
+            prefs,
+            5,
+            Duration::from_secs(1800),
+            Duration::from_secs(600),
+        );
+        (eng, added)
+    }
+
+    /// A cached x265 candidate of `resolution`, such as `2160p`.
+    fn cand_at(hash: &str, resolution: &str) -> RawCandidate {
+        RawCandidate {
+            name: format!("Torrentio\n{resolution}"),
+            description: format!("Movie.2023.{resolution}.x265\nRD+"),
+            info_hash: hash.into(),
+            file_idx: Some(0),
+            file_name: Some(format!("Movie.2023.{resolution}.x265.mkv")),
+        }
+    }
+
+    // Brief, Step 1
+    #[tokio::test]
+    async fn rank_candidates_returns_what_acquire_would_try_in_order() {
+        // Two candidates, 1080p and 2160p, MAX_RESOLUTION 2160: the 2160p one is first.
+        let st = store();
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![cand_at("hash1080", "1080p"), cand_at("hash2160", "2160p")],
+            ..Default::default()
+        });
+        let (engine, added) = engine_to_2160(scraper.clone(), st.clone());
+        let req = req();
+        let hashes = |ranked: Vec<ReleaseInfo>| -> Vec<String> {
+            ranked.into_iter().map(|r| r.info_hash).collect()
+        };
+        let ranked = engine.rank_candidates(&req).await.unwrap();
+        assert_eq!(
+            ranked
+                .iter()
+                .map(|r| r.info_hash.as_str())
+                .collect::<Vec<_>>(),
+            vec!["hash2160", "hash1080"]
+        );
+        // One scrape, and nothing added or recorded.
+        assert_eq!(scraper.asked(), vec!["tt1".to_string()]);
+        assert!(added.lock().unwrap().is_empty());
+        assert!(st.all_owned().await.is_empty());
+        assert!(st.all_staging_intents().await.is_empty());
+        // A scrape adds nothing, so fetching being off does not stop it.
+        engine.set_fetching_enabled(false);
+        assert_eq!(
+            hashes(engine.rank_candidates(&req).await.unwrap()),
+            hashes(ranked)
+        );
+        assert_eq!(scraper.call_count(), 2);
+    }
+
+    // Notes, "Tests the brief does not list"
+    #[tokio::test]
+    async fn rank_candidates_leaves_out_a_candidate_on_the_titles_blacklist() {
+        let st = store();
+        st.blacklist_add(MediaKind::Movie, 27205, "H1".into(), "WrongTitle", 100)
+            .await
+            .unwrap();
+        // An entry for another title leaves the candidate in.
+        st.blacklist_add(MediaKind::Movie, 999, "h2".into(), "WrongTitle", 100)
+            .await
+            .unwrap();
+        let scraper = Arc::new(MockScraper {
+            candidates: two_ranked_candidates(),
+            ..Default::default()
+        });
+        let (engine, _) = engine_to_2160(scraper, st);
+        let ranked = engine.rank_candidates(&req()).await.unwrap();
+        assert_eq!(
+            ranked
+                .iter()
+                .map(|r| r.info_hash.as_str())
+                .collect::<Vec<_>>(),
+            vec!["h2"]
+        );
     }
 
     #[tokio::test]

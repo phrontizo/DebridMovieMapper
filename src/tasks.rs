@@ -2036,8 +2036,9 @@ fn choose_imdb(hint: Option<String>, tmdb_external: Option<String>) -> Option<St
 /// `imdb_hint` over TMDB's `external_ids`) and (title, year, original + spoken languages) from
 /// TMDB. Returns `Ok(None)` when no IMDB id exists anywhere — the title can't be scraped
 /// (Torrentio is IMDB-keyed) and is skipped quietly. Any TMDB failure → `Err` (the caller logs and
-/// skips). Tested offline against a loopback TMDB (`monitor_episodes_tests`).
-async fn build_acquire_request(
+/// skips). Tested offline against a loopback TMDB (`monitor_episodes_tests`). A title's page builds
+/// the request it checks what is available for with it too (`ui::pages::title::availability`).
+pub(crate) async fn build_acquire_request(
     tmdb: &TmdbClient,
     tmdb_id: u64,
     kind: MediaKind,

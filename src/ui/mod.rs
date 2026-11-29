@@ -46,6 +46,8 @@ pub struct UiService {
     setup_draft: Arc<tokio::sync::Mutex<()>>,
     /// The posters fetched from TMDB, kept in memory.
     posters: Arc<pages::library::PosterCache>,
+    /// The answers of the checks of what is available for a title, and the one check that may run.
+    checks: Arc<pages::title::AvailabilityChecks>,
 }
 
 /// A signed-in request, handed to every page.
@@ -56,6 +58,8 @@ pub struct Ctx {
     pub now: u64,
     /// The posters already fetched.
     pub(crate) posters: Arc<pages::library::PosterCache>,
+    /// The checks of what is available for a title.
+    pub(crate) checks: Arc<pages::title::AvailabilityChecks>,
 }
 
 impl UiService {
@@ -67,6 +71,9 @@ impl UiService {
             setup_draft: Arc::new(tokio::sync::Mutex::new(())),
             posters: Arc::new(pages::library::PosterCache::new(
                 pages::library::POSTER_CACHE_BYTES,
+            )),
+            checks: Arc::new(pages::title::AvailabilityChecks::new(
+                pages::title::CHECK_WAIT,
             )),
         }
     }
@@ -191,6 +198,7 @@ impl UiService {
                 user,
                 now,
                 posters: self.posters.clone(),
+                checks: self.checks.clone(),
             },
             req,
         )
@@ -927,6 +935,9 @@ mod tests {
             with_header(post("/ui/signin", ""), "origin", "https://evil.example"),
             with_session(get("/ui"), &token),
             with_session(get("/ui/nope"), &token),
+            with_session(get("/ui/title/m/1"), &token),
+            with_session(get("/ui/title/m/1/availability"), &token),
+            get("/ui/title/m/1/availability"),
             get("/ui/static/app.css"),
             get("/ui/static/app.js"),
         ];
@@ -936,8 +947,16 @@ mod tests {
             let h = resp.headers();
             assert_eq!(
                 h["content-security-policy"],
-                "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; \
-                 form-action 'self'; frame-ancestors 'none'",
+                "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; \
+                 img-src 'self'; form-action 'self'; frame-ancestors 'none'",
+                "{what}"
+            );
+            // Notes, "Tests the brief does not list": app.js fetches a title's availability.
+            assert!(
+                h["content-security-policy"]
+                    .to_str()
+                    .unwrap()
+                    .contains("connect-src 'self'"),
                 "{what}"
             );
             assert_eq!(h["x-frame-options"], "DENY", "{what}");

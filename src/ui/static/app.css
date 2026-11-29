@@ -644,3 +644,118 @@ form.row input[type="password"] {
 .left .name {
   font-weight: 600;
 }
+
+/* A card's name links to the title's page. */
+.titles .name a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.titles .name a:hover {
+  text-decoration: underline;
+}
+
+/* A title's page: the poster beside what is known of the title, then the boxes. */
+.title-page {
+  display: grid;
+  grid-template-columns: minmax(8rem, 14rem) 1fr;
+  gap: 1.25rem;
+  align-items: start;
+}
+
+@media (max-width: 36rem) {
+  .title-page {
+    grid-template-columns: 1fr;
+  }
+}
+
+.title-page .poster {
+  position: relative;
+  aspect-ratio: 2 / 3;
+  overflow: hidden;
+  border-radius: 8px;
+  background: var(--poster-bg);
+}
+
+.title-page .poster img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.title-page .poster .fallback {
+  display: none;
+  position: absolute;
+  inset: 0;
+  align-items: flex-end;
+  padding: 0.75rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.title-page .poster.noposter .fallback {
+  display: flex;
+}
+
+.title-page .poster.noposter img {
+  display: none;
+}
+
+.title-page h1 {
+  margin: 0 0 0.25rem;
+  overflow-wrap: anywhere;
+}
+
+.title-page .year,
+.title-page .kind {
+  color: var(--text-dim);
+  font-weight: 400;
+}
+
+.title-page .kind,
+.title-page .status {
+  margin: 0;
+}
+
+.title-page .overview {
+  max-width: 44rem;
+}
+
+.box {
+  margin-top: 1.5rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.box h2 {
+  margin: 0 0 0.4rem;
+  color: var(--text-dim);
+  font-size: 0.95rem;
+}
+
+.box ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.box li {
+  padding: 0.3rem 0;
+  font-size: 0.9rem;
+}
+
+.box li button,
+.box .add-for button {
+  padding: 0.1rem 0.5rem;
+  font-size: 0.75rem;
+}
+
+.box .add-for {
+  margin-top: 0.5rem;
+}
+
+.availability {
+  margin: 0;
+}
