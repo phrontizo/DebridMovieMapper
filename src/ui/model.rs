@@ -179,6 +179,14 @@ pub(crate) fn is_poster_file(file: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// The poster file name a stored TMDB poster path (such as `/abc.jpg`) names, when it is one the
+/// poster route serves.
+pub(crate) fn poster_file(path: Option<&str>) -> Option<String> {
+    path.map(|p| p.trim_start_matches('/'))
+        .filter(|p| is_poster_file(p))
+        .map(str::to_string)
+}
+
 /// One title in the library or on a list.
 struct TitleEntry {
     key: (MediaType, u64),
@@ -275,10 +283,7 @@ pub(crate) async fn load_library(app: &AppState) -> Result<Library, AppError> {
         };
         let poster = records
             .get(&key)
-            .and_then(|r| r.poster_path.as_deref())
-            .map(|p| p.trim_start_matches('/'))
-            .filter(|p| is_poster_file(p))
-            .map(str::to_string);
+            .and_then(|r| poster_file(r.poster_path.as_deref()));
         let who = listed.get(&key).map(Vec::as_slice).unwrap_or_default();
         let missed = missed_titles.contains(&key);
         let facts = TitleFacts {

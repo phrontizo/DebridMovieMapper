@@ -1,6 +1,7 @@
 //! The UI pages. Each answers with a whole response.
 
 pub(crate) mod library;
+pub(crate) mod search;
 pub(crate) mod setup;
 pub(crate) mod signin;
 pub(crate) mod title;
@@ -38,6 +39,9 @@ where
     }
     if watchlist::is_list_path(&path) && req.method() == Method::POST {
         return watchlist::change(ctx, req).await;
+    }
+    if search::is_search_path(&path) && req.method() == Method::GET {
+        return search::handle(ctx, req).await;
     }
     if title::is_title_path(&path) && req.method() == Method::GET {
         return title::handle(ctx, req).await;

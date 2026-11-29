@@ -8,7 +8,7 @@
 //! service's own files and refuses framing.
 
 pub(crate) mod html;
-pub mod http;
+pub(crate) mod http;
 pub(crate) mod model;
 pub(crate) mod pages;
 
@@ -51,7 +51,7 @@ pub struct UiService {
 }
 
 /// A signed-in request, handed to every page.
-pub struct Ctx {
+pub(crate) struct Ctx {
     pub app: AppState,
     pub user: UserRecord,
     /// The request's time, in seconds since the Unix epoch.

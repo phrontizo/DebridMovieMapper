@@ -1,0 +1,542 @@
+//! The search page: a form, and TMDB's results for movies and shows through the shared title list.
+//!
+//! The page changes no list. Each card's add button posts to the list route and comes back here.
+//! A result with no stored title record gets one written from the result, with `fetched_at` 0, so
+//! its page and poster work and the first use of the title fetches it afresh. A record that exists
+//! is never written over.
+
+use super::message;
+use crate::store::Store;
+use crate::titles::TitleRecord;
+use crate::tmdb_client::{SearchOutcome, TmdbSearchResult};
+use crate::ui::html::{layout, title_list, view_switch, Nav};
+use crate::ui::http::{page, Form};
+use crate::ui::model::{load_library, poster_file, reason_text, Card, CardStatus, Library};
+use crate::ui::Ctx;
+use crate::users::UserRecord;
+use crate::vfs::MediaType;
+use dav_server::body::Body;
+use hyper::{Request, Response, StatusCode};
+use maud::{html, Markup};
+use tracing::warn;
+
+/// The most characters of a query that are used.
+const MAX_QUERY_CHARS: usize = 100;
+
+/// The most results shown.
+const MAX_RESULTS: usize = 20;
+
+const UNAVAILABLE: &str = "Search is unavailable just now.";
+
+pub(crate) fn is_search_path(path: &str) -> bool {
+    path == "/ui/search"
+}
+
+/// The query a request carries: trimmed, and cut to [`MAX_QUERY_CHARS`] characters.
+fn query_of(raw: Option<&str>) -> String {
+    let query: String = raw
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(MAX_QUERY_CHARS)
+        .collect();
+    query.trim_end().to_string()
+}
+
+/// The year in a TMDB date such as `2011-05-01`.
+fn year_of(date: Option<&str>) -> Option<String> {
+    let year = date?.get(..4)?;
+    year.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| year.to_string())
+}
+
+/// A result and the type it was searched as, most popular first once merged.
+struct Hit {
+    key: (MediaType, u64),
+    result: TmdbSearchResult,
+}
+
+fn merged(movies: Vec<TmdbSearchResult>, shows: Vec<TmdbSearchResult>) -> Vec<Hit> {
+    let mut hits: Vec<Hit> = movies
+        .into_iter()
+        .map(|r| (MediaType::Movie, r))
+        .chain(shows.into_iter().map(|r| (MediaType::Show, r)))
+        .filter(|(_, r)| !r.title.trim().is_empty())
+        .map(|(media_type, result)| Hit {
+            key: (media_type, result.id),
+            result,
+        })
+        .collect();
+    hits.sort_by(|a, b| b.result.popularity.total_cmp(&a.result.popularity));
+    hits.truncate(MAX_RESULTS);
+    hits
+}
+
+/// Write a record for each hit that has none, and say whether any was written. A record that
+/// exists is left as it is. A failed write is logged, and the page still shows the result.
+async fn store_stubs(store: &Store, hits: &[Hit]) -> bool {
+    let mut wrote = false;
+    for hit in hits {
+        let (media_type, id) = hit.key.clone();
+        if store.get_title(media_type.clone(), id).await.is_some() {
+            continue;
+        }
+        let r = &hit.result;
+        let stub = TitleRecord {
+            title: r.title.trim().to_string(),
+            year: year_of(r.release_date.as_deref()),
+            status: None,
+            overview: r.overview.clone().unwrap_or_default(),
+            poster_path: r.poster_path.clone(),
+            imdb_id: None,
+            episode_count: None,
+            fetched_at: 0,
+        };
+        match store.put_title(media_type, id, stub).await {
+            Ok(()) => wrote = true,
+            Err(e) => warn!("A search result's title record could not be stored: {e}"),
+        }
+    }
+    wrote
+}
+
+/// The card for a hit: the library's when it knows the title, and otherwise one that says the
+/// library does not hold it.
+fn card_for(hit: &Hit, library: &Library, viewer: &UserRecord) -> Card {
+    if let Some(card) = library.card(hit.key.clone(), viewer) {
+        return card;
+    }
+    let status = CardStatus::NotInLibrary;
+    Card {
+        title_ref: Some(hit.key.clone()),
+        title: hit.result.title.trim().to_string(),
+        year: year_of(hit.result.release_date.as_deref()),
+        poster: poster_file(hit.result.poster_path.as_deref()),
+        reason: reason_text(&status, &[], false),
+        status,
+        lister_names: Vec::new(),
+        detail: None,
+        on_my_list: false,
+        kept_by_me: false,
+        notes: Vec::new(),
+    }
+}
+
+fn form(query: &str) -> Markup {
+    html! {
+        form method="get" action="/ui/search" role="search" {
+            label for="q" { "Search for a movie or show" }
+            input #q type="search" name="q" value=(query) maxlength="100" autofocus;
+            button type="submit" { "Search" }
+        }
+    }
+}
+
+fn search_page(ctx: &Ctx, query: &str, results: Markup) -> Response<Body> {
+    page(
+        StatusCode::OK,
+        layout(
+            "Search",
+            Some(&ctx.user),
+            Nav::Search,
+            html! {
+                h1 { "Search" }
+                (form(query))
+                (results)
+            },
+        ),
+    )
+}
+
+fn library_unreadable(ctx: &Ctx, e: &crate::error::AppError) -> Response<Body> {
+    warn!("The search page could not read the library: {e}");
+    message(
+        StatusCode::SERVICE_UNAVAILABLE,
+        Some(&ctx.user),
+        "Library unavailable",
+        html! { "The library could not be read. Try again. " a href="/ui/library" { "Back to the library." } },
+    )
+}
+
+/// Answer `GET /ui/search`.
+pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
+    let raw = req
+        .uri()
+        .query()
+        .and_then(|q| Form::parse(q.as_bytes()).ok())
+        .and_then(|form| form.get("q").map(str::to_string));
+    let query = query_of(raw.as_deref());
+    let mut library = match load_library(&ctx.app).await {
+        Ok(library) => library,
+        Err(e) => return library_unreadable(&ctx, &e),
+    };
+    if query.is_empty() {
+        return search_page(&ctx, &query, html! {});
+    }
+    let tmdb = &ctx.app.tmdb_client;
+    let (movies, shows) = tokio::join!(
+        tmdb.search_movie(&query, None),
+        tmdb.search_tv(&query, None)
+    );
+    let (SearchOutcome::Results(movies), SearchOutcome::Results(shows)) = (movies, shows) else {
+        return search_page(&ctx, &query, html! { p.problem { (UNAVAILABLE) } });
+    };
+    let hits = merged(movies, shows);
+    if store_stubs(&ctx.app.store, &hits).await {
+        // The library names a title it knows from the records, so read it again.
+        library = match load_library(&ctx.app).await {
+            Ok(library) => library,
+            Err(e) => return library_unreadable(&ctx, &e),
+        };
+    }
+    if hits.is_empty() {
+        return search_page(&ctx, &query, html! { p.dim { "Nothing found." } });
+    }
+    let cards: Vec<Card> = hits
+        .iter()
+        .map(|hit| card_for(hit, &library, &ctx.user))
+        .collect();
+    let encoded: String = form_urlencoded::byte_serialize(query.as_bytes()).collect();
+    let back = format!("/ui/search?q={encoded}");
+    search_page(
+        &ctx,
+        &query,
+        html! {
+            div.toolbar { (view_switch()) }
+            (title_list(&cards, &back))
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::auth::new_token;
+    use crate::store::Store;
+    use crate::test_loopback::{serve_fn, Loopback, Reply};
+    use crate::tmdb_client::TmdbClient;
+    use crate::ui::model::test_support::person;
+    use crate::ui::model::test_support::{hold, list, title};
+    use crate::ui::test_support::*;
+    use crate::ui::{UiService, SESSION_COOKIE};
+    use crate::users::SessionRecord;
+    use crate::vfs::MediaType;
+    use hyper::StatusCode;
+    use std::sync::Arc;
+
+    struct Fixture {
+        ui: UiService,
+        store: Store,
+        token: String,
+        tmdb: Loopback,
+    }
+
+    /// A fake TMDB that answers a movie search with `movies` and a show search with `shows`, each
+    /// a JSON body; `None` is an answer of 404, which the client reports as unavailable.
+    async fn fake_tmdb(movies: Option<&'static str>, shows: Option<&'static str>) -> Loopback {
+        serve_fn(move |req| {
+            let target = req.split(' ').nth(1).unwrap_or_default();
+            let body = if target.starts_with("/search/movie") {
+                movies
+            } else if target.starts_with("/search/tv") {
+                shows
+            } else {
+                None
+            };
+            match body {
+                Some(body) => Reply::json(200, body),
+                None => Reply::json(404, "{}"),
+            }
+        })
+        .await
+    }
+
+    /// A UI after setup with Sam signed in and TMDB at `tmdb`.
+    async fn fixture(tmdb: Loopback) -> Fixture {
+        let f = before_setup(None).await;
+        crate::tasks::test_support::finish_setup(&f.store).await;
+        let mut app = f.app.clone();
+        app.tmdb_client =
+            Arc::new(TmdbClient::with_base_url("k".into(), tmdb.base.clone()).unwrap());
+        let sam = person(&f.store, "Sam").await;
+        let token = new_token();
+        let rec = SessionRecord {
+            user_id: sam.id.clone(),
+            expires_at: crate::now_unix_secs() + 3600,
+        };
+        f.store.put_session(token.clone(), rec).await.unwrap();
+        Fixture {
+            ui: UiService::new(app),
+            store: f.store,
+            token,
+            tmdb,
+        }
+    }
+
+    impl Fixture {
+        async fn get(&self, path: &str) -> (StatusCode, String) {
+            let req = with_header(
+                get(path),
+                "cookie",
+                &format!("{SESSION_COOKIE}={}", self.token),
+            );
+            let resp = self.ui.handle(req).await;
+            (resp.status(), body_text(resp).await)
+        }
+
+        /// The request targets TMDB has received.
+        fn asked(&self) -> Vec<String> {
+            self.tmdb
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| r.split(' ').nth(1).unwrap_or_default().to_string())
+                .collect()
+        }
+    }
+
+    const MOVIE: &str = r#"{"results":[{"id":10,"title":"Movie Hit","release_date":"2011-05-01","popularity":40.0,"poster_path":"/m.jpg","overview":"A movie."}]}"#;
+    const SHOW: &str = r#"{"results":[{"id":20,"name":"Show Hit","first_air_date":"2015-03-02","popularity":90.0,"poster_path":"/s.jpg","overview":"A show."}]}"#;
+
+    #[tokio::test]
+    async fn an_empty_query_shows_the_form_and_asks_tmdb_nothing() {
+        let f = fixture(fake_tmdb(Some(MOVIE), Some(SHOW)).await).await;
+        for path in ["/ui/search", "/ui/search?q=", "/ui/search?q=%20%20"] {
+            let (status, body) = f.get(path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert!(
+                body.contains(r#"<form method="get" action="/ui/search""#),
+                "{body}"
+            );
+            assert!(body.contains(r#"name="q""#), "{body}");
+            assert!(!body.contains("titles grid"), "{body}");
+            assert!(!body.contains("Search is unavailable"), "{body}");
+        }
+        assert!(f.asked().is_empty(), "{:?}", f.asked());
+    }
+
+    #[tokio::test]
+    async fn results_from_both_searches_are_merged_by_popularity() {
+        let f = fixture(fake_tmdb(Some(MOVIE), Some(SHOW)).await).await;
+        let (status, body) = f.get("/ui/search?q=hit").await;
+        assert_eq!(status, StatusCode::OK);
+        let show = body.find("Show Hit").expect("the show");
+        let movie = body.find("Movie Hit").expect("the movie");
+        assert!(show < movie, "the more popular show comes first: {body}");
+        assert!(body.contains("(2015)") && body.contains("(2011)"), "{body}");
+        assert!(
+            body.contains(r#"value="hit""#),
+            "the query is shown back: {body}"
+        );
+        assert!(body.contains("/ui/posters/w342/s.jpg"), "{body}");
+        for link in [r#"href="/ui/title/m/10""#, r#"href="/ui/title/s/20""#] {
+            assert!(body.contains(link), "{link} in {body}");
+        }
+        assert_eq!(f.asked().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn only_the_twenty_most_popular_results_are_shown() {
+        let many: &'static str = Box::leak(
+            format!(
+                r#"{{"results":[{}]}}"#,
+                (1..=30)
+                    .map(|n| format!(r#"{{"id":{n},"title":"Film {n:02}","popularity":{n}.0}}"#))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+            .into_boxed_str(),
+        );
+        let f = fixture(fake_tmdb(Some(many), Some(r#"{"results":[]}"#)).await).await;
+        let (_, body) = f.get("/ui/search?q=film").await;
+        assert_eq!(body.matches("<article").count(), 20, "{body}");
+        assert!(
+            body.contains("Film 30") && body.contains("Film 11"),
+            "{body}"
+        );
+        assert!(!body.contains("Film 10"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_result_already_on_a_list_says_whose() {
+        let f = fixture(fake_tmdb(Some(MOVIE), Some(SHOW)).await).await;
+        let jo = person(&f.store, "Jo").await;
+        title(&f.store, MediaType::Show, 20, "Show Hit", None).await;
+        hold(&f.store, MediaType::Show, 20).await;
+        list(&f.store, &jo, MediaType::Show, 20, false).await;
+        let (_, body) = f.get("/ui/search?q=hit").await;
+        assert!(body.contains("On Jo's list"), "{body}");
+        // A title the library holds is shown as the library shows it, and Sam can add it.
+        assert!(body.contains(r#"action="/ui/list/add""#), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_result_not_in_the_library_says_so_and_offers_to_add_it() {
+        let f = fixture(fake_tmdb(Some(MOVIE), Some(r#"{"results":[]}"#)).await).await;
+        let (_, body) = f.get("/ui/search?q=movie").await;
+        assert!(body.contains("Not in the library"), "{body}");
+        let at = body.find(r#"action="/ui/list/add""#).expect("an add form");
+        let form = &body[at..at + body[at..].find("</form>").unwrap()];
+        for part in [
+            r#"name="media_type" value="m""#,
+            r#"name="tmdb_id" value="10""#,
+            r#"name="back" value="/ui/search?q=movie""#,
+            "Add to my list",
+        ] {
+            assert!(form.contains(part), "{part} in {form}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tmdb_outage_shows_the_message() {
+        for (movies, shows) in [(Some(MOVIE), None), (None, Some(SHOW)), (None, None)] {
+            let f = fixture(fake_tmdb(movies, shows).await).await;
+            let (_, body) = f.get("/ui/search?q=hit").await;
+            assert!(body.contains("Search is unavailable just now."), "{body}");
+            assert!(
+                !body.contains("Movie Hit") && !body.contains("Show Hit"),
+                "{body}"
+            );
+            assert!(body.contains(r#"value="hit""#), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_results_says_so() {
+        let empty = r#"{"results":[]}"#;
+        let f = fixture(fake_tmdb(Some(empty), Some(empty)).await).await;
+        let (status, body) = f.get("/ui/search?q=zzz").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Nothing found."), "{body}");
+        assert!(!body.contains("Search is unavailable"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_query_is_escaped_in_the_page_and_capped_at_100_characters() {
+        let empty = r#"{"results":[]}"#;
+        let f = fixture(fake_tmdb(Some(empty), Some(empty)).await).await;
+        let (_, body) = f
+            .get("/ui/search?q=%22%3E%3Cscript%3Ealert(1)%3C/script%3E")
+            .await;
+        assert!(!body.contains("<script>alert"), "{body}");
+        assert!(
+            body.contains("&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;"),
+            "{body}"
+        );
+
+        let long = "é".repeat(150);
+        let (_, body) = f.get(&format!("/ui/search?q={long}")).await;
+        let kept = "é".repeat(100);
+        assert!(body.contains(&format!(r#"value="{kept}""#)), "{body}");
+        assert!(!body.contains(&"é".repeat(101)), "{body}");
+        let sent = f.asked().last().cloned().unwrap();
+        let sent = urlencoding::decode(&sent).unwrap().into_owned();
+        assert!(
+            sent.contains(&format!("query={kept}")) && !sent.contains(&"é".repeat(101)),
+            "{sent}"
+        );
+
+        // Surrounding space is not part of the query.
+        let (_, body) = f.get("/ui/search?q=%20%20spaced%20%20").await;
+        assert!(body.contains(r#"value="spaced""#), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_new_result_gets_a_stub_title_record_that_the_next_use_refreshes() {
+        let f = fixture(fake_tmdb(Some(MOVIE), Some(SHOW)).await).await;
+        f.get("/ui/search?q=hit").await;
+        let rec = f
+            .store
+            .get_title(MediaType::Movie, 10)
+            .await
+            .expect("a record");
+        assert_eq!(rec.title, "Movie Hit");
+        assert_eq!(rec.year.as_deref(), Some("2011"));
+        assert_eq!(rec.poster_path.as_deref(), Some("/m.jpg"));
+        assert_eq!(rec.overview, "A movie.");
+        assert_eq!(rec.fetched_at, 0);
+        assert!(f.store.get_title(MediaType::Show, 20).await.is_some());
+        // Being 0 seconds old since the epoch, the next use of the title fetches it afresh.
+        assert!(crate::now_unix_secs() - rec.fetched_at >= crate::titles::TITLE_MAX_AGE_SECS);
+    }
+
+    #[tokio::test]
+    async fn a_result_that_already_has_a_title_record_keeps_it_unchanged() {
+        let f = fixture(fake_tmdb(Some(MOVIE), Some(r#"{"results":[]}"#)).await).await;
+        title(
+            &f.store,
+            MediaType::Movie,
+            10,
+            "Stored Name",
+            Some("/kept.jpg"),
+        )
+        .await;
+        let before = f.store.get_title(MediaType::Movie, 10).await.unwrap();
+        let (_, body) = f.get("/ui/search?q=movie").await;
+        assert_eq!(
+            f.store.get_title(MediaType::Movie, 10).await.unwrap(),
+            before
+        );
+        assert_eq!(before.fetched_at, 5);
+        // A title the library does not know is shown from the result, and the record stays.
+        assert!(body.contains("Movie Hit"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_result_the_library_holds_without_a_title_record_shows_the_search_name() {
+        let f = fixture(fake_tmdb(Some(MOVIE), Some(r#"{"results":[]}"#)).await).await;
+        hold(&f.store, MediaType::Movie, 10).await;
+        let (_, body) = f.get("/ui/search?q=movie").await;
+        assert!(body.contains("Movie Hit"), "{body}");
+        assert!(!body.contains("TMDB 10"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_of_the_library_gives_the_503_page_and_asks_tmdb_nothing() {
+        let f = fixture(fake_tmdb(Some(MOVIE), Some(SHOW)).await).await;
+        f.store
+            .put_undecodable_list_row(crate::store::ListTable::Entries);
+        let (status, body) = f.get("/ui/search?q=hit").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            body.contains("The library could not be read. Try again."),
+            "{body}"
+        );
+        assert!(f.asked().is_empty(), "{:?}", f.asked());
+        assert!(f.store.get_title(MediaType::Movie, 10).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_back_value_round_trips_for_a_query_with_a_space_ampersand_quote_and_hash() {
+        let f = fixture(fake_tmdb(Some(MOVIE), Some(r#"{"results":[]}"#)).await).await;
+        let q = "a b&c\"d#e";
+        let encoded: String = form_urlencoded::byte_serialize(q.as_bytes()).collect();
+        let (_, body) = f.get(&format!("/ui/search?q={encoded}")).await;
+        let marker = r#"name="back" value=""#;
+        let at = body.find(marker).expect("a back field") + marker.len();
+        let back = &body[at..at + body[at..].find('"').unwrap()];
+        assert!(back.starts_with("/ui/search?q="), "{back}");
+        assert!(!back.contains(['&', '"', '#', ' ']), "{back}");
+        // Following it returns to the same search.
+        let (status, again) = f.get(back).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(again.contains(r#"value="a b&amp;c&quot;d#e""#), "{again}");
+        // The list's own safe_back accepts it, so the add comes back here.
+        assert_eq!(crate::ui::http::safe_back(Some(back), "/x"), back);
+    }
+
+    #[tokio::test]
+    async fn without_a_session_the_page_answers_as_other_pages_do() {
+        let f = fixture(fake_tmdb(Some(MOVIE), Some(SHOW)).await).await;
+        let resp = f.ui.handle(get("/ui/search?q=hit")).await;
+        let other = f.ui.handle(get("/ui/library")).await;
+        assert_eq!(resp.status(), other.status());
+        assert!(
+            location(&resp).starts_with("/ui/signin?next="),
+            "{}",
+            location(&resp)
+        );
+        assert!(f.asked().is_empty());
+    }
+}

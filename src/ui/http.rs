@@ -11,7 +11,7 @@ use hyper::{Response, StatusCode};
 pub(crate) const MAX_FORM_BYTES: usize = 64 * 1024;
 /// The largest form body the setup pages accept: their last step sends a choice for every title in
 /// the library.
-pub const MAX_SETUP_FORM_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_SETUP_FORM_BYTES: usize = 2 * 1024 * 1024;
 
 /// The pages load only their own stylesheet, script and images, fetch only from the service (a
 /// title's page loads what is available for it), send forms only to the service, and refuse to be
@@ -99,7 +99,7 @@ pub(crate) enum FormError {
 
 /// A decoded `application/x-www-form-urlencoded` body or query string, fields in the order sent.
 #[derive(Debug)]
-pub struct Form(Vec<(String, String)>);
+pub(crate) struct Form(Vec<(String, String)>);
 
 impl Form {
     /// Decode `bytes`. They must be UTF-8, and so must every name and value once its percent
