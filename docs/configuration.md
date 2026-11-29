@@ -109,7 +109,8 @@ Its place is taken by the list rules: a finished title comes off its user's list
   With one and not the other, start-up warns that no password is reset.
   At every start while both are set, after the store opens and before the UI answers, the admin's password is set and their sessions end, with the warning "The password of admin {name} was set from RESET_PASSWORD. Remove RESET_PASSWORD_USER and RESET_PASSWORD from the environment and restart."
   A name no user has, a user who is not an admin, a password that is too short and an unfinished setup each change nothing and warn; the first two list the admins that exist.
-  Nothing logs `RESET_PASSWORD`, but the warning for a name no user has quotes the value of `RESET_PASSWORD_USER`, and the one for a user who is not an admin gives that user's name, so swapping the two settings writes the password to the log.
+  Nothing logs `RESET_PASSWORD`, and the warning for a name no user has leaves the value of `RESET_PASSWORD_USER` out, so swapping the two settings does not write the password to the log.
+  The other warnings give the stored name of the user that was matched.
   None of these stops start-up.
 
 A value below a minimum is raised to it without a warning, and an unparseable value falls back to the default with a warning in the log.

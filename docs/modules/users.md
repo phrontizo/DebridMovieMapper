@@ -41,11 +41,11 @@ It looks `name` up as sign-in looks a typed name up (`auth::find_user`), and the
 It sets the password through `set_password`, so the length rule holds, the hash is made as any other and the credentials version rises, which ends that admin's sessions; it then removes their session rows.
 Every outcome is logged at warn, and none stops the service.
 A success logs "The password of admin {name} was set from RESET_PASSWORD. Remove RESET_PASSWORD_USER and RESET_PASSWORD from the environment and restart.", and does so at every start while the settings are there.
-A name no admin has logs that nobody's password was changed, followed by "The admins are {names}." (sorted), or "There is no admin.".
+A name no user has logs "RESET_PASSWORD_USER does not name a user, so nobody's password was changed. Its value is not logged, in case it holds a password.", followed by "The admins are {names}." (sorted), or "There is no admin.".
 A user who is not an admin logs "{name} is not an admin, and RESET_PASSWORD sets only an admin's password, so nothing was changed." with the admins' names.
 A password under 8 characters logs that it has fewer than 8 characters and the password was not changed.
 Before first-start setup is finished it logs that there are no users yet and no password was changed.
-No line holds `RESET_PASSWORD`, but the line for a name no user has quotes `RESET_PASSWORD_USER` as given, so a password set there by mistake reaches the log (`config.md`).
+No line holds `RESET_PASSWORD` or the value of `RESET_PASSWORD_USER` as given: a line that names a user gives the stored name, so a password set in `RESET_PASSWORD_USER` by mistake does not reach the log (`config.md`).
 
 `link_jellyfin_with_reading(store, jellyfin, id, link, now)` links a user to a Jellyfin account and takes that account's reading of their watch state as part of the link.
 The reading is the truth: an entry on the user's list whose title it shows finished comes off as finished at the link, and starts leaving when nobody else lists it.

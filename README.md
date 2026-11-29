@@ -320,7 +320,7 @@ Set `RESET_PASSWORD_USER` to the admin's name and `RESET_PASSWORD` to a new pass
 At start-up, before the web UI answers, the service sets that admin's password, ends their sessions and logs a warning: "The password of admin {name} was set from RESET_PASSWORD. Remove RESET_PASSWORD_USER and RESET_PASSWORD from the environment and restart."
 Do that once you have signed in, because while both settings are there the reset runs at every start and ends that admin's sessions each time.
 When no user has the name you gave, the warning says nobody's password was changed and lists the admins that exist, and when the name is that of a user who is not an admin, it says so and lists them too.
-The first of those warnings quotes the value of `RESET_PASSWORD_USER`, so a password put in that setting by mistake ends up in the log; check which setting is which before you restart.
+The first of those warnings leaves out the name you gave, so a password put in `RESET_PASSWORD_USER` by mistake stays out of the log.
 Nothing logs `RESET_PASSWORD`.
 Before setup is finished there are no users, and the reset changes nothing.
 An admin linked to a Jellyfin account can also sign in with their Jellyfin password, which gives a second way in.

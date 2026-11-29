@@ -387,9 +387,10 @@ pub async fn link_jellyfin(
 /// version rises, which ends that admin's sessions; their session rows are then removed.
 ///
 /// Every outcome is logged at warn and none stops the service: the success (set again on every
-/// start while the settings are there), no admin by that name (with the admins' names), a user who
+/// start while the settings are there), a name no user has (with the admins' names), a user who
 /// is not an admin, a password that is too short, a store failure, and setup not yet finished
-/// (there are no users then). Nothing here logs the password.
+/// (there are no users then). Nothing here logs the password, or `name` as it was given: with the
+/// two settings swapped `name` is the password, so a line that names a user gives the stored name.
 pub async fn reset_password_from_settings(store: &Store, name: &str, password: &str) {
     if store.setup_finished_at().await.is_none() {
         warn!(
@@ -411,9 +412,10 @@ pub async fn reset_password_from_settings(store: &Store, name: &str, password: &
         format!("The admins are {}.", admins.join(", "))
     };
     let Some(user) = crate::auth::find_user(users.clone(), name) else {
+        // `name` stays out of the line: with the two settings swapped it is the new password.
         warn!(
-            "No admin is named {name:?} (RESET_PASSWORD_USER), so nobody's password was changed. \
-             {admins}"
+            "RESET_PASSWORD_USER does not name a user, so nobody's password was changed. Its \
+             value is not logged, in case it holds a password. {admins}"
         );
         return;
     };
@@ -814,8 +816,27 @@ mod tests {
     async fn a_reset_of_a_name_no_admin_has_changes_nobody_and_lists_the_admins() {
         let (st, _, _) = reset_store().await;
         let before = st.all_users().await;
-        let logs = reset_logs(&st, "Nobody", RESET_PW).await;
-        assert!(logs.contains("Nobody"), "{logs}");
+        let logs = reset_logs(&st, "Robin", RESET_PW).await;
+        assert!(
+            logs.contains("RESET_PASSWORD_USER does not name a user"),
+            "{logs}"
+        );
+        assert!(!logs.contains("Robin"), "{logs}");
+        assert!(logs.contains("The admins are Kim, Sam."), "{logs}");
+        assert_eq!(st.all_users().await, before);
+    }
+
+    /// The two settings swapped: the new password is in `RESET_PASSWORD_USER`. No user has it as
+    /// a name, and the warning does not repeat it (`reset_logs` checks that).
+    #[tokio::test]
+    async fn a_reset_with_the_settings_swapped_does_not_log_the_password() {
+        let (st, _, _) = reset_store().await;
+        let before = st.all_users().await;
+        let logs = reset_logs(&st, RESET_PW, "Sam").await;
+        assert!(
+            logs.contains("RESET_PASSWORD_USER does not name a user"),
+            "{logs}"
+        );
         assert!(logs.contains("The admins are Kim, Sam."), "{logs}");
         assert_eq!(st.all_users().await, before);
     }

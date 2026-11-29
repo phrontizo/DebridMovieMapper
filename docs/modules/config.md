@@ -13,8 +13,9 @@ An unrecognised non-blank value is `warn!`ed (`Invalid <NAME> value ..., falling
 Both must be set and non-blank; the name is trimmed and the password kept as it is.
 With one and not the other it warns "RESET_PASSWORD_USER is set but RESET_PASSWORD is not set, so no password is reset" (or the reverse) and gives none.
 `PasswordReset`'s `Debug` prints the password as `<redacted>`, so `Config`'s `Debug` never shows it, and nothing logs `RESET_PASSWORD`.
-`RESET_PASSWORD_USER` is logged: when no user has that name, the warning quotes the value as given, and when the user it names is not an admin, the warning gives that user's name (`users.md`).
-An operator who swaps the two settings therefore writes the password to the log.
+The value of `RESET_PASSWORD_USER` is not logged as given either: when no user has that name the warning leaves it out, and the other warnings give the stored name of the user it matched (`users.md`).
+An operator who swaps the two settings therefore does not write the password to the log.
+`PasswordReset`'s `Debug` does print `user` as given, so with the settings swapped a debug print of `Config` would show the password; no code prints one.
 The compose test also checks that it finds both names read, and compose.yml passes them through with a comment that they are for recovery and are to be removed afterwards.
 `load_dotenv` (moved here from `main.rs` with its `dotenv_failure` helper) loads `.env` and returns a token-free `Err` when the file exists but can't be loaded; `main` exits on it and `tests/common`'s `load_env` panics on it.
 The source-guard test `compose_passes_every_setting_through_to_the_container` fails when a variable the service reads (`env::var("X")`/`flag("X")` in config.rs, main.rs or jellyfin_client.rs) isn't passed through compose.yml as `X=${X:...}`.
