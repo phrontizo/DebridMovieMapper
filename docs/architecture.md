@@ -6,6 +6,7 @@ DebridMovieMapper is a Rust async service that bridges a debrid service — **Re
 It fetches torrents from the configured debrid account, identifies them via TMDB metadata, and exposes a WebDAV endpoint serving proxied media files (the actual `.mkv`/`.mp4` bytes are fetched from the provider's CDN on demand).
 Exactly one provider is active per deployment, selected at startup by which token is set (`RD_API_TOKEN` or `TORBOX_API_KEY`).
 
+A web UI under `/ui`, on the same listener as the WebDAV tree, is where users sign in, search, and manage their watchlists, and where an admin manages users and runs first-start setup.
 The users' watchlists, kept in the service's own database, decide what the library holds.
 A listed movie the library lacks is fetched, and a listed show gets every aired regular episode that some listing user has not watched.
 A title on no list is leaving, and `REMOVAL_DELAY_SECS` (a week by default) after it left its last list the reconcile job removes every copy of it, whoever added it, unless one copy holds several films or a copy present in the provider listing is not identified yet.
@@ -61,6 +62,17 @@ The scan, identification, the VFS, WebDAV, repair on read, the account mirror wi
 Once setup is finished, the reconcile job and the episode monitor turn fetching back on at the start of their next run, and the next scan tick whose listing comes back does too.
 From then on every job runs as it did before the gate existed.
 
+## The web UI
+
+`main.rs` sends every path under `/ui` to `ui::UiService`, and every other path to WebDAV, which is unchanged and unauthenticated.
+The UI renders its pages as HTML on the server, with a little plain JavaScript and a stylesheet compiled into the binary, and loads nothing from other sites: posters are fetched from TMDB by the service and served from `/ui/posters`.
+Every UI route is guarded by the `Host` allowlist, the same-origin check on POST and a refusal to be framed.
+Until first-start setup is finished, every route leads to setup.
+After that, every route but sign-in, the static files and the Jellyfin webhook needs a session.
+The pages are the library, the watchlist, a title's page, search and, for an admin, users.
+The UI changes the database only through `Store` and the `users`, `watchlist` and `setup` modules, and it changes no watch state: the players are the only place a watched mark or a resume position is set.
+`docs/design/watchlists.md` gives the rules the pages show and `docs/modules/ui.md` the routes.
+
 ## On-demand (synchronous, during WebDAV file reads)
 
 - **Repair:** Triggered when a media file is read and `provider.resolve_url` returns `AppError::Unavailable` (RD maps every unrestrict failure except a 401/403 or a 429 to it: a 5xx, a transport failure, a stale-link 4xx such as 404, or a missing link), **or** when the CDN returns a persistent **5xx** on the byte fetch (the file resolved but is broken on the provider, not just a stale URL — once the first fetch and its same-URL retry (no re-resolve) both 5xx (a 5xx that follows another failure, a connection or body error or a stale-URL re-resolve, is retried once on the same URL; if that retry 5xxs too, the read fails without a repair, since no attempt is left for a repaired URL, and the next read can still escalate), the byte-fetch path escalates to the same instant repair, once per read, bounded by the repair cooldown).
@@ -83,9 +95,11 @@ From then on every job runs as it did before the gate existed.
 ## Persistence
 
 Embedded `redb` database (`metadata.db`), created automatically on first run.
-Some tables can be rebuilt, or are no longer used: `matches` (the TMDB identification cache), `blacklist` (TTL'd; losing it only lets rejected releases be tried again), `upgrade_checks` (the upgrade cursor), `wanted` (the last Trakt sync's result, which nothing writes or reads any more except first-start setup's import), `staging` (open staging intents of upgrade candidates and acquisitions; losing it only forgets adds cut off before they were checked or recorded, which the account mirror may then adopt) and `removed_hashes` (the reconcile job's removals of the last day; losing it only lets the mirror adopt a deleted copy from a listing fetched before its removal).
-The rest are authoritative and exist nowhere else: `owned_hashes` (provenance, `provides`, quality), `authoritative_ids`, `selection` and `trakt_tokens` (a leftover of the Trakt integration, which only setup's import reads).
-Deleting the file loses the stored Trakt accounts, the watchlists, the leaving times and the provenance: every copy is re-adopted as an empty-provenance mirror record, and with no list and no leaving time the watchlist jobs then fetch and remove nothing.
+Some tables can be rebuilt: `matches` (the TMDB identification cache), `blacklist` (TTL'd; losing it only lets rejected releases be tried again), `upgrade_checks` (the upgrade cursor), `sessions` (losing it signs everyone out), `titles` (TMDB's details of each title, fetched again), `fetch_misses` (losing it lets a search that found nothing run again), `staging` (open staging intents of upgrade candidates and acquisitions; losing it only forgets adds cut off before they were checked or recorded, which the account mirror may then adopt) and `removed_hashes` (the reconcile job's removals of the last day; losing it only lets the mirror adopt a deleted copy from a listing fetched before its removal).
+The rest are authoritative and exist nowhere else: `owned_hashes` (provenance, `provides`, quality), `authoritative_ids`, `selection`, `users`, `watchlist`, `list_left`, `leaving`, `watch_state`, `ui_settings` (the setup draft, the designated user and the webhook secret) and the time setup finished in `meta`.
+`trakt_tokens` and `wanted` hold what a Trakt setup stored, which only setup's import reads and confirming setup empties (`docs/design/database.md`).
+Deleting the file loses the users, the watchlists, the leaving times, the watch state and the provenance.
+Every copy is re-adopted as an empty-provenance mirror record, and setup runs again, so the service fetches and removes nothing until an admin has finished it.
 Managed selections fall back to the VFS default.
 All `redb` access goes through `store.rs` (the `Store` type); modules never open transactions inline.
 

@@ -27,7 +27,7 @@ The README's environment-variable table is the user-facing version.
   `canonical` serves `Show (Year) - S01E02.mkv`, built from the episode the service reads the file as (see `docs/modules/vfs.md`), so Kodi, Jellyfin and Plex read the same episode; Kodi's default rules otherwise read more episodes out of an episode title such as `Inside the Episode S2 E1`.
   `original` serves the torrents' own file names.
   A file the service can't number keeps its own name either way.
-  Switching renames the library's episode files: every media server sees them as new files, and Kodi, which keys watched state by path, loses its watched marks unless it syncs them (for example through Kodi's Trakt add-on).
+  Switching renames the library's episode files: every media server sees them as new files, and Kodi, which keys watched state by path, loses its watched marks unless it syncs them (for example through a Kodi add-on that syncs watched state).
   Parsed by `config::parse_episode_file_names` (anything else falls back to `canonical` with a warning).
   Because the default is `canonical`, upgrading a deployment from a version without it renames its episode files once; set `EPISODE_FILE_NAMES=original` before upgrading to keep the old names.
   The database records the naming the VFS last served (`Store::served_episode_names`, a `meta` key; none recorded reads as original names), and a restart pre-populates the VFS in it (`tasks::prepopulate_vfs`), so the first scan after a change diffs every renamed folder and tells Jellyfin, then records the new naming.
@@ -40,6 +40,9 @@ The README's environment-variable table is the user-facing version.
 - `JELLYFIN_URL` — Jellyfin server URL (e.g. `http://jellyfin:8096`)
 - `JELLYFIN_API_KEY` — Jellyfin API key
 - `JELLYFIN_RCLONE_MOUNT_PATH` — rclone mount path as seen by Jellyfin (e.g. `/media`)
+
+  All three must be set to enable Jellyfin.
+  Without them there are no library notifications, no watch state, no sign-in with Jellyfin credentials and no Jellyfin link on a user, and lists change only in the UI.
 
 ## Optional — Acquisition quality preferences (SP1)
 
@@ -68,18 +71,23 @@ The README's environment-variable table is the user-facing version.
 
 ## Retired settings
 
-`TRAKT_CLIENT_ID`, `TRAKT_CLIENT_SECRET`, `TRAKT_SYNC_INTERVAL_SECS`, `TRAKT_EPISODE_CHECK_INTERVAL_SECS`, `TRAKT_CATCHUP_LOOKBACK`, `TRAKT_ENROL_ALLOWED_HOSTS` and `REMOVE_FINISHED_SHOWS` are no longer read.
+`config::RETIRED_SETTINGS` names seven settings that are no longer read: `TRAKT_CLIENT_ID`, `TRAKT_CLIENT_SECRET`, `TRAKT_SYNC_INTERVAL_SECS`, `TRAKT_EPISODE_CHECK_INTERVAL_SECS`, `TRAKT_CATCHUP_LOOKBACK`, `TRAKT_ENROL_ALLOWED_HOSTS` and `REMOVE_FINISHED_SHOWS`.
 Each is ignored.
 Start-up logs one warning that names those of them set to a non-blank value, and carries on.
 Under the shipped `compose.yml` none of them is passed into the container, so the warning does not appear there.
-`WATCHLIST_SYNC_INTERVAL_SECS` and `EPISODE_CHECK_INTERVAL_SECS` set the cadence the Trakt intervals used to, and `UI_ALLOWED_HOSTS` the host names the old enrolment page accepted.
+`WATCHLIST_SYNC_INTERVAL_SECS` and `EPISODE_CHECK_INTERVAL_SECS` take the place of the two Trakt intervals, and `UI_ALLOWED_HOSTS` that of `TRAKT_ENROL_ALLOWED_HOSTS`.
+Nothing replaces the other four.
 
 ## Optional — Watchlists and web UI
 
-- `WATCHLIST_SYNC_INTERVAL_SECS` (default `900`, minimum `60`) — how often each user's watchlist is synced.
-- `EPISODE_CHECK_INTERVAL_SECS` (default `3600`, minimum `300`) — how often the episode check runs.
-- `REMOVAL_DELAY_SECS` (default `604800`, a week; `0` is allowed) — how long a title stays in the library after nobody wants it.
-  `0` removes it at once.
+- `WATCHLIST_SYNC_INTERVAL_SECS` (default `900`, minimum `60`) — how often the reconcile job runs.
+  It applies the list rules, fetches listed movies and removes titles nobody lists once their delay is over.
+  An add in the UI runs it at once.
+- `EPISODE_CHECK_INTERVAL_SECS` (default `3600`, minimum `300`) — how often the episode monitor runs.
+  It fetches the aired episodes of listed shows and takes a finished show off the lists of the users who finished it.
+- `REMOVAL_DELAY_SECS` (default `604800`, a week; `0` is allowed) — how long a title stays in the library after it left its last list.
+  `0` removes it at the next reconcile run, once the library is idle.
+  A title holding several films is never removed (`docs/design/watchlists.md`).
 - `FETCH_BUDGET_PER_RUN` (default `60`, minimum `1`) — the most searches, one per movie or episode, that one run of the reconcile job or of the episode monitor starts.
   Titles added in the UI go first, and the rest wait for a later run.
 - `JELLYFIN_SYNC_INTERVAL_SECS` (default `300`, minimum `60`) — how often the Jellyfin sync runs.
@@ -90,9 +98,7 @@ Under the shipped `compose.yml` none of them is passed into the container, so th
   A reverse proxy must also forward the browser's `Host` header unchanged, port included (nginx: `proxy_set_header Host $http_host;`).
   The same-origin guard compares it with the browser's `Origin` and evens out only a default port, so a rewritten Host gets every POST refused with 403.
   The guard's warn line logs the Origin, Host and Sec-Fetch-Site it compared.
-  Parsed by `config::parse_allowed_hosts` into `WatchlistConfig.ui_allowed_hosts`.
-  Entries are lowercased and a port is dropped.
-  Parsed by `WatchlistConfig::from_parts`, which strips the port and then calls `config::parse_allowed_hosts`.
+  `config::parse_allowed_hosts` lowercases each entry, drops a port or a trailing dot, and warns about an entry that is not a bare host name; `WatchlistConfig` holds the result in `ui_allowed_hosts`.
 
 A value below a minimum is raised to it, and an unparseable value falls back to the default, both with a warning in the log.
 

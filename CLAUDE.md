@@ -4,9 +4,9 @@ Guidance for Claude Code in this repository. This file is a summary and an index
 
 ## What this project does
 
-DebridMovieMapper is a Rust async service that bridges a debrid service (Real-Debrid or TorBox) with media servers such as Jellyfin and Plex. It fetches the torrents in the configured debrid account, identifies them through TMDB, and serves them over WebDAV as a `Movies/` and `Shows/` tree whose media bytes are proxied from the provider's CDN on demand. Exactly one provider is active per deployment, chosen at startup by which token is set.
+DebridMovieMapper is a Rust async service that bridges a debrid service (Real-Debrid or TorBox) with media servers such as Jellyfin and Plex. It fetches the torrents in the configured debrid account, identifies them through TMDB, and serves them over WebDAV as a `Movies/` and `Shows/` tree whose media bytes are proxied from the provider's CDN on demand. Exactly one provider is active per deployment, chosen at startup by which token is set. A web UI under `/ui` on the same port holds users and watchlists.
 
-With Trakt sync configured, each enrolled user's watchlist and in-progress titles are acquired automatically, and a reconciler removes them again (Trigger A: finished; Trigger B: un-watchlisted and wanted by nobody). Without Trakt nothing is acquired from watchlists or watch history, but the account mirror, dedup, the selection repoint, the daily upgrade engine and `observe`'s reap of dead torrents still act on everything already in the account.
+Each user's watchlist decides what the library holds: a listed title is fetched, and a title on no list is removed after `REMOVAL_DELAY_SECS`. A title goes on a list when the user adds it or starts watching it, and comes off when they remove or finish it. Until an admin finishes first-start setup, nothing is fetched or removed. Whatever the lists hold, the account mirror, dedup, the selection repoint, the daily upgrade engine and `observe`'s reap of dead torrents act on the whole account.
 
 ## Commands
 
@@ -35,7 +35,7 @@ git tag vX.Y.Z && git push origin vX.Y.Z
 
 A local run is a full instance acting on the configured account: it mirrors every torrent, `observe` reaps and re-acquires, and once the `UPGRADE_IDLE_SECS` grace is over it deletes same-hash duplicates and the copies an upgrade replaces. Never run it against a debrid account another deployment manages.
 
-Never run `cargo test -- --ignored` across all binaries. The ignored tests call live services, several add and delete torrents on the configured debrid account, and `trakt_integration_test` is interactive.
+Never run `cargo test -- --ignored` across all binaries. The ignored tests call live services, and several add and delete torrents on the configured debrid account.
 
 `docs/development.md` has the annotated commands: the `.env` rules, running this checkout under compose, and what a release tag publishes.
 
@@ -48,68 +48,76 @@ Optional:
 - Service: `SCAN_INTERVAL_SECS`, `DB_PATH`, `PORT`, `CDN_FIRST_READ_MB`, `EPISODE_FILE_NAMES`, `RUST_LOG`
 - Jellyfin: `JELLYFIN_URL`, `JELLYFIN_API_KEY`, `JELLYFIN_RCLONE_MOUNT_PATH`
 - Acquisition: `MAX_RESOLUTION`, `AUDIO_LANGUAGE`, `SUBTITLE_LANGUAGE`, `PREFER_HEVC`, `PREFER_HDR`, `STALL_TIMEOUT_SECS`, `MAX_ACQUIRE_ATTEMPTS`, `ACQUIRE_DEAD_TIMEOUT_SECS`, `SCRAPER_ADDON_URL`, `SCRAPER_PROXY_URL`, `SCRAPER_MIN_INTERVAL_MS`
-- Trakt: `TRAKT_CLIENT_ID` and `TRAKT_CLIENT_SECRET` (sync is off unless both are set), `TRAKT_SYNC_INTERVAL_SECS`, `TRAKT_EPISODE_CHECK_INTERVAL_SECS`, `TRAKT_CATCHUP_LOOKBACK`, `TRAKT_ENROL_ALLOWED_HOSTS`
-- Upgrades and cleanup: `UPGRADE_INTERVAL_SECS`, `UPGRADE_BUDGET_PER_TICK`, `UPGRADE_IDLE_SECS`, `DEDUP_REMOVE_DUPLICATES`, `REMOVE_FINISHED_SHOWS`, `ALLOW_RESOLUTION_DOWNGRADE`
+- Watchlists and the UI: `WATCHLIST_SYNC_INTERVAL_SECS`, `EPISODE_CHECK_INTERVAL_SECS`, `REMOVAL_DELAY_SECS`, `FETCH_BUDGET_PER_RUN`, `JELLYFIN_SYNC_INTERVAL_SECS`, `UI_ALLOWED_HOSTS`
+- Upgrades and cleanup: `UPGRADE_INTERVAL_SECS`, `UPGRADE_BUDGET_PER_TICK`, `UPGRADE_IDLE_SECS`, `DEDUP_REMOVE_DUPLICATES`, `ALLOW_RESOLUTION_DOWNGRADE`
 
-`docs/configuration.md` gives each variable's default, limits, parser and fallback; the README table is the user-facing version. `DEDUP_REMOVE_DUPLICATES`, `REMOVE_FINISHED_SHOWS` and `ALLOW_RESOLUTION_DOWNGRADE` default to a dry run that only logs. The upgrade engine is on by default and deletes the copies it replaces, user-added torrents included; `UPGRADE_INTERVAL_SECS=0` turns it off.
+`docs/configuration.md` gives each variable's default, limits and fallback; the README table is the user-facing version. `DEDUP_REMOVE_DUPLICATES` and `ALLOW_RESOLUTION_DOWNGRADE` default to a dry run that only logs. The upgrade engine is on by default and deletes the copies it replaces, user-added torrents included; `UPGRADE_INTERVAL_SECS=0` turns it off.
 
 A variable the service reads must also be passed through `compose.yml`: the test `compose_passes_every_setting_through_to_the_container` fails otherwise (`docs/modules/config.md` lists the exceptions).
 
 ## Architecture
 
-The crate is a binary (`main.rs`) and a library (`mapper.rs` is the lib root). `main.rs` spawns `scheduler::run`, which runs these jobs over the shared `AppState`:
+The crate is a binary (`main.rs`) and a library (`mapper.rs`). `main.rs` spawns `scheduler::run`, which runs these jobs over the shared `AppState`:
 
-- Scan loop (`tasks::run_scan_loop`, every `SCAN_INTERVAL_SECS`). One tick fetches one provider listing, then runs `engine.observe`, the staging sweep, the same-hash duplicate deletion, identification of new torrents and the VFS update, the account mirror, dedup, the selection repoint and the daily maintenance.
-- Trakt cycle (`sync_trakt` then `reconcile_wanted`, every `TRAKT_SYNC_INTERVAL_SECS`) and episode monitor (`monitor_episodes`, every `TRAKT_EPISODE_CHECK_INTERVAL_SECS`). Both are spawned only when Trakt is configured.
-- Upgrade job (`upgrade::run_upgrade_once`, every `UPGRADE_INTERVAL_SECS`). It re-scores owned titles, stages better cached releases, swaps the `selection` and prunes the copies they replace, and consolidates per-episode torrents into full-season packs.
+- Scan loop (`tasks::run_scan_loop`, every `SCAN_INTERVAL_SECS`). One tick fetches one provider listing, then runs `engine.observe`, the staging sweep, the same-hash duplicate deletion, identification and the VFS update, the account mirror, dedup, the selection repoint and the daily maintenance.
+- Reconcile job (`watchlist::maintain_lists`, then `reconcile_wanted`, every `WATCHLIST_SYNC_INTERVAL_SECS`) and episode monitor (`monitor_episodes`, every `EPISODE_CHECK_INTERVAL_SECS`); a UI add runs both at once.
+- Jellyfin watch sync (`jellyfin_sync`, every `JELLYFIN_SYNC_INTERVAL_SECS`), only when Jellyfin is configured.
+- Upgrade job (`upgrade::run_upgrade_once`, every `UPGRADE_INTERVAL_SECS`). It re-scores owned titles, stages better cached releases, swaps the `selection`, prunes the copies they replace and consolidates per-episode torrents into season packs.
 
-On a WebDAV read, `dav_fs.rs` resolves the file's `FileLocator` to a CDN URL through `provider.resolve_url` and proxies the bytes through a read-ahead buffer. When the resolve returns `AppError::Unavailable`, or the CDN keeps answering 5xx, it runs a synchronous instant repair (`repair.rs`, bounded to 30 s) that re-adds the torrent by hash.
+On a WebDAV read, `dav_fs.rs` resolves the file's `FileLocator` to a CDN URL (`provider.resolve_url`) and proxies the bytes through a read-ahead buffer. When the resolve returns `AppError::Unavailable`, or the CDN keeps answering 5xx, a synchronous instant repair (`repair.rs`, bounded to 30 s) re-adds the torrent by hash.
 
-State is an embedded redb database (`metadata.db`). All access goes through `store.rs` (`Store`); modules never open transactions inline. The `owned_hashes`, `authoritative_ids`, `selection` and `trakt_tokens` tables are authoritative and exist nowhere else.
+State is an embedded redb database. All access goes through `store.rs` (`Store`); modules never open transactions inline. The `owned_hashes`, `authoritative_ids`, `selection`, `users`, `watchlist`, `list_left`, `leaving` and `watch_state` tables are authoritative and exist nowhere else.
 
 `docs/architecture.md` describes the jobs, the repair path, playback and persistence in full.
 
 | Module | Purpose |
 |--------|---------|
-| `main.rs` | Start-up, `.env` loading, the WebDAV accept loop (connection limit, keepalive, `/trakt` routing), `--healthcheck`, shutdown |
-| `config.rs` | `Config`: all env parsing and validation, `TraktConfig`, `load_dotenv` |
-| `app_state.rs` | `AppState`: the `Clone` bundle of shared handles the jobs carry |
-| `scheduler.rs` | `periodic` / `periodic_after`, and `run`, which spawns the jobs |
-| `tasks.rs` | Scan loop (`scan_tick`), account mirror, dedup, reapers and backfills; the Trakt jobs `sync_trakt`, `reconcile_wanted` and `monitor_episodes` |
-| `provider.rs` | `DebridProvider` trait, `FileLocator`, provider selection, `MockProvider`, helpers the clients share |
+| `main.rs` | Start-up, `.env` loading, the accept loop (connection limit, keepalive, `/ui` routing), `--healthcheck`, shutdown |
+| `config.rs` | `Config`: env parsing and validation, `WatchlistConfig`, `load_dotenv` |
+| `app_state.rs` | `AppState`: the shared handles the jobs carry |
+| `scheduler.rs` | `periodic` helpers, and `run`, which spawns the jobs |
+| `tasks.rs` | Scan loop (`scan_tick`), account mirror, dedup, reapers; `reconcile_wanted`, `monitor_episodes` |
+| `provider.rs` | `DebridProvider` trait, `FileLocator`, provider selection, `MockProvider` |
 | `rd_client.rs` | Real-Debrid client |
 | `torbox_client.rs` | TorBox client |
-| `ratelimit.rs` | `AdaptiveRateLimiter`, shared by the provider, Trakt and scraper clients |
-| `identification.rs` | File-name cleaning and TMDB scoring that identify a torrent as a movie or a show |
-| `tmdb_client.rs` | TMDB search, details, show status and episode air dates |
-| `vfs.rs` | In-memory `Movies/` and `Shows/` tree, canonical episode names, and the episode-code parsing (`parse_se_all`) the engine shares |
-| `dav_fs.rs` | WebDAV view of the VFS; resolves and proxies CDN byte ranges; triggers instant repair |
-| `repair.rs` | Repair state machine and the provider-neutral instant repair |
-| `reacquire.rs` | `materialise`: re-add by hash and select files, for the instant repair only |
-| `read_activity.rs` | `ReadActivity`: the in-memory read tracker behind the idle gates and the start-up grace |
-| `scraper.rs` | `Scraper` trait and `TorrentioScraper`, a paced Stremio-addon client |
-| `release.rs` | Release-name parser, `score` / `rank`, `quality_rank`, `is_target_improvement` |
-| `probe.rs` | MKV/MP4 track reader that checks audio and subtitle languages from the first bytes of a CDN file |
-| `acquire.rs` | `AcquisitionEngine`: optimistic `acquire`, and `observe`, which verifies or rejects `Pending` torrents on every scan tick |
-| `selection.rs` | Points `selection` slots at the best copy already in the account |
-| `upgrade.rs` | Daily upgrade, corrective downgrade and season consolidation; staging and the staging-intent sweep |
-| `wanted.rs` | Pure reconcile core: `reconcile_title` and the Trigger A/B predicates |
-| `trakt_client.rs` | `TraktClient`: device-flow OAuth and the paginated list reads |
-| `enrolment.rs` | Local-network Trakt enrolment page (`/trakt/accounts`) |
-| `jellyfin_client.rs` | Optional Jellyfin change notifications |
-| `store.rs` | `Store`: redb tables, schema v8 and migrations, typed accessors |
+| `ratelimit.rs` | `AdaptiveRateLimiter` |
+| `identification.rs` | File-name cleaning and TMDB scoring that identify a torrent |
+| `tmdb_client.rs` | TMDB search, details, show status, air dates |
+| `vfs.rs` | In-memory `Movies/` and `Shows/` tree, episode names, `parse_se_all` |
+| `dav_fs.rs` | WebDAV view of the VFS; proxies CDN bytes; triggers repair |
+| `repair.rs` | Repair state machine and instant repair |
+| `reacquire.rs` | `materialise`, for the instant repair only |
+| `read_activity.rs` | `ReadActivity`, behind the idle gates |
+| `scraper.rs` | `Scraper` trait and `TorrentioScraper` |
+| `release.rs` | Release-name parser, `score`, `rank`, `quality_rank` |
+| `probe.rs` | MKV/MP4 track reader that checks audio and subtitle languages |
+| `acquire.rs` | `AcquisitionEngine`: optimistic `acquire`, and `observe`, which settles `Pending` torrents |
+| `selection.rs` | Points `selection` slots at the best copy present |
+| `upgrade.rs` | Daily upgrade, corrective downgrade, season consolidation, staging |
+| `wanted.rs` | Pure reconcile core: `reconcile_title` |
+| `watchlist.rs` | List entries, list rules, `maintain_lists` |
+| `watch_state.rs` | Per-user watch state |
+| `fetch_pacing.rs` | Search budget and back-off |
+| `titles.rs` | Cached TMDB details of a title |
+| `users.rs` | Users, roles, sessions, Jellyfin link |
+| `auth.rs` | Passwords, sessions, sign-in |
+| `setup.rs` | First-start setup |
+| `jellyfin_sync.rs` | Jellyfin watch state, Webhook events |
+| `ui/` | The web UI under `/ui` |
+| `jellyfin_client.rs` | Optional Jellyfin client |
+| `store.rs` | `Store`: redb tables, schema v9 and migrations, typed accessors |
 | `error.rs` | `AppError` (`thiserror`) |
-| `mapper.rs` | Library root: module declarations and `now_unix_secs()` |
-| `test_log.rs`, `test_loopback.rs` | Test-only log capture and scripted loopback HTTP server |
+| `mapper.rs` | Library root, `now_unix_secs()` |
+| `test_log.rs`, `test_loopback.rs` | Test-only log capture and loopback HTTP server |
 
 ## Where the detail lives
 
 - `docs/modules/<module>.md`: one page per source module in the table above.
-- `docs/design/providers.md`: the provider abstraction, TorBox specifics, `FileLocator` resolution, rate limiting and retry budgets.
+- `docs/design/providers.md`: the provider abstraction, TorBox specifics, `FileLocator`, rate limiting and retry budgets.
 - `docs/design/repair.md`: instant repair, and when a broken torrent is hidden.
-- `docs/design/identification.md`: how file names become TMDB matches, and what happens during a TMDB outage.
-- `docs/design/acquisition.md`: the acquisition engine, optimistic add with `observe`, and the upgrade engine.
-- `docs/design/trakt.md`: the wanted set, catch-up, the removal lifecycle (Triggers A and B), availability re-acquire and enrolment.
+- `docs/design/identification.md`: how file names become TMDB matches, and TMDB outages.
+- `docs/design/acquisition.md`: the acquisition engine, `observe`, fetch pacing and the upgrade engine.
+- `docs/design/watchlists.md`: the list rules, watch state, users, first-start setup and the tables.
 - `docs/design/account-mirror.md`: how pre-existing torrents become owned records, and what may remove them.
 - `docs/design/database.md`: which open failures recreate the database and which fail startup.
 - `docs/architecture.md`, `docs/configuration.md`, `docs/development.md`: as referenced above.
@@ -118,14 +126,15 @@ State is an embedded redb database (`metadata.db`). All access goes through `sto
 
 ## Rules that hold across modules
 
-- Destructive passes wait for an idle library. Dedup removals, `execute_remove`, the same-hash duplicate deletion and selection repoints defer while any torrent was read within `UPGRADE_IDLE_SECS` (`ReadActivity::all_idle`); an upgrade swap or prune checks the torrents it changes (`torrents_idle`). For one window after start-up the library counts as not idle.
-- A provider listing that comes back empty while torrents were known is suspect (`tasks::listing_is_suspect`). On one, the scan loop runs only `observe`, the Trakt jobs plan no removal and the upgrade pass does nothing.
-- Nothing adds a hash that is already in the account. `acquire` and every upgrade staging site check a provider listing first, because on TorBox the add returns the existing torrent's id and a later rejection would delete that torrent. Each add also claims a staging intent (`Store::claim_staging_intent`), so the mirror never adopts a torrent that is still being checked and the staging sweep can delete one a cancelled job left behind.
-- Account-mirror records (empty provenance: torrents the user added) are owned and upgradeable like engine copies. The Trakt lifecycle removes only engine-acquired hashes, except a show finish-removed under `REMOVE_FINISHED_SHOWS`. Dedup, an upgrade that supersedes the copy and `observe`'s dead-status reap can still remove a mirror copy.
-- A copy with `Manual` provenance (legacy records only) is never removed by the Trakt lifecycle or dedup, and the upgrade engine skips its whole title (invariant M-1).
-- Unknown quality (none recorded, or an untagged resolution or source tier) ranks lowest, but a known resolution is a floor, and a copy above `MAX_RESOLUTION` is never unknown: replacing it is a corrective downgrade behind `ALLOW_RESOLUTION_DOWNGRADE`.
+- Destructive passes wait for an idle library. Dedup removals, `execute_remove`, the same-hash duplicate deletion and selection repoints defer while any torrent was read within `UPGRADE_IDLE_SECS` (`ReadActivity::all_idle`); an upgrade swap or prune checks the torrents it changes (`torrents_idle`). The library counts as not idle for one window after start-up.
+- A provider listing that comes back empty while torrents were known is suspect (`tasks::listing_is_suspect`). On one, the scan loop runs only `observe`, the watchlist jobs plan no removal and the upgrade pass does nothing.
+- Nothing adds a hash that is already in the account. `acquire` and every upgrade staging site check a provider listing first, because on TorBox the add returns the existing torrent's id and a later rejection would delete that torrent. Each add also claims a staging intent (`Store::claim_staging_intent`), so the mirror never adopts a torrent still being checked and the staging sweep can delete one a cancelled job left behind.
+- Account-mirror records (empty provenance: torrents the user added) are owned and upgradeable like engine copies, and the watchlist rule removes them with their title. Dedup, an upgrade that supersedes the copy and `observe`'s dead-status reap can also remove one. A `Manual` copy (legacy records only) is never removed by dedup, and the upgrade engine skips its whole title (invariant M-1).
+- Unknown quality (none recorded, or an untagged resolution or source tier) ranks lowest, but a known resolution is a floor. A copy above `MAX_RESOLUTION` is never unknown: replacing it is a corrective downgrade behind `ALLOW_RESOLUTION_DOWNGRADE`.
 - The upgrade engine adopts only a release whose probe returns `VerifyResult::Pass`, so it never swaps a checked copy for an unchecked one.
-- A Trakt read that fails on any page, or sees the list change mid-read, fails as a whole, and the user's previous `wanted` set is kept. A watchlisted title is never finish-removed.
+- The watchlist rule: a title is kept while any user lists it, and one whose last entry left is removed `REMOVAL_DELAY_SECS` later, whoever added its copies. A title with no leaving time is never removed, and going back on a list cancels the removal. A title with a multi-film copy, or a copy not yet identified, is exempt. A list read that fails (`Store::list_snapshot`) ends the reconcile run before it removes anything.
+- The setup gate: until `Store::setup_finished_at` is set, nothing is fetched or removed: the list rules, both watchlist jobs, the upgrade pass, dedup removals, the same-hash duplicate deletion and `observe`'s reap stay off.
+- Fetches are paced: a reconcile or episode run starts at most `FETCH_BUDGET_PER_RUN` searches, UI-added titles first, and a search that found nothing waits a day, then a week.
 - Episode codes are parsed in one place, `vfs::parse_se_all`, so the VFS and the engine agree on which file supplies which episode.
 - A read fails over to repair only on `AppError::Unavailable` or a persistent CDN 5xx. A 401/403 or a 429 on resolve fails the read without repair.
 - Logs never carry a token, the token-bearing scraper URL or a CDN URL.
@@ -169,4 +178,4 @@ Keep the documentation current in the same commit as the code. A change a user c
 
 Don't share a `CARGO_TARGET_DIR` between git worktrees of this repo. The root package's artifacts get identical names, so one worktree's `cargo test` can run a test binary built from another worktree's sources.
 
-`docs/development.md` describes each live test binary, the supplementary test files, the interactive Trakt test, the toolchain pins, the advisory audit workflow and the notices check.
+`docs/development.md` describes each live test binary, the supplementary test files, the toolchain pins, the advisory audit workflow and the notices check.

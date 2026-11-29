@@ -55,6 +55,9 @@ cargo test --test jellyfin_live_test -- --ignored --show-output
 # the account, and observe still replaces
 # a torrent Real-Debrid reports dead when its record names a movie or an episode (a dead
 # account-mirror show torrent, whose record names no episode, is deleted with no replacement).
+# A database whose first-start setup is not finished fetches and removes nothing at all, and the
+# upgrade pass, dedup removals and observe's dead-torrent reap wait too. Open http://localhost:8080/ui
+# to run setup on a scratch DB_PATH, and sign in there afterwards.
 
 # Docker (single platform, local)
 docker build -t debridmoviemapper .

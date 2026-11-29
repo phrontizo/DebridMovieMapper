@@ -2,7 +2,7 @@
 
 ## SP1 Acquisition Engine (historical)
 
-**SP1 Acquisition Engine (historical — superseded by the SP3 optimistic-add model below; `acquire` no longer materialises/validates/probes synchronously, it adds the best candidate and defers the verdict to `observe`):** When a title is requested (by the SP2 Trakt reconciler — `reconcile_wanted`/`monitor_episodes` — which replaced the temporary `--acquire` CLI), the engine originally ran: (1) **Scrape** — `TorrentioScraper` calls a Stremio-compatible addon (default: Torrentio, URL auto-templated from `<provider>=<token>`; override with `SCRAPER_ADDON_URL`).
+**SP1 Acquisition Engine (historical — superseded by the SP3 optimistic-add model below; `acquire` no longer materialises/validates/probes synchronously, it adds the best candidate and defers the verdict to `observe`):** When a title is requested (by the watchlist jobs, `reconcile_wanted` and `monitor_episodes`, which replaced the temporary `--acquire` CLI), the engine originally ran: (1) **Scrape** — `TorrentioScraper` calls a Stremio-compatible addon (default: Torrentio, URL auto-templated from `<provider>=<token>`; override with `SCRAPER_ADDON_URL`).
 (2) **Score/rank** — `release::parse` extracts resolution, codec, HDR, size, seeders, cached flag, and source tier; `release::rank` hard-filters the resolution ceiling (`MAX_RESOLUTION`), cam/telesync/screener sources, **and uncached zero-seeder (undownloadable) releases** (so the engine never burns acquire attempts on dead torrents or leaves "checking" magnets behind), then sorts by a weighted score: cached availability dominates, then **resolution within the `MAX_RESOLUTION` ceiling** (a user who raises the ceiling to 2160p wants 4K, so resolution outweighs source tier), then source tier [REMUX>BluRay>WEB>HDTV], then progressively smaller **additive** bonuses — HEVC (+5k), HDR (+3k), verifiable container (+2k), bitrate (up to +3k), seeders (up to +2k) — which **combine into the weighted sum rather than forming a strict tie-break chain** (e.g. the HEVC bonus can outweigh a one-step source-tier difference, and bitrate can outweigh the container bonus; `rank` orders by cached, resolution and the language penalty first, then tagged source before untagged, then that sum, so the HEVC bonus never lifts a release with no source tag above a tagged one at the same resolution), with a configured-`AUDIO_LANGUAGE` mismatch applied as a large penalty; see `release::score` for exact magnitudes.
 (The default `AUDIO_LANGUAGE=original` is resolved per-title via `QualityPrefs::with_resolved_audio(original_language, spoken_languages)` **before** ranking — to `Lang(x)` when the title's TMDB original ∪ spoken languages (`config::original_audio_languages`: de-duplicated, original first) is one language, `AudioReq::AnyOf(..)` when several (never produced by parsing the env var), unchanged `Original` when none is known — exactly how `probe::verify` resolves `Original` — so a wrong-language release is down-ranked up front rather than ranking #1, getting optimistically added, and only then being rejected at probe time; a release in a spoken language (e.g. a `fi`-original film whose dialogue is mostly English) is not penalised.
 Accepted trade-off: a dub in a secondary spoken language is accepted too.)
@@ -34,6 +34,22 @@ The staged replacement inherits the provenance of the copies it supersedes (`upg
 
 **Full-season consolidation (unchanged, layered after the per-episode passes):** the same engine finds a CACHED full-season pack covering all aired episodes at same-or-better quality and consolidates scattered per-episode torrents into it, idle-gated; consolidation itself never regresses quality and is not part of the downgrade path.
 No show swap deletes a copy holding a video file with no episode code that its record doesn't account for (an OVA, an anime absolute number in a mirrored pack), since `provides` leaves that file out and no other copy holds it: the slot moves and the old copy stays.
+
+## Fetch budget and back-off
+
+The reconcile job and the episode monitor start the searches that feed `acquire`, and `fetch_pacing.rs` limits them (`docs/design/watchlists.md` gives the reasons).
+Each run starts at most `FETCH_BUDGET_PER_RUN` searches (default 60), one per movie or episode, and what does not fit waits for a later run.
+Titles a user added in the UI go first, oldest entry first.
+A search that ends in `NoAcceptableRelease` is recorded against its movie or episode and is not repeated for a day.
+After a second miss it is repeated weekly.
+`Acquired` and `Pending` clear the record, and so does a new list entry for the title.
+A search that could not run (`TemporarilyUnavailable`, `ProviderBusy`) records nothing and is tried on the next run.
+Once an add finds the provider busy, the run adds nothing more.
+The budget counts searches started: a title the pacer refuses spends nothing, and one whose request cannot be built (no IMDB id anywhere, or a TMDB failure) still spends one unit per run.
+Only these two jobs use the pacer.
+`observe`'s re-scrape of a rejected or dead copy and the upgrade engine's searches are not limited by it.
+
+Until first-start setup is finished the engine adds nothing (`AcquisitionEngine::set_fetching_enabled`), so the jobs return before they search at all.
 
 ## `--acquire` CLI removed
 

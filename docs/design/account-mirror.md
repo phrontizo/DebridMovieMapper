@@ -14,8 +14,15 @@ It trusts the identification: a torrent matched to the wrong title is mirrored u
 README warns operators to check a new deployment's library with `UPGRADE_INTERVAL_SECS=0` first.
 A real guard needs a stored identification confidence or a per-title override; re-running `validate_title` on the owned file name would only repeat the wrong match.
 `observe`'s dead-torrent re-acquire skips only records with **no IMDB id** (can't re-scrape → leave for on-read repair), not by provenance.
+A title the mirror brings into the library that was not there before goes on one user's list.
+`watchlist::assign_direct_adds` gives it to the designated user, chosen on the users page and by default the first admin, with origin `DirectAdd`, unless the title is already on a list or is leaving.
+Another copy of a title already in the library changes no list.
+Until first-start setup is finished it assigns nothing.
+
 The watchlist lifecycle removes a copy the user added like any other copy of its title.
-Once the title has been on no list for `REMOVAL_DELAY_SECS`, the reconcile job removes every copy of it, mirror and engine alike (`tasks::plan_reconcile_ops`, through the idle-gated `execute_remove`).
+A mirror copy is removed with its title when the title leaves its last list: once it has been on no list for `REMOVAL_DELAY_SECS`, the reconcile job removes every copy of it, mirror and engine alike (`tasks::plan_reconcile_ops`, through the idle-gated `execute_remove`).
 A title on any list is never removed by the lifecycle, however much of it anyone has watched.
 A title with a multi-film copy is exempt as a whole, single-film copies included, and so is a title while a copy of it present in the provider listing has no persisted identification, since that copy might hold several films.
+A copy with `Manual` provenance (legacy records only) is removed with its title as well; setup suggests "keep forever" for such a title.
+`docs/design/watchlists.md` has the rules.
 A mirror copy can also be removed by the duplicate-dedup pass, where it competes on quality like any engine copy, by the upgrade engine superseding it with a better release, and by `observe`'s dead-status reap (`fail_and_reacquire`, Real-Debrid statuses only, not idle-gated since the torrent can't be streamed; a movie is replaced, a mirror show record is not).
