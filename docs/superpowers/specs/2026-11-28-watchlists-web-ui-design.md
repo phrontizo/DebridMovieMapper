@@ -41,7 +41,8 @@ Agreed so far for the later stages:
 - Stage 2 also takes what an audit of leftovers found on 29 November 2026, which goes into the same schema step.
   Nobody but the owner runs a `v2` build, so their database is the only one that has to be carried forward.
   A hand-added copy whose files carry no episode code, such as an anime numbered straight through or a special, gets those files mapped to episodes as a fetched copy does, so that dedup can judge it.
-  A hand-added copy is no longer counted as checked when nothing has read its audio and subtitle tracks; the stage's design settles how the wave of upgrades that follows is paced.
+  Every hand-added copy is fully adopted, as the owner decided: its audio and subtitle tracks are read, its quality is recorded, and it is then upgraded like any other copy.
+  The stage's design settles only how that first wave of checks and upgrades is paced.
   The Trakt tables, their stored types, setup's import step and the `Trakt` origin of an entry go, and so do the `InProgress` kind of provenance and the user name a `Watchlist` entry records, which nothing reads.
   A release the service fetched to replace a hand-added copy is shown as "added directly" on the title's page; the record of how a copy arrived is corrected with the rest.
 - A release picked above `MAX_RESOLUTION` stays while `ALLOW_RESOLUTION_DOWNGRADE` is off, which remains the default.
