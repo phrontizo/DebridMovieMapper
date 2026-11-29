@@ -22,8 +22,8 @@ The web UI, served under `/ui` on the WebDAV listener.
 5. `GET /ui/signin`, `POST /ui/signin` and `POST /ui/signout` need no session.
 6. Every other route needs a session.
    Without one, a GET is redirected to `/ui/signin?next=<path and query>`, and any other method answers 401.
-7. `GET /ui` redirects to `/ui/library`.
-   No other page exists yet, so any other path answers 404, with the navigation for the signed-in user.
+7. `GET /ui` redirects to `/ui/library`, and `/ui/users` and every path under it go to the users page (below).
+   Any other path answers 404, with the navigation for the signed-in user.
 
 Both guards log the values they compared at warn level, never a cookie or a form field.
 
@@ -105,11 +105,12 @@ The library form is the only one read up to `MAX_SETUP_FORM_BYTES`; the others k
 Every user id, Trakt name and title a form names is checked against the draft, the stored Trakt names and the library, and an unknown one is dropped.
 
 Each users form checks its user with `users::validate_new` against the users already in the draft, and shows the form again with the name typed, never the password, and the reason.
-A `UserError` reads as one of the sentences of `pages::user_error_message`, which the users page shares: "A name needs 1 to 40 characters.", "That name is already in use.", "A password needs at least 8 characters.", "A user needs a password or a Jellyfin account.", "That Jellyfin account is linked to another user.", "The last admin cannot be removed or demoted.", "At least one admin must keep a password of their own.", "That user no longer exists.", or "The change could not be saved. Try again." for a store failure, whose own text is logged at warn and never shown.
+A `UserError` reads as one of the sentences of `pages::user_error_message`, which the users page shares: "A name needs 1 to 40 characters.", "That name is already in use.", "A password needs at least 8 characters.", "A user needs a password or a Jellyfin account.", "That Jellyfin account is linked to another user.", "The last admin cannot be removed or demoted.", "At least one admin must keep a password of their own.", "That user no longer exists.", "Jellyfin could not be read, so the link was not made. Try again." for a link on the users page, or "The change could not be saved. Try again." for a store failure, whose own text is logged at warn and never shown.
 The pages call what a user is linked to "a Jellyfin account".
 A password is hashed before the draft is written, with `auth::hash_password_limited`, which shares sign-in's limit of four hashes or checks at a time.
 A Jellyfin link is chosen from the users `JellyfinClient::users` lists, and no Jellyfin password is asked for.
 The id a form posts must be on a list read for that request, and the stored user name is the list's, never a form field.
+`pages::chosen_link` makes that check, and `pages::jellyfin_field` draws the choice; the users page uses both too.
 When Jellyfin is not configured, or its list cannot be read, the forms offer no link and say why, and a user then needs a password.
 
 The library step's table shows each title with its year and type, what is known about it ("On Sam's Trakt list", "Sam is partway through", "Nobody has started it", "Everyone who started it has finished"), a tick per draft user, "Keep forever", and "No list: leaves" for a title on no list.
@@ -136,6 +137,57 @@ Each form checks `setup_finished_at` again once it holds that lock, so a form th
 
 Log lines name counts and errors, never the draft, a password or a hash.
 A draft that does not decode is logged by the line and column where it stopped decoding, and setup starts again.
+
+## Users
+
+`pages/users.rs` serves the admin's users page.
+Every route answers 403 to a signed-in user who is not an admin, judged from the user record read for that request, so an admin who is demoted loses the page at once.
+Without a session, step 6 applies: a GET is redirected to sign-in and a POST answers 401.
+The `{id}` in a path is a user id, 16 lowercase hex characters, and any other id answers 404 before any lookup.
+
+| Route | What it does |
+|---|---|
+| `GET /ui/users` | The table of users, the form that adds one, and who receives titles added to the library directly. |
+| `POST /ui/users/add` | Adds a user with a name, a role, and a password, a Jellyfin account or both (`users::add_user`). |
+| `GET /ui/users/{id}/remove` | Says what removing the user does, with the button that does it. |
+| `POST /ui/users/{id}/remove` | Removes the user (`users::remove_user`). |
+| `POST /ui/users/{id}/password` | Sets a password, or clears it when the form sends `clear` (`users::set_password`). |
+| `POST /ui/users/{id}/role` | Makes the user an admin or a user (`users::set_role`); a `role` other than `admin` or `user` answers 400. |
+| `POST /ui/users/{id}/link` | Links the user to a Jellyfin account (`users::link_jellyfin_with_reading`), or unlinks them on an empty choice (`users::link_jellyfin`). |
+| `POST /ui/users/direct-add` | Stores who receives titles added to the library directly. |
+
+The page changes a user only through those `users::` functions and never writes a user record itself.
+A POST that succeeds redirects to `/ui/users`.
+One that a rule refuses shows the page again with status 400, the rule's sentence from `pages::user_error_message` and the name typed into the add form, and changes nothing.
+"Jellyfin could not be read, so the link was not made. Try again." answers 503 instead, and a store failure 500 with "The change could not be saved. Try again.", the store's own text going to the log at warn.
+Password fields are `type="password"` with `autocomplete="new-password"`, and a password is never put back into a form, a redirect or a log line.
+
+The table shows each user's name, role, whether a local password is set, the linked Jellyfin account and the size of their watchlist, next to the forms that change them.
+The Jellyfin column and the link forms appear only when Jellyfin is configured.
+The link forms offer the accounts `JellyfinClient::users` returns, read for the request.
+When that list cannot be read, the page says so and offers no link form.
+A link to an account the list no longer has stays chosen in its form, so sending the form unchanged does not unlink.
+
+A link goes through `users::link_jellyfin_with_reading` (`users.md`), which takes the user's first watch reading as part of the link, so their history from before the link never takes a title off their list.
+Its redirect carries `linked=<id>&finished=<n>`, and the page then says how many titles on that user's list they have already finished, and that those stay until they remove them or watch them again.
+A user added with a link has their watch state read once, with `jellyfin_sync::sync_user`, straight after `users::add_user`; a new user has no entries to protect.
+When that read fails, the user stays, the redirect carries `unread=<id>`, and the page says their watch state is read at the next sync.
+
+Setting or clearing a password ends that user's sessions apart from the one that sent the form (`Store::remove_sessions_of`), so a session opened with a leaked password does not survive the reset.
+When the sessions cannot be ended, the page answers 500 and says so.
+An admin who demotes themselves is sent to `/ui/library`, since the users page is no longer theirs.
+
+The remove page says how many titles are on no other list and will start leaving, as "3 titles are on no other list and will start leaving."
+The number comes from `Store::titles_leaving_if_removed`, which shares its selection with `Store::remove_user`, so it is the size of the set the removal would return at that moment.
+When no title would leave, the page says "No title will start leaving." as a sentence of its own.
+When the lists cannot be read, it answers 503 with a link to try again, and shows neither a count nor the button.
+It also says when the user is the one who receives titles added to the library directly, and who receives them once the user is removed.
+Removing a user removes their sessions with them, so they are signed out.
+An admin who removes themselves, when the rules allow it, gets a response that clears the session cookie and redirects to `/ui/signin`.
+
+The page names who receives titles added to the library directly as `watchlist::designated_among` resolves it: the user the `DIRECT_ADD_USER` setting names while that user exists, else the admin created first.
+`POST /ui/users/direct-add` stores its `user` field under that setting with `Store::set_ui_setting` when it names an existing user; any other value shows "That user no longer exists." and changes nothing.
+The webhook URL is not on this page yet.
 
 ## Forms
 

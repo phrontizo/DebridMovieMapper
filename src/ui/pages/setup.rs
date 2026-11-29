@@ -7,10 +7,9 @@
 //! Trakt name, Jellyfin account and title a form names is checked against the draft, the stored Trakt
 //! names, the list Jellyfin returns and the library, and an unknown one is dropped.
 
-use super::{form_error, message, user_error_message};
+use super::{chosen_link, form_error, jellyfin_field, jellyfin_users, message, user_error_message};
 use crate::auth::{hash_password_limited, random_hex, MIN_PASSWORD_CHARS};
 use crate::error::AppError;
-use crate::jellyfin_client::JellyfinUser;
 use crate::setup::{
     self, DraftUser, Known, LibraryRow, RowChoice, SetupDraft, SetupStep, SetupSummary, SetupWatch,
     SETUP_DRAFT,
@@ -327,48 +326,6 @@ async fn show(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
     }
 }
 
-/// The Jellyfin accounts a link can be chosen from.
-enum JellyfinUsers {
-    NotConfigured,
-    Unreadable,
-    Listed(Vec<JellyfinUser>),
-}
-
-async fn jellyfin_users(ui: &UiService) -> JellyfinUsers {
-    let Some(client) = ui.app.jellyfin_client.as_deref() else {
-        return JellyfinUsers::NotConfigured;
-    };
-    match client.users().await {
-        Ok(users) => JellyfinUsers::Listed(users),
-        Err(e) => {
-            warn!("Setup could not read the Jellyfin user list: {e}");
-            JellyfinUsers::Unreadable
-        }
-    }
-}
-
-const JELLYFIN_UNREADABLE: &str =
-    "Jellyfin could not be read, so no Jellyfin account can be linked now. A user then needs a password.";
-
-/// The link the form chose: none, or a Jellyfin account from the list read for this request, with
-/// the list's name for it. Err with the reason when the list has no such user or cannot be read.
-async fn chosen_link(
-    ui: &UiService,
-    form: &Form,
-) -> Result<Option<(String, String)>, &'static str> {
-    let Some(id) = form.get("jellyfin").filter(|id| !id.is_empty()) else {
-        return Ok(None);
-    };
-    match jellyfin_users(ui).await {
-        JellyfinUsers::Listed(users) => users
-            .into_iter()
-            .find(|u| u.id == id)
-            .map(|u| Some((u.id, u.name)))
-            .ok_or("That Jellyfin account is not on the list Jellyfin gave."),
-        JellyfinUsers::NotConfigured | JellyfinUsers::Unreadable => Err(JELLYFIN_UNREADABLE),
-    }
-}
-
 /// Hash `password` for the draft. `None`, logged, when hashing failed.
 async fn hash(password: &str) -> Option<String> {
     hash_password_limited(password.to_string())
@@ -398,7 +355,7 @@ async fn post_admin(ui: &UiService, mut s: Setup, form: &Form) -> Response<Body>
             format!("The admin needs a password of at least {MIN_PASSWORD_CHARS} characters.");
         return admin_page(ui, &s, name, Some(problem(text))).await;
     }
-    let link = match chosen_link(ui, form).await {
+    let link = match chosen_link(ui.app.jellyfin_client.as_deref(), form).await {
         Ok(link) => link,
         Err(text) => return admin_page(ui, &s, name, Some(problem(text.into()))).await,
     };
@@ -445,7 +402,7 @@ async fn post_add_user(ui: &UiService, mut s: Setup, form: &Form) -> Response<Bo
         _ => Role::User,
     };
     let password = form.get("password").filter(|p| !p.is_empty());
-    let link = match chosen_link(ui, form).await {
+    let link = match chosen_link(ui.app.jellyfin_client.as_deref(), form).await {
         Ok(link) => link,
         Err(text) => return users_page(ui, &s, name, Some(text.into())).await,
     };
@@ -695,34 +652,6 @@ fn problem_line(text: Option<&str>) -> Markup {
     }
 }
 
-/// The Jellyfin account field of a form: a choice from the list Jellyfin gave, or a line saying why
-/// there is none.
-fn jellyfin_field(users: &JellyfinUsers, selected: Option<&str>) -> Markup {
-    match users {
-        JellyfinUsers::NotConfigured => html! {
-            p.hint { "Jellyfin is not set up, so each user needs a password." }
-        },
-        JellyfinUsers::Unreadable => html! { p.problem { (JELLYFIN_UNREADABLE) } },
-        JellyfinUsers::Listed(list) => html! {
-            label for="jellyfin" { "Jellyfin account (optional)" }
-            select #jellyfin name="jellyfin" {
-                option value="" { "Not linked" }
-                @for u in list {
-                    @if selected == Some(u.id.as_str()) {
-                        option value=(u.id) selected { (u.name) }
-                    } @else {
-                        option value=(u.id) { (u.name) }
-                    }
-                }
-            }
-            p.hint {
-                "A user linked to Jellyfin can sign in with their Jellyfin password, and what they "
-                "watch there shapes their watchlist."
-            }
-        },
-    }
-}
-
 /// The admin step. `problem` is the name typed and why the form was refused.
 async fn admin_page(
     ui: &UiService,
@@ -730,7 +659,7 @@ async fn admin_page(
     name: &str,
     problem: Option<(&str, String)>,
 ) -> Response<Body> {
-    let users = jellyfin_users(ui).await;
+    let users = jellyfin_users(ui.app.jellyfin_client.as_deref()).await;
     let linked = s
         .draft
         .users
@@ -776,7 +705,7 @@ async fn users_page(
     name: &str,
     problem: Option<String>,
 ) -> Response<Body> {
-    let users = jellyfin_users(ui).await;
+    let users = jellyfin_users(ui.app.jellyfin_client.as_deref()).await;
     let status = if problem.is_some() {
         StatusCode::BAD_REQUEST
     } else {

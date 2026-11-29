@@ -40,10 +40,11 @@ The rows are checked in that order, so a Trakt list wins over progress.
 A suggestion is never no list.
 
 A user started a title when their state in the watch reading holds any item for it.
-They finished it when `watchlist::movie_finished(watch, None)` holds for a movie, or `watchlist::show_probably_finished(watch, title_record)` for a show.
+They finished it when `watchlist::movie_finished(watch, None)` holds for a movie, or `watchlist::show_probably_finished(watch, title_record)` for a show (`watchlist::probably_finished`).
 The labels, the suggestions and "let the finished titles leave" use that estimate as it is.
 An entry gets `counts_from = now` from `watchlist::new_entry` when its user finished the title by that test, and also for a show whose title record is missing or has no status or no episode count (none or zero) when the user has watched at least one of its regular episodes.
 The episode monitor judges such a show from fresh data on its first run, and an entry with no `counts_from` would then be taken off at once for plays made before setup.
+That rule is `watchlist::counts_as_finished`, which a Jellyfin link made after setup shares (`users.md`).
 Such a show still reads as partway through, so it stays on its watcher's list.
 
 ## The watch reading

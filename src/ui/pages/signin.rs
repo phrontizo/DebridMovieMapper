@@ -124,6 +124,12 @@ pub(crate) async fn sign_out(store: &Store, headers: &HeaderMap) -> Response<Bod
         }
     }
     let mut resp = redirect("/ui/signin");
+    clear_session_cookie(&mut resp, headers);
+    resp
+}
+
+/// Make `resp` clear the session cookie, `Secure` when the request came through a TLS proxy.
+pub(crate) fn clear_session_cookie(resp: &mut Response<Body>, headers: &HeaderMap) {
     let cleared = format!(
         "{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/ui; Max-Age=0{}",
         if behind_tls(headers) { "; Secure" } else { "" }
@@ -131,7 +137,6 @@ pub(crate) async fn sign_out(store: &Store, headers: &HeaderMap) -> Response<Bod
     if let Ok(value) = HeaderValue::from_str(&cleared) {
         resp.headers_mut().insert(header::SET_COOKIE, value);
     }
-    resp
 }
 
 /// Whether a TLS proxy in front says the browser used https (`X-Forwarded-Proto`, first hop).

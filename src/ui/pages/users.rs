@@ -1,0 +1,1331 @@
+//! The admin's users page: the users and their watchlists, adding and removing users, their
+//! passwords, roles and Jellyfin links, and the user who receives titles added to the library
+//! directly.
+//!
+//! Every route needs a session whose user is an admin, checked from the user record read for the
+//! request, and answers 403 to anyone else. Every change to a user goes through `users::`. A path's
+//! user id is 16 lowercase hex characters, and any other is answered 404 before any lookup. A
+//! password is never put back into a form, a redirect or a log line. A POST that succeeds
+//! redirects to the page; one a rule refuses shows the page again with the rule's message.
+
+use super::{
+    chosen_link, form_error, jellyfin_field, jellyfin_users, message, not_found,
+    user_error_message, JellyfinUsers, JELLYFIN_UNREADABLE,
+};
+use crate::auth::MIN_PASSWORD_CHARS;
+use crate::jellyfin_sync::sync_user;
+use crate::ui::html::{layout, Nav};
+use crate::ui::http::{cookie, page, read_form, redirect, Form, FormError, MAX_FORM_BYTES};
+use crate::ui::pages::signin::clear_session_cookie;
+use crate::ui::{Ctx, SESSION_COOKIE};
+use crate::users::{self, NewUser, Role, UserError, UserRecord};
+use crate::watchlist::{designated_among, DIRECT_ADD_USER};
+use dav_server::body::Body;
+use hyper::header::HeaderMap;
+use hyper::{Method, Request, Response, StatusCode};
+use maud::{html, Markup};
+use std::collections::HashMap;
+use tracing::{info, warn};
+
+/// The page.
+const USERS: &str = "/ui/users";
+
+/// Whether a path belongs to this page: `/ui/users` or anything under `/ui/users/`.
+pub(crate) fn is_users_path(path: &str) -> bool {
+    path == USERS || path.starts_with("/ui/users/")
+}
+
+/// Whether `id` has the form of a user id: 16 lowercase hex characters.
+fn is_user_id(id: &str) -> bool {
+    id.len() == 16
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// What a form under `/ui/users/{id}/` does to that user.
+#[derive(Clone, Copy)]
+enum Action {
+    Remove,
+    Password,
+    Role,
+    Link,
+}
+
+enum Route<'a> {
+    List,
+    Add,
+    DirectAdd,
+    User(&'a str, Action),
+}
+
+/// The route a path names, or `None` for a path this page does not have.
+fn route(path: &str) -> Option<Route<'_>> {
+    match path {
+        USERS => return Some(Route::List),
+        "/ui/users/add" => return Some(Route::Add),
+        "/ui/users/direct-add" => return Some(Route::DirectAdd),
+        _ => {}
+    }
+    let (id, action) = path.strip_prefix("/ui/users/")?.split_once('/')?;
+    if !is_user_id(id) {
+        return None;
+    }
+    let action = match action {
+        "remove" => Action::Remove,
+        "password" => Action::Password,
+        "role" => Action::Role,
+        "link" => Action::Link,
+        _ => return None,
+    };
+    Some(Route::User(id, action))
+}
+
+/// Answer a request for this page.
+pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body>
+where
+    B: hyper::body::Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    if ctx.user.role != Role::Admin {
+        return message(
+            StatusCode::FORBIDDEN,
+            Some(&ctx.user),
+            "Admins only",
+            html! { "Only an admin can manage users. " a href="/ui/library" { "Go to the library." } },
+        );
+    }
+    let path = req.uri().path().to_string();
+    let Some(route) = route(&path) else {
+        return not_found(Some(&ctx.user));
+    };
+    match (req.method().clone(), route) {
+        (Method::GET, Route::List) => {
+            let notice = notice(&ctx, req.uri().query()).await;
+            list_page(&ctx, StatusCode::OK, notice, None).await
+        }
+        (Method::GET, Route::User(id, Action::Remove)) => remove_page(&ctx, id).await,
+        (Method::POST, route) => {
+            let headers = req.headers().clone();
+            let form = match read_form(req.into_body(), MAX_FORM_BYTES).await {
+                Ok(form) => form,
+                Err(e) => return form_error(e, Some(&ctx.user)),
+            };
+            match route {
+                Route::List => not_found(Some(&ctx.user)),
+                Route::Add => post_add(&ctx, &form).await,
+                Route::DirectAdd => post_direct_add(&ctx, &form).await,
+                Route::User(id, Action::Remove) => post_remove(&ctx, id, &headers).await,
+                Route::User(id, Action::Password) => {
+                    post_password(&ctx, id, &form, cookie(&headers, SESSION_COOKIE)).await
+                }
+                Route::User(id, Action::Role) => post_role(&ctx, id, &form).await,
+                Route::User(id, Action::Link) => post_link(&ctx, id, &form).await,
+            }
+        }
+        _ => not_found(Some(&ctx.user)),
+    }
+}
+
+// ── the forms ────────────────────────────────────────────────────────────────
+
+/// The page again with why a change was refused: 400 for a rule, 503 when Jellyfin could not be
+/// read, 500 when the store failed. `name` is the name typed into the add form.
+async fn refused(ctx: &Ctx, e: &UserError, name: &str) -> Response<Body> {
+    let status = match e {
+        UserError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        UserError::JellyfinUnreadable => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    list_page(ctx, status, None, Some((user_error_message(e), name))).await
+}
+
+/// `POST /ui/users/add`: a user with a name, a role, and a password, a Jellyfin account or both.
+/// A linked user's watch state is read once at once; when that read fails the user stays, and the
+/// page says it is read at the next sync.
+async fn post_add(ctx: &Ctx, form: &Form) -> Response<Body> {
+    let name = form.get("name").unwrap_or_default();
+    let role = match form.get("role") {
+        Some("admin") => Role::Admin,
+        _ => Role::User,
+    };
+    let client = ctx.app.jellyfin_client.as_deref();
+    let jellyfin = match chosen_link(client, form).await {
+        Ok(link) => link,
+        Err(text) => {
+            return list_page(ctx, StatusCode::BAD_REQUEST, None, Some((text, name))).await
+        }
+    };
+    let new = NewUser {
+        name: name.to_string(),
+        role,
+        password: form
+            .get("password")
+            .filter(|p| !p.is_empty())
+            .map(str::to_string),
+        jellyfin,
+    };
+    let user = match users::add_user(&ctx.app.store, new, ctx.now).await {
+        Ok(user) => user,
+        Err(e) => return refused(ctx, &e, name).await,
+    };
+    if let (Some(client), Some(_)) = (client, &user.jellyfin_user_id) {
+        if let Err(e) = sync_user(&ctx.app.store, client, &user, ctx.now).await {
+            warn!(
+                "The watch state of new user {} was not read from Jellyfin: {e}",
+                user.id
+            );
+            return redirect(&format!("{USERS}?unread={}", user.id));
+        }
+    }
+    redirect(USERS)
+}
+
+/// `POST /ui/users/{id}/password`: set a password, or clear it with `clear`. Either ends the
+/// user's sessions apart from the one that sent the form, since sessions opened with the old
+/// password must not survive a reset.
+async fn post_password(ctx: &Ctx, id: &str, form: &Form, session: Option<&str>) -> Response<Body> {
+    let store = &ctx.app.store;
+    let password = match form.get("clear") {
+        Some(_) => None,
+        None => Some(form.get("password").unwrap_or_default()),
+    };
+    if let Err(e) = users::set_password(store, id, password).await {
+        return refused(ctx, &e, "").await;
+    }
+    match store
+        .remove_sessions_of(id.to_string(), session.map(str::to_string))
+        .await
+    {
+        Ok(ended) => {
+            if ended > 0 {
+                info!("Ended {ended} session(s) of user {id} after a password change");
+            }
+            redirect(USERS)
+        }
+        Err(e) => {
+            warn!("The sessions of user {id} were not ended after a password change: {e}");
+            message(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some(&ctx.user),
+                "Sessions not ended",
+                html! {
+                    "The password was changed, but the sessions opened with the old one could not "
+                    "be ended. " a href=(USERS) { "Set the password again" } " to try once more."
+                },
+            )
+        }
+    }
+}
+
+/// `POST /ui/users/{id}/role`: make the user an admin or a user. An admin who demotes themselves
+/// goes to the library, as this page is no longer theirs.
+async fn post_role(ctx: &Ctx, id: &str, form: &Form) -> Response<Body> {
+    let role = match form.get("role") {
+        Some("admin") => Role::Admin,
+        Some("user") => Role::User,
+        _ => return form_error(FormError::Malformed, Some(&ctx.user)),
+    };
+    match users::set_role(&ctx.app.store, id, role).await {
+        Ok(()) if id == ctx.user.id && role == Role::User => redirect("/ui/library"),
+        Ok(()) => redirect(USERS),
+        Err(e) => refused(ctx, &e, "").await,
+    }
+}
+
+/// `POST /ui/users/{id}/link`: link the user to the Jellyfin account the form chose from the list
+/// read for this request, taking their first reading with the link
+/// ([`users::link_jellyfin_with_reading`]), or unlink them on an empty choice. After a link the
+/// page says how many titles on their list they have already finished.
+async fn post_link(ctx: &Ctx, id: &str, form: &Form) -> Response<Body> {
+    let store = &ctx.app.store;
+    let client = ctx.app.jellyfin_client.as_deref();
+    let link = match chosen_link(client, form).await {
+        Ok(link) => link,
+        Err(text) => return list_page(ctx, StatusCode::BAD_REQUEST, None, Some((text, ""))).await,
+    };
+    let result = match (link, client) {
+        (None, _) => users::link_jellyfin(store, id, None, ctx.now)
+            .await
+            .map(|()| USERS.to_string()),
+        (Some(link), Some(client)) => {
+            users::link_jellyfin_with_reading(store, client, id, link, ctx.now)
+                .await
+                .map(|reading| format!("{USERS}?linked={id}&finished={}", reading.already_finished))
+        }
+        // `chosen_link` gives a link only from a list a client read.
+        (Some(_), None) => Err(UserError::JellyfinUnreadable),
+    };
+    match result {
+        Ok(to) => redirect(&to),
+        Err(e) => refused(ctx, &e, "").await,
+    }
+}
+
+/// `POST /ui/users/{id}/remove`: remove the user, their entries and their sessions. An admin who
+/// removes themselves is signed out.
+async fn post_remove(ctx: &Ctx, id: &str, headers: &HeaderMap) -> Response<Body> {
+    match users::remove_user(&ctx.app.store, id, ctx.now).await {
+        Ok(leaving) => {
+            info!(
+                "Removed user {id}; {} title(s) started leaving",
+                leaving.len()
+            );
+            if id == ctx.user.id {
+                let mut resp = redirect("/ui/signin");
+                clear_session_cookie(&mut resp, headers);
+                return resp;
+            }
+            redirect(USERS)
+        }
+        Err(e) => refused(ctx, &e, "").await,
+    }
+}
+
+/// `POST /ui/users/direct-add`: the user who receives titles added to the library directly. The
+/// form's `user` must name an existing user.
+async fn post_direct_add(ctx: &Ctx, form: &Form) -> Response<Body> {
+    let store = &ctx.app.store;
+    let id = form.get("user").unwrap_or_default();
+    if !is_user_id(id) || store.get_user(id.to_string()).await.is_none() {
+        return refused(ctx, &UserError::NotFound, "").await;
+    }
+    match store.set_ui_setting(DIRECT_ADD_USER, id.to_string()).await {
+        Ok(()) => redirect(USERS),
+        Err(e) => refused(ctx, &UserError::from(e), "").await,
+    }
+}
+
+// ── the pages ────────────────────────────────────────────────────────────────
+
+/// "1 title", "3 titles".
+fn titles(n: usize) -> String {
+    format!("{n} title{}", if n == 1 { "" } else { "s" })
+}
+
+/// What the page says after a change that succeeded, from the query its redirect carried: a link
+/// (`linked=<id>&finished=<n>`), or a user added whose watch state could not be read
+/// (`unread=<id>`). Anything else, or a user who no longer exists, says nothing.
+async fn notice(ctx: &Ctx, query: Option<&str>) -> Option<String> {
+    let query = Form::parse(query?.as_bytes()).ok()?;
+    let named = |field: &str| {
+        query
+            .get(field)
+            .filter(|id| is_user_id(id))
+            .map(str::to_string)
+    };
+    if let Some(id) = named("linked") {
+        let finished: usize = query.get("finished")?.parse().ok()?;
+        let name = ctx.app.store.get_user(id).await?.name;
+        let what = match finished {
+            0 => format!("{name} has not finished any of the titles on their list."),
+            1 => format!(
+                "{name} has already finished 1 title on their list, which stays there until they \
+                 remove it or watch it again."
+            ),
+            n => format!(
+                "{name} has already finished {n} titles on their list, which stay there until \
+                 they remove them or watch them again."
+            ),
+        };
+        return Some(format!("{name} is linked to Jellyfin. {what}"));
+    }
+    let name = ctx.app.store.get_user(named("unread")?).await?.name;
+    Some(format!(
+        "{name} was added, but Jellyfin could not be read just now. Their watch state is read at \
+         the next sync."
+    ))
+}
+
+/// The users page. `notice` says what the last change did, and `problem` why it was refused with
+/// the name typed into the add form.
+async fn list_page(
+    ctx: &Ctx,
+    status: StatusCode,
+    notice: Option<String>,
+    problem: Option<(&str, &str)>,
+) -> Response<Body> {
+    let store = &ctx.app.store;
+    let mut users = store.all_users().await;
+    users.sort_by(|a, b| {
+        (a.created_at, a.name.to_lowercase(), &a.id).cmp(&(
+            b.created_at,
+            b.name.to_lowercase(),
+            &b.id,
+        ))
+    });
+    let sizes: Option<HashMap<String, usize>> = match store.list_snapshot().await {
+        Ok(lists) => {
+            let mut sizes = HashMap::new();
+            for e in lists.entries {
+                *sizes.entry(e.user_id).or_default() += 1;
+            }
+            Some(sizes)
+        }
+        Err(e) => {
+            warn!("The users page could not read the watchlists: {e}");
+            None
+        }
+    };
+    let jellyfin = jellyfin_users(ctx.app.jellyfin_client.as_deref()).await;
+    let configured = !matches!(jellyfin, JellyfinUsers::NotConfigured);
+    let setting = store.ui_setting(DIRECT_ADD_USER).await;
+    let designated = designated_among(&users, setting.as_deref());
+    let (problem, typed) = problem.map_or((None, ""), |(text, name)| (Some(text), name));
+    page(
+        status,
+        layout(
+            "Users",
+            Some(&ctx.user),
+            Nav::Users,
+            html! {
+                div.users {
+                    h1 { "Users" }
+                    @if let Some(notice) = &notice {
+                        p.notice role="status" { (notice) }
+                    }
+                    @if let Some(problem) = problem {
+                        p.problem role="alert" { (problem) }
+                    }
+                    @if matches!(jellyfin, JellyfinUsers::Unreadable) {
+                        p.problem { (JELLYFIN_UNREADABLE) }
+                    }
+                    div.scroll {
+                        table.list {
+                            thead {
+                                tr {
+                                    th { "Name" }
+                                    th { "Role" }
+                                    th { "Own password" }
+                                    @if configured { th { "Jellyfin account" } }
+                                    th { "Watchlist" }
+                                    th {}
+                                }
+                            }
+                            tbody {
+                                @for u in &users {
+                                    @let size = sizes.as_ref().map(|s| s.get(&u.id).copied().unwrap_or(0));
+                                    (user_row(u, &ctx.user, size, &jellyfin))
+                                }
+                            }
+                        }
+                    }
+                    h2 { "Add a user" }
+                    form.fields method="post" action="/ui/users/add" {
+                        label for="name" { "Name" }
+                        input #name type="text" name="name" value=(typed) maxlength="40" required;
+                        label for="role" { "Role" }
+                        select #role name="role" {
+                            option value="user" { "User" }
+                            option value="admin" { "Admin" }
+                        }
+                        label for="password" { "Password (optional with a Jellyfin account)" }
+                        input #password type="password" name="password"
+                            minlength=(MIN_PASSWORD_CHARS) autocomplete="new-password";
+                        @if !matches!(jellyfin, JellyfinUsers::Unreadable) {
+                            (jellyfin_field(&jellyfin, None))
+                        }
+                        button type="submit" { "Add user" }
+                    }
+                    h2 { "Titles added to the library directly" }
+                    p {
+                        "A title someone adds to the library outside this page, and that is on no "
+                        "list, goes on one user's list. "
+                        @match designated {
+                            Some(u) => { "They go on " (u.name) "'s list." }
+                            None => { "There is no admin, so they go on no list." }
+                        }
+                    }
+                    form.row method="post" action="/ui/users/direct-add" {
+                        label for="direct" { "Give them to" }
+                        select #direct name="user" {
+                            @for u in &users {
+                                @if designated.is_some_and(|d| d.id == u.id) {
+                                    option value=(u.id) selected { (u.name) }
+                                } @else {
+                                    option value=(u.id) { (u.name) }
+                                }
+                            }
+                        }
+                        button type="submit" { "Save" }
+                    }
+                }
+            },
+        ),
+    )
+}
+
+/// One user's row: their name, role, password and link, each with the form that changes it, the
+/// size of their watchlist, and the way to remove them.
+fn user_row(
+    u: &UserRecord,
+    me: &UserRecord,
+    size: Option<usize>,
+    jellyfin: &JellyfinUsers,
+) -> Markup {
+    let base = format!("{USERS}/{}", u.id);
+    html! {
+        tr {
+            td {
+                (u.name)
+                @if u.id == me.id { " " span.dim { "(you)" } }
+            }
+            td {
+                form.row method="post" action=(format!("{base}/role")) {
+                    select name="role" aria-label=(format!("Role of {}", u.name)) {
+                        option value="user" selected[u.role == Role::User] { "User" }
+                        option value="admin" selected[u.role == Role::Admin] { "Admin" }
+                    }
+                    button.secondary type="submit" { "Change" }
+                }
+            }
+            td {
+                @if u.password_hash.is_some() { "Set" } @else { span.dim { "None" } }
+                form.row method="post" action=(format!("{base}/password")) {
+                    input type="password" name="password" minlength=(MIN_PASSWORD_CHARS)
+                        autocomplete="new-password" required
+                        aria-label=(format!("New password for {}", u.name));
+                    button.secondary type="submit" { "Set password" }
+                }
+                @if u.password_hash.is_some() && u.jellyfin_user_id.is_some() {
+                    form.row method="post" action=(format!("{base}/password")) {
+                        input type="hidden" name="clear" value="1";
+                        button.secondary type="submit" { "Clear password" }
+                    }
+                }
+            }
+            @if !matches!(jellyfin, JellyfinUsers::NotConfigured) {
+                td {
+                    @match (&u.jellyfin_user_id, &u.jellyfin_username) {
+                        (Some(_), Some(name)) => (name),
+                        (Some(id), None) => (id),
+                        (None, _) => span.dim { "Not linked" },
+                    }
+                    @if let JellyfinUsers::Listed(list) = jellyfin {
+                        (link_form(u, &base, list))
+                    }
+                }
+            }
+            td {
+                @match size {
+                    Some(0) => span.dim { "No titles" },
+                    Some(n) => (titles(n)),
+                    None => span.dim { "Not read" },
+                }
+            }
+            td { a href=(format!("{base}/remove")) { "Remove" } }
+        }
+    }
+}
+
+/// The form that links `u` to one of the Jellyfin accounts in `list`, or unlinks them. A link to an
+/// account the list no longer has stays chosen, so sending the form unchanged does not unlink.
+fn link_form(u: &UserRecord, base: &str, list: &[crate::jellyfin_client::JellyfinUser]) -> Markup {
+    let current = u.jellyfin_user_id.as_deref();
+    let listed = current.is_some_and(|id| list.iter().any(|j| j.id == id));
+    html! {
+        form.row method="post" action=(format!("{base}/link")) {
+            select name="jellyfin" aria-label=(format!("Jellyfin account of {}", u.name)) {
+                option value="" { "Not linked" }
+                @if let (Some(id), false) = (current, listed) {
+                    option value=(id) selected {
+                        (u.jellyfin_username.as_deref().unwrap_or(id))
+                    }
+                }
+                @for j in list {
+                    @if current == Some(j.id.as_str()) {
+                        option value=(j.id) selected { (j.name) }
+                    } @else {
+                        option value=(j.id) { (j.name) }
+                    }
+                }
+            }
+            button.secondary type="submit" { "Link" }
+        }
+    }
+}
+
+/// What the remove page says will leave.
+fn leaving_text(n: usize) -> String {
+    match n {
+        0 => "No title will start leaving.".into(),
+        1 => "1 title is on no other list and will start leaving.".into(),
+        n => format!("{n} titles are on no other list and will start leaving."),
+    }
+}
+
+/// `GET /ui/users/{id}/remove`: what removing the user does, and the button that does it. The
+/// count of titles that start leaving comes from the selection the removal uses
+/// (`Store::titles_leaving_if_removed`); when the lists cannot be read the page offers a retry
+/// instead of a count.
+async fn remove_page(ctx: &Ctx, id: &str) -> Response<Body> {
+    let store = &ctx.app.store;
+    let users = store.all_users().await;
+    let Some(user) = users.iter().find(|u| u.id == id) else {
+        return message(
+            StatusCode::NOT_FOUND,
+            Some(&ctx.user),
+            "User not found",
+            html! { (user_error_message(&UserError::NotFound)) " " a href=(USERS) { "Back to the users." } },
+        );
+    };
+    let here = format!("{USERS}/{id}/remove");
+    let leaving = match store.titles_leaving_if_removed(id.to_string()).await {
+        Ok(titles) => titles.len(),
+        Err(e) => {
+            warn!("The remove page could not read the watchlists: {e}");
+            return message(
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(&ctx.user),
+                "Watchlists not read",
+                html! {
+                    "The watchlists could not be read, so what would leave the library is not "
+                    "known. Nothing has been changed. " a href=(here) { "Try again" }
+                },
+            );
+        }
+    };
+    let setting = store.ui_setting(DIRECT_ADD_USER).await;
+    let receives = designated_among(&users, setting.as_deref()).is_some_and(|d| d.id == user.id);
+    let others: Vec<UserRecord> = users.iter().filter(|u| u.id != user.id).cloned().collect();
+    let next = designated_among(&others, setting.as_deref());
+    page(
+        StatusCode::OK,
+        layout(
+            "Remove a user",
+            Some(&ctx.user),
+            Nav::Users,
+            html! {
+                div.users {
+                    h1 { "Remove " (user.name) }
+                    p {
+                        "Their watchlist and what they have watched are removed with them, and they "
+                        "are signed out."
+                    }
+                    p { (leaving_text(leaving)) }
+                    @if receives {
+                        p {
+                            (user.name) " receives the titles added to the library directly. "
+                            @match next {
+                                Some(n) => { "Once " (user.name) " is removed, " (n.name) " receives them." }
+                                None => { "Once " (user.name) " is removed, nobody receives them." }
+                            }
+                        }
+                    }
+                    div.actions {
+                        form.inline method="post" action=(here) {
+                            button type="submit" { "Remove " (user.name) }
+                        }
+                        a href=(USERS) { "Keep " (user.name) }
+                    }
+                }
+            },
+        ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::auth::new_token;
+    use crate::store::Store;
+    use crate::test_loopback::{serve_fn, Reply};
+    use crate::ui::test_support::*;
+    use crate::ui::{UiService, SESSION_COOKIE};
+    use crate::users::{add_user, NewUser, Role, SessionRecord, UserRecord};
+    use crate::vfs::MediaType;
+    use crate::watchlist::{new_entry, EntryOrigin, ListChange, DIRECT_ADD_USER};
+    use hyper::StatusCode;
+
+    /// A UI after setup over an empty library with one user, Alex: an admin with the password
+    /// "password1" and no Jellyfin link, signed in with `token`.
+    struct Fixture {
+        ui: UiService,
+        store: Store,
+        alex: UserRecord,
+        token: String,
+    }
+
+    /// [`Fixture`], with a Jellyfin client for `jellyfin` (a base URL) when given.
+    async fn fixture(jellyfin: Option<&str>) -> Fixture {
+        let f = before_setup(jellyfin).await;
+        crate::tasks::test_support::finish_setup(&f.store).await;
+        let alex = person(&f.store, "Alex", Role::Admin).await;
+        let token = session(&f.store, &alex).await;
+        Fixture {
+            ui: f.ui,
+            store: f.store,
+            alex,
+            token,
+        }
+    }
+
+    /// A user with the password "password1".
+    async fn person(store: &Store, name: &str, role: Role) -> UserRecord {
+        let new = NewUser {
+            name: name.into(),
+            role,
+            password: Some("password1".into()),
+            jellyfin: None,
+        };
+        add_user(store, new, 2).await.unwrap()
+    }
+
+    /// A new session for `user`, and its token.
+    async fn session(store: &Store, user: &UserRecord) -> String {
+        let token = new_token();
+        let rec = SessionRecord {
+            user_id: user.id.clone(),
+            expires_at: crate::now_unix_secs() + 3600,
+        };
+        store.put_session(token.clone(), rec).await.unwrap();
+        token
+    }
+
+    fn signed(req: Req, token: &str) -> Req {
+        with_header(req, "cookie", &format!("{SESSION_COOKIE}={token}"))
+    }
+
+    /// Put each of `titles` on `user`'s list, as added in the UI.
+    async fn list(store: &Store, user: &UserRecord, titles: &[(MediaType, u64)]) {
+        let changes = titles
+            .iter()
+            .map(|(media_type, id)| {
+                ListChange::Add(new_entry(
+                    &user.id,
+                    media_type.clone(),
+                    *id,
+                    EntryOrigin::Ui,
+                    10,
+                    false,
+                ))
+            })
+            .collect();
+        store.apply_list_changes(changes, 10).await.unwrap();
+    }
+
+    impl Fixture {
+        async fn get(&self, path: &str) -> (StatusCode, String) {
+            let resp = self.ui.handle(signed(get(path), &self.token)).await;
+            (resp.status(), body_text(resp).await)
+        }
+
+        async fn post(&self, path: &str, form: &str) -> hyper::Response<dav_server::body::Body> {
+            self.ui.handle(signed(post(path, form), &self.token)).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_user_who_is_not_an_admin_gets_403_on_every_users_route() {
+        let f = fixture(None).await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        let jo_token = session(&f.store, &jo).await;
+        let (alex, jo_id) = (f.alex.id.clone(), jo.id.clone());
+        let before = (
+            f.store.all_users().await,
+            f.store.ui_setting(DIRECT_ADD_USER).await,
+        );
+        for req in [
+            get("/ui/users"),
+            post("/ui/users/add", "name=Kim&role=admin&password=password1"),
+            get(&format!("/ui/users/{alex}/remove")),
+            post(&format!("/ui/users/{alex}/remove"), ""),
+            post(&format!("/ui/users/{alex}/password"), "password=taken-over"),
+            post(&format!("/ui/users/{jo_id}/role"), "role=admin"),
+            post(&format!("/ui/users/{alex}/link"), "jellyfin="),
+            post("/ui/users/direct-add", &format!("user={jo_id}")),
+        ] {
+            let what = format!("{} {}", req.method(), req.uri());
+            let resp = f.ui.handle(signed(req, &jo_token)).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{what}");
+        }
+        assert_eq!(
+            (
+                f.store.all_users().await,
+                f.store.ui_setting(DIRECT_ADD_USER).await
+            ),
+            before
+        );
+        // Without a session, a GET goes to sign-in and a POST answers 401, as on every page.
+        let resp = f.ui.handle(get("/ui/users")).await;
+        assert_eq!(location(&resp), "/ui/signin?next=%2Fui%2Fusers");
+        let resp =
+            f.ui.handle(post(&format!("/ui/users/{jo_id}/role"), "role=admin"))
+                .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(f.store.get_user(jo_id).await.unwrap().role, Role::User);
+    }
+
+    // Security point: the role is checked from the user record read for each request.
+    #[tokio::test]
+    async fn an_admin_who_is_demoted_loses_the_users_page_at_once() {
+        let f = fixture(None).await;
+        let kim = person(&f.store, "Kim", Role::Admin).await;
+        let kim_token = session(&f.store, &kim).await;
+        let resp = f.ui.handle(signed(get("/ui/users"), &kim_token)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = f
+            .post(&format!("/ui/users/{}/role", kim.id), "role=user")
+            .await;
+        assert_eq!(location(&resp), "/ui/users");
+        let resp = f.ui.handle(signed(get("/ui/users"), &kim_token)).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn adding_a_user_shows_them_in_the_table() {
+        let f = fixture(None).await;
+        let resp = f
+            .post("/ui/users/add", "name=Jo&role=user&password=password2")
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), "/ui/users");
+        let jo = f
+            .store
+            .all_users()
+            .await
+            .into_iter()
+            .find(|u| u.name == "Jo")
+            .expect("Jo was added");
+        assert_eq!(jo.role, Role::User);
+        assert!(crate::auth::verify_password(
+            "password2",
+            jo.password_hash.as_deref().unwrap()
+        ));
+        let (status, body) = f.get("/ui/users").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<td>Jo</td>"), "{body}");
+        assert!(
+            body.contains(&format!("action=\"/ui/users/{}/role\"", jo.id)),
+            "{body}"
+        );
+        assert!(body.contains("No titles"), "{body}");
+        assert!(!body.contains("password2"));
+        // The add form asks for a new password, and so does each row's.
+        assert!(
+            body.matches("type=\"password\" name=\"password\"").count()
+                == body.matches("autocomplete=\"new-password\"").count()
+                && body.contains("autocomplete=\"new-password\""),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rule_that_fails_shows_its_message_and_changes_nothing() {
+        let f = fixture(None).await;
+        person(&f.store, "Jo", Role::User).await;
+        let before = f.store.all_users().await;
+        let resp = f
+            .post("/ui/users/add", "name=jo&role=admin&password=secret-three")
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(resp).await;
+        assert!(body.contains("That name is already in use."), "{body}");
+        assert!(
+            body.contains("value=\"jo\""),
+            "the name typed is kept: {body}"
+        );
+        assert!(!body.contains("secret-three"));
+        assert_eq!(f.store.all_users().await, before);
+        // The other forms show their rule's message the same way, and change nothing.
+        let alex = &f.alex.id;
+        for (path, form, text) in [
+            (
+                format!("/ui/users/{alex}/role"),
+                "role=user",
+                "The last admin cannot be removed or demoted.",
+            ),
+            (
+                format!("/ui/users/{alex}/password"),
+                "password=short",
+                "A password needs at least 8 characters.",
+            ),
+            (
+                format!("/ui/users/{alex}/password"),
+                "clear=1",
+                "At least one admin must keep a password of their own.",
+            ),
+            (
+                format!("/ui/users/{alex}/remove"),
+                "",
+                "The last admin cannot be removed or demoted.",
+            ),
+        ] {
+            let resp = f.post(&path, form).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path} {form}");
+            let body = body_text(resp).await;
+            assert!(body.contains(text), "{path} {form}: {body}");
+            assert!(!body.contains("short\""), "{body}");
+            assert_eq!(f.store.all_users().await, before, "{path} {form}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_remove_page_says_how_many_titles_will_start_leaving() {
+        let f = fixture(None).await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        let titles = [
+            (MediaType::Movie, 1),
+            (MediaType::Movie, 2),
+            (MediaType::Show, 3),
+            (MediaType::Movie, 4),
+        ];
+        list(&f.store, &jo, &titles).await;
+        list(&f.store, &f.alex, &[(MediaType::Movie, 4)]).await;
+        let (status, body) = f.get(&format!("/ui/users/{}/remove", jo.id)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains("3 titles are on no other list and will start leaving."),
+            "{body}"
+        );
+        assert!(
+            body.contains(&format!("action=\"/ui/users/{}/remove\"", jo.id)),
+            "{body}"
+        );
+        assert_eq!(
+            f.store.all_list_entries().await.len(),
+            5,
+            "the page changes nothing"
+        );
+        assert!(f.store.get_user(jo.id).await.is_some());
+    }
+
+    // Notes ruling 7
+    #[tokio::test]
+    async fn the_remove_page_says_when_nothing_leaves_and_who_receives_direct_adds_next() {
+        let f = fixture(None).await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        list(&f.store, &jo, &[(MediaType::Movie, 4)]).await;
+        list(&f.store, &f.alex, &[(MediaType::Movie, 4)]).await;
+        f.store
+            .set_ui_setting(DIRECT_ADD_USER, jo.id.clone())
+            .await
+            .unwrap();
+        let (_, body) = f.get(&format!("/ui/users/{}/remove", jo.id)).await;
+        assert!(
+            body.contains("<p>No title will start leaving.</p>"),
+            "{body}"
+        );
+        assert!(!body.contains("0 titles"), "{body}");
+        assert!(
+            body.contains("Jo receives the titles added to the library directly."),
+            "{body}"
+        );
+        assert!(
+            body.contains("Once Jo is removed, Alex receives them."),
+            "{body}"
+        );
+        // Alex does not receive them while the setting names Jo.
+        let (_, body) = f.get(&format!("/ui/users/{}/remove", f.alex.id)).await;
+        assert!(!body.contains("receives the titles"), "{body}");
+    }
+
+    // Notes ruling 7
+    #[tokio::test]
+    async fn when_the_lists_cannot_be_read_the_remove_page_offers_a_retry_and_no_count() {
+        let f = fixture(None).await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        f.store.make_watchlist_table_unreadable();
+        let path = format!("/ui/users/{}/remove", jo.id);
+        let (status, body) = f.get(&path).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            body.contains(&format!("href=\"{path}\">Try again</a>")),
+            "{body}"
+        );
+        assert!(!body.contains("will start leaving"), "{body}");
+        assert!(!body.contains(&format!("action=\"{path}\"")), "{body}");
+    }
+
+    #[tokio::test]
+    async fn removing_a_user_removes_their_entries_and_signs_them_out() {
+        let f = fixture(None).await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        list(
+            &f.store,
+            &jo,
+            &[(MediaType::Movie, 1), (MediaType::Movie, 2)],
+        )
+        .await;
+        list(&f.store, &f.alex, &[(MediaType::Movie, 2)]).await;
+        let jo_token = session(&f.store, &jo).await;
+        let resp = f.ui.handle(signed(get("/ui/library"), &jo_token)).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "Jo is signed in");
+
+        let resp = f.post(&format!("/ui/users/{}/remove", jo.id), "").await;
+
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), "/ui/users");
+        assert!(f.store.get_user(jo.id.clone()).await.is_none());
+        let left: Vec<String> = f
+            .store
+            .all_list_entries()
+            .await
+            .into_iter()
+            .map(|e| e.user_id)
+            .collect();
+        assert_eq!(left, vec![f.alex.id.clone()]);
+        let leaving: Vec<_> = f
+            .store
+            .all_leaving()
+            .await
+            .into_iter()
+            .map(|(media_type, id, _)| (media_type, id))
+            .collect();
+        assert_eq!(leaving, vec![(MediaType::Movie, 1)]);
+        assert!(f.store.get_session(jo_token.clone()).await.is_none());
+        let resp = f.ui.handle(signed(get("/ui/library"), &jo_token)).await;
+        assert_eq!(location(&resp), "/ui/signin?next=%2Fui%2Flibrary");
+        let (status, body) = f.get("/ui/users").await;
+        assert_eq!(status, StatusCode::OK, "the admin is still signed in");
+        assert!(!body.contains("<td>Jo</td>"), "{body}");
+    }
+
+    // Notes ruling 8
+    #[tokio::test]
+    async fn an_admin_who_removes_themselves_is_signed_out() {
+        let f = fixture(None).await;
+        let kim = person(&f.store, "Kim", Role::Admin).await;
+        let kim_token = session(&f.store, &kim).await;
+        let resp =
+            f.ui.handle(signed(
+                post(&format!("/ui/users/{}/remove", kim.id), ""),
+                &kim_token,
+            ))
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), "/ui/signin");
+        let cookie = resp.headers()["set-cookie"].to_str().unwrap();
+        assert!(
+            cookie.starts_with("dmm_session=;") && cookie.contains("Max-Age=0"),
+            "{cookie}"
+        );
+        assert!(f.store.get_user(kim.id).await.is_none());
+        assert!(f.store.get_session(kim_token).await.is_none());
+        // The last admin with a password cannot go, and stays signed in.
+        let resp = f.post(&format!("/ui/users/{}/remove", f.alex.id), "").await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(resp.headers().get("set-cookie").is_none());
+        assert!(f.store.get_user(f.alex.id.clone()).await.is_some());
+    }
+
+    // Notes ruling 6
+    #[tokio::test]
+    async fn setting_or_clearing_a_password_ends_that_users_other_sessions() {
+        let jellyfin = fake_jellyfin(false).await;
+        let f = fixture(Some(&jellyfin.base)).await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        let jo_sessions = [session(&f.store, &jo).await, session(&f.store, &jo).await];
+        let alex_other = session(&f.store, &f.alex).await;
+
+        let resp = f
+            .post(
+                &format!("/ui/users/{}/password", jo.id),
+                "password=new-password1",
+            )
+            .await;
+        assert_eq!(location(&resp), "/ui/users");
+        for token in &jo_sessions {
+            assert!(f.store.get_session(token.clone()).await.is_none());
+        }
+        let hash = f.store.get_user(jo.id.clone()).await.unwrap().password_hash;
+        assert!(crate::auth::verify_password(
+            "new-password1",
+            &hash.unwrap()
+        ));
+        // An admin who sets their own keeps the session that sent the form, and no other.
+        let resp = f
+            .post(
+                &format!("/ui/users/{}/password", f.alex.id),
+                "password=new-password2",
+            )
+            .await;
+        assert_eq!(location(&resp), "/ui/users");
+        assert!(f.store.get_session(f.token.clone()).await.is_some());
+        assert!(f.store.get_session(alex_other).await.is_none());
+        // Clearing a password ends the sessions too.
+        let resp = f
+            .post(&format!("/ui/users/{}/link", jo.id), "jellyfin=jf-jo")
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let jo_token = session(&f.store, &jo).await;
+        let resp = f
+            .post(&format!("/ui/users/{}/password", jo.id), "clear=1")
+            .await;
+        assert_eq!(location(&resp), "/ui/users");
+        assert_eq!(
+            f.store.get_user(jo.id.clone()).await.unwrap().password_hash,
+            None
+        );
+        assert!(f.store.get_session(jo_token).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn linking_shows_the_accounts_jellyfin_returns_and_sets_tracking_since() {
+        let jellyfin = fake_jellyfin(false).await;
+        let f = fixture(Some(&jellyfin.base)).await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        let (_, body) = f.get("/ui/users").await;
+        assert!(
+            body.contains("<option value=\"jf-jo\">jo</option>"),
+            "{body}"
+        );
+        assert!(
+            body.contains("<option value=\"jf-sam\">sam</option>"),
+            "{body}"
+        );
+        let link = format!("/ui/users/{}/link", jo.id);
+        assert!(body.contains(&format!("action=\"{link}\"")), "{body}");
+
+        // An id Jellyfin did not list is refused.
+        let resp = f.post(&link, "jellyfin=jf-evil").await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(f.store.get_user(jo.id.clone()).await.unwrap(), jo);
+
+        // The stored name is the list's, whatever the form says.
+        let before = crate::now_unix_secs();
+        let resp = f.post(&link, "jellyfin=jf-jo&jellyfin_name=mallory").await;
+        let after = crate::now_unix_secs();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let linked = f.store.get_user(jo.id.clone()).await.unwrap();
+        assert_eq!(linked.jellyfin_user_id.as_deref(), Some("jf-jo"));
+        assert_eq!(linked.jellyfin_username.as_deref(), Some("jo"));
+        let since = linked.tracking_since.unwrap();
+        assert!((before..=after).contains(&since), "{since}");
+        let (_, body) = f.get(location(&resp)).await;
+        assert!(body.contains("Jo is linked to Jellyfin."), "{body}");
+        assert!(
+            body.contains("Jo has not finished any of the titles on their list."),
+            "{body}"
+        );
+
+        // An empty choice unlinks.
+        let resp = f.post(&link, "jellyfin=").await;
+        assert_eq!(location(&resp), "/ui/users");
+        let unlinked = f.store.get_user(jo.id).await.unwrap();
+        assert_eq!(unlinked.jellyfin_user_id, None);
+        assert_eq!(unlinked.tracking_since, Some(since));
+    }
+
+    // Notes ruling 5
+    #[tokio::test]
+    async fn after_a_link_the_page_says_how_many_listed_titles_are_already_finished() {
+        // On the fake Jellyfin, jf-sam has played movie 1.
+        let jellyfin = fake_jellyfin(false).await;
+        let f = fixture(Some(&jellyfin.base)).await;
+        let kim = person(&f.store, "Kim", Role::User).await;
+        crate::setup::test_support::own(&f.store, MediaType::Movie, 1).await;
+        list(
+            &f.store,
+            &kim,
+            &[(MediaType::Movie, 1), (MediaType::Movie, 2)],
+        )
+        .await;
+        let resp = f
+            .post(&format!("/ui/users/{}/link", kim.id), "jellyfin=jf-sam")
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let (_, body) = f.get(location(&resp)).await;
+        assert!(
+            body.contains(
+                "Kim has already finished 1 title on their list, which stays there until they \
+                 remove it or watch it again."
+            ),
+            "{body}"
+        );
+        crate::watchlist::maintain_lists(&f.store, crate::now_unix_secs() + 60)
+            .await
+            .unwrap();
+        assert_eq!(f.store.all_list_entries().await.len(), 2);
+        assert!(f.store.all_leaving().await.is_empty());
+    }
+
+    // Notes ruling 5
+    #[tokio::test]
+    async fn a_link_jellyfin_cannot_read_is_not_made_and_says_so() {
+        let jellyfin = fake_jellyfin(true).await;
+        let f = fixture(Some(&jellyfin.base)).await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        let resp = f
+            .post(&format!("/ui/users/{}/link", jo.id), "jellyfin=jf-jo")
+            .await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_text(resp).await;
+        assert!(
+            body.contains("Jellyfin could not be read, so the link was not made. Try again."),
+            "{body}"
+        );
+        assert_eq!(f.store.get_user(jo.id.clone()).await.unwrap(), jo);
+    }
+
+    // Notes ruling 5b
+    #[tokio::test]
+    async fn adding_a_linked_user_reads_their_watch_state_once() {
+        // On the fake Jellyfin, jf-sam has played movie 1.
+        let jellyfin = fake_jellyfin(false).await;
+        let f = fixture(Some(&jellyfin.base)).await;
+        let resp = f
+            .post("/ui/users/add", "name=Kim&role=user&jellyfin=jf-sam")
+            .await;
+        assert_eq!(location(&resp), "/ui/users");
+        let kim = f
+            .store
+            .all_users()
+            .await
+            .into_iter()
+            .find(|u| u.name == "Kim")
+            .unwrap();
+        assert_eq!(kim.jellyfin_username.as_deref(), Some("sam"));
+        let watch = f
+            .store
+            .get_watch(kim.id, MediaType::Movie, 1)
+            .await
+            .unwrap();
+        assert_eq!(watch.watched(None), vec![(0, 0)]);
+        let item_reads = jellyfin
+            .heads()
+            .iter()
+            .filter(|h| h.contains("userId=jf-sam"))
+            .count();
+        assert_eq!(item_reads, 1);
+
+        // When that read fails, the user stays and the page says when it is read.
+        let jellyfin = fake_jellyfin(true).await;
+        let f = fixture(Some(&jellyfin.base)).await;
+        let resp = f
+            .post("/ui/users/add", "name=Kim&role=user&jellyfin=jf-sam")
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let kim = f
+            .store
+            .all_users()
+            .await
+            .into_iter()
+            .find(|u| u.name == "Kim");
+        assert!(kim.is_some(), "the user stays");
+        let (_, body) = f.get(location(&resp)).await;
+        assert!(
+            body.contains(
+                "Kim was added, but Jellyfin could not be read just now. Their watch state is \
+                 read at the next sync."
+            ),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_jellyfin_column_is_absent_without_jellyfin() {
+        let f = fixture(None).await;
+        person(&f.store, "Jo", Role::User).await;
+        let (_, body) = f.get("/ui/users").await;
+        assert!(body.contains("<th>Own password</th>"), "{body}");
+        assert!(!body.contains("<th>Jellyfin account</th>"), "{body}");
+        assert!(!body.contains("/link\""), "{body}");
+        assert!(!body.contains("name=\"jellyfin\""), "{body}");
+
+        let jellyfin = fake_jellyfin(false).await;
+        let f = fixture(Some(&jellyfin.base)).await;
+        person(&f.store, "Jo", Role::User).await;
+        let (_, body) = f.get("/ui/users").await;
+        assert!(body.contains("<th>Jellyfin account</th>"), "{body}");
+        assert!(body.contains("/link\""), "{body}");
+    }
+
+    // Notes ruling 4
+    #[tokio::test]
+    async fn when_jellyfins_user_list_cannot_be_read_the_page_says_so_and_offers_no_link() {
+        let jellyfin = serve_fn(|_| Reply::json(404, "{}")).await;
+        let f = fixture(Some(&jellyfin.base)).await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        let (status, body) = f.get("/ui/users").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Jellyfin could not be read"), "{body}");
+        assert!(body.contains("<th>Jellyfin account</th>"), "{body}");
+        assert!(!body.contains("/link\""), "{body}");
+        assert!(!body.contains("name=\"jellyfin\""), "{body}");
+        let resp = f
+            .post(&format!("/ui/users/{}/link", jo.id), "jellyfin=jf-jo")
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(f.store.get_user(jo.id.clone()).await.unwrap(), jo);
+    }
+
+    #[tokio::test]
+    async fn the_designated_user_can_be_changed() {
+        let f = fixture(None).await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        let (_, body) = f.get("/ui/users").await;
+        assert!(body.contains("They go on Alex's list."), "{body}");
+        let resp = f
+            .post("/ui/users/direct-add", &format!("user={}", jo.id))
+            .await;
+        assert_eq!(location(&resp), "/ui/users");
+        assert_eq!(
+            f.store.ui_setting(DIRECT_ADD_USER).await,
+            Some(jo.id.clone())
+        );
+        let (_, body) = f.get("/ui/users").await;
+        assert!(body.contains("They go on Jo's list."), "{body}");
+        assert!(
+            body.contains(&format!("<option value=\"{}\" selected>Jo</option>", jo.id)),
+            "{body}"
+        );
+        // An id that names no user changes nothing.
+        for id in ["ffffffffffffffff", "not-a-user"] {
+            let resp = f.post("/ui/users/direct-add", &format!("user={id}")).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{id}");
+            assert!(body_text(resp)
+                .await
+                .contains("That user no longer exists."));
+            assert_eq!(
+                f.store.ui_setting(DIRECT_ADD_USER).await,
+                Some(jo.id.clone())
+            );
+        }
+    }
+
+    // Notes ruling 3
+    #[tokio::test]
+    async fn a_path_whose_user_id_is_not_sixteen_lowercase_hex_characters_is_not_found() {
+        let f = fixture(None).await;
+        let upper = f.alex.id.to_uppercase();
+        for path in [
+            format!("/ui/users/{upper}/remove"),
+            "/ui/users/0123/remove".to_string(),
+            "/ui/users/0123456789abcdefg/remove".to_string(),
+            "/ui/users/../remove".to_string(),
+            format!("/ui/users/{}/nothing", f.alex.id),
+            "/ui/users/".to_string(),
+        ] {
+            let (status, _) = f.get(&path).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        }
+        let resp = f
+            .post(&format!("/ui/users/{upper}/role"), "role=user")
+            .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        // A well-formed id that names no user.
+        let (status, body) = f.get("/ui/users/ffffffffffffffff/remove").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.contains("That user no longer exists."), "{body}");
+    }
+
+    #[tokio::test]
+    async fn names_reach_the_users_page_as_text_and_it_speaks_of_the_library() {
+        let f = fixture(None).await;
+        let odd = person(&f.store, "<b>Jo</b>", Role::User).await;
+        for path in [
+            "/ui/users".to_string(),
+            format!("/ui/users/{}/remove", odd.id),
+        ] {
+            let (_, body) = f.get(&path).await;
+            assert!(
+                body.contains("&lt;b&gt;Jo&lt;/b&gt;") && !body.contains("<b>Jo</b>"),
+                "{path}: {body}"
+            );
+            let lower = body.to_lowercase();
+            for word in ["torrent", "debrid", "cached"] {
+                assert!(!lower.contains(word), "{word}: {body}");
+            }
+        }
+    }
+}

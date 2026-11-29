@@ -2,19 +2,29 @@
 
 pub(crate) mod setup;
 pub(crate) mod signin;
+pub(crate) mod users;
 
 use super::html::{layout, Nav};
-use super::http::{page, redirect, FormError};
+use super::http::{page, redirect, Form, FormError};
 use super::Ctx;
+use crate::jellyfin_client::{JellyfinClient, JellyfinUser};
 use crate::users::{UserError, UserRecord};
 use dav_server::body::Body;
-use hyper::{Method, Response, StatusCode};
+use hyper::{Method, Request, Response, StatusCode};
 use maud::{html, Markup};
 use tracing::warn;
 
 /// Answer a request from a signed-in user.
-pub(crate) fn signed_in(ctx: Ctx, method: &Method, path: &str) -> Response<Body> {
-    match (method, path) {
+pub(crate) async fn signed_in<B>(ctx: Ctx, req: Request<B>) -> Response<Body>
+where
+    B: hyper::body::Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let path = req.uri().path().to_string();
+    if users::is_users_path(&path) {
+        return users::handle(ctx, req).await;
+    }
+    match (req.method(), path.as_str()) {
         (&Method::GET, "/ui" | "/ui/") => redirect("/ui/library"),
         _ => not_found(Some(&ctx.user)),
     }
@@ -64,10 +74,87 @@ pub(crate) fn user_error_message(e: &UserError) -> &'static str {
             "At least one admin must keep a password of their own."
         }
         UserError::NotFound => "That user no longer exists.",
+        UserError::JellyfinUnreadable => {
+            "Jellyfin could not be read, so the link was not made. Try again."
+        }
         UserError::Store(text) => {
             warn!("A user change could not be saved: {text}");
             "The change could not be saved. Try again."
         }
+    }
+}
+
+// ── choosing a Jellyfin account ──────────────────────────────────────────────
+
+/// The Jellyfin accounts a link can be chosen from.
+pub(crate) enum JellyfinUsers {
+    NotConfigured,
+    Unreadable,
+    Listed(Vec<JellyfinUser>),
+}
+
+/// The list Jellyfin gives now, read for one request. A failed read is logged at warn.
+pub(crate) async fn jellyfin_users(client: Option<&JellyfinClient>) -> JellyfinUsers {
+    let Some(client) = client else {
+        return JellyfinUsers::NotConfigured;
+    };
+    match client.users().await {
+        Ok(users) => JellyfinUsers::Listed(users),
+        Err(e) => {
+            warn!("The Jellyfin user list could not be read: {e}");
+            JellyfinUsers::Unreadable
+        }
+    }
+}
+
+pub(crate) const JELLYFIN_UNREADABLE: &str =
+    "Jellyfin could not be read, so no Jellyfin account can be linked now. A user then needs a password.";
+
+/// The link a form's `jellyfin` field chose: none for an empty choice, or a Jellyfin account on the
+/// list read for this request, with the list's name for it and never a name from the form. Err with
+/// the reason when the list has no such account or cannot be read.
+pub(crate) async fn chosen_link(
+    client: Option<&JellyfinClient>,
+    form: &Form,
+) -> Result<Option<(String, String)>, &'static str> {
+    let Some(id) = form.get("jellyfin").filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    match jellyfin_users(client).await {
+        JellyfinUsers::Listed(users) => users
+            .into_iter()
+            .find(|u| u.id == id)
+            .map(|u| Some((u.id, u.name)))
+            .ok_or("That Jellyfin account is not on the list Jellyfin gave."),
+        JellyfinUsers::NotConfigured | JellyfinUsers::Unreadable => Err(JELLYFIN_UNREADABLE),
+    }
+}
+
+/// The Jellyfin account field of a form: a choice from the list Jellyfin gave, or a line saying why
+/// there is none.
+pub(crate) fn jellyfin_field(users: &JellyfinUsers, selected: Option<&str>) -> Markup {
+    match users {
+        JellyfinUsers::NotConfigured => html! {
+            p.hint { "Jellyfin is not set up, so each user needs a password." }
+        },
+        JellyfinUsers::Unreadable => html! { p.problem { (JELLYFIN_UNREADABLE) } },
+        JellyfinUsers::Listed(list) => html! {
+            label for="jellyfin" { "Jellyfin account (optional)" }
+            select #jellyfin name="jellyfin" {
+                option value="" { "Not linked" }
+                @for u in list {
+                    @if selected == Some(u.id.as_str()) {
+                        option value=(u.id) selected { (u.name) }
+                    } @else {
+                        option value=(u.id) { (u.name) }
+                    }
+                }
+            }
+            p.hint {
+                "A user linked to Jellyfin can sign in with their Jellyfin password, and what they "
+                "watch there shapes their watchlist."
+            }
+        },
     }
 }
 

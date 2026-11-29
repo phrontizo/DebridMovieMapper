@@ -15,7 +15,7 @@ use crate::users::{Role, UserRecord};
 use crate::vfs::MediaType;
 use crate::wanted::is_regular_episode;
 use crate::watch_state::{ItemWatch, TitleWatch, WatchUpdate, MOVIE_ITEM};
-use crate::watchlist::{movie_finished, new_entry, show_probably_finished, EntryOrigin, ListEntry};
+use crate::watchlist::{counts_as_finished, new_entry, probably_finished, EntryOrigin, ListEntry};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tracing::info;
 
@@ -361,38 +361,6 @@ fn with_trakt(draft: &SetupDraft, wanted: &[WantedRecord], watch: &SetupWatch) -
     out
 }
 
-/// Whether `watch` says its user has finished the title: a played movie, or a show
-/// `show_probably_finished` judges done from its title record. The table's labels, the
-/// suggestions and "let the finished titles leave" use this estimate.
-fn finished(
-    watch: Option<&TitleWatch>,
-    media_type: &MediaType,
-    title: Option<&TitleRecord>,
-) -> bool {
-    match media_type {
-        MediaType::Movie => movie_finished(watch, None),
-        MediaType::Show => show_probably_finished(watch, title),
-    }
-}
-
-/// Whether an entry counts from `now`: the title is [`finished`], or it is a show whose record
-/// cannot tell (missing, or with no status or no episode count) and the user has watched one of
-/// its regular episodes. The episode monitor judges such a show from fresh data, and without
-/// `counts_from` it would take the entry off at once for plays made before setup.
-fn counts_as_finished(
-    watch: Option<&TitleWatch>,
-    media_type: &MediaType,
-    title: Option<&TitleRecord>,
-) -> bool {
-    if finished(watch, media_type, title) {
-        return true;
-    }
-    let unjudged = title.is_none_or(|t| t.status.is_none() || t.episode_count.unwrap_or(0) == 0);
-    *media_type == MediaType::Show
-        && unjudged
-        && watch.is_some_and(|w| w.watched(None).iter().any(is_regular_episode))
-}
-
 /// `watch` with every time at or after `now` lowered to `now - 1`, so no item the commit writes
 /// counts as watched at the `counts_from = now` an entry may get.
 fn before(mut watch: SetupWatch, now: u64) -> SetupWatch {
@@ -466,7 +434,7 @@ pub(crate) fn plan(draft: &SetupDraft, inputs: &SetupInputs, watch: &SetupWatch,
                 continue;
             }
             started += 1;
-            if !finished(state, &title.0, inputs.titles.get(title)) {
+            if !probably_finished(state, &title.0, inputs.titles.get(title)) {
                 part_way.push(u.id.clone());
             }
         }

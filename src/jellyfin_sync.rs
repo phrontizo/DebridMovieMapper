@@ -147,8 +147,21 @@ pub(crate) fn updates_for(
     updates
 }
 
+/// The time an undated item takes in a sync at `now`. On the user's first reading, when the store
+/// holds no watch state for them at all, everything Jellyfin reports happened before tracking
+/// began, so it is timed one second before `tracking_since` (or before `now` when that is unset).
+/// Timed at the sync, it would count as the user having just started the title. Afterwards an
+/// undated item is new since the last sync and takes the time of the sync.
+fn undated_stamp(user: &UserRecord, first_reading: bool, now: u64) -> u64 {
+    if first_reading {
+        user.tracking_since.unwrap_or(now).saturating_sub(1)
+    } else {
+        now
+    }
+}
+
 /// Write one user's Jellyfin watch state to the store, returning how many items were updated.
-/// A failed read returns its error and writes nothing.
+/// A failed read, of Jellyfin or of the store, returns its error and writes nothing.
 pub async fn sync_user(
     store: &Store,
     jellyfin: &JellyfinClient,
@@ -159,6 +172,7 @@ pub async fn sync_user(
         return Ok(0);
     };
     let items = jellyfin.user_items(jellyfin_user_id).await?;
+    let first_reading = !store.has_watch_state(user.id.clone()).await?;
     let mount = jellyfin.mount_path();
     let titles: HashSet<(MediaType, u64)> = items
         .iter()
@@ -174,7 +188,8 @@ pub async fn sync_user(
             previous.insert((media_type, tmdb_id), w);
         }
     }
-    let updates = updates_for(&items, mount, &previous, now);
+    let stamp = undated_stamp(user, first_reading, now);
+    let updates = updates_for(&items, mount, &previous, stamp);
     let count = updates.len();
     if count > 0 {
         store.merge_watch(user.id.clone(), updates).await?;
@@ -621,7 +636,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(w.watched(None), vec![MOVIE_ITEM]);
-        assert_eq!(w.items[0].last_played_at, Some(2000));
+        // The user's first reading, with no tracking time set: an undated play is timed one
+        // second before the sync.
+        assert_eq!(w.items[0].last_played_at, Some(1999));
     }
 
     #[tokio::test]
@@ -686,8 +703,11 @@ mod tests {
                 quality: None,
             };
             store.put_owned("h1".into(), copy).await.unwrap();
-            // Ten minutes into the film, not played to the end.
-            let server = jellyfin_with(vec![movie_json(45745, false, 6_000_000_000)], false).await;
+            // Ten minutes into the film, not played to the end, at 1500: after tracking began. (A
+            // first reading's undated item counts as before tracking began, and starts nothing.)
+            let mut started = movie_json(45745, false, 6_000_000_000);
+            started["UserData"]["LastPlayedDate"] = serde_json::json!("1970-01-01T00:25:00Z");
+            let server = jellyfin_with(vec![started], false).await;
 
             let outcome = sync_and_maintain_lists(&store, &client(&server), 2000).await;
 
@@ -715,6 +735,99 @@ mod tests {
             };
             assert_eq!(entries, expected, "{setup}");
         }
+    }
+
+    /// An item with no date, played to the end or `ticks` into it.
+    fn undated_json(
+        id: &str,
+        kind: &str,
+        tmdb: Option<u64>,
+        path: Option<&str>,
+        ticks: u64,
+    ) -> serde_json::Value {
+        let mut item = serde_json::json!({
+            "Id": id, "Type": kind,
+            "UserData": {"PlaybackPositionTicks": ticks, "Played": ticks == 0}
+        });
+        if let Some(tmdb) = tmdb {
+            item["ProviderIds"] = serde_json::json!({"Tmdb": tmdb.to_string()});
+        }
+        if let Some(path) = path {
+            item["Path"] = serde_json::json!(path);
+        }
+        item
+    }
+
+    // Task 17 notes, ruling 5a
+    #[tokio::test]
+    async fn a_first_reading_times_an_undated_item_before_tracking_began_and_starts_nothing() {
+        use crate::setup::test_support::own;
+        // Jo was linked at 1000 and has no watch state yet. Jellyfin reports, with no dates, a
+        // library movie played, a library movie half watched and an episode of a library show
+        // played. All of it happened before the link.
+        let store = Store::in_memory();
+        crate::tasks::test_support::finish_setup(&store).await;
+        let mut jo = user("u1", Some("jf1"));
+        jo.tracking_since = Some(1000);
+        store.put_user(jo.clone()).await.unwrap();
+        own(&store, MediaType::Movie, 1).await;
+        own(&store, MediaType::Movie, 2).await;
+        own(&store, MediaType::Show, 3).await;
+        let episode = "/mnt/media/Shows/Three [tmdbid-3]/Season 01/Three - S01E01.mkv";
+        let server = jellyfin_with(
+            vec![
+                undated_json("i1", "Movie", Some(1), None, 0),
+                undated_json("i2", "Movie", Some(2), None, 6_000_000_000),
+                undated_json("i3", "Episode", None, Some(episode), 0),
+            ],
+            false,
+        )
+        .await;
+
+        assert_eq!(
+            sync_user(&store, &client(&server), &jo, 5000)
+                .await
+                .unwrap(),
+            3
+        );
+        crate::watchlist::maintain_lists(&store, 5000)
+            .await
+            .unwrap();
+
+        let entries = store.all_list_entries().await;
+        assert!(
+            entries.is_empty(),
+            "nothing the user did before the link puts a title on their list: {entries:?}"
+        );
+        let times: Vec<(u64, Option<u64>)> = store
+            .all_watch()
+            .await
+            .into_iter()
+            .map(|(_, _, id, w)| (id, w.items[0].last_played_at))
+            .collect();
+        assert_eq!(times, vec![(1, Some(999)), (2, Some(999)), (3, Some(999))]);
+    }
+
+    // Task 17 notes, ruling 5a
+    #[tokio::test]
+    async fn once_a_user_has_watch_state_an_undated_new_item_is_timed_at_the_sync() {
+        let store = Store::in_memory();
+        let mut jo = user("u1", Some("jf1"));
+        jo.tracking_since = Some(1000);
+        store
+            .merge_watch("u1".into(), vec![played_movie(45745)])
+            .await
+            .unwrap();
+        let server =
+            jellyfin_with(vec![undated_json("i1", "Movie", Some(7), None, 0)], false).await;
+        sync_user(&store, &client(&server), &jo, 5000)
+            .await
+            .unwrap();
+        let w = store
+            .get_watch("u1".into(), MediaType::Movie, 7)
+            .await
+            .unwrap();
+        assert_eq!(w.items[0].last_played_at, Some(5000));
     }
 
     #[tokio::test]

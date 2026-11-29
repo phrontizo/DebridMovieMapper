@@ -317,3 +317,37 @@ table.list td {
 .summary {
   margin: 1rem 0;
 }
+
+/* The users page. */
+
+.users h1 {
+  margin: 0 0 0.75rem;
+  font-size: 1.4rem;
+}
+
+.users h2 {
+  margin: 1.75rem 0 0.4rem;
+  font-size: 1.15rem;
+}
+
+.notice {
+  margin: 0 0 1rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-bar);
+}
+
+form.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0.2rem 0;
+}
+
+form.row select,
+form.row input[type="password"] {
+  width: auto;
+  min-width: 8rem;
+}

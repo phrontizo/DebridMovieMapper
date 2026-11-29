@@ -80,6 +80,17 @@ pub enum ListChange {
         added_at: u64,
         counts_from: Option<u64>,
     },
+    /// Make an entry count watching from `counts_from`, because its user has already finished the
+    /// title by watch state the entry was made without (a Jellyfin link made after the entry).
+    /// Applied only while the stored entry has this `added_at` and no `counts_from`; otherwise it
+    /// changes nothing. It changes nothing else about the entry and never touches the leaving table.
+    CountFrom {
+        user_id: String,
+        media_type: MediaType,
+        tmdb_id: u64,
+        added_at: u64,
+        counts_from: u64,
+    },
 }
 
 /// New activity: the newest watch time is later than both `tracking_since` and `left_at`.
@@ -130,6 +141,40 @@ pub fn show_probably_finished(watch: Option<&TitleWatch>, title: Option<&TitleRe
         })
         .unwrap_or(0);
     watched >= count as usize
+}
+
+/// Whether `watch` says its user has finished the title: a played movie, or a show
+/// [`show_probably_finished`] judges done from its title record. First-start setup's labels, its
+/// suggestions and "let the finished titles leave" use this estimate.
+pub(crate) fn probably_finished(
+    watch: Option<&TitleWatch>,
+    media_type: &MediaType,
+    title: Option<&TitleRecord>,
+) -> bool {
+    match media_type {
+        MediaType::Movie => movie_finished(watch, None),
+        MediaType::Show => show_probably_finished(watch, title),
+    }
+}
+
+/// Whether an entry made or kept against `watch` counts watching from now: the title is
+/// [`probably_finished`], or it is a show whose record cannot tell (missing, or with no status or
+/// no episode count) and the user has watched one of its regular episodes. The episode monitor
+/// judges such a show from fresh data, and without `counts_from` it would take the entry off at
+/// once for plays made before the entry counted them. First-start setup and a Jellyfin link made
+/// later (`users::link_jellyfin_with_reading`) share this rule.
+pub(crate) fn counts_as_finished(
+    watch: Option<&TitleWatch>,
+    media_type: &MediaType,
+    title: Option<&TitleRecord>,
+) -> bool {
+    if probably_finished(watch, media_type, title) {
+        return true;
+    }
+    let unjudged = title.is_none_or(|t| t.status.is_none() || t.episode_count.unwrap_or(0) == 0);
+    *media_type == MediaType::Show
+        && unjudged
+        && watch.is_some_and(|w| w.watched(None).iter().any(is_regular_episode))
 }
 
 /// `counts_from` is `Some(now)` exactly when `already_finished`.
@@ -321,20 +366,27 @@ pub async fn assign_direct_adds(
     give_to_designated_user(store, titles, now).await
 }
 
-/// The designated user's id: the user [`DIRECT_ADD_USER`] names while that user exists, else the
-/// admin with the earliest `created_at` (the lower id on a tie). `None` when there is no admin.
-async fn designated_user(store: &Store) -> Option<String> {
-    let users = store.all_users().await;
-    if let Some(id) = store.ui_setting(DIRECT_ADD_USER).await {
-        if users.iter().any(|u| u.id == id) {
-            return Some(id);
-        }
+/// The designated user among `users`, given the stored [`DIRECT_ADD_USER`] value: the user it names
+/// while that user is among them, else the admin with the earliest `created_at` (the lower id on a
+/// tie). `None` when there is no admin.
+pub(crate) fn designated_among<'a>(
+    users: &'a [UserRecord],
+    setting: Option<&str>,
+) -> Option<&'a UserRecord> {
+    if let Some(named) = setting.and_then(|id| users.iter().find(|u| u.id == id)) {
+        return Some(named);
     }
     users
         .iter()
         .filter(|u| u.role == crate::users::Role::Admin)
         .min_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)))
-        .map(|u| u.id.clone())
+}
+
+/// The designated user's id, by [`designated_among`] over the stored users.
+async fn designated_user(store: &Store) -> Option<String> {
+    let users = store.all_users().await;
+    let setting = store.ui_setting(DIRECT_ADD_USER).await;
+    designated_among(&users, setting.as_deref()).map(|u| u.id.clone())
 }
 
 /// Whether `user_id` has already finished the title, by their stored watch state: a played movie,

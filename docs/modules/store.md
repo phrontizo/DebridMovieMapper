@@ -11,6 +11,7 @@ Tests build a fresh store with `Store::in_memory()` over the test-only `from_dat
 Schema v9 adds three tables for the web UI, created by `ensure_schema` with no migration step.
 The `users` table holds `UserRecord`s keyed by user id (`put_user`, `get_user`, `all_users`).
 The `sessions` table holds `SessionRecord`s keyed by session token (`put_session`, `get_session`, `remove_session`, and `prune_sessions_before`, which deletes every session that expired before a given time in one transaction).
+`remove_sessions_of` ends every session of one user except the one a given token names, in one transaction, and returns how many it ended; a row that does not decode is left for `prune_sessions_before`.
 The `ui_settings` table holds string values keyed by setting name (`ui_setting`, `set_ui_setting`).
 `setup_finished_at` reads the `meta` key of the same name and returns `None` while it is absent or 0.
 `commit_setup` is the one write that finishes first-start setup (`setup.md`), and the only code outside `users.rs` that writes a user record.
@@ -35,6 +36,7 @@ The `leaving` table maps a `title_key` to the time its last entry left, and a ti
 An `Add` also deletes that user's `list_left` row for the title, a `Remove` of an existing entry writes one, and a `Remove` or `SetKeep` of an entry that does not exist changes nothing.
 A `RemoveFinished` takes an entry off only while the stored entry is the one the decision was made on: the same `added_at` and `counts_from`, and not kept forever.
 It then writes the `list_left` row with `LeftReason::Finished` and keeps the leaving rule as a `Remove` does; otherwise it changes nothing.
+A `CountFrom` sets an entry's `counts_from` only while the stored entry has the `added_at` it names and no `counts_from`, changes nothing else, and touches no leaving row.
 `set_leaving_if_unlisted` starts the clock for titles nobody lists and keeps an older clock, and `clear_leaving` drops one.
 `clear_leaving_where_unowned` clears, in one write transaction, the leaving row and the fetch misses of every title that has a leaving row and no owned record at all, and returns those titles sorted.
 A storage error on the owned table fails the call and changes nothing, since an owned record left unread would make its title look unowned.
@@ -43,12 +45,16 @@ An owned row that is read but will not deserialise is logged and skipped, as `al
 It fails on any read error, on an entry or left record that does not decode, and on a leaving key that names no title, where the three `all_*` accessors log and skip.
 The list rules read through it, because a title missing from a partial read would look unlisted (`watchlist.md`).
 `remove_user` deletes the user, their sessions, their entries and their `list_left` rows in one transaction, and returns the titles that started leaving, sorted by type and id.
+`titles_leaving_if_removed` previews that set without writing: the titles on the user's list that no other user lists.
+Both choose them with one private function over the `watchlist` table's keys, which `remove_user` runs inside its transaction before it deletes anything, so the preview and the removal agree.
+The preview fails when the table cannot be read, so the users page never shows an unread list as nothing leaving; `make_watchlist_table_unreadable` is its `#[cfg(test)]` helper.
 The `removed_hashes` table, created by `ensure_schema` with no migration step, maps a lowercased hash to the unix time the reconcile job removed it.
 `mark_hashes_removed` records a batch of hashes at one time, a hash already recorded taking the new time, and `removed_hashes` returns the table as a map (a read failure reads as no removals).
 `prune_removed_hashes_before` drops the rows older than its cutoff and returns how many it dropped.
 The account mirror reads the table so it never adopts a hash from a listing fetched before its removal (`tasks.md`).
 Three more tables hold watch state, title details and fetch misses, created by `ensure_schema` with no migration step.
 The `watch_state` table holds a `TitleWatch` per user and title, keyed by `<user id>|<m|s>|<tmdb id>` like the watchlist (`get_watch`, `all_watch`).
+`has_watch_state` says whether a user has any row at all, and fails when the table cannot be read; the Jellyfin sync uses it to tell a user's first reading (`jellyfin_sync.md`).
 `merge_watch` applies a batch of `WatchUpdate`s for one user in one write transaction, reading each title's stored state, applying the updates and writing it back, and it removes the row of a title left with no items.
 The `titles` table holds the cached `TitleRecord` of a title under its `title_key` (`get_title`, `put_title`, `all_titles`).
 The `fetch_misses` table holds a `FetchMiss` per slot, keyed by `movie_slot` or `episode_slot`.

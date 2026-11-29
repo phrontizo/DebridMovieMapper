@@ -183,9 +183,9 @@ impl UiService {
                 user,
                 now,
             },
-            &method,
-            &path,
+            req,
         )
+        .await
     }
 
     /// The user whose session the request's cookie names. A session that has expired, or whose

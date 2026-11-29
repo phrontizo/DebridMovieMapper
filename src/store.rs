@@ -216,6 +216,35 @@ fn settle_leaving(
     Ok(started)
 }
 
+/// The titles `user` lists that no other user lists, sorted by type and id: the ones that start
+/// leaving when `user` is removed. [`Store::remove_user`] removes by it and
+/// [`Store::titles_leaving_if_removed`] previews it. It reads keys only, as the removal does; a key
+/// of theirs that names no title is skipped.
+fn titles_only_listed_by(
+    entries: &impl ReadableTable<&'static str, &'static [u8]>,
+    user: &str,
+) -> Result<Vec<(crate::vfs::MediaType, u64)>, redb::Error> {
+    let mut theirs = std::collections::BTreeSet::new();
+    let mut others = std::collections::HashSet::new();
+    for row in entries.iter()? {
+        let (k, _) = row?;
+        let Some((owner, title)) = k.value().split_once('|') else {
+            continue;
+        };
+        if owner == user {
+            if let Some(title) = parse_title_key(title) {
+                theirs.insert(title);
+            }
+        } else {
+            others.insert(title.to_string());
+        }
+    }
+    Ok(theirs
+        .into_iter()
+        .filter(|(mt, id)| !others.contains(&title_key(mt, *id)))
+        .collect())
+}
+
 /// Drop every fetch miss of one title from `table`: its `m|<id>` slot for a movie, every
 /// `e|<id>|...` slot for a show.
 fn clear_title_fetch_misses(
@@ -325,6 +354,26 @@ fn apply_list_changes_in(
                     let key = list_key(&user_id, &media_type, tmdb_id);
                     if let Some(mut entry) = stored(&entries, &key)? {
                         entry.keep_forever = keep;
+                        let bytes = serde_json::to_vec(&entry).map_err(json_err)?;
+                        entries
+                            .insert(key.as_str(), bytes.as_slice())
+                            .map_err(db_err)?;
+                    }
+                    continue;
+                }
+                ListChange::CountFrom {
+                    user_id,
+                    media_type,
+                    tmdb_id,
+                    added_at,
+                    counts_from,
+                } => {
+                    // Only the entry the decision was made on, and only while it has no time.
+                    let key = list_key(&user_id, &media_type, tmdb_id);
+                    if let Some(mut entry) = stored(&entries, &key)?
+                        .filter(|e| e.added_at == added_at && e.counts_from.is_none())
+                    {
+                        entry.counts_from = Some(counts_from);
                         let bytes = serde_json::to_vec(&entry).map_err(json_err)?;
                         entries
                             .insert(key.as_str(), bytes.as_slice())
@@ -2156,7 +2205,8 @@ impl Store {
     /// Apply list changes in one write transaction. Afterwards a title a change touched has a
     /// `leaving` row exactly when no user lists it, and the row holds `now`. An `Add` drops that
     /// user's `list_left` row for the title, a `Remove` of an existing entry writes one, and a
-    /// `Remove` or `SetKeep` of an entry that does not exist changes nothing.
+    /// `Remove` or `SetKeep` of an entry that does not exist changes nothing. A `CountFrom` changes
+    /// only the entry's `counts_from` and touches no `leaving` row.
     pub async fn apply_list_changes(
         &self,
         changes: Vec<ListChange>,
@@ -2444,6 +2494,35 @@ impl Store {
         txn.commit().unwrap();
     }
 
+    /// Test helper: replace the `watchlist` table with one of another value type, so no reader
+    /// can open it.
+    #[cfg(test)]
+    pub(crate) fn make_watchlist_table_unreadable(&self) {
+        let txn = self.db.begin_write().unwrap();
+        txn.delete_table(WATCHLIST_TABLE).unwrap();
+        let other: TableDefinition<&str, u64> = TableDefinition::new("watchlist");
+        txn.open_table(other).unwrap().insert("x", 1).unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// The titles that would start leaving if the user were removed now: those on their list
+    /// that no other user lists, sorted by type and id. It shares its selection with
+    /// [`Store::remove_user`] ([`titles_only_listed_by`]), so the two agree. It writes nothing, and
+    /// fails when the `watchlist` table cannot be read, so an unread list never reads as nothing
+    /// leaving.
+    pub async fn titles_leaving_if_removed(
+        &self,
+        id: String,
+    ) -> Result<Vec<(crate::vfs::MediaType, u64)>, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<_, redb::Error> {
+            let txn = db.begin_read()?;
+            titles_only_listed_by(&txn.open_table(WATCHLIST_TABLE)?, &id)
+        })
+        .await;
+        Self::flatten_join(result)
+    }
+
     /// Drop a title's leaving clock.
     pub async fn clear_leaving(
         &self,
@@ -2471,6 +2550,21 @@ impl Store {
     ) -> Option<TitleWatch> {
         let key = list_key(&user_id, &media_type, tmdb_id);
         self.get_json(WATCH_STATE_TABLE, key, "get_watch").await
+    }
+
+    /// Whether the user has any watch state at all. Fails when the table cannot be read, so a
+    /// caller never takes an unread table for a user with none.
+    pub async fn has_watch_state(&self, user_id: String) -> Result<bool, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<bool, redb::Error> {
+            let prefix = format!("{user_id}|");
+            let txn = db.begin_read()?;
+            let table = txn.open_table(WATCH_STATE_TABLE)?;
+            let first = table.range(prefix.as_str()..)?.next().transpose()?;
+            Ok(first.is_some_and(|(k, _)| k.value().starts_with(&prefix)))
+        })
+        .await;
+        Self::flatten_join(result)
     }
 
     /// Every user's watch state as `(user id, type, tmdb id, state)`, ordered by key. A row with
@@ -2684,7 +2778,7 @@ impl Store {
 
     /// Remove a user, their sessions, their entries, their `list_left` rows and their watch state in one write
     /// transaction. Titles only they listed start leaving at `now`; those are returned, sorted by
-    /// type and id.
+    /// type and id. [`Store::titles_leaving_if_removed`] previews them by the same selection.
     pub async fn remove_user(
         &self,
         id: String,
@@ -2694,6 +2788,8 @@ impl Store {
         let result = tokio::task::spawn_blocking(move || -> Result<_, redb::Error> {
             let txn = db.begin_write()?;
             let started = {
+                // Read before anything is removed, by the selection the preview uses.
+                let started = titles_only_listed_by(&txn.open_table(WATCHLIST_TABLE)?, &id)?;
                 txn.open_table(USERS_TABLE)?.remove(id.as_str())?;
                 {
                     let mut sessions = txn.open_table(SESSIONS_TABLE)?;
@@ -2748,7 +2844,17 @@ impl Store {
                         }
                     }
                 }
-                settle_leaving(&txn, &touched, now)?
+                // A title they listed is leaving exactly when nobody else lists it.
+                let mut leaving = txn.open_table(LEAVING_TABLE)?;
+                for (mt, tmdb_id) in &touched {
+                    let key = title_key(mt, *tmdb_id);
+                    if started.contains(&(mt.clone(), *tmdb_id)) {
+                        leaving.insert(key.as_str(), now)?;
+                    } else {
+                        leaving.remove(key.as_str())?;
+                    }
+                }
+                started
             };
             txn.commit()?;
             Ok(started)
@@ -2791,6 +2897,40 @@ impl Store {
 
     pub async fn remove_session(&self, token: String) -> Result<(), AppError> {
         self.remove_key(SESSIONS_TABLE, token).await
+    }
+
+    /// End every session of `user_id` except the one `except_token` names, in one write
+    /// transaction, and return how many it ended. A row that does not decode is left for
+    /// `prune_sessions_before`.
+    pub async fn remove_sessions_of(
+        &self,
+        user_id: String,
+        except_token: Option<String>,
+    ) -> Result<usize, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<usize, redb::Error> {
+            let txn = db.begin_write()?;
+            let removed = {
+                let mut table = txn.open_table(SESSIONS_TABLE)?;
+                let mut theirs = Vec::new();
+                for row in table.iter()? {
+                    let (k, v) = row?;
+                    let owned = serde_json::from_slice::<SessionRecord>(v.value())
+                        .is_ok_and(|s| s.user_id == user_id);
+                    if owned && except_token.as_deref() != Some(k.value()) {
+                        theirs.push(k.value().to_string());
+                    }
+                }
+                for token in &theirs {
+                    table.remove(token.as_str())?;
+                }
+                theirs.len()
+            };
+            txn.commit()?;
+            Ok(removed)
+        })
+        .await;
+        Self::flatten_join(result)
     }
 
     /// Delete every session whose `expires_at` is before `now`, in one write transaction. A row
@@ -6075,6 +6215,64 @@ mod tests {
         }
     }
 
+    fn count_from(added_at: u64, counts_from: u64) -> ListChange {
+        ListChange::CountFrom {
+            user_id: "u1".into(),
+            media_type: MediaType::Movie,
+            tmdb_id: 7,
+            added_at,
+            counts_from,
+        }
+    }
+
+    // Task 17 notes, ruling 5
+    #[tokio::test]
+    async fn count_from_sets_counts_from_only_on_the_entry_it_was_decided_on() {
+        let st = Store::in_memory();
+        st.apply_list_changes(vec![ListChange::Add(entry_7(10, None))], 10)
+            .await
+            .unwrap();
+        st.apply_list_changes(vec![count_from(10, 300)], 300)
+            .await
+            .unwrap();
+        assert_eq!(st.all_list_entries().await, vec![entry_7(10, Some(300))]);
+        assert!(st.all_left().await.is_empty());
+        assert!(st.all_leaving().await.is_empty());
+
+        for (label, stored, change) in [
+            (
+                "already counts from a time",
+                entry_7(10, Some(20)),
+                count_from(10, 300),
+            ),
+            (
+                "added at another time",
+                entry_7(11, None),
+                count_from(10, 300),
+            ),
+        ] {
+            let st = Store::in_memory();
+            st.apply_list_changes(vec![ListChange::Add(stored.clone())], 10)
+                .await
+                .unwrap();
+            st.apply_list_changes(vec![change], 300).await.unwrap();
+            assert_eq!(st.all_list_entries().await, vec![stored], "{label}");
+            assert!(st.all_left().await.is_empty(), "{label}");
+            assert!(st.all_leaving().await.is_empty(), "{label}");
+        }
+
+        // With no entry it writes none, and it leaves the title's leaving time as it was.
+        let st = Store::in_memory();
+        st.set_leaving_if_unlisted(vec![(MediaType::Movie, 7)], 50)
+            .await
+            .unwrap();
+        st.apply_list_changes(vec![count_from(10, 300)], 300)
+            .await
+            .unwrap();
+        assert!(st.all_list_entries().await.is_empty());
+        assert_eq!(st.all_leaving().await, vec![(MediaType::Movie, 7, 50)]);
+    }
+
     #[tokio::test]
     async fn removing_a_user_starts_the_clock_on_titles_only_they_listed() {
         let st = Store::in_memory();
@@ -6134,6 +6332,108 @@ mod tests {
             st.all_leaving().await,
             vec![(MediaType::Movie, 1, 200), (MediaType::Movie, 3, 150)]
         );
+    }
+
+    // Task 17 notes, ruling 7
+    #[tokio::test]
+    async fn the_removal_preview_names_exactly_the_titles_the_removal_starts_leaving() {
+        let st = Store::in_memory();
+        st.put_user(user_fixture("u1", "Sam", crate::users::Role::User))
+            .await
+            .unwrap();
+        // u1 alone lists movie 1, show 1 and movie 3; u2 lists movie 2 too; u10's movie 4 is not
+        // u1's, and u1's movie 5 left their list before.
+        st.apply_list_changes(
+            vec![
+                ListChange::Add(entry_fixture("u1", MediaType::Movie, 1)),
+                ListChange::Add(entry_fixture("u1", MediaType::Show, 1)),
+                ListChange::Add(entry_fixture("u1", MediaType::Movie, 2)),
+                ListChange::Add(entry_fixture("u2", MediaType::Movie, 2)),
+                ListChange::Add(entry_fixture("u1", MediaType::Movie, 3)),
+                ListChange::Add(entry_fixture("u10", MediaType::Movie, 4)),
+                ListChange::Add(entry_fixture("u1", MediaType::Movie, 5)),
+            ],
+            100,
+        )
+        .await
+        .unwrap();
+        st.apply_list_changes(
+            vec![remove("u1", MediaType::Movie, 5, LeftReason::Removed)],
+            150,
+        )
+        .await
+        .unwrap();
+        let before = st.list_snapshot().await.unwrap();
+
+        let preview = st.titles_leaving_if_removed("u1".into()).await.unwrap();
+
+        assert_eq!(
+            st.list_snapshot().await.unwrap(),
+            before,
+            "the preview writes nothing"
+        );
+        assert!(st.get_user("u1".into()).await.is_some());
+        let removed = st.remove_user("u1".into(), 200).await.unwrap();
+        assert_eq!(preview, removed);
+        assert_eq!(
+            preview,
+            vec![
+                (MediaType::Movie, 1),
+                (MediaType::Movie, 3),
+                (MediaType::Show, 1)
+            ]
+        );
+        assert_eq!(
+            st.titles_leaving_if_removed("nobody".into()).await.unwrap(),
+            vec![]
+        );
+    }
+
+    // Task 17 notes, ruling 7
+    #[tokio::test]
+    async fn the_removal_preview_fails_when_the_lists_cannot_be_read() {
+        let st = Store::in_memory();
+        st.apply_list_changes(
+            vec![ListChange::Add(entry_fixture("u1", MediaType::Movie, 1))],
+            100,
+        )
+        .await
+        .unwrap();
+        st.make_watchlist_table_unreadable();
+        assert!(st.titles_leaving_if_removed("u1".into()).await.is_err());
+    }
+
+    // Task 17 notes, ruling 6
+    #[tokio::test]
+    async fn ending_a_users_sessions_keeps_the_one_named_and_everyone_elses() {
+        let st = Store::in_memory();
+        for (token, user) in [("t1", "u1"), ("t2", "u1"), ("t3", "u1"), ("t4", "u10")] {
+            st.put_session(
+                token.into(),
+                SessionRecord {
+                    user_id: user.into(),
+                    expires_at: 999,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            st.remove_sessions_of("u1".into(), Some("t2".into()))
+                .await
+                .unwrap(),
+            2
+        );
+        assert!(st.get_session("t1".into()).await.is_none());
+        assert!(st.get_session("t2".into()).await.is_some(), "the one kept");
+        assert!(st.get_session("t3".into()).await.is_none());
+        assert!(
+            st.get_session("t4".into()).await.is_some(),
+            "another user's"
+        );
+        assert_eq!(st.remove_sessions_of("u1".into(), None).await.unwrap(), 1);
+        assert!(st.get_session("t2".into()).await.is_none());
+        assert!(st.get_session("t4".into()).await.is_some());
     }
 
     #[tokio::test]
@@ -6218,7 +6518,14 @@ mod tests {
         };
         st.merge_watch("u1".into(), vec![up.clone()]).await.unwrap();
         st.merge_watch("u10".into(), vec![up]).await.unwrap();
+        assert!(st.has_watch_state("u1".into()).await.unwrap());
         st.remove_user("u1".into(), 5).await.unwrap();
+        assert!(
+            !st.has_watch_state("u1".into()).await.unwrap(),
+            "u10's rows are not u1's"
+        );
+        assert!(st.has_watch_state("u10".into()).await.unwrap());
+        assert!(!st.has_watch_state("u".into()).await.unwrap());
         assert!(st
             .get_watch("u1".into(), MediaType::Movie, 1)
             .await
