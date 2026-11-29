@@ -296,13 +296,13 @@ The suggestion for a title in the library (`setup::suggest`) takes the first row
 | Everyone who started it has finished it | those users' |
 
 A finished title thus goes on the lists of the people who finished it, which need not include the admin's.
-Every user who lists it has then finished it, so the finished titles screen offers it.
+Every user who lists it has then finished it, so the finished titles screen offers it, unless it is kept forever (as a title with a `Manual` copy is suggested to be).
 A title with a `Manual` copy is also suggested "keep forever".
 A suggestion is never no list.
 
 For a title in the library the table decides who lists it.
 A stored list feeds the suggestion, and becomes an entry in its own right only for a title that is not in the library.
-By default nothing leaves.
+If the admin changes nothing, every title goes on the lists suggested for it, and the titles the finished titles screen then offers leave, because that screen shows them ticked.
 A title leaves only when the admin sets its row to no list, in the table or by leaving it ticked on the finished titles screen, which never offers a row marked "Keep forever".
 A title on no list at confirmation starts its delay at that moment.
 

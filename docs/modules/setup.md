@@ -4,8 +4,8 @@ First-start setup: the draft the setup pages keep, the suggestion for each title
 The pages are in `ui/pages/setup.rs` (see `ui.md`).
 
 Until setup is finished the service fetches nothing, and removes nothing but what `observe` and the staging sweep finish of work already begun (`tasks.md`), and only `confirm` sets `setup_finished_at`.
-By default every title in the library goes on a list.
-A title starts leaving only when the admin set its row to no list, in the library table or on the finished titles screen.
+If the admin changes nothing, every title in the library goes on the lists suggested for it, and the titles the finished titles screen then offers go on no list, because that screen shows them ticked.
+A title starts leaving only when its row comes to no list, in the library table or on the finished titles screen.
 
 ## The draft
 

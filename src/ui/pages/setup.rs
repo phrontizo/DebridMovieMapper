@@ -1835,6 +1835,57 @@ mod tests {
         );
     }
 
+    /// The admin Sam (`jf-sam`) and Jo (`jf-jo`) have both played movie 1, and nobody else has
+    /// started it, so the table suggests it for both their lists and names them both.
+    #[tokio::test]
+    async fn a_film_the_admin_and_another_user_finished_is_suggested_for_both_their_lists() {
+        use crate::test_loopback::{serve_fn, Reply};
+        let jellyfin = serve_fn(|req| {
+            let target = req.split(' ').nth(1).unwrap_or_default();
+            if target == "/Users" {
+                return Reply::json(
+                    200,
+                    r#"[{"Id":"jf-sam","Name":"sam"},{"Id":"jf-jo","Name":"jo"}]"#,
+                );
+            }
+            let linked = target.contains("userId=jf-sam") || target.contains("userId=jf-jo");
+            if linked && !target.contains("includeItemTypes=Series") {
+                return Reply::json(
+                    200,
+                    r#"{"Items":[{"Id":"i1","Type":"Movie","ProviderIds":{"Tmdb":"1"},
+                        "UserData":{"Played":true,"PlaybackPositionTicks":0,
+                        "LastPlayedDate":"2026-01-01T00:00:00Z"}}],"TotalRecordCount":1}"#,
+                );
+            }
+            Reply::json(200, r#"{"Items":[],"TotalRecordCount":0}"#)
+        })
+        .await;
+        let f = before_setup(Some(&jellyfin.base)).await;
+        own(&f.store, MediaType::Movie, 1).await;
+        let jo = "b1b1b1b1b1b1b1b1";
+        let kim = "c2c2c2c2c2c2c2c2";
+        let mut sam = admin();
+        sam.jellyfin = Some(("jf-sam".into(), "sam".into()));
+        let mut jo_user = user(jo, "Jo");
+        jo_user.jellyfin = Some(("jf-jo".into(), "jo".into()));
+        let mut d = draft(vec![sam, jo_user, user(kim, "Kim")]);
+        d.step = SetupStep::Library;
+        put_draft(&f.store, &d).await;
+
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains("Sam and Jo have finished it"), "{body}");
+        for who in [ADMIN, jo] {
+            assert!(
+                body.contains(&format!("value=\"m.1.{who}\" checked")),
+                "{who}: {body}"
+            );
+        }
+        assert!(
+            !body.contains(&format!("value=\"m.1.{kim}\" checked")),
+            "{body}"
+        );
+    }
+
     /// A user added, removed or replaced after the finished titles screen was sent, from another
     /// tab say, changes the draft the screen was drawn from, so the screen is due again.
     #[tokio::test]

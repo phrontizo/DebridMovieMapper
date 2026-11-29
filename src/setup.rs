@@ -5,8 +5,9 @@
 //! watch reading, the title records of the watched shows in the library (the scan loop's
 //! `titles::refresh_titles`), which judge whether a show is finished; it writes nothing else. The
 //! confirmation computes everything else from the library as it is at that moment and writes it in
-//! one transaction ([`Store::commit_setup`]). By default every title in the library goes on a list;
-//! a title starts leaving only when the admin set its row to no list.
+//! one transaction ([`Store::commit_setup`]). A title starts leaving only when its row comes to no
+//! list: the admin set it so in the library table, or left it ticked on the finished titles screen,
+//! which shows every title it offers ticked.
 
 use crate::error::AppError;
 use crate::jellyfin_client::JellyfinClient;
@@ -1316,8 +1317,13 @@ mod tests {
         d.rows
             .insert(key(MediaType::Movie, 2), row(&[ADMIN], false));
         let p = plan(&d, &inputs, &watch, 1000);
-        let admin = p.entries.iter().find(|e| e.tmdb_id == 2).unwrap();
-        assert_eq!((admin.user_id.as_str(), admin.counts_from), (ADMIN, None));
+        let movie_2: Vec<(&str, Option<u64>)> = p
+            .entries
+            .iter()
+            .filter(|e| (e.media_type.clone(), e.tmdb_id) == (MediaType::Movie, 2))
+            .map(|e| (e.user_id.as_str(), e.counts_from))
+            .collect();
+        assert_eq!(movie_2, vec![(ADMIN, None)], "the row's list alone");
     }
 
     // Notes ruling 6

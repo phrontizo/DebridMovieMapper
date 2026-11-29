@@ -309,7 +309,7 @@ Since 29 November 2026 a title everyone who started it has finished is suggested
 The admin can change any row to other users or to "no list".
 Two bulk actions exist: "put everything with no list on mine" and "let the finished titles leave".
 A "Finished titles" screen between this step and the confirmation replaced the second one on 29 November 2026 (`docs/design/watchlists.md`, "Finished titles").
-By default nothing leaves.
+By default nothing leaves; since that screen, which shows every title it offers ticked, the titles it offers leave unless the admin unticks them.
 A title on no list at confirmation starts its delay at that moment.
 
 After confirmation the stored Trakt tokens and wanted rows are deleted.

@@ -302,7 +302,7 @@ It still checks the copies that build was fetching, and deletes one that fails i
 It also deletes a copy that build added and never recorded, which a restart cut off in the middle of a fetch or an upgrade.
 A fresh install has neither, and a database from the build that used Trakt can hold both.
 While setup waits, the log warns at start-up and once a day that it is not finished.
-By default every title in the library goes on a list, and nothing leaves.
+If you change nothing, every title in the library goes on the lists suggested for it, and the titles the finished titles screen then offers leave, because that screen shows them ticked.
 A title leaves only when you set its row to no list, or leave it ticked on the finished titles screen, which never lists a row marked "Keep forever" or a show that is still running.
 Untick a title there to keep it on its lists.
 "Put everything with no list on mine" puts every row with no list back on yours.
@@ -310,7 +310,7 @@ Untick a title there to keep it on its lists.
 The service suggests a list for each title.
 Where a stored Trakt list has the title, that user's list is the suggestion.
 Otherwise it is the list of each user who started watching the title and has not finished it.
-A title that everyone who started it has finished is suggested for the lists of the users who finished it, which need not include yours, and the finished titles screen then offers it.
+A title that everyone who started it has finished is suggested for the lists of the users who finished it, which need not include yours, and the finished titles screen then offers it unless it is kept forever.
 A title nobody has started is suggested for the admin's list.
 Watch history comes from Jellyfin, for users linked to a Jellyfin account.
 A finished title you keep counts only what the user watches from then on, so it stays on their list until they watch it again or remove it.
@@ -435,7 +435,7 @@ Some things change at the first start even so:
 - 1.x deleted a second torrent entry for the same release at once. This version keeps it until setup is finished, and hides it from the library meanwhile.
 
 Setup shows every title in the library, each suggested for the admin's list when nobody has started it, for a user's list when that user started it and has not finished it, and otherwise for the lists of the users who finished it.
-Nothing leaves unless you set a title to no list, and a title you set to no list leaves 7 days after you confirm.
+A title leaves only when you set it to no list, in the table or by leaving it ticked on the finished titles screen, which ticks every title it offers, and it then leaves 7 days after you confirm.
 Confirming wakes the reconcile job and the episode monitor at once.
 The upgrade engine's first pass comes at its next scheduled run, up to `UPGRADE_INTERVAL_SECS` (a day by default) after you confirm, or about five minutes after the service next starts.
 On a first deployment over an existing library, read [Auto-upgrades & consolidation](#auto-upgrades--consolidation) before that pass.
