@@ -4,7 +4,8 @@ Optional Jellyfin client.
 It notifies Jellyfin of changed paths, lists Jellyfin's users, reads every movie and episode with one user's watch state, and checks a user's Jellyfin password.
 Nothing calls the reads or the password check yet.
 `new()` rejects a key containing `"`, `\` or `,`, which would break the quoted `Token` parameter.
-`from_env` delegates to the pure `from_values`, so the trim and blank-as-unset handling is tested without mutating the process environment.
+`from_config` builds the client from `Config::jellyfin`, the three values the settings record holds, and no longer from the environment.
+It delegates to the pure `from_values`, which trims each value, gives no client when one is blank, and gives none with the warning "Failed to create Jellyfin client" when `new` refuses them.
 `mount_path()` returns `JELLYFIN_RCLONE_MOUNT_PATH` without its trailing slash.
 
 ## Notifications

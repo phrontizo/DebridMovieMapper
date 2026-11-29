@@ -1,10 +1,12 @@
 use dav_server::DavHandler;
 use debridmoviemapper::app_state::AppState;
-use debridmoviemapper::config::Config;
+use debridmoviemapper::config::EnvOnly;
 use debridmoviemapper::dav_fs::DebridFileSystem;
+use debridmoviemapper::jellyfin_client::JellyfinClient;
 use debridmoviemapper::provider::{DebridProvider, ProviderKind};
 use debridmoviemapper::rd_client::RealDebridClient;
 use debridmoviemapper::repair::RepairManager;
+use debridmoviemapper::settings;
 use debridmoviemapper::tmdb_client::TmdbClient;
 use debridmoviemapper::torbox_client::TorBoxClient;
 use debridmoviemapper::ui::{is_ui_path, UiService};
@@ -348,10 +350,22 @@ async fn serve<H, Fut>(
     }
 }
 
+/// Print a configuration error found once the store is open, close the store and exit 1.
+/// `process::exit` runs no destructors, so the store is dropped first: a database left open would
+/// need a repair at the next open.
+fn exit_on_configuration_error(
+    store: debridmoviemapper::store::Store,
+    e: debridmoviemapper::error::AppError,
+) -> ! {
+    drop(store);
+    eprintln!("Configuration error: {e}");
+    std::process::exit(1);
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Load .env FIRST so the healthcheck resolves PORT identically to the server (which loads
-    // .env then trim-parses PORT via Config). Without this, a PORT set only in .env — or one with
+    // .env then trim-parses PORT via EnvOnly). Without this, a PORT set only in .env — or one with
     // surrounding whitespace from quoted compose YAML — made the healthcheck probe 8080 while the
     // server listened elsewhere, reporting a healthy container as unhealthy.
     // A .env that exists but can't be loaded stops startup, the healthcheck included: dotenvy would
@@ -385,39 +399,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     debridmoviemapper::config::warn_retired_settings(|name| std::env::var(name).ok());
 
-    let mut config = Config::from_env().unwrap_or_else(|e| {
-        eprintln!("Configuration error: {}", e);
-        std::process::exit(1);
-    });
-    // Taken out before the config is shared, so the password lives no longer than its use below.
-    let password_reset = config.password_reset.take();
-
-    // Construct the selected provider from the chosen token. Either client surfaces
-    // a clear configuration error here (via `?`) rather than tripping a later panic.
-    let provider: Arc<dyn DebridProvider> = match config.provider_kind {
-        ProviderKind::RealDebrid => Arc::new(RealDebridClient::new(config.provider_token.clone())?),
-        ProviderKind::TorBox => Arc::new(TorBoxClient::new(config.provider_token.clone())?),
-    };
-
-    info!("Scan interval: {}s", config.scan_interval_secs);
-
-    let tmdb_client = Arc::new(TmdbClient::new(config.tmdb_api_key.clone())?);
-    let vfs = Arc::new(RwLock::new(DebridVfs::new()));
-    let repair_manager = Arc::new(RepairManager::new(provider.clone()));
-
-    let jellyfin_client =
-        debridmoviemapper::jellyfin_client::JellyfinClient::from_env().map(Arc::new);
-
-    if jellyfin_client.is_some() {
-        info!("Jellyfin notification enabled");
-    } else {
-        info!("Jellyfin notification disabled (set JELLYFIN_URL, JELLYFIN_API_KEY, JELLYFIN_RCLONE_MOUNT_PATH to enable)");
-    }
+    // The settings that stay in the environment, `DB_PATH` among them, are read before the store
+    // opens.
+    let mut env_only = EnvOnly::from_env();
+    // Taken out before the config is built and shared, so the password lives no longer than its
+    // use below.
+    let password_reset = env_only.password_reset.take();
 
     // Open the metadata store. A genuinely corrupt DB is moved aside (<db_path>.corrupt[.N]) and
     // recreated; an intact-but-unusable one (newer schema, older redb format, locked by another
     // instance, I/O/permission error) fails startup here rather than being discarded.
-    let store = debridmoviemapper::store::Store::open(&config.db_path)?;
+    let store = debridmoviemapper::store::Store::open(&env_only.db_path)?;
+
+    // Every other setting comes from the settings record. A database without one gets one from the
+    // environment; a record that cannot be read stops the start and is left as it is.
+    let env = |name: &str| std::env::var(name).ok();
+    let stored = match settings::load_or_seed(&store, &env).await {
+        Ok(stored) => stored,
+        Err(e) => exit_on_configuration_error(store, e),
+    };
+    settings::warn_env_differing(&stored, &env);
+    let config = stored.to_config(&env_only);
+    let ((provider_kind, provider_token), tmdb_api_key) = match config.provider_and_tmdb_key() {
+        Ok(connections) => connections,
+        Err(e) => exit_on_configuration_error(store, e),
+    };
+
+    // Construct the selected provider from the chosen token. Either client surfaces
+    // a clear configuration error here (via `?`) rather than tripping a later panic.
+    let provider: Arc<dyn DebridProvider> = match provider_kind {
+        ProviderKind::RealDebrid => Arc::new(RealDebridClient::new(provider_token.clone())?),
+        ProviderKind::TorBox => Arc::new(TorBoxClient::new(provider_token.clone())?),
+    };
+
+    info!("Scan interval: {}s", config.scan_interval_secs);
+
+    let tmdb_client = Arc::new(TmdbClient::new(tmdb_api_key)?);
+    let vfs = Arc::new(RwLock::new(DebridVfs::new()));
+    let repair_manager = Arc::new(RepairManager::new(provider.clone()));
+
+    let jellyfin_client = config
+        .jellyfin
+        .as_ref()
+        .and_then(JellyfinClient::from_config)
+        .map(Arc::new);
+
+    if jellyfin_client.is_some() {
+        info!("Jellyfin notification enabled");
+    } else {
+        info!("Jellyfin notification disabled (the settings need JELLYFIN_URL, JELLYFIN_API_KEY and JELLYFIN_RCLONE_MOUNT_PATH)");
+    }
 
     // A way back from a lost admin password, set before the UI answers. It never stops start-up.
     if let Some(reset) = password_reset {
@@ -449,8 +480,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scraper: Arc<dyn debridmoviemapper::scraper::Scraper> = Arc::new(
         debridmoviemapper::scraper::TorrentioScraper::new(
             config.acquisition.scraper_addon_url.clone(),
-            config.provider_kind,
-            &config.provider_token,
+            provider_kind,
+            &provider_token,
             scraper_http,
         )
         .with_min_interval(std::time::Duration::from_millis(

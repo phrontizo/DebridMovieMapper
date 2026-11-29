@@ -4,7 +4,7 @@
 
 DebridMovieMapper is a Rust async service that bridges a debrid service — **Real-Debrid or TorBox** — with media servers like Jellyfin and Plex.
 It fetches torrents from the configured debrid account, identifies them via TMDB metadata, and exposes a WebDAV endpoint serving proxied media files (the actual `.mkv`/`.mp4` bytes are fetched from the provider's CDN on demand).
-Exactly one provider is active per deployment, selected at startup by which token is set (`RD_API_TOKEN` or `TORBOX_API_KEY`).
+Exactly one provider is active per deployment, selected at startup by which token the settings record holds (seeded from `RD_API_TOKEN` or `TORBOX_API_KEY`; `docs/modules/settings.md`).
 
 A web UI under `/ui`, on the same listener as the WebDAV tree, is where users sign in, search, and manage their watchlists, and where an admin manages users and runs first-start setup.
 The users' watchlists, kept in the service's own database, decide what the library holds.
@@ -24,7 +24,8 @@ Each module has a page under `docs/modules/`, named after it.
 | Module | Purpose |
 |--------|---------|
 | `main.rs` | Start-up, `.env` loading, the accept loop (connection limit, keepalive, `/ui` routing), `--healthcheck`, shutdown |
-| `config.rs` | `Config`: env parsing and validation, `WatchlistConfig`, `load_dotenv` |
+| `config.rs` | `Config`, `EnvOnly` and the parsers every setting is read with, `WatchlistConfig`, `load_dotenv` |
+| `settings.rs` | The settings record: its seed from the environment, load and save, and `to_config` |
 | `app_state.rs` | `AppState`: the shared handles the jobs carry |
 | `scheduler.rs` | `periodic` / `periodic_after`, and `run`, which spawns the jobs |
 | `tasks.rs` | Scan loop (`scan_tick`), account mirror, dedup, reapers and backfills; `reconcile_wanted`, `monitor_episodes` |
@@ -147,7 +148,7 @@ Watch state comes from Jellyfin, through the sync, the webhook's events, the rea
 
 Embedded `redb` database (`metadata.db`), created automatically on first run.
 Some tables can be rebuilt: `matches` (the TMDB identification cache), `blacklist` (TTL'd; losing it only lets rejected releases be tried again), `upgrade_checks` (the upgrade cursor), `sessions` (losing it signs everyone out), `titles` (TMDB's details of each title, fetched again, except an IMDB id setup imported from Trakt that TMDB does not return, which is lost with the table; the daily maintenance drops a record nothing names unless it holds an IMDB id), `fetch_misses` (losing it lets a search that found nothing run again), `staging` (open staging intents of upgrade candidates and acquisitions; losing it only forgets adds cut off before they were checked or recorded, which the account mirror may then adopt) and `removed_hashes` (the reconcile job's removals of the last day; losing it only lets the mirror adopt a deleted copy from a listing fetched before its removal).
-The rest are authoritative and exist nowhere else: `owned_hashes` (provenance, `provides`, quality), `authoritative_ids`, `selection`, `users`, `watchlist`, `list_left`, `leaving`, `watch_state`, `ui_settings` (the setup draft, the designated user and the webhook secret) and the time setup finished in `meta`.
+The rest are authoritative and exist nowhere else: `owned_hashes` (provenance, `provides`, quality), `authoritative_ids`, `selection`, `users`, `watchlist`, `list_left`, `leaving`, `watch_state`, `ui_settings` (the settings record, the setup draft, the designated user and the webhook secret) and the time setup finished in `meta`.
 `trakt_tokens` and `wanted` hold what a Trakt setup stored, which only setup's import reads and confirming setup empties (`docs/design/database.md`).
 Deleting the file loses the users, the watchlists, the leaving times, the watch state and the provenance.
 Every copy is re-adopted as an empty-provenance mirror record, and setup runs again, so the service fetches and removes nothing until an admin has finished it.

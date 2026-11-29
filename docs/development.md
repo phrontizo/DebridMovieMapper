@@ -16,11 +16,14 @@ cargo build --release
 # can't parse stops startup with a Configuration error.
 # A local run is a full instance acting on the configured account: it mirrors every torrent, observe
 # reaps and re-acquires, and once the UPGRADE_IDLE_SECS grace is over the same-hash duplicate
-# deletion and the upgrade pass delete torrents (the upgrade pass stages releases and prunes the
-# copies they replace). Never run it against a debrid account another deployment manages. For a
-# smoke run use a test account, UPGRADE_INTERVAL_SECS=0 and a scratch DB_PATH under target/ (or
-# named metadata.db*), where .gitignore covers it: the file holds the account's library and the
-# users' lists.
+# deletion, dedup (DEDUP_REMOVE_DUPLICATES defaults to true) and the upgrade pass delete torrents
+# (the upgrade pass stages releases and prunes the copies they replace). Never run it against a
+# debrid account another deployment manages. For a smoke run use a test account,
+# UPGRADE_INTERVAL_SECS=0 and a scratch DB_PATH under target/ (or named metadata.db*), where
+# .gitignore covers it: the file holds the account's library, the users' lists and the settings,
+# tokens included. Every setting but DB_PATH, PORT, RUST_LOG, UI_ALLOWED_HOSTS and the two
+# RESET_PASSWORD ones is read from the environment only into a database that has no settings yet,
+# so a DB_PATH used before keeps the settings of its first run (docs/modules/settings.md).
 RD_API_TOKEN=<token> TMDB_API_KEY=<key> cargo run
 RD_API_TOKEN= TORBOX_API_KEY=<test-account-key> TMDB_API_KEY=<key> DB_PATH=target/smoke.db UPGRADE_INTERVAL_SECS=0 cargo run
 

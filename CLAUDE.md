@@ -25,13 +25,15 @@ docker compose up -d             # runs the published :latest image, not this ch
 git tag vX.Y.Z && git push origin vX.Y.Z
 ```
 
-A local run is a full instance acting on the configured account: it mirrors every torrent, `observe` reaps and re-acquires, and once the `UPGRADE_IDLE_SECS` grace is over it deletes same-hash duplicates and the copies an upgrade replaces. Never run it against a debrid account another deployment manages.
+A local run is a full instance acting on the configured account: it mirrors every torrent, `observe` reaps and re-acquires, and once the `UPGRADE_IDLE_SECS` grace is over it deletes same-hash duplicates, dedup's redundant copies and the copies an upgrade replaces. Never run it against a debrid account another deployment manages.
 
 Never run `cargo test -- --ignored` across all binaries. The ignored tests call live services, and several add and delete torrents on the configured debrid account.
 
 ## Configuration
 
 Required: `TMDB_API_KEY`, and exactly one of `RD_API_TOKEN` or `TORBOX_API_KEY`. Setting both, or neither, is a startup error.
+
+All settings but `DB_PATH`, `PORT`, `RUST_LOG`, `UI_ALLOWED_HOSTS` and the two reset variables live in a database record that the environment seeds only when the database has none (`settings.rs`); a record that cannot be read stops start-up.
 
 Optional:
 
@@ -41,7 +43,7 @@ Optional:
 - Watchlists and the UI: `WATCHLIST_SYNC_INTERVAL_SECS`, `EPISODE_CHECK_INTERVAL_SECS`, `REMOVAL_DELAY_SECS`, `FETCH_BUDGET_PER_RUN`, `JELLYFIN_SYNC_INTERVAL_SECS`, `UI_ALLOWED_HOSTS`, and `RESET_PASSWORD_USER` with `RESET_PASSWORD` (a lost admin password)
 - Upgrades and cleanup: `UPGRADE_INTERVAL_SECS`, `UPGRADE_BUDGET_PER_TICK`, `UPGRADE_IDLE_SECS`, `DEDUP_REMOVE_DUPLICATES`, `ALLOW_RESOLUTION_DOWNGRADE`
 
-`DEDUP_REMOVE_DUPLICATES` and `ALLOW_RESOLUTION_DOWNGRADE` default to a dry run that only logs. The upgrade engine is on by default and deletes the copies it replaces, user-added torrents included; `UPGRADE_INTERVAL_SECS=0` turns it off.
+`ALLOW_RESOLUTION_DOWNGRADE` defaults to a dry run that only logs, and `DEDUP_REMOVE_DUPLICATES` to on. The upgrade engine is on by default and deletes the copies it replaces, user-added torrents included; `UPGRADE_INTERVAL_SECS=0` turns it off.
 
 A variable the service reads must also be passed through `compose.yml`: the test `compose_passes_every_setting_through_to_the_container` fails otherwise (`docs/modules/config.md` lists the exceptions).
 
@@ -60,7 +62,7 @@ State is an embedded redb database (`metadata.db`). All access goes through `sto
 
 The modules, by area (`docs/architecture.md` has a table of what each holds):
 
-- Start-up and jobs: `main.rs`, `config.rs`, `app_state.rs`, `scheduler.rs`, `tasks.rs`
+- Start-up and jobs: `main.rs`, `config.rs`, `settings.rs`, `app_state.rs`, `scheduler.rs`, `tasks.rs`
 - Providers: `provider.rs`, `rd_client.rs`, `torbox_client.rs`, `ratelimit.rs`
 - Identification and serving: `identification.rs`, `tmdb_client.rs`, `vfs.rs`, `dav_fs.rs`, `read_activity.rs`, `repair.rs`, `reacquire.rs`
 - Acquisition and upgrades: `scraper.rs`, `release.rs`, `probe.rs`, `acquire.rs`, `selection.rs`, `upgrade.rs`, `fetch_pacing.rs`

@@ -97,7 +97,8 @@ impl JellyfinClient {
         // scheme like `jellyfin:8096`, or `htp://…`) otherwise builds a client that logs "enabled" at
         // startup but then fails EVERY `notify_changes` — 15s of dead sleep + a confusing per-scan
         // "Failed to notify Jellyfin" warning — for the deployment's life. Fail loudly at startup
-        // instead (from_env logs a clear "Failed to create Jellyfin client"), like the API-key check.
+        // instead (from_values logs a clear "Failed to create Jellyfin client"), like the API-key
+        // check.
         let parsed = reqwest::Url::parse(&url)
             .map_err(|e| format!("JELLYFIN_URL is not a valid URL ({url:?}): {e}"))?;
         if !matches!(parsed.scheme(), "http" | "https") {
@@ -259,18 +260,18 @@ impl JellyfinClient {
         );
     }
 
-    /// Try to create a JellyfinClient from environment variables.
-    /// Returns None if any of the required env vars are missing or invalid.
-    pub fn from_env() -> Option<Self> {
+    /// The client for the Jellyfin connection the configuration holds (`Config::jellyfin`), or
+    /// `None` when `new` refuses its values, which is logged as `from_values` logs it.
+    pub fn from_config(config: &crate::config::JellyfinConfig) -> Option<Self> {
         Self::from_values(
-            std::env::var("JELLYFIN_URL").ok(),
-            std::env::var("JELLYFIN_API_KEY").ok(),
-            std::env::var("JELLYFIN_RCLONE_MOUNT_PATH").ok(),
+            Some(config.url.clone()),
+            Some(config.api_key.clone()),
+            Some(config.mount_path.clone()),
         )
     }
 
-    /// `from_env` on already-read values (`None` = the variable is unset), so the handling can be
-    /// tested without mutating the process environment.
+    /// A client from the three values (`None` = not set): `None` when any is unset or blank, and
+    /// `None` with a warning when `new` refuses them.
     fn from_values(
         url: Option<String>,
         api_key: Option<String>,
@@ -1082,10 +1083,30 @@ mod tests {
         .is_ok());
     }
 
+    /// `from_config` builds the client the configuration's three values describe, and, as the
+    /// environment's values did, gives none for a value `new` refuses, with a warning.
+    #[test]
+    fn from_config_builds_the_client_the_configuration_holds() {
+        let config = |url: &str| crate::config::JellyfinConfig {
+            url: url.to_string(),
+            api_key: "abc123".to_string(),
+            mount_path: "/media/".to_string(),
+        };
+        let client = JellyfinClient::from_config(&config("http://jellyfin:8096/"))
+            .expect("valid values build a client");
+        assert_eq!(client.url, "http://jellyfin:8096");
+        assert_eq!(client.mount_path(), "/media");
+        let logs = crate::test_log::capture(tracing::Level::WARN, || {
+            assert!(JellyfinClient::from_config(&config("jellyfin:8096")).is_none());
+        });
+        assert!(logs.contains("Failed to create Jellyfin client"), "{logs}");
+        assert!(!logs.contains("abc123"), "{logs}");
+    }
+
     #[test]
     fn from_values_trims_values_and_treats_blank_as_unset() {
-        // `from_env` delegates to `from_values`, so this covers the env handling without touching
-        // the process environment (which other tests in this binary share).
+        // `from_config` delegates to `from_values`, so this covers the trimming and the
+        // blank-as-unset handling.
         let some = |s: &str| Some(s.to_string());
 
         // Whitespace-padded values must be trimmed (and not build a malformed-URL client).

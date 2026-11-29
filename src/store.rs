@@ -880,13 +880,14 @@ pub struct SetupSnapshot {
     pub trakt_names: Vec<(String, String)>,
 }
 
-/// One of the tables every UI request reads, for the tests of a failed read
-/// ([`Store::make_ui_table_unreadable`]).
+/// One of the tables every UI request reads, or the `ui_settings` table start-up reads the
+/// settings record from, for the tests of a failed read ([`Store::make_ui_table_unreadable`]).
 #[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum UiTable {
     Users,
     Meta,
+    UiSettings,
 }
 
 /// One of the tables [`Store::setup_snapshot`] reads, for its tests.
@@ -3459,6 +3460,10 @@ impl Store {
                 txn.delete_table(META_TABLE).unwrap();
                 "meta"
             }
+            UiTable::UiSettings => {
+                txn.delete_table(UI_SETTINGS_TABLE).unwrap();
+                "ui_settings"
+            }
         };
         let other: TableDefinition<u64, u64> = TableDefinition::new(name);
         txn.open_table(other).unwrap().insert(1, 1).unwrap();
@@ -3549,6 +3554,46 @@ impl Store {
     pub async fn set_ui_setting(&self, key: &'static str, value: String) -> Result<(), AppError> {
         self.put_json(UI_SETTINGS_TABLE, key.to_string(), &value, "ui setting")
             .await
+    }
+
+    /// [`Store::ui_setting`], except that a read that fails, or a row that does not decode, fails
+    /// the call instead of reading as no value. The settings record is read with it, since a
+    /// record that could not be read and was taken for none would be seeded over
+    /// (`settings::load_or_seed`). The error names the key only.
+    pub async fn try_ui_setting(&self, key: &'static str) -> Result<Option<String>, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+            let txn = db.begin_read().map_err(db_err)?;
+            let table = txn.open_table(UI_SETTINGS_TABLE).map_err(db_err)?;
+            let Some(raw) = table.get(key).map_err(db_err)? else {
+                return Ok(None);
+            };
+            serde_json::from_slice::<String>(raw.value())
+                .map(Some)
+                .map_err(|_| AppError::Task(format!("ui_settings row {key} does not decode")))
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Test helper: write `bytes` as the `ui_settings` row of `key`, as they are.
+    #[cfg(test)]
+    pub(crate) fn put_raw_ui_setting_row(&self, key: &str, bytes: &[u8]) {
+        let txn = self.db.begin_write().unwrap();
+        txn.open_table(UI_SETTINGS_TABLE)
+            .unwrap()
+            .insert(key, bytes)
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// Test helper: the `ui_settings` row of `key`, as it is stored.
+    #[cfg(test)]
+    pub(crate) fn raw_ui_setting_row(&self, key: &str) -> Option<Vec<u8>> {
+        let txn = self.db.begin_read().unwrap();
+        let table = txn.open_table(UI_SETTINGS_TABLE).unwrap();
+        let row = table.get(key).unwrap();
+        row.map(|v| v.value().to_vec())
     }
 
     /// When first-run setup finished; `None` while the `meta` key is absent or 0.
@@ -6756,6 +6801,41 @@ mod tests {
     /// `try_all_watch` returns every user's state as `all_watch` does, and fails, naming the row's
     /// key only, when a row does not decode or its key names no user and title, where `all_watch`
     /// skips the row.
+    /// `try_ui_setting` reads what `set_ui_setting` wrote, and a missing key as none. A row that
+    /// does not decode, or a table that cannot be opened, fails the call where `ui_setting` reads
+    /// as none; the error names the key and never the row's bytes.
+    #[tokio::test]
+    async fn try_ui_setting_reports_a_row_it_cannot_decode() {
+        let st = Store::in_memory();
+        assert_eq!(st.try_ui_setting("settings").await.unwrap(), None);
+        st.set_ui_setting("settings", "{\"a\":1}".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            st.try_ui_setting("settings").await.unwrap().as_deref(),
+            Some("{\"a\":1}")
+        );
+
+        st.put_raw_ui_setting_row("settings", b"tok-SECRET from a later build");
+        let e = st.try_ui_setting("settings").await.unwrap_err().to_string();
+        assert!(e.contains("settings"), "{e}");
+        assert!(!e.contains("tok-SECRET"), "{e}");
+        assert_eq!(
+            st.ui_setting("settings").await,
+            None,
+            "ui_setting reads none"
+        );
+        assert_eq!(
+            st.try_ui_setting("other").await.unwrap(),
+            None,
+            "another key is read on its own"
+        );
+
+        let st = Store::in_memory();
+        st.make_ui_table_unreadable(UiTable::UiSettings);
+        assert!(st.try_ui_setting("settings").await.is_err());
+    }
+
     #[tokio::test]
     async fn try_all_watch_reads_every_row_and_fails_on_one_it_cannot_read() {
         let st = Store::in_memory();

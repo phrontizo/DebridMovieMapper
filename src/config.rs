@@ -449,17 +449,6 @@ impl WatchlistConfig {
             ui_allowed_hosts: parse_allowed_hosts(hosts),
         }
     }
-
-    pub fn from_env() -> Self {
-        Self::from_parts(
-            std::env::var("WATCHLIST_SYNC_INTERVAL_SECS").ok(),
-            std::env::var("EPISODE_CHECK_INTERVAL_SECS").ok(),
-            std::env::var("REMOVAL_DELAY_SECS").ok(),
-            std::env::var("FETCH_BUDGET_PER_RUN").ok(),
-            std::env::var("JELLYFIN_SYNC_INTERVAL_SECS").ok(),
-            std::env::var("UI_ALLOWED_HOSTS").ok(),
-        )
-    }
 }
 
 /// Acquisition-engine configuration (SP1). Held by `Config`.
@@ -472,13 +461,13 @@ pub struct AcquisitionConfig {
     pub scraper_addon_url: Option<String>,
     /// Optional HTTP(S) proxy URL applied to the SCRAPER's requests only (Torrentio / addon) — not
     /// the debrid CDN media reads, TMDB, or provider APIs. `None` → direct connection. Set by
-    /// `from_env` (`SCRAPER_PROXY_URL`), not `from_parts`.
+    /// `Settings::to_config` (`SCRAPER_PROXY_URL`), not `from_parts`.
     pub scraper_proxy_url: Option<String>,
     /// Seconds an optimistically-added torrent may stay Pending without resolving/seeding
     /// before `observe` reaps it as dead (SP3). Default 600.
     pub acquire_dead_timeout_secs: u64,
     /// Minimum spacing between scraper requests, in ms (`SCRAPER_MIN_INTERVAL_MS`, default 1000,
-    /// clamped 100–60000); a 429 backs off from it. Set by `from_env`, not `from_parts`.
+    /// clamped 100–60000); a 429 backs off from it. Set by `Settings::to_config`, not `from_parts`.
     pub scraper_min_interval_ms: u64,
 }
 
@@ -512,8 +501,8 @@ impl Default for AcquisitionConfig {
 }
 
 impl AcquisitionConfig {
-    /// The single boolean-env parser for the whole crate (`Config::apply_household_flags` and the
-    /// `PREFER_*` knobs delegate here). Accepts `true`/`1`/`yes`/`on` and `false`/`0`/`no`/`off`
+    /// The single boolean-env parser for the whole crate (the settings seed's two removal switches
+    /// and the `PREFER_*` knobs delegate here). Accepts `true`/`1`/`yes`/`on` and `false`/`0`/`no`/`off`
     /// (case-insensitive); anything else returns `default`. An unrecognised non-blank value of the
     /// env var `name` is `warn!`ed like every other knob's (a typo such as `ture` must be visible,
     /// not silently read as the default); absent or blank stays silent.
@@ -531,8 +520,9 @@ impl AcquisitionConfig {
         }
     }
 
-    /// Pure construction from raw values (env-independent, for tests).
-    /// `scraper_addon_url` is set by `from_env`, not here.
+    /// Pure construction from raw values, each in the form its environment variable takes. The
+    /// settings record's seed and `Settings::to_config` both build through it. The addon and
+    /// proxy URLs, the dead timeout and the scraper interval are set by the caller, not here.
     pub fn from_parts(
         max_resolution: Option<String>,
         audio_language: Option<String>,
@@ -589,35 +579,10 @@ impl AcquisitionConfig {
         }
     }
 
-    pub fn from_env() -> Self {
-        let mut a = Self::from_parts(
-            std::env::var("MAX_RESOLUTION").ok(),
-            std::env::var("AUDIO_LANGUAGE").ok(),
-            std::env::var("SUBTITLE_LANGUAGE").ok(),
-            std::env::var("PREFER_HEVC").ok(),
-            std::env::var("PREFER_HDR").ok(),
-            std::env::var("STALL_TIMEOUT_SECS").ok(),
-            std::env::var("MAX_ACQUIRE_ATTEMPTS").ok(),
-        );
-        a.scraper_addon_url = std::env::var("SCRAPER_ADDON_URL")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        a.scraper_proxy_url = std::env::var("SCRAPER_PROXY_URL")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        a.acquire_dead_timeout_secs =
-            Self::parse_dead_timeout(std::env::var("ACQUIRE_DEAD_TIMEOUT_SECS").ok());
-        a.scraper_min_interval_ms =
-            Self::parse_scraper_min_interval(std::env::var("SCRAPER_MIN_INTERVAL_MS").ok());
-        a
-    }
-
     /// Parse `SCRAPER_MIN_INTERVAL_MS`: unset/blank → 1000, an unparseable value warns + falls back to
     /// 1000, and any value is clamped to 100–60000 (the limiter needs a non-zero interval to back off
     /// from, and over a minute per scrape would stall acquisition). Pure for unit-testability.
-    fn parse_scraper_min_interval(raw: Option<String>) -> u64 {
+    pub(crate) fn parse_scraper_min_interval(raw: Option<String>) -> u64 {
         parse_num(
             raw,
             "SCRAPER_MIN_INTERVAL_MS",
@@ -630,7 +595,7 @@ impl AcquisitionConfig {
     /// Parse `ACQUIRE_DEAD_TIMEOUT_SECS`: unset/blank → 600, an unparseable value warns + falls back
     /// to 600 (matching the other interval knobs — a typo like `10m` must be visible, not silently
     /// treated as unset), and any value is clamped up to the 120s floor. Pure for unit-testability.
-    fn parse_dead_timeout(raw: Option<String>) -> u64 {
+    pub(crate) fn parse_dead_timeout(raw: Option<String>) -> u64 {
         parse_num(
             raw,
             "ACQUIRE_DEAD_TIMEOUT_SECS",
@@ -664,8 +629,8 @@ impl UpgradeConfig {
         self.interval_secs > 0
     }
 
-    /// Pure construction from raw optional values (env-independent, for tests).
-    /// `interval_secs`: see [`parse_upgrade_interval`].
+    /// Pure construction from raw optional values, each in the form its environment variable
+    /// takes. `interval_secs`: see [`parse_upgrade_interval`].
     pub fn from_parts(
         interval_secs: Option<String>,
         budget_per_tick: Option<String>,
@@ -676,16 +641,6 @@ impl UpgradeConfig {
             budget_per_tick: parse_upgrade_budget(budget_per_tick),
             idle_secs: parse_num(idle_secs, "UPGRADE_IDLE_SECS", 300, 30, None),
         }
-    }
-
-    /// Read `UPGRADE_INTERVAL_SECS`, `UPGRADE_BUDGET_PER_TICK` and `UPGRADE_IDLE_SECS` from the
-    /// process environment, then delegate to `from_parts`.
-    pub fn from_env() -> Self {
-        Self::from_parts(
-            std::env::var("UPGRADE_INTERVAL_SECS").ok(),
-            std::env::var("UPGRADE_BUDGET_PER_TICK").ok(),
-            std::env::var("UPGRADE_IDLE_SECS").ok(),
-        )
     }
 }
 
@@ -735,17 +690,15 @@ fn parse_upgrade_budget(v: Option<String>) -> Option<u32> {
     }
 }
 
-/// Startup configuration parsed from environment variables.
-///
-/// These values are fixed at startup. A future DB-backed override layer (web-UI
-/// settings, SP4) will supply runtime-tunable *preferences* alongside this; the
-/// startup values here (tokens, paths, port) are not runtime-overridable, so they
-/// are plain fields rather than accessors.
+/// The running configuration: the settings record (`settings::Settings::to_config`) and the values
+/// that stay in the environment ([`EnvOnly`]). Built once at start-up.
 #[derive(Clone)]
 pub struct Config {
-    pub provider_kind: ProviderKind,
-    pub provider_token: String,
-    pub tmdb_api_key: String,
+    /// The provider and its token (`RD_API_TOKEN` or `TORBOX_API_KEY`); `None` while the settings
+    /// hold no token.
+    pub provider: Option<(ProviderKind, String)>,
+    /// `TMDB_API_KEY`; `None` while the settings hold none.
+    pub tmdb_api_key: Option<String>,
     pub scan_interval_secs: u64,
     pub db_path: String,
     pub port: u16,
@@ -754,9 +707,10 @@ pub struct Config {
     pub watchlist: WatchlistConfig,
     /// Upgrade-engine config (SP3). Always present; `upgrade.enabled()` gates the job.
     pub upgrade: UpgradeConfig,
-    /// When `true`, the duplicate-dedup pass actually DELETES redundant torrents from the provider.
-    /// Default `false` = dry-run (logs the plan only). Set `DEDUP_REMOVE_DUPLICATES=true` to enable
-    /// destructive removal once the logged plan has been reviewed.
+    /// When `true`, the duplicate-dedup pass actually DELETES redundant torrents from the provider;
+    /// `false` is a dry run that logs the plan only. The settings record's default is `true`
+    /// (`DEDUP_REMOVE_DUPLICATES`); [`Config::from_parts`] builds it `false`, so a test turns
+    /// removal on itself.
     pub dedup_remove_duplicates: bool,
     /// When `true`, the upgrade engine may perform a CORRECTIVE DOWNGRADE — replacing an owned copy
     /// that is now above `MAX_RESOLUTION` with a ceiling-conforming cached release (deleting the
@@ -774,6 +728,89 @@ pub struct Config {
     /// back from a lost one (`users::reset_password_from_settings`). Its `Debug` redacts the
     /// password.
     pub password_reset: Option<PasswordReset>,
+    /// The Jellyfin connection, present when the settings hold all three of its values. Whether
+    /// they are usable is decided when the client is built (`JellyfinClient::from_config`).
+    pub jellyfin: Option<JellyfinConfig>,
+}
+
+/// The values a Jellyfin client is built from: `JELLYFIN_URL`, `JELLYFIN_API_KEY` and
+/// `JELLYFIN_RCLONE_MOUNT_PATH`, each trimmed and non-blank. Its `Debug` prints the key as
+/// `<redacted>`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct JellyfinConfig {
+    pub url: String,
+    pub api_key: String,
+    pub mount_path: String,
+}
+
+impl std::fmt::Debug for JellyfinConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JellyfinConfig")
+            .field("url", &self.url)
+            .field("api_key", &"<redacted>")
+            .field("mount_path", &self.mount_path)
+            .finish()
+    }
+}
+
+/// The settings that stay in the environment, read before the store opens: `DB_PATH` names the
+/// database, `PORT` the listener, `UI_ALLOWED_HOSTS` guards the page the other settings are
+/// changed on, and `RESET_PASSWORD_USER` with `RESET_PASSWORD` is for when nobody can sign in.
+/// `RUST_LOG` is read by `main` itself, before the logger starts.
+#[derive(Debug, Clone)]
+pub struct EnvOnly {
+    pub db_path: String,
+    pub port: u16,
+    pub ui_allowed_hosts: Vec<String>,
+    pub password_reset: Option<PasswordReset>,
+}
+
+impl EnvOnly {
+    /// Read the five values from the process environment, then delegate to `from_parts`.
+    pub fn from_env() -> Self {
+        Self::from_parts(
+            std::env::var("DB_PATH").ok(),
+            std::env::var("PORT").ok(),
+            std::env::var("UI_ALLOWED_HOSTS").ok(),
+            std::env::var("RESET_PASSWORD_USER").ok(),
+            std::env::var("RESET_PASSWORD").ok(),
+        )
+    }
+
+    /// Pure construction from raw optional values. A blank `DB_PATH` gives `metadata.db`, and a
+    /// `PORT` that is 0 or not a port number gives 8080 with a warning ([`resolve_port`]).
+    pub fn from_parts(
+        db_path: Option<String>,
+        port: Option<String>,
+        ui_allowed_hosts: Option<String>,
+        reset_user: Option<String>,
+        reset_password: Option<String>,
+    ) -> Self {
+        // Trim + treat blank as unset (consistent with the other env knobs — a quoted/whitespace
+        // `DB_PATH` from compose YAML, or an empty `DB_PATH=`, falls back to the default rather than
+        // becoming a whitespace/empty path).
+        let db_path = db_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "metadata.db".to_string());
+
+        // Shared with the `--healthcheck` probe (see `resolve_port`) so both target the same port.
+        let (port_number, port_fell_back) = resolve_port(port.as_deref());
+        if port_fell_back {
+            warn!(
+                "Invalid PORT value '{}', falling back to {}",
+                port.as_deref().unwrap_or("").trim(),
+                DEFAULT_PORT
+            );
+        }
+
+        Self {
+            db_path,
+            port: port_number,
+            ui_allowed_hosts: parse_allowed_hosts(ui_allowed_hosts),
+            password_reset: parse_password_reset(reset_user, reset_password),
+        }
+    }
 }
 
 /// An admin's password to set at start-up, from `RESET_PASSWORD_USER` (the admin's name) and
@@ -819,7 +856,7 @@ fn parse_password_reset(user: Option<String>, password: Option<String>) -> Optio
 
 /// Parse `EPISODE_FILE_NAMES`: `canonical` (also unset or blank) or `original`, case-insensitive.
 /// Anything else falls back to canonical with a warning.
-fn parse_episode_file_names(raw: Option<String>) -> crate::vfs::EpisodeNames {
+pub(crate) fn parse_episode_file_names(raw: Option<String>) -> crate::vfs::EpisodeNames {
     use crate::vfs::EpisodeNames;
     let value = raw.unwrap_or_default();
     match value.trim().to_ascii_lowercase().as_str() {
@@ -853,28 +890,55 @@ const _: () = assert!(
         && CDN_FIRST_READ_MB_DEFAULT <= CDN_FIRST_READ_MB_MAX
 );
 
-/// Parse `CDN_FIRST_READ_MB` (whole MB) into a byte count, clamped to [2, 16] MB. Unset/blank/invalid
-/// → the 8 MB default. Standalone + pure so the parse/clamp is unit-testable without the environment.
-fn parse_cdn_first_read_bytes(raw: Option<String>) -> u64 {
-    let mb = parse_num(
+/// Parse `CDN_FIRST_READ_MB` as whole MB, clamped to [2, 16]. Unset/blank/invalid → the 8 MB
+/// default. The settings record keeps this value.
+pub(crate) fn parse_cdn_first_read_mb(raw: Option<String>) -> u64 {
+    parse_num(
         raw,
         "CDN_FIRST_READ_MB",
         CDN_FIRST_READ_MB_DEFAULT,
         CDN_FIRST_READ_MB_MIN,
         Some(CDN_FIRST_READ_MB_MAX),
-    );
-    mb * 1024 * 1024
+    )
 }
 
-// Manual Debug redacts the provider token and TMDB API key so a `debug!("{config:?}")` (or a panic
-// message carrying the Config) can never leak credentials. `AcquisitionConfig` has its
-// own redacting Debug impl (proxy URL), and so has `PasswordReset` (the password).
+/// Parse `CDN_FIRST_READ_MB` (whole MB) into a byte count, clamped to [2, 16] MB
+/// ([`parse_cdn_first_read_mb`]). Standalone + pure so the parse/clamp is unit-testable without
+/// the environment.
+pub(crate) fn parse_cdn_first_read_bytes(raw: Option<String>) -> u64 {
+    parse_cdn_first_read_mb(raw) * 1024 * 1024
+}
+
+/// Parse `SCAN_INTERVAL_SECS`: default 60, minimum 10. The floor keeps a tiny interval from
+/// hammering the provider API.
+pub(crate) fn parse_scan_interval(raw: Option<String>) -> u64 {
+    parse_num(
+        raw,
+        "SCAN_INTERVAL_SECS",
+        DEFAULT_SCAN_INTERVAL_SECS,
+        MIN_SCAN_INTERVAL_SECS,
+        None,
+    )
+}
+
+/// The start-up error for settings with no TMDB key.
+const TMDB_KEY_MISSING: &str = "TMDB_API_KEY must be set";
+
+// Manual Debug redacts the provider token, the TMDB API key and the Jellyfin key, so a
+// `debug!("{config:?}")` (or a panic message carrying the Config) can never leak credentials.
+// `AcquisitionConfig` has its own redacting Debug impl (proxy URL), and so have `PasswordReset`
+// (the password) and `JellyfinConfig` (the key).
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
-            .field("provider_kind", &self.provider_kind)
-            .field("provider_token", &"<redacted>")
-            .field("tmdb_api_key", &"<redacted>")
+            .field(
+                "provider",
+                &self.provider.as_ref().map(|(kind, _)| (kind, "<redacted>")),
+            )
+            .field(
+                "tmdb_api_key",
+                &self.tmdb_api_key.as_ref().map(|_| "<redacted>"),
+            )
             .field("scan_interval_secs", &self.scan_interval_secs)
             .field("db_path", &self.db_path)
             .field("port", &self.port)
@@ -889,49 +953,32 @@ impl std::fmt::Debug for Config {
             .field("cdn_first_read_bytes", &self.cdn_first_read_bytes)
             .field("episode_file_names", &self.episode_file_names)
             .field("password_reset", &self.password_reset)
+            .field("jellyfin", &self.jellyfin)
             .finish()
     }
 }
 
 impl Config {
-    /// Build from the process environment.
-    pub fn from_env() -> Result<Self, AppError> {
-        let mut cfg = Self::from_parts(
-            std::env::var("RD_API_TOKEN").ok(),
-            std::env::var("TORBOX_API_KEY").ok(),
-            std::env::var("TMDB_API_KEY").ok(),
-            std::env::var("SCAN_INTERVAL_SECS").ok(),
-            std::env::var("DB_PATH").ok(),
-            std::env::var("PORT").ok(),
-        )?;
-        cfg.acquisition = AcquisitionConfig::from_env();
-        cfg.watchlist = WatchlistConfig::from_env();
-        cfg.upgrade = UpgradeConfig::from_env();
-        cfg.cdn_first_read_bytes =
-            parse_cdn_first_read_bytes(std::env::var("CDN_FIRST_READ_MB").ok());
-        cfg.episode_file_names = parse_episode_file_names(std::env::var("EPISODE_FILE_NAMES").ok());
-        cfg.apply_household_flags(|name| std::env::var(name).ok());
-        cfg.password_reset = parse_password_reset(
-            std::env::var("RESET_PASSWORD_USER").ok(),
-            std::env::var("RESET_PASSWORD").ok(),
-        );
-        Ok(cfg)
+    /// The provider with its token, and the TMDB key, which the service does not start without.
+    /// With no provider it fails with the error `choose_provider` gives for neither token, and
+    /// with no TMDB key with "TMDB_API_KEY must be set": the provider's error comes first, as it
+    /// always has.
+    pub fn provider_and_tmdb_key(&self) -> Result<((ProviderKind, String), String), AppError> {
+        let provider = match self.provider.clone() {
+            Some(provider) => provider,
+            None => choose_provider(None, None)?,
+        };
+        let tmdb_api_key = self
+            .tmdb_api_key
+            .clone()
+            .ok_or_else(|| AppError::Config(TMDB_KEY_MISSING.to_string()))?;
+        Ok((provider, tmdb_api_key))
     }
 
-    /// Apply the two household-policy flags from a name→value `lookup`. Factored out of `from_env` so
-    /// the env-NAME → field wiring is unit-testable WITHOUT mutating the process environment (a
-    /// name swap would silently enable destructive duplicate deletion when the operator meant
-    /// the resolution downgrade). Each flag delegates to the crate-wide boolean parser, so it accepts the
-    /// same synonyms (`1`/`true`/`yes`/`on`) and defaults to false when unset/unrecognised (an
-    /// unrecognised value is `warn!`ed).
-    fn apply_household_flags(&mut self, lookup: impl Fn(&str) -> Option<String>) {
-        let flag = |name: &str| AcquisitionConfig::parse_bool(lookup(name), name, false);
-        self.dedup_remove_duplicates = flag("DEDUP_REMOVE_DUPLICATES");
-        self.allow_resolution_downgrade = flag("ALLOW_RESOLUTION_DOWNGRADE");
-    }
-
-    /// Pure construction from raw optional values — unit-testable without touching
-    /// the process environment.
+    /// Pure construction from raw optional values, for the tests that build a `Config`: the
+    /// provider and TMDB key must be set, `db_path` and `port` are read as [`EnvOnly`] reads them,
+    /// and every other setting is at its parser's default. Both removal switches are off and there
+    /// is no Jellyfin.
     pub fn from_parts(
         rd_token: Option<String>,
         torbox_token: Option<String>,
@@ -940,60 +987,32 @@ impl Config {
         db_path: Option<String>,
         port: Option<String>,
     ) -> Result<Self, AppError> {
-        let (provider_kind, provider_token) = choose_provider(rd_token, torbox_token)?;
+        let provider = choose_provider(rd_token, torbox_token)?;
 
         // Reject a blank key (whitespace-only) rather than deferring the failure to TmdbClient,
         // mirroring how `choose_provider` treats a whitespace-only provider token as unset.
         let tmdb_api_key = tmdb_api_key
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| AppError::Config("TMDB_API_KEY must be set".to_string()))?;
+            .ok_or_else(|| AppError::Config(TMDB_KEY_MISSING.to_string()))?;
 
-        // The floor keeps a tiny interval from hammering the provider API.
-        let scan_interval_secs = parse_num(
-            scan_interval_secs,
-            "SCAN_INTERVAL_SECS",
-            DEFAULT_SCAN_INTERVAL_SECS,
-            MIN_SCAN_INTERVAL_SECS,
-            None,
-        );
-
-        // Trim + treat blank as unset (consistent with the other env knobs — a quoted/whitespace
-        // `DB_PATH` from compose YAML, or an empty `DB_PATH=`, falls back to the default rather than
-        // becoming a whitespace/empty path).
-        let db_path = db_path
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "metadata.db".to_string());
-
-        // Shared with the `--healthcheck` probe (see `resolve_port`) so both target the same port.
-        let port_raw = port;
-        let (port, port_fell_back) = resolve_port(port_raw.as_deref());
-        if port_fell_back {
-            warn!(
-                "Invalid PORT value '{}', falling back to {}",
-                port_raw.as_deref().unwrap_or("").trim(),
-                DEFAULT_PORT
-            );
-        }
+        let env = EnvOnly::from_parts(db_path, port, None, None, None);
 
         Ok(Self {
-            provider_kind,
-            provider_token,
-            tmdb_api_key,
-            scan_interval_secs,
-            db_path,
-            port,
+            provider: Some(provider),
+            tmdb_api_key: Some(tmdb_api_key),
+            scan_interval_secs: parse_scan_interval(scan_interval_secs),
+            db_path: env.db_path,
+            port: env.port,
             acquisition: AcquisitionConfig::default(),
             watchlist: WatchlistConfig::from_parts(None, None, None, None, None, None),
             upgrade: UpgradeConfig::default(),
             dedup_remove_duplicates: false,
             allow_resolution_downgrade: false,
-            // Default window; `from_env` overrides from `CDN_FIRST_READ_MB`. (Not a `from_parts`
-            // parameter — it's a perf knob, not part of the core provider/port/db wiring.)
-            cdn_first_read_bytes: CDN_FIRST_READ_MB_DEFAULT * 1024 * 1024,
+            cdn_first_read_bytes: parse_cdn_first_read_bytes(None),
             episode_file_names: crate::vfs::EpisodeNames::default(),
             password_reset: None,
+            jellyfin: None,
         })
     }
 }
@@ -1091,19 +1110,83 @@ mod tests {
     #[test]
     fn rd_only_with_defaults() {
         let c = parts(Some("rd-tok"), None, Some("tmdb"), None, None, None).unwrap();
-        assert_eq!(c.provider_kind, ProviderKind::RealDebrid);
-        assert_eq!(c.provider_token, "rd-tok");
-        assert_eq!(c.tmdb_api_key, "tmdb");
+        assert_eq!(
+            c.provider,
+            Some((ProviderKind::RealDebrid, "rd-tok".to_string()))
+        );
+        assert_eq!(c.tmdb_api_key.as_deref(), Some("tmdb"));
         assert_eq!(c.scan_interval_secs, 60);
         assert_eq!(c.db_path, "metadata.db");
         assert_eq!(c.port, 8080);
+        assert!(c.jellyfin.is_none());
     }
 
     #[test]
     fn torbox_only() {
         let c = parts(None, Some("tb-tok"), Some("tmdb"), None, None, None).unwrap();
-        assert_eq!(c.provider_kind, ProviderKind::TorBox);
-        assert_eq!(c.provider_token, "tb-tok");
+        assert_eq!(
+            c.provider,
+            Some((ProviderKind::TorBox, "tb-tok".to_string()))
+        );
+    }
+
+    /// Until the service can start without them, `main` stops on a configuration with no
+    /// provider or no TMDB key, with the messages it always gave, the provider's first.
+    #[test]
+    fn provider_and_tmdb_key_gives_the_old_start_up_errors() {
+        let mut c = parts(None, Some("tb-tok"), Some("tmdb"), None, None, None).unwrap();
+        assert_eq!(
+            c.provider_and_tmdb_key().unwrap(),
+            (
+                (ProviderKind::TorBox, "tb-tok".to_string()),
+                "tmdb".to_string()
+            )
+        );
+        c.tmdb_api_key = None;
+        assert_eq!(
+            c.provider_and_tmdb_key().unwrap_err().to_string(),
+            "Invalid configuration: TMDB_API_KEY must be set"
+        );
+        c.provider = None;
+        assert_eq!(
+            c.provider_and_tmdb_key().unwrap_err().to_string(),
+            "Invalid configuration: Set one of RD_API_TOKEN or TORBOX_API_KEY"
+        );
+    }
+
+    /// The values that stay in the environment are read as `Config` read them before: a blank
+    /// `DB_PATH` is the default, a bad `PORT` falls back to 8080, the hosts are normalised and a
+    /// password reset needs both of its values.
+    #[test]
+    fn env_only_reads_the_values_that_stay_in_the_environment() {
+        let s = |v: &str| Some(v.to_string());
+        let e = EnvOnly::from_parts(
+            s(" /data/x.db "),
+            s(" 9000 "),
+            s("Media.Example.com:8443, tv"),
+            s(" Sam "),
+            s("n3w-secret-pass"),
+        );
+        assert_eq!(e.db_path, "/data/x.db");
+        assert_eq!(e.port, 9000);
+        assert_eq!(e.ui_allowed_hosts, vec!["media.example.com", "tv"]);
+        let reset = e.password_reset.expect("both reset values are set");
+        assert_eq!(
+            (reset.user.as_str(), reset.password.as_str()),
+            ("Sam", "n3w-secret-pass")
+        );
+        let logs = captured_warnings(|| {
+            let e = EnvOnly::from_parts(s("  "), s("0"), None, s("Sam"), None);
+            assert_eq!(e.db_path, "metadata.db");
+            assert_eq!(e.port, 8080);
+            assert!(e.ui_allowed_hosts.is_empty());
+            assert!(e.password_reset.is_none());
+        });
+        assert!(
+            logs.contains("Invalid PORT value '0', falling back to 8080"),
+            "{logs}"
+        );
+        assert!(logs.contains("RESET_PASSWORD is not set"), "{logs}");
     }
 
     #[test]
@@ -1124,7 +1207,14 @@ mod tests {
         // must never be printed verbatim.
         c.acquisition.scraper_addon_url =
             Some("https://torrentio.strem.fun/realdebrid=rd-SECRET-addontok/manifest.json".into());
+        c.jellyfin = Some(JellyfinConfig {
+            url: "http://jellyfin:8096".into(),
+            api_key: "jf-SECRET-key".into(),
+            mount_path: "/media".into(),
+        });
         let dbg = format!("{c:?}");
+        assert!(!dbg.contains("jf-SECRET-key"), "jellyfin key leaked: {dbg}");
+        assert!(dbg.contains("http://jellyfin:8096"), "{dbg}");
         assert!(
             !dbg.contains("rd-SECRET-tok"),
             "provider token leaked: {dbg}"
@@ -1897,36 +1987,6 @@ mod tests {
     }
 
     #[test]
-    fn household_flags_map_each_env_name_to_its_own_field() {
-        // Guards against a NAME SWAP that would silently enable destructive duplicate deletion when
-        // the operator meant the resolution downgrade (or vice-versa). Pure lookup, no env mutation.
-        let mut c = parts(Some("rd"), None, Some("tmdb"), None, None, None).unwrap();
-        assert!(!c.dedup_remove_duplicates && !c.allow_resolution_downgrade);
-        // Only DEDUP set: only dedup flips.
-        c.apply_household_flags(|n| (n == "DEDUP_REMOVE_DUPLICATES").then(|| "yes".to_string()));
-        assert!(c.dedup_remove_duplicates, "DEDUP_REMOVE_DUPLICATES → dedup");
-        assert!(
-            !c.allow_resolution_downgrade,
-            "DEDUP must NOT set allow_resolution_downgrade"
-        );
-        // Only ALLOW_RESOLUTION_DOWNGRADE set: only that flips (and dedup resets to false).
-        c.apply_household_flags(|n| {
-            (n == "ALLOW_RESOLUTION_DOWNGRADE").then(|| "true".to_string())
-        });
-        assert!(
-            c.allow_resolution_downgrade,
-            "ALLOW_RESOLUTION_DOWNGRADE → allow_resolution_downgrade"
-        );
-        assert!(
-            !c.dedup_remove_duplicates,
-            "ALLOW_RESOLUTION_DOWNGRADE must not enable dedup"
-        );
-        // Unset → all default false.
-        c.apply_household_flags(|_| None);
-        assert!(!c.dedup_remove_duplicates && !c.allow_resolution_downgrade);
-    }
-
-    #[test]
     fn upgrade_config_defaults_to_daily_and_clamps() {
         // Absent → daily default, all sub-defaults applied.
         let u = UpgradeConfig::from_parts(None, None, None);
@@ -2200,7 +2260,9 @@ mod tests {
     /// must be there: a pass-through (`- NAME=${NAME:-}`; empty means the documented default) or,
     /// for the stack's fixed paths, a literal. A knob left out (or commented out) is silently
     /// ignored when set in `.env`, as `UPGRADE_INTERVAL_SECS=0` once was. PORT is the exception: it
-    /// sets only the published host port and must not reach the container.
+    /// sets only the published host port and must not reach the container. The settings record's
+    /// seed, in settings.rs, reads each moved setting by name through its `lookup` closure, and the
+    /// scan must find every name in `settings::MOVED` read.
     #[test]
     fn compose_passes_every_setting_through_to_the_container() {
         let compose = include_str!("../compose.yml");
@@ -2212,8 +2274,10 @@ mod tests {
             include_str!("config.rs"),
             include_str!("main.rs"),
             include_str!("jellyfin_client.rs"),
+            include_str!("settings.rs"),
         ];
-        let reads = regex::Regex::new(r#"(?:env::var|flag)\("([A-Z][A-Z0-9_]*)"\)"#).unwrap();
+        let reads =
+            regex::Regex::new(r#"(?:env::var|flag|lookup)\("([A-Z][A-Z0-9_]*)"\)"#).unwrap();
         let mut names: Vec<&str> = sources
             .iter()
             .flat_map(|src| reads.captures_iter(src).map(|c| c.get(1).unwrap().as_str()))
@@ -2232,6 +2296,14 @@ mod tests {
             .iter()
             .all(|n| names.contains(n)),
             "the scan should find the settings the service reads: {names:?}"
+        );
+        let unread: Vec<&str> = crate::settings::MOVED
+            .into_iter()
+            .filter(|n| !names.contains(n))
+            .collect();
+        assert!(
+            unread.is_empty(),
+            "the seed should read every moved setting by name: {unread:?}"
         );
 
         let entries: Vec<&str> = service

@@ -6,8 +6,15 @@ If a `.env` exists but can't be loaded (a line dotenvy can't parse, such as an u
 The message never repeats the line, which may hold a token.
 A missing `.env` is fine.
 Once the logger is up, `main` warns once, naming the retired settings that are still set to a non-blank value (`config::warn_retired_settings`), and carries on.
-It takes `Config::password_reset` (from `RESET_PASSWORD_USER` and `RESET_PASSWORD`) out of the config before the config is shared, so the password is not kept in the `AppState`.
-Right after the store opens, and before the UI or the scheduler starts, it applies that reset with `users::reset_password_from_settings`, which logs its outcome at warn and never stops start-up (`users.md`).
+It then reads the values that stay in the environment (`config::EnvOnly::from_env`) and opens the store at `DB_PATH`.
+It takes `EnvOnly::password_reset` (from `RESET_PASSWORD_USER` and `RESET_PASSWORD`) out before the configuration is built, so the password is not kept in the `AppState`.
+`settings::load_or_seed` gives the settings record, writing one from the environment when the database has none (`settings.md`).
+`settings::warn_env_differing` then warns once, naming each moved variable the environment sets to a value the record does not hold, and `Settings::to_config` builds the `Config`.
+A record that cannot be read, an environment the seed refuses (both provider tokens set, or a proxy address that is not http(s)), and a record with no provider or no TMDB key (`Config::provider_and_tmdb_key`) each print a `Configuration error` to stderr and exit 1.
+`exit_on_configuration_error` drops the store before it exits, since `process::exit` runs no destructors and a database left open would need a repair at the next open.
+A seed that has been written stays written when `main` then exits for a missing provider or TMDB key, and a later start reads the record and not the environment.
+The Jellyfin client is built from `Config::jellyfin` (`JellyfinClient::from_config`).
+Once the configuration is built, and before the UI or the scheduler starts, it applies the password reset with `users::reset_password_from_settings`, which logs its outcome at warn and never stops start-up (`users.md`).
 The accept loop is `serve(listener, max_connections, max_rejecters, handler, shutdown)`.
 It holds the connection semaphore, the 503 rejecter (capped by `MAX_REJECTERS`) and the keepalive setup.
 `main` builds one `ui::UiService` over the `AppState`, and `route` sends `/ui` and anything under `/ui/` (`ui::is_ui_path`, so not `/uix`) to it, and everything else, `/trakt` paths included, to WebDAV.
@@ -25,7 +32,7 @@ A saturated connection pool answers 503 and so reads HEALTHY by design (busy, no
 Plain Docker/Compose never restart an unhealthy container (`restart:` policies act only on exit): with the shipped compose.yml the health status only gates `depends_on: service_healthy` at start-up, so a wedged server stays wedged until someone intervenes.
 `header_read_timeout` plus TCP keepalive are what bound permit leaks.
 Benign connection errors (client disconnects, our own header-read timeout) are classified by `is_benign_connection_error` (io-kind source check, then the `dbg_is_ignorable_disconnect` Debug-string fallback) and dropped silently; `real_header_read_timeout_is_classified_ignorable` drives a real hyper timeout through that same function.
-It resolves `PORT` via the shared `config::resolve_port` (same logic as the server) so the probe can never target the wrong port.
+It resolves `PORT` via the shared `config::resolve_port` (the logic `EnvOnly` uses for the server) so the probe can never target the wrong port.
 On shutdown the wait for the scheduler is bounded by an 8s `tokio::time::timeout`, so a scan loop parked in a slow provider call or rate-limiter backpressure can't push graceful shutdown past `docker stop`'s ~10s grace into a SIGKILL.
 The periodic reconcile/episode/upgrade jobs are not drained: `scheduler::periodic` cancels them at the await point they are parked on as soon as shutdown is signalled.
 An upgrade candidate cut off mid-staging keeps its staging intent open, so the account mirror never adopts it and the scan loop's staging sweep deletes it (`upgrade::sweep_staging_intents`).

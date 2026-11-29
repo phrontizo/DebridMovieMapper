@@ -3,6 +3,19 @@
 Every environment variable the service reads, with its parser, limits and fallbacks.
 The README's environment-variable table is the user-facing version.
 
+## Where the settings are kept
+
+Six variables are read from the environment at every start: `DB_PATH`, `PORT`, `RUST_LOG`, `UI_ALLOWED_HOSTS`, `RESET_PASSWORD_USER` and `RESET_PASSWORD`.
+The other 30 below (`settings::MOVED`) are kept in the database as one settings record, in the `ui_settings` table (`docs/modules/settings.md`).
+The environment is read for them only when the database has no record yet, at the first start of this build on an existing database or on a new one.
+That start writes the record from the environment and the defaults, through the parsers below, so a value a parser corrects is stored corrected.
+A token or TMDB key that is missing is no error at that point: the record is written without it.
+Both provider tokens set, or a `SCRAPER_PROXY_URL` that is not http(s), stops that start with the error given below, and nothing is written.
+From then on the record is the only source, and changing one of these variables in the environment changes nothing.
+Start-up logs one warning naming each of them that the environment sets to a value the record does not hold, compared as its parser reads it (`4k` is the same as `2160p`).
+A record that cannot be read stops start-up, and the record is left as it is.
+The record holds the tokens and keys as text, so a copy of `metadata.db` carries them.
+
 ## Required environment variables
 
 - A debrid provider token — exactly one of:
@@ -12,6 +25,9 @@ The README's environment-variable table is the user-facing version.
   Set one or the other, not both.
   Setting **both** is a startup error; setting **neither** is a startup error.
 - `TMDB_API_KEY` — TMDB API key
+
+Start-up exits when the settings record has no token ("Set one of RD_API_TOKEN or TORBOX_API_KEY") or no TMDB key ("TMDB_API_KEY must be set"), the token's error first (`Config::provider_and_tmdb_key`).
+The first start writes the record before it checks them, so after a start that lacked one, adding it to the environment changes nothing: only a new database is seeded again.
 
 ## Optional
 
@@ -132,8 +148,9 @@ A value below a minimum is raised to it without a warning, and an unparseable va
   **Start-up grace:** read activity is in-memory only, so right after a (re)start there is no read history — for the first `UPGRADE_IDLE_SECS` after the process starts the library counts as **not idle**, so every idle-gated deletion defers instead of firing on the first tick (a redeploy once deleted 81 torrents 34 s after start-up).
   The upgrade job therefore waits out the grace before its first pass (`scheduler::periodic_after` with `upgrade_first_run_delay`), rather than running a start-up pass that would defer every title and leave the next one a full `UPGRADE_INTERVAL_SECS` away (a service restarted at least daily would otherwise never upgrade).
 - `ACQUIRE_DEAD_TIMEOUT_SECS` (default: 600, minimum: 120) — seconds an optimistically-added `Pending` torrent may remain unresolved before `observe` reaps it as dead, blacklists the hash, and re-scrapes.
-- `DEDUP_REMOVE_DUPLICATES` (default: unset/`false`) — when `true`/`1`/`yes`/`on`, the duplicate-dedup pass actually **deletes** redundant torrents from the provider.
-  Default is a **dry-run** that only logs the plan (`dedup: …` lines) so it can be reviewed first.
+- `DEDUP_REMOVE_DUPLICATES` (default: `true`) — when `true`/`1`/`yes`/`on`, the duplicate-dedup pass actually **deletes** redundant torrents from the provider.
+  `false`/`0`/`no`/`off` is a **dry-run** that only logs the plan (`dedup: …` lines) so it can be reviewed first.
+  The default was `false` until the settings moved into the database; the record of an environment that leaves the variable unset now holds `true`, and one that sets it keeps the value set (`settings::Settings::seed`).
   Removal is additionally idle-gated (`UPGRADE_IDLE_SECS`, incl. its start-up grace) so it never interrupts an active stream.
   A copy is only ever removed in favour of copies of the **same or better quality** (quality first — resolution, then source tier, then checked before unchecked, an untagged axis counting as the lowest; see `docs/modules/tasks.md`); pre-existing account-mirror copies get no protection.
   Only settled (`Verified`) copies take part — a `Pending` acquisition is neither removed nor allowed to displace one.

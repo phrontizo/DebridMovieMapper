@@ -24,7 +24,8 @@ Authoritative tables hold what exists nowhere else:
 - `users` holds the accounts.
 - `watchlist`, `list_left` and `leaving` hold who lists what, what left each list and when each unlisted title started leaving.
 - `watch_state` holds what each user has watched, which Jellyfin stops reporting once a title leaves the library.
-- `ui_settings` holds the setup draft, the designated user and the webhook secret, and the `meta` table holds the time setup finished.
+- `ui_settings` holds the settings record, the setup draft, the designated user and the webhook secret, and the `meta` table holds the time setup finished.
+  The settings record holds every setting but the six that stay in the environment, tokens and keys included, so losing it loses them (`docs/modules/settings.md`).
 - `trakt_tokens` and `wanted` hold what a Trakt setup stored.
   Only first-start setup reads them, and confirming setup empties them.
 
@@ -40,11 +41,14 @@ A truncated file whose intact header records a longer layout makes redb panic in
 Authoritative tables added in later phases are migrated, never silently dropped (e.g. v7→v8 rewrites owned records in place to flag `quality.unverified` on those a `selection` entry serves from a non-MKV/MP4 file — engine-acquired copies; pre-existing account-mirror copies have no selection entry and are not flagged retroactively).
 A **transient/incompatible** open failure — another instance holding the lock (`DatabaseAlreadyOpen`), a permission/disk I/O error, an intact database in an older `redb` on-disk format (`UpgradeRequired`, e.g. after a `redb` dependency bump), an intact database in a NEWER `redb` on-disk format (redb reports it as `Corrupted("Expected file format version <= N, found M")`, which `db_open_failure` classifies as transient), **or a schema written by a NEWER build of this app** (our stored schema version is ahead of the binary, e.g. after a rollback) — is classified separately (`db_open_failure` / the `try_open` version check) and **fails startup** instead of discarding a possibly-intact database (its authoritative tables, listed above, are not regenerable; the operator rolls the binary forward / backs up / migrates rather than losing them).
 The newer-schema case is treated like `UpgradeRequired` — intact-but-unusable, never moved aside.
+Once the database is open, a settings record that cannot be read (a read error, or a row that does not decode as settings) also fails startup and is left as it is, since seeding a new record from the environment would replace the settings it holds (`settings::load_or_seed`).
+A database with no settings record gets one from the environment at that start.
 The test-only constructor `Store::from_database` (`#[cfg(test)]`, behind `Store::in_memory` and the `fail_writes` helpers) refuses it too.
 
 ## Stored types and the schema version
 
-The rule below covers the rows stored as JSON records: those of the record types in `store.rs`, `watchlist.rs`, `users.rs`, `watch_state.rs` and `titles.rs`, the setup draft (`setup.rs`, under a `ui_settings` key), and the `matches` rows, each a `TorrentInfo` (`rd_client.rs`) with a `MediaMetadata` (`vfs.rs`).
+The rule below covers the rows stored as JSON records: those of the record types in `store.rs`, `watchlist.rs`, `users.rs`, `watch_state.rs` and `titles.rs`, the setup draft (`setup.rs`, under a `ui_settings` key), the settings record (`settings.rs`, under another), and the `matches` rows, each a `TorrentInfo` (`rd_client.rs`) with a `MediaMetadata` (`vfs.rs`).
+Every field of the settings record has a default and it holds no enum, so a new setting is a new field and needs no version step.
 `leaving`, `removed_hashes`, `upgrade_checks` and `meta` hold integers, and the other `ui_settings` values are plain strings, so it does not reach them.
 A new enum variant, or a new field without `#[serde(default)]`, in a stored type raises the schema version, as the comment above the stored types in `store.rs` says.
 The two break different builds.

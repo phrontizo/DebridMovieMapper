@@ -12,15 +12,17 @@ The point accessors share private `get_json` / `put_json` / `remove_key` helpers
 Tests build a fresh store with `Store::in_memory()` over the test-only `from_database` (both `#[cfg(test)]`; production opens through `Store::open`), and the test-only `store::fail_writes` module (`fail_after_arm_store` / `WriteFailSwitch`), shared by every module's tests, builds one whose writes fail from a chosen commit on.
 Schema v9 adds ten tables, all created by `ensure_schema` with no migration step: `users`, `sessions` and `ui_settings` for the web UI, then `watchlist`, `list_left` and `leaving` for the lists, `watch_state`, `titles` and `fetch_misses`, and `removed_hashes` (below).
 Opening a database at an older schema logs at info "Migrated the database from schema v{old} to v9", and one with tables but no schema version (a 1.0.x install) "The database had no schema version; it is now at schema v9"; a fresh database and a current one log neither.
-The record types stored as JSON rows are those here and those of `watchlist.rs`, `users.rs`, `setup.rs`, `watch_state.rs` and `titles.rs`.
+The record types stored as JSON rows are those here and those of `watchlist.rs`, `users.rs`, `setup.rs`, `watch_state.rs` and `titles.rs`, and the settings record of `settings.rs`, whose every field has a default.
 A comment above the stored types here, and one in `watchlist.rs`, `users.rs` and `setup.rs`, says that a new enum variant, or a new field without `#[serde(default)]`, needs a schema version step.
 The two break different builds: an earlier build cannot read a row that holds a variant it does not know, and the build that adds a required field cannot read the rows written before it.
 The `users` table holds `UserRecord`s keyed by user id (`put_user`, `get_user`, `all_users`).
 `try_get_user` reads one as `get_user` does, but fails on a read error or a row that does not decode where `get_user` reads as no user; the UI reads a session's user with it.
-`make_ui_table_unreadable` (`UiTable::Users` or `UiTable::Meta`) and `put_raw_session_row` are `#[cfg(test)]` helpers for the UI's tests.
+`make_ui_table_unreadable` (`UiTable::Users`, `UiTable::Meta` or `UiTable::UiSettings`) and `put_raw_session_row` are `#[cfg(test)]` helpers for the UI's tests and the settings record's.
 The `sessions` table holds `SessionRecord`s keyed by session token (`put_session`, `get_session`, `remove_session`, and `prune_sessions_before`, which deletes every session that expired before a given time in one transaction).
 `remove_sessions_of` ends every session of one user except the one a given token names, in one transaction, and returns how many it ended; a row that does not decode is left for `prune_sessions_before`.
-The `ui_settings` table holds string values keyed by setting name (`ui_setting`, `set_ui_setting`).
+The `ui_settings` table holds string values keyed by setting name (`ui_setting`, `set_ui_setting`); one of them, under `settings::SETTINGS_KEY`, is the settings record as JSON text (`settings.md`).
+`try_ui_setting` reads one as `ui_setting` does, but fails on a read error or a row that does not decode, where `ui_setting` reads as none, and its error names the key only; the settings record is read with it, so a record that cannot be read is never taken for none and seeded over.
+`put_raw_ui_setting_row` and `raw_ui_setting_row` are its `#[cfg(test)]` helpers, which write and read a row's bytes as they are.
 `setup_finished_at` reads the `meta` key of the same name and returns `None` while it is absent or 0, and logs a read that fails as an error and returns `None`.
 `try_setup_finished_at` is the same read that returns the failure instead; the UI uses it, so an unread mark never leads its pages to setup.
 `commit_setup` is the one write that finishes first-start setup (`setup.md`), and the only code outside `users.rs` that writes a user record.

@@ -1,0 +1,50 @@
+# `settings.rs`
+
+The settings record: one JSON value in the `ui_settings` table, under the key `SETTINGS_KEY` (`"settings"`), that holds every setting except the six that stay in the environment (`DB_PATH`, `PORT`, `RUST_LOG`, `UI_ALLOWED_HOSTS`, `RESET_PASSWORD_USER` and `RESET_PASSWORD`).
+`MOVED` names the 30 environment variables whose values the record holds, in the order of the record's groups.
+The design is `docs/superpowers/specs/2026-11-29-settings-page-design.md`, whose numbered rules the code cites.
+
+## The record
+
+`Settings` has eight groups: `debrid` (the provider, its token, `SCRAPER_ADDON_URL`, `SCRAPER_PROXY_URL` and `SCRAPER_MIN_INTERVAL_MS`), `tmdb` (`TMDB_API_KEY`), `jellyfin` (the three Jellyfin values), `quality` (`MAX_RESOLUTION`, the two languages, `PREFER_HEVC` and `PREFER_HDR`), `library` (`REMOVAL_DELAY_SECS`, `FETCH_BUDGET_PER_RUN` and `EPISODE_FILE_NAMES`), `upgrades` (the three upgrade values and the two removal switches), `advanced` (the four intervals, the two acquisition timeouts, `MAX_ACQUIRE_ATTEMPTS` and `CDN_FIRST_READ_MB`) and `identity`.
+`debrid.provider` is `"realdebrid"` or `"torbox"`, and `debrid.token` is that provider's token, so the two token variables share one field.
+`identity` holds the debrid account and the Jellyfin server the record's values belong to; nothing fills it yet, and a seeded record has neither.
+Each value is kept in the form its environment variable takes: text for the resolution (`720p`, `1080p` or `2160p`), the languages (`original`, `none` or a code) and the episode naming (`canonical` or `original`), numbers in the variable's unit (`cdn_first_read_mb` is megabytes), and booleans.
+`upgrade_interval_secs` 0 is the engine turned off, and `upgrade_budget_per_tick` `None` is no cap.
+Every struct is `#[serde(default)]`, so a group or a field missing from a stored record reads as its default, and a field this build does not know is ignored: a later setting is a new field with no schema version step.
+`Settings::default()` is what an empty environment seeds, so the defaults are the parsers' defaults, with one exception: `dedup_remove_duplicates` defaults to `true` (`DEDUP_REMOVE_DUPLICATES_DEFAULT`), where the variable defaulted to `false`.
+The `Debug` of `DebridSettings`, `TmdbSettings` and `JellyfinSettings` prints the token, the TMDB key, the Jellyfin key, the addon address and the proxy address as `<redacted>` when they are set (the addon address can hold the token, and the proxy address a password), so `Settings`' `Debug` shows no secret (`the_debug_of_settings_shows_no_secret`).
+The record itself is stored as text, tokens included, so a copy of the database carries them.
+
+## The seed
+
+`Settings::seed(lookup)` builds the record from an environment read through `lookup`.
+It reads each moved variable by name and passes it through the parser `Config` has always read it with (`AcquisitionConfig::from_parts`, `WatchlistConfig::from_parts`, `UpgradeConfig::from_parts` and the `config::parse_*` functions), so a value that parser corrected is corrected the same way and with the same warning: `SCAN_INTERVAL_SECS=1` seeds 10, `MAX_RESOLUTION=banana` seeds `1080p`, `4k` seeds `2160p`, and `UPGRADE_INTERVAL_SECS=off` seeds 0.
+A missing value is not an error: an environment with no token or no TMDB key seeds a record without one.
+Two contradictions are errors, each with the message start-up has always given and neither holding the token nor the address: both provider tokens set ("Set only one of RD_API_TOKEN or TORBOX_API_KEY, not both", from `provider::choose_provider`), and a proxy address that is not `http` or `https` (`scraper::build_http_client`'s error).
+The three Jellyfin values are kept as they are set, trimmed, and Jellyfin is on only while all three are set, as before; so the two fixed Jellyfin lines of `compose.yml` are in the record of a compose install that has no Jellyfin key.
+`DEDUP_REMOVE_DUPLICATES` set in the environment keeps its value; unset, it seeds `true`.
+
+## Start-up
+
+`main` calls `load_or_seed(store, lookup)` once the store is open.
+It returns the stored record when there is one, and the environment is then not read for any moved setting.
+When the database has none, it seeds one, saves it and logs at info that it did.
+A record that cannot be read stops the start and nothing is written over it: `load` reads it with `Store::try_ui_setting`, which fails on a read error or a row that does not decode where `Store::ui_setting` reads as none, and fails itself on text that does not decode as `Settings`, naming only the line and column where decoding stopped.
+`load_or_seed` wraps that failure in "the settings record cannot be read, so it is left as it is", and `main` prints it as a `Configuration error` and exits 1.
+`save` writes the record with `Store::set_ui_setting`.
+
+`env_set(lookup)` lists the moved variables set to something other than blank, in the order of `MOVED`.
+`env_differing(s, lookup)` lists those of them whose value differs from what `s` holds, comparing each as its parser reads it, so `MAX_RESOLUTION=4k` does not differ from a stored `2160p`, nor `SCAN_INTERVAL_SECS=1` from a stored 10.
+A token is the stored one only when it is the stored provider's variable, so the other provider's token always differs.
+It reads the environment's values with their parsers' warnings silenced (a `NoSubscriber` scope), since those values are not the ones the service uses.
+`warn_env_differing` logs one warning naming those variables, and that the Settings page holds them now, when there is at least one; it names variables only, never a value.
+`main` calls it right after `load_or_seed`, so a record just seeded from the environment never warns.
+
+## The configuration
+
+`Settings::to_config(&self, env: &EnvOnly)` builds the running `Config` from the record and the environment-only values.
+Each value goes through its variable's parser again as the text the variable would hold, so a value outside a limit (one written by hand, say) is clamped or replaced as the variable's would be, and the `Config` is always one the environment could have given (`to_config_reads_a_value_outside_its_limits_as_its_variable_would`).
+`Config::provider` is set only when `debrid.provider` names a provider this build knows and the token is not blank, `Config::tmdb_api_key` only when the key is not blank, and `Config::jellyfin` only when all three Jellyfin values are set.
+`to_config_of_a_seeded_record_equals_the_config_the_environment_gave` pins, for four environments the old `Config::from_env` accepted, every field of the `Config` that function built; its expected values were taken by running it before it was removed.
+The only field that differs is `dedup_remove_duplicates`, `true` for an environment that leaves the variable unset.

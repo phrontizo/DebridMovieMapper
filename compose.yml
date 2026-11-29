@@ -77,7 +77,7 @@ services:
       - ACQUIRE_DEAD_TIMEOUT_SECS=${ACQUIRE_DEAD_TIMEOUT_SECS:-}
       # Min spacing (ms) between scraper requests (default 1000, clamped 100–60000; backs off on 429).
       - SCRAPER_MIN_INTERVAL_MS=${SCRAPER_MIN_INTERVAL_MS:-}
-      # true = actually delete redundant duplicate torrents (default false: dry-run, log only).
+      # true = actually delete redundant duplicate torrents (default true; false = dry-run, log only).
       - DEDUP_REMOVE_DUPLICATES=${DEDUP_REMOVE_DUPLICATES:-}
 
       # ── Watchlists and web UI ─────────────────────────────────────────────────
