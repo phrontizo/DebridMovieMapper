@@ -38,6 +38,14 @@ Agreed so far for the later stages:
   It still changes four things for a title that has one: dedup never removes that copy, the upgrade engine skips the whole title, `acquire` does not clear its record when the copy has lapsed, and setup suggests "keep forever".
   "Keep forever" on a list is how a title is protected now.
   The removal is a schema version step that rewrites each remaining `Manual` record as an ordinary one, then the four special cases and invariant M-1 go.
+- Stage 2 also takes what an audit of leftovers found on 29 November 2026, which goes into the same schema step.
+  Nobody but the owner runs a `v2` build, so their database is the only one that has to be carried forward.
+  A hand-added copy whose files carry no episode code, such as an anime numbered straight through or a special, gets those files mapped to episodes as a fetched copy does, so that dedup can judge it.
+  A hand-added copy is no longer counted as checked when nothing has read its audio and subtitle tracks; the stage's design settles how the wave of upgrades that follows is paced.
+  The Trakt tables, their stored types, setup's import step and the `Trakt` origin of an entry go, and so do the `InProgress` kind of provenance and the user name a `Watchlist` entry records, which nothing reads.
+  A release the service fetched to replace a hand-added copy is shown as "added directly" on the title's page; the record of how a copy arrived is corrected with the rest.
+- A release picked above `MAX_RESOLUTION` stays while `ALLOW_RESOLUTION_DOWNGRADE` is off, which remains the default.
+  It takes part in upgrades again when the limit is raised to cover it, or when downgrades are allowed.
 - Stage 3 uses Kodi's built-in JSON-RPC interface, with no add-on.
   The service keeps a TCP connection to each box (port 9090), receives `Player.OnStop` and `VideoLibrary.OnUpdate`, reads the one item that changed, and does one full read on every connect.
   Kodi items are matched by file path.
