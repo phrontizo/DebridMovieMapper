@@ -8,8 +8,11 @@ The rules read the leaving times as well (`Store::list_snapshot`), so while one 
 Last, the run starts a naming pass (`TitleNamer::start`) and ends without waiting for it.
 The pass fetches the record of each listed title whose record is missing or has no name (`titles::name_unnamed_titles`), so a title setup imported from a Trakt list, whose record has no name, is named on the cards soon after it is listed instead of at the scan loop's next daily pass.
 A record with a name costs one store read and no request however old it is, since the daily pass refreshes ageing records.
-The pass runs on its own task, so a slow or failing TMDB holds up neither the run that started it nor the next one, nor a nudge, and only one pass runs at a time: a run that finds one still going starts none.
-A permanent failure (a 4xx other than 401, 403 and 429) skips that title, and the first transient failure ends the pass.
+The pass runs on its own task, so its wait on a slow or failing TMDB holds up neither the run that started it nor the next one, nor a nudge; a run's own fetches still ask TMDB as they go.
+Only one pass runs at a time.
+A run that finds one still going starts none, and has that pass take the lists once more, at the run's time, before it ends, so a title listed meanwhile, by the add whose wake-up started the run for one, is named by that pass.
+Several such runs during one look fold into one more look, as `periodic_or_nudged` folds wake-ups together, and the pass's decision to end and a run's request share one lock, so no request is lost.
+A permanent failure (a 4xx other than 401, 403 and 429) skips that title, and the first transient failure ends the look in progress; the pass then ends unless a run has asked for another look.
 The titles TMDB refused permanently, or answered without a name, are remembered for as long as the process runs and left to the daily pass, so they cost no request on every run.
 A pass waits for first-start setup, does nothing when the lists cannot be read, and stops when the scheduler's shutdown signal fires; after it fires no pass starts.
 Both watchlist jobs run on `periodic_or_nudged`, each with its own receiver of `AppState::reconcile_nudge`, so one nudge runs both.

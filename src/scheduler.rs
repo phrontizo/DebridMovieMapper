@@ -40,7 +40,7 @@ use crate::upgrade::run_upgrade_once;
 use crate::vfs::MediaType;
 use crate::watchlist::maintain_lists;
 use std::collections::{BTreeSet, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -210,11 +210,11 @@ pub(crate) fn upgrade_first_run_delay(app: &AppState) -> Duration {
 
 /// One run of the reconcile job at `now`: the list rules ([`maintain_lists`]) first, so a title a
 /// user has started or finished is on or off their list before `reconcile_wanted` decides what to
-/// fetch and remove, then a naming pass over the listed titles is started on its own task
-/// ([`TitleNamer::start`]), and the run ends without waiting for it. When the list rules fail (an
-/// unreadable list or a failed write), the run ends there and is logged at warn: an entry the rules
-/// could not write may be the one that would have kept a title from removal. All three do nothing
-/// until first-start setup is finished.
+/// fetch and remove, then a naming pass over the listed titles is started on its own task, or the
+/// one in progress takes the lists once more ([`TitleNamer::start`]), and the run ends without
+/// waiting for it. When the list rules fail (an unreadable list or a failed write), the run ends
+/// there and is logged at warn: an entry the rules could not write may be the one that would have
+/// kept a title from removal. All three do nothing until first-start setup is finished.
 pub(crate) async fn reconcile_job(app: &AppState, namer: &TitleNamer, now: u64) {
     if let Err(e) = maintain_lists(&app.store, now).await {
         tracing::warn!("Watchlist maintenance failed ({e}); skipping this reconcile run");
@@ -237,67 +237,108 @@ pub(crate) async fn reconcile_job(app: &AppState, namer: &TitleNamer, now: u64) 
     namer.start(app, now);
 }
 
-/// The reconcile job's naming of listed titles: after each run it fetches the record of every
-/// listed title whose record is missing or has no name ([`titles::name_unnamed_titles`]), so a card
-/// names a title soon after it is listed. Setup's commit writes a title from a stored Trakt list a
+/// The reconcile job's naming of listed titles: after each run whose list rules succeed it fetches
+/// the record of every listed title whose record is missing or has no name
+/// ([`titles::name_unnamed_titles`]), so a card names a title soon after it is listed. Setup's commit writes a title from a stored Trakt list a
 /// record with no name, and the scan loop's daily pass may not come for a day. A record that has a
 /// name is left to that daily pass however old it is.
 ///
-/// A pass runs on its own task, so a slow or failing TMDB holds up neither the run that started it
-/// nor the next one, and only one pass is in progress at a time: a run that finds one still going
-/// starts none. The titles TMDB refused permanently, or answered without a name, are remembered for
-/// as long as the process runs and left to the daily pass, so such a title costs no request on
-/// every run. A pass stops when the scheduler's shutdown signal fires.
+/// A pass runs on its own task, so waiting on a slow or failing TMDB holds up neither the run that
+/// started it nor the next one, and only one pass is in progress at a time. A run that finds one
+/// still going starts none, but asks it to take the lists once more before it ends, so a title
+/// listed meanwhile is named by that pass. The titles TMDB refused permanently, or answered without
+/// a name, are remembered for as long as the process runs and left to the daily pass, so such a
+/// title costs no request on every run. A pass stops when the scheduler's shutdown signal fires.
 pub(crate) struct TitleNamer {
-    /// Set while a pass runs.
-    running: Arc<AtomicBool>,
+    state: Arc<std::sync::Mutex<NamerState>>,
     passed_over: Arc<std::sync::Mutex<HashSet<(MediaType, u64)>>>,
     shutdown: watch::Receiver<bool>,
     /// The task of the latest pass, for a test to wait on.
     last: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-/// Clears [`TitleNamer::running`] when a pass ends, however it ends: done, cancelled or panicked.
-struct PassRunning(Arc<AtomicBool>);
+/// What [`TitleNamer`] knows of its passes, under one lock, so a pass's decision to end and a
+/// refused start cannot miss each other.
+#[derive(Default)]
+struct NamerState {
+    /// Set while a pass runs.
+    running: bool,
+    /// The time of the latest start refused while a pass ran: the pass takes the lists once more,
+    /// at that time, before it ends.
+    again_at: Option<u64>,
+}
+
+fn lock_state(state: &std::sync::Mutex<NamerState>) -> std::sync::MutexGuard<'_, NamerState> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Clears [`NamerState`] when a pass is cut off, by the shutdown signal or a panic. A pass that
+/// ends of itself disarms it, having cleared the state under the lock.
+struct PassRunning {
+    state: Arc<std::sync::Mutex<NamerState>>,
+    armed: bool,
+}
 
 impl Drop for PassRunning {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        if self.armed {
+            *lock_state(&self.state) = NamerState::default();
+        }
     }
 }
 
 impl TitleNamer {
     pub(crate) fn new(shutdown: watch::Receiver<bool>) -> Self {
         Self {
-            running: Arc::new(AtomicBool::new(false)),
+            state: Arc::new(std::sync::Mutex::new(NamerState::default())),
             passed_over: Arc::new(std::sync::Mutex::new(HashSet::new())),
             shutdown,
             last: std::sync::Mutex::new(None),
         }
     }
 
-    /// Start a naming pass at `now` on its own task, unless one is still in progress or shutdown
-    /// has fired. Returns at once.
+    /// Start a naming pass at `now` on its own task, unless shutdown has fired. When a pass is
+    /// still in progress, start none, and ask that one to take the lists once more, at `now`,
+    /// before it ends. Returns at once.
     pub(crate) fn start(&self, app: &AppState, now: u64) {
         if *self.shutdown.borrow() {
             return;
         }
-        if self
-            .running
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
         {
-            tracing::debug!(
-                "reconcile: the last naming of listed titles is still running; not starting another"
-            );
-            return;
+            let mut state = lock_state(&self.state);
+            if state.running {
+                state.again_at = Some(now);
+                tracing::debug!(
+                    "reconcile: the last naming of listed titles is still running; it takes the lists once more before it ends"
+                );
+                return;
+            }
+            state.running = true;
         }
-        let running = PassRunning(self.running.clone());
+        let guard = PassRunning {
+            state: self.state.clone(),
+            armed: true,
+        };
         let app = app.clone();
         let passed_over = self.passed_over.clone();
         let mut shutdown = self.shutdown.clone();
         let task = tokio::spawn(async move {
-            let _running = running;
+            let passes = async move {
+                let mut guard = guard;
+                let mut now = now;
+                loop {
+                    name_listed_titles(&app, &passed_over, now).await;
+                    let mut state = lock_state(&guard.state);
+                    match state.again_at.take() {
+                        Some(at) => now = at,
+                        None => {
+                            state.running = false;
+                            guard.armed = false;
+                            return;
+                        }
+                    }
+                }
+            };
             // A dropped sender sends no shutdown: the pass then runs to its end.
             let stopped = async {
                 while shutdown.changed().await.is_ok() {
@@ -308,11 +349,23 @@ impl TitleNamer {
                 std::future::pending::<()>().await
             };
             tokio::select! {
-                () = name_listed_titles(&app, &passed_over, now) => {}
+                () = passes => {}
                 () = stopped => {}
             }
         });
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
+    }
+
+    /// Whether a pass is in progress.
+    #[cfg(test)]
+    fn is_running(&self) -> bool {
+        lock_state(&self.state).running
+    }
+
+    /// Whether a refused start has asked the pass in progress to take the lists once more.
+    #[cfg(test)]
+    fn takes_the_lists_again(&self) -> bool {
+        lock_state(&self.state).again_at.is_some()
     }
 
     /// Wait for the latest pass to end.
@@ -325,9 +378,9 @@ impl TitleNamer {
     }
 }
 
-/// One naming pass: [`titles::name_unnamed_titles`] over the listed titles that `passed_over` does
-/// not hold, adding to it the titles the pass reports passed over. Nothing is fetched until
-/// first-start setup is finished, or when the lists cannot be read.
+/// One look of a naming pass over the lists: [`titles::name_unnamed_titles`] over the listed
+/// titles that `passed_over` does not hold, adding to it the titles the look reports passed over.
+/// Nothing is fetched until first-start setup is finished, or when the lists cannot be read.
 async fn name_listed_titles(
     app: &AppState,
     passed_over: &std::sync::Mutex<HashSet<(MediaType, u64)>>,
@@ -1254,7 +1307,8 @@ mod tests {
             .put_matches(vec![("t1".into(), info, meta)])
             .await
             .unwrap();
-        // A fresh record, so the run's refresh of listed titles asks the offline TMDB nothing.
+        // A record with a name, so the naming pass asks the offline TMDB nothing; a named record of
+        // any age serves.
         store
             .put_title(
                 MediaType::Movie,
@@ -1722,15 +1776,22 @@ mod tests {
         .await
         .expect("the naming pass asked for movie 77's record");
 
-        // A wake-up while it waits: the run goes through, and starts no second pass.
+        // A film listed while the pass waits, and the wake-up that follows: the run goes through,
+        // starts the new film's fetch, and starts no second pass.
+        list_named_movie(&app.store, 99).await;
         assert!(one_run(now + 60).await.is_ok());
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(
-            record_requests(&seen.lock().unwrap()),
-            1,
-            "{:?}",
-            seen.lock().unwrap()
+        assert!(
+            app.store
+                .all_fetch_misses()
+                .await
+                .contains_key(&crate::store::movie_slot(99)),
+            "the wake-up run started the fetch of movie 99 while the pass waited"
         );
+        // The run's start was refused, so no second pass runs: the first one is still going, and
+        // the refusal asked it to take the lists once more.
+        assert!(namer.is_running());
+        assert!(namer.takes_the_lists_again());
+        assert_eq!(record_requests(&seen.lock().unwrap()), 1);
         let held = library_page(&app, &admin).await;
         assert!(held.contains("TMDB 77"), "{held}");
 
@@ -1742,6 +1803,89 @@ mod tests {
         let after = library_page(&app, &admin).await;
         assert!(after.contains("Seventy-Seven"), "{after}");
         assert!(!after.contains("TMDB 77"), "{after}");
+    }
+
+    /// A title listed while a naming pass waits on TMDB is named by that pass before it ends, with
+    /// no run after the one its listing woke: the run that found the pass going asked it to take
+    /// the lists once more.
+    #[tokio::test]
+    async fn a_title_listed_while_a_naming_pass_is_held_is_named_without_another_run() {
+        use crate::vfs::MediaType;
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (base, seen) = tmdb_holding_records(release.clone()).await;
+        let (app, _admin) = app_after_a_trakt_setup(&base).await;
+        let (_tx, namer) = namer();
+        let now = crate::now_unix_secs();
+        let record_requests_reach = |n: usize| {
+            let seen = seen.clone();
+            tokio::time::timeout(Duration::from_secs(5), async move {
+                while record_requests(&seen.lock().unwrap()) < n {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+
+        reconcile_job(&app, &namer, now).await;
+        record_requests_reach(1)
+            .await
+            .expect("the naming pass asked for movie 77's record");
+
+        // Movie 66 is listed with a record that has no name, and its wake-up runs while the pass
+        // still waits.
+        let entry = crate::watchlist::new_entry(
+            crate::setup::test_support::ADMIN,
+            MediaType::Movie,
+            66,
+            crate::watchlist::EntryOrigin::Ui,
+            now,
+            false,
+        );
+        app.store
+            .apply_list_changes(vec![crate::watchlist::ListChange::Add(entry)], now)
+            .await
+            .unwrap();
+        let unnamed = crate::titles::TitleRecord {
+            imdb_id: Some("tt0000066".into()),
+            fetched_at: now,
+            ..Default::default()
+        };
+        app.store
+            .put_title(MediaType::Movie, 66, unnamed)
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            reconcile_job(&app, &namer, now + 60),
+        )
+        .await
+        .expect("the wake-up run returned");
+
+        // TMDB answers 77's request; the same pass then asks for 66's, and TMDB answers that too.
+        release.notify_one();
+        record_requests_reach(2)
+            .await
+            .expect("the pass took the lists once more and asked for movie 66's record");
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), namer.finished())
+            .await
+            .expect("the naming pass ended");
+
+        assert_eq!(
+            app.store
+                .get_title(MediaType::Movie, 66)
+                .await
+                .unwrap()
+                .title,
+            "Seventy-Seven"
+        );
+        assert_eq!(
+            app.store
+                .get_title(MediaType::Movie, 77)
+                .await
+                .unwrap()
+                .title,
+            "Seventy-Seven"
+        );
     }
 
     /// A naming pass stops when the scheduler's shutdown signal fires, though TMDB still holds its
@@ -1766,10 +1910,10 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), namer.finished())
             .await
             .expect("the pass stopped at shutdown");
-        assert!(!namer.running.load(Ordering::SeqCst));
+        assert!(!namer.is_running());
         // After shutdown no pass is started.
         namer.start(&app, crate::now_unix_secs());
-        assert!(!namer.running.load(Ordering::SeqCst));
+        assert!(!namer.is_running());
     }
 
     /// An app whose Jellyfin client points at `server`, with one user linked to `jf1`.
