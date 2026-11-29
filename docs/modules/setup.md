@@ -5,13 +5,15 @@ The pages are in `ui/pages/setup.rs` (see `ui.md`).
 
 Until setup is finished the service fetches nothing, and removes nothing but what `observe` and the staging sweep finish of work already begun (`tasks.md`), and only `confirm` sets `setup_finished_at`.
 By default every title in the library goes on a list.
-A title starts leaving only when the admin set its row to no list.
+A title starts leaving only when the admin set its row to no list, in the library table or on the finished titles screen.
 
 ## The draft
 
 `SetupDraft` is kept as JSON under the `ui_settings` key `SETUP_DRAFT` (`setup_draft`), so setup survives a restart and resumes at the step it was on.
 It holds the step (`SetupStep`: `Admin`, `Users`, `Trakt`, `Library` or `Confirm`), the users to create, the Trakt mapping and the admin's row choices.
 Its `revision` is a fresh random value on every save, which binds a confirmation to the summary it was sent from (`ui.md`).
+`finished_submitted` says whether the finished titles screen was sent since the library step last went on; that screen is no `SetupStep`, since a new variant would need a schema version step, so the draft is at `Confirm` while it shows (`ui.md`).
+A draft stored before the field existed reads it as `false`.
 A `DraftUser` has a 16-hex-character id, a name, a role, an Argon2id hash when the user has a password, and an optional Jellyfin link as (Jellyfin id, user name).
 Its `Debug` prints the hash as `<redacted>`.
 The first user is the admin.
@@ -39,9 +41,9 @@ The rows are checked in that order, so a Trakt list wins over progress.
 `keep_forever` is suggested for a title with a legacy `Manual` copy.
 A suggestion is never no list.
 
-A user started a title when their state in the watch reading holds any item for it.
+A user started a title when their state in the watch reading holds any item for it (`watchlist::has_started`).
 They finished it when `watchlist::movie_finished(watch, None)` holds for a movie, or `watchlist::show_probably_finished(watch, title_record)` for a show (`watchlist::probably_finished`).
-The labels, the suggestions and "let the finished titles leave" use that estimate as it is.
+The labels and the suggestions use that estimate as it is.
 An entry gets `counts_from = now` from `watchlist::new_entry` when its user finished the title by that test, and also for a show whose title record is missing or has no status or no episode count (none or zero) when the user has watched at least one of its regular episodes.
 The episode monitor judges such a show from fresh data on its first run, and an entry with no `counts_from` would then be taken off at once for plays made before setup.
 That rule is `watchlist::counts_as_finished`, which a UI add and a direct add share; a Jellyfin link made after setup sets no `counts_from` and judges by `users::finished_by_history` instead, taking finished entries off (`users.md`).
@@ -57,18 +59,18 @@ A Trakt item keeps no time, which `TitleWatch::watched` never counts against a `
 `watched_shows` names the library's shows that some user in a reading has watched a regular episode of; the pages fetch those shows' title records when they take a reading (`ui.md`).
 A Trakt item is added only where Jellyfin reported nothing for that item, because Jellyfin's report is the newer one.
 The reading fails as a whole when any linked user's read fails, or when a user is linked and Jellyfin is not configured.
-A failed reading stops the library step and the confirmation.
+A failed reading stops the library step, the finished titles screen and the confirmation.
 Reading it as "nothing watched" would give a finished title an entry that the first list maintenance takes off as finished, and the title would then leave although the confirmation said it would stay.
 The plan adds the mapped Trakt rows again the same way, so a reading made without them gives the same result.
 
 ## The plan
 
 `plan` turns a draft, the library, the title records and the stored Trakt rows into what the confirmation writes.
-`library_rows`, `summarise` and `confirm` each plan from one read, `Store::setup_snapshot`, which holds the owned records, the title records, the stored Trakt rows and the stored Trakt names from one read transaction (`store.md`).
+`library_rows`, `finished_rows`, `summarise` and `confirm` each plan from one read, `Store::setup_snapshot`, which holds the owned records, the title records, the stored Trakt rows and the stored Trakt names from one read transaction (`store.md`).
 The owned records are grouped into titles by `tasks::group_owned`, the grouping `tasks::group_owned_by_tmdb` uses.
-When that read fails, all three return the error, and nothing is planned or written.
+When that read fails, all four return the error, and nothing is planned or written.
 A table read as empty would make every title look unowned, every finished show look unfinished, or every Trakt list look empty, and a finished show given an entry with no `counts_from` would start leaving after the first list maintenance.
-Because all three go through `plan`, the table, the summary and the commit agree.
+Because all four go through `plan`, the table, the finished titles screen, the summary and the commit agree.
 
 - A title in the library goes on exactly the lists of its row, or of its suggestion when the draft has no valid row for it.
 - "Keep forever" on a row sets `keep_forever` on every entry that row creates.
@@ -82,6 +84,11 @@ Because all three go through `plan`, the table, the summary and the commit agree
 
 `library_rows` returns a `LibraryRow` for each title in the library, sorted by title, with its suggestion and the choice the confirmation would use.
 The title and year come from the title record, else from what the owned copies were identified as, else "TMDB <id>".
+
+`finished_rows` returns a `FinishedRow` for each title in the library that the finished titles screen offers, sorted and named as `library_rows` sorts and names them, with the ids of its listers.
+It applies `watchlist::offered_as_finished` to the entries the plan would make: the listers are the lists the table chose for the title, "keep forever" is its row's mark, and every entry has origin `Setup` or `Trakt`.
+The watch state is the plan's (the reading with the mapped Trakt rows), and the users are the draft's.
+It fails when the read the plan makes fails, as `library_rows` does.
 
 `summarise` returns a `SetupSummary`: how many titles in the library go on a list, how many leave, when those are removed (`now` plus `REMOVAL_DELAY_SECS`), and what will be fetched.
 `movies_to_fetch` counts the listed movies the library does not hold.

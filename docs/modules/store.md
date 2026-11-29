@@ -69,6 +69,7 @@ Three more tables hold watch state, title details and fetch misses, created by `
 The `watch_state` table holds a `TitleWatch` per user and title, keyed by `<user id>|<m|s>|<tmdb id>` like the watchlist (`get_watch`, `all_watch`).
 `try_get_watch` reads one row as `get_watch` does, but fails on a read error or a row that does not decode, where `get_watch` reads as no state; the UI add and a direct add use it to decide whether an entry counts from now, and a Jellyfin link to decide whether an entry comes off.
 `put_raw_watch_row` is its `#[cfg(test)]` helper.
+`try_all_watch` reads every row as `all_watch` does, in one read transaction, but fails on a read error, a row that does not decode or a key that names no user and title, where `all_watch` skips the row; the error names the row's key only, and the finished titles page reads the watch state with it (`ui.md`).
 `has_watch_state` says whether a user has any row at all, and fails when the table cannot be read; the Jellyfin sync uses it to tell a user's first reading (`jellyfin_sync.md`).
 `merge_watch` applies a batch of `WatchUpdate`s for one user in one write transaction, reading each title's stored state and applying the updates.
 It writes a title's row back only when the result differs from what was stored, removes the row of a title left with no items, and returns how many rows changed; with none changed it commits nothing.

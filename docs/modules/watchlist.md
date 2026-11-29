@@ -29,6 +29,21 @@ The watchlist page judges a kept show by it, since the episode monitor counts on
 `counts_as_finished` decides whether an entry made or kept against a user's watch state counts from now: the title is `probably_finished`, or it is a show whose title record cannot tell (missing, or with no status or no episode count) and the user has watched one of its regular episodes.
 First-start setup, a UI add and a direct add share it.
 A Jellyfin link made later does not set `counts_from`: it takes an entry whose title the history shows finished off the list (`users.md`).
+`has_started` is true when a user's watch state of a title holds any item, played or with a resume position; first-start setup sorts its users into started, partway and finished by it.
+
+`offered_as_finished` is the rule of the "Finished titles" screen, which an admin uses to take finished titles off the lists, on its own page and as a screen of setup (`ui.md`).
+It offers a title when all of these hold:
+
+1. At least one of the entries it is given is for the title; entries for other titles are ignored.
+2. None of the title's entries is kept forever.
+3. Every one of them was made at setup (`Setup` or `Trakt`), and its user has finished the title by their whole watch history, whatever the entry's `added_at` and `counts_from`.
+4. No user who does not list the title is partway through it: has started it (`has_started`) and has not finished it.
+
+"Finished" is `users::finished_by_history`, the judgement a Jellyfin link makes: a film the user has played, whenever that was, or a show `show_probably_finished` judges done from its title record.
+A show that is still running is never finished.
+The list rules take an entry off when its user finishes the title, so an entry of any other origin that is still on a list is unfinished or a deliberate re-add of a finished title, and a title with one is never offered.
+The rule takes the entries, a lookup of each user's watch state of the title, the title record and the ids of every user, and reads no store.
+
 `new_entry` builds a `ListEntry` with `counts_from` set to `now` exactly when the title is already finished.
 `plan_list_changes` returns the entries to add because a user started watching a title the library holds, and the movie entries to remove because the user finished them.
 An add needs a tracked user, no entry yet, and a start that is later than the last time the title left that user's list.

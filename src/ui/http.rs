@@ -9,8 +9,8 @@ use hyper::{Response, StatusCode};
 
 /// The largest form body a page accepts.
 pub(crate) const MAX_FORM_BYTES: usize = 64 * 1024;
-/// The largest form body the setup pages accept: their last step sends a choice for every title in
-/// the library.
+/// The largest form body of setup's library step, which sends a choice for every title in the
+/// library, and of the finished titles forms, which send one for every title they offer.
 pub(crate) const MAX_SETUP_FORM_BYTES: usize = 2 * 1024 * 1024;
 
 /// The pages load only their own stylesheet, script and images, fetch only from the service (a

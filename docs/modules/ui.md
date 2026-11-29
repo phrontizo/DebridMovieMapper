@@ -24,7 +24,7 @@ The web UI, served under `/ui` on the WebDAV listener.
 6. `GET /ui/signin`, `POST /ui/signin` and `POST /ui/signout` need no session.
 7. Every other route needs a session.
    Without one, a GET is redirected to `/ui/signin?next=<path and query>`, and any other method answers 401.
-8. `GET /ui` redirects to `/ui/library`, `GET /ui/library` and `GET /ui/posters/...` go to the library page and the poster route (below), `/ui/users` and every path under it go to the users page, and `GET /ui/about` goes to the About page.
+8. `GET /ui` redirects to `/ui/library`, `GET /ui/library` and `GET /ui/posters/...` go to the library page and the poster route (below), `/ui/users` and every path under it go to the users page, `/ui/finished` goes to the finished titles page, and `GET /ui/about` goes to the About page.
    `GET /ui/watchlist` goes to the watchlist page, and `POST /ui/list/add`, `/ui/list/remove` and `/ui/list/keep` go to the list routes (below).
    `GET /ui/title/{m|s}/{id}` and `GET /ui/title/{m|s}/{id}/availability` go to a title's page (below).
    Any other path answers 404, with the navigation for the signed-in user.
@@ -95,9 +95,10 @@ They never call `users::add_user` or the Jellyfin sync, and they create no sessi
 A UI service started again over the same store shows the step the draft is on.
 
 `GET /ui/setup` shows the step the draft is on, and a GET of any other setup path redirects to it.
-The steps are the admin, the other users, the stored Trakt lists, the titles already in the library, and the confirmation.
+The steps are the admin, the other users, the stored Trakt lists, the titles already in the library, the finished titles, and the confirmation.
 The Trakt step is shown only when Trakt names are stored.
-Every setup request reads what setup plans from first (`Store::setup_snapshot`, see `store.md`): the steps, the Trakt names and the Trakt rows come from it, and the library step and the confirmation plan from it again.
+The finished titles screen is shown only when it has a title to offer, and the list of steps at the top of every setup page names it either way.
+Every setup request reads what setup plans from first (`Store::setup_snapshot`, see `store.md`): the steps, the Trakt names and the Trakt rows come from it, and the library step, the finished titles screen and the confirmation plan from it again.
 When that read fails, every setup page answers 503 with "The library could not be read, and nothing has been changed." and a link to try again, and no POST writes anything.
 That covers the Trakt, library and confirm steps the read matters most to, and the admin and users steps too, since which step follows depends on the Trakt names.
 Each POST but the confirmation redirects to `/ui/setup` when it is done, and a POST for a step the draft has not reached redirects there without changing anything.
@@ -109,11 +110,12 @@ Each POST but the confirmation redirects to `/ui/setup` when it is done, and a P
 | `POST /ui/setup/users/remove` | Removes a user other than the first (`SetupDraft::remove_user`). |
 | `POST /ui/setup/users/done` | Goes on to the Trakt step, or to the library step when no Trakt lists are stored. |
 | `POST /ui/setup/trakt` | Gives each stored Trakt name (field `trakt.<slug>`) to a draft user, or skips it. |
-| `POST /ui/setup/library` | Stores the admin's choice for each title the table showed, then goes on to the confirmation, or stays on the table after a bulk button. |
-| `POST /ui/setup/confirm` | Finishes setup (`setup::confirm`), when the form's `revision` is the draft's. |
+| `POST /ui/setup/library` | Stores the admin's choice for each title the table showed, then goes on to the finished titles screen, or stays on the table after the bulk button. |
+| `POST /ui/setup/finished` | Sets the row of each ticked title the finished titles screen offers to no list, then goes on to the confirmation. |
+| `POST /ui/setup/confirm` | Finishes setup (`setup::confirm`), when the finished titles screen was sent or has nothing to offer, and the form's `revision` is the draft's. |
 | `POST /ui/setup/back` | Goes one step back, past an absent Trakt step, and stops at the admin step. |
 
-The library form is the only one read up to `MAX_SETUP_FORM_BYTES`; the others keep `MAX_FORM_BYTES`.
+The library form and the finished titles form are read up to `MAX_SETUP_FORM_BYTES`, since each sends a field for every title it shows; the others keep `MAX_FORM_BYTES`.
 Every user id, Trakt name and title a form names is checked against the draft, the stored Trakt names and the library, and an unknown one is dropped.
 
 Each users form checks its user with `users::validate_new` against the users already in the draft, and shows the form again with the name typed, never the password, and the reason.
@@ -130,18 +132,27 @@ Each row posts `row=<m|s>.<id>`, each tick `on=<m|s>.<id>.<user id>` and each "K
 A row that comes to its suggestion is dropped from the draft, so it keeps following the suggestion; any other row is stored.
 A row ticked for a user the draft no longer has, from a table drawn before that user was removed, is left as it was, so it cannot come to no list that way.
 "Put everything with no list on mine" puts each row on no list on the admin's list.
-"Let the finished titles leave" sets every row whose suggestion is `AllFinished` to no list, except a row marked "Keep forever".
-Both apply to the rows the table showed, after the ticks sent with them.
+It applies to the rows the table showed, after the ticks sent with them.
+The table has no other bulk button: the finished titles screen replaced "Let the finished titles leave", and a form that still sends that button's `leave_finished` action stores the ticks it carries and stays on the table, as any action but `next` does.
+Every send of the table clears the draft's `finished_submitted`, and "Next" (`action=next`) moves the draft to `Confirm`, so the finished titles screen is due again each time the table goes on.
+
+The finished titles screen shows the table of the admin's finished titles page (below), drawn from the draft by `setup::finished_rows`: the listers are the lists the library table chose for each title, "keep forever" is its row's mark, every lister counts as made at setup, and the watch state is the reading the library step uses.
+The titles are not linked, since no title page opens before setup is finished.
+Every row is ticked, and below the table a line says that each ticked title goes on no list and when it leaves (`leaves_after`, as the library step says it), and that anyone can put it back from its page until then.
+"Next: confirm" posts the ticks to `POST /ui/setup/finished`, which reads the screen's titles again, sets the row of each ticked one to no list, drops a ticked title the screen no longer offers, marks the draft's `finished_submitted` and goes on to the confirmation; with nothing ticked the rows stay as they were.
+With nothing to offer the screen is skipped, and `GET /ui/setup` at `Confirm` shows the confirmation.
+`POST /ui/setup/confirm` before the screen was sent, while it has a title to offer, redirects to `/ui/setup`, which shows the screen, and writes nothing.
+The screen's "Back" goes to the library step, as the confirmation's does.
 
 The confirmation page says how many titles go on a list, how many leave and on what date (UTC, as "6 December 2026"), and how many movies and episodes will be fetched (`setup::summarise`).
 Its form carries the draft's `revision`, which changes on every save of the draft.
 A confirmation whose `revision` is not the draft's, because the choices changed after the summary was drawn (from another tab, say), writes nothing and answers 409 with the summary as it is now and "The choices have changed since this page was shown. Check the summary again."
 After a confirmation that wrote, the page nudges the reconcile job and the episode monitor (`AppState::reconcile_nudge`), drops the held watch reading and redirects to `/ui/library`, which asks for sign-in.
 
-The library step and the confirmation use one watch reading (`setup::read_watch`), held in the `UiService` with the time it was read, the linked users and the Trakt mapping it was read for.
+The library step, the finished titles screen and the confirmation use one watch reading (`setup::read_watch`), held in the `UiService` with the time it was read, the linked users and the Trakt mapping it was read for.
 It is read again when it is five minutes old (`WATCH_MAX_AGE`) or when those have changed.
 A failed reading is not held.
-While it fails, both steps answer 503 with "Jellyfin could not be read", a link to try again and a way back, and `POST /ui/setup/confirm` and `POST /ui/setup/library` write nothing.
+While it fails, all three answer 503 with "Jellyfin could not be read", a link to try again and a way back, and `POST /ui/setup/confirm`, `POST /ui/setup/finished` and `POST /ui/setup/library` write nothing.
 When a reading is taken, the pages fetch the title record of every show in the library that some user in it has watched a regular episode of (`setup::watched_shows`), with `titles::refresh_titles`, the scan loop's refresh.
 A fresh record costs no request, a TMDB failure ends the pass after one title's retries, and a reload within five minutes uses the held reading and fetches nothing.
 A second lock in the `UiService` serialises the setup forms, so two sent together cannot lose one another's change to the draft.
@@ -220,6 +231,39 @@ Under it, one sentence says the address must be one Jellyfin can reach the servi
 When no secret is stored, the section says "The webhook is not available."
 Only an admin sees the page, and like every UI page it carries `Cache-Control: no-store`, so the browser does not keep the secret.
 `.users .webhook` in `app.css` lets the long URL wrap on a narrow screen.
+
+## Finished titles
+
+`pages/finished.rs` serves the admin's finished titles page, which offers to take titles off the lists when everyone who lists them has finished them.
+An entry made at setup for a title its user had already finished counts only later plays, so without this page such a title would stay on the list until it is watched again.
+Both routes answer 403 ("Admins only") to a signed-in user who is not an admin, judged from the user record read for the request, as the users page does, and without a session a GET is redirected to sign-in and a POST answers 401.
+
+| Route | What it does |
+|---|---|
+| `GET /ui/finished` | The titles `watchlist::offered_as_finished` offers (`watchlist.md`), in a table, every row ticked. |
+| `POST /ui/finished` | Takes every entry of each ticked title that the rule still offers off the lists, as finished. |
+
+The page reads the lists through `model::load_library`, which also names each title as the library page does, and the watch state with `Store::try_all_watch`.
+It also reads the users and the title records, and a read of the users that does not hold the signed-in admin counts as a failed read, since nobody would then be partway through anything.
+When the lists or the watch state cannot be read, either route answers 503 with "The library could not be read. Try again." and writes nothing.
+
+Above the table are the heading "Finished titles" and a paragraph: "Each title here is on the list of someone who has finished it, and nobody else is partway through it. A title someone keeps forever, or a show that is still running, is never listed."
+Each row has a tick box (field `title`, value `m.<id>` or `s.<id>`), the title linked to its page with its year, "Movie" or "Show", and the names of the users who list it; the rows are sorted by title.
+Below the table is the button "Take these off the lists", with the line "Each title ticked comes off every list and leaves the library on 6 Dec, when the removal delay ends. Until then anyone can put it back from its page." (`short_date` of now plus `REMOVAL_DELAY_SECS`).
+With nothing to offer, the page says "There are no finished titles to take off the lists." and shows no table and no button.
+
+The POST reads the lists and the watch state again and applies the rule to each ticked title, skipping one that no longer passes, such as a title someone has marked "Keep forever" since the page was drawn.
+For the titles that pass it writes one `Store::apply_list_changes` of a `ListChange::RemoveFinished` for every entry, which the store applies only while the entry is unchanged and not kept forever, so an entry changed between the read and the write is left alone too.
+Each leaves a `LeftReason::Finished` record, and a title that no user lists then has a leaving time.
+It then wakes the reconcile job and the episode monitor (`AppState::reconcile_nudge`) and redirects to `/ui/finished?taken=<n>&skipped=<m>`.
+The page then says "1 title was taken off the lists. It leaves the library on 6 Dec." or "3 titles were taken off the lists. They leave the library on 6 Dec.", or "No title was taken off the lists.", with the date from the page's time.
+When some ticked titles were skipped, a second sentence says "1 title was left as it is, because something about it changed." or "2 titles were left as they are, because something about them changed."
+The count is of the titles that passed the rule, so a title whose entry changed in the moment between the read and the write is counted as taken although the store left it.
+The form is read up to `MAX_SETUP_FORM_BYTES`, since it sends a field for every title the page offers.
+A store failure answers 500 with "The change could not be saved. Try again.", the store's own text going to the log at warn.
+The log line of a POST gives the counts only.
+
+First-start setup shows the same table as its finished titles screen (see "First-start setup" above).
 
 ## Jellyfin webhook
 
@@ -449,13 +493,13 @@ A body that cannot be read, is not UTF-8, or holds a field that is not UTF-8 onc
 `Form::get` returns a field's first value and `Form::all` every value, in the order sent.
 `Form::title` reads the `media_type` (`m` or `s`) and `tmdb_id` (digits only) fields as a title, and gives `None` when either is missing or wrong.
 `http::media_code` gives the `media_type` value a form sends for a title.
-`MAX_SETUP_FORM_BYTES` (2 MiB) is the limit for the setup library step, which sends a choice for every title in the library.
+`MAX_SETUP_FORM_BYTES` (2 MiB) is the limit for the setup library step, which sends a choice for every title in the library, and for the two finished titles forms, which send one field for every title they offer.
 `http::cookie` returns a cookie's value from the first pair that names it, across every `Cookie` header.
 
 ## Page frame
 
 `html::layout(title, user, active, body)` renders a whole page: the stylesheet and the deferred script, the navigation, `body` in `<main>`, and a footer that links to the About page.
-With a signed-in user the navigation lists Library, My watchlist and Search, plus Users for an admin, then the user's name and a Sign out button.
+With a signed-in user the navigation lists Library, My watchlist and Search, plus Users and Finished titles for an admin, then the user's name and a Sign out button.
 The entry for `active` is marked `aria-current="page"`.
 A page without a user, such as sign-in, has no navigation.
 `maud` escapes every value, and no page passes anything from a request, a user name or a title through `PreEscaped`.

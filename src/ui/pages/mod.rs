@@ -1,6 +1,7 @@
 //! The UI pages. Each answers with a whole response.
 
 pub(crate) mod about;
+pub(crate) mod finished;
 pub(crate) mod library;
 pub(crate) mod search;
 pub(crate) mod setup;
@@ -28,6 +29,9 @@ where
     let path = req.uri().path().to_string();
     if users::is_users_path(&path) {
         return users::handle(ctx, req).await;
+    }
+    if finished::is_finished_path(&path) {
+        return finished::handle(ctx, req).await;
     }
     if library::is_poster_path(&path) && req.method() == Method::GET {
         return library::poster(ctx, &path).await;

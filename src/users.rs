@@ -506,8 +506,9 @@ pub struct LinkReading {
 /// Whether `watch`, the state the user will have once a link's reading is stored, shows the title
 /// finished for an entry with no `counts_from`: `movie_finished` with no time for a movie, whenever
 /// the play was made, and `show_probably_finished` with the title record for a show. A show the
-/// estimate cannot judge is left to the episode monitor.
-fn finished_by_history(
+/// estimate cannot judge is left to the episode monitor. The "Finished titles" screen judges by it
+/// too (`watchlist::offered_as_finished`).
+pub(crate) fn finished_by_history(
     watch: Option<&TitleWatch>,
     media_type: &MediaType,
     record: Option<&crate::titles::TitleRecord>,

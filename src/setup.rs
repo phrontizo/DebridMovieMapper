@@ -17,7 +17,10 @@ use crate::users::{Role, UserRecord};
 use crate::vfs::MediaType;
 use crate::wanted::is_regular_episode;
 use crate::watch_state::{ItemWatch, TitleWatch, WatchUpdate, MOVIE_ITEM};
-use crate::watchlist::{counts_as_finished, new_entry, probably_finished, EntryOrigin, ListEntry};
+use crate::watchlist::{
+    counts_as_finished, has_started, new_entry, offered_as_finished, probably_finished,
+    EntryOrigin, ListEntry,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tracing::info;
 
@@ -102,6 +105,10 @@ pub struct SetupDraft {
     /// is the one its summary was drawn from.
     #[serde(default)]
     pub revision: String,
+    /// Whether the "Finished titles" screen was sent since the library step last went on. Until it
+    /// is, the confirmation is shown only while that screen has nothing to offer.
+    #[serde(default)]
+    pub finished_submitted: bool,
 }
 
 impl SetupDraft {
@@ -438,7 +445,7 @@ pub(crate) fn plan(draft: &SetupDraft, inputs: &SetupInputs, watch: &SetupWatch,
         let mut part_way = Vec::new();
         for u in &draft.users {
             let state = state_of(&u.id, title);
-            if !state.is_some_and(|w| !w.items.is_empty()) {
+            if !has_started(state) {
                 continue;
             }
             started += 1;
@@ -572,6 +579,34 @@ pub(crate) fn watched_shows(
         .collect()
 }
 
+/// The name and year of a title in the library: its title record's, else what its owned copies
+/// were identified as, else "TMDB <id>".
+fn name_of(inputs: &SetupInputs, title: &(MediaType, u64)) -> (String, Option<String>) {
+    match inputs.titles.get(title) {
+        Some(rec) if !rec.title.trim().is_empty() => (rec.title.clone(), rec.year.clone()),
+        _ => inputs
+            .library
+            .get(title)
+            .and_then(|l| l.identified_as.clone())
+            .unwrap_or_else(|| (format!("TMDB {}", title.1), None)),
+    }
+}
+
+/// The order of setup's tables: by title, then year, type and id.
+fn table_order(
+    title: &str,
+    year: &Option<String>,
+    media_type: &MediaType,
+    tmdb_id: u64,
+) -> (String, Option<String>, MediaType, u64) {
+    (
+        title.to_lowercase(),
+        year.clone(),
+        media_type.clone(),
+        tmdb_id,
+    )
+}
+
 /// `watch` is each draft user's state: what Jellyfin reports now, plus the mapped Trakt rows.
 pub async fn library_rows(
     store: &Store,
@@ -584,15 +619,8 @@ pub async fn library_rows(
         .rows
         .into_iter()
         .map(|r| {
+            let (title, year) = name_of(&inputs, &r.title);
             let (media_type, tmdb_id) = r.title;
-            let (title, year) = match inputs.titles.get(&(media_type.clone(), tmdb_id)) {
-                Some(rec) if !rec.title.trim().is_empty() => (rec.title.clone(), rec.year.clone()),
-                _ => inputs
-                    .library
-                    .get(&(media_type.clone(), tmdb_id))
-                    .and_then(|l| l.identified_as.clone())
-                    .unwrap_or_else(|| (format!("TMDB {tmdb_id}"), None)),
-            };
             LibraryRow {
                 media_type,
                 tmdb_id,
@@ -603,20 +631,65 @@ pub async fn library_rows(
             }
         })
         .collect();
-    rows.sort_by(|a, b| {
-        (
-            a.title.to_lowercase(),
-            &a.year,
-            a.media_type.clone(),
-            a.tmdb_id,
-        )
-            .cmp(&(
-                b.title.to_lowercase(),
-                &b.year,
-                b.media_type.clone(),
-                b.tmdb_id,
-            ))
-    });
+    rows.sort_by_cached_key(|r| table_order(&r.title, &r.year, &r.media_type, r.tmdb_id));
+    Ok(rows)
+}
+
+/// A title in the library that the "Finished titles" screen offers, drawn from the draft.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedRow {
+    pub media_type: MediaType,
+    pub tmdb_id: u64,
+    pub title: String,
+    pub year: Option<String>,
+    /// The ids of the users whose lists the library table chose for it, in draft order.
+    pub listers: Vec<String>,
+}
+
+/// The titles in the library that the "Finished titles" screen offers, sorted as the library table
+/// is: those [`crate::watchlist::offered_as_finished`] passes over the entries the confirmation
+/// would make now. The listers are the lists the table chose for each title, "keep forever" is its
+/// row's mark, every entry is made at setup, the watch state is `watch` with the mapped Trakt rows
+/// as the plan reads it, and the users are the draft's. Fails when the read the plan makes fails.
+pub async fn finished_rows(
+    store: &Store,
+    draft: &SetupDraft,
+    watch: &SetupWatch,
+) -> Result<Vec<FinishedRow>, AppError> {
+    let inputs = gather(store).await?;
+    let planned = plan(draft, &inputs, watch, crate::now_unix_secs());
+    let users: Vec<&str> = draft.users.iter().map(|u| u.id.as_str()).collect();
+    let mut entries: BTreeMap<(MediaType, u64), Vec<&ListEntry>> = BTreeMap::new();
+    for e in &planned.entries {
+        entries
+            .entry((e.media_type.clone(), e.tmdb_id))
+            .or_default()
+            .push(e);
+    }
+    let mut rows: Vec<FinishedRow> = planned
+        .rows
+        .iter()
+        .filter(|r| {
+            offered_as_finished(
+                &r.title,
+                entries.get(&r.title).map(Vec::as_slice).unwrap_or_default(),
+                |user| planned.watch.get(user).and_then(|w| w.get(&r.title)),
+                inputs.titles.get(&r.title),
+                &users,
+            )
+        })
+        .map(|r| {
+            let (title, year) = name_of(&inputs, &r.title);
+            FinishedRow {
+                media_type: r.title.0.clone(),
+                tmdb_id: r.title.1,
+                title,
+                year,
+                listers: r.choice.lists.clone(),
+            }
+        })
+        .collect();
+    rows.sort_by_cached_key(|r| table_order(&r.title, &r.year, &r.media_type, r.tmdb_id));
     Ok(rows)
 }
 

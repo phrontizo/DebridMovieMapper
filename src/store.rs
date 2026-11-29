@@ -2867,6 +2867,38 @@ impl Store {
             .collect()
     }
 
+    /// [`Store::all_watch`] in one read transaction, except that it fails when the table or a row
+    /// cannot be read, a row does not decode, or a key names no user and title, where `all_watch`
+    /// skips the row or reads as none. A caller that decides from it whether a title is finished
+    /// must not take an unread state for an unwatched title. The error names the row's key only.
+    pub async fn try_all_watch(
+        &self,
+    ) -> Result<Vec<(String, crate::vfs::MediaType, u64, TitleWatch)>, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+            let txn = db.begin_read().map_err(db_err)?;
+            let table = txn.open_table(WATCH_STATE_TABLE).map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in table.iter().map_err(db_err)? {
+                let (k, v) = row.map_err(db_err)?;
+                let key = k.value();
+                let (user, (media_type, id)) = key
+                    .split_once('|')
+                    .and_then(|(user, title)| Some((user, parse_title_key(title)?)))
+                    .ok_or_else(|| {
+                        AppError::Task(format!("watch_state row {key} has an unreadable key"))
+                    })?;
+                let watch = serde_json::from_slice::<TitleWatch>(v.value()).map_err(|_| {
+                    AppError::Task(format!("watch_state row {key} does not decode"))
+                })?;
+                out.push((user.to_string(), media_type, id, watch));
+            }
+            Ok(out)
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
     /// Apply `updates` to one user's watch state in one write transaction. Each title's stored
     /// state is read and changed with `TitleWatch::apply`, and its row is written back only when
     /// the result differs; a title left with no items has its row removed. Returns how many rows
@@ -6629,6 +6661,44 @@ mod tests {
             0
         );
         assert_eq!(st.all_watch().await.len(), 1);
+    }
+
+    /// `try_all_watch` returns every user's state as `all_watch` does, and fails, naming the row's
+    /// key only, when a row does not decode or its key names no user and title, where `all_watch`
+    /// skips the row.
+    #[tokio::test]
+    async fn try_all_watch_reads_every_row_and_fails_on_one_it_cannot_read() {
+        let st = Store::in_memory();
+        let played = |tmdb_id| WatchUpdate {
+            media_type: MediaType::Movie,
+            tmdb_id,
+            item: crate::watch_state::ItemWatch {
+                season: 0,
+                episode: 0,
+                played: true,
+                position_secs: 0,
+                last_played_at: Some(100),
+            },
+        };
+        st.merge_watch("u1".into(), vec![played(1)]).await.unwrap();
+        st.merge_watch("u2".into(), vec![played(2)]).await.unwrap();
+        assert_eq!(st.try_all_watch().await.unwrap(), st.all_watch().await);
+        assert_eq!(st.try_all_watch().await.unwrap().len(), 2);
+
+        st.put_raw_watch_row("u3", MediaType::Movie, 3, b"from a later build");
+        let e = st.try_all_watch().await.unwrap_err().to_string();
+        assert!(e.contains("u3|m|3"), "{e}");
+        assert!(!e.contains("from a later build"), "{e}");
+        assert_eq!(st.all_watch().await.len(), 2, "all_watch skips the row");
+
+        let st = Store::in_memory();
+        let txn = st.db.begin_write().unwrap();
+        txn.open_table(WATCH_STATE_TABLE)
+            .unwrap()
+            .insert("no title here", b"{\"items\":[]}".as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+        assert!(st.try_all_watch().await.is_err());
     }
 
     /// A watch-state row this build cannot decode (from a later build after a rollback, say) does

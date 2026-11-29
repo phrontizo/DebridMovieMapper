@@ -297,6 +297,7 @@ The suggestion in step 4:
 
 The admin can change any row to other users or to "no list".
 Two bulk actions exist: "put everything with no list on mine" and "let the finished titles leave".
+A "Finished titles" screen between this step and the confirmation replaced the second one on 29 November 2026 (`docs/design/watchlists.md`, "Finished titles").
 By default nothing leaves.
 A title on no list at confirmation starts its delay at that moment.
 

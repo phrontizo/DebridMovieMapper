@@ -54,6 +54,7 @@ A title with no leaving time is never removed.
 | What to fetch and what to remove for a title | `wanted::reconcile_title`, `tasks::plan_reconcile_ops` |
 | The removal itself | `tasks::reconcile_wanted`, through the idle-gated `execute_remove` |
 | The multi-film exemption | `TitleView::exempt_from_removal`, set from `tasks::multi_feature_hashes` |
+| Which titles the "Finished titles" screen offers | `watchlist::offered_as_finished`, used by `ui/pages/finished.rs` and `setup::finished_rows` |
 
 ### Starting to watch
 
@@ -93,6 +94,29 @@ A kept title is a separate case.
 Beforehand the page for the entry says "Finished. It stays because it is kept forever." (`ui/pages/watchlist.rs`, `finished`).
 For a movie the note follows the entry's own rule, `movie_entry_finished`.
 For a show it follows the estimate, `show_probably_finished_from` over the plays since `counts_from`, while the episode monitor takes the entry off by `show_finished` over the aired episodes, so the two can differ: the note can show for a show the monitor keeps, or be missing for one it takes off, and the monitor's rule decides.
+
+### Finished titles
+
+An entry made at setup for a title its user had already finished stays until they watch it again or remove it, by the rule above.
+The "Finished titles" screen offers to take such titles off the lists: an admin has it as a page (`/ui/finished`), and setup shows it between the library step and the confirmation.
+A title is offered when all of these hold (`watchlist::offered_as_finished`):
+
+1. At least one user lists it.
+2. No entry for it is kept forever.
+3. Every entry for it was made at setup (`Setup` or `Trakt`), and its user has finished the title by their whole watch history, whatever the entry's `counts_from` and `added_at`.
+4. No user who does not list it is partway through it, that is, has started it and not finished it.
+
+"Finished" here is the judgement a Jellyfin link makes (`users::finished_by_history`): a film the user has played, or a show that has ended with at least as many regular episodes watched as TMDB lists.
+A show that is still running is never finished.
+"Started" is what setup means by it when it sorts its users: the watch state holds any item for the title (`watchlist::has_started`).
+Condition 3 names the origin because the list rules already take an entry off when its user finishes the title.
+An entry of another origin that is still there is unfinished, or a deliberate re-add of a finished title, which an add in the UI marks with `counts_from`, and the screen never offers to remove one.
+
+Every offered title is ticked.
+On the page, taking the ticked titles off removes every entry for them as finished (`LeftReason::Finished`), so each starts leaving as any title on no list does, and "Put back" works until the removal delay is over.
+The page applies the rule again to the lists as they are when the form is sent, and through `ListChange::RemoveFinished` it changes no entry that changed meanwhile, so a title someone kept forever or added again a moment earlier stays.
+At setup the screen draws the table from the draft: the listers are the lists the library table chose, the row's "Keep forever" mark counts as the entries', and every lister counts as made at setup.
+Sending it sets each ticked title's row to no list.
 
 ### Which episodes are fetched
 
@@ -225,6 +249,7 @@ A local password and a link to a Jellyfin account are optional attachments, and 
 | See who lists a title and how far each of them has got | yes | yes |
 | Change another user's list, from that title's page | no | yes |
 | Users page, linking, the designated user, the webhook URL | no | yes |
+| Finished titles page: take titles everyone has finished off the lists | no | yes |
 | First-start setup | n/a | yes |
 
 Every UI route carries three guards: the `Host` allowlist (`UI_ALLOWED_HOSTS` adds names to it), the same-origin check on POST, and the refusal to be framed.
@@ -256,7 +281,9 @@ The steps are:
    Each stored name goes to a user or is skipped, and its titles become that user's entries.
    The watched movies and episodes stored with those rows become that user's watch state.
 4. The titles already in the library, each with what is known about it, a suggested list and a "keep forever" tick.
-5. The confirmation: how many titles go on a list, how many leave and on what date, and how many movies and episodes the service will start fetching.
+5. The finished titles (see "Finished titles" under the rules): the titles of step 4 that every user the table puts them with has finished, and nobody else is partway through, each ticked to go on no list.
+   It is shown only when it has a title to offer, and the confirmation cannot be reached before it is sent.
+6. The confirmation: how many titles go on a list, how many leave and on what date, and how many movies and episodes the service will start fetching.
    Nothing is written until this step is confirmed, and it is written in one transaction (`Store::commit_setup`).
 
 The suggestion for a title in the library (`setup::suggest`) takes the first row that applies:
@@ -274,7 +301,7 @@ A suggestion is never no list.
 For a title in the library the table decides who lists it.
 A stored list feeds the suggestion, and becomes an entry in its own right only for a title that is not in the library.
 By default nothing leaves.
-A title leaves only when the admin sets its row to no list, or presses "Let the finished titles leave", which leaves a row marked "Keep forever" alone.
+A title leaves only when the admin sets its row to no list, in the table or by leaving it ticked on the finished titles screen, which never offers a row marked "Keep forever".
 A title on no list at confirmation starts its delay at that moment.
 
 A finished title the admin keeps counts only plays made after setup.

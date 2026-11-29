@@ -1,0 +1,809 @@
+//! The admin's "Finished titles" page: the titles that are on the lists only of users who have
+//! finished them, offered to take off the lists in one go (`watchlist::offered_as_finished`).
+//! First-start setup shows the same table as one of its screens (`pages::setup`).
+//!
+//! Both routes need a session whose user is an admin, judged from the user record read for the
+//! request, and answer 403 to anyone else, as the users page does. The POST applies the rule again
+//! to what the store holds then, so a title that changed since the page was drawn is left alone.
+
+use super::{form_error, message, not_found};
+use crate::error::AppError;
+use crate::store::ListSnapshot;
+use crate::titles::TitleRecord;
+use crate::ui::html::{layout, title_path, Nav};
+use crate::ui::http::{media_code, page, read_form, redirect, Form, MAX_SETUP_FORM_BYTES};
+use crate::ui::model::{load_library, short_date};
+use crate::ui::Ctx;
+use crate::users::{Role, UserRecord};
+use crate::vfs::MediaType;
+use crate::watch_state::TitleWatch;
+use crate::watchlist::{offered_as_finished, ListChange, ListEntry};
+use dav_server::body::Body;
+use hyper::{Method, Request, Response, StatusCode};
+use maud::{html, Markup};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use tracing::{info, warn};
+
+/// The page.
+const FINISHED: &str = "/ui/finished";
+
+/// What the list is, above the table here and on setup's screen.
+pub(crate) const INTRO: &str =
+    "Each title here is on the list of someone who has finished it, and \
+     nobody else is partway through it. A title someone keeps forever, or a show that is still \
+     running, is never listed.";
+
+/// What the page says when the rule offers no title.
+const NOTHING: &str = "There are no finished titles to take off the lists.";
+
+/// Whether a path is this page.
+pub(crate) fn is_finished_path(path: &str) -> bool {
+    path == FINISHED
+}
+
+/// One title of the table.
+pub(crate) struct Row {
+    pub title: (MediaType, u64),
+    pub name: String,
+    pub year: Option<String>,
+    /// The names of the users who list it.
+    pub listers: Vec<String>,
+}
+
+/// Sort `rows` by title, then year, type and id, as setup's tables are sorted.
+fn sort_rows(rows: &mut [Row]) {
+    rows.sort_by_cached_key(|r| (r.name.to_lowercase(), r.year.clone(), r.title.clone()));
+}
+
+/// The value a title's tick box sends: `m.<id>` for a movie, `s.<id>` for a show.
+fn tick_value(title: &(MediaType, u64)) -> String {
+    format!("{}.{}", media_code(&title.0), title.1)
+}
+
+/// The titles a form ticked, from its `title` fields. A value that names no title is dropped.
+pub(crate) fn ticked(form: &Form) -> BTreeSet<(MediaType, u64)> {
+    form.all("title")
+        .into_iter()
+        .filter_map(|value| {
+            let (code, id) = value.split_once('.')?;
+            let media_type = match code {
+                "m" => MediaType::Movie,
+                "s" => MediaType::Show,
+                _ => return None,
+            };
+            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some((media_type, id.parse().ok()?))
+        })
+        .collect()
+}
+
+/// The table both screens show, every row ticked: the tick box, the title with its year (linked to
+/// its page when `link`), "Movie" or "Show", and the names of the users who list it.
+pub(crate) fn table(rows: &[Row], link: bool) -> Markup {
+    html! {
+        div.scroll {
+            table.list {
+                thead {
+                    tr { th { "Take off" } th { "Title" } th { "Type" } th { "Listed by" } }
+                }
+                tbody {
+                    @for row in rows {
+                        tr {
+                            td {
+                                input type="checkbox" name="title" value=(tick_value(&row.title))
+                                    checked aria-label=(format!("Take {} off the lists", row.name));
+                            }
+                            td {
+                                @if link {
+                                    a href=(title_path(&row.title)) { (row.name) }
+                                } @else {
+                                    (row.name)
+                                }
+                                @if let Some(year) = &row.year { " (" (year) ")" }
+                            }
+                            td {
+                                @match row.title.0 {
+                                    MediaType::Movie => "Movie",
+                                    MediaType::Show => "Show",
+                                }
+                            }
+                            td { (row.listers.join(", ")) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Answer `GET /ui/finished` or `POST /ui/finished`.
+pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body>
+where
+    B: hyper::body::Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    if ctx.user.role != Role::Admin {
+        return message(
+            StatusCode::FORBIDDEN,
+            Some(&ctx.user),
+            "Admins only",
+            html! {
+                "Only an admin can take finished titles off the lists. "
+                a href="/ui/library" { "Go to the library." }
+            },
+        );
+    }
+    match req.method().clone() {
+        Method::GET => {
+            let notice = notice(&ctx, req.uri().query());
+            show(&ctx, notice).await
+        }
+        // One field for every title the page offers, so it may be as large as setup's table.
+        Method::POST => match read_form(req.into_body(), MAX_SETUP_FORM_BYTES).await {
+            Ok(form) => take_off(&ctx, &form).await,
+            Err(e) => form_error(e, Some(&ctx.user)),
+        },
+        _ => not_found(Some(&ctx.user)),
+    }
+}
+
+/// What the rule reads: the lists, every user's watch state, the users and the title records.
+struct Reading<'a> {
+    /// Each listed title's entries.
+    entries: BTreeMap<(MediaType, u64), Vec<&'a ListEntry>>,
+    /// Each title's watch state, by user id.
+    watch: HashMap<(MediaType, u64), HashMap<String, TitleWatch>>,
+    users: Vec<UserRecord>,
+    records: HashMap<(MediaType, u64), TitleRecord>,
+}
+
+/// Read what the rule reads, over `lists`. Fails when the watch state cannot be read
+/// ([`crate::store::Store::try_all_watch`]), since a state taken for none would make a finished
+/// title look unwatched, and when the users read without the signed-in one, since a failed read of
+/// them reads as no users and nobody would then be partway through anything.
+async fn read<'a>(ctx: &Ctx, lists: &'a ListSnapshot) -> Result<Reading<'a>, AppError> {
+    let store = &ctx.app.store;
+    let mut watch: HashMap<(MediaType, u64), HashMap<String, TitleWatch>> = HashMap::new();
+    for (user, media_type, id, state) in store.try_all_watch().await? {
+        watch
+            .entry((media_type, id))
+            .or_default()
+            .insert(user, state);
+    }
+    let users = store.all_users().await;
+    if !users.iter().any(|u| u.id == ctx.user.id) {
+        return Err(AppError::Task("the users could not be read".into()));
+    }
+    let mut entries: BTreeMap<(MediaType, u64), Vec<&ListEntry>> = BTreeMap::new();
+    for e in &lists.entries {
+        entries
+            .entry((e.media_type.clone(), e.tmdb_id))
+            .or_default()
+            .push(e);
+    }
+    let records = store
+        .all_titles()
+        .await
+        .into_iter()
+        .map(|(media_type, id, rec)| ((media_type, id), rec))
+        .collect();
+    Ok(Reading {
+        entries,
+        watch,
+        users,
+        records,
+    })
+}
+
+impl Reading<'_> {
+    /// The titles among `among` that the rule offers, in title order.
+    fn offered(&self, among: impl Fn(&(MediaType, u64)) -> bool) -> Vec<(MediaType, u64)> {
+        let users: Vec<&str> = self.users.iter().map(|u| u.id.as_str()).collect();
+        self.entries
+            .iter()
+            .filter(|(title, _)| among(title))
+            .filter(|(title, entries)| {
+                let watch = self.watch.get(*title);
+                offered_as_finished(
+                    title,
+                    entries,
+                    |user| watch.and_then(|w| w.get(user)),
+                    self.records.get(*title),
+                    &users,
+                )
+            })
+            .map(|(title, _)| title.clone())
+            .collect()
+    }
+
+    /// The names of the users who list `title`, sorted.
+    fn lister_names(&self, title: &(MediaType, u64)) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .entries
+            .get(title)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| self.users.iter().find(|u| u.id == e.user_id))
+            .map(|u| u.name.clone())
+            .collect();
+        names.sort_by_key(|n| n.to_lowercase());
+        names
+    }
+}
+
+/// The answer when the lists or the watch state cannot be read. Nothing has been written.
+fn unreadable(ctx: &Ctx, e: &AppError) -> Response<Body> {
+    warn!("The finished titles page could not read the library: {e}");
+    message(
+        StatusCode::SERVICE_UNAVAILABLE,
+        Some(&ctx.user),
+        "Finished titles unavailable",
+        html! { "The library could not be read. Try again. " a href=(FINISHED) { "Back to the finished titles." } },
+    )
+}
+
+/// `GET /ui/finished`: every title the rule offers, ticked, with the button that takes them off the
+/// lists. `notice` says what the last POST did.
+async fn show(ctx: &Ctx, notice: Option<String>) -> Response<Body> {
+    let library = match load_library(&ctx.app).await {
+        Ok(library) => library,
+        Err(e) => return unreadable(ctx, &e),
+    };
+    let reading = match read(ctx, library.lists()).await {
+        Ok(reading) => reading,
+        Err(e) => return unreadable(ctx, &e),
+    };
+    let mut rows: Vec<Row> = reading
+        .offered(|_| true)
+        .into_iter()
+        .map(|title| {
+            let (name, year) = match library.card(title.clone(), &ctx.user) {
+                Some(card) => (card.title, card.year),
+                None => (format!("TMDB {}", title.1), None),
+            };
+            Row {
+                listers: reading.lister_names(&title),
+                title,
+                name,
+                year,
+            }
+        })
+        .collect();
+    sort_rows(&mut rows);
+    let leaves_on = ctx
+        .now
+        .saturating_add(ctx.app.config.watchlist.removal_delay_secs);
+    page(
+        StatusCode::OK,
+        layout(
+            "Finished titles",
+            Some(&ctx.user),
+            Nav::Finished,
+            html! {
+                div.finished {
+                    h1 { "Finished titles" }
+                    @if let Some(notice) = &notice {
+                        p.notice role="status" { (notice) }
+                    }
+                    @if rows.is_empty() {
+                        p { (NOTHING) }
+                    } @else {
+                        p { (INTRO) }
+                        form method="post" action=(FINISHED) {
+                            (table(&rows, true))
+                            div.actions {
+                                button type="submit" { "Take these off the lists" }
+                            }
+                            p.hint {
+                                "Each title ticked comes off every list and leaves the library on "
+                                (short_date(leaves_on)) ", when the removal delay ends. Until then "
+                                "anyone can put it back from its page."
+                            }
+                        }
+                    }
+                }
+            },
+        ),
+    )
+}
+
+/// `POST /ui/finished`: take every entry of each ticked title the rule still offers off the lists,
+/// as finished, in one write. The rule is applied to the lists and the watch state as they are now,
+/// and a title that no longer passes is skipped. Each removal is a `ListChange::RemoveFinished`, so
+/// the store also leaves an entry that changed between this read and the write. A failed read
+/// writes nothing. Then the reconcile job is woken, and the page says what was done.
+async fn take_off(ctx: &Ctx, form: &Form) -> Response<Body> {
+    let store = &ctx.app.store;
+    let wanted = ticked(form);
+    let lists = match store.list_snapshot().await {
+        Ok(lists) => lists,
+        Err(e) => return unreadable(ctx, &e),
+    };
+    let reading = match read(ctx, &lists).await {
+        Ok(reading) => reading,
+        Err(e) => return unreadable(ctx, &e),
+    };
+    let passing = reading.offered(|title| wanted.contains(title));
+    let skipped = wanted.len() - passing.len();
+    let changes: Vec<ListChange> = passing
+        .iter()
+        .flat_map(|title| reading.entries.get(title).into_iter().flatten())
+        .map(|e| ListChange::RemoveFinished {
+            user_id: e.user_id.clone(),
+            media_type: e.media_type.clone(),
+            tmdb_id: e.tmdb_id,
+            added_at: e.added_at,
+            counts_from: e.counts_from,
+        })
+        .collect();
+    if !changes.is_empty() {
+        if let Err(e) = store.apply_list_changes(changes, ctx.now).await {
+            warn!("Finished titles could not be taken off the lists: {e}");
+            return message(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some(&ctx.user),
+                "Change not saved",
+                html! { "The change could not be saved. Try again. " a href=(FINISHED) { "Back to the finished titles." } },
+            );
+        }
+        ctx.app
+            .reconcile_nudge
+            .send_modify(|n| *n = n.wrapping_add(1));
+    }
+    info!(
+        "User {} took {} finished title(s) off the lists; {skipped} ticked title(s) had changed and were left as they were",
+        ctx.user.id,
+        passing.len()
+    );
+    redirect(&format!(
+        "{FINISHED}?taken={}&skipped={skipped}",
+        passing.len()
+    ))
+}
+
+/// What the page says after a POST, from the query its redirect carried
+/// (`taken=<n>&skipped=<m>`), with the leaving date the removal delay gives from now. Anything else
+/// says nothing.
+fn notice(ctx: &Ctx, query: Option<&str>) -> Option<String> {
+    let query = Form::parse(query?.as_bytes()).ok()?;
+    let taken: usize = query.get("taken")?.parse().ok()?;
+    let skipped: usize = query.get("skipped")?.parse().ok()?;
+    let on = ctx
+        .now
+        .saturating_add(ctx.app.config.watchlist.removal_delay_secs);
+    Some(taken_notice(taken, skipped, on))
+}
+
+/// How many titles came off the lists and the date they leave the library (`on`), then, when
+/// `skipped` is not 0, how many were left as they are.
+fn taken_notice(taken: usize, skipped: usize, on: u64) -> String {
+    let date = short_date(on);
+    let taken = match taken {
+        0 => "No title was taken off the lists.".to_string(),
+        1 => format!("1 title was taken off the lists. It leaves the library on {date}."),
+        n => format!("{n} titles were taken off the lists. They leave the library on {date}."),
+    };
+    match skipped {
+        0 => taken,
+        1 => format!("{taken} 1 title was left as it is, because something about it changed."),
+        n => format!(
+            "{taken} {n} titles were left as they are, because something about them changed."
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+    use crate::ui::model::short_date;
+    use crate::ui::model::test_support::title;
+    use crate::ui::test_support::*;
+    use crate::ui::UiService;
+    use crate::users::{Role, UserRecord};
+    use crate::vfs::MediaType;
+    use crate::watch_state::{ItemWatch, WatchUpdate};
+    use crate::watchlist::{EntryOrigin, LeftReason, ListChange, ListEntry};
+    use hyper::StatusCode;
+    use std::time::Duration;
+
+    /// A UI after setup with one user, Alex: an admin signed in with `token`.
+    struct Fixture {
+        ui: UiService,
+        store: Store,
+        app: crate::app_state::AppState,
+        alex: UserRecord,
+        token: String,
+    }
+
+    async fn fixture() -> Fixture {
+        let f = before_setup(None).await;
+        crate::tasks::test_support::finish_setup(&f.store).await;
+        let alex = person(&f.store, "Alex", Role::Admin).await;
+        let token = session(&f.store, &alex).await;
+        Fixture {
+            ui: f.ui,
+            store: f.store,
+            app: f.app,
+            alex,
+            token,
+        }
+    }
+
+    impl Fixture {
+        async fn get(&self, path: &str) -> (StatusCode, String) {
+            let resp = self.ui.handle(signed(get(path), &self.token)).await;
+            (resp.status(), body_text(resp).await)
+        }
+
+        async fn post(&self, form: &str) -> hyper::Response<Body> {
+            self.ui
+                .handle(signed(post(FINISHED, form), &self.token))
+                .await
+        }
+
+        /// Every entry, left record and leaving time.
+        async fn lists(&self) -> crate::store::ListSnapshot {
+            self.store.list_snapshot().await.unwrap()
+        }
+    }
+
+    /// Put the title on `user`'s list as made at setup at 100, counting from then.
+    async fn listed_at_setup(store: &Store, user: &UserRecord, media_type: MediaType, id: u64) {
+        let entry = ListEntry {
+            user_id: user.id.clone(),
+            media_type,
+            tmdb_id: id,
+            added_at: 100,
+            origin: EntryOrigin::Setup,
+            keep_forever: false,
+            counts_from: Some(100),
+        };
+        store
+            .apply_list_changes(vec![ListChange::Add(entry)], 100)
+            .await
+            .unwrap();
+    }
+
+    /// `user` played the film to the end at 50, before the entry was made.
+    async fn played(store: &Store, user: &UserRecord, id: u64) {
+        let update = WatchUpdate {
+            media_type: MediaType::Movie,
+            tmdb_id: id,
+            item: ItemWatch {
+                season: 0,
+                episode: 0,
+                played: true,
+                position_secs: 0,
+                last_played_at: Some(50),
+            },
+        };
+        store
+            .merge_watch(user.id.clone(), vec![update])
+            .await
+            .unwrap();
+    }
+
+    /// A film with a title record, listed at setup by each of `users`, every one of whom has
+    /// played it: a title the page offers.
+    async fn finished_film(store: &Store, id: u64, name: &str, users: &[&UserRecord]) {
+        title(store, MediaType::Movie, id, name, None).await;
+        for user in users {
+            listed_at_setup(store, user, MediaType::Movie, id).await;
+            played(store, user, id).await;
+        }
+    }
+
+    /// The date a title taken off the lists now leaves the library.
+    fn leaving_date() -> String {
+        short_date(crate::now_unix_secs() + 604_800)
+    }
+
+    #[tokio::test]
+    async fn a_signed_out_request_goes_to_sign_in_and_a_user_who_is_no_admin_is_refused() {
+        let f = fixture().await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        let jo_token = session(&f.store, &jo).await;
+        finished_film(&f.store, 1, "Alpha", &[&f.alex]).await;
+        let before = f.lists().await;
+
+        let resp = f.ui.handle(get(FINISHED)).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), "/ui/signin?next=%2Fui%2Ffinished");
+        let resp = f.ui.handle(post(FINISHED, "title=m.1")).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        for req in [get(FINISHED), post(FINISHED, "title=m.1")] {
+            let what = format!("{} {}", req.method(), req.uri());
+            let resp = f.ui.handle(signed(req, &jo_token)).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{what}");
+            let body = body_text(resp).await;
+            assert!(body.contains("Admins only"), "{what}: {body}");
+        }
+        let after = f.lists().await;
+        assert_eq!(
+            (after.entries, after.left, after.leaving),
+            (before.entries, before.left, before.leaving)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_page_lists_an_offered_title_ticked_with_its_listers_and_not_one_the_rule_refuses()
+    {
+        let f = fixture().await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        finished_film(&f.store, 1, "Alpha", &[&f.alex, &jo]).await;
+        // Bravo is on Alex's list too, added in the UI, though Alex has played it.
+        title(&f.store, MediaType::Movie, 2, "Bravo", None).await;
+        crate::ui::model::test_support::list(&f.store, &f.alex, MediaType::Movie, 2, false).await;
+        played(&f.store, &f.alex, 2).await;
+
+        let (status, body) = f.get(FINISHED).await;
+        assert_eq!(status, StatusCode::OK);
+        for part in [
+            "<h1>Finished titles</h1>",
+            "Each title here is on the list of someone who has finished it, and nobody else is \
+             partway through it. A title someone keeps forever, or a show that is still running, \
+             is never listed.",
+            r#"<form method="post" action="/ui/finished">"#,
+            r#"<input type="checkbox" name="title" value="m.1" checked"#,
+            r#"<a href="/ui/title/m/1">Alpha</a> (2010)"#,
+            "<td>Movie</td>",
+            "<td>Alex, Jo</td>",
+            ">Take these off the lists</button>",
+        ] {
+            assert!(body.contains(part), "{part} in {body}");
+        }
+        assert!(
+            body.contains(&format!(
+                "Each title ticked comes off every list and leaves the library on {}, when the \
+                 removal delay ends. Until then anyone can put it back from its page.",
+                leaving_date()
+            )),
+            "{body}"
+        );
+        assert!(!body.contains("Bravo"), "{body}");
+        assert!(!body.contains("value=\"m.2\""), "{body}");
+        for word in ["account", "torrent", "debrid", "cached"] {
+            assert!(!body.to_lowercase().contains(word), "{word}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn names_and_titles_on_the_page_are_escaped() {
+        let f = fixture().await;
+        let jo = person(&f.store, "<i>Jo</i>", Role::User).await;
+        finished_film(&f.store, 1, "<b>Alpha</b>", &[&jo]).await;
+        let (_, body) = f.get(FINISHED).await;
+        assert!(body.contains("&lt;b&gt;Alpha&lt;/b&gt;"), "{body}");
+        assert!(body.contains("&lt;i&gt;Jo&lt;/i&gt;"), "{body}");
+        assert!(!body.contains("<b>Alpha"), "{body}");
+        assert!(!body.contains("<i>Jo"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_post_takes_every_entry_of_a_ticked_title_off_as_finished_and_says_how_many_and_when(
+    ) {
+        let f = fixture().await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        finished_film(&f.store, 1, "Alpha", &[&f.alex, &jo]).await;
+        finished_film(&f.store, 2, "Bravo", &[&f.alex]).await;
+        let mut woken = f.app.reconcile_nudge.subscribe();
+        let before = crate::now_unix_secs();
+
+        let resp = f.post("title=m.1&title=m.2").await;
+
+        let after = crate::now_unix_secs();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let to = location(&resp).to_string();
+        assert!(to.starts_with("/ui/finished?"), "{to}");
+        tokio::time::timeout(Duration::from_secs(1), woken.changed())
+            .await
+            .expect("the reconcile job is woken")
+            .unwrap();
+        let lists = f.lists().await;
+        assert!(lists.entries.is_empty(), "{:?}", lists.entries);
+        assert!(
+            lists.left.iter().all(|l| l.reason == LeftReason::Finished),
+            "{:?}",
+            lists.left
+        );
+        let mut left: Vec<(String, u64)> = lists
+            .left
+            .iter()
+            .map(|l| (l.user_id.clone(), l.tmdb_id))
+            .collect();
+        left.sort();
+        let mut want = vec![
+            (f.alex.id.clone(), 1),
+            (f.alex.id.clone(), 2),
+            (jo.id.clone(), 1),
+        ];
+        want.sort();
+        assert_eq!(left, want);
+        assert_eq!(lists.leaving.len(), 2);
+        for (media_type, _, since) in &lists.leaving {
+            assert_eq!(*media_type, MediaType::Movie);
+            assert!((before..=after).contains(since), "{since}");
+        }
+        let (_, body) = f.get(&to).await;
+        assert!(
+            body.contains(&format!(
+                "2 titles were taken off the lists. They leave the library on {}.",
+                leaving_date()
+            )),
+            "{body}"
+        );
+        assert!(!body.contains("left as"), "{body}");
+        // Nothing is left to offer.
+        assert!(!body.contains("<table"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_title_kept_forever_since_the_page_was_drawn_is_skipped_and_the_notice_says_so() {
+        let f = fixture().await;
+        finished_film(&f.store, 1, "Alpha", &[&f.alex]).await;
+        finished_film(&f.store, 2, "Bravo", &[&f.alex]).await;
+        let (_, body) = f.get(FINISHED).await;
+        assert!(body.contains("value=\"m.1\"") && body.contains("value=\"m.2\""));
+        // Alex keeps Alpha forever in another tab before sending the page.
+        f.store
+            .apply_list_changes(
+                vec![ListChange::SetKeep {
+                    user_id: f.alex.id.clone(),
+                    media_type: MediaType::Movie,
+                    tmdb_id: 1,
+                    keep: true,
+                }],
+                200,
+            )
+            .await
+            .unwrap();
+        let kept: Vec<ListEntry> = f
+            .lists()
+            .await
+            .entries
+            .into_iter()
+            .filter(|e| e.tmdb_id == 1)
+            .collect();
+
+        let resp = f.post("title=m.1&title=m.2").await;
+
+        let lists = f.lists().await;
+        let alpha: Vec<ListEntry> = lists
+            .entries
+            .iter()
+            .filter(|e| e.tmdb_id == 1)
+            .cloned()
+            .collect();
+        assert_eq!(alpha, kept, "nothing of the kept title changed");
+        assert!(
+            lists.left.iter().all(|l| l.tmdb_id != 1),
+            "{:?}",
+            lists.left
+        );
+        assert!(lists.leaving.iter().all(|(_, id, _)| *id != 1));
+        assert!(lists.entries.iter().all(|e| e.tmdb_id != 2));
+        let (_, body) = f.get(location(&resp)).await;
+        assert!(
+            body.contains(&format!(
+                "1 title was taken off the lists. It leaves the library on {}. 1 title was left \
+                 as it is, because something about it changed.",
+                leaving_date()
+            )),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unticked_title_is_left_untouched() {
+        let f = fixture().await;
+        finished_film(&f.store, 1, "Alpha", &[&f.alex]).await;
+        finished_film(&f.store, 2, "Bravo", &[&f.alex]).await;
+        let bravo: Vec<ListEntry> = f
+            .lists()
+            .await
+            .entries
+            .into_iter()
+            .filter(|e| e.tmdb_id == 2)
+            .collect();
+
+        f.post("title=m.1").await;
+
+        let lists = f.lists().await;
+        assert_eq!(lists.entries, bravo);
+        assert!(
+            lists.left.iter().all(|l| l.tmdb_id == 1),
+            "{:?}",
+            lists.left
+        );
+        assert_eq!(
+            lists
+                .leaving
+                .iter()
+                .map(|(_, id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        // Still offered.
+        let (_, body) = f.get(FINISHED).await;
+        assert!(body.contains("value=\"m.2\" checked"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn with_nothing_to_offer_the_page_says_so_in_one_sentence_and_shows_no_form() {
+        let f = fixture().await;
+        // A title added in the UI is never offered.
+        title(&f.store, MediaType::Movie, 2, "Bravo", None).await;
+        crate::ui::model::test_support::list(&f.store, &f.alex, MediaType::Movie, 2, false).await;
+        played(&f.store, &f.alex, 2).await;
+        let (status, body) = f.get(FINISHED).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains("<p>There are no finished titles to take off the lists.</p>"),
+            "{body}"
+        );
+        assert!(
+            !body.contains("<form method=\"post\" action=\"/ui/finished\""),
+            "{body}"
+        );
+        assert!(!body.contains("<table"), "{body}");
+        assert!(!body.contains("Take these off the lists"), "{body}");
+    }
+
+    /// A list or a watch state that cannot be read gives the page other pages give, and the POST
+    /// writes nothing, though it would otherwise take Alpha off.
+    #[tokio::test]
+    async fn a_failed_read_of_the_lists_or_the_watch_state_answers_503_and_writes_nothing() {
+        for broken in ["lists", "watch"] {
+            let f = fixture().await;
+            finished_film(&f.store, 1, "Alpha", &[&f.alex]).await;
+            match broken {
+                "lists" => f
+                    .store
+                    .put_undecodable_list_row(crate::store::ListTable::Left),
+                _ => {
+                    f.store
+                        .put_raw_watch_row(&f.alex.id, MediaType::Movie, 9, b"not a watch state")
+                }
+            }
+            let entries = f.store.all_list_entries().await;
+            let (status, body) = f.get(FINISHED).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{broken}");
+            assert!(
+                body.contains("The library could not be read. Try again."),
+                "{broken}: {body}"
+            );
+            assert!(!body.contains("<table"), "{broken}: {body}");
+            let resp = f.post("title=m.1").await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{broken}");
+            assert_eq!(f.store.all_list_entries().await, entries, "{broken}");
+            assert!(f.store.all_leaving().await.is_empty(), "{broken}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_admin_gets_a_finished_titles_link_after_users_and_a_user_does_not() {
+        let f = fixture().await;
+        let (_, body) = f.get(FINISHED).await;
+        let users = body.find(r#"href="/ui/users""#).expect("a Users link");
+        let finished = body
+            .find(
+                r#"<a class="current" href="/ui/finished" aria-current="page">Finished titles</a>"#,
+            )
+            .expect("the Finished titles link, marked current");
+        assert!(users < finished, "{body}");
+        let (_, body) = f.get("/ui/library").await;
+        assert!(
+            body.contains(r#"<a href="/ui/finished">Finished titles</a>"#),
+            "{body}"
+        );
+        let jo = person(&f.store, "Jo", Role::User).await;
+        let jo_token = session(&f.store, &jo).await;
+        let resp = f.ui.handle(signed(get("/ui/library"), &jo_token)).await;
+        let body = body_text(resp).await;
+        assert!(!body.contains("/ui/finished"), "{body}");
+    }
+}

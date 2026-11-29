@@ -369,9 +369,10 @@ table.list td {
   margin: 1rem 0;
 }
 
-/* The users page. */
+/* The users page, and the finished titles page. */
 
-.users h1 {
+.users h1,
+.finished h1 {
   margin: 0 0 0.75rem;
   font-size: 1.4rem;
 }

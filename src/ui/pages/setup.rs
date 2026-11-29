@@ -1,7 +1,8 @@
-//! First-start setup: five steps that need no session, and the confirmation that finishes setup.
+//! First-start setup: six steps that need no session, and the confirmation that finishes setup.
 //!
 //! The steps are the admin, the other users, the stored Trakt lists (only when there are any), the
-//! titles already in the library, and the confirmation. Until the confirmation, these pages write
+//! titles already in the library, the finished titles (only when the rule offers any), and the
+//! confirmation. Until the confirmation, these pages write
 //! the draft (`setup::SETUP_DRAFT`) and, with each watch reading they take, the title records of
 //! the watched shows in the library (`titles::refresh_titles`); nothing else. A password is hashed
 //! before the draft is written, and it is never stored, logged, echoed into a form or put in a
@@ -9,7 +10,9 @@
 //! Trakt name, Jellyfin account and title a form names is checked against the draft, the stored Trakt
 //! names, the list Jellyfin returns and the library, and an unknown one is dropped.
 
-use super::{chosen_link, form_error, jellyfin_field, jellyfin_users, message, user_error_message};
+use super::{
+    chosen_link, finished, form_error, jellyfin_field, jellyfin_users, message, user_error_message,
+};
 use crate::auth::{hash_password_limited, random_hex, MIN_PASSWORD_CHARS};
 use crate::error::AppError;
 use crate::setup::{
@@ -259,8 +262,8 @@ where
     if req.method() != Method::POST {
         return super::not_found(None);
     }
-    // Only the library step sends a field for every title in the library.
-    let limit = if path == "/ui/setup/library" {
+    // Only the library step and the finished titles screen send a field for every title they show.
+    let limit = if path == "/ui/setup/library" || path == "/ui/setup/finished" {
         MAX_SETUP_FORM_BYTES
     } else {
         MAX_FORM_BYTES
@@ -301,6 +304,7 @@ where
         }
         "/ui/setup/trakt" => post_trakt(ui, s, &form).await,
         "/ui/setup/library" => post_library(ui, s, &form, now).await,
+        "/ui/setup/finished" => post_finished(ui, s, &form, now).await,
         "/ui/setup/confirm" => post_confirm(ui, s, &form, now).await,
         "/ui/setup/back" => {
             let back = s.previous(s.step());
@@ -324,7 +328,14 @@ async fn show(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
         SetupStep::Users => users_page(ui, s, "", None).await,
         SetupStep::Trakt => trakt_page(s),
         SetupStep::Library => library_page(ui, s, now).await,
-        SetupStep::Confirm => confirm_page(ui, s, now, None).await,
+        SetupStep::Confirm => {
+            if !s.draft.finished_submitted {
+                if let Some(screen) = finished_page(ui, s, now).await {
+                    return screen;
+                }
+            }
+            confirm_page(ui, s, now, None).await
+        }
     }
 }
 
@@ -464,16 +475,16 @@ fn form_key(media_type: &MediaType, tmdb_id: u64) -> String {
 
 /// `POST /ui/setup/library`: the admin's choice for each title the table showed. A row that comes
 /// to its suggestion is dropped from the draft, so it keeps following the suggestion. The bulk
-/// buttons change the rows the table showed: "mine" puts each one with no list on the admin's
-/// list, and "leave_finished" takes every title everyone has finished off all lists, unless it is
-/// marked "Keep forever".
+/// button "mine" puts each row the table showed with no list on the admin's list. "next" goes on
+/// to the "Finished titles" screen, which shows before the confirmation when it has anything to
+/// offer.
 async fn post_library(ui: &UiService, mut s: Setup, form: &Form, now: u64) -> Response<Body> {
     if !s.reached(SetupStep::Library) {
         return redirect(SETUP);
     }
     let watch = match watch_reading(ui, &s, now).await {
         Ok(watch) => watch,
-        Err(_) => return unreadable(&s, SetupStep::Library),
+        Err(_) => return unreadable(&s, Screen::Library),
     };
     let rows = match setup::library_rows(&ui.app.store, &s.draft, &watch).await {
         Ok(rows) => rows,
@@ -521,14 +532,8 @@ async fn post_library(ui: &UiService, mut s: Setup, form: &Form, now: u64) -> Re
                 .collect(),
             keep_forever: kept.contains(key),
         };
-        match action {
-            "mine" if choice.lists.is_empty() => choice.lists = vec![admin_id.clone()],
-            "leave_finished"
-                if row.suggestion.known == Known::AllFinished && !choice.keep_forever =>
-            {
-                choice.lists.clear()
-            }
-            _ => {}
+        if action == "mine" && choice.lists.is_empty() {
+            choice.lists = vec![admin_id.clone()];
         }
         let suggested = RowChoice {
             lists: row.suggestion.lists.clone(),
@@ -546,25 +551,68 @@ async fn post_library(ui: &UiService, mut s: Setup, form: &Form, now: u64) -> Re
     } else {
         SetupStep::Library
     };
+    // The rows may have changed, so the finished titles screen is due again.
+    s.draft.finished_submitted = false;
+    save(ui, &s.draft).await
+}
+
+/// `POST /ui/setup/finished`: the "Finished titles" screen. Each ticked title the screen offers
+/// now goes on no list, as its row in the draft, and setup goes on to the confirmation. A ticked
+/// title the screen does not offer now is dropped, and with nothing ticked the rows stay as they
+/// were.
+async fn post_finished(ui: &UiService, mut s: Setup, form: &Form, now: u64) -> Response<Body> {
+    if !s.reached(SetupStep::Confirm) {
+        return redirect(SETUP);
+    }
+    let watch = match watch_reading(ui, &s, now).await {
+        Ok(watch) => watch,
+        Err(_) => return unreadable(&s, Screen::Finished),
+    };
+    let offered = match setup::finished_rows(&ui.app.store, &s.draft, &watch).await {
+        Ok(rows) => rows,
+        Err(e) => return library_unreadable(&e),
+    };
+    let ticked = finished::ticked(form);
+    for row in offered {
+        if ticked.contains(&(row.media_type.clone(), row.tmdb_id)) {
+            let no_list = RowChoice {
+                lists: Vec::new(),
+                keep_forever: false,
+            };
+            s.draft
+                .rows
+                .insert(title_key(&row.media_type, row.tmdb_id), no_list);
+        }
+    }
+    s.draft.finished_submitted = true;
     save(ui, &s.draft).await
 }
 
 /// `POST /ui/setup/confirm`: finish setup from the library as it is now. A failed watch reading
-/// writes nothing. After a confirmation that wrote, the jobs are nudged, the held reading is
-/// dropped, and the admin is sent to the library, which asks them to sign in.
+/// writes nothing. Until the "Finished titles" screen is sent, a confirmation while it has anything
+/// to offer goes back to it and writes nothing. After a confirmation that wrote, the jobs are
+/// nudged, the held reading is dropped, and the admin is sent to the library, which asks them to
+/// sign in.
 async fn post_confirm(ui: &UiService, s: Setup, form: &Form, now: u64) -> Response<Body> {
     if !s.reached(SetupStep::Confirm) {
         return redirect(SETUP);
+    }
+    let watch = match watch_reading(ui, &s, now).await {
+        Ok(watch) => watch,
+        Err(_) => return unreadable(&s, Screen::Confirm),
+    };
+    if !s.draft.finished_submitted {
+        match setup::finished_rows(&ui.app.store, &s.draft, &watch).await {
+            Ok(rows) if !rows.is_empty() => return redirect(SETUP),
+            Ok(_) => {}
+            Err(e) => return library_unreadable(&e),
+        }
     }
     // The draft changed after the summary was drawn, from another tab perhaps: show the summary
     // of what would be written now instead of writing it.
     if form.get("revision").unwrap_or_default() != s.draft.revision {
         return confirm_page(ui, &s, now, Some(CHANGED)).await;
     }
-    let watch = match watch_reading(ui, &s, now).await {
-        Ok(watch) => watch,
-        Err(_) => return unreadable(&s, SetupStep::Confirm),
-    };
     match setup::confirm(&ui.app.store, &s.draft, &watch, now).await {
         Ok(wrote) => {
             if wrote {
@@ -589,20 +637,35 @@ async fn post_confirm(ui: &UiService, s: Setup, form: &Form, now: u64) -> Respon
 
 // ── pages ────────────────────────────────────────────────────────────────────
 
-const STEPS: [(SetupStep, &str); 5] = [
-    (SetupStep::Admin, "Admin"),
-    (SetupStep::Users, "Users"),
-    (SetupStep::Trakt, "Trakt lists"),
-    (SetupStep::Library, "Existing library"),
-    (SetupStep::Confirm, "Confirm"),
+/// What a setup page shows, for the list of steps at its top: a step of the draft, or the
+/// "Finished titles" screen. That screen is no `SetupStep`: the draft is at `Confirm` while it is
+/// shown, and `SetupDraft::finished_submitted` says whether it was sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Screen {
+    Admin,
+    Users,
+    Trakt,
+    Library,
+    Finished,
+    Confirm,
+}
+
+const STEPS: [(Screen, &str); 6] = [
+    (Screen::Admin, "Admin"),
+    (Screen::Users, "Users"),
+    (Screen::Trakt, "Trakt lists"),
+    (Screen::Library, "Existing library"),
+    (Screen::Finished, "Finished titles"),
+    (Screen::Confirm, "Confirm"),
 ];
 
 /// The list of steps, the current one marked. The Trakt step is shown only when Trakt names are
-/// stored.
-fn steps(current: SetupStep, has_trakt: bool) -> Markup {
-    let shown: Vec<&(SetupStep, &str)> = STEPS
+/// stored. The "Finished titles" screen is always listed, also when it is skipped because it has
+/// nothing to offer.
+fn steps(current: Screen, has_trakt: bool) -> Markup {
+    let shown: Vec<&(Screen, &str)> = STEPS
         .iter()
-        .filter(|(step, _)| *step != SetupStep::Trakt || has_trakt)
+        .filter(|(step, _)| *step != Screen::Trakt || has_trakt)
         .collect();
     html! {
         ol.steps {
@@ -620,7 +683,7 @@ fn steps(current: SetupStep, has_trakt: bool) -> Markup {
 }
 
 /// A whole setup page for `step`.
-fn setup_page(status: StatusCode, s: &Setup, step: SetupStep, body: Markup) -> Response<Body> {
+fn setup_page(status: StatusCode, s: &Setup, step: Screen, body: Markup) -> Response<Body> {
     page(
         status,
         layout(
@@ -677,7 +740,7 @@ async fn admin_page(
     setup_page(
         status,
         s,
-        SetupStep::Admin,
+        Screen::Admin,
         html! {
             h2 { "The admin" }
             p {
@@ -721,7 +784,7 @@ async fn users_page(
     setup_page(
         status,
         s,
-        SetupStep::Users,
+        Screen::Users,
         html! {
             h2 { "Users" }
             p {
@@ -810,7 +873,7 @@ fn trakt_page(s: &Setup) -> Response<Body> {
     setup_page(
         StatusCode::OK,
         s,
-        SetupStep::Trakt,
+        Screen::Trakt,
         html! {
             h2 { "Bring over the Trakt lists" }
             p {
@@ -960,14 +1023,21 @@ fn library_unreadable(e: &AppError) -> Response<Body> {
     )
 }
 
-/// A page saying the watch state could not be read, for the library and confirm steps.
-fn unreadable(s: &Setup, step: SetupStep) -> Response<Body> {
+/// A page saying the watch state could not be read, for the library step, the finished titles
+/// screen and the confirmation.
+fn unreadable(s: &Setup, step: Screen) -> Response<Body> {
     setup_page(
         StatusCode::SERVICE_UNAVAILABLE,
         s,
         step,
         html! {
-            h2 { @if step == SetupStep::Confirm { "Confirm" } @else { "Existing library" } }
+            h2 {
+                @match step {
+                    Screen::Confirm => "Confirm",
+                    Screen::Finished => "Finished titles",
+                    _ => "Existing library",
+                }
+            }
             p.problem role="alert" {
                 "Jellyfin could not be read, so what each person has watched is not known. "
                 "Nothing has been changed."
@@ -983,7 +1053,7 @@ fn unreadable(s: &Setup, step: SetupStep) -> Response<Body> {
 async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
     let watch = match watch_reading(ui, s, now).await {
         Ok(watch) => watch,
-        Err(_) => return unreadable(s, SetupStep::Library),
+        Err(_) => return unreadable(s, Screen::Library),
     };
     let rows = match setup::library_rows(&ui.app.store, &s.draft, &watch).await {
         Ok(rows) => rows,
@@ -999,7 +1069,7 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
     setup_page(
         StatusCode::OK,
         s,
-        SetupStep::Library,
+        Screen::Library,
         html! {
             h2 { (heading) }
             p {
@@ -1010,9 +1080,6 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
                 div.actions {
                     button.secondary type="submit" name="action" value="mine" {
                         "Put everything with no list on mine"
-                    }
-                    button.secondary type="submit" name="action" value="leave_finished" {
-                        "Let the finished titles leave"
                     }
                 }
                 div.scroll {
@@ -1064,11 +1131,61 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
                     (on_a_list_text(rows.len() - leaving)) " "
                     (leaving_text(leaving, now.saturating_add(delay)))
                 }
-                button type="submit" name="action" value="next" { "Next: confirm" }
+                button type="submit" name="action" value="next" { "Next" }
             }
             div.actions { (back_button()) }
         },
     )
+}
+
+/// The "Finished titles" screen, between the library step and the confirmation: the table the
+/// admin's finished titles page shows (`pages::finished`), drawn from the draft, every row ticked.
+/// `None` when it has nothing to offer, and the confirmation is shown instead.
+async fn finished_page(ui: &UiService, s: &Setup, now: u64) -> Option<Response<Body>> {
+    let watch = match watch_reading(ui, s, now).await {
+        Ok(watch) => watch,
+        Err(_) => return Some(unreadable(s, Screen::Finished)),
+    };
+    let offered = match setup::finished_rows(&ui.app.store, &s.draft, &watch).await {
+        Ok(rows) => rows,
+        Err(e) => return Some(library_unreadable(&e)),
+    };
+    if offered.is_empty() {
+        return None;
+    }
+    let rows: Vec<finished::Row> = offered
+        .into_iter()
+        .map(|r| finished::Row {
+            title: (r.media_type, r.tmdb_id),
+            name: r.title,
+            year: r.year,
+            listers: r
+                .listers
+                .iter()
+                .filter_map(|id| s.draft.user(id).map(|u| u.name.clone()))
+                .collect(),
+        })
+        .collect();
+    let delay = ui.app.config.watchlist.removal_delay_secs;
+    Some(setup_page(
+        StatusCode::OK,
+        s,
+        Screen::Finished,
+        html! {
+            h2 { "Finished titles" }
+            p { (finished::INTRO) }
+            form method="post" action="/ui/setup/finished" {
+                // Title pages are not open until setup is finished, so the titles are not linked.
+                (finished::table(&rows, false))
+                p.hint {
+                    "Each title ticked goes on no list, and " (leaves_after(delay)) ". Until then "
+                    "anyone can put it back from its page."
+                }
+                button type="submit" { "Next: confirm" }
+            }
+            div.actions { (back_button()) }
+        },
+    ))
 }
 
 /// Why a confirmation sent from a summary of an older draft was refused.
@@ -1085,7 +1202,7 @@ async fn confirm_page(
 ) -> Response<Body> {
     let watch = match watch_reading(ui, s, now).await {
         Ok(watch) => watch,
-        Err(_) => return unreadable(s, SetupStep::Confirm),
+        Err(_) => return unreadable(s, Screen::Confirm),
     };
     let delay = ui.app.config.watchlist.removal_delay_secs;
     let summary = match setup::summarise(&ui.app.store, &s.draft, &watch, now, delay).await {
@@ -1100,7 +1217,7 @@ async fn confirm_page(
     setup_page(
         status,
         s,
-        SetupStep::Confirm,
+        Screen::Confirm,
         html! {
             h2 { "Confirm" }
             (problem_line(problem))
@@ -1358,7 +1475,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_library_form_may_be_larger_than_an_ordinary_form() {
+    async fn only_the_library_and_finished_forms_may_be_larger_than_an_ordinary_form() {
         let f = before_setup(None).await;
         own(&f.store, MediaType::Movie, 1).await;
         let mut d = draft(vec![admin()]);
@@ -1377,6 +1494,12 @@ mod tests {
             .await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         assert_eq!(stored_draft(&f.store).await.step, SetupStep::Confirm);
+        // The finished screen sends a field for every title it offers.
+        let resp =
+            f.ui.handle(post("/ui/setup/finished", &format!("pad={padding}")))
+                .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert!(stored_draft(&f.store).await.finished_submitted);
     }
 
     #[tokio::test]
@@ -1442,62 +1565,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_bulk_buttons_put_unlisted_titles_on_the_admins_list_and_let_finished_ones_leave() {
-        let jellyfin = fake_jellyfin(false).await;
-        let f = before_setup(Some(&jellyfin.base)).await;
-        // Movie 1: the admin (linked to jf-sam) has played it, so everyone who started it has
-        // finished. Movies 2 and 3: nobody has started them.
+    async fn the_bulk_button_puts_the_titles_with_no_list_on_the_admins_list() {
+        let f = before_setup(None).await;
         for id in [1, 2, 3] {
             own(&f.store, MediaType::Movie, id).await;
         }
-        let mut sam = admin();
-        sam.jellyfin = Some(("jf-sam".into(), "sam".into()));
-        let mut d = draft(vec![sam]);
+        let mut d = draft(vec![admin()]);
         d.step = SetupStep::Library;
         put_draft(&f.store, &d).await;
-        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
-        assert!(
-            body.contains("Everyone who started it has finished"),
-            "{body}"
-        );
-        assert!(body.contains("Nobody has started it"), "{body}");
         let row = |key: &str| title_key(&MediaType::Movie, key.parse().unwrap());
-        // A finished title marked "Keep forever" does not leave.
-        let table = format!("row=m.1&on=m.1.{ADMIN}&keep=m.1&row=m.2&on=m.2.{ADMIN}&row=m.3");
+        // Movies 1 and 3 are sent with no list; movie 2 stays on the admin's.
         f.ui.handle(post(
             "/ui/setup/library",
-            &format!("{table}&action=leave_finished"),
-        ))
-        .await;
-        let d = stored_draft(&f.store).await;
-        assert_eq!(
-            d.step,
-            SetupStep::Library,
-            "a bulk button stays on the table"
-        );
-        assert_eq!(d.rows.get(&row("1")), Some(&lists(&[ADMIN], true)));
-        assert_eq!(
-            d.rows.get(&row("2")),
-            None,
-            "an unfinished title is left as it was"
-        );
-        assert_eq!(
-            d.rows.get(&row("3")),
-            Some(&no_list()),
-            "the admin's own untick is kept"
-        );
-        // Without the mark it leaves.
-        let table = format!("row=m.1&on=m.1.{ADMIN}&row=m.2&on=m.2.{ADMIN}&row=m.3");
-        f.ui.handle(post(
-            "/ui/setup/library",
-            &format!("{table}&action=leave_finished"),
+            &format!("row=m.1&row=m.2&on=m.2.{ADMIN}&row=m.3&action=next"),
         ))
         .await;
         let d = stored_draft(&f.store).await;
         assert_eq!(d.rows.get(&row("1")), Some(&no_list()));
         assert_eq!(d.rows.get(&row("3")), Some(&no_list()));
         // "Put everything with no list on mine" brings both back to the admin's list, which is
-        // their suggestion, so their rows go.
+        // their suggestion, so their rows go, and the table stays on screen.
         f.ui.handle(post(
             "/ui/setup/library",
             &format!("row=m.1&row=m.2&on=m.2.{ADMIN}&row=m.3&action=mine"),
@@ -1505,8 +1592,212 @@ mod tests {
         .await;
         let d = stored_draft(&f.store).await;
         assert!(d.rows.is_empty(), "{:?}", d.rows);
+        assert_eq!(
+            d.step,
+            SetupStep::Library,
+            "a bulk button stays on the table"
+        );
         let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
         assert!(!body.contains("No list: leaves"), "{body}");
+    }
+
+    /// A UI before setup at the library step, with the admin Sam linked to `jf-sam` on the fake
+    /// Jellyfin, who has played movie 1, and movies 1 and 2 in the library. By the suggestions both
+    /// go on Sam's list, and the rule offers movie 1, which Sam has finished.
+    async fn sam_finished_movie_1() -> (crate::test_loopback::Loopback, BeforeSetup) {
+        let jellyfin = fake_jellyfin(false).await;
+        let f = before_setup(Some(&jellyfin.base)).await;
+        own(&f.store, MediaType::Movie, 1).await;
+        own(&f.store, MediaType::Movie, 2).await;
+        let mut sam = admin();
+        sam.jellyfin = Some(("jf-sam".into(), "sam".into()));
+        let mut d = draft(vec![sam]);
+        d.step = SetupStep::Library;
+        put_draft(&f.store, &d).await;
+        (jellyfin, f)
+    }
+
+    /// The library table as drawn: both movies on the admin's list.
+    fn table_as_drawn() -> String {
+        format!("row=m.1&on=m.1.{ADMIN}&row=m.2&on=m.2.{ADMIN}")
+    }
+
+    #[tokio::test]
+    async fn after_the_library_step_the_finished_screen_offers_what_the_rule_passes_and_ticked_rows_go_on_no_list(
+    ) {
+        let (_jellyfin, f) = sam_finished_movie_1().await;
+        f.ui.handle(post(
+            "/ui/setup/library",
+            &format!("{}&action=next", table_as_drawn()),
+        ))
+        .await;
+        let resp = f.ui.handle(get("/ui/setup")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_text(resp).await;
+        for part in [
+            "<h2>Finished titles</h2>",
+            crate::ui::pages::finished::INTRO,
+            r#"<form method="post" action="/ui/setup/finished">"#,
+            r#"<input type="checkbox" name="title" value="m.1" checked"#,
+            "Owned 1 (2001)",
+            "<td>Movie</td>",
+            "<td>Sam</td>",
+            r#"aria-current="step">4 Finished titles</li>"#,
+            "<li>5 Confirm</li>",
+            "Each title ticked goes on no list, and it leaves 7 days after setup. Until then \
+             anyone can put it back from its page.",
+            r#"action="/ui/setup/back""#,
+        ] {
+            assert!(body.contains(part), "{part} in {body}");
+        }
+        assert!(
+            !body.contains("value=\"m.2\""),
+            "Sam has not started movie 2: {body}"
+        );
+        assert!(
+            !body.contains("/ui/title/"),
+            "no page to link to before setup: {body}"
+        );
+        assert!(
+            !body.contains("name=\"revision\""),
+            "not the confirmation: {body}"
+        );
+
+        let resp = f.ui.handle(post("/ui/setup/finished", "title=m.1")).await;
+        assert_eq!(location(&resp), "/ui/setup");
+        let d = stored_draft(&f.store).await;
+        assert_eq!(
+            d.rows.into_iter().collect::<Vec<_>>(),
+            vec![(title_key(&MediaType::Movie, 1), no_list())]
+        );
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(
+            body.contains("name=\"revision\""),
+            "the confirmation: {body}"
+        );
+        assert!(
+            body.contains("<li class=\"done\">4 Finished titles ✓</li>"),
+            "{body}"
+        );
+        assert!(
+            body.contains("1 title goes on no list and leaves the library on"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unticking_everything_on_the_finished_screen_leaves_the_rows_as_they_were() {
+        let (_jellyfin, f) = sam_finished_movie_1().await;
+        f.ui.handle(post(
+            "/ui/setup/library",
+            &format!("{}&keep=m.2&action=next", table_as_drawn()),
+        ))
+        .await;
+        let before = stored_draft(&f.store).await.rows;
+        assert_eq!(before.len(), 1, "movie 2 is kept forever: {before:?}");
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains("value=\"m.1\" checked"), "{body}");
+
+        let resp = f.ui.handle(post("/ui/setup/finished", "")).await;
+        assert_eq!(location(&resp), "/ui/setup");
+        let d = stored_draft(&f.store).await;
+        assert_eq!(d.rows, before);
+        assert_eq!(d.step, SetupStep::Confirm);
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains("Nothing leaves the library."), "{body}");
+        assert!(body.contains("name=\"revision\""), "{body}");
+    }
+
+    #[tokio::test]
+    async fn with_nothing_to_offer_the_library_step_leads_straight_to_the_confirmation() {
+        // Sam has finished movie 1, but the row for it is marked "Keep forever".
+        let (_jellyfin, f) = sam_finished_movie_1().await;
+        f.ui.handle(post(
+            "/ui/setup/library",
+            &format!("{}&keep=m.1&action=next", table_as_drawn()),
+        ))
+        .await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(
+            body.contains("name=\"revision\""),
+            "the confirmation: {body}"
+        );
+        assert!(!body.contains("<h2>Finished titles</h2>"), "{body}");
+        assert!(body.contains("Nothing leaves the library."), "{body}");
+        // With nobody linked, nothing is finished either.
+        let f = before_setup(None).await;
+        own(&f.store, MediaType::Movie, 1).await;
+        let mut d = draft(vec![admin()]);
+        d.step = SetupStep::Library;
+        put_draft(&f.store, &d).await;
+        f.ui.handle(post(
+            "/ui/setup/library",
+            &format!("row=m.1&on=m.1.{ADMIN}&action=next"),
+        ))
+        .await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(
+            body.contains("name=\"revision\""),
+            "the confirmation: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_confirmation_is_not_reachable_before_the_finished_screen_is_submitted() {
+        let (_jellyfin, f) = sam_finished_movie_1().await;
+        f.ui.handle(post(
+            "/ui/setup/library",
+            &format!("{}&action=next", table_as_drawn()),
+        ))
+        .await;
+        let revision = stored_draft(&f.store).await.revision;
+        let resp =
+            f.ui.handle(post("/ui/setup/confirm", &format!("revision={revision}")))
+                .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), "/ui/setup");
+        assert_eq!(f.store.setup_finished_at().await, None);
+        assert!(f.store.all_users().await.is_empty());
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains("<h2>Finished titles</h2>"), "{body}");
+
+        f.ui.handle(post("/ui/setup/finished", "")).await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        let resp =
+            f.ui.handle(post(
+                "/ui/setup/confirm",
+                &format!("revision={}", revision_on(&body)),
+            ))
+            .await;
+        assert_eq!(location(&resp), "/ui/library");
+        assert!(f.store.setup_finished_at().await.is_some());
+        // Movie 1 stays on Sam's list, as the screen was sent with nothing ticked.
+        assert_eq!(f.store.all_list_entries().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_library_step_no_longer_has_the_old_button_and_its_old_action_changes_nothing() {
+        let (_jellyfin, f) = sam_finished_movie_1().await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(
+            body.contains("Everyone who started it has finished"),
+            "{body}"
+        );
+        assert!(!body.contains("Let the finished titles leave"), "{body}");
+        assert!(!body.contains("leave_finished"), "{body}");
+        assert!(
+            body.contains("Put everything with no list on mine"),
+            "{body}"
+        );
+        let before = stored_draft(&f.store).await;
+        f.ui.handle(post(
+            "/ui/setup/library",
+            &format!("{}&action=leave_finished", table_as_drawn()),
+        ))
+        .await;
+        let d = stored_draft(&f.store).await;
+        assert_eq!(d.rows, before.rows, "movie 1 stays on Sam's list");
+        assert_eq!(d.step, SetupStep::Library);
     }
 
     #[tokio::test]
@@ -1599,9 +1890,17 @@ mod tests {
             &format!("row=m.1&on=m.1.{ADMIN}&action=next"),
         ))
         .await;
+        // Sam has played movie 1, so the finished screen comes first; sent with nothing ticked.
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains("value=\"m.1\" checked"), "{body}");
+        f.ui.handle(post("/ui/setup/finished", "")).await;
         let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
         assert!(body.contains("1 title goes on a list."), "{body}");
-        assert_eq!(reads(), 1, "the confirm page uses the table's reading");
+        assert_eq!(
+            reads(),
+            1,
+            "the finished screen and the confirm page use the table's reading"
+        );
         // A change to the linked users is read again.
         let mut d = stored_draft(&f.store).await;
         d.users.push({
@@ -1709,22 +2008,11 @@ mod tests {
         let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
         assert!(body.contains("Sam is partway through"), "{body}");
         let table = format!("row=s.2&on=s.2.{ADMIN}");
-        f.ui.handle(post(
-            "/ui/setup/library",
-            &format!("{table}&action=leave_finished"),
-        ))
-        .await;
-        assert_eq!(
-            stored_draft(&f.store)
-                .await
-                .rows
-                .get(&title_key(&MediaType::Show, 2)),
-            None,
-            "the bulk button leaves a show it reads as partway alone"
-        );
         f.ui.handle(post("/ui/setup/library", &format!("{table}&action=next")))
             .await;
+        // The finished screen does not offer a show it reads as partway, so it is skipped.
         let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(!body.contains("<h2>Finished titles</h2>"), "{body}");
         let resp =
             f.ui.handle(post(
                 "/ui/setup/confirm",

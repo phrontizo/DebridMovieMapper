@@ -163,8 +163,8 @@ pub fn show_probably_finished_from(
 }
 
 /// Whether `watch` says its user has finished the title: a played movie, or a show
-/// [`show_probably_finished`] judges done from its title record. First-start setup's labels, its
-/// suggestions and "let the finished titles leave" use this estimate.
+/// [`show_probably_finished`] judges done from its title record. First-start setup's labels and its
+/// suggestions use this estimate.
 pub(crate) fn probably_finished(
     watch: Option<&TitleWatch>,
     media_type: &MediaType,
@@ -195,6 +195,55 @@ pub(crate) fn counts_as_finished(
     *media_type == MediaType::Show
         && unjudged
         && watch.is_some_and(|w| w.watched(None).iter().any(is_regular_episode))
+}
+
+/// Whether a user has started a title: their watch state of it holds any item, played or with a
+/// resume position. First-start setup sorts its users into started, partway and finished by it, and
+/// [`offered_as_finished`] uses the same notion.
+pub(crate) fn has_started(watch: Option<&TitleWatch>) -> bool {
+    watch.is_some_and(|w| !w.items.is_empty())
+}
+
+/// Whether the "Finished titles" screen offers `title` to take off the lists. It does when all of
+/// these hold:
+///
+/// 1. At least one of `entries` is for the title; entries for other titles are ignored.
+/// 2. None of the title's entries is kept forever.
+/// 3. Every one of them was made at setup (`Setup` or `Trakt`), and its user has finished the title
+///    by their whole watch history ([`crate::users::finished_by_history`], the judgement a Jellyfin
+///    link makes), whatever the entry's `added_at` and `counts_from`.
+/// 4. No user in `users` who does not list it is partway through it: [`has_started`] it and not
+///    finished it by the same judgement.
+///
+/// `watch` gives a user's watch state of the title, and `record` is the title's record, which judges
+/// a show. The list rules take an entry off when its user finishes the title, so an entry of any
+/// other origin that is still on a list is unfinished or a deliberate re-add of a finished title,
+/// and a title with one is never offered.
+pub(crate) fn offered_as_finished<'w>(
+    title: &(MediaType, u64),
+    entries: &[&ListEntry],
+    watch: impl Fn(&str) -> Option<&'w TitleWatch>,
+    record: Option<&TitleRecord>,
+    users: &[&str],
+) -> bool {
+    let (media_type, id) = title;
+    let finished = |user: &str| crate::users::finished_by_history(watch(user), media_type, record);
+    let listed: Vec<&ListEntry> = entries
+        .iter()
+        .copied()
+        .filter(|e| &e.media_type == media_type && e.tmdb_id == *id)
+        .collect();
+    let listers_finished = !listed.is_empty()
+        && listed.iter().all(|e| {
+            !e.keep_forever
+                && matches!(e.origin, EntryOrigin::Setup | EntryOrigin::Trakt)
+                && finished(&e.user_id)
+        });
+    listers_finished
+        && users
+            .iter()
+            .filter(|u| !listed.iter().any(|e| e.user_id == **u))
+            .all(|u| !has_started(watch(u)) || finished(u))
 }
 
 /// `counts_from` is `Some(now)` exactly when `already_finished`.
@@ -994,6 +1043,161 @@ mod tests {
                 false
             ))]
         );
+    }
+
+    // ── the "Finished titles" screen ─────────────────────────────────────
+
+    /// An entry for `user`, made with `origin` at 500, counting from then.
+    fn entry_made(user: &str, mt: MediaType, id: u64, origin: EntryOrigin) -> ListEntry {
+        ListEntry {
+            user_id: user.into(),
+            media_type: mt,
+            tmdb_id: id,
+            added_at: 500,
+            origin,
+            keep_forever: false,
+            counts_from: Some(500),
+        }
+    }
+
+    /// A film played to the end at 150.
+    fn played_film() -> TitleWatch {
+        let mut w = TitleWatch::default();
+        w.apply(item(0, 0, true, 0, Some(150)));
+        w
+    }
+
+    /// [`offered_as_finished`] for movie 1 with `entries`, each user's watch of it from `watch`, and
+    /// the users `users`.
+    fn film_offered(entries: &[ListEntry], watch: &[(&str, TitleWatch)], users: &[&str]) -> bool {
+        let entries: Vec<&ListEntry> = entries.iter().collect();
+        let of = |user: &str| watch.iter().find(|(u, _)| *u == user).map(|(_, w)| w);
+        offered_as_finished(&(MediaType::Movie, 1), &entries, of, None, users)
+    }
+
+    #[test]
+    fn a_title_on_no_list_is_not_offered() {
+        assert!(!film_offered(&[], &[("u1", played_film())], &["u1"]));
+        // An entry for another title does not list this one.
+        let other = entry_made("u1", MediaType::Show, 1, EntryOrigin::Setup);
+        assert!(!film_offered(&[other], &[("u1", played_film())], &["u1"]));
+    }
+
+    #[test]
+    fn a_title_one_lister_keeps_forever_is_not_offered_whatever_the_history() {
+        let mut kept = entry_made("u1", MediaType::Movie, 1, EntryOrigin::Setup);
+        kept.keep_forever = true;
+        let finished = entry_made("u2", MediaType::Movie, 1, EntryOrigin::Setup);
+        let watch = [("u1", played_film()), ("u2", played_film())];
+        assert!(!film_offered(&[kept.clone()], &watch, &["u1", "u2"]));
+        assert!(!film_offered(&[kept, finished], &watch, &["u1", "u2"]));
+    }
+
+    #[test]
+    fn a_title_is_offered_when_its_one_lister_made_at_setup_played_the_film_before_the_entry() {
+        // Played at 150, entry made at 500 and counting from then: the list rules count no play.
+        for origin in [EntryOrigin::Setup, EntryOrigin::Trakt] {
+            let e = entry_made("u1", MediaType::Movie, 1, origin);
+            assert!(!movie_entry_finished(&e, Some(&played_film())));
+            assert!(
+                film_offered(&[e], &[("u1", played_film())], &["u1"]),
+                "{origin:?}"
+            );
+        }
+        // Not played at all, it is not offered.
+        let e = entry_made("u1", MediaType::Movie, 1, EntryOrigin::Setup);
+        assert!(!film_offered(&[e], &[], &["u1"]));
+    }
+
+    #[test]
+    fn a_title_is_not_offered_when_one_of_two_listers_has_not_finished_it() {
+        let entries = [
+            entry_made("u1", MediaType::Movie, 1, EntryOrigin::Setup),
+            entry_made("u2", MediaType::Movie, 1, EntryOrigin::Trakt),
+        ];
+        let mut partway = TitleWatch::default();
+        partway.apply(item(0, 0, false, 600, Some(150)));
+        let users = ["u1", "u2"];
+        assert!(!film_offered(&entries, &[("u1", played_film())], &users));
+        assert!(!film_offered(
+            &entries,
+            &[("u1", played_film()), ("u2", partway)],
+            &users
+        ));
+        assert!(film_offered(
+            &entries,
+            &[("u1", played_film()), ("u2", played_film())],
+            &users
+        ));
+    }
+
+    #[test]
+    fn a_title_with_an_entry_added_in_the_ui_is_not_offered_though_its_user_finished_it() {
+        for origin in [
+            EntryOrigin::Ui,
+            EntryOrigin::StartedWatching,
+            EntryOrigin::DirectAdd,
+        ] {
+            let e = entry_made("u1", MediaType::Movie, 1, origin);
+            assert!(
+                !film_offered(&[e], &[("u1", played_film())], &["u1"]),
+                "{origin:?}"
+            );
+        }
+        // One such entry beside one made at setup is enough to keep the title off the screen.
+        let entries = [
+            entry_made("u1", MediaType::Movie, 1, EntryOrigin::Setup),
+            entry_made("u2", MediaType::Movie, 1, EntryOrigin::Ui),
+        ];
+        let watch = [("u1", played_film()), ("u2", played_film())];
+        assert!(!film_offered(&entries, &watch, &["u1", "u2"]));
+    }
+
+    #[test]
+    fn a_title_someone_who_does_not_list_it_is_partway_through_is_not_offered_until_they_finish() {
+        let entries = [entry_made("u1", MediaType::Movie, 1, EntryOrigin::Setup)];
+        let mut partway = TitleWatch::default();
+        partway.apply(item(0, 0, false, 600, Some(150)));
+        let users = ["u1", "u2"];
+        assert!(!film_offered(
+            &entries,
+            &[("u1", played_film()), ("u2", partway)],
+            &users
+        ));
+        assert!(film_offered(
+            &entries,
+            &[("u1", played_film()), ("u2", played_film())],
+            &users
+        ));
+        // A user who has not started it does not count, and nor does one who is no user.
+        assert!(film_offered(&entries, &[("u1", played_film())], &users));
+        let mut gone = TitleWatch::default();
+        gone.apply(item(0, 0, false, 600, Some(150)));
+        assert!(film_offered(
+            &entries,
+            &[("u1", played_film()), ("ghost", gone)],
+            &users
+        ));
+    }
+
+    #[test]
+    fn a_running_show_with_every_aired_episode_watched_is_not_offered_and_an_ended_one_is() {
+        let entries = [entry_made("u1", MediaType::Show, 7, EntryOrigin::Setup)];
+        let entries: Vec<&ListEntry> = entries.iter().collect();
+        let all = watch_of(&[(1, 1), (1, 2)]);
+        let offered = |record: &TitleRecord| {
+            offered_as_finished(
+                &(MediaType::Show, 7),
+                &entries,
+                |u| (u == "u1").then_some(&all),
+                Some(record),
+                &["u1"],
+            )
+        };
+        assert!(!offered(&title(Some(ShowStatus::Returning), Some(2))));
+        assert!(offered(&title(Some(ShowStatus::Ended), Some(2))));
+        // An ended show with an episode left to watch is not.
+        assert!(!offered(&title(Some(ShowStatus::Ended), Some(3))));
     }
 
     #[test]

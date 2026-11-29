@@ -292,7 +292,8 @@ The steps are:
 2. Other users: each needs a password, a Jellyfin account or both.
 3. Lists stored by a Trakt setup, when the database holds any (see [Upgrading from a Trakt setup](#upgrading-from-a-trakt-setup)).
 4. The library: every title already in it, with what is known about the title, a suggested list and a "Keep forever" tick.
-5. The confirmation: how many titles go on a list, how many leave and on what date, and how many movies and episodes the service will start fetching.
+5. Finished titles, shown only when there are any: the titles that every user you put them with has already finished, and nobody else is partway through, each ticked to go on no list.
+6. The confirmation: how many titles go on a list, how many leave and on what date, and how many movies and episodes the service will start fetching.
 
 Nothing is written until you confirm, and the confirmation writes everything in one step.
 A half-finished setup survives a restart.
@@ -302,8 +303,9 @@ It also deletes a copy that build added and never recorded, which a restart cut 
 A fresh install has neither, and a database from the build that used Trakt can hold both.
 While setup waits, the log warns at start-up and once a day that it is not finished.
 By default every title in the library goes on a list, and nothing leaves.
-A title leaves only when you set its row to no list, or press "Let the finished titles leave", which leaves a row marked "Keep forever" alone.
-"Put everything with no list on mine" does the opposite.
+A title leaves only when you set its row to no list, or leave it ticked on the finished titles screen, which never lists a row marked "Keep forever" or a show that is still running.
+Untick a title there to keep it on its lists.
+"Put everything with no list on mine" puts every row with no list back on yours.
 
 The service suggests a list for each title.
 Where a stored Trakt list has the title, that user's list is the suggestion.
@@ -342,7 +344,7 @@ Set `UI_ALLOWED_HOSTS` to its host name, have it forward the browser's `Host` he
 
 ### The library and your watchlist
 
-The navigation has Library, My watchlist, Search and, for an admin, Users.
+The navigation has Library, My watchlist, Search and, for an admin, Users and Finished titles.
 
 - Library lists every title the library holds and every listed title, with filters for movies, shows, "On my list" and "Leaving".
   Each card shows a poster, a status, the reason, the quality of the best copy and the initials of the users who list it.
@@ -355,6 +357,10 @@ The navigation has Library, My watchlist, Search and, for an admin, Users.
   Any signed-in user can open any title's page, and every signed-in user sees there who lists the title and how far each of them has got.
   An admin can add the title to, or take it off, another user's list from there.
 - Search finds movies and shows on TMDB and adds one to your list from the results.
+- Finished titles, for an admin, lists the titles that are on the lists only of users who have already finished them, with nobody else partway through.
+  Every list entry of such a title was made at setup, and an entry made at setup counts only plays made after setup, so the title would otherwise stay.
+  A title someone keeps forever, or a show that is still running, is never listed.
+  "Take these off the lists" takes the ticked ones off, and they leave the library after the removal delay unless someone puts one back from its page.
 - About, linked from the foot of every page, gives the version and the credits: TMDB's logo and notice, the other services the UI relies on, and where the licences of the built-in libraries are.
 
 A title shows one status: on a list, kept forever, leaving on a date, fetching, not found yet, collection or unmatched.
