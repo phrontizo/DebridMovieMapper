@@ -37,5 +37,5 @@ No show swap deletes a copy holding a video file with no episode code that its r
 
 ## `--acquire` CLI removed
 
-The temporary SP1 verification CLI was deleted in SP2; Trakt sync + the reconciler are the acquisition triggers now.
+The temporary SP1 verification CLI was deleted in SP2; a title on a user's watchlist is what triggers a fetch now, through the reconcile job and the episode monitor.
 A `scheduler.rs` source-guard test (`acquire_cli_is_removed`) fails if the flag is reintroduced into `main.rs`.

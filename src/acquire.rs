@@ -1734,8 +1734,9 @@ impl AcquisitionEngine {
         // already gone. Only `monitor_episodes` re-acquires the rest of the season (owned-episode
         // coverage via the `provides` union), and it runs only for a show a user's list wants and
         // only once first-start setup is finished: then the gap is bounded latency; for a show no
-        // list wants nothing brings those episodes back. A show record naming no episode (an account-mirror season pack) is left to
-        // it entirely: there is no single episode to restore (see `acquire`).
+        // list wants nothing brings those episodes back. A show record naming no episode (an
+        // account-mirror season pack) is left to it entirely: there is no single episode to
+        // restore (see `acquire`).
         if requests_no_episode(req) {
             debug!(
                 "observe: tmdb {} reaped {} names no episode; leaving re-acquisition to monitor_episodes",

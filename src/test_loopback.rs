@@ -186,7 +186,7 @@ pub(crate) async fn write_reply(sock: &mut TcpStream, reply: &Reply) {
     let _ = sock.flush().await;
 }
 
-/// A path-routing loopback HTTP/1.1 server for the TMDB, provider and Jellyfin client tests. Each
+/// A path-routing loopback HTTP/1.1 server for the tests that point a `TmdbClient` at it. Each
 /// route matches a request path plus its query parameters (order-insensitive) and may be hit any
 /// number of times; an unmatched request gets a `404` so a test that issues an unexpected request
 /// fails loudly. Every request target is logged in arrival order.

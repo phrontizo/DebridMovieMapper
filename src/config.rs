@@ -847,10 +847,10 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Apply the three household-policy flags from a name→value `lookup`. Factored out of `from_env` so
+    /// Apply the two household-policy flags from a name→value `lookup`. Factored out of `from_env` so
     /// the env-NAME → field wiring is unit-testable WITHOUT mutating the process environment (a
     /// name swap would silently enable destructive duplicate deletion when the operator meant
-    /// finished-show removal). Each flag delegates to the crate-wide boolean parser, so it accepts the
+    /// the resolution downgrade). Each flag delegates to the crate-wide boolean parser, so it accepts the
     /// same synonyms (`1`/`true`/`yes`/`on`) and defaults to false when unset/unrecognised (an
     /// unrecognised value is `warn!`ed).
     fn apply_household_flags(&mut self, lookup: impl Fn(&str) -> Option<String>) {
@@ -1765,7 +1765,7 @@ mod tests {
 
     #[test]
     fn parse_allowed_hosts_drops_entries_that_are_not_bare_hostnames() {
-        // A URL, a port, a path or a space can never equal a Host header's hostname, so such an
+        // A URL, a path or a space can never equal a Host header's hostname, so such an
         // entry is warned about and dropped rather than silently never matching.
         assert_eq!(
             parse_allowed_hosts(Some(

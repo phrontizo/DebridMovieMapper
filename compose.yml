@@ -11,7 +11,8 @@ services:
       # port; the container always listens on 8080 (rclone and the healthcheck expect it), so
       # do not set a PORT env var below — changing the in-container port breaks the mount.
       # The web UI is served on this SAME port, so it is reachable only from the host for now
-      # (e.g. via an SSH tunnel or a reverse proxy you add). SP4 splits the UI onto its own authenticated port so the proxy stays host-local.
+      # (e.g. via an SSH tunnel or a reverse proxy you add). SP4 splits the UI onto its own
+      # authenticated port so the proxy stays host-local.
       - "127.0.0.1:${PORT:-8080}:8080"
     # The settings reach the container ONLY through this list: compose substitutes each ${VAR:-}
     # from .env (next to this file) or the shell environment, and the app's own .env lookup finds

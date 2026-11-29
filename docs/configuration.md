@@ -27,7 +27,7 @@ The README's environment-variable table is the user-facing version.
   `canonical` serves `Show (Year) - S01E02.mkv`, built from the episode the service reads the file as (see `docs/modules/vfs.md`), so Kodi, Jellyfin and Plex read the same episode; Kodi's default rules otherwise read more episodes out of an episode title such as `Inside the Episode S2 E1`.
   `original` serves the torrents' own file names.
   A file the service can't number keeps its own name either way.
-  Switching renames the library's episode files: every media server sees them as new files, and Kodi, which keys watched state by path, loses its watched marks unless it syncs them.
+  Switching renames the library's episode files: every media server sees them as new files, and Kodi, which keys watched state by path, loses its watched marks unless it syncs them (for example through Kodi's Trakt add-on).
   Parsed by `config::parse_episode_file_names` (anything else falls back to `canonical` with a warning).
   Because the default is `canonical`, upgrading a deployment from a version without it renames its episode files once; set `EPISODE_FILE_NAMES=original` before upgrading to keep the old names.
   The database records the naming the VFS last served (`Store::served_episode_names`, a `meta` key; none recorded reads as original names), and a restart pre-populates the VFS in it (`tasks::prepopulate_vfs`), so the first scan after a change diffs every renamed folder and tells Jellyfin, then records the new naming.
@@ -71,6 +71,7 @@ The README's environment-variable table is the user-facing version.
 `TRAKT_CLIENT_ID`, `TRAKT_CLIENT_SECRET`, `TRAKT_SYNC_INTERVAL_SECS`, `TRAKT_EPISODE_CHECK_INTERVAL_SECS`, `TRAKT_CATCHUP_LOOKBACK`, `TRAKT_ENROL_ALLOWED_HOSTS` and `REMOVE_FINISHED_SHOWS` are no longer read.
 Each is ignored.
 Start-up logs one warning that names those of them set to a non-blank value, and carries on.
+Under the shipped `compose.yml` none of them is passed into the container, so the warning does not appear there.
 `WATCHLIST_SYNC_INTERVAL_SECS` and `EPISODE_CHECK_INTERVAL_SECS` set the cadence the Trakt intervals used to, and `UI_ALLOWED_HOSTS` the host names the old enrolment page accepted.
 
 ## Optional — Watchlists and web UI
@@ -82,7 +83,13 @@ Start-up logs one warning that names those of them set to a non-blank value, and
 - `FETCH_BUDGET_PER_RUN` (default `60`, minimum `1`) — the most searches, one per movie or episode, that one run of the reconcile job or of the episode monitor starts.
   Titles added in the UI go first, and the rest wait for a later run.
 - `JELLYFIN_SYNC_INTERVAL_SECS` (default `300`, minimum `60`) — how often the Jellyfin sync runs.
-- `UI_ALLOWED_HOSTS` (default: unset) — extra host names the web UI answers for, comma-separated, e.g. a reverse proxy's name.
+- `UI_ALLOWED_HOSTS` (default: unset) — extra host names accepted in the `Host` header of the web UI, comma-separated, on top of IP literals, `localhost`/`*.localhost`, single-label names and `.local`/`.lan`/`.internal`/`.home.arpa` names.
+  A port in an entry is ignored.
+  Any other `Host` gets `421 Misdirected Request` (a DNS-rebinding guard, checked before the same-origin guard, for every method; a request with no `Host` header is allowed).
+  A reverse proxy must also forward the browser's `Host` header unchanged, port included (nginx: `proxy_set_header Host $http_host;`).
+  The same-origin guard compares it with the browser's `Origin` and evens out only a default port, so a rewritten Host gets every POST refused with 403.
+  The guard's warn line logs the Origin, Host and Sec-Fetch-Site it compared.
+  Parsed by `config::parse_allowed_hosts` into `WatchlistConfig.ui_allowed_hosts`.
   Entries are lowercased and a port is dropped.
   Parsed by `WatchlistConfig::from_parts`, which strips the port and then calls `config::parse_allowed_hosts`.
 

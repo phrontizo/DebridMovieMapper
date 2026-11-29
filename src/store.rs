@@ -587,8 +587,8 @@ enum OpenFailure {
     /// The file is genuinely damaged/unreadable (bad magic, truncated, redb repair aborted) — safe
     /// to move aside and recreate. NOT lossless: the old file is kept as `<path>.corrupt`, but the
     /// recreated DB starts without the stored Trakt accounts, provenance, selections and blacklist
-    /// (only the `matches` cache and the `upgrade_checks` cursor regenerate). Forward migrations bring an older OUR-schema DB up to date
-    /// instead of discarding it.
+    /// (only the `matches` cache and the `upgrade_checks` cursor regenerate). Forward migrations
+    /// bring an older OUR-schema DB up to date instead of discarding it.
     Corrupt(String),
     /// A transient/operational failure: another instance holds the lock, the path is not writable,
     /// disk is full, etc. — OR an INTACT database that this binary cannot safely use but must not
@@ -887,8 +887,8 @@ impl Store {
     /// is written.
     /// v3→v4: additive (selection, upgrade_checks tables; OwnedRecord.provides/quality serde defaults).
     /// v4→v5: the `wanted` row key gained a media-type discriminator. Old `{user}|{tmdb_id}` rows are
-    /// unreachable by the new key, so clear the table — it repopulates from Trakt within one sync
-    /// interval (lossless). Only relevant when a pre-v5 DB already has a populated `wanted` table
+    /// unreachable by the new key, so clear the table (the Trakt sync of the time refilled it; nothing does now).
+    /// Only relevant when a pre-v5 DB already has a populated `wanted` table
     /// (introduced in v3); a fresh DB (from_version 0) has no rows to clear.
     /// v5→v6: the `upgrade_checks` cursor key likewise gained a media-type discriminator
     /// (`title_key`). Old bare-`tmdb_id` rows are unreachable by the new key, so clear the
@@ -1456,8 +1456,8 @@ impl Store {
     /// `provides` replaced by `provides` when given (a series), and its quality snapshot (if any)
     /// marked cached with `unverified` stamped on it. Returns the record's quality as written, or
     /// `None` when there is no record — so a record removed concurrently (dedup, a reconcile
-    /// removal, a reap) is never written back. A record that won't deserialise is an `Err` (left untouched),
-    /// so `observe` learns the change did not land instead of believing it did.
+    /// removal, a reap) is never written back. A record that won't deserialise is an `Err` (left
+    /// untouched), so `observe` learns the change did not land instead of believing it did.
     pub async fn mark_verified_if_present(
         &self,
         hash: String,
@@ -2804,14 +2804,18 @@ impl Store {
     /// decode is skipped with an error log that does not print it.
     pub async fn trakt_usernames(&self) -> Vec<(String, String)> {
         let db = self.db.clone();
-        let r = tokio::task::spawn_blocking(move || {
-            Self::scan_json::<TraktTokens>(&db, TRAKT_TOKENS_TABLE, "trakt_tokens")
+        let r = tokio::task::spawn_blocking(move || Self::usernames_in(&db)).await;
+        Self::join_or_default("trakt_usernames", r)
+    }
+
+    /// The blocking part of [`Self::trakt_usernames`], split out so a test can run it on its own
+    /// thread and capture what it logs.
+    fn usernames_in(db: &Database) -> Vec<(String, String)> {
+        let mut names: Vec<(String, String)> =
+            Self::scan_json::<TraktTokens>(db, TRAKT_TOKENS_TABLE, "trakt_tokens")
                 .into_iter()
                 .map(|(slug, tokens)| (slug, tokens.username))
-                .collect::<Vec<_>>()
-        })
-        .await;
-        let mut names = Self::join_or_default("trakt_usernames", r);
+                .collect();
         names.sort();
         names
     }
@@ -2867,11 +2871,11 @@ impl Store {
     }
 
     /// Returns all wanted-set records across all users. Each record is self-keyed (embeds
-    /// `user` and `tmdb_id`), so the reconciler can work with a flat list without re-parsing keys.
+    /// `user` and `tmdb_id`), so setup's import can work with a flat list without re-parsing keys.
     pub async fn all_wanted(&self) -> Vec<WantedRecord> {
         let db = self.db.clone();
-        // Authoritative table: a swallowed row would silently drop a user's desired title from the
-        // reconcile set.
+        // Authoritative table: a swallowed row would silently drop a title from setup's import of
+        // the stored lists.
         let r = tokio::task::spawn_blocking(move || {
             Self::scan_json::<WantedRecord>(&db, WANTED_TABLE, "wanted")
                 .into_iter()
@@ -4675,7 +4679,8 @@ mod tests {
     #[test]
     fn wanted_record_legacy_row_without_imdb_field_reads_back_as_none() {
         // Backward-compat: rows persisted before the additive `imdb_id` field must still
-        // deserialize (as None) so an existing DB isn't broken. Simulate a legacy row by dropping the key from the JSON.
+        // deserialize (as None) so an existing DB isn't broken. Simulate a legacy row by dropping the
+        // key from the JSON.
         let rec = movie_wanted("alice", 27205);
         let mut val = serde_json::to_value(&rec).unwrap();
         val.as_object_mut().unwrap().remove("imdb_id");
@@ -4939,7 +4944,7 @@ mod tests {
             let txn = db.begin_write().unwrap();
             {
                 // A legacy wanted row keyed by the OLD `{user}|{tmdb_id}` format (no media-type
-                // discriminator). Migration to v5 must clear it (the table was regenerated by the Trakt sync then).
+                // discriminator). Migration to v5 must clear it (the Trakt sync of the time refilled the table).
                 let wdef: TableDefinition<&str, &[u8]> = TableDefinition::new("wanted");
                 let mut wt = txn.open_table(wdef).unwrap();
                 let legacy = movie_wanted("alice", 27205);
@@ -6559,9 +6564,24 @@ mod tests {
             txn.commit().unwrap();
         }
         let store = Store::open(&tmp.path).unwrap();
+        // The scan runs on a blocking thread, which a capture can't follow, so run it directly.
+        let mut names = Vec::new();
+        let logs = crate::test_log::capture(tracing::Level::ERROR, || {
+            names = Store::usernames_in(&store.db);
+        });
+        assert_eq!(names, vec![("sam-trakt".to_string(), "Sam".to_string())]);
         assert_eq!(
             store.trakt_usernames().await,
-            vec![("sam-trakt".to_string(), "Sam".to_string())]
+            names,
+            "the public reader returns the same list"
+        );
+        assert!(
+            logs.contains("broken"),
+            "the undecodable row is logged by its key: {logs:?}"
+        );
+        assert!(
+            !logs.contains("secret-access") && !logs.contains("not json"),
+            "the log must not carry a token or the row's text: {logs:?}"
         );
         assert_eq!(store.all_wanted().await.len(), 2);
         store.drop_trakt_data().await.unwrap();
@@ -6873,7 +6893,8 @@ mod tests {
     }
 
     /// `mark_verified_if_present` settles a record in one transaction and never writes back one
-    /// removed meanwhile (dedup, a reconcile removal and a reap all remove records concurrently with `observe`).
+    /// removed meanwhile (dedup, a reconcile removal and a reap all remove records concurrently with
+    /// `observe`).
     #[tokio::test]
     async fn mark_verified_if_present_never_resurrects_a_removed_record() {
         let store = Store::in_memory();

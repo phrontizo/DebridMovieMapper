@@ -5,4 +5,4 @@
 `serve_fn(respond)` answers each request with a reply built from its text.
 Both count connections and record each request, head and body (`Loopback::heads` returns the heads only).
 `read_request` and `write_reply` are shared too.
-`routes::spawn(routes)` is a path-routing server for the TMDB and provider client tests: each route matches a request path and its query parameters in any order, an unmatched request gets a 404, and `Server::requests` and `Server::hits` report what arrived.
+`routes::spawn(routes)` is a path-routing server for the tests that point a `TmdbClient` at it (`identification`, `tasks`, `titles` and `tmdb_client`): each route matches a request path and its query parameters in any order, an unmatched request gets a 404, and `Server::requests` and `Server::hits` report what arrived.
