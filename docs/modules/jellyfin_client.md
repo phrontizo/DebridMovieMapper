@@ -48,6 +48,7 @@ An unknown user id gets a 404 from Jellyfin, which is an error.
 `authenticate(username, password)` posts `{"Username","Pw"}` to `/Users/AuthenticateByName`.
 Jellyfin opens a session for the user it signs in and needs a client identity for that, so the request sends `Authorization: MediaBrowser Client="DebridMovieMapper", Device="DebridMovieMapper", DeviceId="debridmoviemapper", Version="<crate version>"` and no API key.
 A 2xx gives `Ok(Some(User.Id))`, and a 401, or a 403 for a disabled or locked account, gives `Ok(None)`.
+`auth::sign_in` compares that id with the user's linked one through `same_id`, the comparison item ids use, without regard to case or dashes.
 Any other status, or no answer at all, is an error.
 The access token in a successful answer is never parsed.
 The sign-in is tested only against the loopback server, so its 401 and 403 handling is unverified against a real Jellyfin.

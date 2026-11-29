@@ -7,7 +7,9 @@ The message never repeats the line, which may hold a token.
 A missing `.env` is fine.
 The accept loop is `serve(listener, max_connections, max_rejecters, handler, shutdown)`.
 It holds the connection semaphore, the 503 rejecter (capped by `MAX_REJECTERS`) and the keepalive setup.
-`route` sends `/trakt*` to the enrolment service (a 404 when Trakt is off) and everything else to WebDAV.
+`main` builds one `ui::UiService` over the `AppState`, and `route` sends `/ui` and anything under `/ui/` (`ui::is_ui_path`, so not `/uix`) to it, `/trakt*` to the enrolment service (a 404 when Trakt is off) and everything else to WebDAV.
+`route` takes the UI as an `Option`, and production always passes one.
+Without one, `route` answers a UI path 404 itself, which is how `route_sends_ui_paths_to_the_ui_and_the_rest_to_webdav` shows that `/ui` and `/ui/signin` never reach WebDAV while `/`, `/Movies/x.mkv` and `/uix` do.
 Loopback unit tests cover both, including the healthcheck contract: with the pool full the server answers 503 and reads healthy, and a dropped connection reads unhealthy.
 Connections are bounded by a `MAX_CONNECTIONS` (256) semaphore, and `http1::Builder` sets a `header_read_timeout` (60s) so an idle/dead keep-alive connection can't pin its permit indefinitely (a dead peer would otherwise leak permits until the pool exhausts and the service silently rejects all new connections).
 The `header_read_timeout` only bounds the HEADER phase, so a peer that dies uncleanly while its connection is **idle** (between range requests, or on a half-open keep-alive slot; no FIN/RST) is reclaimed by **TCP keepalive** (`set_tcp_keepalive`: 60s idle + 3×10s probes ≈ 90s) applied to every accepted socket — otherwise it would pin its permit until the OS retransmission timeout (minutes).

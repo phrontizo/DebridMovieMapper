@@ -460,9 +460,9 @@ fn unix_secs(date: &str) -> Option<u64> {
     u64::try_from(time.timestamp()).ok()
 }
 
-/// Whether two item ids name the same item. Jellyfin writes an id as 32 hex digits, and a GUID
-/// from elsewhere can carry dashes or capitals.
-fn same_id(a: &str, b: &str) -> bool {
+/// Whether two item or user ids name the same thing. Jellyfin writes an id as 32 hex digits, and a
+/// GUID from elsewhere can carry dashes or capitals. Sign-in uses it to check a user id too.
+pub(crate) fn same_id(a: &str, b: &str) -> bool {
     fn digits(id: &str) -> impl Iterator<Item = char> + '_ {
         id.chars()
             .filter(|c| *c != '-')

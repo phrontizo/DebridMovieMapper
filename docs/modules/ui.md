@@ -1,0 +1,100 @@
+# `ui`
+
+The web UI, served under `/ui` on the WebDAV listener.
+`main.rs` sends every path that `is_ui_path` accepts (`/ui`, or anything under `/ui/`) to one `UiService`; the WebDAV tree at `/` is unchanged.
+`mod.rs` holds `UiService`, `http.rs` the browser guards and the response, form and cookie helpers, `html.rs` the frame every page shares, and `pages/` the pages.
+`static/app.css` and `static/app.js` are compiled in with `include_str!`.
+
+## How a request is handled
+
+`UiService::handle` takes each request through these steps, in order.
+
+1. A `Host` header that fails `http::host_is_allowed` answers 421, on every route.
+   The allowlist is IP literals, `localhost` and `*.localhost`, single-label names, names under `.local`, `.lan`, `.internal` and `.home.arpa`, and the names in `UI_ALLOWED_HOSTS` (`config.watchlist.ui_allowed_hosts`).
+   A page on an attacker's domain whose name is rebound to this server sends a matching `Origin`, so only its `Host` gives it away.
+   A request with no `Host` header is not from a browser and is let through.
+2. A POST that `http::is_cross_origin` flags answers 403 before any route runs, sign-in and sign-out included.
+   It is flagged when `Sec-Fetch-Site` is `cross-site`, or when an `Origin` is present and its host and port differ from `Host` (the scheme's default port is evened out).
+   A POST with neither header is let through.
+3. `GET /ui/static/app.css` and `GET /ui/static/app.js` need no session and carry `Cache-Control: public, max-age=3600`.
+4. `GET /ui/signin`, `POST /ui/signin` and `POST /ui/signout` need no session.
+5. Every other route needs a session.
+   Without one, a GET is redirected to `/ui/signin?next=<path and query>`, and any other method answers 401.
+6. `GET /ui` redirects to `/ui/library`.
+   No other page exists yet, so any other path answers 404, with the navigation for the signed-in user.
+
+`enrolment.rs` imports the same two guards for the `/trakt` pages.
+Both guards log the values they compared at warn level, never a cookie or a form field.
+
+## Headers on every response
+
+Every response carries these five headers, redirects and error pages included:
+
+- `Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'`
+- `X-Frame-Options: DENY`
+- `X-Content-Type-Options: nosniff`
+- `Referrer-Policy: same-origin`
+- `Cache-Control: no-store`, except on the static files, which keep their own.
+
+The page builders (`http::page`, `http::redirect`, `http::asset`) set them, and `handle` sets them again on whatever the route returned, so no route can leave them out.
+The policy allows no inline style or script, so every style rule is in `app.css` and every behaviour in `app.js`.
+The refusal to be framed covers a gap in the cross-origin check: a page that frames the UI and tricks the user into a click there sends a POST that really is same-origin.
+
+## Sessions
+
+A session is the `dmm_session` cookie, set as `HttpOnly; SameSite=Strict; Path=/ui; Max-Age=2592000`.
+`; Secure` is added when the request carries `X-Forwarded-Proto: https` (the first value of a list), as a TLS proxy in front sends.
+Its value is the 64-hex-character token that keys a `sessions` row, and the token appears nowhere else: not in a log line, a redirect or a page.
+A cookie value that is not 64 hex characters is not looked up.
+A row that has expired, or whose user no longer exists, counts as no session, and the row is removed.
+`POST /ui/signout` removes the row the cookie names, clears the cookie with `Max-Age=0`, and redirects to `/ui/signin`; it does the same with no session.
+
+## Sign-in
+
+`GET /ui/signin` shows the form, or redirects a signed-in user to `next` or `/ui/library`.
+A `next` in the query that `http::safe_back` accepts is carried in a hidden field, and any other is dropped.
+`POST /ui/signin` reads the form and calls `auth::sign_in` (see `auth.md`).
+Success sets the cookie and redirects to `next` when `safe_back` accepts it, and to `/ui/library` otherwise.
+`safe_back` accepts a path that starts with `/ui/` and holds no `//`, no backslash, no colon and nothing but visible ASCII.
+A browser reads `//host` and `/\host` as another site, so those are what the rule keeps out; dot segments are followed as written and stay on this site.
+
+A failed attempt shows the form again with the name typed, never the password, and one of these lines:
+
+| Outcome | Status | Message |
+|---|---|---|
+| Unknown name, wrong password, or a sign-in Jellyfin refused | 401 | "Wrong name or password." |
+| Five failures for the name inside 15 minutes | 429, with `Retry-After` | "Too many attempts. Try again in a minute." |
+| Only Jellyfin can check the password, and it cannot be reached | 503 | "Jellyfin could not be reached, so your password could not be checked." |
+| The store could not save the session | 500 | "Signing in did not finish. Try again." |
+
+An unknown name and a wrong password give the same page and status.
+During a Jellyfin outage, the 503 does tell a linked name apart from an unknown one.
+The hint "A user linked to Jellyfin can use their Jellyfin password." is shown only when Jellyfin is configured.
+With no users, the form is shown and nobody can sign in.
+
+## Forms
+
+`http::read_form` reads a form body of at most `MAX_FORM_BYTES` (64 KiB) through `http_body_util::Limited`.
+A body whose declared length is over the limit is refused before any of it is read, and one with no declared length is refused at the chunk that crosses the limit, so a large body is never read to its end.
+Either answers 413.
+A body that cannot be read, is not UTF-8, or holds a field that is not UTF-8 once its percent escapes are decoded answers 400.
+`form_urlencoded` turns such an escape into U+FFFD, so a field holding U+FFFD is refused.
+`Form::get` returns a field's first value and `Form::all` every value, in the order sent.
+`Form::title` reads the `media_type` (`m` or `s`) and `tmdb_id` (digits only) fields as a title, and gives `None` when either is missing or wrong.
+`MAX_SETUP_FORM_BYTES` (2 MiB) is the limit for the setup pages, whose last step sends a choice for every title in the library.
+`http::cookie` returns a cookie's value from the first pair that names it, across every `Cookie` header.
+
+## Page frame
+
+`html::layout(title, user, active, body)` renders a whole page: the stylesheet and the deferred script, the navigation, `body` in `<main>`, and a footer with "This product uses the TMDB API but is not endorsed or certified by TMDB."
+With a signed-in user the navigation lists Library, My watchlist and Search, plus Users for an admin, then the user's name and a Sign out button.
+The entry for `active` is marked `aria-current="page"`.
+A page without a user, such as sign-in, has no navigation.
+`maud` escapes every value, and no page passes anything from a request, a user name or a title through `PreEscaped`.
+A signed-in page is handed a `Ctx`: the `AppState`, the user and the request's time.
+
+`app.css` gives the navigation bar, a centred sign-in card and readable defaults, and follows the browser's light or dark preference through `prefers-color-scheme`.
+`app.js` stops a form being sent twice, so a double click on "Sign in" counts as one attempt, and lets a page restored from the back-forward cache send it again.
+Every page works without the script.
+
+Pages say "the library", and never "account", "torrent", "debrid" or "cached".

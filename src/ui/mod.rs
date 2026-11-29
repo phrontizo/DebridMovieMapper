@@ -1,0 +1,810 @@
+//! The web UI, served under `/ui` on the WebDAV listener.
+//!
+//! Every request passes the browser guards first: the `Host` allowlist (DNS rebinding) and, for a
+//! POST, the same-origin check (cross-site form posts). The static files and the sign-in routes are
+//! open; every other route needs a session. Every response carries the headers `http::harden`
+//! adds, among them a content security policy that allows only the service's own files and refuses
+//! framing.
+
+pub(crate) mod html;
+pub mod http;
+pub(crate) mod pages;
+
+use crate::app_state::AppState;
+use crate::auth::SignInThrottle;
+use crate::users::UserRecord;
+use dav_server::body::Body;
+use http::{host_is_allowed, is_cross_origin, redirect};
+use hyper::header::{self, HeaderMap};
+use hyper::{Method, Request, Response, StatusCode};
+use maud::html;
+use std::sync::Arc;
+use tracing::warn;
+
+/// The cookie that carries the session token.
+pub const SESSION_COOKIE: &str = "dmm_session";
+
+const APP_CSS: &str = include_str!("static/app.css");
+const APP_JS: &str = include_str!("static/app.js");
+
+/// Whether a path belongs to the UI: `/ui` or anything under `/ui/`, and not a sibling such as `/uix`.
+pub fn is_ui_path(p: &str) -> bool {
+    p == "/ui" || p.starts_with("/ui/")
+}
+
+/// Answers every `/ui` request.
+#[derive(Clone)]
+pub struct UiService {
+    app: AppState,
+    throttle: Arc<SignInThrottle>,
+}
+
+/// A signed-in request, handed to every page.
+pub struct Ctx {
+    pub app: AppState,
+    pub user: UserRecord,
+    /// The request's time, in seconds since the Unix epoch.
+    pub now: u64,
+}
+
+impl UiService {
+    pub fn new(app: AppState) -> Self {
+        Self {
+            app,
+            throttle: Arc::new(SignInThrottle::new()),
+        }
+    }
+
+    /// Answer one `/ui` request.
+    pub async fn handle<B>(&self, req: Request<B>) -> Response<Body>
+    where
+        B: hyper::body::Body + Send + 'static,
+        B::Data: bytes::Buf + Send,
+        B::Error: std::error::Error + Send + Sync + 'static,
+    {
+        let mut resp = self.respond(req).await;
+        // Every page sets these already. Setting them again here means no route can leave them out.
+        http::harden(resp.headers_mut());
+        resp
+    }
+
+    async fn respond<B>(&self, req: Request<B>) -> Response<Body>
+    where
+        B: hyper::body::Body + Send + 'static,
+        B::Data: bytes::Buf + Send,
+        B::Error: std::error::Error + Send + Sync + 'static,
+    {
+        let method = req.method().clone();
+        let path = req.uri().path().to_string();
+
+        // DNS rebinding: a page on an attacker's domain whose name now resolves to this server is
+        // same-origin as far as the browser knows, so only its Host gives it away. A request with
+        // no Host header isn't from a browser.
+        if let Some(host) = req.headers().get(header::HOST) {
+            let allowed = host
+                .to_str()
+                .is_ok_and(|h| host_is_allowed(h, &self.app.config.watchlist.ui_allowed_hosts));
+            if !allowed {
+                warn!(
+                    "Rejecting {method} {path} for Host {host:?}: not a local-network name \
+                     (add it to UI_ALLOWED_HOSTS to allow it)"
+                );
+                return pages::message(
+                    StatusCode::MISDIRECTED_REQUEST,
+                    None,
+                    "Host name not accepted",
+                    html! { "This host name is not accepted. Add it to UI_ALLOWED_HOSTS to use it." },
+                );
+            }
+        }
+
+        // A cross-site form post, checked for every POST before any route runs, sign-in and
+        // sign-out included.
+        if method == Method::POST && is_cross_origin(&req) {
+            let headers = req.headers();
+            warn!(
+                "Rejecting cross-origin POST to {path}: Origin {:?}, Host {:?}, Sec-Fetch-Site {:?} \
+                 (behind a reverse proxy, forward the browser's Host header unchanged)",
+                headers.get(header::ORIGIN),
+                headers.get(header::HOST),
+                headers.get("sec-fetch-site"),
+            );
+            return pages::message(
+                StatusCode::FORBIDDEN,
+                None,
+                "Request refused",
+                html! { "The form was sent from another site, so it was refused." },
+            );
+        }
+
+        let now = crate::now_unix_secs();
+        match (&method, path.as_str()) {
+            (&Method::GET, "/ui/static/app.css") => {
+                return http::asset("text/css; charset=utf-8", APP_CSS)
+            }
+            (&Method::GET, "/ui/static/app.js") => {
+                return http::asset("text/javascript; charset=utf-8", APP_JS)
+            }
+            (&Method::GET, "/ui/signin") => {
+                let signed_in = self.session_user(req.headers(), now).await.is_some();
+                let jellyfin = self.app.jellyfin_client.is_some();
+                return pages::signin::show(req.uri().query(), signed_in, jellyfin);
+            }
+            (&Method::POST, "/ui/signin") => return pages::signin::submit(self, req, now).await,
+            (&Method::POST, "/ui/signout") => {
+                return pages::signin::sign_out(&self.app.store, req.headers()).await
+            }
+            _ => {}
+        }
+
+        let Some(user) = self.session_user(req.headers(), now).await else {
+            if method == Method::GET {
+                let back = req
+                    .uri()
+                    .path_and_query()
+                    .map_or(path.as_str(), |pq| pq.as_str());
+                let back: String = form_urlencoded::byte_serialize(back.as_bytes()).collect();
+                return redirect(&format!("/ui/signin?next={back}"));
+            }
+            return pages::message(
+                StatusCode::UNAUTHORIZED,
+                None,
+                "Signed out",
+                html! { "You are not signed in. " a href="/ui/signin" { "Sign in" } " and try again." },
+            );
+        };
+        pages::signed_in(
+            Ctx {
+                app: self.app.clone(),
+                user,
+                now,
+            },
+            &method,
+            &path,
+        )
+    }
+
+    /// The user whose session the request's cookie names. A session that has expired, or whose
+    /// user no longer exists, is no session, and its row is removed.
+    async fn session_user(&self, headers: &HeaderMap, now: u64) -> Option<UserRecord> {
+        let token = http::cookie(headers, SESSION_COOKIE)?;
+        if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let session = self.app.store.get_session(token.to_string()).await?;
+        if session.expires_at > now {
+            if let Some(user) = self.app.store.get_user(session.user_id).await {
+                return Some(user);
+            }
+        }
+        if let Err(e) = self.app.store.remove_session(token.to_string()).await {
+            warn!("Could not remove a session that has ended: {e}");
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::html::{layout, Nav};
+    use super::http::{Form, MAX_FORM_BYTES};
+    use super::*;
+    use crate::jellyfin_client::JellyfinClient;
+    use crate::provider::{DebridProvider, MockProvider};
+    use crate::store::Store;
+    use crate::users::{add_user, NewUser, Role, SessionRecord, UserRecord};
+    use crate::vfs::MediaType;
+    use bytes::Bytes;
+    use http_body_util::Full;
+    use hyper::{Method, Request, Response, StatusCode};
+    use std::sync::Arc;
+
+    type Req = Request<Full<Bytes>>;
+
+    fn request(method: Method, path: &str, body: &[u8]) -> Req {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "localhost:8080")
+            .header("origin", "http://localhost:8080")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Full::new(Bytes::copy_from_slice(body)))
+            .unwrap()
+    }
+
+    fn get(path: &str) -> Req {
+        request(Method::GET, path, b"")
+    }
+
+    fn post(path: &str, form: &str) -> Req {
+        post_bytes(path, form.as_bytes())
+    }
+
+    fn post_bytes(path: &str, body: &[u8]) -> Req {
+        request(Method::POST, path, body)
+    }
+
+    fn with_header(mut req: Req, name: &'static str, value: &str) -> Req {
+        req.headers_mut().insert(name, value.parse().unwrap());
+        req
+    }
+
+    fn with_session(req: Req, token: &str) -> Req {
+        with_header(req, "cookie", &format!("{SESSION_COOKIE}={token}"))
+    }
+
+    async fn body_text(resp: Response<Body>) -> String {
+        use futures_util::StreamExt;
+        let mut body = resp.into_body();
+        let mut out = Vec::new();
+        while let Some(chunk) = body.next().await {
+            out.extend_from_slice(&chunk.unwrap());
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    fn form(text: &str) -> Form {
+        Form::parse(text.as_bytes()).unwrap()
+    }
+
+    fn location(resp: &Response<Body>) -> &str {
+        resp.headers()["location"].to_str().unwrap()
+    }
+
+    fn set_cookie(resp: &Response<Body>) -> Option<String> {
+        resp.headers()
+            .get("set-cookie")
+            .map(|v| v.to_str().unwrap().to_string())
+    }
+
+    struct Fixture {
+        ui: UiService,
+        store: Store,
+        sam: UserRecord,
+    }
+
+    /// A UI over an empty library with one user, Sam: an admin with the local password
+    /// "password1" who is also linked to the Jellyfin account "sam". With `jellyfin`, the app has
+    /// a Jellyfin client for that base URL.
+    async fn fixture(jellyfin: Option<&str>) -> Fixture {
+        let store = Store::in_memory();
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
+        let mut app =
+            crate::tasks::test_support::test_app(store.clone(), provider, None, false).await;
+        app.jellyfin_client = jellyfin.map(|base| {
+            Arc::new(
+                JellyfinClient::new(base.to_string(), "test-key".into(), "/media".into()).unwrap(),
+            )
+        });
+        let sam = add_user(
+            &store,
+            NewUser {
+                name: "Sam".into(),
+                role: Role::Admin,
+                password: Some("password1".into()),
+                jellyfin: Some(("jf-sam".into(), "sam".into())),
+            },
+            1,
+        )
+        .await
+        .unwrap();
+        Fixture {
+            ui: UiService::new(app),
+            store,
+            sam,
+        }
+    }
+
+    /// Sign Sam in and return the session token from the cookie.
+    async fn sign_in_sam(ui: &UiService) -> String {
+        let resp = ui
+            .handle(post("/ui/signin", "name=Sam&password=password1"))
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let cookie = set_cookie(&resp).expect("a session cookie");
+        cookie["dmm_session=".len()..]
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn ui_paths_are_ui_and_its_siblings_are_not() {
+        for p in ["/ui", "/ui/", "/ui/signin", "/ui/static/app.css"] {
+            assert!(is_ui_path(p), "{p}");
+        }
+        for p in ["/", "/uix", "/ui-old", "/Movies/ui", "/Ui"] {
+            assert!(!is_ui_path(p), "{p}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_foreign_host_is_refused_with_421_and_a_cross_origin_post_with_403() {
+        let f = fixture(None).await;
+        // DNS rebinding: Host and Origin both name the attacker's domain, so only the Host
+        // allowlist stops it, on every route, sign-in included.
+        let rebound = |req: Req| {
+            let req = with_header(req, "host", "rebind.attacker.example:8080");
+            with_header(req, "origin", "http://rebind.attacker.example:8080")
+        };
+        for req in [
+            get("/ui/signin"),
+            get("/ui/library"),
+            get("/ui/static/app.css"),
+            post("/ui/signin", "name=Sam&password=password1"),
+            post("/ui/signout", ""),
+        ] {
+            let path = req.uri().path().to_string();
+            let resp = f.ui.handle(rebound(req)).await;
+            assert_eq!(resp.status(), StatusCode::MISDIRECTED_REQUEST, "{path}");
+            assert!(set_cookie(&resp).is_none(), "{path}");
+        }
+
+        // A cross-origin POST is refused before the route runs: sign-in sets no cookie, and
+        // sign-out leaves the session in place.
+        let token = sign_in_sam(&f.ui).await;
+        let evil = |req: Req| with_header(req, "origin", "https://evil.example");
+        let resp =
+            f.ui.handle(evil(post("/ui/signin", "name=Sam&password=password1")))
+                .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(set_cookie(&resp).is_none());
+        let resp =
+            f.ui.handle(evil(with_session(post("/ui/signout", ""), &token)))
+                .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(f.store.get_session(token.clone()).await.is_some());
+        let resp =
+            f.ui.handle(with_header(
+                with_session(post("/ui/signout", ""), &token),
+                "sec-fetch-site",
+                "cross-site",
+            ))
+            .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(f.store.get_session(token).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_page_without_a_session_redirects_to_sign_in_with_the_path_to_return_to() {
+        let f = fixture(None).await;
+        let resp = f.ui.handle(get("/ui/library")).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), "/ui/signin?next=%2Fui%2Flibrary");
+        // A cookie that names no session is no session.
+        let resp =
+            f.ui.handle(with_session(get("/ui/library"), &"0".repeat(64)))
+                .await;
+        assert_eq!(location(&resp), "/ui/signin?next=%2Fui%2Flibrary");
+    }
+
+    #[tokio::test]
+    async fn a_post_without_a_session_answers_401() {
+        let f = fixture(None).await;
+        let resp =
+            f.ui.handle(post("/ui/watchlist/add", "media_type=m&tmdb_id=1"))
+                .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(resp.headers().get("location").is_none());
+    }
+
+    #[tokio::test]
+    async fn signing_in_sets_a_session_cookie_that_opens_the_ui() {
+        let f = fixture(None).await;
+        let ui = &f.ui;
+        let resp = ui
+            .handle(post("/ui/signin", "name=Sam&password=password1"))
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), "/ui/library");
+        let cookie = resp.headers()["set-cookie"].to_str().unwrap().to_string();
+        assert!(
+            cookie.starts_with("dmm_session=")
+                && cookie.contains("HttpOnly")
+                && cookie.contains("SameSite=Strict")
+                && cookie.contains("Path=/ui")
+        );
+        assert!(cookie.contains("Max-Age=2592000"), "{cookie}");
+        assert!(!cookie.contains("Secure"), "{cookie}");
+        let token = cookie["dmm_session=".len()..].split(';').next().unwrap();
+        assert_eq!(
+            ui.handle(with_session(get("/ui/signin"), token))
+                .await
+                .headers()["location"],
+            "/ui/library"
+        );
+        let stored = f.store.get_session(token.to_string()).await.unwrap();
+        assert_eq!(stored.user_id, f.sam.id);
+    }
+
+    #[tokio::test]
+    async fn the_cookie_is_secure_behind_a_tls_proxy() {
+        let f = fixture(None).await;
+        let resp =
+            f.ui.handle(with_header(
+                post("/ui/signin", "name=Sam&password=password1"),
+                "x-forwarded-proto",
+                "https",
+            ))
+            .await;
+        assert!(set_cookie(&resp).unwrap().contains("; Secure"));
+    }
+
+    #[tokio::test]
+    async fn a_wrong_password_shows_the_message_and_sets_no_cookie() {
+        let f = fixture(None).await;
+        let resp =
+            f.ui.handle(post("/ui/signin", "name=Sam&password=wrongpass1"))
+                .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(set_cookie(&resp).is_none());
+        let body = body_text(resp).await;
+        assert!(body.contains("Wrong name or password."));
+        assert!(!body.contains("wrongpass1"), "the password is never echoed");
+        assert!(
+            body.contains("value=\"Sam\""),
+            "the name is kept in the form"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_name_reads_the_same_as_a_wrong_password() {
+        let f = fixture(None).await;
+        let wrong =
+            f.ui.handle(post("/ui/signin", "name=Sam&password=wrongpass1"))
+                .await;
+        let unknown =
+            f.ui.handle(post("/ui/signin", "name=Nobody&password=wrongpass1"))
+                .await;
+        assert_eq!(wrong.status(), unknown.status());
+        let (wrong, unknown) = (body_text(wrong).await, body_text(unknown).await);
+        assert_eq!(wrong.replace("Sam", "Nobody"), unknown);
+    }
+
+    #[tokio::test]
+    async fn the_sixth_attempt_after_five_failures_is_refused() {
+        let f = fixture(None).await;
+        for _ in 0..5 {
+            let resp =
+                f.ui.handle(post("/ui/signin", "name=Sam&password=wrongpass1"))
+                    .await;
+            assert!(body_text(resp).await.contains("Wrong name or password."));
+        }
+        // Even the right password is refused while the name is locked.
+        let resp =
+            f.ui.handle(post("/ui/signin", "name=sam&password=password1"))
+                .await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(set_cookie(&resp).is_none());
+        let body = body_text(resp).await;
+        assert!(body.contains("Too many attempts. Try again in a minute."));
+        assert!(!body.contains("Wrong name or password."));
+    }
+
+    #[tokio::test]
+    async fn an_expired_session_is_treated_as_none() {
+        let f = fixture(None).await;
+        let token = crate::auth::new_token();
+        f.store
+            .put_session(
+                token.clone(),
+                SessionRecord {
+                    user_id: f.sam.id.clone(),
+                    expires_at: crate::now_unix_secs() - 1,
+                },
+            )
+            .await
+            .unwrap();
+        let resp = f.ui.handle(with_session(get("/ui/library"), &token)).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), "/ui/signin?next=%2Fui%2Flibrary");
+        let resp = f.ui.handle(with_session(get("/ui/signin"), &token)).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "the sign-in form, no redirect"
+        );
+        let resp =
+            f.ui.handle(with_session(post("/ui/anything", ""), &token))
+                .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(f.store.get_session(token).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_user_is_gone_is_treated_as_none_and_removed() {
+        let f = fixture(None).await;
+        let token = crate::auth::new_token();
+        f.store
+            .put_session(
+                token.clone(),
+                SessionRecord {
+                    user_id: "0123456789abcdef".into(),
+                    expires_at: crate::now_unix_secs() + 3600,
+                },
+            )
+            .await
+            .unwrap();
+        let resp = f.ui.handle(with_session(get("/ui/library"), &token)).await;
+        assert_eq!(location(&resp), "/ui/signin?next=%2Fui%2Flibrary");
+        assert!(f.store.get_session(token).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn signing_out_removes_the_session_row_and_clears_the_cookie() {
+        let f = fixture(None).await;
+        let token = sign_in_sam(&f.ui).await;
+        let resp =
+            f.ui.handle(with_session(post("/ui/signout", ""), &token))
+                .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), "/ui/signin");
+        let cookie = set_cookie(&resp).unwrap();
+        assert!(cookie.starts_with("dmm_session=;"), "{cookie}");
+        assert!(cookie.contains("Max-Age=0") && cookie.contains("Path=/ui"));
+        assert!(f.store.get_session(token.clone()).await.is_none());
+        let resp = f.ui.handle(with_session(get("/ui/library"), &token)).await;
+        assert_eq!(location(&resp), "/ui/signin?next=%2Fui%2Flibrary");
+        // Signing out with no session still lands on the sign-in page.
+        let resp = f.ui.handle(post("/ui/signout", "")).await;
+        assert_eq!(location(&resp), "/ui/signin");
+    }
+
+    #[tokio::test]
+    async fn next_is_followed_only_when_it_is_a_ui_path() {
+        let f = fixture(None).await;
+        for (next, to) in [
+            ("https%3A%2F%2Fevil.example", "/ui/library"),
+            ("https://evil.example", "/ui/library"),
+            ("%2F%2Fevil.example", "/ui/library"),
+            ("%2Fui%2F%2Fevil.example", "/ui/library"),
+            ("%2Fui%2F%5Cevil.example", "/ui/library"),
+            ("%2Fui", "/ui/library"),
+            ("%2Fui%2F..%2Fx", "/ui/../x"),
+            ("%2Fui%2Fwatchlist", "/ui/watchlist"),
+        ] {
+            let resp =
+                f.ui.handle(post(
+                    "/ui/signin",
+                    &format!("name=Sam&password=password1&next={next}"),
+                ))
+                .await;
+            assert_eq!(location(&resp), to, "next={next}");
+        }
+        // The same rule holds for a signed-in visit to the sign-in page.
+        let token = sign_in_sam(&f.ui).await;
+        let resp =
+            f.ui.handle(with_session(
+                get("/ui/signin?next=%2F%2Fevil.example"),
+                &token,
+            ))
+            .await;
+        assert_eq!(location(&resp), "/ui/library");
+        let resp =
+            f.ui.handle(with_session(
+                get("/ui/signin?next=%2Fui%2Fwatchlist"),
+                &token,
+            ))
+            .await;
+        assert_eq!(location(&resp), "/ui/watchlist");
+    }
+
+    #[tokio::test]
+    async fn the_sign_in_form_carries_a_safe_next_and_drops_another() {
+        let f = fixture(None).await;
+        let body = body_text(f.ui.handle(get("/ui/signin?next=%2Fui%2Fwatchlist")).await).await;
+        assert!(
+            body.contains("name=\"next\" value=\"/ui/watchlist\""),
+            "{body}"
+        );
+        let body = body_text(
+            f.ui.handle(get("/ui/signin?next=https%3A%2F%2Fevil.example"))
+                .await,
+        )
+        .await;
+        assert!(!body.contains("evil.example"));
+        assert!(!body.contains("name=\"next\""));
+    }
+
+    // Review Focus 5
+    #[tokio::test(start_paused = true)]
+    async fn an_unreachable_jellyfin_is_reported_as_such_and_a_local_password_still_works() {
+        // Jo has only a Jellyfin link; Sam (admin) has a local password and a link. The Jellyfin
+        // client points at 127.0.0.1:9.
+        let f = fixture(Some("http://127.0.0.1:9")).await;
+        add_user(
+            &f.store,
+            NewUser {
+                name: "Jo".into(),
+                role: Role::User,
+                password: None,
+                jellyfin: Some(("jf-jo".into(), "jo".into())),
+            },
+            1,
+        )
+        .await
+        .unwrap();
+        let ui = &f.ui;
+        let resp = ui
+            .handle(post("/ui/signin", "name=Jo&password=whatever1"))
+            .await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(set_cookie(&resp).is_none());
+        let jo = body_text(resp).await;
+        assert!(
+            jo.contains("Jellyfin could not be reached, so your password could not be checked.")
+        );
+        assert!(!jo.contains("Wrong name or password."));
+        assert_eq!(
+            ui.handle(post("/ui/signin", "name=Sam&password=password1"))
+                .await
+                .status(),
+            StatusCode::SEE_OTHER
+        );
+    }
+
+    // Review Focus 4
+    #[tokio::test]
+    async fn an_oversized_form_answers_413_and_a_malformed_one_400() {
+        let f = fixture(None).await;
+        let ui = &f.ui;
+        let big = format!("name={}&password=x", "a".repeat(MAX_FORM_BYTES));
+        assert_eq!(
+            ui.handle(post("/ui/signin", &big)).await.status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            ui.handle(post_bytes("/ui/signin", &[0xff, 0xfe, b'=', 0xff]))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn a_form_title_needs_a_known_type_and_a_numeric_id() {
+        assert_eq!(
+            form("media_type=m&tmdb_id=27205").title(),
+            Some((MediaType::Movie, 27205))
+        );
+        assert_eq!(
+            form("media_type=s&tmdb_id=1399").title(),
+            Some((MediaType::Show, 1399))
+        );
+        assert_eq!(form("media_type=s&tmdb_id=abc").title(), None);
+        assert_eq!(form("media_type=x&tmdb_id=1").title(), None);
+        assert_eq!(form("tmdb_id=1").title(), None);
+        assert_eq!(form("media_type=m").title(), None);
+    }
+
+    #[tokio::test]
+    async fn the_static_files_are_served_without_a_session_and_cached_for_an_hour() {
+        let f = fixture(None).await;
+        for (path, kind, text) in [
+            (
+                "/ui/static/app.css",
+                "text/css; charset=utf-8",
+                include_str!("static/app.css"),
+            ),
+            (
+                "/ui/static/app.js",
+                "text/javascript; charset=utf-8",
+                include_str!("static/app.js"),
+            ),
+        ] {
+            let resp = f.ui.handle(get(path)).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            assert_eq!(resp.headers()["content-type"], kind);
+            assert_eq!(resp.headers()["cache-control"], "public, max-age=3600");
+            assert_eq!(body_text(resp).await, text);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signed_in_user_is_sent_from_ui_to_the_library_and_gets_404_elsewhere() {
+        let f = fixture(None).await;
+        let token = sign_in_sam(&f.ui).await;
+        let resp = f.ui.handle(with_session(get("/ui"), &token)).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), "/ui/library");
+        let resp = f.ui.handle(with_session(get("/ui/nope"), &token)).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body = body_text(resp).await;
+        assert!(body.contains("Sam") && body.contains("action=\"/ui/signout\""));
+    }
+
+    #[tokio::test]
+    async fn every_page_carries_the_csp_and_refuses_framing() {
+        let f = fixture(None).await;
+        let token = sign_in_sam(&f.ui).await;
+        let big = format!("name={}", "a".repeat(MAX_FORM_BYTES));
+        let requests = [
+            get("/ui/signin"),
+            get("/ui/library"),
+            post("/ui/anything", ""),
+            post("/ui/signin", "name=Sam&password=wrongpass1"),
+            post("/ui/signin", &big),
+            post_bytes("/ui/signin", &[0xff]),
+            with_header(get("/ui/signin"), "host", "evil.example"),
+            with_header(post("/ui/signin", ""), "origin", "https://evil.example"),
+            with_session(get("/ui"), &token),
+            with_session(get("/ui/nope"), &token),
+            get("/ui/static/app.css"),
+            get("/ui/static/app.js"),
+        ];
+        for req in requests {
+            let what = format!("{} {}", req.method(), req.uri());
+            let resp = f.ui.handle(req).await;
+            let h = resp.headers();
+            assert_eq!(
+                h["content-security-policy"],
+                "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; \
+                 form-action 'self'; frame-ancestors 'none'",
+                "{what}"
+            );
+            assert_eq!(h["x-frame-options"], "DENY", "{what}");
+            assert_eq!(h["x-content-type-options"], "nosniff", "{what}");
+            assert_eq!(h["referrer-policy"], "same-origin", "{what}");
+            let cache = if what.contains("/ui/static/") {
+                "public, max-age=3600"
+            } else {
+                "no-store"
+            };
+            assert_eq!(h["cache-control"], cache, "{what}");
+        }
+    }
+
+    fn user(name: &str, role: Role) -> UserRecord {
+        UserRecord {
+            id: "0123456789abcdef".into(),
+            name: name.into(),
+            role,
+            password_hash: None,
+            jellyfin_user_id: None,
+            jellyfin_username: None,
+            created_at: 0,
+            tracking_since: None,
+        }
+    }
+
+    #[test]
+    fn the_layout_escapes_the_user_name_and_carries_the_tmdb_notice() {
+        let page = layout(
+            "Library",
+            Some(&user("<b>Sam</b>", Role::Admin)),
+            Nav::Library,
+            maud::html! { p { "body" } },
+        )
+        .into_string();
+        assert!(page.contains("&lt;b&gt;Sam&lt;/b&gt;"), "{page}");
+        assert!(!page.contains("<b>Sam</b>"));
+        assert!(page
+            .contains("This product uses the TMDB API but is not endorsed or certified by TMDB."));
+        for link in [
+            "href=\"/ui/library\"",
+            "href=\"/ui/watchlist\"",
+            "href=\"/ui/search\"",
+            "href=\"/ui/users\"",
+        ] {
+            assert!(page.contains(link), "{link}");
+        }
+        assert!(page.contains("action=\"/ui/signout\""));
+        assert!(page.contains("href=\"/ui/static/app.css\""));
+        assert!(page.contains("src=\"/ui/static/app.js\""));
+
+        // Users is for admins only, and a page without a user has no navigation.
+        let page = layout(
+            "Library",
+            Some(&user("Jo", Role::User)),
+            Nav::Library,
+            maud::html! {},
+        )
+        .into_string();
+        assert!(!page.contains("href=\"/ui/users\""));
+        let page = layout("Sign in", None, Nav::None, maud::html! {}).into_string();
+        assert!(!page.contains("href=\"/ui/library\""));
+        assert!(!page.contains("/ui/signout"));
+        assert!(page.contains("This product uses the TMDB API"));
+    }
+}

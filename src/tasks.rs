@@ -3878,7 +3878,7 @@ pub(crate) mod test_support {
     }
 
     /// [`app_before_setup`] over a `store` whose first-start setup is finished.
-    pub(super) async fn test_app(
+    pub(crate) async fn test_app(
         store: Store,
         provider: Arc<dyn DebridProvider>,
         validator: Option<Arc<dyn TitleValidator>>,
@@ -3892,7 +3892,7 @@ pub(crate) mod test_support {
     /// test built on it reaches a live service), an already-idle read tracker, `validator` checking
     /// titles for `observe` (by default the real check against the offline TMDB), and
     /// `DEDUP_REMOVE_DUPLICATES` set to `remove_dupes`. It leaves `store`'s setup as it is.
-    pub(super) async fn app_before_setup(
+    pub(crate) async fn app_before_setup(
         store: Store,
         provider: Arc<dyn DebridProvider>,
         validator: Option<Arc<dyn TitleValidator>>,

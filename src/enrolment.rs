@@ -16,6 +16,7 @@
 use crate::error::AppError;
 use crate::store::{Store, TraktTokens};
 use crate::trakt_client::{DeviceCode, DeviceTokenPoll, TraktClient};
+use crate::ui::http::{host_is_allowed, is_cross_origin};
 use dav_server::body::Body;
 use hyper::{Method, Response, StatusCode};
 use std::sync::Arc;
@@ -540,124 +541,6 @@ pub(crate) fn token_expires_at(created_at: u64, expires_in: u64) -> u64 {
 }
 
 // --- Pure HTML builders ---------------------------------------------------------------------
-
-/// Best-effort same-origin guard for the unauthenticated, state-changing POST routes. Modern
-/// browsers attach `Sec-Fetch-Site` and `Origin` to form submissions, so a cross-origin drive-by
-/// POST is detectable: reject when `Sec-Fetch-Site` is `cross-site`, or when `Origin`'s host:port
-/// does not match the request `Host`. A request with neither header (curl, tests, very old
-/// browsers) is treated as same-origin — acceptable under the trusted-LAN model.
-fn is_cross_origin<B>(req: &hyper::Request<B>) -> bool {
-    let headers = req.headers();
-    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
-        // Per the Fetch spec, Sec-Fetch-Site is only ever `same-origin`/`same-site`/`cross-site`/
-        // `none`; `cross-site` is the drive-by case. (A `same-site` sibling-subdomain POST is still
-        // caught below by the Origin↔Host mismatch, which browsers always attach to a POST.)
-        if site.eq_ignore_ascii_case("cross-site") {
-            return true;
-        }
-    }
-    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
-        // A PRESENT Origin must parse to a host[:port] that matches the Host header. An
-        // unparseable/`null` Origin (sandboxed iframe, some redirect/privacy contexts — no
-        // `scheme://host`) is NOT same-origin, so treat it as cross-origin rather than letting it
-        // fall through as allowed. (A request with NO Origin header at all — curl/tests/old browsers
-        // — is still treated as same-origin under the documented trusted-LAN model.)
-        let host = headers
-            .get("host")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let same_origin = origin
-            .split_once("://")
-            .is_some_and(|(scheme, origin_host)| {
-                !origin_host.is_empty()
-                    && !host.is_empty()
-                    // Normalise the default port for the scheme so a same-origin POST that carries the
-                    // default port on one side but omits it on the other (e.g. a reverse proxy that
-                    // forwards the browser's Host with an explicit `:443`) isn't falsely rejected as
-                    // CSRF. Only the default port is evened out: a proxy that forwards another name,
-                    // or drops a non-default port, fails the check, so it has to pass the browser's
-                    // Host through.
-                    && strip_default_port(scheme, origin_host)
-                        .eq_ignore_ascii_case(strip_default_port(scheme, host))
-            });
-        if !same_origin {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether the enrolment routes answer for a request whose `Host` header is `host`: an IP literal,
-/// `localhost` or a `*.localhost` name, a single-label name (`mediabox`, a docker service name), a name
-/// under a suffix that public DNS never delegates (`.local`, `.lan`, `.internal`, `.home.arpa`), or
-/// one of `extra` (lowercase, no port). A DNS-rebinding attack needs a name the attacker controls in
-/// public DNS, which none of these are. Anything malformed (bad port, unclosed bracket, characters a
-/// hostname can't contain) is refused.
-fn host_is_allowed(host: &str, extra: &[String]) -> bool {
-    let Some((name, is_ip_literal)) = hostname_of(host) else {
-        return false;
-    };
-    if is_ip_literal || name.parse::<std::net::IpAddr>().is_ok() {
-        return true;
-    }
-    let label_ok = |l: &str| {
-        !l.is_empty()
-            && l.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    };
-    if !name.split('.').all(label_ok) {
-        return false;
-    }
-    if extra.contains(&name) || !name.contains('.') {
-        return true;
-    }
-    const LOCAL_SUFFIXES: [&str; 5] = ["localhost", "local", "lan", "internal", "home.arpa"];
-    LOCAL_SUFFIXES.iter().any(|suffix| {
-        name.strip_suffix(suffix)
-            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
-    })
-}
-
-/// Split a `Host` header value into its lowercase hostname (port, IPv6 brackets, an IPv6 zone id
-/// and a trailing root dot removed) and whether it was a bracketed IPv6 literal. `None` when it is
-/// malformed: empty, an unclosed bracket, or a port that isn't all digits.
-fn hostname_of(host: &str) -> Option<(String, bool)> {
-    let host = host.trim();
-    let port_ok = |port: &str| port.bytes().all(|b| b.is_ascii_digit());
-    if let Some(rest) = host.strip_prefix('[') {
-        let (addr, after) = rest.split_once(']')?;
-        if !(after.is_empty() || after.strip_prefix(':').is_some_and(port_ok)) {
-            return None;
-        }
-        // `[fe80::1%25eth0]`: the zone id is not part of the address.
-        let addr = addr.split('%').next().unwrap_or(addr);
-        return addr
-            .parse::<std::net::Ipv6Addr>()
-            .is_ok()
-            .then(|| (addr.to_string(), true));
-    }
-    let name = match host.split_once(':') {
-        Some((name, port)) if port_ok(port) => name,
-        Some(_) => return None,
-        None => host,
-    };
-    let name = name.strip_suffix('.').unwrap_or(name);
-    (!name.is_empty()).then(|| (name.to_ascii_lowercase(), false))
-}
-
-/// Strip the DEFAULT port for `scheme` (`:80` for http, `:443` for https) from a `host[:port]`, so a
-/// host with the explicit default port compares equal to the same host without it. A non-default port
-/// (or a non-http(s) scheme) is left intact.
-fn strip_default_port<'a>(scheme: &str, host_port: &'a str) -> &'a str {
-    let default = if scheme.eq_ignore_ascii_case("http") {
-        ":80"
-    } else if scheme.eq_ignore_ascii_case("https") {
-        ":443"
-    } else {
-        return host_port;
-    };
-    host_port.strip_suffix(default).unwrap_or(host_port)
-}
 
 /// HTML-escape `s` for safe use in element text and BOTH double- and single-quoted attributes.
 /// Covers `&`, `<`, `>`, `"`, and `'` (`&` first to avoid double-escaping). Every attribute this
@@ -1636,83 +1519,6 @@ mod tests {
 
     // ── security: CSRF same-origin guard ──────────────────────────────────────
 
-    fn post_req(headers: &[(&str, &str)]) -> hyper::Request<()> {
-        let mut b = hyper::Request::builder()
-            .method(Method::POST)
-            .uri("http://host.local/trakt/enrol");
-        for (k, v) in headers {
-            b = b.header(*k, *v);
-        }
-        b.body(()).unwrap()
-    }
-
-    #[test]
-    fn cross_origin_post_is_rejected() {
-        // Sec-Fetch-Site: cross-site → cross-origin.
-        let req = post_req(&[("host", "host.local"), ("sec-fetch-site", "cross-site")]);
-        assert!(is_cross_origin(&req));
-        // Mismatched Origin host → cross-origin.
-        let req = post_req(&[("host", "host.local"), ("origin", "https://evil.example")]);
-        assert!(is_cross_origin(&req));
-        // A present-but-unparseable `Origin: null` (sandboxed iframe / privacy context) is NOT
-        // same-origin → must be treated as cross-origin, not allowed to fall through.
-        let req = post_req(&[("host", "host.local"), ("origin", "null")]);
-        assert!(is_cross_origin(&req));
-    }
-
-    #[test]
-    fn same_origin_and_headerless_post_allowed() {
-        // Same Origin host:port as Host → same-origin.
-        let req = post_req(&[("host", "host.local"), ("origin", "http://host.local")]);
-        assert!(!is_cross_origin(&req));
-        // Sec-Fetch-Site: same-origin → allowed.
-        let req = post_req(&[("host", "host.local"), ("sec-fetch-site", "same-origin")]);
-        assert!(!is_cross_origin(&req));
-        // No CSRF-relevant headers (curl/tests) → allowed under the trusted-LAN model.
-        let req = post_req(&[("host", "host.local")]);
-        assert!(!is_cross_origin(&req));
-    }
-
-    #[test]
-    fn same_origin_default_port_normalisation() {
-        // A same-origin POST where one side carries the scheme's DEFAULT port and the other omits it
-        // (e.g. a reverse proxy rewriting Host but not Origin) must NOT be rejected as cross-origin.
-        let req = post_req(&[("host", "host.local"), ("origin", "http://host.local:80")]);
-        assert!(!is_cross_origin(&req));
-        let req = post_req(&[("host", "host.local:80"), ("origin", "http://host.local")]);
-        assert!(!is_cross_origin(&req));
-        let req = post_req(&[("host", "host.local"), ("origin", "https://host.local:443")]);
-        assert!(!is_cross_origin(&req));
-        // A NON-default port that genuinely differs is still cross-origin.
-        let req = post_req(&[("host", "host.local"), ("origin", "http://host.local:8443")]);
-        assert!(is_cross_origin(&req));
-        // The http default (:80) must not be stripped from an https origin (scheme mismatch case).
-        let req = post_req(&[("host", "host.local"), ("origin", "https://host.local:80")]);
-        assert!(is_cross_origin(&req));
-    }
-
-    #[test]
-    fn reverse_proxy_must_forward_the_browsers_host() {
-        // The guard compares the browser's Origin with the Host the service receives, so a reverse
-        // proxy has to pass the browser's Host through unchanged, port included (README: nginx
-        // `proxy_set_header Host $http_host;`).
-        let origin = "https://media.example.com";
-        // nginx's default (`$proxy_host`) sends the upstream's own name: every POST is refused.
-        let req = post_req(&[("host", "debridmoviemapper:8080"), ("origin", origin)]);
-        assert!(is_cross_origin(&req));
-        // `$host` drops a non-default port that the Origin carries: refused too.
-        let req = post_req(&[
-            ("host", "media.example.com"),
-            ("origin", "https://media.example.com:8443"),
-        ]);
-        assert!(is_cross_origin(&req));
-        // The browser's Host forwarded unchanged passes, with or without the default port.
-        for host in ["media.example.com", "media.example.com:443"] {
-            let req = post_req(&[("host", host), ("origin", origin)]);
-            assert!(!is_cross_origin(&req), "Host {host} must pass");
-        }
-    }
-
     #[tokio::test]
     async fn csrf_rejection_log_names_origin_host_and_the_proxy_hint() {
         // Behind a reverse proxy that rewrites Host, the 403 is otherwise opaque: the warn line has
@@ -1926,24 +1732,6 @@ mod tests {
             ))
             .await;
         assert_eq!(r.status(), StatusCode::MISDIRECTED_REQUEST);
-    }
-
-    #[test]
-    fn host_allowlist_rejects_lookalikes_and_malformed_hosts() {
-        for host in [
-            "rebind.attacker.example",
-            "localhost.attacker.example",
-            "host.local.attacker.example",
-            "127.0.0.1.nip.io",
-            "evil.example:8080",
-            "host.local:abc",
-            "[::1",
-            "[::1]x",
-            "a b",
-            "",
-        ] {
-            assert!(!host_is_allowed(host, &[]), "{host:?} must be refused");
-        }
     }
 
     /// A TraktClient whose `refresh` simulates a CONCURRENT refresh: it rotates the stored token's

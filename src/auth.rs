@@ -1,15 +1,19 @@
-//! Password hashing, session tokens and the sign-in throttle.
+//! Password hashing, session tokens, the sign-in throttle and sign-in itself.
 //!
 //! Nothing here logs or formats a password, a hash or a token.
 
 use crate::error::AppError;
+use crate::jellyfin_client::{same_id, JellyfinClient};
+use crate::store::Store;
+use crate::users::{SessionRecord, UserRecord};
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::{Algorithm, Argon2, Params, Version};
 use rand::Rng;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
+use tracing::warn;
 
 /// How long a browser session lasts.
 pub const SESSION_TTL_SECS: u64 = 30 * 86_400;
@@ -22,6 +26,8 @@ const FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
 const LOCK_WAIT: Duration = Duration::from_secs(60);
 /// The throttle never tracks more names than this.
 const MAX_TRACKED_NAMES: usize = 10_000;
+/// The throttle keys a name by this many of its first characters.
+const MAX_KEY_CHARS: usize = 100;
 
 /// The hasher used to create new hashes.
 ///
@@ -80,7 +86,7 @@ pub fn new_token() -> String {
 
 /// Locks a name out for a minute after five failed sign-ins inside fifteen minutes.
 ///
-/// State is per lowercased, trimmed name and lives in memory only.
+/// State is per lowercased, trimmed name, cut to its first 100 characters, and lives in memory only.
 /// Memory is bounded: a failure older than 15 minutes is dropped, and the map never holds more than
 /// 10,000 names (the ones whose last failure is oldest go first).
 pub struct SignInThrottle {
@@ -93,8 +99,14 @@ impl Default for SignInThrottle {
     }
 }
 
+/// A name's key in the map: trimmed, lowercased and cut to [`MAX_KEY_CHARS`] characters, so a long
+/// name typed into the form cannot make an entry large.
 fn throttle_key(name: &str) -> String {
-    name.trim().to_lowercase()
+    name.trim()
+        .to_lowercase()
+        .chars()
+        .take(MAX_KEY_CHARS)
+        .collect()
 }
 
 impl SignInThrottle {
@@ -161,6 +173,169 @@ impl SignInThrottle {
     #[cfg(test)]
     fn tracked_names(&self) -> usize {
         self.lock().len()
+    }
+}
+
+/// What a sign-in attempt came to.
+pub enum SignIn {
+    /// The password is right, and `token` names the session just stored for `user`.
+    Ok { user: UserRecord, token: String },
+    /// An unknown name, a wrong password or a sign-in Jellyfin refused. The three read the same.
+    WrongCredentials,
+    /// The name is locked for this long.
+    Throttled(Duration),
+    /// Only Jellyfin could check the password, and it could not be reached.
+    JellyfinUnreachable,
+    /// The password is right, but the store could not save the session.
+    SessionNotStored,
+}
+
+/// How many password checks run at once. Each Argon2 check holds about 19 MiB, and sign-in is open
+/// to anyone who can reach the page.
+const VERIFY_SLOTS: usize = 4;
+static VERIFY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(VERIFY_SLOTS);
+
+/// The password behind [`dummy_hash`]. Its check runs only for its cost, and its result is never used.
+const DUMMY_PASSWORD: &str = "no such user";
+
+/// A hash made the way a real one is, so checking a password against it costs the same.
+fn dummy_hash() -> &'static str {
+    static HASH: LazyLock<String> = LazyLock::new(|| {
+        hasher()
+            .hash_password_with_salt(DUMMY_PASSWORD.as_bytes(), &[0x5a; 16])
+            .map(|h| h.to_string())
+            .unwrap_or_default()
+    });
+    &HASH
+}
+
+/// The user a typed name signs in as: the one whose name it is, or else the one whose Jellyfin
+/// user name it is, without regard to case or surrounding spaces. Names are unique, and so are
+/// Jellyfin links, so each step finds at most one.
+fn find_user(mut users: Vec<UserRecord>, name: &str) -> Option<UserRecord> {
+    let typed = name.trim().to_lowercase();
+    if typed.is_empty() {
+        return None;
+    }
+    let same = |s: &str| s.trim().to_lowercase() == typed;
+    let at = users.iter().position(|u| same(&u.name)).or_else(|| {
+        users
+            .iter()
+            .position(|u| u.jellyfin_username.as_deref().is_some_and(same))
+    })?;
+    Some(users.swap_remove(at))
+}
+
+/// Whether `password` matches `hash`. With no hash, the dummy hash is checked instead so the
+/// attempt costs the same, and the answer is false. The check runs off the async workers, inside
+/// one of the [`VERIFY_SLOTS`], and the throttle is looked at again once a slot is free: attempts
+/// that arrive together all pass the first look before any of them has failed.
+async fn password_matches(
+    throttle: &SignInThrottle,
+    name: &str,
+    password: &str,
+    hash: Option<String>,
+) -> Result<bool, Duration> {
+    let _slot = VERIFY.acquire().await.ok();
+    throttle.check(name, Instant::now())?;
+    let has_hash = hash.is_some();
+    let password = password.to_string();
+    let matched = tokio::task::spawn_blocking(move || match hash.as_deref() {
+        Some(hash) => verify_password(&password, hash),
+        None => verify_password(&password, dummy_hash()),
+    })
+    .await
+    .unwrap_or(false);
+    Ok(has_hash && matched)
+}
+
+enum Verdict {
+    Right(UserRecord),
+    Wrong,
+    Unreachable,
+}
+
+/// Ask Jellyfin whether `password` signs in `user`'s linked account. It must sign in that very
+/// account: the id Jellyfin answers with has to be the linked one.
+async fn jellyfin_verdict(jellyfin: &JellyfinClient, user: UserRecord, password: &str) -> Verdict {
+    let (Some(linked_id), Some(username)) = (
+        user.jellyfin_user_id.clone(),
+        user.jellyfin_username.clone(),
+    ) else {
+        return Verdict::Wrong;
+    };
+    match jellyfin.authenticate(&username, password).await {
+        Ok(Some(id)) if same_id(&id, &linked_id) => Verdict::Right(user),
+        Ok(Some(_)) => {
+            warn!(
+                "Jellyfin signed in an account other than the one linked to {:?}; refusing the sign-in",
+                user.name
+            );
+            Verdict::Wrong
+        }
+        Ok(None) => Verdict::Wrong,
+        Err(e) => {
+            warn!(
+                "Jellyfin could not check the sign-in for {:?}: {e}",
+                user.name
+            );
+            Verdict::Unreachable
+        }
+    }
+}
+
+/// Sign in with a name and a password.
+///
+/// The throttle is checked first. The name is the user's name or Jellyfin user name, whatever its
+/// case. A local hash that verifies signs in. Otherwise, for a user linked to Jellyfin while
+/// Jellyfin is configured, Jellyfin decides. An empty password never reaches Jellyfin, because
+/// Jellyfin signs a passwordless account in with one. An unknown name still costs one password
+/// check, against a fixed hash made the way a real one is. A success stores a session that lasts
+/// [`SESSION_TTL_SECS`] from `now`. A wrong password counts towards the throttle, a success clears
+/// it, and an unreachable Jellyfin leaves it alone.
+pub async fn sign_in(
+    store: &Store,
+    jellyfin: Option<&JellyfinClient>,
+    throttle: &SignInThrottle,
+    name: &str,
+    password: &str,
+    now: u64,
+) -> SignIn {
+    if let Err(wait) = throttle.check(name, Instant::now()) {
+        return SignIn::Throttled(wait);
+    }
+    let user = find_user(store.all_users().await, name);
+    let hash = user.as_ref().and_then(|u| u.password_hash.clone());
+    let local = match password_matches(throttle, name, password, hash).await {
+        Ok(matched) => matched,
+        Err(wait) => return SignIn::Throttled(wait),
+    };
+    let verdict = match (user, jellyfin) {
+        (None, _) => Verdict::Wrong,
+        (Some(user), _) if local => Verdict::Right(user),
+        (Some(_), _) if password.is_empty() => Verdict::Wrong,
+        (Some(user), Some(jellyfin)) => jellyfin_verdict(jellyfin, user, password).await,
+        (Some(_), None) => Verdict::Wrong,
+    };
+    match verdict {
+        Verdict::Right(user) => {
+            let token = new_token();
+            let session = SessionRecord {
+                user_id: user.id.clone(),
+                expires_at: now.saturating_add(SESSION_TTL_SECS),
+            };
+            if let Err(e) = store.put_session(token.clone(), session).await {
+                warn!("Could not store the session for {:?}: {e}", user.name);
+                return SignIn::SessionNotStored;
+            }
+            throttle.record_success(name);
+            SignIn::Ok { user, token }
+        }
+        Verdict::Wrong => {
+            throttle.record_failure(name, Instant::now());
+            SignIn::WrongCredentials
+        }
+        Verdict::Unreachable => SignIn::JellyfinUnreachable,
     }
 }
 
@@ -247,6 +422,303 @@ mod tests {
         assert!(t.check("sam", later).is_ok());
         t.record_failure("jo", later);
         assert_eq!(t.tracked_names(), 1, "the stale entry is dropped");
+    }
+
+    // ── sign_in ─────────────────────────────────────────────────────────────
+
+    use crate::jellyfin_client::JellyfinClient;
+    use crate::store::Store;
+    use crate::test_loopback::{serve_fn, Loopback, Reply};
+    use crate::users::{add_user, NewUser, Role, SessionRecord, UserRecord};
+
+    async fn user(
+        store: &Store,
+        name: &str,
+        role: Role,
+        password: Option<&str>,
+        jellyfin: Option<(&str, &str)>,
+    ) -> UserRecord {
+        add_user(
+            store,
+            NewUser {
+                name: name.into(),
+                role,
+                password: password.map(String::from),
+                jellyfin: jellyfin.map(|(id, n)| (id.to_string(), n.to_string())),
+            },
+            1,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// A fake Jellyfin sign-in. "jo" with "right" signs in as `0A1B-2C3D` (Jellyfin's id with
+    /// dashes and capitals), "kim" with "right" signs in as some other account, and anything
+    /// else is refused with a 401.
+    async fn jellyfin() -> Loopback {
+        serve_fn(|req| {
+            let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+            let creds: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let signed_in = |id: &str| {
+                Reply::json(
+                    200,
+                    format!(r#"{{"User":{{"Name":"x","ServerId":"srv","Id":"{id}"}}}}"#),
+                )
+            };
+            match (creds["Username"].as_str(), creds["Pw"].as_str()) {
+                (Some("jo"), Some("right")) => signed_in("0A1B-2C3D"),
+                (Some("kim"), Some("right")) => signed_in("ffffffff"),
+                _ => Reply::json(401, "{}"),
+            }
+        })
+        .await
+    }
+
+    fn client(base: &str) -> JellyfinClient {
+        JellyfinClient::new(base.to_string(), "test-key".into(), "/media".into()).unwrap()
+    }
+
+    fn is_ok(outcome: &SignIn) -> bool {
+        matches!(outcome, SignIn::Ok { .. })
+    }
+
+    #[tokio::test]
+    async fn a_name_matches_the_user_name_or_the_jellyfin_name_whatever_its_case() {
+        let store = Store::in_memory();
+        let t = SignInThrottle::new();
+        let sam = user(&store, "Sam", Role::Admin, Some("password1"), None).await;
+        let alex = user(
+            &store,
+            "Alex",
+            Role::User,
+            Some("password2"),
+            Some(("jf-alex", "AlexJ")),
+        )
+        .await;
+        for (name, password, want) in [
+            ("Sam", "password1", &sam),
+            (" sAM ", "password1", &sam),
+            ("alexj", "password2", &alex),
+            ("ALEX", "password2", &alex),
+        ] {
+            match sign_in(&store, None, &t, name, password, 1000).await {
+                SignIn::Ok { user, .. } => assert_eq!(user.id, want.id, "{name}"),
+                _ => panic!("{name} must sign in"),
+            }
+        }
+        assert!(matches!(
+            sign_in(&store, None, &t, "Sam", "password2", 1000).await,
+            SignIn::WrongCredentials
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_success_stores_a_session_for_thirty_days() {
+        let store = Store::in_memory();
+        let sam = user(&store, "Sam", Role::Admin, Some("password1"), None).await;
+        let SignIn::Ok { user, token } = sign_in(
+            &store,
+            None,
+            &SignInThrottle::new(),
+            "Sam",
+            "password1",
+            1000,
+        )
+        .await
+        else {
+            panic!("Sam must sign in");
+        };
+        assert_eq!(user.id, sam.id);
+        assert_eq!(token.len(), 64);
+        assert_eq!(
+            store.get_session(token).await,
+            Some(SessionRecord {
+                user_id: sam.id,
+                expires_at: 1000 + SESSION_TTL_SECS,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_linked_user_signs_in_only_as_the_linked_jellyfin_account() {
+        let server = jellyfin().await;
+        let jf = client(&server.base);
+        let store = Store::in_memory();
+        let t = SignInThrottle::new();
+        user(&store, "Sam", Role::Admin, Some("password1"), None).await;
+        let jo = user(&store, "Jo", Role::User, None, Some(("0a1b2c3d", "jo"))).await;
+        user(&store, "Kim", Role::User, None, Some(("kim-id", "kim"))).await;
+        // Jellyfin's id matches the link without regard to case or dashes.
+        match sign_in(&store, Some(&jf), &t, "Jo", "right", 1000).await {
+            SignIn::Ok { user, .. } => assert_eq!(user.id, jo.id),
+            _ => panic!("Jo must sign in through Jellyfin"),
+        }
+        // Jellyfin accepts Kim's password but signs in an account other than the linked one.
+        assert!(matches!(
+            sign_in(&store, Some(&jf), &t, "Kim", "right", 1000).await,
+            SignIn::WrongCredentials
+        ));
+        // A refusal from Jellyfin is a wrong password, and counts towards the lock.
+        for _ in 0..5 {
+            assert!(matches!(
+                sign_in(&store, Some(&jf), &t, "Jo", "wrong", 1000).await,
+                SignIn::WrongCredentials
+            ));
+        }
+        assert!(matches!(
+            sign_in(&store, Some(&jf), &t, "Jo", "right", 1000).await,
+            SignIn::Throttled(_)
+        ));
+        // Without a Jellyfin client a link signs nobody in.
+        assert!(matches!(
+            sign_in(&store, None, &SignInThrottle::new(), "Jo", "right", 1000).await,
+            SignIn::WrongCredentials
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_local_password_that_verifies_never_asks_jellyfin() {
+        let server = jellyfin().await;
+        let jf = client(&server.base);
+        let store = Store::in_memory();
+        user(
+            &store,
+            "Sam",
+            Role::Admin,
+            Some("password1"),
+            Some(("jf-sam", "sam")),
+        )
+        .await;
+        let outcome = sign_in(
+            &store,
+            Some(&jf),
+            &SignInThrottle::new(),
+            "Sam",
+            "password1",
+            1000,
+        )
+        .await;
+        assert!(is_ok(&outcome));
+        assert!(server.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_empty_password_is_refused_without_asking_jellyfin() {
+        // A Jellyfin account can have no password, and Jellyfin then signs it in with an empty
+        // one. The UI never does.
+        let server = serve_fn(|_| {
+            Reply::json(
+                200,
+                r#"{"User":{"Name":"jo","ServerId":"srv","Id":"jf-jo"}}"#,
+            )
+        })
+        .await;
+        let jf = client(&server.base);
+        let store = Store::in_memory();
+        user(&store, "Sam", Role::Admin, Some("password1"), None).await;
+        user(&store, "Jo", Role::User, None, Some(("jf-jo", "jo"))).await;
+        assert!(matches!(
+            sign_in(&store, Some(&jf), &SignInThrottle::new(), "Jo", "", 1000).await,
+            SignIn::WrongCredentials
+        ));
+        assert!(server.requests.lock().unwrap().is_empty());
+        assert!(is_ok(
+            &sign_in(&store, Some(&jf), &SignInThrottle::new(), "Jo", "x", 1000).await
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unreachable_jellyfin_counts_no_failure() {
+        let jf = client("http://127.0.0.1:9");
+        let store = Store::in_memory();
+        let t = SignInThrottle::new();
+        user(&store, "Sam", Role::Admin, Some("password1"), None).await;
+        user(&store, "Jo", Role::User, None, Some(("jf-jo", "jo"))).await;
+        for _ in 0..6 {
+            assert!(matches!(
+                sign_in(&store, Some(&jf), &t, "Jo", "whatever1", 1000).await,
+                SignIn::JellyfinUnreachable
+            ));
+        }
+        assert!(t.check("jo", Instant::now()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_name_is_wrong_credentials_and_counts_towards_the_lock() {
+        let store = Store::in_memory();
+        let t = SignInThrottle::new();
+        user(&store, "Sam", Role::Admin, Some("password1"), None).await;
+        for _ in 0..5 {
+            assert!(matches!(
+                sign_in(&store, None, &t, "Nobody", "password1", 1000).await,
+                SignIn::WrongCredentials
+            ));
+        }
+        assert!(matches!(
+            sign_in(&store, None, &t, "nobody", "password1", 1000).await,
+            SignIn::Throttled(_)
+        ));
+        // The dummy hash's password signs nobody in either.
+        assert!(matches!(
+            sign_in(&store, None, &t, "Sam", DUMMY_PASSWORD, 1000).await,
+            SignIn::WrongCredentials
+        ));
+    }
+
+    #[test]
+    fn the_dummy_hash_costs_what_a_real_one_does() {
+        let params = |phc: &str| {
+            let parsed = PasswordHash::new(phc).unwrap();
+            (parsed.algorithm.to_string(), parsed.params.to_string())
+        };
+        let real = hash_password("correct horse").unwrap();
+        assert_eq!(params(dummy_hash()), params(&real));
+        assert!(verify_password(DUMMY_PASSWORD, dummy_hash()));
+        assert!(!verify_password("correct horse", dummy_hash()));
+    }
+
+    #[tokio::test]
+    async fn concurrent_attempts_cannot_get_past_the_lock() {
+        // Every attempt passes the first throttle check at once, before any has failed. The
+        // check repeated inside the verification slot is what stops the rest.
+        let store = Store::in_memory();
+        let t = std::sync::Arc::new(SignInThrottle::new());
+        user(&store, "Sam", Role::Admin, Some("password1"), None).await;
+        let attempts: Vec<_> = (0..30)
+            .map(|_| {
+                let (store, t) = (store.clone(), t.clone());
+                tokio::spawn(
+                    async move { sign_in(&store, None, &t, "Sam", "wrongpass1", 1000).await },
+                )
+            })
+            .collect();
+        let mut checked = 0;
+        for attempt in attempts {
+            match attempt.await.unwrap() {
+                SignIn::WrongCredentials => checked += 1,
+                SignIn::Throttled(_) => {}
+                _ => panic!("no other outcome"),
+            }
+        }
+        assert!(
+            (MAX_FAILURES..MAX_FAILURES + VERIFY_SLOTS).contains(&checked),
+            "{checked} passwords were checked"
+        );
+    }
+
+    #[test]
+    fn a_long_name_is_tracked_by_its_first_hundred_characters() {
+        // A sign-in form can carry a 64 KiB name. Keying the map by the whole name would let
+        // 10,000 of them hold over 600 MB.
+        let t = SignInThrottle::new();
+        let t0 = Instant::now();
+        let long = "x".repeat(64 * 1024);
+        for _ in 0..5 {
+            t.record_failure(&long, t0);
+        }
+        assert!(t.check(&"X".repeat(MAX_KEY_CHARS), t0).is_err());
+        assert!(t.check(&"x".repeat(MAX_KEY_CHARS - 1), t0).is_ok());
+        assert_eq!(throttle_key(&long).len(), MAX_KEY_CHARS);
     }
 
     #[test]

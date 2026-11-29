@@ -8,6 +8,7 @@ use debridmoviemapper::rd_client::RealDebridClient;
 use debridmoviemapper::repair::RepairManager;
 use debridmoviemapper::tmdb_client::TmdbClient;
 use debridmoviemapper::torbox_client::TorBoxClient;
+use debridmoviemapper::ui::{is_ui_path, UiService};
 use debridmoviemapper::vfs::DebridVfs;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -117,33 +118,43 @@ fn is_trakt_path(p: &str) -> bool {
     p == "/trakt" || p.starts_with("/trakt/")
 }
 
-/// Route one request: the local-network Trakt enrolment paths (`is_trakt_path`) to `enrolment`, or
-/// a 404 when enrolment is off (Trakt is not configured), and everything else to WebDAV. Generic
-/// over the request body, as both handlers are, so a test can route a `Request<Body>`.
+/// A plain-text 404, built infallibly (Response::new + status_mut), so the per-request path
+/// carries no panic site.
+fn not_found(text: &str) -> hyper::Response<dav_server::body::Body> {
+    let mut resp = hyper::Response::new(dav_server::body::Body::from(text.to_string()));
+    *resp.status_mut() = hyper::StatusCode::NOT_FOUND;
+    resp
+}
+
+/// Route one request: the web UI's paths (`is_ui_path`) to `ui`, the local-network Trakt
+/// enrolment paths (`is_trakt_path`) to `enrolment`, and everything else to WebDAV. A missing
+/// service answers its paths 404: enrolment is off when Trakt is not configured, and production
+/// always passes a UI. Generic over the request body, as the handlers are, so a test can route a
+/// `Request<Body>`.
 async fn route<B>(
     req: Request<B>,
     dav: &DavHandler,
     enrolment: Option<&EnrolmentService>,
+    ui: Option<&UiService>,
 ) -> hyper::Response<dav_server::body::Body>
 where
-    B: hyper::body::Body,
+    B: hyper::body::Body + Send + 'static,
     B::Data: bytes::Buf + Send + 'static,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
-    if !is_trakt_path(req.uri().path()) {
+    let path = req.uri().path();
+    if is_ui_path(path) {
+        return match ui {
+            Some(ui) => ui.handle(req).await,
+            None => not_found("The web UI is not enabled"),
+        };
+    }
+    if !is_trakt_path(path) {
         return dav.handle(req).await;
     }
     match enrolment {
         Some(enrolment) => enrolment.handle(req).await,
-        None => {
-            // Built infallibly (Response::new + status_mut), so the per-request path carries no
-            // panic site.
-            let mut resp = hyper::Response::new(dav_server::body::Body::from(
-                "Trakt enrolment is not enabled".to_string(),
-            ));
-            *resp.status_mut() = hyper::StatusCode::NOT_FOUND;
-            resp
-        }
+        None => not_found("Trakt enrolment is not enabled"),
     }
 }
 
@@ -538,6 +549,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         info!("Trakt enrolment page available at /trakt/accounts");
     }
 
+    // The web UI, served on the same listener under `/ui`.
+    let ui = Arc::new(UiService::new(app_state.clone()));
+    info!("Web UI available at /ui");
+
     let addr = SocketAddr::from(([0, 0, 0, 0], app_state.config.port));
     let listener = TcpListener::bind(addr).await?;
     info!("WebDAV server listening on http://{}", addr);
@@ -573,12 +588,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    // Every request is routed by `route`: the `/trakt*` paths to the enrolment service (or a 404
-    // when Trakt isn't configured), everything else to WebDAV.
+    // Every request is routed by `route`: the `/ui` paths to the web UI, the `/trakt*` paths to the
+    // enrolment service (or a 404 when Trakt isn't configured), everything else to WebDAV.
     let handler = move |req: Request<hyper::body::Incoming>| {
         let dav_handler = dav_handler.clone();
         let enrolment = enrolment.clone();
-        async move { route(req, &dav_handler, enrolment.as_deref()).await }
+        let ui = ui.clone();
+        async move { route(req, &dav_handler, enrolment.as_deref(), Some(&ui)).await }
     };
     serve(
         listener,
@@ -1039,11 +1055,34 @@ mod tests {
                 .unwrap()
         };
         for path in ["/trakt", "/trakt/accounts"] {
-            let resp = route(request(path), &dav, None).await;
+            let resp = route(request(path), &dav, None, None).await;
             assert_eq!(resp.status(), hyper::StatusCode::NOT_FOUND, "{path}");
         }
         for path in ["/", "/Movies/x.mkv", "/traktor"] {
-            let resp = route(request(path), &dav, None).await;
+            let resp = route(request(path), &dav, None, None).await;
+            assert_ne!(resp.status(), hyper::StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn route_sends_ui_paths_to_the_ui_and_the_rest_to_webdav() {
+        // With no UI service, `route` answers a UI path 404 itself. A DavHandler with no
+        // filesystem answers every non-OPTIONS request 405, so a 404 shows the request never
+        // reached WebDAV and anything else shows it did. `UiService::handle` itself is tested in
+        // the library.
+        let dav = DavHandler::builder().build_handler();
+        let request = |path: &str| {
+            Request::builder()
+                .uri(path)
+                .body(dav_server::body::Body::empty())
+                .unwrap()
+        };
+        for path in ["/ui", "/ui/signin"] {
+            let resp = route(request(path), &dav, None, None).await;
+            assert_eq!(resp.status(), hyper::StatusCode::NOT_FOUND, "{path}");
+        }
+        for path in ["/", "/Movies/x.mkv", "/uix"] {
+            let resp = route(request(path), &dav, None, None).await;
             assert_ne!(resp.status(), hyper::StatusCode::NOT_FOUND, "{path}");
         }
     }
