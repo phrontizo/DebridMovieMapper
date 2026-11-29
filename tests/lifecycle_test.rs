@@ -425,12 +425,17 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
     // A zero idle window: with nothing read through this process, the library counts as idle at
     // once, so the removal isn't deferred.
     let read_activity = Arc::new(ReadActivity::new());
-    // The runs' configuration: every setting at its default, as the engine's.
-    let config = test_config().get();
+    // The runs' configuration: every setting at its default, as the engine's, but a removal delay
+    // of 0; and the same with a day's delay.
+    let with_delay = |secs: u64| {
+        let mut config = (*test_config().get()).clone();
+        config.watchlist.removal_delay_secs = secs;
+        config
+    };
+    let config = with_delay(0);
+    let a_day = with_delay(86_400);
     let run = || ReconcileRun {
         now: debridmoviemapper::now_unix_secs(),
-        removal_delay_secs: 0,
-        fetch_budget: 60,
         config: &config,
     };
 
@@ -612,7 +617,7 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
             &read_activity,
             Duration::ZERO,
             ReconcileRun {
-                removal_delay_secs: 86_400,
+                config: &a_day,
                 ..run()
             },
         )

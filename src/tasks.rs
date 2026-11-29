@@ -253,10 +253,10 @@ struct ScanState {
             (crate::rd_client::TorrentInfo, MediaMetadata),
         ),
     >,
-    /// The seconds of scan interval since the last daily prune tick, `None` before the first: the
-    /// start-up tick is one, and the next is the first tick a day or more after it ([`PRUNE_EVERY`]).
-    /// Each tick adds the interval of its own configuration.
-    since_prune_secs: Option<u64>,
+    /// When the last daily prune tick started, `None` before the first: the start-up tick is one,
+    /// and the next is the first tick that starts a day or more after it by the clock
+    /// ([`PRUNE_EVERY`]), whatever the scan interval did meanwhile.
+    last_prune_at: Option<tokio::time::Instant>,
     /// Consecutive wholesale-empty listings, and when the first of them came (see
     /// `empty_listing_is_suspect`).
     consecutive_empty: u32,
@@ -282,7 +282,7 @@ impl ScanState {
         Self {
             seen_torrents,
             tmdb_retry: HashMap::new(),
-            since_prune_secs: None,
+            last_prune_at: None,
             consecutive_empty: 0,
             first_empty_at: None,
             maintenance_due: false,
@@ -292,11 +292,11 @@ impl ScanState {
     }
 }
 
-/// How long after a daily prune tick the next one is due, in seconds of scan interval. The blacklist
-/// is pruned on start-up and then roughly daily, so it can't grow unbounded over the deployment's
-/// lifetime (which would also slow the O(total) blacklist read paths). With a scan interval of a
-/// day or more, every tick is a prune tick.
-const PRUNE_EVERY: u64 = 86_400;
+/// How long after a daily prune tick the next one is due. The blacklist is pruned on start-up and
+/// then roughly daily, so it can't grow unbounded over the deployment's lifetime (which would also
+/// slow the O(total) blacklist read paths). With a scan interval of a day or more, every tick is a
+/// prune tick.
+const PRUNE_EVERY: Duration = Duration::from_secs(86_400);
 
 /// Fetch again the files of the listed `downloaded` torrents in `fileless` (index into
 /// `current_data`, torrent id), whose cached identification lists no emittable video file, once
@@ -462,9 +462,11 @@ async fn scan_tick(
     } = app;
     // The tick's configuration: a change made while it runs applies from the next tick.
     let config = app.config.get();
-    let is_prune_tick = state.since_prune_secs.is_none_or(|n| n >= PRUNE_EVERY);
+    let is_prune_tick = state
+        .last_prune_at
+        .is_none_or(|at| at.elapsed() >= PRUNE_EVERY);
     if is_prune_tick {
-        state.since_prune_secs = Some(0);
+        state.last_prune_at = Some(tokio::time::Instant::now());
         state.maintenance_due = true;
         // At start-up and once a day: the gate holds everything back until setup is finished, and
         // every job that skips for it says so at debug only.
@@ -501,9 +503,6 @@ async fn scan_tick(
             Err(e) => warn!("Could not prune the removed hashes: {e}"),
         }
     }
-    state.since_prune_secs = state
-        .since_prune_secs
-        .map(|n| n.saturating_add(config.scan_interval_secs));
     // Consume repair replacements (new_id → old_id) before the listing: `prune_health_status` keeps
     // a repaired torrent's health entry only while its replacement is waiting here, so a repair that
     // completes during this tick must still be waiting for the next one. A skipped tick puts them
@@ -3115,12 +3114,10 @@ async fn execute_acquire(
 pub struct ReconcileRun<'a> {
     /// The time of the run (unix secs).
     pub now: u64,
-    /// `REMOVAL_DELAY_SECS`: how long a title stays after it left its last list.
-    pub removal_delay_secs: u64,
-    /// `FETCH_BUDGET_PER_RUN`: how many searches the run may start.
-    pub fetch_budget: usize,
-    /// The configuration the run took when it started: every fetch it starts runs under it
-    /// (`AcquisitionEngine::acquire_under`).
+    /// The configuration the run took when it started, its one source of settings: the removal
+    /// delay (`REMOVAL_DELAY_SECS`, how long a title stays after it left its last list), the fetch
+    /// budget (`FETCH_BUDGET_PER_RUN`, how many searches the run may start), and everything every
+    /// fetch it starts runs under (`AcquisitionEngine::acquire_under`).
     pub config: &'a crate::config::Config,
 }
 
@@ -3165,7 +3162,7 @@ async fn start_leaving_if_unlisted_after_fetch(
 
 /// The reconcile job: fetch the listed movies the library lacks or has lost (recording each
 /// lister in the provenance), and remove every copy of a title nobody has listed for
-/// `run.removal_delay_secs`. Idempotent — re-derives every decision from the store + provider
+/// `REMOVAL_DELAY_SECS` (from `run.config`). Idempotent — re-derives every decision from the store + provider
 /// listing each call. Until first-start setup is finished it returns at once. A listing that cannot
 /// be fetched ends the run without action; a removal waits for an idle library (`execute_remove`)
 /// and is retried on a later run.
@@ -3178,7 +3175,7 @@ async fn start_leaving_if_unlisted_after_fetch(
 /// misses before the next removal starts (a failure there is logged at warn and the run goes on).
 /// Fetches go in
 /// [`crate::fetch_pacing::ui_first`] order, and a
-/// [`crate::fetch_pacing::FetchPacer`] admits at most `run.fetch_budget` of them, none whose last
+/// [`crate::fetch_pacing::FetchPacer`] admits at most `FETCH_BUDGET_PER_RUN` of them, none whose last
 /// search found nothing too recently. A fetch that records a copy of a title on no list starts it
 /// leaving ([`start_leaving_if_unlisted_after_fetch`]).
 pub async fn reconcile_wanted(
@@ -3219,7 +3216,8 @@ pub async fn reconcile_wanted(
             return;
         }
     }
-    let ops = match plan_reconcile_ops(store, &torrents, run.now, run.removal_delay_secs).await {
+    let removal_delay_secs = run.config.watchlist.removal_delay_secs;
+    let ops = match plan_reconcile_ops(store, &torrents, run.now, removal_delay_secs).await {
         Ok(ops) => ops,
         Err(e) => {
             warn!(
@@ -3313,7 +3311,8 @@ pub async fn reconcile_wanted(
         ReconcileOp::Acquire { ui_added_at, .. } => *ui_added_at,
         ReconcileOp::Remove { .. } => None,
     });
-    let mut pacer = crate::fetch_pacing::FetchPacer::load(store, run.fetch_budget, run.now).await;
+    let fetch_budget = run.config.watchlist.fetch_budget_per_run;
+    let mut pacer = crate::fetch_pacing::FetchPacer::load(store, fetch_budget, run.now).await;
     // Once an add finds the provider busy (TorBox at its active-download limit queues every add,
     // and its client deletes the queued entry), every later acquire would scrape, list, add and
     // delete for nothing: skip them until the next reconcile. A skipped fetch spends no budget.
@@ -4036,6 +4035,13 @@ pub(crate) mod test_support {
         test_config(false).get()
     }
 
+    /// [`default_config`] with `REMOVAL_DELAY_SECS` at `delay`.
+    pub(crate) fn config_with_delay(delay: u64) -> crate::config::Config {
+        let mut config = (*default_config()).clone();
+        config.watchlist.removal_delay_secs = delay;
+        config
+    }
+
     /// [`default_config`] with `FETCH_BUDGET_PER_RUN` at `budget`.
     pub(crate) fn config_with_budget(budget: usize) -> crate::config::Config {
         let mut config = (*default_config()).clone();
@@ -4211,8 +4217,6 @@ pub(crate) mod test_support {
         }
     }
 
-    /// A cached stream every scrape returns, whatever title or episode it is asked for (the mock
-    /// scraper ignores the request).
     /// A scraper that answers each search from `answers`, keyed by IMDB id, season and episode
     /// (nothing for any other search), and on its first search sets the configuration in `save` on
     /// its handle: an admin's save landing while a run searches.
@@ -4259,6 +4263,8 @@ pub(crate) mod test_support {
         }
     }
 
+    /// A cached stream every scrape returns, whatever title or episode it is asked for (the mock
+    /// scraper ignores the request).
     pub(super) fn any_title_candidate(hash: &str) -> crate::release::RawCandidate {
         crate::release::RawCandidate {
             name: "Torrentio\n1080p".into(),
@@ -9582,9 +9588,7 @@ mod reconcile_wanted_tests {
             Duration::from_secs(300),
             ReconcileRun {
                 now: 10_000_000,
-                removal_delay_secs: 0,
-                fetch_budget: 60,
-                config: &super::test_support::default_config(),
+                config: &super::test_support::config_with_delay(0),
             },
         )
         .await;
@@ -9640,8 +9644,6 @@ mod reconcile_wanted_tests {
                 Duration::from_secs(300),
                 ReconcileRun {
                     now,
-                    removal_delay_secs: 604_800,
-                    fetch_budget: 60,
                     config: &config,
                 },
             )
@@ -9758,8 +9760,6 @@ mod reconcile_wanted_tests {
         let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
         let run = ReconcileRun {
             now: 1_000 + 604_800,
-            removal_delay_secs: 604_800,
-            fetch_budget: 60,
             config: &super::test_support::default_config(),
         };
         assert_eq!(
@@ -9844,8 +9844,6 @@ mod reconcile_wanted_tests {
             Duration::from_secs(300),
             ReconcileRun {
                 now: 1_000 + 604_800,
-                removal_delay_secs: 604_800,
-                fetch_budget: 60,
                 config: &super::test_support::default_config(),
             },
         )
@@ -9934,9 +9932,7 @@ mod reconcile_wanted_tests {
             Duration::from_secs(300),
             ReconcileRun {
                 now: 100,
-                removal_delay_secs: 0,
-                fetch_budget: 60,
-                config: &super::test_support::default_config(),
+                config: &super::test_support::config_with_delay(0),
             },
         )
         .await;
@@ -10008,9 +10004,7 @@ mod reconcile_wanted_tests {
                 Duration::from_secs(300),
                 ReconcileRun {
                     now,
-                    removal_delay_secs: 604_800,
-                    fetch_budget,
-                    config: &super::test_support::default_config(),
+                    config: &super::test_support::config_with_budget(fetch_budget),
                 },
             )
             .await
@@ -10280,8 +10274,6 @@ mod reconcile_wanted_tests {
                 Duration::from_secs(300),
                 ReconcileRun {
                     now: 1000,
-                    removal_delay_secs: 604_800,
-                    fetch_budget: 60,
                     config: &super::test_support::default_config(),
                 },
             )
@@ -10361,8 +10353,6 @@ mod reconcile_wanted_tests {
             Duration::from_secs(300),
             ReconcileRun {
                 now: 1000,
-                removal_delay_secs: 604_800,
-                fetch_budget: 60,
                 config: &config,
             },
         )
@@ -10391,8 +10381,6 @@ mod reconcile_wanted_tests {
         let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
         let run = ReconcileRun {
             now: 10_000_000,
-            removal_delay_secs: 604_800,
-            fetch_budget: 60,
             config: &super::test_support::default_config(),
         };
         reconcile_wanted(
@@ -10550,8 +10538,6 @@ mod reconcile_wanted_tests {
         let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
         let run = ReconcileRun {
             now: 10_000_000,
-            removal_delay_secs: 604_800,
-            fetch_budget: 60,
             config: &super::test_support::default_config(),
         };
         reconcile_wanted(
@@ -14116,7 +14102,7 @@ mod scan_tick_tests {
 
     /// While setup is not finished, the scan loop says so at warn on its first tick (start-up) and
     /// on each daily prune tick, and not on the ticks between. Once setup is finished it does not.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_scan_loop_warns_that_setup_is_pending_at_start_up_and_once_a_day() {
         const SAYS: &str = "First-start setup is not finished: nothing is fetched, upgraded or \
                             removed until an admin finishes it at /ui.";
@@ -14124,7 +14110,7 @@ mod scan_tick_tests {
         let store = Store::in_memory();
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
         let app = super::test_support::app_before_setup(store.clone(), provider, None, false).await;
-        // A 60 s scan makes one prune tick in 1440.
+        // The prune tick after the start-up one comes a day later on the (paused) clock.
         let mut state = ScanState::new(HashMap::new());
         let (_, logs) = crate::test_log::capture_async(
             tracing::Level::WARN,
@@ -14138,7 +14124,7 @@ mod scan_tick_tests {
         )
         .await;
         assert!(!logs.contains(SAYS), "the next tick: {logs}");
-        state.since_prune_secs = Some(PRUNE_EVERY);
+        tokio::time::advance(PRUNE_EVERY).await;
         let (_, logs) = crate::test_log::capture_async(
             tracing::Level::WARN,
             scan_tick(&app, &mut state, &mut shutdown),
@@ -14258,13 +14244,37 @@ mod scan_tick_tests {
         );
     }
 
-    /// The daily prune tick is the first tick a day or more after the last one, each tick counting
-    /// the scan interval of its own configuration, so a change of the interval neither brings the
-    /// next one forward nor puts it off. At 6 hours the ticks come at 0, 6, 12 and 18 hours; with
-    /// the interval raised to 12 hours before the 18-hour tick, that tick is no prune tick (18 hours
-    /// have passed) and the 30-hour one is. From 12 hours lowered to 6 before the 24-hour tick, the
-    /// 24-hour tick is a prune tick.
-    #[tokio::test]
+    /// One wait between ticks, as the scan loop waits it (`sleep_until_next_scan`). With
+    /// `change_to`, the scan interval becomes that many seconds an hour into the wait, which then
+    /// waits the new interval out from the change.
+    async fn wait_between_ticks(
+        app: &AppState,
+        changed: &mut tokio::sync::watch::Receiver<u64>,
+        shutdown: &mut tokio::sync::watch::Receiver<bool>,
+        change_to: Option<u64>,
+    ) {
+        let change = async {
+            if let Some(secs) = change_to {
+                tokio::time::advance(Duration::from_secs(3600)).await;
+                let mut config = (*app.config.get()).clone();
+                config.scan_interval_secs = secs;
+                app.config.set(config);
+            }
+        };
+        let (woke, ()) = tokio::join!(
+            sleep_until_next_scan(&app.config, changed, shutdown),
+            change
+        );
+        assert!(woke, "the wait ended by its interval");
+    }
+
+    /// The daily prune tick is the first tick a day or more after the last one, by the clock, so a
+    /// change of the scan interval neither puts the next one off nor brings it forward. The ticks
+    /// come as the scan loop runs them, and each change lands an hour into a wait. Raised from 6 h
+    /// to 12 h in the wait after the 12 h tick, the next tick comes at 25 h, a day after the last
+    /// prune, and prunes. Lowered from 12 h to 6 h in the wait after the 12 h tick, the next tick
+    /// comes at 19 h and does not prune, and the one at 25 h does.
+    #[tokio::test(start_paused = true)]
     async fn the_daily_maintenance_tick_follows_a_changed_scan_interval() {
         let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
@@ -14275,36 +14285,39 @@ mod scan_tick_tests {
             config.scan_interval_secs = secs;
             app.config.set(config);
         };
+        let mut changed = app.config.changed();
 
         scan_every(21_600);
         let mut state = ScanState::new(HashMap::new());
-        for (hours, prunes) in [(0, true), (6, false), (12, false)] {
+        for (hours, change_to, prunes) in [
+            (0, None, true),
+            (6, None, false),
+            (12, None, false),
+            (25, Some(43_200), true),
+            (37, None, false),
+        ] {
+            if hours > 0 {
+                wait_between_ticks(&app, &mut changed, &mut shutdown, change_to).await;
+            }
             assert_eq!(
                 a_prune_tick(&app, &mut state, &mut shutdown).await,
                 prunes,
                 "raised, {hours} h"
             );
         }
-        scan_every(43_200);
-        for (hours, prunes) in [(18, false), (30, true)] {
-            assert_eq!(
-                a_prune_tick(&app, &mut state, &mut shutdown).await,
-                prunes,
-                "raised, {hours} h"
-            );
-        }
 
         scan_every(43_200);
+        changed.mark_unchanged();
         let mut state = ScanState::new(HashMap::new());
-        for (hours, prunes) in [(0, true), (12, false)] {
-            assert_eq!(
-                a_prune_tick(&app, &mut state, &mut shutdown).await,
-                prunes,
-                "lowered, {hours} h"
-            );
-        }
-        scan_every(21_600);
-        for (hours, prunes) in [(24, true), (30, false)] {
+        for (hours, change_to, prunes) in [
+            (0, None, true),
+            (12, None, false),
+            (19, Some(21_600), false),
+            (25, None, true),
+        ] {
+            if hours > 0 {
+                wait_between_ticks(&app, &mut changed, &mut shutdown, change_to).await;
+            }
             assert_eq!(
                 a_prune_tick(&app, &mut state, &mut shutdown).await,
                 prunes,
@@ -14476,8 +14489,6 @@ mod scan_tick_tests {
         let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
         let run = ReconcileRun {
             now: crate::now_unix_secs(),
-            removal_delay_secs: 604_800,
-            fetch_budget: 60,
             config: &super::test_support::default_config(),
         };
         reconcile_wanted(

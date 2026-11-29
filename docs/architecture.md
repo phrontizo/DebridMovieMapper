@@ -73,7 +73,8 @@ The jobs get their settings from `AppState::config`, a `config::ConfigHandle` ov
 Each run takes one snapshot of it when it starts (`ConfigHandle::get`) and uses that snapshot to its end, helpers included, so a change applies from the next run: the scan tick, the reconcile run, the episode monitor's run and the upgrade pass (`upgrade::UpgradePass`) each take theirs.
 A run hands its snapshot to the acquisition engine too: the scan tick's `observe`, the fetches of the reconcile run and the episode monitor's run, and a title page's check all go through the engine's `_under` forms (`observe_under`, `acquire_under`, `rank_candidates_under`), which take the caller's configuration.
 The engine holds the same handle, and its `acquire`, `observe` and `rank_candidates` read it once when they start, for a caller that is not inside a run.
-A save never starts an upgrade pass: after a change that turns the engine on, the first pass comes one interval later, or when the start-up grace ends if that is later.
+A save never starts an upgrade pass: the end of the start-up grace is fixed when the upgrade job starts, and after a change that turns the engine on, the first pass comes one interval later, or when the start-up grace ends if that is later.
+The daily prune tick of the scan loop is timed by the clock, so a change of the scan interval does not move it either.
 Each schedule reads its interval before each wait, and a change of the configuration wakes a waiting job: when its interval now reads differently it waits the new one out from that moment, without running early, and otherwise it goes on waiting as it was.
 The WebDAV file system reads `CDN_FIRST_READ_MB` from the handle each time it opens a file, and the web UI reads the handle on each request.
 Nothing changes the configuration at run time yet.

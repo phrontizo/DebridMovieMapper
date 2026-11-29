@@ -654,9 +654,9 @@ impl AcquisitionEngine {
         // unknown/unsettled coverage) and is confirmed present on the provider, the request is
         // already acquired — short-circuit regardless of rank order. Without this, a higher-ranked
         // NON-owned candidate would be `add_magnet`'d (a DUPLICATE torrent) even though a
-        // lower-ranked owned+present candidate exists. A present owned copy of the show that does NOT provide the episode (a
-        // pack with only some files selected) is no short-circuit — the episode would never be
-        // added — and the add loop never re-adds it either. A transient listing failure (inner
+        // lower-ranked owned+present candidate exists. A present owned copy of the show that does
+        // NOT provide the episode (a pack with only some files selected) is no short-circuit — the
+        // episode would never be added — and the add loop never re-adds it either. A transient listing failure (inner
         // `None`) preserves the old idempotent behaviour (treat an owned record as present) rather
         // than re-adding on a listing blip.
         //
