@@ -318,7 +318,7 @@ impl RealDebridClient {
     /// Test-only: point the client at a loopback base URL (e.g. `http://127.0.0.1:PORT`) so the
     /// higher-level endpoint methods can be exercised without hitting the live RD API.
     #[cfg(test)]
-    fn with_base_url(mut self, base_url: String) -> Self {
+    pub(crate) fn with_base_url(mut self, base_url: String) -> Self {
         self.base_url = base_url.trim_end_matches('/').to_string();
         self
     }
@@ -948,6 +948,27 @@ impl crate::provider::DebridProvider for RealDebridClient {
         if let Some(link) = loc.link.as_deref() {
             self.invalidate_unrestrict_cache(link).await;
         }
+    }
+
+    /// The `id` of `GET /user`, sent once with the read path's timeout. The answer also holds the
+    /// account's user name and e-mail address; only `id` is read from it.
+    async fn account_id(&self) -> Result<String, crate::error::AppError> {
+        let url = format!("{}/user", self.base_url);
+        // Decoded as a `Value`, so no decode error can quote a field of the answer.
+        let user: serde_json::Value = self
+            .fetch_with_retry_n(
+                || {
+                    self.client
+                        .get(&url)
+                        .timeout(crate::provider::READ_PATH_REQUEST_TIMEOUT)
+                },
+                &[],
+                crate::provider::IDENTITY_READ_ATTEMPTS,
+            )
+            .await?;
+        crate::provider::id_text(&user["id"]).ok_or_else(|| {
+            crate::error::AppError::Http(synthetic_bad_gateway(b"the account answer holds no id"))
+        })
     }
 }
 
@@ -1761,6 +1782,72 @@ mod tests {
                 <= 3 * crate::provider::READ_PATH_REQUEST_TIMEOUT + Duration::from_secs(5),
             "the read-path budget must bound each attempt, took {:?}",
             started.elapsed()
+        );
+    }
+
+    /// The token the account tests send, which no error or log line may carry.
+    const ACCOUNT_TOKEN: &str = "rd-account-token-7f3a";
+
+    /// `GET /user` answers the account's id, with its user name and e-mail beside it; the client
+    /// returns the id as the text of the number and sends one request with the token.
+    #[tokio::test]
+    async fn account_id_reads_the_id_the_provider_returns() {
+        use crate::provider::DebridProvider as _;
+        let server = crate::test_loopback::serve_fn(|_| {
+            crate::test_loopback::Reply::json(
+                200,
+                r#"{"id":31415926,"username":"someone","email":"someone@example.com",
+                    "points":0,"locale":"en","avatar":"","type":"premium","premium":0,
+                    "expiration":"2027-01-01T00:00:00.000Z"}"#,
+            )
+        })
+        .await;
+        let client = RealDebridClient::new(ACCOUNT_TOKEN.to_string())
+            .unwrap()
+            .with_base_url(server.base.clone());
+
+        assert_eq!(client.account_id().await.unwrap(), "31415926");
+        let heads = server.heads();
+        assert_eq!(heads.len(), 1, "one request");
+        assert!(heads[0].starts_with("GET /user HTTP/1.1"), "{}", heads[0]);
+        assert!(
+            heads[0]
+                .to_ascii_lowercase()
+                .contains(&format!("authorization: bearer {ACCOUNT_TOKEN}")),
+            "{}",
+            heads[0]
+        );
+    }
+
+    /// A refused token (RD's 401 `bad_token`) is an `AppError::Http` that carries the 401, so a
+    /// connection test can say the token was refused. It is not retried, and neither the error nor
+    /// the log line names the token.
+    #[tokio::test]
+    async fn account_id_maps_a_401_to_an_error_that_names_no_token() {
+        use crate::provider::DebridProvider as _;
+        let server = crate::test_loopback::serve_fn(|_| {
+            crate::test_loopback::Reply::json(401, r#"{"error":"bad_token","error_code":8}"#)
+        })
+        .await;
+        let client = RealDebridClient::new(ACCOUNT_TOKEN.to_string())
+            .unwrap()
+            .with_base_url(server.base.clone());
+
+        let (result, logs) =
+            crate::test_log::capture_async(tracing::Level::DEBUG, client.account_id()).await;
+        let e = result.unwrap_err();
+        assert!(
+            matches!(&e, crate::error::AppError::Http(h)
+                if h.status() == Some(reqwest::StatusCode::UNAUTHORIZED)),
+            "{e:?}"
+        );
+        assert!(!e.to_string().contains(ACCOUNT_TOKEN), "{e}");
+        assert!(!format!("{e:?}").contains(ACCOUNT_TOKEN), "{e:?}");
+        assert!(!logs.contains(ACCOUNT_TOKEN), "{logs}");
+        assert_eq!(
+            server.connections.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a refused token is not asked again"
         );
     }
 

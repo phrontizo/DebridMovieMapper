@@ -98,14 +98,13 @@ impl JellyfinClient {
         // startup but then fails EVERY `notify_changes` — 15s of dead sleep + a confusing per-scan
         // "Failed to notify Jellyfin" warning — for the deployment's life. Fail loudly at startup
         // instead (from_values logs a clear "Failed to create Jellyfin client"), like the API-key
-        // check.
+        // check. Neither error names the address or its scheme: an address can hold a user name and
+        // a password, and a schemeless one parses with the user name as its scheme. The parser's
+        // own reason ("invalid port number") quotes nothing of it.
         let parsed = reqwest::Url::parse(&url)
-            .map_err(|e| format!("JELLYFIN_URL is not a valid URL ({url:?}): {e}"))?;
+            .map_err(|e| format!("the Jellyfin address is not a valid URL ({e})"))?;
         if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(format!(
-                "JELLYFIN_URL must be an http(s) URL, got scheme {:?} in {url:?}",
-                parsed.scheme()
-            ));
+            return Err("the Jellyfin address must start with http:// or https://".to_string());
         }
         // The key is sent as the quoted `Token` parameter of `Authorization: MediaBrowser …`, so a
         // character that would end or split that parameter is refused (Jellyfin keys are hex).
@@ -541,13 +540,15 @@ impl JellyfinClient {
     }
 
     /// Send the request `build` makes and read the whole answer. A transport failure (one while
-    /// the body is read included), a 429 and a 5xx are retried [`READ_RETRIES`] times,
-    /// [`READ_RETRY_DELAY`] apart; any other answer is returned with its status for the caller
-    /// to judge. `what` names the request in logs and errors, and nothing else about the request
-    /// is logged, so a sign-in's password never is. Errors carry no URL.
+    /// the body is read included), a 429 and a 5xx are retried `max_retries` times
+    /// ([`READ_RETRIES`] for a read or a sign-in), [`READ_RETRY_DELAY`] apart; once they are
+    /// used up, a status is an `AppError::UpstreamStatus`. Any other answer is returned with its
+    /// status for the caller to judge. `what` names the request in logs and errors, and nothing
+    /// else about the request is logged, so a sign-in's password never is. Errors carry no URL.
     async fn exchange(
         &self,
         what: &str,
+        max_retries: u32,
         build: impl Fn() -> reqwest::RequestBuilder,
     ) -> Result<(StatusCode, bytes::Bytes), AppError> {
         let mut retries = 0;
@@ -565,11 +566,12 @@ impl JellyfinClient {
                 Err(e) if e.is_builder() => return Err(AppError::Http(e.without_url())),
                 Err(e) => Transient::Transport(e.without_url()),
             };
-            if retries == READ_RETRIES {
+            if retries == max_retries {
                 return Err(match failure {
-                    Transient::Status(status) => {
-                        AppError::Upstream(format!("Jellyfin {what}: status {status}"))
-                    }
+                    Transient::Status(status) => AppError::UpstreamStatus {
+                        what: format!("Jellyfin {what}"),
+                        status,
+                    },
                     Transient::Transport(e) => AppError::Http(e),
                 });
             }
@@ -579,23 +581,36 @@ impl JellyfinClient {
                 Transient::Transport(e) => error_chain(e),
             };
             warn!(
-                "Jellyfin {what} failed ({why}); retry {retries}/{READ_RETRIES} in {}s",
+                "Jellyfin {what} failed ({why}); retry {retries}/{max_retries} in {}s",
                 READ_RETRY_DELAY.as_secs()
             );
             tokio::time::sleep(READ_RETRY_DELAY).await;
         }
     }
 
-    /// GET `path` with `query` and the API key, and parse a 2xx answer as `T`.
+    /// GET `path` with `query` and the API key, and parse a 2xx answer as `T`. Another status is
+    /// an `AppError::UpstreamStatus`.
     async fn get_json<T: DeserializeOwned>(
         &self,
         what: &str,
         path: &str,
         query: &[(&str, &str)],
     ) -> Result<T, AppError> {
+        self.get_json_retrying(what, path, query, READ_RETRIES)
+            .await
+    }
+
+    /// [`Self::get_json`] with `max_retries` retries of a transient failure ([`Self::exchange`]).
+    async fn get_json_retrying<T: DeserializeOwned>(
+        &self,
+        what: &str,
+        path: &str,
+        query: &[(&str, &str)],
+        max_retries: u32,
+    ) -> Result<T, AppError> {
         let url = format!("{}{path}", self.url);
         let (status, body) = self
-            .exchange(what, || {
+            .exchange(what, max_retries, || {
                 self.http
                     .get(&url)
                     .header(AUTHORIZATION, self.auth_header.clone())
@@ -603,9 +618,10 @@ impl JellyfinClient {
             })
             .await?;
         if !status.is_success() {
-            return Err(AppError::Upstream(format!(
-                "Jellyfin {what}: status {status}"
-            )));
+            return Err(AppError::UpstreamStatus {
+                what: format!("Jellyfin {what}"),
+                status,
+            });
         }
         serde_json::from_slice(&body)
             .map_err(|e| AppError::Upstream(format!("Jellyfin {what}: unreadable answer ({e})")))
@@ -678,6 +694,21 @@ impl JellyfinClient {
         Ok(series_tmdb_ids(series))
     }
 
+    /// The server's own id: the `Id` that `GET /System/Info` answers with the API key, as text,
+    /// exactly as Jellyfin sends it. The settings record keeps it to tell a new address or key for
+    /// the same server from another server (rule 16 of the settings design). It names a
+    /// household's server, so it is never logged, put in an error or shown. The request is sent
+    /// once, with no retry: the scan tick that reads it tries again at its next run.
+    pub async fn server_id(&self) -> Result<String, AppError> {
+        // Decoded as a `Value`, so no decode error can quote a field of the answer.
+        let info: serde_json::Value = self
+            .get_json_retrying("server information", "/System/Info", &[], 0)
+            .await?;
+        crate::provider::id_text(&info["Id"]).ok_or_else(|| {
+            AppError::Upstream("Jellyfin server information: the answer holds no id".to_string())
+        })
+    }
+
     /// Every account on the Jellyfin server.
     pub async fn users(&self) -> Result<Vec<JellyfinUser>, AppError> {
         let users: Vec<WireUser> = self.get_json("user list", "/Users", &[]).await?;
@@ -701,7 +732,7 @@ impl JellyfinClient {
         let url = format!("{}/Users/AuthenticateByName", self.url);
         let credentials = serde_json::json!({ "Username": username, "Pw": password });
         let (status, body) = self
-            .exchange("sign-in", || {
+            .exchange("sign-in", READ_RETRIES, || {
                 self.http
                     .post(&url)
                     .header(
@@ -719,9 +750,10 @@ impl JellyfinClient {
                 })?;
                 Ok(Some(signed_in.user.id))
             }
-            status => Err(AppError::Upstream(format!(
-                "Jellyfin sign-in: status {status}"
-            ))),
+            status => Err(AppError::UpstreamStatus {
+                what: "Jellyfin sign-in".to_string(),
+                status,
+            }),
         }
     }
 
@@ -1081,6 +1113,38 @@ mod tests {
             "/media".to_string()
         )
         .is_ok());
+    }
+
+    /// An address `new` refuses is named in neither its error nor the warning `from_config` logs
+    /// for it (rule 23 of the settings design): an address can hold a user name and a password,
+    /// and a schemeless one parses with the user name as its scheme.
+    #[test]
+    fn a_refused_address_is_named_in_neither_the_error_nor_the_log() {
+        for bad in [
+            "jfadmin:pa55word@home.lan:8096",
+            "ftp://jfadmin:pa55word@home.lan",
+            "http://jfadmin:pa55word@home.lan:99999",
+            "not a url jfadmin pa55word home.lan",
+        ] {
+            let e = JellyfinClient::new(bad.to_string(), "abc123".into(), "/media".into())
+                .err()
+                .unwrap_or_else(|| panic!("{bad:?} is refused"));
+            for part in ["jfadmin", "pa55word", "home.lan", "ftp"] {
+                assert!(!e.contains(part), "{bad:?} gave {e:?}");
+            }
+            let config = crate::config::JellyfinConfig {
+                url: bad.to_string(),
+                api_key: "abc123".into(),
+                mount_path: "/media".into(),
+            };
+            let logs = crate::test_log::capture(tracing::Level::WARN, || {
+                assert!(JellyfinClient::from_config(&config).is_none());
+            });
+            assert!(logs.contains("Failed to create Jellyfin client"), "{logs}");
+            for part in ["jfadmin", "pa55word", "home.lan", "ftp"] {
+                assert!(!logs.contains(part), "{bad:?} logged {logs}");
+            }
+        }
     }
 
     /// `from_config` builds the client the configuration's three values describe, and, as the
@@ -1963,5 +2027,70 @@ mod tests {
         let err = client_for(&server.base).users().await.unwrap_err();
         assert!(err.to_string().contains("404"), "{err}");
         assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+    }
+
+    /// A read the server answers with an error status carries that status in its type, so a
+    /// connection test can tell a refused key from a server that is down. Its text is the one
+    /// these errors have always had.
+    #[tokio::test]
+    async fn a_read_the_server_refuses_carries_its_status() {
+        let server = serve(Vec::new(), Some(Step::status(401))).await;
+        let err = client_for(&server.base).users().await.unwrap_err();
+        assert!(
+            matches!(&err, AppError::UpstreamStatus { status, .. } if *status == StatusCode::UNAUTHORIZED),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "Unexpected upstream response: Jellyfin user list: status 401 Unauthorized"
+        );
+    }
+
+    /// `GET /System/Info`, with the API key, answers the server's `Id` beside its name and
+    /// version; `server_id` returns that id as it was sent.
+    #[tokio::test]
+    async fn server_id_reads_the_servers_id() {
+        let server = serve_fn(|req| {
+            if req.starts_with("GET /System/Info ") {
+                Reply::json(
+                    200,
+                    r#"{"LocalAddress":"http://192.0.2.7:8096","ServerName":"home",
+                        "Version":"10.11.0","ProductName":"Jellyfin Server",
+                        "Id":"4f1c9e2a7b3d4e5f8a9b0c1d2e3f4a5b","StartupWizardCompleted":true}"#,
+                )
+            } else {
+                Reply::json(404, "{}")
+            }
+        })
+        .await;
+        let id = client_for(&server.base).server_id().await.unwrap();
+        assert_eq!(id, "4f1c9e2a7b3d4e5f8a9b0c1d2e3f4a5b");
+        let heads = server.heads();
+        assert_eq!(heads.len(), 1, "one request");
+        assert!(heads[0].starts_with("GET /System/Info "), "{}", heads[0]);
+        assert_eq!(
+            authorization_of(&heads[0]).as_deref(),
+            Some("MediaBrowser Token=\"test-key\"")
+        );
+    }
+
+    /// `server_id` is sent once, with no retry: a server that is down fails it at once, with the
+    /// status in the error. An answer without an id is an error that quotes nothing of it.
+    #[tokio::test]
+    async fn server_id_is_sent_once_and_needs_an_id_in_the_answer() {
+        use std::sync::atomic::Ordering;
+        let down = serve(Vec::new(), Some(Step::status(503))).await;
+        let err = client_for(&down.base).server_id().await.unwrap_err();
+        assert!(
+            matches!(&err, AppError::UpstreamStatus { status, .. } if *status == StatusCode::SERVICE_UNAVAILABLE),
+            "{err:?}"
+        );
+        assert_eq!(down.connections.load(Ordering::SeqCst), 1);
+
+        let no_id =
+            serve_fn(|_| Reply::json(200, r#"{"ServerName":"home-server-name","Id":""}"#)).await;
+        let err = client_for(&no_id.base).server_id().await.unwrap_err();
+        assert!(matches!(&err, AppError::Upstream(_)), "{err:?}");
+        assert!(!err.to_string().contains("home-server-name"), "{err}");
     }
 }

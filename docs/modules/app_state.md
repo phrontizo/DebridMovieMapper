@@ -25,3 +25,10 @@ If a client cannot be built or the record cannot be saved, it returns the error 
 A save that goes through replaces only the clients whose values changed, the new token reaching the release search too (`apply_settings_replaces_what_changed_saves_the_record_and_sets_the_configuration`).
 Saves are taken one at a time: each holds `Connections::saves` from its build to its configuration set.
 A request in flight finishes on the client it started with, and a job's run in progress keeps the configuration it started with.
+
+`record_identity(account, server)` fills in the identity the settings record lacks from what a scan tick read (`tasks.md`): each id comes with the client it was read from.
+It holds `Connections::saves`, loads the stored record afresh, so a save made since the tick's read keeps its changes, and fills in only a field that is unset.
+It writes an id only while the holder still holds the client the id came from, compared with `Arc::ptr_eq`: a save that replaced the client since the read could have named another account or server, and the next tick reads the new client.
+A stored id is never replaced here, whatever the read gave.
+It saves the record when it filled anything, swaps no client and sets no configuration, so it wakes no job, and a database with no record gets none (`record_identity_fills_in_only_what_the_record_lacks`).
+Its log line says what it recorded and never an id.

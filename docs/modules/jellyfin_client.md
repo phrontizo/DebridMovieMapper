@@ -1,9 +1,10 @@
 # `jellyfin_client.rs`
 
 Optional Jellyfin client.
-It notifies Jellyfin of changed paths, lists Jellyfin's users, reads every movie and episode with one user's watch state, and checks a user's Jellyfin password.
-Nothing calls the reads or the password check yet.
-`new()` rejects a key containing `"`, `\` or `,`, which would break the quoted `Token` parameter.
+It notifies Jellyfin of changed paths, lists Jellyfin's users, reads every movie and episode with one user's watch state, reads the server's id, and checks a user's Jellyfin password.
+`new()` rejects a key containing `"`, `\` or `,`, which would break the quoted `Token` parameter, and an address that is not a valid URL or does not start with `http://` or `https://`.
+Its error names neither the key nor the address, nor the scheme it found: an address can hold a user name and a password, and a schemeless one parses with the user name as its scheme (`a_refused_address_is_named_in_neither_the_error_nor_the_log`).
+No page shows that error yet.
 `from_config` builds the client from `Config::jellyfin`, the three values the settings record holds, and no longer from the environment.
 It delegates to the pure `from_values`, which trims each value, gives no client when one is blank, and gives none with the warning "Failed to create Jellyfin client" when `new` refuses them.
 `connections::Connections::new` builds the start-up client with it, and `Connections::build`, which a save uses, calls `new` itself, so a refusal there is an error that changes nothing (`connections.md`).
@@ -17,8 +18,14 @@ Each transient error is logged with its cause chain (`error_chain`: the error an
 
 ## Reads
 
-The routes and fields below were checked against Jellyfin 10.11.11, except the sign-in.
+The routes and fields below were checked against Jellyfin 10.11.11, except the sign-in; `/System/Info` was checked by the live test against a 10.11 server.
 `users()` is `GET /Users` with the API key, and returns each account's `Id` and `Name`.
+
+`server_id()` is `GET /System/Info` with the API key, and returns the answer's `Id`, the server's own id, as text exactly as Jellyfin sends it.
+The settings record keeps it to tell a new address or key for the same server from another server (rule 16), so it is never logged, put in an error or shown.
+In Jellyfin 10.11's source (`SystemController`, `SystemManager`) the route needs the `FirstTimeSetupOrIgnoreParentalControl` policy, which an API key meets as an administrator, and its `Id` is the server's `SystemId`, as is the `Id` of the anonymous `GET /System/Info/Public`; the client uses the authenticated route, so the id comes from an answer the configured key was accepted for.
+The answer is read as JSON without a typed field, so no decode error can quote a part of it, and an answer without an `Id` is an `AppError::Upstream` that quotes nothing.
+It is sent once, with no retry, because the scan tick that reads it tries again at its next run (`server_id_reads_the_servers_id`, `server_id_is_sent_once_and_needs_an_id_in_the_answer`).
 
 `user_items(user_id)` pages through `GET /Items?userId=…&recursive=true&includeItemTypes=Movie,Episode&fields=ProviderIds,Path&enableUserData=true&enableImages=false`, asking for 1,000 items at a time.
 It stops when the items read reach the first page's `TotalRecordCount`.
@@ -55,8 +62,9 @@ Any other status, or no answer at all, is an error.
 The access token in a successful answer is never parsed.
 The sign-in is tested only against the loopback server, so its 401 and 403 handling is unverified against a real Jellyfin.
 
-Every read and the sign-in retry a transport failure (one while the body is read included), a 429 and any 5xx three times, 2 s apart, so a request is sent at most four times.
+Every read but `server_id`, and the sign-in, retry a transport failure (one while the body is read included), a 429 and any 5xx three times, 2 s apart, so a request is sent at most four times.
 Any other status is not retried.
 Each retry is logged at warn level with the request's name (`user list`, `item listing from 2000`, `sign-in` and so on) and the cause, and nothing else about the request, so the password never reaches a log.
-A status that fails the request is an `AppError::Upstream` such as "Jellyfin item listing from 2000: status 500 Internal Server Error", and a transport failure is an `AppError::Http`; neither carries the URL.
+A status that fails the request is an `AppError::UpstreamStatus` that carries the status, whose text is such as "Unexpected upstream response: Jellyfin item listing from 2000: status 500 Internal Server Error", so a connection test can tell a refused key from a server that is down (`a_read_the_server_refuses_carries_its_status`).
+A transport failure is an `AppError::Http`, and an answer that does not decode an `AppError::Upstream`; none carries the URL.
 `tests/jellyfin_live_test.rs` runs the reads against a real server (`docs/development.md`).

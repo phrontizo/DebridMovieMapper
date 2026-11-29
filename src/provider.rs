@@ -67,6 +67,22 @@ pub(crate) fn not_found_error() -> reqwest::Error {
 pub(crate) const READ_PATH_REQUEST_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(15);
 
+/// How many times an identity read ([`DebridProvider::account_id`]) is sent, each with the
+/// [`READ_PATH_REQUEST_TIMEOUT`]: once. A scan tick that fails to read it tries again at its next
+/// run, and the Settings page's connection test is run again by the admin.
+pub(crate) const IDENTITY_READ_ATTEMPTS: u32 = 1;
+
+/// An id from a JSON answer as text, exactly as it was sent: a number's decimal digits, or a
+/// string that is not empty. `None` for anything else, which carries no id. Nothing is decoded into
+/// a typed field, so no decode error can quote the value.
+pub(crate) fn id_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    }
+}
+
 /// How many times a paginated provider listing is attempted while concurrent deletes keep shifting
 /// its pages (see [`DeleteTracker`]) before it fails as an `Err` (callers skip the tick).
 pub(crate) const MAX_LISTING_ATTEMPTS: u32 = 3;
@@ -200,6 +216,19 @@ pub trait DebridProvider: Send + Sync + std::fmt::Debug {
 
     /// Drop any cached resolution for `loc` (RD: the unrestrict-cache entry for its link).
     async fn invalidate(&self, loc: &FileLocator);
+
+    /// The id the provider gives the account the token belongs to, as text, exactly as the
+    /// provider sends it: the settings record keeps it to tell a token for the same account from
+    /// one for another (rule 14 of the settings design). It names a person's account, so it is
+    /// never logged, put in an error or shown. The real clients send one request
+    /// ([`IDENTITY_READ_ATTEMPTS`]). This default, for the test providers that never need one,
+    /// fails with an error that says the provider gives none.
+    async fn account_id(&self) -> Result<String, AppError> {
+        Err(AppError::Config(format!(
+            "the {} provider does not say which account it is",
+            self.name()
+        )))
+    }
 }
 
 /// `get_torrent_info`, retrying a 404 after each wait in `waits` and returning the last 404 once they
@@ -318,6 +347,11 @@ pub struct MockProvider {
     /// test can tell which file of a torrent was resolved: the flat `resolved_url` is the same for
     /// every file.
     pub resolve_by_link: bool,
+    /// What `account_id` answers: this id, or with none (the default) a 503, as from a provider
+    /// that is down. Shared, so a test can bring the provider back between two calls.
+    pub account_id: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// Counts `account_id` calls.
+    pub account_id_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[cfg(test)]
@@ -405,6 +439,21 @@ impl DebridProvider for MockProvider {
     async fn invalidate(&self, _loc: &FileLocator) {
         self.invalidate_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    async fn account_id(&self) -> Result<String, AppError> {
+        self.account_id_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let id = self
+            .account_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        id.ok_or_else(|| {
+            AppError::Http(synthetic_status_error(
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                b"the provider is down",
+            ))
+        })
     }
 }
 
@@ -581,6 +630,36 @@ mod tests {
 
         assert_eq!(p.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+    }
+
+    /// An id is kept as the provider sent it: a number's digits, a string as it is. Anything else
+    /// is no id.
+    #[test]
+    fn id_text_keeps_the_id_as_sent_and_reads_nothing_else_as_one() {
+        use serde_json::json;
+        assert_eq!(id_text(&json!(12_345_678)).as_deref(), Some("12345678"));
+        assert_eq!(id_text(&json!("Ab-01 ")).as_deref(), Some("Ab-01 "));
+        for none in [
+            json!(""),
+            json!(null),
+            json!(true),
+            json!([1]),
+            json!({"id": 1}),
+        ] {
+            assert_eq!(id_text(&none), None, "{none}");
+        }
+    }
+
+    /// A provider that says nothing of its account (the trait's default) fails, naming only the
+    /// provider.
+    #[tokio::test]
+    async fn a_provider_without_an_account_read_says_so() {
+        let p = NotFoundAtFirst::default();
+        let e = p.account_id().await.unwrap_err();
+        assert!(
+            matches!(&e, AppError::Config(m) if m.contains("not-found-at-first")),
+            "{e:?}"
+        );
     }
 
     #[test]

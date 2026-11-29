@@ -6,7 +6,7 @@ use crate::users::{SessionRecord, UserRecord};
 use crate::vfs::MediaMetadata;
 use crate::watch_state::{TitleWatch, WatchUpdate};
 use crate::watchlist::{LeftRecord, ListChange, ListEntry};
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{error, info, warn};
@@ -2125,6 +2125,20 @@ impl Store {
         let result = tokio::task::spawn_blocking(move || {
             let txn = db.begin_read().map_err(db_err)?;
             decoded_rows::<OwnedRecord>(&txn, OWNED_TABLE, "owned_hashes")
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Whether the library holds a copy: any row in `owned_hashes`, one that does not decode
+    /// included. A read that fails is the error, never `false`, so a caller deciding whether a
+    /// change of debrid account moves anything never takes an unread library for an empty one.
+    pub async fn has_owned(&self) -> Result<bool, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let txn = db.begin_read().map_err(db_err)?;
+            let table = txn.open_table(OWNED_TABLE).map_err(db_err)?;
+            Ok(!table.is_empty().map_err(db_err)?)
         })
         .await;
         Self::flatten_join_app(result)
@@ -5381,6 +5395,36 @@ mod tests {
         let txn = store.db.begin_read().unwrap();
         let t = txn.open_table(OWNED_TABLE).unwrap();
         assert_eq!(t.get("bad").unwrap().unwrap().value(), raw);
+    }
+
+    /// `has_owned` is whether any owned record is stored: none in a new store, one after a
+    /// `put_owned`, none again once it is removed. A row that does not decode still counts, since
+    /// it is still a copy the library holds.
+    #[tokio::test]
+    async fn has_owned_says_whether_the_library_holds_a_copy() {
+        let store = Store::in_memory();
+        assert!(!store.has_owned().await.unwrap());
+        let rec = OwnedRecord {
+            request: req("tt1", 27205),
+            provenance: Provenance::manual(),
+            added_at: 100,
+            status: OwnedStatus::Verified,
+            provides: vec![],
+            quality: None,
+        };
+        store.put_owned("H1".into(), rec).await.unwrap();
+        assert!(store.has_owned().await.unwrap());
+        store.remove_owned("h1".into()).await.unwrap();
+        assert!(!store.has_owned().await.unwrap());
+        {
+            let txn = store.db.begin_write().unwrap();
+            txn.open_table(OWNED_TABLE)
+                .unwrap()
+                .insert("bad", b"not an OwnedRecord".as_slice())
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        assert!(store.has_owned().await.unwrap());
     }
 
     #[tokio::test]

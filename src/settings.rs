@@ -153,12 +153,124 @@ pub struct AdvancedSettings {
 }
 
 /// The debrid account the token belongs to and the Jellyfin server the record's Jellyfin values
-/// name. The environment holds neither, so a seeded record has none.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// name: each the id the provider or the server gives it (`DebridProvider::account_id`,
+/// `JellyfinClient::server_id`), as text. The environment holds neither, so a seeded record has
+/// none, and the scan tick fills in one that is missing once its connection answers
+/// (`AppState::record_identity`). An id names a person's account or a household's server, so it
+/// is never logged or shown: its `Debug` says only whether each is set.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Identity {
     pub debrid_account: Option<String>,
     pub jellyfin_server: Option<String>,
+}
+
+impl std::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Identity")
+            .field("debrid_account", &redacted(&self.debrid_account))
+            .field("jellyfin_server", &redacted(&self.jellyfin_server))
+            .finish()
+    }
+}
+
+/// What the library holds against a new token's account, for [`debrid_change`]
+/// (`connections::library_in` works it out by listing that account).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryIn {
+    /// The library holds no copy.
+    Empty,
+    /// The library holds copies, and the new token's account holds more than half of them.
+    HeldByNewAccount,
+    /// The library holds copies, and the new token's account holds half of them or fewer.
+    NotHeldByNewAccount,
+}
+
+/// What a save of a new debrid provider and token is: the same account, saved as any other value,
+/// or a move to another account, which the admin confirms first (rule 14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DebridChange {
+    Same,
+    Move,
+}
+
+/// What a save of a Jellyfin connection is: the same server, saved as any other value, or a move
+/// to another server, which the admin confirms first (rule 16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JellyfinChange {
+    Same,
+    Move,
+}
+
+/// What the Settings page shows when rule 17 refuses a Jellyfin change.
+pub const JELLYFIN_CHANGE_REFUSED: &str = "An admin has no password here and signs in through \
+     Jellyfin, so Jellyfin cannot be cleared or moved to another server. Give every admin a \
+     password on the users page first.";
+
+/// Rule 14: whether a token of `new_provider` (`"realdebrid"` or `"torbox"`) for the account
+/// `new_account` (its `DebridProvider::account_id`) is the account the record holds, the record's
+/// debrid values being `old` and its identity `stored`.
+///
+/// While the library is `Empty` it is `Same`, since there is nothing to move. Otherwise another
+/// provider than `old`'s, or a record with no provider, is a `Move`: the other provider is always
+/// another account. With the same provider the stored account decides; with none stored (a record
+/// written before the identity was kept, or one whose provider has never answered) `library`
+/// decides, `HeldByNewAccount` being `Same`. Whatever this answers, the caller records
+/// `new_account` as the identity once the change is saved.
+pub fn debrid_change(
+    stored: &Identity,
+    old: &DebridSettings,
+    new_provider: &str,
+    new_account: &str,
+    library: LibraryIn,
+) -> DebridChange {
+    if library == LibraryIn::Empty {
+        return DebridChange::Same;
+    }
+    if old.provider.as_deref() != Some(new_provider) {
+        return DebridChange::Move;
+    }
+    let same = match stored.debrid_account.as_deref() {
+        Some(account) => account == new_account,
+        None => library == LibraryIn::HeldByNewAccount,
+    };
+    if same {
+        DebridChange::Same
+    } else {
+        DebridChange::Move
+    }
+}
+
+/// Rules 16 and 17: whether a Jellyfin connection to the server `new_server` (its
+/// `JellyfinClient::server_id`), or `None` for clearing Jellyfin, is the server the record holds.
+///
+/// A new address or key for the stored server is `Same` (the ids are compared as
+/// `jellyfin_client::same_id` compares them), and so is any server while the record holds none,
+/// whose id the caller then records. Another server is a `Move`. Clearing is `Same` when it is
+/// allowed: there is no server to move to. While `an_admin_has_no_password`, clearing and a move
+/// are refused with [`JELLYFIN_CHANGE_REFUSED`], since that admin signs in through Jellyfin and
+/// might not be linked again; a new address or key for the same server is not, since that admin
+/// still signs in through it.
+pub fn jellyfin_change(
+    stored: &Identity,
+    new_server: Option<&str>,
+    an_admin_has_no_password: bool,
+) -> Result<JellyfinChange, &'static str> {
+    let stays = match (new_server, stored.jellyfin_server.as_deref()) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(new), Some(stored)) => crate::jellyfin_client::same_id(new, stored),
+    };
+    if stays {
+        return Ok(JellyfinChange::Same);
+    }
+    if an_admin_has_no_password {
+        return Err(JELLYFIN_CHANGE_REFUSED);
+    }
+    Ok(match new_server {
+        None => JellyfinChange::Same,
+        Some(_) => JellyfinChange::Move,
+    })
 }
 
 /// `DEDUP_REMOVE_DUPLICATES`'s default. The owner turned removal on by default when the settings
@@ -1873,6 +1985,175 @@ mod tests {
         let shown = format!("{:?}", seeded(&[]).to_config(&env));
         for absent in ["n3w-SECRET-pass", "Sam-the-admin", "password_reset"] {
             assert!(!shown.contains(absent), "{absent}: {shown}");
+        }
+    }
+
+    /// An identity is kept in the record as it is, and its `Debug` (which the record's shows)
+    /// says only whether each id is set.
+    #[test]
+    fn the_identity_is_stored_as_it_is_and_never_shown() {
+        let s = Settings {
+            identity: Identity {
+                debrid_account: Some("acct-8812".into()),
+                jellyfin_server: Some("srv-77aa".into()),
+            },
+            ..Settings::default()
+        };
+        let stored: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(stored.identity, s.identity);
+        let shown = format!("{s:?}");
+        assert!(
+            shown.contains("debrid_account: Some(\"<redacted>\")"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("acct-8812") && !shown.contains("srv-77aa"),
+            "{shown}"
+        );
+        assert!(format!("{:?}", Identity::default()).contains("jellyfin_server: None"));
+    }
+
+    /// The record's debrid values for `provider`.
+    fn debrid(provider: Option<&str>) -> DebridSettings {
+        DebridSettings {
+            provider: provider.map(str::to_string),
+            token: Some("old-token".into()),
+            ..DebridSettings::default()
+        }
+    }
+
+    /// An identity naming the account `account` and no server.
+    fn account(account: Option<&str>) -> Identity {
+        Identity {
+            debrid_account: account.map(str::to_string),
+            jellyfin_server: None,
+        }
+    }
+
+    /// Rule 14 with a stored account: the same provider and account is `Same`; another account,
+    /// or the other provider, is a `Move` while the library holds a copy, and `Same` while it is
+    /// empty. With an account stored, what the new account's listing holds does not matter.
+    #[test]
+    fn a_token_for_another_account_or_provider_is_a_move_while_the_library_holds_a_copy() {
+        use DebridChange::{Move, Same};
+        use LibraryIn::{Empty, HeldByNewAccount, NotHeldByNewAccount};
+        let stored = account(Some("1001"));
+        let tb = debrid(Some("torbox"));
+        for listing in [HeldByNewAccount, NotHeldByNewAccount] {
+            assert_eq!(debrid_change(&stored, &tb, "torbox", "1001", listing), Same);
+            assert_eq!(debrid_change(&stored, &tb, "torbox", "2002", listing), Move);
+            assert_eq!(
+                debrid_change(&stored, &tb, "realdebrid", "1001", listing),
+                Move,
+                "the same id at the other provider is another account"
+            );
+        }
+        for (provider, id) in [
+            ("torbox", "2002"),
+            ("realdebrid", "1001"),
+            ("torbox", "1001"),
+        ] {
+            assert_eq!(
+                debrid_change(&stored, &tb, provider, id, Empty),
+                Same,
+                "{provider} {id}: nothing to move"
+            );
+        }
+    }
+
+    /// Rule 14 with no stored account (review focus 5): with the same provider the new token's
+    /// listing decides, one that holds the library's copies being the same account. The other
+    /// provider, or a record with no provider, is still a `Move` while the library holds a copy.
+    #[test]
+    fn with_no_stored_account_the_new_accounts_listing_decides() {
+        use DebridChange::{Move, Same};
+        use LibraryIn::{Empty, HeldByNewAccount, NotHeldByNewAccount};
+        let none = account(None);
+        let tb = debrid(Some("torbox"));
+        assert_eq!(
+            debrid_change(&none, &tb, "torbox", "3003", HeldByNewAccount),
+            Same
+        );
+        assert_eq!(
+            debrid_change(&none, &tb, "torbox", "3003", NotHeldByNewAccount),
+            Move
+        );
+        assert_eq!(debrid_change(&none, &tb, "torbox", "3003", Empty), Same);
+        assert_eq!(
+            debrid_change(&none, &tb, "realdebrid", "3003", HeldByNewAccount),
+            Move
+        );
+        let unset = debrid(None);
+        assert_eq!(
+            debrid_change(&none, &unset, "torbox", "3003", HeldByNewAccount),
+            Move
+        );
+        assert_eq!(debrid_change(&none, &unset, "torbox", "3003", Empty), Same);
+    }
+
+    /// An identity naming the server `server` and no account.
+    fn server(server: Option<&str>) -> Identity {
+        Identity {
+            debrid_account: None,
+            jellyfin_server: server.map(str::to_string),
+        }
+    }
+
+    /// Rule 16: the same server, at a new address or with a new key, is `Same`, however its id is
+    /// written; another server is a `Move`; with no server stored any server is `Same`; clearing
+    /// is `Same`. Rule 17 does not stand in the way of any of these while every admin has a
+    /// password.
+    #[test]
+    fn another_jellyfin_server_is_a_move_and_the_same_one_is_not() {
+        use JellyfinChange::{Move, Same};
+        let stored = server(Some("4f1c9e2a7b3d4e5f8a9b0c1d2e3f4a5b"));
+        assert_eq!(
+            jellyfin_change(&stored, Some("4f1c9e2a7b3d4e5f8a9b0c1d2e3f4a5b"), false),
+            Ok(Same)
+        );
+        assert_eq!(
+            jellyfin_change(&stored, Some("4F1C9E2A-7B3D-4E5F-8A9B-0C1D2E3F4A5B"), false),
+            Ok(Same),
+            "the same id written as a GUID"
+        );
+        assert_eq!(
+            jellyfin_change(&stored, Some("99999999999999999999999999999999"), false),
+            Ok(Move)
+        );
+        assert_eq!(
+            jellyfin_change(&server(None), Some("anything"), false),
+            Ok(Same)
+        );
+        assert_eq!(jellyfin_change(&stored, None, false), Ok(Same));
+        assert_eq!(jellyfin_change(&server(None), None, false), Ok(Same));
+    }
+
+    /// Rule 17: while an admin has no local password, clearing Jellyfin and a move to another
+    /// server are refused with the page's sentence, whatever is stored. A new address or key for
+    /// the same server, or any server while none is stored, is still allowed.
+    #[test]
+    fn clearing_or_moving_jellyfin_is_refused_while_an_admin_has_no_password() {
+        use JellyfinChange::Same;
+        let stored = server(Some("aaaa"));
+        assert_eq!(
+            jellyfin_change(&stored, Some("bbbb"), true),
+            Err(JELLYFIN_CHANGE_REFUSED)
+        );
+        assert_eq!(
+            jellyfin_change(&stored, None, true),
+            Err(JELLYFIN_CHANGE_REFUSED)
+        );
+        assert_eq!(
+            jellyfin_change(&server(None), None, true),
+            Err(JELLYFIN_CHANGE_REFUSED)
+        );
+        assert_eq!(jellyfin_change(&stored, Some("AAAA"), true), Ok(Same));
+        assert_eq!(jellyfin_change(&server(None), Some("bbbb"), true), Ok(Same));
+        for word in ["torrent", "debrid", "cached"] {
+            assert!(
+                !JELLYFIN_CHANGE_REFUSED.to_ascii_lowercase().contains(word),
+                "{word}"
+            );
         }
     }
 }

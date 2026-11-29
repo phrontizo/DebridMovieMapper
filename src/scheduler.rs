@@ -2960,10 +2960,22 @@ mod tests {
         let (tx, rx) = watch::channel(false);
         let job = tokio::spawn(jellyfin_task(app.clone(), rx));
         assert!(full_reads_reach(&server, 1).await, "the first run reads");
+        // A run holds the client it took until it ends. Clear the holder only once the first run
+        // has ended: one still in flight through the clear and the set below would never let the
+        // schedule see the holder empty.
+        let client = app.jellyfin_client.get();
+        let held = client.as_ref().expect("a Jellyfin client");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // This test's handle and the holder's.
+            while Arc::strong_count(held) > 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first run ends");
 
         app.jellyfin_events
             .store(crate::now_unix_secs(), Ordering::SeqCst);
-        let client = app.jellyfin_client.get();
         app.jellyfin_client.set(None);
         saved();
         tokio::time::sleep(Duration::from_millis(200)).await;

@@ -8,7 +8,9 @@ The design is `docs/superpowers/specs/2026-11-29-settings-page-design.md`, whose
 
 `Settings` has eight groups: `debrid` (the provider, its token, `SCRAPER_ADDON_URL`, `SCRAPER_PROXY_URL` and `SCRAPER_MIN_INTERVAL_MS`), `tmdb` (`TMDB_API_KEY`), `jellyfin` (the three Jellyfin values), `quality` (`MAX_RESOLUTION`, the two languages, `PREFER_HEVC` and `PREFER_HDR`), `library` (`REMOVAL_DELAY_SECS`, `FETCH_BUDGET_PER_RUN` and `EPISODE_FILE_NAMES`), `upgrades` (the three upgrade values and the two removal switches), `advanced` (the four intervals, the two acquisition timeouts, `MAX_ACQUIRE_ATTEMPTS` and `CDN_FIRST_READ_MB`) and `identity`.
 `debrid.provider` is `"realdebrid"` or `"torbox"`, and `debrid.token` is that provider's token, so the two token variables share one field.
-`identity` holds the debrid account and the Jellyfin server the record's values belong to; nothing fills it yet, and a seeded record has neither.
+`identity` holds the debrid account and the Jellyfin server the record's values belong to, each as the id the provider or the server gives it, kept as text exactly as it was sent (`DebridProvider::account_id`, `JellyfinClient::server_id`).
+A seeded record has neither, and the first scan tick whose connection answers fills in the one that is missing (`AppState::record_identity`, `tasks.md`).
+An id names a person's account or a household's server, so no log line, error or page holds one, and the `Debug` of `Identity` says only whether each is set (`the_identity_is_stored_as_it_is_and_never_shown`).
 Each value is kept in the form its environment variable takes: text for the resolution (`720p`, `1080p` or `2160p`), the languages (`original`, `none` or a code) and the episode naming (`canonical` or `original`), numbers in the variable's unit (`cdn_first_read_mb` is megabytes), and booleans.
 `upgrade_interval_secs` 0 is the engine turned off, and `upgrade_budget_per_tick` `None` is no cap.
 Every struct is `#[serde(default)]`, so a group or a field missing from a stored record reads as its default, and a field this build does not know is ignored: a later setting is a new field with no schema version step.
@@ -53,3 +55,23 @@ It takes the database path, the port and the allowed hosts from `EnvOnly`, and n
 `to_config_of_a_seeded_record_equals_the_config_the_environment_gave` pins, for four environments the old `Config::from_env` accepted, every field of the `Config` that function built; its expected values were taken by running it before it was removed.
 The password reset that function put in the old `Config` is compared with `EnvOnly`'s, which holds it now.
 The only field that differs is `dedup_remove_duplicates`, `true` for an environment that leaves the variable unset.
+
+## A change of account or server
+
+Two pure functions say whether a new connection is the one the record holds or a move to another, for the Settings page to call once the connection test has given the new id (`connections.md`).
+No page calls them yet.
+
+`debrid_change(stored, old, new_provider, new_account, library)` is rule 14, and answers `DebridChange::Same` or `DebridChange::Move`.
+While `library` is `LibraryIn::Empty` it is `Same`, since there is nothing to move.
+Otherwise a provider other than `old`'s, or a record with no provider, is a `Move`, because the other provider is always another account.
+With the same provider, a stored account id decides: the same id is `Same`, another is a `Move` (`a_token_for_another_account_or_provider_is_a_move_while_the_library_holds_a_copy`).
+With none stored, the new token's listing decides: `HeldByNewAccount` is `Same` and `NotHeldByNewAccount` a `Move` (`with_no_stored_account_the_new_accounts_listing_decides`).
+`connections::library_in` works `library` out.
+Whatever it answers, the caller records `new_account` as the identity once the change is saved.
+
+`jellyfin_change(stored, new_server, an_admin_has_no_password)` is rules 16 and 17, and answers `JellyfinChange::Same`, `JellyfinChange::Move` or the refusal.
+A new address or key for the stored server is `Same`, the ids compared as `jellyfin_client::same_id` compares them, without regard to case or dashes.
+With no server stored, any server is `Same`, and the caller records its id.
+Another server is a `Move`, and clearing Jellyfin (`new_server` `None`) is `Same`, since there is no server to move to (`another_jellyfin_server_is_a_move_and_the_same_one_is_not`).
+While an admin has no local password, clearing and a move are refused with `JELLYFIN_CHANGE_REFUSED`, the sentence the page shows, because that admin signs in through Jellyfin and might not be linked again on another server.
+A new address or key for the same server is still allowed then, since that admin still signs in through it (`clearing_or_moving_jellyfin_is_refused_while_an_admin_has_no_password`).

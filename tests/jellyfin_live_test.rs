@@ -1,10 +1,11 @@
 //! Read-only live test of `JellyfinClient`'s reads against the server in `JELLYFIN_URL`, with the
 //! key in `JELLYFIN_API_KEY`. It skips when either is unset or blank.
 //!
-//! It sends only GET requests (`/Users` and `/Items`) and never signs in: `authenticate` is tested
-//! against the loopback server only. The server may be someone's home server, so the output holds
-//! counts alone. It never prints a user name, a title, an id, a path, a date, the key or the
-//! server's address, and no assertion message formats an item or an error that could carry one.
+//! It sends only GET requests (`/Users`, `/Items` and `/System/Info`) and never signs in:
+//! `authenticate` is tested against the loopback server only. The server may be someone's home
+//! server, so the output holds counts and "ok" alone. It never prints a user name, a title, an id,
+//! a path, a date, the key or the server's address, and no assertion message formats an item or
+//! an error that could carry one.
 
 mod common;
 
@@ -14,11 +15,13 @@ use std::collections::HashSet;
 
 /// What a failed call says, with nothing taken from the server. A reqwest error is shown without
 /// its URL and through its own Display, which leaves out its causes (a connect error's `Debug`
-/// names the server's address). Any other error is reduced to a fixed label: an `Upstream`
-/// message can quote the answer, as a serde message repeats a value it could not read.
+/// names the server's address). An error status is shown by its status alone. Any other error is
+/// reduced to a fixed label: an `Upstream` message can quote the answer, as a serde message
+/// repeats a value it could not read.
 fn scrubbed(e: AppError) -> String {
     match e {
         AppError::Http(e) => format!("HTTP request error: {}", e.without_url()),
+        AppError::UpstreamStatus { status, .. } => format!("the server answered {status}"),
         AppError::Upstream(_) => {
             "an answer the client could not use (its text is withheld, since it can quote the \
              server's data)"
@@ -55,6 +58,34 @@ async fn server_item_count(url: &str, key: &str, user_id: &str) -> u64 {
     body["TotalRecordCount"]
         .as_u64()
         .expect("the count answer has a TotalRecordCount")
+}
+
+/// `server_id` names the same server twice in a row: the settings record keeps it to tell a new
+/// address or key for the same server from another server. It sends `GET /System/Info` alone, and
+/// the output is "ok" alone: no message formats the id.
+#[tokio::test]
+#[ignore]
+async fn the_server_id_is_stable_across_two_reads() {
+    let test = "the_server_id_is_stable_across_two_reads";
+    let (Some(url), Some(key)) = (
+        common::token("JELLYFIN_URL"),
+        common::token("JELLYFIN_API_KEY"),
+    ) else {
+        println!("skipping {test}: JELLYFIN_URL or JELLYFIN_API_KEY not set");
+        return;
+    };
+    let client = JellyfinClient::new(url, key, String::new())
+        .unwrap_or_else(|_| panic!("JELLYFIN_URL or JELLYFIN_API_KEY is malformed"));
+    let read = || async {
+        client
+            .server_id()
+            .await
+            .unwrap_or_else(|e| panic!("server_id: {}", scrubbed(e)))
+    };
+    let (first, second) = (read().await, read().await);
+    assert!(!first.is_empty(), "an empty id");
+    assert!(first == second, "the two reads differ");
+    println!("ok");
 }
 
 fn count(items: &[JellyfinItem], kind: JellyfinKind, f: impl Fn(&JellyfinItem) -> bool) -> usize {

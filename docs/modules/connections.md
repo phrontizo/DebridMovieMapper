@@ -12,7 +12,8 @@ A call in flight therefore finishes on the client it started with, and the next 
 TMDB has no holder: one `TmdbClient` serves the life of the process, and `TmdbClient::set_api_key` replaces its key in place (`tmdb_client.md`).
 
 With no client, every call fails at once without a request.
-`get_torrents`, `get_torrent_info`, `add_magnet`, `select_files` and `delete_torrent` return a 503 `reqwest::Error` whose reason is "no debrid provider is set", `resolve_url` returns `AppError::Config("no debrid provider is set")`, `invalidate` does nothing, and `name()` is `"none"`.
+`get_torrents`, `get_torrent_info`, `add_magnet`, `select_files` and `delete_torrent` return a 503 `reqwest::Error` whose reason is "no debrid provider is set", `resolve_url` and `account_id` return `AppError::Config("no debrid provider is set")`, `invalidate` does nothing, and `name()` is `"none"`.
+With a client, `account_id` goes to it like every other call (`the_switch_hands_the_account_read_to_its_client_and_with_none_says_so`).
 A search with no release search fails with `AppError::Config("no release search is set")`.
 No error names a token, and the holder's `Debug` prints only the name of the client it holds (`with_no_provider_every_call_fails_and_names_no_secret`).
 
@@ -40,13 +41,13 @@ The TMDB client gets the key, or none.
 The Jellyfin client comes from `JellyfinClient::from_config`.
 A stored value no client can be built from counts as not set, so it never stops the start (rule 23).
 A provider token the client refuses (one holding a character no HTTP header can carry) or a release search whose HTTP client cannot be built (a proxy address that is not http(s), which the seed refuses but a stored record can hold) leaves that holder empty, with one warning that names the connection and gives the client's reason, which holds neither the token nor an address (`a_stored_token_no_client_can_be_built_from_does_not_stop_the_start`, `a_stored_release_search_that_cannot_be_built_does_not_stop_the_start`, in `app_state.rs`).
-A Jellyfin connection the client refuses leaves the holder empty, with the warning "Failed to create Jellyfin client".
+A Jellyfin connection the client refuses leaves the holder empty, with the warning "Failed to create Jellyfin client" and the client's reason, which names neither the address nor the key (`jellyfin_client.md`).
 Such a value is still recorded as what the holder was built from, so a save that leaves it alone keeps the holder empty, and one that changes it builds again.
 Only the TMDB client's own construction can still fail, and no stored value can make it.
 
 `Connections::build(config)` builds every client whose values changed and changes no holder, and `Connections::swap` then puts them all in place in one step (rule 18).
 A client that cannot be built is the error, and then nothing is to change (`apply_that_cannot_build_one_client_changes_none`); here a refused provider token, release search or Jellyfin connection is an error, so a save that would leave a connection unusable is refused.
-Neither error quotes a proxy address or a key: `build_http_client`'s messages leave the address out, and the Jellyfin client's refusals name the URL but not the key.
+Neither error quotes an address or a key: `build_http_client`'s messages leave the proxy address out, and the Jellyfin client's refusals name neither its address nor its key.
 The provider client is rebuilt when the provider or its token changes.
 The release search is rebuilt when its address, its proxy or its minimum interval changes, and its address holds the token when no `SCRAPER_ADDON_URL` is set, so a new token reaches it in the same save (`a_new_token_reaches_the_release_search_in_the_same_apply`).
 With an address set, a new token leaves the release search in place.
@@ -63,6 +64,37 @@ The engine and `RepairManager` keep their in-memory state by torrent id when the
 `ready_to_run()` is the check those jobs make at the start of each run, and each does nothing when it is false (rule 23): `tasks::scan_tick`, `scheduler::reconcile_job`, the episode monitor's `scheduler::episode_job` and `upgrade::run_upgrade_once`.
 `Connections` keeps what the last check found missing, and each check that finds something else missing logs once, whichever job checks: at warn what is missing now ("No debrid provider token is set", "No TMDB key is set", or "No debrid provider token and no TMDB key are set"), or at info that both are set again (`the_change_to_not_ready_and_back_is_logged_once_each`, `a_change_of_what_is_missing_is_logged_once`).
 The Jellyfin job needs neither, and runs while the Jellyfin holder has a client (`scheduler.md`).
+
+## Connection tests
+
+Rule 12 says a connection is tested before it is saved.
+These functions are for the Settings page, where an admin waits on them; no page calls them yet.
+Each builds a client of its own for the values it is given, so it never waits on the rate limiter or the retry budget of the client the jobs use, and each answers within `TEST_BOUND`, 15 seconds, whatever the other side does.
+A test still running then fails as unreachable.
+
+- `test_debrid(kind, token)` reads the account the token belongs to (`DebridProvider::account_id`) and returns its id.
+- `test_tmdb(key)` makes one request that needs a valid key and changes nothing (`TmdbClient::check_key`, TMDB's `GET /authentication`).
+  A blank key is refused without a request.
+- `test_jellyfin(url, key, mount)` reads the users (`GET /Users`), then the server's id (`JellyfinClient::server_id`, `GET /System/Info`), and returns the id.
+  It sends GET requests only and never signs in.
+
+A failed test is a `ConnectionFailure` (`error.md`), whose type tells the page which of two things to say without quoting an error.
+`Refused` is an answer from 400 to 499 other than 429, which turns the token, key or address down, or a value no request can be built from.
+`Unreachable` is everything else: no answer within the bound, a request that could not be sent, a 429, a 5xx, or an answer that could not be read.
+It holds nothing the service answered, so it carries no token, key, address or account detail.
+The id a test returns is the record's identity for the caller to keep, and it is never logged or shown (`settings.md`).
+`test_debrid_at`, `test_tmdb_at` and `library_in_at` are the forms the tests point at a loopback server; `test_jellyfin` already takes its base address.
+The tests check the refusals and the unreachable cases of each, and that a provider or a Jellyfin server that takes the connection and never answers ends the test within the bound (`test_debrid_gives_the_account_and_tells_a_refused_token_from_an_unreachable_provider`, `a_test_of_a_provider_that_never_answers_ends_within_the_bound`, `test_tmdb_tells_a_refused_key_from_an_unreachable_tmdb`, `test_jellyfin_reads_the_users_and_the_server_id_with_gets_only`, `test_jellyfin_tells_an_unreachable_server_and_ends_within_the_bound`).
+
+`library_in(store, kind, token)` is rule 14's pre-flight ruling for `settings::debrid_change`, which needs it only when the record holds no account id to compare.
+With no owned record it is `LibraryIn::Empty` at once, with no request.
+Otherwise it lists the new token's account with a client of its own, within `TEST_BOUND`, and `library_in_listing` compares that listing with the owned records' hashes, ignoring case.
+More than half of the owned hashes listed is `HeldByNewAccount`, and half or fewer is `NotHeldByNewAccount`.
+All of them would call the same account another one whenever a single copy had lapsed from it, and any one of them would call another account the same whenever both happened to hold one popular release (`the_new_account_holds_the_library_when_it_lists_more_than_half_of_its_copies`).
+A store read that fails is the store's error; a listing that fails is an `AppError::Connection` holding the same two kinds of failure (`library_in_lists_the_new_account_against_the_owned_records`).
+An account whose listing takes longer than the bound, which a Real-Debrid account of several thousand torrents can at its 250 ms pacing, reads as unreachable.
+
+## For tests
 
 For tests, `Connections::with_clients` builds connections over given clients, recorded as built from a given configuration, and the test apps build theirs with it.
 The holders' `refused_calls`, `TmdbClient::refused_requests` and `Connections::ready_checks` count, in tests only, the calls that found no client and the readiness checks, so a test can show that no job asked a connection anything.

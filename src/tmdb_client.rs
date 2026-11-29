@@ -293,6 +293,18 @@ impl TmdbClient {
         self
     }
 
+    /// Whether TMDB accepts the key: `GET /authentication`, the request TMDB documents for
+    /// testing a key, which changes nothing. `Ok` when it answers 2xx; a rejected key is the
+    /// error's 401. With no key it fails at once, as every request does ([`no_key`]).
+    pub(crate) async fn check_key(&self) -> Result<(), reqwest::Error> {
+        let url = format!("{}/authentication", self.base_url);
+        self.fetch_with_retry::<serde_json::Value>(|key| {
+            self.client.get(&url).query(&[("api_key", key)])
+        })
+        .await
+        .map(|_| ())
+    }
+
     pub async fn search_movie(&self, query: &str, year: Option<&str>) -> SearchOutcome {
         let url = format!("{}/search/movie", self.base_url);
         let mut params = vec![("query", query)];
@@ -955,6 +967,46 @@ mod tests {
 
         client.set_api_key(Some("  ".into()));
         assert!(!client.has_api_key(), "a blank key is no key");
+    }
+
+    /// `check_key` asks `/authentication` with the key, once: TMDB's 200 is `Ok`, its 401 for a
+    /// key it does not know is the error's status, which is not retried. With no key nothing is
+    /// sent.
+    #[tokio::test]
+    async fn check_key_asks_the_authentication_endpoint_with_the_key() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let server = spawn(vec![
+            (
+                "/authentication?api_key=good-key-11",
+                Reply::json(r#"{"success":true,"status_code":1,"status_message":"Success."}"#),
+            ),
+            (
+                "/authentication?api_key=bad-key-55",
+                Reply {
+                    status: 401,
+                    headers: Vec::new(),
+                    body: r#"{"status_code":7,"status_message":"Invalid API key","success":false}"#
+                        .to_string(),
+                },
+            ),
+        ])
+        .await;
+        let at =
+            |key: &str| TmdbClient::with_base_url(key.into(), server.base_url.clone()).unwrap();
+
+        at("good-key-11").check_key().await.unwrap();
+        let e = at("bad-key-55").check_key().await.unwrap_err();
+        assert_eq!(e.status(), Some(reqwest::StatusCode::UNAUTHORIZED));
+        assert!(!e.to_string().contains("bad-key-55"), "{e}");
+        let e = at("").check_key().await.unwrap_err();
+        assert_eq!(e.status(), Some(reqwest::StatusCode::UNAUTHORIZED));
+        assert_eq!(
+            server.requests(),
+            vec![
+                "/authentication?api_key=good-key-11".to_string(),
+                "/authentication?api_key=bad-key-55".to_string()
+            ]
+        );
     }
 
     #[test]

@@ -438,19 +438,107 @@ fn drop_hashes(torrents: Vec<Torrent>, hashes: &std::collections::HashSet<String
         .collect()
 }
 
+/// How long a scan tick waits for the identity reads of [`record_missing_identity`]: a provider or
+/// Jellyfin server that takes the request and never answers holds the tick back no longer.
+const IDENTITY_READ_BOUND: Duration = Duration::from_secs(10);
+
+/// Fill in the identity the settings record lacks (rules 14 and 16 of the settings design).
+/// For each connection that is set and whose id the stored record does not hold, the id is read
+/// through the long-lived client the holder holds (`DebridProvider::account_id`,
+/// `JellyfinClient::server_id`), both at once and within [`IDENTITY_READ_BOUND`], holding no lock;
+/// `AppState::record_identity` then writes it. A record that holds both ids, or a database with no
+/// record, makes no request. A read that fails leaves the id unset for the next tick to try, and is
+/// logged at debug, since it repeats every tick while a provider or server is down. No log line
+/// holds an id.
+async fn record_missing_identity(app: &AppState) {
+    let stored = match crate::settings::load(&app.store).await {
+        Ok(Some(record)) => record.identity,
+        Ok(None) => return,
+        Err(e) => {
+            debug!("scan: the settings record could not be read for its identity: {e}");
+            return;
+        }
+    };
+    let provider = stored
+        .debrid_account
+        .is_none()
+        .then(|| app.connections.provider.get())
+        .flatten();
+    let jellyfin = stored
+        .jellyfin_server
+        .is_none()
+        .then(|| app.connections.jellyfin.get())
+        .flatten();
+    if provider.is_none() && jellyfin.is_none() {
+        return;
+    }
+    let account = async {
+        let client = provider?;
+        match tokio::time::timeout(IDENTITY_READ_BOUND, client.account_id()).await {
+            Ok(Ok(id)) => Some((client, id)),
+            Ok(Err(e)) => {
+                debug!(
+                    "scan: the debrid account the token belongs to could not be read; the next \
+                     scan tries again: {e}"
+                );
+                None
+            }
+            Err(_) => {
+                debug!(
+                    "scan: the debrid account the token belongs to could not be read; the next \
+                     scan tries again: no answer in {}s",
+                    IDENTITY_READ_BOUND.as_secs()
+                );
+                None
+            }
+        }
+    };
+    let server = async {
+        let client = jellyfin?;
+        match tokio::time::timeout(IDENTITY_READ_BOUND, client.server_id()).await {
+            Ok(Ok(id)) => Some((client, id)),
+            Ok(Err(e)) => {
+                debug!(
+                    "scan: the Jellyfin server's id could not be read; the next scan tries \
+                     again: {e}"
+                );
+                None
+            }
+            Err(_) => {
+                debug!(
+                    "scan: the Jellyfin server's id could not be read; the next scan tries \
+                     again: no answer in {}s",
+                    IDENTITY_READ_BOUND.as_secs()
+                );
+                None
+            }
+        }
+    };
+    let (account, server) = tokio::join!(account, server);
+    if account.is_none() && server.is_none() {
+        return;
+    }
+    if let Err(e) = app.record_identity(account, server).await {
+        warn!("scan: the identity read could not be saved in the settings record: {e}");
+    }
+}
+
 /// One scan tick: list the provider, resolve pending acquisitions (`observe`), and — on a trusted
 /// listing — sweep abandoned staging intents, identify new torrents, rebuild the VFS, mirror (and
 /// put the titles new to the library on the designated user's list), dedup, repoint selections and
 /// run the daily maintenance. Until first-start setup is finished the tick fetches nothing and
 /// removes nothing from the library: the engine's fetching is off, and the same-hash duplicate
 /// deletion and dedup's removals are skipped. The staging sweep, and `observe`'s deletion of a
-/// `Pending` copy it rejects, still run. While no provider or no TMDB key is set the tick does
-/// nothing at all and is `Skipped` (`Connections::ready_to_run`, which logs the change once).
+/// `Pending` copy it rejects, still run. Each tick first records the identity of a connection the
+/// settings record lacks ([`record_missing_identity`]), which needs only that connection. Then,
+/// while no provider or no TMDB key is set, the tick does nothing more and is `Skipped`
+/// (`Connections::ready_to_run`, which logs the change once).
 async fn scan_tick(
     app: &AppState,
     state: &mut ScanState,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
 ) -> TickEnd {
+    record_missing_identity(app).await;
     if !app.connections.ready_to_run() {
         return TickEnd::Skipped;
     }
@@ -13835,6 +13923,317 @@ mod scan_tick_tests {
             Some(movie_meta(5))
         );
         assert!(!state.tmdb_retry.contains_key("tnew"));
+    }
+
+    use crate::settings::Identity;
+    use crate::test_loopback::{serve, serve_fn, Loopback, Reply, Step};
+
+    /// Store a settings record holding `identity` in `app`'s database, and put a Jellyfin client
+    /// for `jellyfin` in the app's holder when given.
+    async fn with_identity(app: &AppState, identity: Identity, jellyfin: Option<&str>) {
+        let record = crate::settings::Settings {
+            identity,
+            ..Default::default()
+        };
+        crate::settings::save(&app.store, &record).await.unwrap();
+        if let Some(base) = jellyfin {
+            app.connections
+                .jellyfin
+                .set(Some(Arc::new(jellyfin_client(base))));
+        }
+    }
+
+    fn jellyfin_client(base: &str) -> crate::jellyfin_client::JellyfinClient {
+        crate::jellyfin_client::JellyfinClient::new(base.into(), "jf-key".into(), "/media".into())
+            .unwrap()
+    }
+
+    /// The identity the stored settings record holds.
+    async fn stored_identity(store: &Store) -> Identity {
+        crate::settings::load(store)
+            .await
+            .unwrap()
+            .expect("a record")
+            .identity
+    }
+
+    fn identity(account: Option<&str>, server: Option<&str>) -> Identity {
+        Identity {
+            debrid_account: account.map(str::to_string),
+            jellyfin_server: server.map(str::to_string),
+        }
+    }
+
+    /// What Jellyfin's `/System/Info` answers for the server `id`.
+    fn system_info(id: &str) -> Reply {
+        Reply::json(200, format!(r#"{{"ServerName":"home","Id":"{id}"}}"#))
+    }
+
+    /// A Jellyfin server whose `/System/Info` names the server `id`.
+    async fn jellyfin_server(id: &'static str) -> Loopback {
+        serve_fn(move |req| {
+            if req.starts_with("GET /System/Info ") {
+                system_info(id)
+            } else {
+                Reply::json(404, "{}")
+            }
+        })
+        .await
+    }
+
+    fn requests(server: &Loopback) -> usize {
+        server.connections.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A mock provider whose account read answers `id` (or fails, with none), with its counter.
+    fn account_provider(id: Option<&str>) -> (MockProvider, Arc<std::sync::atomic::AtomicUsize>) {
+        let mock = MockProvider {
+            torrents: vec![listed("t1", "h1")],
+            ..Default::default()
+        };
+        *mock.account_id.lock().unwrap() = id.map(str::to_string);
+        let calls = mock.account_id_calls.clone();
+        (mock, calls)
+    }
+
+    /// The first tick whose provider and Jellyfin answer records both ids in a record that lacks
+    /// them. Each needs only its own connection: the tick still waits for a TMDB key, and still
+    /// records them. No log line names either id.
+    #[tokio::test]
+    async fn the_first_tick_with_a_working_connection_records_the_account_and_the_server_when_the_record_has_none(
+    ) {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let (mock, calls) = account_provider(Some("acct-5531"));
+        let app = app(store.clone(), Arc::new(mock), None, false).await;
+        let server = jellyfin_server("5e2b0f6c9d8a4b3e8f7a6c5d4e3b2a19").await;
+        with_identity(&app, Identity::default(), Some(&server.base)).await;
+        app.tmdb_client.set_api_key(None);
+        let mut state = ScanState::new(HashMap::new());
+
+        let (end, logs) = crate::test_log::capture_async(
+            tracing::Level::DEBUG,
+            scan_tick(&app, &mut state, &mut shutdown),
+        )
+        .await;
+        assert!(
+            matches!(end, TickEnd::Skipped),
+            "no TMDB key: nothing else ran"
+        );
+        assert_eq!(
+            stored_identity(&store).await,
+            identity(Some("acct-5531"), Some("5e2b0f6c9d8a4b3e8f7a6c5d4e3b2a19"))
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(requests(&server), 1);
+        assert!(
+            !logs.contains("acct-5531") && !logs.contains("5e2b0f6c9d8a4b3e8f7a6c5d4e3b2a19"),
+            "{logs}"
+        );
+    }
+
+    /// A provider that is down and a Jellyfin server that answers 503 leave both ids unset, and
+    /// say so at debug only, since it repeats every tick. The next tick, with both back, records
+    /// them.
+    #[tokio::test]
+    async fn a_provider_that_is_down_leaves_them_unset_and_tries_again_next_tick() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let (mock, calls) = account_provider(None);
+        let account = mock.account_id.clone();
+        let app = app(store.clone(), Arc::new(mock), None, false).await;
+        let server = serve(
+            vec![Step::status(503)],
+            Some(Step::Reply(system_info("srv-back"))),
+        )
+        .await;
+        with_identity(&app, Identity::default(), Some(&server.base)).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        let (_, logs) = crate::test_log::capture_async(
+            tracing::Level::DEBUG,
+            scan_tick(&app, &mut state, &mut shutdown),
+        )
+        .await;
+        assert_eq!(stored_identity(&store).await, Identity::default());
+        let lines: Vec<&str> = logs
+            .lines()
+            .filter(|l| l.contains("could not be read; the next scan tries again"))
+            .collect();
+        assert_eq!(lines.len(), 2, "{logs}");
+        assert!(lines.iter().all(|l| l.contains("DEBUG")), "{logs}");
+
+        *account.lock().unwrap() = Some("acct-back".into());
+        scan_tick(&app, &mut state, &mut shutdown).await;
+        assert_eq!(
+            stored_identity(&store).await,
+            identity(Some("acct-back"), Some("srv-back"))
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(requests(&server), 2);
+    }
+
+    /// A tick whose record already holds both ids asks neither the provider nor Jellyfin for them.
+    #[tokio::test]
+    async fn a_tick_with_both_identities_stored_makes_no_account_or_server_request() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let (mock, calls) = account_provider(Some("acct-other"));
+        let app = app(store.clone(), Arc::new(mock), None, false).await;
+        let server = jellyfin_server("srv-other").await;
+        let both = identity(Some("acct-1"), Some("srv-1"));
+        with_identity(&app, both.clone(), Some(&server.base)).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(requests(&server), 0);
+        assert_eq!(stored_identity(&store).await, both);
+    }
+
+    /// What a [`DuringAccountRead`] does while its account read is under way.
+    enum During {
+        /// A save puts `next` in the provider holder.
+        Replace(
+            Arc<crate::connections::SwitchProvider>,
+            Arc<dyn DebridProvider>,
+        ),
+        /// A save stores `account` as the record's account.
+        StoreAccount(Store, &'static str),
+    }
+
+    /// A provider that answers as `inner`, except that its account read first lets `during`
+    /// happen, once, and then answers `id`: a save landing while the tick reads the account.
+    struct DuringAccountRead {
+        inner: MockProvider,
+        id: &'static str,
+        during: Mutex<Option<During>>,
+    }
+    impl std::fmt::Debug for DuringAccountRead {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("DuringAccountRead")
+        }
+    }
+    #[async_trait::async_trait]
+    impl DebridProvider for DuringAccountRead {
+        fn name(&self) -> &'static str {
+            "during-account-read"
+        }
+        async fn get_torrents(&self) -> Result<Vec<Torrent>, reqwest::Error> {
+            self.inner.get_torrents().await
+        }
+        async fn get_torrent_info(&self, id: &str) -> Result<TorrentInfo, reqwest::Error> {
+            self.inner.get_torrent_info(id).await
+        }
+        async fn add_magnet(
+            &self,
+            magnet: &str,
+        ) -> Result<crate::rd_client::AddMagnetResponse, reqwest::Error> {
+            self.inner.add_magnet(magnet).await
+        }
+        async fn select_files(&self, t: &str, f: &str) -> Result<(), reqwest::Error> {
+            self.inner.select_files(t, f).await
+        }
+        async fn delete_torrent(&self, id: &str) -> Result<(), reqwest::Error> {
+            self.inner.delete_torrent(id).await
+        }
+        async fn resolve_url(
+            &self,
+            l: &crate::provider::FileLocator,
+        ) -> Result<String, crate::error::AppError> {
+            self.inner.resolve_url(l).await
+        }
+        async fn invalidate(&self, l: &crate::provider::FileLocator) {
+            self.inner.invalidate(l).await
+        }
+        async fn account_id(&self) -> Result<String, crate::error::AppError> {
+            let during = self.during.lock().unwrap().take();
+            match during {
+                Some(During::Replace(holder, next)) => holder.set(Some(next)),
+                Some(During::StoreAccount(store, account)) => {
+                    let mut record = crate::settings::load(&store).await.unwrap().unwrap();
+                    record.identity.debrid_account = Some(account.to_string());
+                    crate::settings::save(&store, &record).await.unwrap();
+                }
+                None => {}
+            }
+            Ok(self.id.to_string())
+        }
+    }
+
+    /// An id read from a client that a save replaced before the write could belong to another
+    /// account or server, so the tick records neither; the next tick reads the new clients and
+    /// records theirs.
+    #[tokio::test]
+    async fn a_tick_whose_clients_are_replaced_between_the_read_and_the_write_records_nothing() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let provider = Arc::new(DuringAccountRead {
+            inner: account_provider(None).0,
+            id: "acct-old",
+            during: Mutex::new(None),
+        });
+        let app = app(store.clone(), provider.clone(), None, false).await;
+        let (next, _) = account_provider(Some("acct-new"));
+        *provider.during.lock().unwrap() = Some(During::Replace(
+            app.connections.provider.clone(),
+            Arc::new(next),
+        ));
+
+        let new_server = jellyfin_server("srv-new").await;
+        let next_jellyfin = Arc::new(jellyfin_client(&new_server.base));
+        let holder = app.connections.jellyfin.clone();
+        let swap = Mutex::new(Some(next_jellyfin));
+        let old_server = serve_fn(move |req| {
+            if let Some(next) = swap.lock().unwrap().take() {
+                holder.set(Some(next));
+            }
+            if req.starts_with("GET /System/Info ") {
+                system_info("srv-old")
+            } else {
+                Reply::json(404, "{}")
+            }
+        })
+        .await;
+        with_identity(&app, Identity::default(), Some(&old_server.base)).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        scan_tick(&app, &mut state, &mut shutdown).await;
+        assert_eq!(stored_identity(&store).await, Identity::default());
+
+        scan_tick(&app, &mut state, &mut shutdown).await;
+        assert_eq!(
+            stored_identity(&store).await,
+            identity(Some("acct-new"), Some("srv-new"))
+        );
+    }
+
+    /// A stored account is never written over: here a save stores one while the tick reads a
+    /// different one, and the record keeps the save's.
+    #[tokio::test]
+    async fn a_stored_identity_is_not_overwritten_when_the_account_id_read_returns_a_different_value(
+    ) {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let provider = Arc::new(DuringAccountRead {
+            inner: account_provider(None).0,
+            id: "acct-read",
+            during: Mutex::new(Some(During::StoreAccount(store.clone(), "acct-saved"))),
+        });
+        let app = app(store.clone(), provider, None, false).await;
+        with_identity(&app, Identity::default(), None).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert_eq!(
+            stored_identity(&store).await,
+            identity(Some("acct-saved"), None)
+        );
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert_eq!(
+            stored_identity(&store).await,
+            identity(Some("acct-saved"), None)
+        );
     }
 
     /// Rule 23: while no provider is set a scan tick does nothing. It asks the provider nothing

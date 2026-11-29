@@ -23,18 +23,72 @@ pub enum AppError {
     #[error("Upstream API rate limit exceeded")]
     RateLimited,
 
-    /// An upstream API gave an answer the caller can't use: a status it doesn't expect (a Jellyfin
-    /// read or sign-in), or a successful answer that is incoherent (e.g. a page body that is not
-    /// the JSON the caller expects). Surfaced as an error so a caller never acts on a silently
-    /// truncated/partial read.
+    /// An upstream API gave a successful answer the caller can't use because it is incoherent
+    /// (e.g. a page body that is not the JSON the caller expects, or a listing whose count changed
+    /// during the read). Surfaced as an error so a caller never acts on a silently
+    /// truncated/partial read. An error status is an [`AppError::UpstreamStatus`].
     #[error("Unexpected upstream response: {0}")]
     Upstream(String),
+
+    /// An upstream API answered a request with an error status that the client does not retry, or
+    /// that it retried until its budget was spent (a Jellyfin read or sign-in). `what` names the
+    /// request, never its address or anything sent with it.
+    #[error("Unexpected upstream response: {what}: status {status}")]
+    UpstreamStatus {
+        what: String,
+        status: reqwest::StatusCode,
+    },
+
+    /// A connection test could not read what it needed from the service (`connections::library_in`).
+    #[error("{0}")]
+    Connection(#[from] ConnectionFailure),
 
     /// The settings record could not be read from the database, or could not be written to it
     /// (`settings::load_or_seed`). The message is a whole sentence that says which, and what the
     /// operator can do; it never holds the record's contents.
     #[error("{0}")]
     SettingsRecord(String),
+}
+
+/// Why a connection test failed (`connections::test_debrid`, `test_tmdb`, `test_jellyfin` and
+/// `library_in`), as the Settings page tells the admin. It holds nothing the service answered,
+/// so it can carry no token, key, address or account detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum ConnectionFailure {
+    /// The service answered and turned the request down: a status from 400 to 499 other than 429
+    /// (a token, key or address it does not accept), or a value no request can be built from.
+    #[error("the service refused the token, key or address")]
+    Refused,
+    /// No answer came within the test's time, the request could not be sent, or the service
+    /// answered with trouble of its own: a 429, a 5xx, or an answer that could not be read.
+    #[error("the service could not be reached")]
+    Unreachable,
+}
+
+impl ConnectionFailure {
+    /// The failure an answer of `status` stands for, `None` being no answer at all.
+    pub fn of_status(status: Option<reqwest::StatusCode>) -> Self {
+        match status {
+            Some(status)
+                if status.is_client_error() && status != reqwest::StatusCode::TOO_MANY_REQUESTS =>
+            {
+                Self::Refused
+            }
+            _ => Self::Unreachable,
+        }
+    }
+
+    /// The failure `e`, the error of a connection test's request, stands for: by the status it
+    /// carries (`AppError::Http`, `AppError::UpstreamStatus`), the failure an
+    /// `AppError::Connection` holds, and `Unreachable` for any other.
+    pub fn of_error(e: &AppError) -> Self {
+        match e {
+            AppError::Http(e) => Self::of_status(e.status()),
+            AppError::UpstreamStatus { status, .. } => Self::of_status(Some(*status)),
+            AppError::Connection(failure) => *failure,
+            _ => Self::Unreachable,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -73,6 +127,67 @@ mod tests {
         assert_eq!(
             AppError::Upstream("page count changed".into()).to_string(),
             "Unexpected upstream response: page count changed"
+        );
+    }
+
+    /// A connection test tells the admin "refused" for an answer that turns the value down, and
+    /// "could not be reached" for anything else: no answer, throttling, the service's own trouble.
+    #[test]
+    fn a_client_error_other_than_429_is_a_refusal_and_everything_else_is_unreachable() {
+        use reqwest::StatusCode;
+        for refused in [400, 401, 403, 404, 422] {
+            let status = StatusCode::from_u16(refused).unwrap();
+            assert_eq!(
+                ConnectionFailure::of_status(Some(status)),
+                ConnectionFailure::Refused,
+                "{status}"
+            );
+        }
+        for unreachable in [429, 500, 502, 503, 504] {
+            let status = StatusCode::from_u16(unreachable).unwrap();
+            assert_eq!(
+                ConnectionFailure::of_status(Some(status)),
+                ConnectionFailure::Unreachable,
+                "{status}"
+            );
+        }
+        assert_eq!(
+            ConnectionFailure::of_status(None),
+            ConnectionFailure::Unreachable
+        );
+
+        let refused = crate::provider::synthetic_status_error(StatusCode::UNAUTHORIZED, b"no");
+        assert_eq!(
+            ConnectionFailure::of_error(&AppError::Http(refused)),
+            ConnectionFailure::Refused
+        );
+        let status = AppError::UpstreamStatus {
+            what: "Jellyfin user list".into(),
+            status: StatusCode::FORBIDDEN,
+        };
+        assert_eq!(
+            ConnectionFailure::of_error(&status),
+            ConnectionFailure::Refused
+        );
+        assert_eq!(
+            status.to_string(),
+            "Unexpected upstream response: Jellyfin user list: status 403 Forbidden",
+            "the text the Jellyfin client's errors have always had"
+        );
+        for other in [
+            AppError::Upstream("unreadable".into()),
+            AppError::Unavailable,
+            AppError::Config("no".into()),
+        ] {
+            assert_eq!(
+                ConnectionFailure::of_error(&other),
+                ConnectionFailure::Unreachable,
+                "{other}"
+            );
+        }
+        assert_eq!(
+            ConnectionFailure::of_error(&AppError::Connection(ConnectionFailure::Refused)),
+            ConnectionFailure::Refused
         );
     }
 

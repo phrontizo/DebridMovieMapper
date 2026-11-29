@@ -252,6 +252,32 @@ async fn refresh_fileless(
 
 /// Test 1: Torrent fetching and TMDB identification only. No VFS, no unrestrict.
 /// Uses the identification cache so repeat runs are fast.
+/// The account read (`DebridProvider::account_id`) names the same account twice in a row, for
+/// every provider whose token is set: the settings record keeps it to tell a token for another
+/// account from one for the same. It only reads the account, through `common::ReadOnlyProvider`.
+/// The id names a person's account, so the output is "ok" alone, and no message formats the id.
+#[tokio::test]
+#[ignore]
+async fn the_account_id_is_stable_across_two_reads() {
+    let test = "the_account_id_is_stable_across_two_reads";
+    for kind in PROVIDERS {
+        let Some(token) = common::provider_token(kind, test) else {
+            continue;
+        };
+        let provider = common::ReadOnlyProvider(common::client(kind, token));
+        let read = || async {
+            provider
+                .account_id()
+                .await
+                .unwrap_or_else(|e| panic!("{}: the account read failed: {e}", label(kind)))
+        };
+        let (first, second) = (read().await, read().await);
+        assert!(!first.is_empty(), "{}: an empty id", label(kind));
+        assert!(first == second, "{}: the two reads differ", label(kind));
+        println!("{}: ok", label(kind));
+    }
+}
+
 #[tokio::test]
 #[ignore]
 async fn test_identification() {

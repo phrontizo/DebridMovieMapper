@@ -190,6 +190,9 @@ Do not commit if any test fails.
   Other copies count as hidden by design, and selected video files without a positional link (selected-file/link-count mismatch) are counted separately and tolerated up to 20%; a torrent with no links at all (TorBox, which resolves by id) counts as streamable.
   Any other missing file fails it.
   `check_completeness`, the cache rules and the 404 retry are unit-tested offline in the same file, against a fictional `FakeAccount`.
+  `the_account_id_is_stable_across_two_reads` reads the account's id (`DebridProvider::account_id`) twice for each provider whose token is set and checks the two reads agree.
+  The id names a person's account, so the test prints "ok" alone and no message formats the id.
+  The gate runs with `RD_API_TOKEN` blank, so on Real-Debrid only the loopback tests in `rd_client.rs` cover the read.
 - `probe_integration_test` probes a cached *Sintel* file through BOTH providers' CDNs and asserts the probe reaches a verdict without deferring, guarding the 206/200 range-response handling.
   It runs RD + TorBox, each skips if its token is unset or blank, and it cleans up after itself.
 
@@ -198,8 +201,9 @@ Do not commit if any test fails.
 **Additional integration test files** (all `#[ignore]`, require API tokens): `test_all_rd_torrents.rs`, `test_short_titles.rs`, `test_media_generation.rs`, `video_player_simulation.rs`, `sp1_live_test.rs` (live Torrentio scraper smoke, incl. `scraper_live_through_http_proxy` which validates `SCRAPER_PROXY_URL` against a real proxy — negative control + positive case, the latter skipped when the proxy isn't routable).
 These are supplementary and not part of the pre-commit gate.
 `jellyfin_live_test.rs` checks `JellyfinClient`'s reads against the Jellyfin server in `JELLYFIN_URL`, with the key in `JELLYFIN_API_KEY`, and skips when either is unset or blank.
-It is read-only: it sends only `GET /Users` and `GET /Items` and never signs in, so `authenticate` is covered by the loopback tests alone.
+It is read-only: it sends only `GET /Users`, `GET /Items` and `GET /System/Info` and never signs in, so `authenticate` is covered by the loopback tests alone.
 It lists the users and reads the first user's movies and episodes.
+`the_server_id_is_stable_across_two_reads` reads the server's id (`JellyfinClient::server_id`) twice, checks the two reads agree, and prints "ok" alone; no message formats the id.
 It checks that it read as many items as the server's `TotalRecordCount`, none of them twice, and that `user_item` agrees with the listing for one movie and one episode.
 The server may be someone's home server, so the test prints counts only: users, and per kind how many items carry a TMDB id, a path, a path under `JELLYFIN_RCLONE_MOUNT_PATH`, a played mark, a resume position and a last-played time.
 It never prints a name, a title, an id, a path, a date or the server's address, and its failure messages leave out the URL a request error would carry.

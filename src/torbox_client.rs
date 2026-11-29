@@ -444,9 +444,14 @@ impl TorBoxClient {
     /// Test-only constructor that points the HTTP methods at a mock server base URL.
     #[cfg(test)]
     fn with_base(api_key: String, base: String) -> Self {
-        let mut c = Self::new(api_key).unwrap();
-        c.base = base;
-        c
+        Self::new(api_key).unwrap().with_base_url(base)
+    }
+
+    /// Test-only: this client with its HTTP methods pointed at `base` (a loopback server).
+    #[cfg(test)]
+    pub(crate) fn with_base_url(mut self, base: String) -> Self {
+        self.base = base;
+        self
     }
 
     async fn cache_get(&self, loc: &FileLocator) -> Option<String> {
@@ -1053,11 +1058,107 @@ impl crate::provider::DebridProvider for TorBoxClient {
     async fn invalidate(&self, loc: &FileLocator) {
         self.invalidate_locator(loc).await
     }
+    /// The `id` in the `data` of `GET /user/me`, sent once with the read path's timeout. The data
+    /// also holds the account's e-mail address and plan; only `id` is read from it.
+    async fn account_id(&self) -> Result<String, AppError> {
+        let url = format!("{}/user/me", self.base);
+        // Decoded as a `Value`, so no decode error can quote a field of the answer.
+        let user: serde_json::Value = self
+            .send_data_n(
+                || {
+                    self.client
+                        .get(&url)
+                        .timeout(crate::provider::READ_PATH_REQUEST_TIMEOUT)
+                },
+                crate::provider::IDENTITY_READ_ATTEMPTS,
+            )
+            .await?;
+        crate::provider::id_text(&user["id"])
+            .ok_or_else(|| AppError::Http(synthetic_bad_gateway(b"the account answer holds no id")))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The key the account tests send, which no error or log line may carry.
+    const ACCOUNT_KEY: &str = "tb-account-key-0c9e";
+
+    /// `GET /user/me` answers the account in its envelope's `data`, with the e-mail address
+    /// beside the id; the client returns the id as the text of the number and sends one request
+    /// with the key.
+    #[tokio::test]
+    async fn account_id_reads_the_id_the_provider_returns() {
+        use crate::provider::DebridProvider as _;
+        let server = crate::test_loopback::serve_fn(|_| {
+            crate::test_loopback::Reply::json(
+                200,
+                r#"{"success":true,"error":null,
+                    "detail":"Successfully retrieved your user information.",
+                    "data":{"id":27182818,"auth_id":"0000-aaaa","email":"someone@example.com",
+                            "plan":2,"is_subscribed":true}}"#,
+            )
+        })
+        .await;
+        let client = TorBoxClient::with_base(ACCOUNT_KEY.to_string(), server.base.clone());
+
+        assert_eq!(client.account_id().await.unwrap(), "27182818");
+        let heads = server.heads();
+        assert_eq!(heads.len(), 1, "one request");
+        assert!(
+            heads[0].starts_with("GET /user/me HTTP/1.1"),
+            "{}",
+            heads[0]
+        );
+        assert!(
+            heads[0]
+                .to_ascii_lowercase()
+                .contains(&format!("authorization: bearer {ACCOUNT_KEY}")),
+            "{}",
+            heads[0]
+        );
+    }
+
+    /// A refused key (TorBox's 401 `BAD_TOKEN`) is an `AppError::Http` that carries the 401, so a
+    /// connection test can say the key was refused. It is not retried, and neither the error nor
+    /// the logged error body names the key, though the body echoes it.
+    #[tokio::test]
+    async fn account_id_maps_a_401_to_an_error_that_names_no_token() {
+        use crate::provider::DebridProvider as _;
+        let server = crate::test_loopback::serve_fn(|_| {
+            crate::test_loopback::Reply::json(
+                401,
+                format!(
+                    r#"{{"success":false,"error":"BAD_TOKEN",
+                        "detail":"Your token {ACCOUNT_KEY} is invalid or has expired.",
+                        "data":null}}"#
+                ),
+            )
+        })
+        .await;
+        let client = TorBoxClient::with_base(ACCOUNT_KEY.to_string(), server.base.clone());
+
+        let (result, logs) =
+            crate::test_log::capture_async(tracing::Level::DEBUG, client.account_id()).await;
+        let e = result.unwrap_err();
+        assert!(
+            matches!(&e, AppError::Http(h) if h.status() == Some(reqwest::StatusCode::UNAUTHORIZED)),
+            "{e:?}"
+        );
+        assert!(!e.to_string().contains(ACCOUNT_KEY), "{e}");
+        assert!(!format!("{e:?}").contains(ACCOUNT_KEY), "{e:?}");
+        assert!(
+            logs.contains("BAD_TOKEN"),
+            "the error body is logged: {logs}"
+        );
+        assert!(!logs.contains(ACCOUNT_KEY), "{logs}");
+        assert_eq!(
+            server.connections.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a refused key is not asked again"
+        );
+    }
 
     #[test]
     fn redact_strips_both_raw_and_query_encoded_token() {

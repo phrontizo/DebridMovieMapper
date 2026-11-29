@@ -169,6 +169,56 @@ impl AppState {
         self.config.set(config);
         Ok(())
     }
+
+    /// Fill in the identity the settings record lacks from what a scan tick read: `account`, the
+    /// debrid account's id with the provider client it was read from, and `server`, the Jellyfin
+    /// server's id with the Jellyfin client it was read from. It holds the saves lock
+    /// (`Connections::saves`), loads the stored record afresh, and fills in only a field that is
+    /// unset and whose client its holder still holds: one a save replaced since the read could
+    /// belong to another account or server, so the next tick reads it again. A stored identity is
+    /// never replaced here. It saves the record when it filled anything,
+    /// swaps no client and sets no configuration, so it wakes no job. A database with no record
+    /// gets none. Nothing it logs holds an id.
+    pub(crate) async fn record_identity(
+        &self,
+        account: Option<(Arc<dyn DebridProvider>, String)>,
+        server: Option<(Arc<crate::jellyfin_client::JellyfinClient>, String)>,
+    ) -> Result<(), AppError> {
+        let _one_at_a_time = self.connections.saves.lock().await;
+        let Some(mut record) = crate::settings::load(&self.store).await? else {
+            return Ok(());
+        };
+        let identity = &mut record.identity;
+        let mut recorded = Vec::new();
+        if let Some((client, id)) = account {
+            let still_held = self
+                .connections
+                .provider
+                .get()
+                .is_some_and(|held| Arc::ptr_eq(&held, &client));
+            if identity.debrid_account.is_none() && still_held {
+                identity.debrid_account = Some(id);
+                recorded.push("which debrid account the token belongs to");
+            }
+        }
+        if let Some((client, id)) = server {
+            let still_held = self
+                .connections
+                .jellyfin
+                .get()
+                .is_some_and(|held| Arc::ptr_eq(&held, &client));
+            if identity.jellyfin_server.is_none() && still_held {
+                identity.jellyfin_server = Some(id);
+                recorded.push("which Jellyfin server the address names");
+            }
+        }
+        if recorded.is_empty() {
+            return Ok(());
+        }
+        crate::settings::save(&self.store, &record).await?;
+        info!("Recorded {} in the settings", recorded.join(" and "));
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -354,6 +404,78 @@ mod tests {
             !logs.contains("pa55word") && !logs.contains("socks5"),
             "{logs}"
         );
+    }
+
+    /// `record_identity` fills in each id the record lacks, from the client the holder still holds,
+    /// keeping whatever a save stored meanwhile; it never replaces a stored id, and ignores an id
+    /// read from a client a save has replaced since. It wakes no job.
+    #[tokio::test]
+    async fn record_identity_fills_in_only_what_the_record_lacks() {
+        let store = Store::in_memory();
+        let stored = settings("tok1", Some("http://jellyfin-a:8096"));
+        crate::settings::save(&store, &stored).await.unwrap();
+        let app = AppState::build(store.clone(), &stored, env()).unwrap();
+        let changed = app.config.changed();
+        let (provider, _, jellyfin) = clients(&app);
+
+        // A save lands after the tick's read: the record written is the save's, with the ids in.
+        let mut saved = stored.clone();
+        saved.library.removal_delay_secs = 1;
+        crate::settings::save(&store, &saved).await.unwrap();
+        app.record_identity(
+            Some((provider.clone(), "acct-41".into())),
+            Some((jellyfin.clone(), "srv-41".into())),
+        )
+        .await
+        .unwrap();
+        let after = crate::settings::load(&store).await.unwrap().unwrap();
+        assert_eq!(
+            after.library.removal_delay_secs, 1,
+            "the save's change is kept"
+        );
+        assert_eq!(after.identity.debrid_account.as_deref(), Some("acct-41"));
+        assert_eq!(after.identity.jellyfin_server.as_deref(), Some("srv-41"));
+        assert!(!changed.has_changed().unwrap(), "no job was woken");
+
+        // A stored id is not replaced, whatever the read gave.
+        app.record_identity(
+            Some((provider.clone(), "acct-99".into())),
+            Some((jellyfin.clone(), "srv-99".into())),
+        )
+        .await
+        .unwrap();
+        let again = crate::settings::load(&store).await.unwrap().unwrap();
+        assert_eq!(again.identity, after.identity);
+
+        // An id read from a client the holder no longer holds is not recorded.
+        let mut empty = again.clone();
+        empty.identity = crate::settings::Identity::default();
+        crate::settings::save(&store, &empty).await.unwrap();
+        let replaced: Arc<dyn DebridProvider> = Arc::new(crate::provider::MockProvider::default());
+        app.record_identity(Some((replaced, "acct-77".into())), None)
+            .await
+            .unwrap();
+        let other_jellyfin = Arc::new(
+            crate::jellyfin_client::JellyfinClient::new(
+                "http://jellyfin-b:8096".into(),
+                "jf-key".into(),
+                "/media".into(),
+            )
+            .unwrap(),
+        );
+        app.record_identity(None, Some((other_jellyfin, "srv-77".into())))
+            .await
+            .unwrap();
+        let last = crate::settings::load(&store).await.unwrap().unwrap();
+        assert_eq!(last.identity, crate::settings::Identity::default());
+
+        // With no record in the database, none is written.
+        let bare = AppState::build(Store::in_memory(), &stored, env()).unwrap();
+        let (provider, _, _) = clients(&bare);
+        bare.record_identity(Some((provider, "acct-1".into())), None)
+            .await
+            .unwrap();
+        assert_eq!(crate::settings::load(&bare.store).await.unwrap(), None);
     }
 
     /// Rule 23: a database with no settings and an environment with none start the service. The

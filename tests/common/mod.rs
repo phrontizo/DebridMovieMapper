@@ -162,6 +162,9 @@ impl DebridProvider for ReadOnlyProvider {
     async fn invalidate(&self, loc: &FileLocator) {
         self.0.invalidate(loc).await
     }
+    async fn account_id(&self) -> Result<String, AppError> {
+        self.0.account_id().await
+    }
 }
 
 /// A provider wrapper for live tests that change the account, but may change only what they added.
@@ -298,6 +301,9 @@ impl DebridProvider for OwnAddsOnlyProvider {
     }
     async fn invalidate(&self, loc: &FileLocator) {
         self.inner.invalidate(loc).await
+    }
+    async fn account_id(&self) -> Result<String, AppError> {
+        self.inner.account_id().await
     }
 }
 
