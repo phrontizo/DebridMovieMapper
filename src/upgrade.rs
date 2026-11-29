@@ -108,7 +108,8 @@ impl std::ops::Deref for UpgradePass<'_> {
 /// Each title (movie or show) is one budget unit. Titles holding a copy that needs attention (see
 /// [`needs_attention`]) go first, then the rest, each least-recently-checked first; by default
 /// (`UPGRADE_BUDGET_PER_TICK` unset) every title is visited, and a budget caps the pass as
-/// [`upgrade_batch`] describes. Until first-start setup is finished the pass returns at once.
+/// [`upgrade_batch`] describes. Until first-start setup is finished the pass returns at once, and
+/// so it does while no provider or no TMDB key is set (`Connections::ready_to_run`).
 pub async fn run_upgrade_once(app: &AppState) {
     run_upgrade_once_with(
         app,
@@ -140,6 +141,10 @@ where
     // between the scheduler's look and this pass's read.
     if !app.config.upgrade.enabled() {
         debug!("upgrade: the upgrade engine is off; skipping the pass");
+        return;
+    }
+    // Every step needs the provider, and the language backfill and consolidation need TMDB.
+    if !app.connections.ready_to_run() {
         return;
     }
     // A swap deletes the copies it replaces, so nothing is upgraded until an admin has finished
@@ -4507,8 +4512,16 @@ mod tests {
             Config::from_parts(None, Some("tb".into()), Some("k".into()), None, None, None)
                 .unwrap();
         config.acquisition = AcquisitionConfig::default();
+        let connections = Arc::new(crate::connections::Connections::with_clients(
+            &config,
+            Some(provider),
+            Arc::new(offline_tmdb()),
+            Some(scraper),
+            None,
+        ));
+        let provider: Arc<dyn DebridProvider> = connections.provider.clone();
+        let scraper: Arc<dyn Scraper> = connections.scraper.clone();
         let config = crate::config::ConfigHandle::new(config);
-        let tmdb = Arc::new(offline_tmdb());
         let engine = Arc::new(crate::acquire::AcquisitionEngine::new(
             provider.clone(),
             scraper.clone(),
@@ -4519,12 +4532,16 @@ mod tests {
         ));
         AppState {
             provider: provider.clone(),
-            tmdb_client: tmdb,
+            tmdb_client: connections.tmdb.clone(),
             vfs: Arc::new(RwLock::new(DebridVfs::new())),
             store,
             repair_manager: Arc::new(RepairManager::new(provider)),
             config,
-            jellyfin_client: None,
+            jellyfin_client: connections.jellyfin.clone(),
+            connections,
+            env: Arc::new(crate::config::EnvOnly::from_parts(
+                None, None, None, None, None,
+            )),
             http_client: reqwest::Client::new(),
             scraper,
             engine,

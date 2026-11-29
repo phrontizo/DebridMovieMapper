@@ -1,8 +1,26 @@
 # `app_state.rs`
 
-`AppState` — `Clone` bundle of shared handles (provider, tmdb, vfs, store, repair, config, jellyfin, http, scraper, engine, read_activity, reconcile_nudge, jellyfin_events) carried by the scheduler's jobs.
+`AppState` — `Clone` bundle of shared handles (provider, tmdb, vfs, store, repair, config, connections, env, jellyfin, http, scraper, engine, read_activity, reconcile_nudge, jellyfin_events) carried by the scheduler's jobs.
 `config` is a `config::ConfigHandle`: each job reads it once at the start of a run (`ConfigHandle::get`), and the web UI on each request, so every clone of the `AppState` sees a change from its next read (`config.md`).
+`connections` holds the four connections (`connections.md`), and `provider`, `tmdb_client`, `scraper` and `jellyfin_client` are its holders: `provider` is the `SwitchProvider` and `scraper` the `SwitchScraper`, under the types they always had, `tmdb_client` is its one TMDB client, and `jellyfin_client` is the `JellyfinHolder`, whose `get` gives the client at that moment.
+`env` is the `EnvOnly` the state was built with, holding no password reset.
 `reconcile_nudge` is the `watch::Sender<u64>` that runs the reconcile job and the episode monitor early; a nudge is `send_modify(|n| *n = n.wrapping_add(1))`.
 `jellyfin_events` is an `Arc<AtomicU64>` holding the unix time of the last event from Jellyfin's Webhook plugin that `jellyfin_sync::apply_event` applied, or 0 for none.
 The webhook route sets it, and the Jellyfin job reads it to back its full read off to hourly (`scheduler.md`).
 It is kept in memory, so a restart starts with none.
+
+`AppState::build(store, stored, env)` is what start-up builds once the settings record is loaded (`main.md`).
+It drops any password reset `env` holds, builds the `Config` from the record (`Settings::to_config`), and the connections it holds (`Connections::new`), each holder empty where the record holds none.
+It logs the scan interval, whether Jellyfin notification is on, and whether the release search goes through a proxy, without the proxy's address.
+It builds the CDN HTTP client, the title validator over the TMDB client, the prober, the configuration handle, the engine and the repair manager, the last two over the provider holder, so none of them changes type and each call they make goes to the client set at that moment.
+A record with no provider token or no TMDB key builds as any other (rule 23): the jobs that need them do nothing until both are set (`connections.md`).
+`the_service_starts_with_an_empty_record` builds the state from the record an empty environment seeds, runs the scheduler, and checks that the WebDAV root lists empty `Movies/` and `Shows/`, that `/ui` leads to setup, and that the scan loop, the reconcile job and the episode monitor looked and asked neither the provider, TMDB nor the release search anything.
+A client that cannot be built is the error.
+`dav_handler()` gives the WebDAV handler over the state: a `dav_fs::DebridFileSystem` over the provider holder, the VFS, the repair manager, the CDN client and the read tracker, which reads `CDN_FIRST_READ_MB` from the configuration at each open, with the 2 MB read buffer.
+
+`apply_settings(new)` saves `new` as the settings record and runs on it.
+It builds the new `Config` from `new` and `env`, builds every client whose values changed (`Connections::build`), saves the record (`settings::save`), puts the new clients in place (`Connections::swap`) and sets the configuration, in that order, so a job the change wakes finds the new clients there.
+If a client cannot be built or the record cannot be saved, it returns the error and nothing has changed: the clients, the configuration and the stored record are as they were, and no job is woken (rule 18; `apply_settings_that_fails_to_save_leaves_the_running_service_as_it_was`, `apply_settings_that_cannot_build_a_client_saves_nothing`).
+A save that goes through replaces only the clients whose values changed, the new token reaching the release search too (`apply_settings_replaces_what_changed_saves_the_record_and_sets_the_configuration`).
+Saves are taken one at a time: each holds `Connections::saves` from its build to its configuration set.
+A request in flight finishes on the client it started with, and a job's run in progress keeps the configuration it started with.

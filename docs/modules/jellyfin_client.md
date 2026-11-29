@@ -6,6 +6,7 @@ Nothing calls the reads or the password check yet.
 `new()` rejects a key containing `"`, `\` or `,`, which would break the quoted `Token` parameter.
 `from_config` builds the client from `Config::jellyfin`, the three values the settings record holds, and no longer from the environment.
 It delegates to the pure `from_values`, which trims each value, gives no client when one is blank, and gives none with the warning "Failed to create Jellyfin client" when `new` refuses them.
+`connections::Connections::new` builds the start-up client with it, and `Connections::apply` calls `new` itself, so a refusal there is an error that changes nothing (`connections.md`).
 `mount_path()` returns `JELLYFIN_RCLONE_MOUNT_PATH` without its trailing slash.
 
 ## Notifications

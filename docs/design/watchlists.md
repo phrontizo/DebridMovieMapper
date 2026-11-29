@@ -202,7 +202,7 @@ Lists still change through the UI, a direct add and the safety net.
 
 Watch state is read only when `JELLYFIN_URL`, `JELLYFIN_API_KEY` and `JELLYFIN_RCLONE_MOUNT_PATH` are all set, since the client is built only then, and only for users linked to a Jellyfin account (`jellyfin_sync.rs`).
 
-- A full read of each linked user's played and in-progress movies and episodes runs at start-up and every `JELLYFIN_SYNC_INTERVAL_SECS` (default 300).
+- A full read of each linked user's played and in-progress movies and episodes runs at start-up and every `JELLYFIN_SYNC_INTERVAL_SECS` (default 300), and at once when a Jellyfin connection is set while the service runs.
 - Jellyfin's Webhook plugin is optional.
   An event makes the service read that user's item at once, and while events are being applied the periodic read drops to once an hour.
   An event that fails does not count as applied.

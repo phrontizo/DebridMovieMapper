@@ -1,29 +1,43 @@
 use crate::acquire::AcquisitionEngine;
-use crate::config::ConfigHandle;
-use crate::jellyfin_client::JellyfinClient;
+use crate::config::{ConfigHandle, EnvOnly};
+use crate::connections::{Connections, JellyfinHolder};
+use crate::error::AppError;
 use crate::provider::DebridProvider;
 use crate::repair::RepairManager;
 use crate::scraper::Scraper;
+use crate::settings::Settings;
 use crate::store::Store;
 use crate::tmdb_client::TmdbClient;
 use crate::vfs::DebridVfs;
 use std::sync::Arc;
 use tokio::sync::RwLock;
+use tracing::info;
 
 /// Shared application state, constructed once at startup and cloned (cheaply —
 /// every field is an `Arc`/handle) into the background tasks spawned by the
 /// scheduler. Future phases (web UI) hang their handles off this struct.
 #[derive(Clone)]
 pub struct AppState {
+    /// The debrid provider: the connections' holder (`Connections::provider`), so each call goes
+    /// to the client set when it starts.
     pub provider: Arc<dyn DebridProvider>,
+    /// TMDB: the connections' client (`Connections::tmdb`), whose key can be replaced in place.
     pub tmdb_client: Arc<TmdbClient>,
     pub vfs: Arc<RwLock<DebridVfs>>,
     pub store: Store,
     pub repair_manager: Arc<RepairManager>,
     /// The running configuration. A job reads it once at the start of each run.
     pub config: ConfigHandle,
-    pub jellyfin_client: Option<Arc<JellyfinClient>>,
+    /// The four connections, whose clients [`AppState::apply_settings`] replaces.
+    pub connections: Arc<Connections>,
+    /// The values that stay in the environment, without the password reset, which
+    /// [`AppState::apply_settings`] builds each new configuration with.
+    pub env: Arc<EnvOnly>,
+    /// The Jellyfin holder (`Connections::jellyfin`): a caller takes the client it holds at that
+    /// moment with `get`, and finds none while Jellyfin is not set.
+    pub jellyfin_client: JellyfinHolder,
     pub http_client: reqwest::Client,
+    /// The release search: the connections' holder (`Connections::scraper`).
     pub scraper: Arc<dyn Scraper>,
     pub engine: Arc<AcquisitionEngine>,
     /// Proxy read-activity tracker (SP3) — stamped by `dav_fs` reads; read by every idle-gated
@@ -38,4 +52,322 @@ pub struct AppState {
     /// read off to hourly while events arrive (`jellyfin_sync::full_read_due`). Kept in memory, so
     /// a restart starts with none.
     pub jellyfin_events: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl AppState {
+    /// What start-up builds over `store` from the settings record `stored` and the values that
+    /// stay in the environment, `env`: the configuration, the connections it holds
+    /// (`Connections::new`, each holder empty where the record holds none), the engine, the
+    /// repair manager and the WebDAV file system's shared parts, all built with the holders. A
+    /// record with no provider token or no TMDB key builds as any other (rule 23): the jobs that
+    /// need what is missing do nothing until it is set. A password reset in `env` is dropped, so
+    /// the values kept never hold the password; `main` takes it out first and applies it itself.
+    /// A client that cannot be built is the error.
+    pub fn build(store: Store, stored: &Settings, env: EnvOnly) -> Result<Self, AppError> {
+        let (_, env) = env.take_password_reset();
+        let config = stored.to_config(&env);
+        info!("Scan interval: {}s", config.scan_interval_secs);
+        let connections = Arc::new(Connections::new(&config)?);
+        if connections.jellyfin.get().is_some() {
+            info!("Jellyfin notification enabled");
+        } else {
+            info!("Jellyfin notification disabled (the settings need JELLYFIN_URL, JELLYFIN_API_KEY and JELLYFIN_RCLONE_MOUNT_PATH)");
+        }
+        if config.acquisition.scraper_proxy_url.is_some() {
+            // Don't log the URL — it may contain proxy credentials.
+            info!("Scraper requests routed through the configured HTTP proxy");
+        }
+        // reqwest's builder essentially never fails, but an error keeps start-up failures uniform
+        // rather than panicking.
+        let http_client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .map_err(|e| AppError::Config(format!("Failed to build CDN HTTP client: {e}")))?;
+        let provider: Arc<dyn DebridProvider> = connections.provider.clone();
+        let scraper: Arc<dyn Scraper> = connections.scraper.clone();
+        let validator: Arc<dyn crate::acquire::TitleValidator> =
+            Arc::new(crate::acquire::TmdbTitleValidator {
+                tmdb: connections.tmdb.clone(),
+            });
+        let prober: Arc<dyn crate::acquire::Prober> = Arc::new(crate::acquire::HttpProber {
+            http: http_client.clone(),
+        });
+        // From here on the configuration is read through the handle, by each job at the start of
+        // each run.
+        let config = ConfigHandle::new(config);
+        let engine = Arc::new(AcquisitionEngine::new(
+            provider.clone(),
+            scraper.clone(),
+            validator,
+            prober,
+            store.clone(),
+            config.clone(),
+        ));
+        Ok(AppState {
+            provider: provider.clone(),
+            tmdb_client: connections.tmdb.clone(),
+            vfs: Arc::new(RwLock::new(DebridVfs::new())),
+            store,
+            repair_manager: Arc::new(RepairManager::new(provider)),
+            config,
+            jellyfin_client: connections.jellyfin.clone(),
+            connections,
+            env: Arc::new(env),
+            http_client,
+            scraper,
+            engine,
+            read_activity: Arc::new(crate::read_activity::ReadActivity::new()),
+            reconcile_nudge: tokio::sync::watch::channel(0).0,
+            jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        })
+    }
+
+    /// The WebDAV handler that serves the library from this state: its file system reads through
+    /// the provider holder and the repair manager, and reads `CDN_FIRST_READ_MB` from the
+    /// configuration at each open.
+    pub fn dav_handler(&self) -> dav_server::DavHandler {
+        let fs = crate::dav_fs::DebridFileSystem::new(
+            self.provider.clone(),
+            self.vfs.clone(),
+            self.repair_manager.clone(),
+            self.http_client.clone(),
+            self.read_activity.clone(),
+        )
+        .with_config(self.config.clone());
+        dav_server::DavHandler::builder()
+            .filesystem(Box::new(fs))
+            .locksystem(dav_server::fakels::FakeLs::new())
+            // Request reads in whole-buffer (2 MB) chunks rather than dav-server's 16 KB default,
+            // so each 2 MB read-ahead is drained in one `read_bytes` call instead of ~128,
+            // collapsing the per-read lock/async overhead (repair health + read-activity) by the
+            // same factor under the many concurrent rclone readers. `fetch_bytes` sizes each CDN
+            // fetch independently of the requested `len` (BUFFER_SIZE on a warm miss,
+            // `first_read_bytes`/CDN_FIRST_READ_MB on a cold one), so this only changes how many
+            // `read_bytes` calls drain a buffer; a buffer hit just returns more of the existing
+            // refcounted slice.
+            .read_buf_size(crate::dav_fs::BUFFER_SIZE)
+            .build_handler()
+    }
+
+    /// Save `new` as the settings record and run on it. Every client whose values changed is
+    /// built first (`Connections::build`), then the record is saved, then the new clients are put
+    /// in place and the configuration set, in that order, so a job the change wakes finds the new
+    /// clients there. If a client cannot be built, or the record cannot be saved, the error is
+    /// returned and nothing has changed: the clients, the configuration and the stored record are
+    /// as they were (rule 18). Saves are taken one at a time, from the build to the configuration
+    /// set. A request in flight finishes on the client it started with (rule 20), and a job's run
+    /// in progress keeps the configuration it started with.
+    pub async fn apply_settings(&self, new: Settings) -> Result<(), AppError> {
+        let _one_at_a_time = self.connections.saves.lock().await;
+        let config = new.to_config(&self.env);
+        let replacement = self.connections.build(&config)?;
+        crate::settings::save(&self.store, &new).await?;
+        self.connections.swap(replacement);
+        self.config.set(config);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::ProviderKind;
+    use std::time::Duration;
+
+    /// The values that stay in the environment, all at their defaults.
+    fn env() -> EnvOnly {
+        EnvOnly::from_parts(None, None, None, None, None)
+    }
+
+    /// A record with TorBox's `token`, a TMDB key and Jellyfin at `jellyfin` (with a key and a
+    /// mount path) when given; every other value at its default.
+    fn settings(token: &str, jellyfin: Option<&str>) -> Settings {
+        let mut s = Settings::default();
+        s.debrid.provider = Some("torbox".into());
+        s.debrid.token = Some(token.into());
+        s.tmdb.api_key = Some("tmdb-key".into());
+        if let Some(url) = jellyfin {
+            s.jellyfin.url = Some(url.into());
+            s.jellyfin.api_key = Some("jf-key".into());
+            s.jellyfin.rclone_mount_path = Some("/media".into());
+        }
+        s
+    }
+
+    /// The provider, release search and Jellyfin clients an app holds.
+    type Clients = (
+        Arc<dyn DebridProvider>,
+        Arc<dyn Scraper>,
+        Arc<crate::jellyfin_client::JellyfinClient>,
+    );
+
+    /// The provider, release search and Jellyfin clients the app holds now.
+    fn clients(app: &AppState) -> Clients {
+        (
+            app.connections.provider.get().expect("a provider"),
+            app.connections.scraper.get().expect("a release search"),
+            app.jellyfin_client.get().expect("a Jellyfin client"),
+        )
+    }
+
+    /// Whether `app` still runs as `before` (its clients) and `config` (its configuration) say,
+    /// with the TMDB key in place and no job woken by a change.
+    fn as_it_was(
+        app: &AppState,
+        before: &Clients,
+        config: &Arc<crate::config::Config>,
+        changed: &tokio::sync::watch::Receiver<u64>,
+    ) {
+        let now = clients(app);
+        assert!(Arc::ptr_eq(&now.0, &before.0), "the provider");
+        assert!(Arc::ptr_eq(&now.1, &before.1), "the release search");
+        assert!(Arc::ptr_eq(&now.2, &before.2), "the Jellyfin client");
+        assert!(app.tmdb_client.has_api_key(), "the TMDB key");
+        assert!(Arc::ptr_eq(&app.config.get(), config), "the configuration");
+        assert!(!changed.has_changed().unwrap(), "no job was woken");
+    }
+
+    /// Rule 18: a save the store refuses changes nothing. The new token, Jellyfin address and
+    /// removal delay, and the cleared TMDB key, are built for, but the record is not saved, so no
+    /// client is swapped, the configuration is not set and the stored record is the old one.
+    #[tokio::test]
+    async fn apply_settings_that_fails_to_save_leaves_the_running_service_as_it_was() {
+        let (store, switch) = crate::store::fail_writes::fail_after_arm_store();
+        let old = settings("tok1", Some("http://jellyfin-a:8096"));
+        crate::settings::save(&store, &old).await.unwrap();
+        let app = AppState::build(store.clone(), &old, env()).unwrap();
+        let before = clients(&app);
+        let config = app.config.get();
+        let changed = app.config.changed();
+
+        let mut new = settings("tok2", Some("http://jellyfin-b:8096"));
+        new.tmdb.api_key = None;
+        new.library.removal_delay_secs = 1;
+        let per_commit = crate::store::fail_writes::syncs_per_commit(&store, &switch).await;
+        switch.arm_after(0, per_commit);
+        assert!(app.apply_settings(new).await.is_err());
+
+        as_it_was(&app, &before, &config, &changed);
+        switch.disarm();
+        let stored = crate::settings::load(&switch.reopen()).await.unwrap();
+        assert_eq!(stored, Some(old));
+    }
+
+    /// Rule 18: a save with a value a client cannot be built from (a proxy address that is not
+    /// http(s)) changes nothing either, and stores nothing.
+    #[tokio::test]
+    async fn apply_settings_that_cannot_build_a_client_saves_nothing() {
+        let store = Store::in_memory();
+        let old = settings("tok1", Some("http://jellyfin-a:8096"));
+        crate::settings::save(&store, &old).await.unwrap();
+        let app = AppState::build(store.clone(), &old, env()).unwrap();
+        let before = clients(&app);
+        let config = app.config.get();
+        let changed = app.config.changed();
+
+        let mut new = settings("tok2", Some("http://jellyfin-b:8096"));
+        new.debrid.scraper_proxy_url = Some("socks5://user:pa55word@proxy:1080".into());
+        let e = app.apply_settings(new).await.unwrap_err();
+        assert!(!e.to_string().contains("pa55word"), "{e}");
+
+        as_it_was(&app, &before, &config, &changed);
+        assert_eq!(crate::settings::load(&store).await.unwrap(), Some(old));
+    }
+
+    /// A save that goes through stores the record, puts the clients whose values changed in place
+    /// (the new token reaching the release search too) and sets the configuration, which wakes the
+    /// jobs. A client whose values did not change is kept.
+    #[tokio::test]
+    async fn apply_settings_replaces_what_changed_saves_the_record_and_sets_the_configuration() {
+        let store = Store::in_memory();
+        let old = settings("tok1", Some("http://jellyfin-a:8096"));
+        crate::settings::save(&store, &old).await.unwrap();
+        let app = AppState::build(store.clone(), &old, env()).unwrap();
+        let before = clients(&app);
+        let changed = app.config.changed();
+
+        let mut new = settings("tok2", Some("http://jellyfin-a:8096"));
+        new.library.removal_delay_secs = 1;
+        app.apply_settings(new.clone()).await.unwrap();
+
+        let after = clients(&app);
+        assert!(!Arc::ptr_eq(&after.0, &before.0), "a new provider client");
+        assert!(!Arc::ptr_eq(&after.1, &before.1), "a new release search");
+        assert!(Arc::ptr_eq(&after.2, &before.2), "the same Jellyfin client");
+        assert_eq!(
+            app.scraper.base_url().as_deref(),
+            Some("https://torrentio.strem.fun/torbox=tok2")
+        );
+        let config = app.config.get();
+        assert_eq!(
+            config.provider,
+            Some((ProviderKind::TorBox, "tok2".to_string()))
+        );
+        assert_eq!(config.watchlist.removal_delay_secs, 1);
+        assert!(changed.has_changed().unwrap(), "the jobs are woken");
+        assert_eq!(crate::settings::load(&store).await.unwrap(), Some(new));
+    }
+
+    /// Rule 23: a database with no settings and an environment with none start the service. The
+    /// WebDAV root lists the empty `Movies/` and `Shows/`, `/ui` leads to setup, and the jobs that
+    /// run at once (the scan loop, the reconcile job and the episode monitor) find the service not
+    /// ready and ask neither the provider, TMDB nor the release search anything.
+    #[tokio::test]
+    async fn the_service_starts_with_an_empty_record() {
+        use crate::ui::test_support::{body_text, get};
+        let store = Store::in_memory();
+        let stored = crate::settings::load_or_seed(&store, &|_| None)
+            .await
+            .unwrap();
+        let app = AppState::build(store.clone(), &stored, env()).expect("the service starts");
+        assert!(!app.connections.ready());
+        let (shutdown, rx) = tokio::sync::watch::channel(false);
+        let jobs = tokio::spawn(crate::scheduler::run(app.clone(), rx));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while app.connections.ready_checks() < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the scan loop, the reconcile job and the episode monitor looked");
+        assert_eq!(app.connections.provider.refused_calls(), 0);
+        assert_eq!(app.tmdb_client.refused_requests(), 0);
+        assert_eq!(app.connections.scraper.refused_calls(), 0);
+
+        let dav = app.dav_handler();
+        let propfind = |path: &str| {
+            hyper::Request::builder()
+                .method("PROPFIND")
+                .uri(path)
+                .header("depth", "1")
+                .body(http_body_util::Full::new(bytes::Bytes::new()))
+                .unwrap()
+        };
+        let root = dav.handle(propfind("/")).await;
+        assert_eq!(root.status(), hyper::StatusCode::MULTI_STATUS);
+        let root = body_text(root).await;
+        assert!(
+            root.contains("/Movies/") && root.contains("/Shows/"),
+            "{root}"
+        );
+        for folder in ["/Movies/", "/Shows/"] {
+            let listing = body_text(dav.handle(propfind(folder)).await).await;
+            assert_eq!(
+                listing.matches(":response>").count(),
+                2,
+                "{folder} lists only itself: {listing}"
+            );
+        }
+
+        let ui = crate::ui::UiService::new(app.clone());
+        let resp = ui.handle(get("/ui")).await;
+        assert_eq!(resp.status(), hyper::StatusCode::SEE_OTHER);
+        assert_eq!(resp.headers()[hyper::header::LOCATION], "/ui/setup");
+
+        shutdown.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), jobs)
+            .await
+            .expect("the jobs stop at shutdown")
+            .unwrap();
+    }
 }

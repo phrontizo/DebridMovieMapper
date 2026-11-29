@@ -61,6 +61,13 @@ pub trait Scraper: Send + Sync {
         season: Option<u32>,
         episode: Option<u32>,
     ) -> Result<Vec<RawCandidate>, AppError>;
+
+    /// The base address this scraper's searches go to, for a test to read; `None` for a scraper
+    /// that has none (a test's stand-in).
+    #[cfg(test)]
+    fn base_url(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Default spacing between scrapes (`SCRAPER_MIN_INTERVAL_MS`). Torrentio sends no rate-limit
@@ -87,8 +94,14 @@ impl TorrentioScraper {
         token: &str,
         http: reqwest::Client,
     ) -> Self {
+        Self::from_base_url(Self::build_base_url(override_url, provider, token), http)
+    }
+
+    /// A scraper whose searches go to `base_url`, an address [`Self::build_base_url`] or
+    /// [`search_base_url`] gave.
+    pub fn from_base_url(base_url: String, http: reqwest::Client) -> Self {
         Self {
-            base_url: Self::build_base_url(override_url, provider, token),
+            base_url,
             http,
             limiter: crate::ratelimit::AdaptiveRateLimiter::with_min_interval(
                 DEFAULT_SCRAPER_MIN_INTERVAL,
@@ -114,25 +127,10 @@ impl TorrentioScraper {
         provider: ProviderKind,
         token: &str,
     ) -> String {
-        if let Some(u) = override_url.filter(|u| !u.trim().is_empty()) {
-            const MANIFEST: &str = "/manifest.json";
-            let mut base = u.trim().trim_end_matches('/');
-            let cut = base.len().saturating_sub(MANIFEST.len());
-            if base
-                .get(cut..)
-                .is_some_and(|tail| tail.eq_ignore_ascii_case(MANIFEST))
-            {
-                base = base[..cut].trim_end_matches('/');
-            }
-            return base.to_string();
+        match override_url.filter(|u| !u.trim().is_empty()) {
+            Some(u) => addon_base_url(&u),
+            None => torrentio_base_url(provider, token),
         }
-        let opt = match provider {
-            ProviderKind::RealDebrid => "realdebrid",
-            ProviderKind::TorBox => "torbox",
-        };
-        // Single provider option. Additional Torrentio options are '|'-separated
-        // (e.g. "realdebrid=TOKEN|sort=size") — extend here if needed.
-        format!("https://torrentio.strem.fun/{}={}", opt, token)
     }
 
     pub fn stream_url(
@@ -150,6 +148,46 @@ impl TorrentioScraper {
                 format!("{}/stream/series/{}:{}:{}.json", base, imdb_id, s, e)
             }
         }
+    }
+}
+
+/// The base address of a release search set as `override_url` (`SCRAPER_ADDON_URL`), trimmed, with
+/// a trailing `/manifest.json` dropped ([`TorrentioScraper::build_base_url`]).
+fn addon_base_url(override_url: &str) -> String {
+    const MANIFEST: &str = "/manifest.json";
+    let mut base = override_url.trim().trim_end_matches('/');
+    let cut = base.len().saturating_sub(MANIFEST.len());
+    if base
+        .get(cut..)
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(MANIFEST))
+    {
+        base = base[..cut].trim_end_matches('/');
+    }
+    base.to_string()
+}
+
+/// Torrentio's base address for `provider`, which holds `token`.
+fn torrentio_base_url(provider: ProviderKind, token: &str) -> String {
+    let opt = match provider {
+        ProviderKind::RealDebrid => "realdebrid",
+        ProviderKind::TorBox => "torbox",
+    };
+    // Single provider option. Additional Torrentio options are '|'-separated
+    // (e.g. "realdebrid=TOKEN|sort=size") — extend here if needed.
+    format!("https://torrentio.strem.fun/{}={}", opt, token)
+}
+
+/// The base address of the release search the settings describe: the address set as
+/// `override_url` when it is not blank ([`TorrentioScraper::build_base_url`]'s override), else
+/// Torrentio for `provider` and its token, else none, with no provider set. It holds the token in
+/// the second case, so it is never logged.
+pub fn search_base_url(
+    override_url: Option<&str>,
+    provider: Option<(ProviderKind, &str)>,
+) -> Option<String> {
+    match override_url.filter(|u| !u.trim().is_empty()) {
+        Some(u) => Some(addon_base_url(u)),
+        None => provider.map(|(kind, token)| torrentio_base_url(kind, token)),
     }
 }
 
@@ -355,6 +393,11 @@ impl Scraper for TorrentioScraper {
         );
         Ok(cands)
     }
+
+    #[cfg(test)]
+    fn base_url(&self) -> Option<String> {
+        Some(self.base_url.clone())
+    }
 }
 
 /// Test-only scraper returning canned candidates, and recording what it was asked.
@@ -403,6 +446,31 @@ impl Scraper for MockScraper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The release search's address is the address set when one is (as `build_base_url` reads
+    /// it), else Torrentio with the provider's token, else none.
+    #[test]
+    fn search_base_url_takes_the_address_then_the_provider_then_none() {
+        let tb = Some((ProviderKind::TorBox, "TB_KEY"));
+        assert_eq!(
+            search_base_url(Some(" https://addon.example/manifest.json "), tb).as_deref(),
+            Some("https://addon.example")
+        );
+        assert_eq!(
+            search_base_url(Some("https://addon.example"), None).as_deref(),
+            Some("https://addon.example")
+        );
+        assert_eq!(
+            search_base_url(Some("  "), tb).as_deref(),
+            Some("https://torrentio.strem.fun/torbox=TB_KEY")
+        );
+        assert_eq!(search_base_url(None, None), None);
+        assert_eq!(
+            TorrentioScraper::from_base_url("https://addon.example".into(), reqwest::Client::new())
+                .base_url(),
+            Some("https://addon.example".to_string())
+        );
+    }
 
     #[test]
     fn templates_realdebrid_url_from_provider_and_token() {

@@ -3,7 +3,9 @@
 ## Provider abstraction
 
 All components depend on `Arc<dyn DebridProvider>` (defined in `provider.rs`) rather than a concrete client.
-`RealDebridClient` and `TorBoxClient` are the two implementations; exactly one provider is active per deployment, chosen at startup by `choose_provider` based on which token (`RD_API_TOKEN` or `TORBOX_API_KEY`) is set.
+`RealDebridClient` and `TorBoxClient` are the two implementations, and at most one provider is active at a time: the one whose token the settings record holds (seeded from `RD_API_TOKEN` or `TORBOX_API_KEY` through `choose_provider`).
+The shared `Arc<dyn DebridProvider>` is a `connections::SwitchProvider`, which hands each call to the client it holds when the call starts, so the client can be replaced while the service runs and a call in flight finishes on the old one.
+With no client it fails every call at once with a 503 that says no provider is set, which no caller reads as a torrent gone, and a resolve with an `AppError::Config`, which no read takes for a reason to repair (`docs/modules/connections.md`).
 
 ## TorBox specifics
 

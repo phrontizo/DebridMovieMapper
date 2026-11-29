@@ -1,17 +1,9 @@
 use dav_server::DavHandler;
 use debridmoviemapper::app_state::AppState;
 use debridmoviemapper::config::EnvOnly;
-use debridmoviemapper::dav_fs::DebridFileSystem;
 use debridmoviemapper::error::AppError;
-use debridmoviemapper::jellyfin_client::JellyfinClient;
-use debridmoviemapper::provider::{DebridProvider, ProviderKind};
-use debridmoviemapper::rd_client::RealDebridClient;
-use debridmoviemapper::repair::RepairManager;
 use debridmoviemapper::settings;
-use debridmoviemapper::tmdb_client::TmdbClient;
-use debridmoviemapper::torbox_client::TorBoxClient;
 use debridmoviemapper::ui::{is_ui_path, UiService};
-use debridmoviemapper::vfs::DebridVfs;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::Request;
@@ -19,7 +11,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::Semaphore;
 use tracing::info;
 
 const MAX_CONNECTIONS: usize = 256;
@@ -352,7 +344,7 @@ async fn serve<H, Fut>(
 }
 
 /// What `main` prints for an error that stops the start once the store is open. A configuration
-/// error (an environment the seed refuses, no provider or no TMDB key) prints as
+/// error (an environment the seed refuses, or a client the record's values cannot build) prints as
 /// "Configuration error: …", as it always has. A settings record that cannot be read or written
 /// prints its own sentence, which says what happened and what to do.
 fn start_up_error_text(e: &AppError) -> String {
@@ -426,36 +418,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => exit_on_start_up_error(store, e),
     };
     settings::warn_env_differing(&stored, &env);
-    let config = stored.to_config(&env_only);
-    let ((provider_kind, provider_token), tmdb_api_key) = match config.provider_and_tmdb_key() {
-        Ok(connections) => connections,
+    // The shared state, with each connection the record holds and an empty holder for each it
+    // does not: a record with no provider token or no TMDB key starts too, and the jobs that need
+    // them wait for them (`connections::Connections::ready_to_run`).
+    let app_state = match AppState::build(store.clone(), &stored, env_only) {
+        Ok(app_state) => app_state,
         Err(e) => exit_on_start_up_error(store, e),
     };
-
-    // Construct the selected provider from the chosen token. Either client surfaces
-    // a clear configuration error here (via `?`) rather than tripping a later panic.
-    let provider: Arc<dyn DebridProvider> = match provider_kind {
-        ProviderKind::RealDebrid => Arc::new(RealDebridClient::new(provider_token.clone())?),
-        ProviderKind::TorBox => Arc::new(TorBoxClient::new(provider_token.clone())?),
-    };
-
-    info!("Scan interval: {}s", config.scan_interval_secs);
-
-    let tmdb_client = Arc::new(TmdbClient::new(tmdb_api_key)?);
-    let vfs = Arc::new(RwLock::new(DebridVfs::new()));
-    let repair_manager = Arc::new(RepairManager::new(provider.clone()));
-
-    let jellyfin_client = config
-        .jellyfin
-        .as_ref()
-        .and_then(JellyfinClient::from_config)
-        .map(Arc::new);
-
-    if jellyfin_client.is_some() {
-        info!("Jellyfin notification enabled");
-    } else {
-        info!("Jellyfin notification disabled (the settings need JELLYFIN_URL, JELLYFIN_API_KEY and JELLYFIN_RCLONE_MOUNT_PATH)");
-    }
 
     // A way back from a lost admin password, set before the UI answers. It never stops start-up.
     if let Some(reset) = password_reset {
@@ -467,99 +436,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await;
     }
 
-    // Surface a build failure as a startup error (consistent with the TMDB/provider/scraper clients)
-    // rather than panicking — reqwest's builder essentially never fails, but `?` keeps startup
-    // failures uniform and avoids an `expect` panic.
-    let http_client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("Failed to build CDN HTTP client: {e}"))?;
-
-    // The scraper gets its OWN client so an optional proxy applies to Torrentio/addon traffic only
-    // — never the CDN media reads, TMDB, or provider APIs (which keep the direct `http_client`).
-    let scraper_http = debridmoviemapper::scraper::build_http_client(
-        config.acquisition.scraper_proxy_url.as_deref(),
-    )?;
-    if config.acquisition.scraper_proxy_url.is_some() {
-        // Don't log the URL — it may contain proxy credentials.
-        info!("Scraper requests routed through the configured HTTP proxy");
-    }
-    let scraper: Arc<dyn debridmoviemapper::scraper::Scraper> = Arc::new(
-        debridmoviemapper::scraper::TorrentioScraper::new(
-            config.acquisition.scraper_addon_url.clone(),
-            provider_kind,
-            &provider_token,
-            scraper_http,
-        )
-        .with_min_interval(std::time::Duration::from_millis(
-            config.acquisition.scraper_min_interval_ms,
-        )),
-    );
-    let validator: Arc<dyn debridmoviemapper::acquire::TitleValidator> =
-        Arc::new(debridmoviemapper::acquire::TmdbTitleValidator {
-            tmdb: tmdb_client.clone(),
-        });
-    let prober: Arc<dyn debridmoviemapper::acquire::Prober> =
-        Arc::new(debridmoviemapper::acquire::HttpProber {
-            http: http_client.clone(),
-        });
-    // From here on the configuration is read through the handle, by each job at the start of each
-    // run.
-    let config = debridmoviemapper::config::ConfigHandle::new(config);
-    let engine = Arc::new(debridmoviemapper::acquire::AcquisitionEngine::new(
-        provider.clone(),
-        scraper.clone(),
-        validator,
-        prober,
-        store.clone(),
-        config.clone(),
-    ));
-
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-
-    let read_activity = Arc::new(debridmoviemapper::read_activity::ReadActivity::new());
-
-    let app_state = AppState {
-        provider: provider.clone(),
-        tmdb_client: tmdb_client.clone(),
-        vfs: vfs.clone(),
-        store: store.clone(),
-        repair_manager: repair_manager.clone(),
-        config,
-        jellyfin_client,
-        http_client: http_client.clone(),
-        scraper: scraper.clone(),
-        engine: engine.clone(),
-        read_activity: read_activity.clone(),
-        reconcile_nudge: tokio::sync::watch::channel(0).0,
-        jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-    };
-
     let scheduler_handle = tokio::spawn(debridmoviemapper::scheduler::run(
         app_state.clone(),
         shutdown_rx,
     ));
 
-    let dav_fs = DebridFileSystem::new(
-        app_state.provider.clone(),
-        app_state.vfs.clone(),
-        app_state.repair_manager.clone(),
-        app_state.http_client.clone(),
-        app_state.read_activity.clone(),
-    )
-    .with_config(app_state.config.clone());
-    let dav_handler = DavHandler::builder()
-        .filesystem(Box::new(dav_fs))
-        .locksystem(dav_server::fakels::FakeLs::new())
-        // Request reads in whole-buffer (2 MB) chunks rather than dav-server's 16 KB default, so each
-        // 2 MB read-ahead is drained in one `read_bytes` call instead of ~128 — collapsing the
-        // per-read lock/async overhead (repair health + read-activity) by the same factor under the
-        // many concurrent rclone readers. `fetch_bytes` sizes each CDN fetch independently of the
-        // requested `len` (BUFFER_SIZE on a warm miss, `first_read_bytes`/CDN_FIRST_READ_MB on a cold
-        // one), so this only changes how many `read_bytes` calls drain a buffer; a buffer hit just
-        // returns more of the existing refcounted slice.
-        .read_buf_size(debridmoviemapper::dav_fs::BUFFER_SIZE)
-        .build_handler();
+    let dav_handler = app_state.dav_handler();
 
     // The web UI, served on the same listener under `/ui`.
     let ui = Arc::new(UiService::new(app_state.clone()));
@@ -670,8 +553,11 @@ mod tests {
     #[test]
     fn a_start_up_error_prints_as_what_it_is() {
         assert_eq!(
-            start_up_error_text(&AppError::Config("TMDB_API_KEY must be set".into())),
-            "Configuration error: Invalid configuration: TMDB_API_KEY must be set"
+            start_up_error_text(&AppError::Config(
+                "Set only one of RD_API_TOKEN or TORBOX_API_KEY, not both".into()
+            )),
+            "Configuration error: Invalid configuration: Set only one of RD_API_TOKEN or \
+             TORBOX_API_KEY, not both"
         );
         let unreadable = "The settings record in the database cannot be read (x). It has been \
                           left as it is; restore the database from a copy, or start the build \

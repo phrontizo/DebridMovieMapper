@@ -726,7 +726,7 @@ pub struct Config {
     /// How the VFS names episode files, from `EPISODE_FILE_NAMES` (default canonical).
     pub episode_file_names: crate::vfs::EpisodeNames,
     /// The Jellyfin connection, present when the settings hold all three of its values. Whether
-    /// they are usable is decided when the client is built (`JellyfinClient::from_config`).
+    /// they are usable is decided when the client is built (`connections::Connections`).
     pub jellyfin: Option<JellyfinConfig>,
 }
 
@@ -992,7 +992,7 @@ pub(crate) fn parse_scan_interval(raw: Option<String>) -> u64 {
     )
 }
 
-/// The start-up error for settings with no TMDB key.
+/// [`Config::from_parts`]'s error for no TMDB key.
 const TMDB_KEY_MISSING: &str = "TMDB_API_KEY must be set";
 
 // Manual Debug redacts the provider token, the TMDB API key and the Jellyfin key, so a
@@ -1029,22 +1029,6 @@ impl std::fmt::Debug for Config {
 }
 
 impl Config {
-    /// The provider with its token, and the TMDB key, which the service does not start without.
-    /// With no provider it fails with the error `choose_provider` gives for neither token, and
-    /// with no TMDB key with "TMDB_API_KEY must be set": the provider's error comes first, as it
-    /// always has.
-    pub fn provider_and_tmdb_key(&self) -> Result<((ProviderKind, String), String), AppError> {
-        let provider = match self.provider.clone() {
-            Some(provider) => provider,
-            None => choose_provider(None, None)?,
-        };
-        let tmdb_api_key = self
-            .tmdb_api_key
-            .clone()
-            .ok_or_else(|| AppError::Config(TMDB_KEY_MISSING.to_string()))?;
-        Ok((provider, tmdb_api_key))
-    }
-
     /// Pure construction from raw optional values, for the tests that build a `Config`: the
     /// provider and TMDB key must be set, `db_path` and `port` are read as [`EnvOnly`] reads them,
     /// and every other setting is at its parser's default. Both removal switches are off and there
@@ -1196,30 +1180,6 @@ mod tests {
         assert_eq!(
             c.provider,
             Some((ProviderKind::TorBox, "tb-tok".to_string()))
-        );
-    }
-
-    /// Until the service can start without them, `main` stops on a configuration with no
-    /// provider or no TMDB key, with the messages it always gave, the provider's first.
-    #[test]
-    fn provider_and_tmdb_key_gives_the_old_start_up_errors() {
-        let mut c = parts(None, Some("tb-tok"), Some("tmdb"), None, None, None).unwrap();
-        assert_eq!(
-            c.provider_and_tmdb_key().unwrap(),
-            (
-                (ProviderKind::TorBox, "tb-tok".to_string()),
-                "tmdb".to_string()
-            )
-        );
-        c.tmdb_api_key = None;
-        assert_eq!(
-            c.provider_and_tmdb_key().unwrap_err().to_string(),
-            "Invalid configuration: TMDB_API_KEY must be set"
-        );
-        c.provider = None;
-        assert_eq!(
-            c.provider_and_tmdb_key().unwrap_err().to_string(),
-            "Invalid configuration: Set one of RD_API_TOKEN or TORBOX_API_KEY"
         );
     }
 

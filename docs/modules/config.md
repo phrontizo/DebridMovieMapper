@@ -2,19 +2,17 @@
 
 `Config` is the running configuration, and this module holds the parsers every setting is read with.
 `Config` is built at start-up by `settings::Settings::to_config` from the settings record and from `EnvOnly`, the values that stay in the environment (`settings.md`).
-`main` then puts it behind a `ConfigHandle`, which every part of the service holds a clone of: `AppState::config`, the acquisition engine and the WebDAV file system.
+`AppState::build` then puts it behind a `ConfigHandle`, which every part of the service holds a clone of: `AppState::config`, the acquisition engine and the WebDAV file system.
 `ConfigHandle::get` returns the configuration as it is now, as an `Arc<Config>` snapshot that does not change when the configuration does.
 `ConfigHandle::set` replaces it for every clone and then wakes each receiver that `ConfigHandle::changed` gave out (`set_is_seen_by_the_next_get_and_wakes_changed`).
 A job takes one snapshot at the start of each run and keeps it to the run's end, and a job waiting for its next run listens on `changed` to read its interval again (`scheduler.md`).
-Nothing calls `set` yet outside the tests.
+`AppState::apply_settings` calls `set` once a save has gone through and its new clients are in place (`app_state.md`).
 Nothing here reads a moved setting from the environment any more: the record's seed reads those through the parsers here, by name.
 `EnvOnly::from_env` reads `DB_PATH` (blank gives `metadata.db`), `PORT` (`resolve_port`), `UI_ALLOWED_HOSTS` (`parse_allowed_hosts`) and the password reset (`parse_password_reset`), and `main` reads it before it opens the store, since `DB_PATH` names the database.
 `EnvOnly::from_parts` is the same on values already read.
 `Config::provider` is the provider with its token and `Config::tmdb_api_key` the TMDB key, each `None` while the record holds none.
-`Config::jellyfin` is a `JellyfinConfig` (`url`, `api_key`, `mount_path`) while the record holds all three Jellyfin values, and `JellyfinClient::from_config` builds the client from it.
+`Config::jellyfin` is a `JellyfinConfig` (`url`, `api_key`, `mount_path`) while the record holds all three Jellyfin values, and `connections::Connections` builds the client from it (`connections.md`).
 `Config`'s `Debug` prints the provider token, the TMDB key and, through `JellyfinConfig`'s, the Jellyfin key as `<redacted>` (`debug_redacts_secrets`).
-`Config::provider_and_tmdb_key` gives the two, or the start-up error for the one missing, the provider's first: "Set one of RD_API_TOKEN or TORBOX_API_KEY" (from `choose_provider`) or "TMDB_API_KEY must be set".
-`main` exits on either, as it always has.
 `Config::from_parts` builds a `Config` for the tests: it needs a token and a TMDB key, reads `db_path` and `port` as `EnvOnly` does, and leaves every other setting at its parser's default, with both removal switches off and no Jellyfin.
 `WatchlistConfig` (always present as `Config::watchlist`) holds the three intervals, the removal delay and the fetch budget, parsed through `parse_num`, and `UI_ALLOWED_HOSTS`, parsed through `parse_allowed_hosts`, which lowercases each name, drops a port or a trailing dot, and warns under `UI_ALLOWED_HOSTS` about an entry that is not a bare host name.
 `AcquisitionConfig::from_parts`, `WatchlistConfig::from_parts` and `UpgradeConfig::from_parts` take each value in the form its environment variable takes; the seed builds through them, and so does `to_config`, so a stored value is read as the variable's value would be.
@@ -27,7 +25,7 @@ Booleans go through the single parser `AcquisitionConfig::parse_bool(value, name
 An unrecognised non-blank value is `warn!`ed (`Invalid <NAME> value ..., falling back to <default>`), like the numeric knobs; absent or blank stays silent.
 `AudioReq::parse` / `SubReq::parse` check each value with `parse_lang_code` (`probe::is_known_language_code`; see `AUDIO_LANGUAGE`).
 `RESET_PASSWORD_USER` (an admin's name) and `RESET_PASSWORD` (their new password) are read together by `parse_password_reset` into `EnvOnly::password_reset`, a way back from a lost admin password that `main` applies at start-up (`main.md`, `users.md`).
-`EnvOnly::take_password_reset` returns the reset and the other values without it, and `main` keeps only that `EnvOnly`, so nothing that outlives start-up holds the password (`taking_the_password_reset_leaves_none_behind`).
+`EnvOnly::take_password_reset` returns the reset and the other values without it, and `main` passes on only that `EnvOnly`, which `AppState::build` keeps as `AppState::env` after taking any reset out of it again, so nothing that outlives start-up holds the password (`taking_the_password_reset_leaves_none_behind`).
 `Config` has no field for the reset.
 Both must be set and non-blank; the name is trimmed and the password kept as it is.
 With one and not the other it warns "RESET_PASSWORD_USER is set but RESET_PASSWORD is not set, so no password is reset" (or the reverse) and gives none.

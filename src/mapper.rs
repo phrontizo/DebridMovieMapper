@@ -11,6 +11,7 @@ pub mod acquire;
 pub mod app_state;
 pub mod auth;
 pub mod config;
+pub mod connections;
 pub mod dav_fs;
 pub mod error;
 pub mod fetch_pacing;

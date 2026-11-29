@@ -1961,6 +1961,60 @@ mod provider_abstraction_tests {
         }
     }
 
+    /// A read while no provider is set fails and starts no instant repair: the empty holder's
+    /// resolve error is never the `Unavailable` that sends a read to the repair. With a provider
+    /// set whose resolve does say `Unavailable`, the same read starts one, so this is the read path
+    /// that repairs.
+    #[tokio::test]
+    async fn a_read_with_no_provider_set_fails_without_starting_a_repair() {
+        use dav_server::fs::{DavFileSystem, OpenOptions};
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let unavailable: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            added: added.clone(),
+            ..Default::default()
+        });
+        let holder = Arc::new(crate::connections::SwitchProvider::new(None));
+        let provider: Arc<dyn DebridProvider> = holder.clone();
+        let repair = Arc::new(RepairManager::new(provider.clone()));
+        let vfs = DebridVfs::build(one_movie_torrents(), &crate::vfs::SelectionMap::new());
+        let fs = DebridFileSystem::new(
+            provider,
+            Arc::new(RwLock::new(vfs)),
+            repair.clone(),
+            reqwest::Client::new(),
+            Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
+        );
+        let path = DavPath::new("/Movies/Test Movie [tmdbid-123]/Test.mkv").unwrap();
+        let read = || async {
+            let mut f = DavFileSystem::open(&fs, &path, OpenOptions::default())
+                .await
+                .unwrap();
+            f.read_bytes(8).await
+        };
+
+        assert!(read().await.is_err());
+        assert_eq!(holder.refused_calls(), 1, "the read asked the empty holder");
+        assert_eq!(
+            repair.get_status_summary().await,
+            (0, 0, 0),
+            "no repair began"
+        );
+        assert!(added.lock().unwrap().is_empty());
+
+        holder.set(Some(unavailable));
+        assert!(read().await.is_err());
+        assert_ne!(
+            repair.get_status_summary().await,
+            (0, 0, 0),
+            "with a provider set, an Unavailable resolve starts a repair"
+        );
+        assert_eq!(
+            added.lock().unwrap().len(),
+            1,
+            "the repair re-added the hash"
+        );
+    }
+
     /// A Real-Debrid repair re-adds the hash under a new id and deletes the old torrent, but the VFS
     /// keeps the old torrent's locators until the next scan rebuilds it (up to `SCAN_INTERVAL_SECS`).
     /// Every later open, of the repaired file (dav-server opens it anew for each request) or of a

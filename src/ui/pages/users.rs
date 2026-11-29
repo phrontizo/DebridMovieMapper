@@ -152,8 +152,8 @@ async fn post_add(ctx: &Ctx, form: &Form) -> Response<Body> {
         Some("admin") => Role::Admin,
         _ => Role::User,
     };
-    let client = ctx.app.jellyfin_client.as_deref();
-    let jellyfin = match chosen_link(client, form).await {
+    let client = ctx.app.jellyfin_client.get();
+    let jellyfin = match chosen_link(client.as_deref(), form).await {
         Ok(link) => link,
         Err(text) => {
             return list_page(ctx, StatusCode::BAD_REQUEST, None, Some((text, name))).await
@@ -173,7 +173,7 @@ async fn post_add(ctx: &Ctx, form: &Form) -> Response<Body> {
         Err(e) => return refused(ctx, &e, name).await,
     };
     if let (Some(client), Some(_)) = (client, &user.jellyfin_user_id) {
-        if let Err(e) = sync_user(&ctx.app.store, client, &user, ctx.now).await {
+        if let Err(e) = sync_user(&ctx.app.store, &client, &user, ctx.now).await {
             warn!(
                 "The watch state of new user {} was not read from Jellyfin: {e}",
                 user.id
@@ -277,7 +277,8 @@ async fn post_link(ctx: &Ctx, id: &str, form: &Form, session: Option<&str>) -> R
         .await
         .map(|u| u.jellyfin_user_id);
     let posted = form.get("jellyfin").filter(|j| !j.is_empty());
-    let client = ctx.app.jellyfin_client.as_deref();
+    let held = ctx.app.jellyfin_client.get();
+    let client = held.as_deref();
     if current.as_ref().is_some_and(|c| c.as_deref() == posted) {
         if posted.is_none() {
             return redirect(USERS);
@@ -445,7 +446,7 @@ async fn list_page(
             None
         }
     };
-    let jellyfin = jellyfin_users(ctx.app.jellyfin_client.as_deref()).await;
+    let jellyfin = jellyfin_users(ctx.app.jellyfin_client.get().as_deref()).await;
     let configured = !matches!(jellyfin, JellyfinUsers::NotConfigured);
     // The webhook section, shown only with Jellyfin, holding the stored secret if there is one.
     let webhook = if configured {

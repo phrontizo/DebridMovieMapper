@@ -98,7 +98,8 @@ async fn watch_reading(ui: &UiService, s: &Setup, now: u64) -> Result<SetupWatch
         }
     }
     *held = None;
-    match setup::read_watch(ui.app.jellyfin_client.as_deref(), draft, &s.wanted, now).await {
+    let jellyfin = ui.app.jellyfin_client.get();
+    match setup::read_watch(jellyfin.as_deref(), draft, &s.wanted, now).await {
         Ok(watch) => {
             // The title records the plan judges watched shows by, fetched once per reading
             // through the scan loop's refresh: a fresh record costs no request, and a TMDB
@@ -371,7 +372,7 @@ async fn post_admin(ui: &UiService, mut s: Setup, form: &Form) -> Response<Body>
             format!("The admin needs a password of at least {MIN_PASSWORD_CHARS} characters.");
         return admin_page(ui, &s, name, Some(problem(text))).await;
     }
-    let link = match chosen_link(ui.app.jellyfin_client.as_deref(), form).await {
+    let link = match chosen_link(ui.app.jellyfin_client.get().as_deref(), form).await {
         Ok(link) => link,
         Err(text) => return admin_page(ui, &s, name, Some(problem(text.into()))).await,
     };
@@ -419,7 +420,7 @@ async fn post_add_user(ui: &UiService, mut s: Setup, form: &Form) -> Response<Bo
         _ => Role::User,
     };
     let password = form.get("password").filter(|p| !p.is_empty());
-    let link = match chosen_link(ui.app.jellyfin_client.as_deref(), form).await {
+    let link = match chosen_link(ui.app.jellyfin_client.get().as_deref(), form).await {
         Ok(link) => link,
         Err(text) => return users_page(ui, &s, name, Some(text.into())).await,
     };
@@ -720,7 +721,7 @@ async fn admin_page(
     name: &str,
     problem: Option<(&str, String)>,
 ) -> Response<Body> {
-    let users = jellyfin_users(ui.app.jellyfin_client.as_deref()).await;
+    let users = jellyfin_users(ui.app.jellyfin_client.get().as_deref()).await;
     let linked = s
         .draft
         .users
@@ -766,7 +767,7 @@ async fn users_page(
     name: &str,
     problem: Option<String>,
 ) -> Response<Body> {
-    let users = jellyfin_users(ui.app.jellyfin_client.as_deref()).await;
+    let users = jellyfin_users(ui.app.jellyfin_client.get().as_deref()).await;
     let status = if problem.is_some() {
         StatusCode::BAD_REQUEST
     } else {

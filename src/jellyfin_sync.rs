@@ -309,7 +309,7 @@ pub async fn apply_event(
     item_id: &str,
     now: u64,
 ) -> Result<bool, AppError> {
-    let Some(jellyfin) = app.jellyfin_client.as_deref() else {
+    let Some(jellyfin) = app.jellyfin_client.get() else {
         return Ok(false);
     };
     if !is_jellyfin_id(jellyfin_user_id) || !is_jellyfin_id(item_id) {
@@ -330,7 +330,7 @@ pub async fn apply_event(
         let items = std::slice::from_ref(&item);
         store_reading(store, jellyfin.mount_path(), &user_id, &account, items, now).await?
     } else {
-        full_reading(store, jellyfin, &user_id, &account, now).await?
+        full_reading(store, &jellyfin, &user_id, &account, now).await?
     };
     let Some(count) = stored else {
         return Ok(false);
@@ -1144,9 +1144,9 @@ mod tests {
     async fn app_with(store: &Store, server: &Loopback) -> crate::app_state::AppState {
         let provider: std::sync::Arc<dyn crate::provider::DebridProvider> =
             std::sync::Arc::new(crate::provider::MockProvider::default());
-        let mut app =
-            crate::tasks::test_support::test_app(store.clone(), provider, None, false).await;
-        app.jellyfin_client = Some(std::sync::Arc::new(client(server)));
+        let app = crate::tasks::test_support::test_app(store.clone(), provider, None, false).await;
+        app.jellyfin_client
+            .set(Some(std::sync::Arc::new(client(server))));
         app
     }
 

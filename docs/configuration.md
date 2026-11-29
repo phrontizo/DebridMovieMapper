@@ -16,18 +16,19 @@ Start-up logs one warning naming each of them that the environment sets to a val
 A record that cannot be read stops start-up, and the record is left as it is.
 The record holds the tokens and keys as text, so a copy of `metadata.db` carries them.
 
-## Required environment variables
+## The provider token and the TMDB key
 
-- A debrid provider token — exactly one of:
+- A debrid provider token, one of:
   - `RD_API_TOKEN` — Real-Debrid API token
   - `TORBOX_API_KEY` — TorBox API token
 
   Set one or the other, not both.
-  Setting **both** is a startup error; setting **neither** is a startup error.
+  Setting **both** stops the start that seeds the record, with "Set only one of RD_API_TOKEN or TORBOX_API_KEY, not both".
 - `TMDB_API_KEY` — TMDB API key
 
-Start-up exits when the settings record has no token ("Set one of RD_API_TOKEN or TORBOX_API_KEY") or no TMDB key ("TMDB_API_KEY must be set"), the token's error first (`Config::provider_and_tmdb_key`).
-The first start writes the record before it checks them, so after a start that lacked one, adding it to the environment changes nothing: only a new database is seeded again.
+The service needs both to do anything, but it starts without them.
+While the settings record holds no token or no TMDB key, it serves the web UI, and the library scan, the watchlist jobs and the upgrade pass do nothing; the log says once what is missing (`docs/modules/connections.md`).
+The first start writes the record whatever it lacks, so after a start that lacked one, adding it to the environment changes nothing: only a new database is seeded again.
 
 ## Optional
 

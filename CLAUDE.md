@@ -4,7 +4,7 @@ This file is a summary and an index. The behaviour contracts, edge cases and inc
 
 ## What this project does
 
-DebridMovieMapper is a Rust async service that bridges a debrid service (Real-Debrid or TorBox) with media servers such as Jellyfin and Plex. It fetches the torrents in the configured debrid account, identifies them through TMDB, and serves them over WebDAV as a `Movies/` and `Shows/` tree whose media bytes are proxied from the provider's CDN on demand. Exactly one provider is active per deployment, chosen at startup by which token is set. A web UI under `/ui` on the same port holds users and watchlists.
+DebridMovieMapper is a Rust async service that bridges a debrid service (Real-Debrid or TorBox) with media servers such as Jellyfin and Plex. It fetches the torrents in the configured debrid account, identifies them through TMDB, and serves them over WebDAV as a `Movies/` and `Shows/` tree whose media bytes are proxied from the provider's CDN on demand. The settings record names the provider in use. A web UI under `/ui` on the same port holds users and watchlists.
 
 Each user's watchlist decides what the library holds: a listed title is fetched, and a title on no list is removed after `REMOVAL_DELAY_SECS`. A title goes on a list when the user adds it or starts watching it, and comes off when they remove or finish it. Whatever the lists hold, the account mirror, dedup, the selection repoint and `observe`'s reap of dead torrents act on the whole account; the daily upgrade engine skips a title that is leaving, and a reap fetches no replacement for one.
 
@@ -31,7 +31,7 @@ Never run `cargo test -- --ignored` across all binaries. The ignored tests call 
 
 ## Configuration
 
-Required: `TMDB_API_KEY`, and exactly one of `RD_API_TOKEN` or `TORBOX_API_KEY`. Setting both, or neither, is a startup error.
+Set `TMDB_API_KEY` and one of `RD_API_TOKEN` or `TORBOX_API_KEY`: both tokens stop the first start, and while either is missing the jobs that need it do nothing.
 
 All settings but `DB_PATH`, `PORT`, `RUST_LOG`, `UI_ALLOWED_HOSTS` and the two reset variables live in a database record that the environment seeds only when the database has none (`settings.rs`); a record that cannot be read stops start-up.
 
@@ -62,7 +62,7 @@ State is an embedded redb database (`metadata.db`). All access goes through `sto
 
 The modules, by area (`docs/architecture.md` has a table of what each holds):
 
-- Start-up and jobs: `main.rs`, `config.rs`, `settings.rs`, `app_state.rs`, `scheduler.rs`, `tasks.rs`
+- Start-up and jobs: `main.rs`, `config.rs`, `settings.rs`, `app_state.rs`, `connections.rs`, `scheduler.rs`, `tasks.rs`
 - Providers: `provider.rs`, `rd_client.rs`, `torbox_client.rs`, `ratelimit.rs`
 - Identification and serving: `identification.rs`, `tmdb_client.rs`, `vfs.rs`, `dav_fs.rs`, `read_activity.rs`, `repair.rs`, `reacquire.rs`
 - Acquisition and upgrades: `scraper.rs`, `release.rs`, `probe.rs`, `acquire.rs`, `selection.rs`, `upgrade.rs`, `fetch_pacing.rs`

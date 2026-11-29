@@ -4,7 +4,7 @@
 
 DebridMovieMapper is a Rust async service that bridges a debrid service — **Real-Debrid or TorBox** — with media servers like Jellyfin and Plex.
 It fetches torrents from the configured debrid account, identifies them via TMDB metadata, and exposes a WebDAV endpoint serving proxied media files (the actual `.mkv`/`.mp4` bytes are fetched from the provider's CDN on demand).
-Exactly one provider is active per deployment, selected at startup by which token the settings record holds (seeded from `RD_API_TOKEN` or `TORBOX_API_KEY`; `docs/modules/settings.md`).
+At most one provider is active at a time: the one whose token the settings record holds (seeded from `RD_API_TOKEN` or `TORBOX_API_KEY`; `docs/modules/settings.md`), held in a holder whose client can be replaced while the service runs (`docs/modules/connections.md`).
 
 A web UI under `/ui`, on the same listener as the WebDAV tree, is where users sign in, search, and manage their watchlists, and where an admin manages users and runs first-start setup.
 The users' watchlists, kept in the service's own database, decide what the library holds.
@@ -26,7 +26,8 @@ Each module has a page under `docs/modules/`, named after it.
 | `main.rs` | Start-up, `.env` loading, the accept loop (connection limit, keepalive, `/ui` routing), `--healthcheck`, shutdown |
 | `config.rs` | `Config`, `EnvOnly` and the parsers every setting is read with, `WatchlistConfig`, `load_dotenv` |
 | `settings.rs` | The settings record: its seed from the environment, load and save, and `to_config` |
-| `app_state.rs` | `AppState`: the shared handles the jobs carry |
+| `app_state.rs` | `AppState`: the shared handles the jobs carry; `AppState::build` for start-up and `apply_settings` |
+| `connections.rs` | The provider, TMDB, Jellyfin and release search connections, each in a holder whose client can be replaced or absent |
 | `scheduler.rs` | `periodic` / `periodic_after`, and `run`, which spawns the jobs |
 | `tasks.rs` | Scan loop (`scan_tick`), account mirror, dedup, reapers and backfills; `reconcile_wanted`, `monitor_episodes` |
 | `provider.rs` | `DebridProvider` trait, `FileLocator`, provider selection, `MockProvider` |
@@ -77,7 +78,7 @@ A save never starts an upgrade pass: the end of the start-up grace is fixed when
 The daily prune tick of the scan loop is timed by the clock, so a change of the scan interval does not move it either.
 Each schedule reads its interval before each wait, and a change of the configuration wakes a waiting job: when its interval now reads differently it waits the new one out from that moment, without running early, and otherwise it goes on waiting as it was.
 The WebDAV file system reads `CDN_FIRST_READ_MB` from the handle each time it opens a file, and the web UI reads the handle on each request.
-Nothing changes the configuration at run time yet.
+`AppState::apply_settings` is the one way the configuration changes at run time, together with the connections (`docs/modules/app_state.md`); nothing in the running service calls it yet.
 
 The jobs:
 
@@ -96,7 +97,7 @@ The jobs:
   It removes no library content.
   Each run of either job starts at most `FETCH_BUDGET_PER_RUN` searches, titles added in the UI first.
 - **Jellyfin watch sync** = `scheduler::jellyfin_job`, which runs `jellyfin_sync::sync_and_maintain_lists` (every `JELLYFIN_SYNC_INTERVAL_SECS`, dropping to once an hour while events from Jellyfin's Webhook plugin arrive).
-  Spawned only when a Jellyfin client is configured.
+  Always spawned (`scheduler::jellyfin_schedule`): it runs while the Jellyfin holder has a client, at once when a change sets one, and waits for a change while it has none.
   It stores each linked user's watch state, then applies the list rules (`watchlist::maintain_lists`).
   An event, at `POST /ui/api/jellyfin/webhook/{secret}`, re-reads one user's item at once (`jellyfin_sync::apply_event`).
   Implemented in `jellyfin_sync.rs`.
@@ -104,7 +105,9 @@ The jobs:
   Disable by setting `UPGRADE_INTERVAL_SECS=0`.
   Implemented in `upgrade.rs`.
 
-The scan loop, the reconcile job, the episode monitor and the upgrade job always run, the upgrade job passing only while `UPGRADE_INTERVAL_SECS` is not 0, and the Jellyfin watch sync runs when a Jellyfin client is configured.
+Every job always runs: the upgrade job passes only while `UPGRADE_INTERVAL_SECS` is not 0, and the Jellyfin watch sync reads only while a Jellyfin client is set.
+The scan tick, the reconcile run, the episode monitor's run and the upgrade pass each ask `Connections::ready_to_run` first, and do nothing while no provider or no TMDB key is set.
+The service starts without them and serves the web UI, and while no provider is set a WebDAV read fails without starting a repair (`docs/modules/connections.md`).
 
 ## The setup gate
 

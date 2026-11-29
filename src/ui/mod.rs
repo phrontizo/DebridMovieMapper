@@ -193,7 +193,7 @@ impl UiService {
                     Ok(user) => user.is_some(),
                     Err(()) => return store_unreadable(),
                 };
-                let jellyfin = self.app.jellyfin_client.is_some();
+                let jellyfin = self.app.jellyfin_client.get().is_some();
                 return pages::signin::show(req.uri().query(), signed_in, jellyfin);
             }
             (&Method::POST, "/ui/signin") => return pages::signin::submit(self, req, now).await,
@@ -295,7 +295,10 @@ impl UiService {
         B: hyper::body::Body,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        if req.method() != Method::POST || !setup_finished || self.app.jellyfin_client.is_none() {
+        if req.method() != Method::POST
+            || !setup_finished
+            || self.app.jellyfin_client.get().is_none()
+        {
             return pages::not_found(None);
         }
         let stored = self
@@ -517,14 +520,14 @@ pub(crate) mod test_support {
     pub(crate) async fn before_setup(jellyfin: Option<&str>) -> BeforeSetup {
         let store = Store::in_memory();
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
-        let mut app =
+        let app =
             crate::tasks::test_support::app_before_setup(store.clone(), provider, None, false)
                 .await;
-        app.jellyfin_client = jellyfin.map(|base| {
+        app.jellyfin_client.set(jellyfin.map(|base| {
             Arc::new(
                 JellyfinClient::new(base.to_string(), "test-key".into(), "/media".into()).unwrap(),
             )
-        });
+        }));
         BeforeSetup {
             ui: UiService::new(app.clone()),
             store,
@@ -665,13 +668,12 @@ mod tests {
     async fn fixture(jellyfin: Option<&str>) -> Fixture {
         let store = Store::in_memory();
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
-        let mut app =
-            crate::tasks::test_support::test_app(store.clone(), provider, None, false).await;
-        app.jellyfin_client = jellyfin.map(|base| {
+        let app = crate::tasks::test_support::test_app(store.clone(), provider, None, false).await;
+        app.jellyfin_client.set(jellyfin.map(|base| {
             Arc::new(
                 JellyfinClient::new(base.to_string(), "test-key".into(), "/media".into()).unwrap(),
             )
-        });
+        }));
         let sam = add_user(
             &store,
             NewUser {

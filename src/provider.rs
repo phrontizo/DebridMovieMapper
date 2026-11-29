@@ -170,8 +170,9 @@ impl std::fmt::Debug for FileLocator {
     }
 }
 
-/// Abstraction over a debrid provider. Real-Debrid and TorBox both implement it; exactly one is
-/// active per deployment (chosen at startup by `choose_provider`).
+/// Abstraction over a debrid provider. Real-Debrid and TorBox both implement it, and at most one is
+/// active at a time: the one whose token the settings record holds, which
+/// `connections::SwitchProvider` holds and hands every call to.
 ///
 /// Beyond the basic torrent operations it exposes the provider-neutral file-resolution surface
 /// (`resolve_url`/`invalidate`) the VFS and repair paths depend on, so no component needs to know

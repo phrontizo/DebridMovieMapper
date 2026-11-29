@@ -190,19 +190,39 @@ pub struct NextEpisode {
     pub air_date: String,
 }
 
+/// The error a request returns while the client has no key: a 401, as TMDB answers a rejected
+/// key, which every caller already reads as no verdict on the title ([`error_is_permanent`]).
+fn no_key() -> reqwest::Error {
+    crate::provider::synthetic_status_error(
+        reqwest::StatusCode::UNAUTHORIZED,
+        b"no TMDB key is set",
+    )
+}
+
+/// `key`, or `None` when it is unset or blank.
+fn usable_key(key: Option<String>) -> Option<String> {
+    key.filter(|k| !k.trim().is_empty())
+}
+
 pub struct TmdbClient {
     client: Client,
     /// The image root (no trailing `/`): [`TMDB_IMAGE_BASE`], or a loopback server in tests.
     image_base: String,
-    api_key: String,
+    /// `TMDB_API_KEY`, which [`TmdbClient::set_api_key`] replaces; `None` while none is set. A
+    /// request reads it once, as it starts, and the lock is never held across an `.await`.
+    api_key: std::sync::RwLock<Option<String>>,
     /// The API root (no trailing `/`): [`TMDB_API_BASE`], or a loopback server in tests.
     base_url: String,
     last_request: Mutex<Instant>,
+    /// How many requests failed for having no key, for the tests that check no job asked TMDB.
+    #[cfg(test)]
+    refused: std::sync::atomic::AtomicUsize,
 }
 
 impl TmdbClient {
-    /// Construct a TMDB client. Returns a configuration error (rather than panicking) if the
-    /// HTTP client cannot be built, matching `RealDebridClient::new`/`TorBoxClient::new`.
+    /// Construct a TMDB client with `api_key`, or with no key when it is blank. Returns a
+    /// configuration error (rather than panicking) if the HTTP client cannot be built, matching
+    /// `RealDebridClient::new`/`TorBoxClient::new`.
     pub fn new(api_key: String) -> Result<Self, AppError> {
         let client = Client::builder()
             .timeout(Duration::from_secs(10))
@@ -210,12 +230,43 @@ impl TmdbClient {
             .map_err(|e| AppError::Config(format!("Failed to build TMDB HTTP client: {}", e)))?;
         Ok(Self {
             client,
-            api_key,
+            api_key: std::sync::RwLock::new(usable_key(Some(api_key))),
             base_url: TMDB_API_BASE.to_string(),
             image_base: TMDB_IMAGE_BASE.to_string(),
             // Start in the past so the first request fires immediately.
             last_request: Mutex::new(Instant::now() - MIN_REQUEST_INTERVAL),
+            #[cfg(test)]
+            refused: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// Replace the key in place, keeping the client and its pacing. `None`, or a blank key, leaves
+    /// the client with none: every request that needs one then fails at once, without a request
+    /// ([`no_key`]). A request already in flight finishes with the key it started with. Nothing
+    /// about the key is logged.
+    pub fn set_api_key(&self, key: Option<String>) {
+        *self
+            .api_key
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = usable_key(key);
+    }
+
+    /// Whether a key is set.
+    pub fn has_api_key(&self) -> bool {
+        self.api_key().is_some()
+    }
+
+    fn api_key(&self) -> Option<String> {
+        self.api_key
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// How many requests failed for having no key.
+    #[cfg(test)]
+    pub(crate) fn refused_requests(&self) -> usize {
+        self.refused.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// A client whose requests go to `base_url` (e.g. a loopback test server) instead of TMDB, so
@@ -244,7 +295,7 @@ impl TmdbClient {
 
     pub async fn search_movie(&self, query: &str, year: Option<&str>) -> SearchOutcome {
         let url = format!("{}/search/movie", self.base_url);
-        let mut params = vec![("api_key", self.api_key.as_str()), ("query", query)];
+        let mut params = vec![("query", query)];
         let year_string;
         if let Some(y) = year {
             year_string = y.to_string();
@@ -255,7 +306,7 @@ impl TmdbClient {
 
     pub async fn search_tv(&self, query: &str, year: Option<&str>) -> SearchOutcome {
         let url = format!("{}/search/tv", self.base_url);
-        let mut params = vec![("api_key", self.api_key.as_str()), ("query", query)];
+        let mut params = vec![("query", query)];
         let year_string;
         if let Some(y) = year {
             year_string = y.to_string();
@@ -264,9 +315,15 @@ impl TmdbClient {
         self.search(&url, params).await
     }
 
+    /// A search at `url` with `params`, the key sent first.
     async fn search(&self, url: &str, params: Vec<(&str, &str)>) -> SearchOutcome {
         match self
-            .fetch_with_retry::<TmdbResponse>(|| self.client.get(url).query(&params))
+            .fetch_with_retry::<TmdbResponse>(|key| {
+                self.client
+                    .get(url)
+                    .query(&[("api_key", key)])
+                    .query(&params)
+            })
             .await
         {
             Ok(resp) => SearchOutcome::Results(resp.results),
@@ -297,11 +354,10 @@ impl TmdbClient {
         }
         let url = format!("{}/find/{}", self.base_url, imdb_id);
         let v = self
-            .fetch_with_retry::<serde_json::Value>(|| {
-                self.client.get(&url).query(&[
-                    ("api_key", self.api_key.as_str()),
-                    ("external_source", "imdb_id"),
-                ])
+            .fetch_with_retry::<serde_json::Value>(|key| {
+                self.client
+                    .get(&url)
+                    .query(&[("api_key", key), ("external_source", "imdb_id")])
             })
             .await?;
         Ok(parse_find_response(&v))
@@ -319,10 +375,8 @@ impl TmdbClient {
         };
         let url = format!("{}/{}/{}", self.base_url, path, tmdb_id);
         let v = self
-            .fetch_with_retry::<serde_json::Value>(|| {
-                self.client
-                    .get(&url)
-                    .query(&[("api_key", self.api_key.as_str())])
+            .fetch_with_retry::<serde_json::Value>(|key| {
+                self.client.get(&url).query(&[("api_key", key)])
             })
             .await?;
         Ok(parse_details(&v, kind))
@@ -341,9 +395,9 @@ impl TmdbClient {
         };
         let url = format!("{}/{}/{}", self.base_url, path, tmdb_id);
         let v = self
-            .fetch_with_retry::<serde_json::Value>(|| {
+            .fetch_with_retry::<serde_json::Value>(|key| {
                 self.client.get(&url).query(&[
-                    ("api_key", self.api_key.as_str()),
+                    ("api_key", key),
                     ("append_to_response", "external_ids,videos"),
                 ])
             })
@@ -395,10 +449,8 @@ impl TmdbClient {
         };
         let url = format!("{}/{}/{}/external_ids", self.base_url, path, tmdb_id);
         let v = self
-            .fetch_with_retry::<serde_json::Value>(|| {
-                self.client
-                    .get(&url)
-                    .query(&[("api_key", self.api_key.as_str())])
+            .fetch_with_retry::<serde_json::Value>(|key| {
+                self.client.get(&url).query(&[("api_key", key)])
             })
             .await?;
         Ok(parse_external_ids(&v))
@@ -409,10 +461,8 @@ impl TmdbClient {
     pub async fn show_status(&self, tmdb_id: u64) -> Result<ShowStatus, reqwest::Error> {
         let url = format!("{}/tv/{}", self.base_url, tmdb_id);
         let v = self
-            .fetch_with_retry::<serde_json::Value>(|| {
-                self.client
-                    .get(&url)
-                    .query(&[("api_key", self.api_key.as_str())])
+            .fetch_with_retry::<serde_json::Value>(|key| {
+                self.client.get(&url).query(&[("api_key", key)])
             })
             .await?;
         Ok(parse_show_status(&v))
@@ -426,10 +476,8 @@ impl TmdbClient {
     ) -> Result<Vec<EpisodeAirDate>, reqwest::Error> {
         let url = format!("{}/tv/{}/season/{}", self.base_url, tmdb_id, season);
         let v = self
-            .fetch_with_retry::<serde_json::Value>(|| {
-                self.client
-                    .get(&url)
-                    .query(&[("api_key", self.api_key.as_str())])
+            .fetch_with_retry::<serde_json::Value>(|key| {
+                self.client.get(&url).query(&[("api_key", key)])
             })
             .await?;
         Ok(parse_season_air_dates(&v, season))
@@ -439,19 +487,26 @@ impl TmdbClient {
     pub async fn show_season_numbers(&self, tmdb_id: u64) -> Result<Vec<u32>, reqwest::Error> {
         let url = format!("{}/tv/{}", self.base_url, tmdb_id);
         let v = self
-            .fetch_with_retry::<serde_json::Value>(|| {
-                self.client
-                    .get(&url)
-                    .query(&[("api_key", self.api_key.as_str())])
+            .fetch_with_retry::<serde_json::Value>(|key| {
+                self.client.get(&url).query(&[("api_key", key)])
             })
             .await?;
         Ok(parse_season_numbers(&v))
     }
 
+    /// Send the request `make_request` builds with the key, retrying as below. The key is read
+    /// once, before the first attempt, so every attempt sends the same one; with none set the call
+    /// fails at once with [`no_key`], sending nothing.
     async fn fetch_with_retry<T: DeserializeOwned>(
         &self,
-        make_request: impl Fn() -> RequestBuilder,
+        make_request: impl Fn(&str) -> RequestBuilder,
     ) -> Result<T, reqwest::Error> {
+        let Some(key) = self.api_key() else {
+            #[cfg(test)]
+            self.refused
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Err(no_key());
+        };
         let mut last_error: Option<reqwest::Error> = None;
         let max_attempts = 10;
         // Set when a retryable-status iteration already slept its explicit `Retry-After`/capped wait
@@ -484,7 +539,7 @@ impl TmdbClient {
                 tokio::time::sleep(wait).await;
             }
 
-            match make_request().send().await {
+            match make_request(&key).send().await {
                 Ok(resp) => {
                     let status = resp.status();
                     if status == reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -837,6 +892,70 @@ pub(crate) fn parse_season_numbers(v: &serde_json::Value) -> Vec<u32> {
 mod tests {
     use super::*;
     use crate::vfs::MediaType;
+
+    /// With no key, every request that needs one fails at once with an error that says no key is
+    /// set and holds no key, without a request reaching TMDB, and a search counts as a failed one
+    /// (not as "no such title"). A key set afterwards is the one the next request sends, and a
+    /// blank key is no key.
+    #[tokio::test]
+    async fn a_request_with_no_key_fails_without_a_request() {
+        let server = crate::test_loopback::routes::spawn(Vec::new()).await;
+        let client = TmdbClient::with_base_url("old-key".into(), server.base_url.clone()).unwrap();
+        assert!(client.has_api_key());
+        client.set_api_key(None);
+        assert!(!client.has_api_key());
+
+        let refused = |e: reqwest::Error| {
+            let shown = e.to_string();
+            assert_eq!(
+                e.status(),
+                Some(reqwest::StatusCode::UNAUTHORIZED),
+                "{shown}"
+            );
+            assert!(shown.contains("no TMDB key is set"), "{shown}");
+            assert!(!shown.contains("old-key"), "{shown}");
+            assert!(
+                !error_is_permanent(&e),
+                "no key says nothing about the title"
+            );
+        };
+        refused(client.details(1, MediaType::Movie).await.unwrap_err());
+        refused(client.title_card(1, MediaType::Show).await.unwrap_err());
+        refused(client.find_by_imdb("tt0000001").await.unwrap_err());
+        refused(
+            client
+                .external_imdb_id(1, MediaType::Movie)
+                .await
+                .unwrap_err(),
+        );
+        refused(client.show_status(1).await.unwrap_err());
+        refused(client.season_air_dates(1, 1).await.unwrap_err());
+        refused(client.show_season_numbers(1).await.unwrap_err());
+        for tv in [false, true] {
+            let (outcome, failed) = track_search_failures(async {
+                if tv {
+                    client.search_tv("Show", None).await
+                } else {
+                    client.search_movie("Film", Some("2001")).await
+                }
+            })
+            .await;
+            assert!(matches!(outcome, SearchOutcome::Unavailable), "tv {tv}");
+            assert!(failed, "tv {tv}: a search with no key is a failed search");
+        }
+        assert!(server.requests().is_empty(), "{:?}", server.requests());
+
+        client.set_api_key(Some("new-key".into()));
+        assert!(client.has_api_key());
+        let _ = client.details(1, MediaType::Movie).await;
+        assert_eq!(
+            server.requests(),
+            vec!["/movie/1?api_key=new-key".to_string()]
+        );
+
+        client.set_api_key(Some("  ".into()));
+        assert!(!client.has_api_key(), "a blank key is no key");
+    }
 
     #[test]
     fn parse_title_card_reads_a_show() {
@@ -1229,7 +1348,7 @@ mod tests {
         let (url, counter) = spawn_counting_status(401).await;
         let client = TmdbClient::new("k".into()).unwrap();
         let r: Result<serde_json::Value, _> =
-            client.fetch_with_retry(|| client.client.get(&url)).await;
+            client.fetch_with_retry(|_| client.client.get(&url)).await;
         assert!(r.is_err(), "a 401 must surface as an error");
         assert_eq!(
             counter.load(std::sync::atomic::Ordering::SeqCst),
@@ -1247,7 +1366,7 @@ mod tests {
         let (url, counter) = spawn_counting_status(503).await;
         let client = TmdbClient::new("k".into()).unwrap();
         let r: Result<serde_json::Value, _> =
-            client.fetch_with_retry(|| client.client.get(&url)).await;
+            client.fetch_with_retry(|_| client.client.get(&url)).await;
         let err = r.expect_err("a persistent 503 must surface as an error");
         assert_eq!(
             err.status(),

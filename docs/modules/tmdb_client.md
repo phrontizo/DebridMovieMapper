@@ -2,6 +2,11 @@
 
 TMDB search for movies and TV shows; `details` → `TitleDetails { title, year, original_language, spoken_languages }` (`spoken_languages[].iso_639_1`, lowercased, empties dropped) feeds `build_acquire_request` and the upgrade pass's spoken-language backfill; also exposes `show_status` (Ended/Returning/Other), per-season episode air dates, and season enumeration — feeding the SP2 episode monitor + finish lifecycle.
 Requests are built on `base_url` (default `https://api.themoviedb.org/3`; tests use `with_base_url` / `offline()`, a loopback 404 server, so unit tests never reach TMDB) and paced by a fixed 100 ms interval (`MIN_REQUEST_INTERVAL`).
+The key sits behind a lock, and `set_api_key(Option<String>)` replaces it in place, keeping the client and its pacing; a `None` or blank key leaves the client with none, and nothing about the key is logged.
+`new` with a blank key gives a client with none, and `has_api_key` says whether one is set.
+A request reads the key once, as it starts, so every attempt of its retry budget sends the same key and a request in flight finishes with the key it started with.
+With no key, every request that needs one fails at once without a request, with a 401 whose reason is "no TMDB key is set": `error_is_permanent` counts it as transient, and a search gives `SearchOutcome::Unavailable` and counts as failed for `track_search_failures`, so nothing caches "no such title" (`a_request_with_no_key_fails_without_a_request`).
+`poster` sends no key and is unaffected.
 `track_search_failures` reports whether a search inside a future failed; `is_well_formed_imdb_id` (`pub(crate)`) also guards the scraper; `error_is_permanent` = a 4xx other than 401, 403 and 429 (a rejected key fails every request until it is fixed, so it counts as transient: the upgrade language backfill defers, `backfill_missing_imdb_ids` stops, and the mirror's IMDB lookup trips its breaker)
 `title_card` makes one request, `/movie/{id}` or `/tv/{id}` with `append_to_response=external_ids,videos`, and `parse_title_card` turns the answer into a `TitleCard`.
 For a show the card carries the next episode, from `next_episode_to_air`, when that has a season, an episode and a real date.

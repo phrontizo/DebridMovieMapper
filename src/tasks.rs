@@ -444,12 +444,16 @@ fn drop_hashes(torrents: Vec<Torrent>, hashes: &std::collections::HashSet<String
 /// run the daily maintenance. Until first-start setup is finished the tick fetches nothing and
 /// removes nothing from the library: the engine's fetching is off, and the same-hash duplicate
 /// deletion and dedup's removals are skipped. The staging sweep, and `observe`'s deletion of a
-/// `Pending` copy it rejects, still run.
+/// `Pending` copy it rejects, still run. While no provider or no TMDB key is set the tick does
+/// nothing at all and is `Skipped` (`Connections::ready_to_run`, which logs the change once).
 async fn scan_tick(
     app: &AppState,
     state: &mut ScanState,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
 ) -> TickEnd {
+    if !app.connections.ready_to_run() {
+        return TickEnd::Skipped;
+    }
     let AppState {
         provider,
         tmdb_client,
@@ -796,7 +800,7 @@ async fn scan_tick(
                     vfs,
                     &current_data,
                     repair_manager,
-                    jellyfin_client,
+                    jellyfin_client.get(),
                     store,
                     config.episode_file_names,
                 )
@@ -851,7 +855,7 @@ async fn scan_tick(
                     vfs,
                     &current_data,
                     repair_manager,
-                    jellyfin_client,
+                    jellyfin_client.get(),
                     store,
                     config.episode_file_names,
                 )
@@ -863,7 +867,7 @@ async fn scan_tick(
             vfs,
             &current_data,
             repair_manager,
-            jellyfin_client,
+            jellyfin_client.get(),
             store,
             config.episode_file_names,
         )
@@ -1114,18 +1118,21 @@ async fn prepopulate_vfs(
         &app.vfs,
         persisted_data,
         &app.repair_manager,
-        &None,
+        None,
         &app.store,
         names,
     )
     .await;
 }
 
+/// Build the VFS from `current_data` (less the torrents a repair hides) and swap it in, recording
+/// the episode naming it serves, and, when it changed, tell `jellyfin` (the client the caller took
+/// from the holder, if any) which files did. Returns the changes.
 async fn update_vfs(
     vfs: &Arc<RwLock<DebridVfs>>,
     current_data: &[(crate::rd_client::TorrentInfo, MediaMetadata)],
     repair_manager: &Arc<RepairManager>,
-    jellyfin_client: &Option<Arc<crate::jellyfin_client::JellyfinClient>>,
+    jellyfin: Option<Arc<crate::jellyfin_client::JellyfinClient>>,
     store: &Store,
     names: crate::vfs::EpisodeNames,
 ) -> Vec<crate::vfs::VfsChange> {
@@ -1166,8 +1173,7 @@ async fn update_vfs(
     }
 
     if !changes.is_empty() {
-        if let Some(client) = jellyfin_client {
-            let client = client.clone();
+        if let Some(client) = jellyfin {
             let changes = changes.clone();
             tokio::spawn(async move {
                 client.notify_changes(&changes).await;
@@ -3162,10 +3168,10 @@ async fn start_leaving_if_unlisted_after_fetch(
 
 /// The reconcile job: fetch the listed movies the library lacks or has lost (recording each
 /// lister in the provenance), and remove every copy of a title nobody has listed for
-/// `REMOVAL_DELAY_SECS` (from `run.config`). Idempotent — re-derives every decision from the store + provider
-/// listing each call. Until first-start setup is finished it returns at once. A listing that cannot
-/// be fetched ends the run without action; a removal waits for an idle library (`execute_remove`)
-/// and is retried on a later run.
+/// `REMOVAL_DELAY_SECS` (from `run.config`). Idempotent — re-derives every decision from the
+/// store + provider listing each call. Until first-start setup is finished it returns at once. A
+/// listing that cannot be fetched ends the run without action; a removal waits for an idle library
+/// (`execute_remove`) and is retried on a later run.
 ///
 /// The run first clears the leaving time and fetch misses of each title whose removal is complete
 /// ([`Store::clear_leaving_where_unowned`]); when that fails, the run ends there. Once it finds setup
@@ -3173,11 +3179,10 @@ async fn start_leaving_if_unlisted_after_fetch(
 /// the scan tick may not have yet. Removals run before any fetch and are not paced, and after each
 /// one the clear runs again, so a title whose removal completed loses its leaving time and fetch
 /// misses before the next removal starts (a failure there is logged at warn and the run goes on).
-/// Fetches go in
-/// [`crate::fetch_pacing::ui_first`] order, and a
-/// [`crate::fetch_pacing::FetchPacer`] admits at most `FETCH_BUDGET_PER_RUN` of them, none whose last
-/// search found nothing too recently. A fetch that records a copy of a title on no list starts it
-/// leaving ([`start_leaving_if_unlisted_after_fetch`]).
+/// Fetches go in [`crate::fetch_pacing::ui_first`] order, and a
+/// [`crate::fetch_pacing::FetchPacer`] admits at most `FETCH_BUDGET_PER_RUN` of them, none whose
+/// last search found nothing too recently. A fetch that records a copy of a title on no list starts
+/// it leaving ([`start_leaving_if_unlisted_after_fetch`]).
 pub async fn reconcile_wanted(
     engine: &AcquisitionEngine,
     provider: &Arc<dyn DebridProvider>,
@@ -4087,25 +4092,35 @@ pub(crate) mod test_support {
         remove_dupes: bool,
     ) -> AppState {
         let config = test_config(remove_dupes);
-        let tmdb = Arc::new(TmdbClient::offline().await);
-        let scraper: Arc<dyn crate::scraper::Scraper> =
-            Arc::new(crate::scraper::MockScraper::default());
+        let connections = Arc::new(crate::connections::Connections::with_clients(
+            &config.get(),
+            Some(provider),
+            Arc::new(TmdbClient::offline().await),
+            Some(Arc::new(crate::scraper::MockScraper::default())),
+            None,
+        ));
+        let provider: Arc<dyn DebridProvider> = connections.provider.clone();
+        let scraper: Arc<dyn crate::scraper::Scraper> = connections.scraper.clone();
         let engine = Arc::new(engine_with(
             provider.clone(),
             store.clone(),
             scraper.clone(),
             validator,
-            tmdb.clone(),
+            connections.tmdb.clone(),
             config.clone(),
         ));
         AppState {
             provider: provider.clone(),
-            tmdb_client: tmdb,
+            tmdb_client: connections.tmdb.clone(),
             vfs: Arc::new(tokio::sync::RwLock::new(crate::vfs::DebridVfs::new())),
             store,
             repair_manager: Arc::new(crate::repair::RepairManager::new(provider)),
             config,
-            jellyfin_client: None,
+            jellyfin_client: connections.jellyfin.clone(),
+            connections,
+            env: Arc::new(crate::config::EnvOnly::from_parts(
+                None, None, None, None, None,
+            )),
             http_client: reqwest::Client::new(),
             scraper,
             engine,
@@ -4117,7 +4132,7 @@ pub(crate) mod test_support {
 
     /// Put `tmdb_id` on `user`'s list, added at `added_at` by `origin`, with no keep-forever mark
     /// and no `counts_from`. Listing a title drops its leaving time.
-    pub(super) async fn list(
+    pub(crate) async fn list(
         store: &Store,
         user: &str,
         media_type: crate::vfs::MediaType,
@@ -13058,7 +13073,7 @@ mod scan_tick_tests {
                 &state.vfs,
                 data,
                 &state.repair_manager,
-                &None,
+                None,
                 &state.store,
                 state.config.get().episode_file_names,
             )
@@ -13820,6 +13835,82 @@ mod scan_tick_tests {
             Some(movie_meta(5))
         );
         assert!(!state.tmdb_retry.contains_key("tnew"));
+    }
+
+    /// Rule 23: while no provider is set a scan tick does nothing. It asks the provider nothing
+    /// (not even through the empty holder), settles no `Pending` copy, keeps the repair replacements
+    /// and the VFS as they were and runs no daily maintenance, and only the first such tick says so.
+    /// Once a provider is set the next tick runs as usual, and says that once.
+    #[tokio::test]
+    async fn a_scan_tick_with_no_provider_does_nothing_and_logs_once() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        // A Pending copy long past the dead timeout and absent from the listing: a tick that ran
+        // would reap it.
+        store
+            .put_owned("hpend".into(), movie_record(9, OwnedStatus::Pending, 1080))
+            .await
+            .unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: vec![listed("t1", "h1")],
+            torrent_info: Some(info("t1", "h1", &[("Film.2001.1080p.mkv", 10)])),
+            get_torrents_calls: calls.clone(),
+            ..Default::default()
+        });
+        let app = app(store.clone(), provider, None, false).await;
+        let client = app.connections.provider.get().unwrap();
+        app.connections.provider.set(None);
+        let replacements = HashMap::from([("tnew".to_string(), "told".to_string())]);
+        app.repair_manager
+            .restore_repair_replacements(replacements.clone())
+            .await;
+        let mut state = ScanState::new(HashMap::new());
+
+        let (ends, logs) = crate::test_log::capture_async(tracing::Level::INFO, async {
+            let first = scan_tick(&app, &mut state, &mut shutdown).await;
+            let second = scan_tick(&app, &mut state, &mut shutdown).await;
+            [first, second]
+        })
+        .await;
+        assert!(
+            ends.iter().all(|end| matches!(end, TickEnd::Skipped)),
+            "both ticks are skipped"
+        );
+        assert_eq!(
+            logs.matches("No debrid provider token is set").count(),
+            1,
+            "{logs}"
+        );
+        assert!(!logs.contains("Refreshing torrent list"), "{logs}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(app.connections.provider.refused_calls(), 0);
+        assert_eq!(app.tmdb_client.refused_requests(), 0);
+        assert_eq!(
+            store.get_owned("hpend".into()).await.map(|r| r.status),
+            Some(OwnedStatus::Pending)
+        );
+        assert!(state.last_prune_at.is_none(), "no daily maintenance ran");
+        assert_eq!(
+            app.repair_manager.take_repair_replacements().await,
+            replacements
+        );
+        assert!(crate::vfs::diff_trees(
+            &app.vfs.read().await.root,
+            &crate::vfs::DebridVfs::new().root,
+            ""
+        )
+        .is_empty());
+
+        app.connections.provider.set(Some(client));
+        let (end, logs) = crate::test_log::capture_async(
+            tracing::Level::INFO,
+            scan_tick(&app, &mut state, &mut shutdown),
+        )
+        .await;
+        assert_eq!(ids(&done(end)), vec!["t1"]);
+        assert_eq!(logs.matches("run again").count(), 1, "{logs}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// A release `observe` rejects on a tick after the one it was first shown in (a second

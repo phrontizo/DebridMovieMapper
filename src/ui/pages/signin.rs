@@ -91,7 +91,8 @@ where
     let name = form.get("name").unwrap_or_default();
     let password = form.get("password").unwrap_or_default();
     let next = form.get("next");
-    let jellyfin = ui.app.jellyfin_client.as_deref();
+    let client = ui.app.jellyfin_client.get();
+    let jellyfin = client.as_deref();
     let failed = |status, message| form_page(status, name, next, Some(message), jellyfin.is_some());
     match sign_in(&ui.app.store, jellyfin, &ui.throttle, name, password, now).await {
         SignIn::Ok { token, .. } => {

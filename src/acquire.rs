@@ -656,9 +656,9 @@ impl AcquisitionEngine {
         // NON-owned candidate would be `add_magnet`'d (a DUPLICATE torrent) even though a
         // lower-ranked owned+present candidate exists. A present owned copy of the show that does
         // NOT provide the episode (a pack with only some files selected) is no short-circuit — the
-        // episode would never be added — and the add loop never re-adds it either. A transient listing failure (inner
-        // `None`) preserves the old idempotent behaviour (treat an owned record as present) rather
-        // than re-adding on a listing blip.
+        // episode would never be added — and the add loop never re-adds it either. A transient
+        // listing failure (inner `None`) preserves the old idempotent behaviour (treat an owned
+        // record as present) rather than re-adding on a listing blip.
         //
         // Cache each candidate's owner (`(kind, tmdb_id)` of its owned record, `None` = not owned)
         // as we read it so the add loop below need not re-issue the same `get_owned` (a
@@ -2864,6 +2864,188 @@ mod tests {
         assert_eq!(*deleted.lock().unwrap(), vec!["d1".to_string()]);
         assert!(st.get_owned("deadhash".into()).await.is_none());
         assert_eq!(scraper.call_count(), 1, "a replacement is searched for");
+    }
+
+    /// Owned records for `observe` with no provider: `Pending` copies whose torrents are listed
+    /// downloaded (`aa`, `bb`) and downloading (`dd`), a `Verified` copy whose torrent is dead
+    /// (`cc`) and a healthy `Verified` one (`ee`), all added long ago, and the listing taken while
+    /// a provider was set, which lists every one of them.
+    async fn records_for_an_empty_holder(
+        st: &Store,
+    ) -> (Vec<crate::rd_client::Torrent>, Vec<(String, OwnedStatus)>) {
+        let records = [
+            ("aa", OwnedStatus::Pending, "downloaded"),
+            ("bb", OwnedStatus::Pending, "downloaded"),
+            ("cc", OwnedStatus::Verified, "dead"),
+            ("dd", OwnedStatus::Pending, "downloading"),
+            ("ee", OwnedStatus::Verified, "downloaded"),
+        ];
+        let mut listing = Vec::new();
+        for (hash, status, provider_status) in records {
+            st.put_owned(
+                hash.into(),
+                OwnedRecord {
+                    request: req(),
+                    provenance: Provenance::watchlist("u1"),
+                    added_at: 1,
+                    status,
+                    provides: vec![],
+                    quality: None,
+                },
+            )
+            .await
+            .unwrap();
+            listing.push(torrent(&format!("t_{hash}"), hash, provider_status, 50.0));
+        }
+        let kept = records
+            .iter()
+            .map(|(hash, status, _)| (hash.to_string(), *status))
+            .collect();
+        (listing, kept)
+    }
+
+    /// Whether every record of `kept` is still owned with its status, and the title's blacklist is
+    /// empty.
+    async fn nothing_forgotten(st: &Store, kept: &[(String, OwnedStatus)]) {
+        for (hash, status) in kept {
+            assert_eq!(
+                st.get_owned(hash.clone()).await.map(|r| r.status),
+                Some(*status),
+                "{hash}"
+            );
+        }
+        assert!(st
+            .blacklisted_hashes_for(MediaKind::Movie, 27205)
+            .await
+            .is_empty());
+    }
+
+    /// With the provider holder empty, `observe` over owned records forgets, blacklists and
+    /// replaces nothing, even with a zero dead timeout, which makes every reap that waits on one
+    /// due at once: each delete it tries fails on the empty holder, and a failed delete keeps the
+    /// record. The holder's error is never one a caller reads as a torrent gone.
+    #[tokio::test]
+    async fn observe_with_no_provider_set_forgets_and_deletes_nothing() {
+        let st = store();
+        let (listing, kept) = records_for_an_empty_holder(&st).await;
+        let holder = Arc::new(crate::connections::SwitchProvider::new(None));
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![cand("h9", true)],
+            ..Default::default()
+        });
+        let eng = engine_dead(
+            holder.clone(),
+            scraper.clone(),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+            0,
+        );
+        for _ in 0..2 {
+            assert!(eng.observe(&listing).await.is_empty());
+        }
+        nothing_forgotten(&st, &kept).await;
+        assert_eq!(scraper.call_count(), 0, "no replacement is searched for");
+        assert!(
+            holder.refused_calls() > 0,
+            "the calls were made, and failed"
+        );
+    }
+
+    /// The provider is cleared in the middle of an `observe`, by the first call of the run (a
+    /// `Pending` copy's file list, which finishes on the old client). The calls that follow fail,
+    /// and nothing is forgotten, blacklisted, deleted or replaced.
+    #[tokio::test]
+    async fn observe_with_the_provider_cleared_mid_run_forgets_and_deletes_nothing() {
+        /// Clears `holder` at its first file-list request, then answers it from `inner`.
+        #[derive(Debug)]
+        struct ClearsTheHolder {
+            inner: MockProvider,
+            holder: std::sync::Mutex<std::sync::Weak<crate::connections::SwitchProvider>>,
+        }
+        #[async_trait::async_trait]
+        impl DebridProvider for ClearsTheHolder {
+            fn name(&self) -> &'static str {
+                "clears-the-holder"
+            }
+            async fn get_torrents(&self) -> Result<Vec<crate::rd_client::Torrent>, reqwest::Error> {
+                self.inner.get_torrents().await
+            }
+            async fn get_torrent_info(&self, id: &str) -> Result<TI, reqwest::Error> {
+                if let Some(holder) = self.holder.lock().unwrap().upgrade() {
+                    holder.set(None);
+                }
+                self.inner.get_torrent_info(id).await
+            }
+            async fn add_magnet(&self, m: &str) -> Result<AddMagnetResponse, reqwest::Error> {
+                self.inner.add_magnet(m).await
+            }
+            async fn select_files(&self, t: &str, f: &str) -> Result<(), reqwest::Error> {
+                self.inner.select_files(t, f).await
+            }
+            async fn delete_torrent(&self, t: &str) -> Result<(), reqwest::Error> {
+                self.inner.delete_torrent(t).await
+            }
+            async fn resolve_url(
+                &self,
+                l: &crate::provider::FileLocator,
+            ) -> Result<String, AppError> {
+                self.inner.resolve_url(l).await
+            }
+            async fn invalidate(&self, l: &crate::provider::FileLocator) {
+                self.inner.invalidate(l).await
+            }
+        }
+        let st = store();
+        let (listing, kept) = records_for_an_empty_holder(&st).await;
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let client = Arc::new(ClearsTheHolder {
+            inner: MockProvider {
+                torrent_info: Some(TI {
+                    status: "downloaded".into(),
+                    files: vec![TorrentFile {
+                        id: 0,
+                        path: "Movie.2023.1080p.x265.mkv".into(),
+                        bytes: 10,
+                        selected: 1,
+                    }],
+                    links: vec!["https://cdn/file".into()],
+                    ..Default::default()
+                }),
+                resolved_url: Some("https://cdn/file".into()),
+                deleted: deleted.clone(),
+                added: added.clone(),
+                ..Default::default()
+            },
+            holder: std::sync::Mutex::new(std::sync::Weak::new()),
+        });
+        let holder = Arc::new(crate::connections::SwitchProvider::new(Some(
+            client.clone(),
+        )));
+        *client.holder.lock().unwrap() = Arc::downgrade(&holder);
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![cand("h9", true)],
+            ..Default::default()
+        });
+        let eng = engine_dead(
+            holder.clone(),
+            scraper.clone(),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+            0,
+        );
+        assert!(eng.observe(&listing).await.is_empty());
+        assert!(holder.get().is_none(), "the first call cleared the holder");
+        nothing_forgotten(&st, &kept).await;
+        assert!(deleted.lock().unwrap().is_empty());
+        assert!(added.lock().unwrap().is_empty());
+        assert_eq!(scraper.call_count(), 0, "no replacement is searched for");
+        assert!(
+            holder.refused_calls() > 0,
+            "the calls after the clear failed"
+        );
     }
 
     /// With fetching disabled, `observe` still settles a `Pending` copy: one that never resolved

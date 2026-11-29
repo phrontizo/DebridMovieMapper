@@ -22,16 +22,19 @@
 //!   ([`upgrade_first_run_delay`]), during which it could do nothing.
 //!
 //! - **Jellyfin watch sync task** = [`jellyfin_job`]: `jellyfin_sync::sync_and_maintain_lists`
-//!   (`sync_all`, then the list rules) when `jellyfin_sync::full_read_due` says so. Spawned ONLY
-//!   when a Jellyfin client is configured. Cadence: `JELLYFIN_SYNC_INTERVAL_SECS`, the full read
-//!   dropping to hourly while the Webhook plugin's events arrive (`AppState::jellyfin_events`).
+//!   (`sync_all`, then the list rules) when `jellyfin_sync::full_read_due` says so, on
+//!   [`jellyfin_schedule`]. Always spawned; it runs while the Jellyfin holder has a client, at once
+//!   when a change sets one, and waits for a change while it has none. Cadence:
+//!   `JELLYFIN_SYNC_INTERVAL_SECS`, the full read dropping to hourly while the Webhook plugin's
+//!   events arrive (`AppState::jellyfin_events`).
 //!
-//! The scan, reconcile, episode monitor and upgrade tasks always run, the upgrade task passing
-//! only while `UPGRADE_INTERVAL_SECS` is not 0, and the Jellyfin task runs when a Jellyfin client
-//! is configured. Each job reads the configuration (`AppState::config`) once at the start of each
-//! run and keeps that snapshot to the run's end; each reads its interval before each wait, and a
-//! configuration change wakes a waiting job, which then waits out a changed interval from that
-//! moment ([`periodic`]). Until
+//! Every task is always spawned: the upgrade task passes only while `UPGRADE_INTERVAL_SECS` is not
+//! 0, and the Jellyfin task runs only while a Jellyfin client is set. The scan, reconcile, episode
+//! monitor and upgrade runs do nothing while no provider or no TMDB key is set
+//! (`connections::Connections::ready_to_run`). Each job reads the configuration
+//! (`AppState::config`) once at the start of each run and keeps that snapshot to the run's end;
+//! each reads its interval before each wait, and a configuration change wakes a waiting job, which
+//! then waits out a changed interval from that moment ([`periodic`]). Until
 //! first-start setup is finished, the list rules, the reconcile, the episode monitor and the
 //! upgrade pass return at once, and the scan loop fetches nothing and removes nothing from the
 //! library (see `tasks::scan_tick`) except in two places that finish work the engine had already
@@ -373,20 +376,8 @@ async fn upgrade_schedule<F, Fut, A, AFut>(
         if !on() {
             at_start = false;
             info!("Upgrade engine disabled (UPGRADE_INTERVAL_SECS=0)");
-            while !on() {
-                tokio::select! {
-                    // `config` keeps the sender, so the channel never closes while this runs.
-                    res = changed.changed() => {
-                        if res.is_err() {
-                            return;
-                        }
-                    }
-                    res = shutdown.changed() => {
-                        if res.is_err() || *shutdown.borrow() {
-                            return;
-                        }
-                    }
-                }
+            if !wait_until_on(&on, &mut changed, &mut shutdown).await {
+                return;
             }
         }
         // At start-up the end of the grace; after a change that turned the engine on, an interval
@@ -419,6 +410,82 @@ async fn upgrade_schedule<F, Fut, A, AFut>(
     }
 }
 
+/// Wait, with no timer, until a configuration change on `changed` finds `on()` true; at once when
+/// it already is. `false` when shutdown fires first (or its sender is dropped), or the
+/// configuration's sender is dropped, which the handle that keeps it never lets happen while a job
+/// runs.
+async fn wait_until_on(
+    on: &impl Fn() -> bool,
+    changed: &mut watch::Receiver<u64>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    while !on() {
+        tokio::select! {
+            res = changed.changed() => {
+                if res.is_err() {
+                    return false;
+                }
+            }
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// The Jellyfin job: `job` runs while `jellyfin` holds a client, and waits for a configuration
+/// change while it holds none, with no timer. A client is used as soon as one is there: at
+/// start-up, or at the first change that finds one (rule 20, and the configuration is set only once
+/// the new clients are in place), the first run comes at once, and the runs then follow every
+/// `JELLYFIN_SYNC_INTERVAL_SECS`, read before each wait, as in [`periodic`]. A change that finds
+/// the holder empty ends the wait in progress, and no run follows until one finds a client again;
+/// a run in progress ends on the client it started with, and no run follows it.
+async fn jellyfin_schedule<F, Fut>(
+    config: crate::config::ConfigHandle,
+    jellyfin: crate::connections::JellyfinHolder,
+    mut shutdown: watch::Receiver<bool>,
+    mut job: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let mut changed = config.changed();
+    let on = || jellyfin.get().is_some();
+    let interval = || Duration::from_secs(config.get().watchlist.jellyfin_sync_interval_secs);
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        if !on() {
+            info!("Jellyfin watch sync off: the settings hold no usable Jellyfin connection");
+            if !wait_until_on(&on, &mut changed, &mut shutdown).await {
+                return;
+            }
+        }
+        info!(
+            "Jellyfin watch sync enabled: every {}s",
+            interval().as_secs()
+        );
+        match schedule(
+            FirstRun::Now,
+            &interval,
+            &on,
+            &mut changed,
+            None,
+            &mut shutdown,
+            &mut job,
+        )
+        .await
+        {
+            Ended::Shutdown => return,
+            Ended::TurnedOff => {}
+        }
+    }
+}
+
 /// How long the upgrade job waits before its first pass: what is left of the read-activity start-up
 /// grace (`UPGRADE_IDLE_SECS` after process start, during which the library is never idle). A pass
 /// inside the grace would defer every title — its swaps and prunes are idle-gated, and so is the
@@ -436,8 +503,12 @@ pub(crate) fn upgrade_first_run_delay(app: &AppState) -> Duration {
 /// one in progress takes the lists once more ([`TitleNamer::start`]), and the run ends without
 /// waiting for it. When the list rules fail (an unreadable list or a failed write), the run ends
 /// there and is logged at warn: an entry the rules could not write may be the one that would have
-/// kept a title from removal. All three do nothing until first-start setup is finished.
+/// kept a title from removal. All three do nothing until first-start setup is finished, and the run
+/// does nothing while no provider or no TMDB key is set (`Connections::ready_to_run`).
 pub(crate) async fn reconcile_job(app: &AppState, namer: &TitleNamer, now: u64) {
+    if !app.connections.ready_to_run() {
+        return;
+    }
     // The run's configuration: a change made while it runs applies from the next run.
     let config = app.config.get();
     if let Err(e) = maintain_lists(&app.store, now).await {
@@ -643,13 +714,34 @@ async fn name_listed_titles(
         .extend(naming.passed_over);
 }
 
-/// One wake of the Jellyfin job at `now`. It asks [`full_read_due`] first, with `last_full_read`
+/// One run of the episode monitor: [`monitor_episodes`] under the configuration as the run starts,
+/// with `assumed`, which outlives the runs. It does nothing while no provider or no TMDB key is set
+/// (`Connections::ready_to_run`).
+async fn episode_job(app: &AppState, assumed: &crate::tasks::AssumedCoverage) {
+    if !app.connections.ready_to_run() {
+        return;
+    }
+    let config = app.config.get();
+    monitor_episodes(
+        app.engine.as_ref(),
+        &app.provider,
+        &app.tmdb_client,
+        &app.store,
+        assumed,
+        crate::now_unix_secs(),
+        &config,
+    )
+    .await;
+}
+
+/// One wake of the Jellyfin job at `now`, on the Jellyfin client the holder has as it starts, and
+/// none when it has none. It asks [`full_read_due`] first, with `last_full_read`
 /// (the job's own memory of its last full read, 0 for none) and `AppState::jellyfin_events`, so the
 /// full read drops to hourly while the Webhook plugin's events arrive. A full read is
 /// [`sync_and_maintain_lists`]; it is remembered only when no user's read failed, so a failing
 /// read never holds the next one back for an hour.
 pub(crate) async fn jellyfin_job(app: &AppState, last_full_read: &AtomicU64, now: u64) {
-    let Some(jellyfin) = app.jellyfin_client.as_ref() else {
+    let Some(jellyfin) = app.jellyfin_client.get() else {
         return;
     };
     let since = |at: u64| (at != 0).then_some(at);
@@ -659,7 +751,7 @@ pub(crate) async fn jellyfin_job(app: &AppState, last_full_read: &AtomicU64, now
         tracing::debug!("Jellyfin watch sync skipped: webhook events are arriving");
         return;
     }
-    let outcome = sync_and_maintain_lists(&app.store, jellyfin, now).await;
+    let outcome = sync_and_maintain_lists(&app.store, &jellyfin, now).await;
     if outcome.failed > 0 {
         tracing::warn!(
             "Jellyfin watch sync: {} users synced, {} failed",
@@ -791,42 +883,24 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
         move || {
             let app = monitor_app.clone();
             let assumed = assumed.clone();
-            async move {
-                let config = app.config.get();
-                monitor_episodes(
-                    app.engine.as_ref(),
-                    &app.provider,
-                    &app.tmdb_client,
-                    &app.store,
-                    &assumed,
-                    crate::now_unix_secs(),
-                    &config,
-                )
-                .await;
-            }
+            async move { episode_job(&app, &assumed).await }
         },
     )));
 
-    if app.jellyfin_client.is_some() {
-        info!(
-            "Jellyfin watch sync enabled: every {}s",
-            at_start.watchlist.jellyfin_sync_interval_secs
-        );
-        let jellyfin_app = app.clone();
-        // In memory only, so the first wake after a restart always reads.
-        let last_full_read = Arc::new(AtomicU64::new(0));
-        let config = app.config.clone();
-        handles.push(tokio::spawn(periodic(
-            move || Duration::from_secs(config.get().watchlist.jellyfin_sync_interval_secs),
-            app.config.changed(),
-            shutdown.clone(),
-            move || {
-                let app = jellyfin_app.clone();
-                let last_full_read = last_full_read.clone();
-                async move { jellyfin_job(&app, &last_full_read, crate::now_unix_secs()).await }
-            },
-        )));
-    }
+    // The Jellyfin job runs whether Jellyfin is set or not, and reads only while it is.
+    let jellyfin_app = app.clone();
+    // In memory only, so the first wake after a restart always reads.
+    let last_full_read = Arc::new(AtomicU64::new(0));
+    handles.push(tokio::spawn(jellyfin_schedule(
+        app.config.clone(),
+        app.jellyfin_client.clone(),
+        shutdown.clone(),
+        move || {
+            let app = jellyfin_app.clone();
+            let last_full_read = last_full_read.clone();
+            async move { jellyfin_job(&app, &last_full_read, crate::now_unix_secs()).await }
+        },
+    )));
 
     // The upgrade job runs whether the engine is on or not, and passes only while it is on.
     let delay_app = app.clone();
@@ -872,7 +946,6 @@ fn make_test_app() -> crate::app_state::AppState {
     use std::sync::Arc;
     use tokio::sync::RwLock;
 
-    let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
     let store = Store::in_memory();
     let config = Config::from_parts(
         None,
@@ -883,21 +956,30 @@ fn make_test_app() -> crate::app_state::AppState {
         None,
     )
     .unwrap();
-    let config = crate::config::ConfigHandle::new(config);
     // Every client is aimed at a refused loopback port (the discard port 9), so a future test that
     // runs a job through this AppState fails fast and offline instead of reaching TMDB/Torrentio.
     const OFFLINE: &str = "http://127.0.0.1:9";
     let tmdb =
         || Arc::new(TmdbClient::with_base_url("k".to_string(), OFFLINE.to_string()).unwrap());
-    let scraper: Arc<dyn crate::scraper::Scraper> =
-        Arc::new(crate::scraper::TorrentioScraper::new(
+    let connections = Arc::new(crate::connections::Connections::with_clients(
+        &config,
+        Some(Arc::new(MockProvider::default())),
+        tmdb(),
+        Some(Arc::new(crate::scraper::TorrentioScraper::new(
             Some(OFFLINE.to_string()),
             ProviderKind::TorBox,
             "tok",
             reqwest::Client::new(),
-        ));
+        ))),
+        None,
+    ));
+    let config = crate::config::ConfigHandle::new(config);
+    let provider: Arc<dyn DebridProvider> = connections.provider.clone();
+    let scraper: Arc<dyn crate::scraper::Scraper> = connections.scraper.clone();
     let validator: Arc<dyn crate::acquire::TitleValidator> =
-        Arc::new(crate::acquire::TmdbTitleValidator { tmdb: tmdb() });
+        Arc::new(crate::acquire::TmdbTitleValidator {
+            tmdb: connections.tmdb.clone(),
+        });
     let prober: Arc<dyn crate::acquire::Prober> = Arc::new(crate::acquire::HttpProber {
         http: reqwest::Client::new(),
     });
@@ -911,12 +993,16 @@ fn make_test_app() -> crate::app_state::AppState {
     ));
     AppState {
         provider: provider.clone(),
-        tmdb_client: tmdb(),
+        tmdb_client: connections.tmdb.clone(),
         vfs: Arc::new(RwLock::new(DebridVfs::new())),
         store,
         repair_manager: Arc::new(RepairManager::new(provider)),
         config,
-        jellyfin_client: None,
+        jellyfin_client: connections.jellyfin.clone(),
+        connections,
+        env: Arc::new(crate::config::EnvOnly::from_parts(
+            None, None, None, None, None,
+        )),
         http_client: reqwest::Client::new(),
         scraper,
         engine,
@@ -1437,6 +1523,186 @@ mod tests {
             tx.send(true).unwrap();
             handle.await.unwrap();
         }
+    }
+
+    /// After a change turns the engine on, a save that changes the interval makes the first pass
+    /// come one new interval after that save, and still not before the end of the start-up grace,
+    /// which the job fixed as it started. The grace has 3,000 s left when the job starts, and the
+    /// engine is turned on at 100 s with a 600 s interval, so the first pass is due at 3,000 s. A
+    /// save at 500 s sets 1,200 s, which would end at 1,700 s, inside the grace: the pass comes at
+    /// 3,000 s. A save at 2,600 s sets 900 s, which ends at 3,500 s, after the grace: the pass
+    /// comes then, and not at 3,000 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_of_the_interval_after_a_turn_on_counts_from_the_change_and_not_before_the_grace_end(
+    ) {
+        for (save_at, new_secs, due) in [(500u64, "1200", 3000u64), (2600, "900", 3500)] {
+            let app = make_test_app();
+            let set_interval = |secs: &str| {
+                let mut c = (*app.config.get()).clone();
+                c.upgrade = crate::config::UpgradeConfig::from_parts(Some(secs.into()), None, None);
+                app.config.set(c);
+            };
+            set_interval("0");
+            let started = tokio::time::Instant::now();
+            // What is left of a 3,000 s start-up grace, on the paused clock.
+            let first_delay = move || Duration::from_secs(3000).saturating_sub(started.elapsed());
+            let passes = Arc::new(AtomicUsize::new(0));
+            let (tx, rx) = watch::channel(false);
+            let handle = tokio::spawn(upgrade_schedule(
+                app.config.clone(),
+                first_delay,
+                |_first: Duration| std::future::ready(()),
+                rx,
+                counting_job(&passes),
+            ));
+            settle().await;
+            tokio::time::advance(Duration::from_secs(100)).await;
+            set_interval("600");
+            settle().await;
+            tokio::time::advance(Duration::from_secs(save_at - 100)).await;
+            set_interval(new_secs);
+            settle().await;
+            assert_eq!(
+                passes.load(Ordering::SeqCst),
+                0,
+                "the save at {save_at} s starts no pass"
+            );
+            tokio::time::advance(Duration::from_secs(due - 1 - save_at)).await;
+            settle().await;
+            assert_eq!(passes.load(Ordering::SeqCst), 0, "at {} s", due - 1);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            settle().await;
+            assert_eq!(
+                passes.load(Ordering::SeqCst),
+                1,
+                "the first pass at {due} s"
+            );
+            tx.send(true).unwrap();
+            handle.await.unwrap();
+        }
+    }
+
+    /// The Jellyfin job is spawned whether or not Jellyfin is set. While the holder is empty no run
+    /// comes, however long it waits. A client set while the service runs is used at once: the
+    /// change that finds it (the configuration is set once the client is in place, as
+    /// `AppState::apply_settings` does) starts a run, then one follows per interval. Clearing the
+    /// client stops the runs, and setting it again runs at once again, all with no restart.
+    #[tokio::test(start_paused = true)]
+    async fn the_jellyfin_job_runs_once_jellyfin_is_set_and_stops_when_it_is_cleared() {
+        let app = make_test_app();
+        let mut c = (*app.config.get()).clone();
+        c.watchlist.jellyfin_sync_interval_secs = 3600;
+        app.config.set(c);
+        let saved = || app.config.set((*app.config.get()).clone());
+        let client = || {
+            Arc::new(
+                crate::jellyfin_client::JellyfinClient::new(
+                    "http://127.0.0.1:9".into(),
+                    "test-key".into(),
+                    "/media".into(),
+                )
+                .unwrap(),
+            )
+        };
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(jellyfin_schedule(
+            app.config.clone(),
+            app.jellyfin_client.clone(),
+            rx,
+            counting_job(&runs),
+        ));
+        settle().await;
+        tokio::time::advance(Duration::from_secs(3 * 86_400)).await;
+        saved();
+        settle().await;
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "no run while none is set");
+
+        app.jellyfin_client.set(Some(client()));
+        saved();
+        settle().await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "set: a run at once");
+        saved();
+        settle().await;
+        tokio::time::advance(Duration::from_secs(3599)).await;
+        settle().await;
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "a save that leaves it set starts no run"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        settle().await;
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "then one per interval");
+
+        app.jellyfin_client.set(None);
+        saved();
+        tokio::time::advance(Duration::from_secs(10 * 3600)).await;
+        settle().await;
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "cleared: no run");
+
+        app.jellyfin_client.set(Some(client()));
+        saved();
+        settle().await;
+        assert_eq!(runs.load(Ordering::SeqCst), 3, "set again: a run at once");
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("shutdown ends the job")
+            .unwrap();
+    }
+
+    /// Rule 23: while no provider is set, a run of the reconcile job, of the episode monitor and
+    /// of the upgrade pass asks the provider, the release search and TMDB nothing, even with setup
+    /// finished and a listed film the library lacks. Once one is set, each lists the account.
+    #[tokio::test]
+    async fn the_watchlist_jobs_and_the_upgrade_pass_do_nothing_while_no_provider_is_set() {
+        let store = crate::store::Store::in_memory();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider: Arc<dyn crate::provider::DebridProvider> =
+            Arc::new(crate::provider::MockProvider {
+                get_torrents_calls: calls.clone(),
+                ..Default::default()
+            });
+        let app = crate::tasks::test_support::test_app(store.clone(), provider, None, false).await;
+        crate::tasks::test_support::list(
+            &store,
+            "u1",
+            MediaType::Movie,
+            603,
+            crate::watchlist::EntryOrigin::Ui,
+            crate::now_unix_secs(),
+        )
+        .await;
+        let client = app.connections.provider.get().unwrap();
+        app.connections.provider.set(None);
+        let (_tx, namer) = namer();
+        let assumed = crate::tasks::AssumedCoverage::default();
+
+        reconcile_job(&app, &namer, crate::now_unix_secs()).await;
+        namer.finished().await;
+        episode_job(&app, &assumed).await;
+        run_upgrade_once(&app).await;
+        assert_eq!(app.connections.ready_checks(), 3);
+        assert_eq!(app.connections.provider.refused_calls(), 0);
+        assert_eq!(app.connections.scraper.refused_calls(), 0);
+        assert_eq!(app.tmdb_client.refused_requests(), 0);
+
+        app.connections.provider.set(Some(client));
+        reconcile_job(&app, &namer, crate::now_unix_secs()).await;
+        let after_reconcile = calls.load(Ordering::SeqCst);
+        assert!(after_reconcile > 0, "the reconcile job lists the account");
+        episode_job(&app, &assumed).await;
+        let after_episodes = calls.load(Ordering::SeqCst);
+        assert!(
+            after_episodes > after_reconcile,
+            "so does the episode monitor"
+        );
+        run_upgrade_once(&app).await;
+        assert!(
+            calls.load(Ordering::SeqCst) > after_episodes,
+            "so does the upgrade pass"
+        );
     }
 
     /// `periodic` runs the job immediately, then once per interval, until shutdown.
@@ -2585,15 +2851,15 @@ mod tests {
 
     /// An app whose Jellyfin client points at `server`, with one user linked to `jf1`.
     async fn jellyfin_app(server: &crate::test_loopback::Loopback) -> AppState {
-        let mut app = make_test_app();
-        app.jellyfin_client = Some(Arc::new(
+        let app = make_test_app();
+        app.jellyfin_client.set(Some(Arc::new(
             crate::jellyfin_client::JellyfinClient::new(
                 server.base.clone(),
                 "test-key".into(),
                 "/media".into(),
             )
             .unwrap(),
-        ));
+        )));
         app.store
             .put_user(crate::users::UserRecord {
                 id: "u1".into(),
