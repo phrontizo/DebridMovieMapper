@@ -4,6 +4,7 @@ pub(crate) mod library;
 pub(crate) mod setup;
 pub(crate) mod signin;
 pub(crate) mod users;
+pub(crate) mod watchlist;
 
 use super::html::{layout, Nav};
 use super::http::{page, redirect, Form, FormError};
@@ -30,6 +31,12 @@ where
     }
     if library::is_library_path(&path) && req.method() == Method::GET {
         return library::handle(ctx, req).await;
+    }
+    if watchlist::is_watchlist_path(&path) && req.method() == Method::GET {
+        return watchlist::handle(ctx).await;
+    }
+    if watchlist::is_list_path(&path) && req.method() == Method::POST {
+        return watchlist::change(ctx, req).await;
     }
     match (req.method(), path.as_str()) {
         (&Method::GET, "/ui" | "/ui/") => redirect("/ui/library"),

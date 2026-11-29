@@ -98,6 +98,14 @@ pub struct NewUser {
 // User changes read, check and write; this keeps two of them from interleaving.
 static USER_CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// The lock every user change here holds, for a change made elsewhere that must not interleave
+/// with one. A list add holds it while it reads the user's watch state and writes the entry, so it
+/// cannot fall between a Jellyfin link's reading and the `counts_from` changes the link writes
+/// from it ([`link_jellyfin_with_reading`]).
+pub(crate) async fn user_changes_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    USER_CHANGES.lock().await
+}
+
 fn same_name(a: &str, b: &str) -> bool {
     a.trim().to_lowercase() == b.trim().to_lowercase()
 }
@@ -1279,5 +1287,29 @@ mod tests {
             format!("{:?}", UserError::Store("disk full".into())),
             "Store(\"disk full\")"
         );
+    }
+
+    // A change made outside this module holds the same lock as the user changes here.
+    #[tokio::test]
+    async fn a_user_change_waits_while_the_user_changes_guard_is_held() {
+        let store = Store::in_memory();
+        let guard = user_changes_guard().await;
+        let adding = tokio::spawn({
+            let store = store.clone();
+            async move {
+                let new = NewUser {
+                    name: "Kim".into(),
+                    role: Role::User,
+                    password: None,
+                    jellyfin: Some(("jf-kim".into(), "kim".into())),
+                };
+                add_user(&store, new, 5).await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(store.all_users().await.is_empty(), "the add waits");
+        drop(guard);
+        adding.await.unwrap().unwrap();
+        assert_eq!(store.all_users().await.len(), 1);
     }
 }

@@ -1,8 +1,9 @@
 //! The frame every UI page shares: the head, the navigation bar and the footer.
 
-use crate::ui::http::safe_back;
+use crate::ui::http::{media_code, safe_back};
 use crate::ui::model::{is_poster_file, short_date, Card, CardStatus};
 use crate::users::{Role, UserRecord};
+use crate::vfs::MediaType;
 use maud::{html, Markup, DOCTYPE};
 
 /// The navigation entry a page belongs to, shown as the current one.
@@ -91,7 +92,58 @@ fn initial(name: &str) -> String {
         .unwrap_or_default()
 }
 
-fn card_markup(card: &Card) -> Markup {
+/// A form that posts one change of the viewer's own list for `title` to `action` (one of the
+/// `/ui/list/` routes), carrying the title, `extra` when given, and `back` as the way back.
+/// `back` must already have passed `safe_back`.
+pub(crate) fn list_form(
+    action: &str,
+    title: &(MediaType, u64),
+    extra: Option<(&str, &str)>,
+    back: &str,
+    label: &str,
+    primary: bool,
+) -> Markup {
+    html! {
+        form.inline method="post" action=(action) {
+            input type="hidden" name="media_type" value=(media_code(&title.0));
+            input type="hidden" name="tmdb_id" value=(title.1);
+            @if let Some((name, value)) = extra {
+                input type="hidden" name=(name) value=(value);
+            }
+            input type="hidden" name="back" value=(back);
+            @if primary {
+                button type="submit" { (label) }
+            } @else {
+                button.secondary type="submit" { (label) }
+            }
+        }
+    }
+}
+
+/// The buttons that change the viewer's own list for a card's title: "Add to my list" for a title
+/// they do not list, else "Keep forever" or "Stop keeping", and "Remove". An unmatched item has
+/// none.
+fn card_buttons(card: &Card, back: &str) -> Markup {
+    let Some(title) = &card.title_ref else {
+        return html! {};
+    };
+    html! {
+        div.buttons {
+            @if !card.on_my_list {
+                (list_form("/ui/list/add", title, None, back, "Add to my list", true))
+            } @else {
+                @if card.kept_by_me {
+                    (list_form("/ui/list/keep", title, Some(("keep", "0")), back, "Stop keeping", false))
+                } @else {
+                    (list_form("/ui/list/keep", title, Some(("keep", "1")), back, "Keep forever", false))
+                }
+                (list_form("/ui/list/remove", title, None, back, "Remove", false))
+            }
+        }
+    }
+}
+
+fn card_markup(card: &Card, back: &str) -> Markup {
     // A poster that is not a poster file is never put in a URL, whoever built the card.
     let poster = card.poster.as_deref().filter(|file| is_poster_file(file));
     let poster_class = if poster.is_some() {
@@ -127,6 +179,9 @@ fn card_markup(card: &Card) -> Markup {
                 @if let Some(detail) = &card.detail {
                     p.detail { (detail) }
                 }
+                @for note in &card.notes {
+                    p.note { (note) }
+                }
                 @if !card.lister_names.is_empty() {
                     p.who {
                         @for name in &card.lister_names {
@@ -134,6 +189,7 @@ fn card_markup(card: &Card) -> Markup {
                         }
                     }
                 }
+                (card_buttons(card, back))
             }
         }
     }
@@ -151,13 +207,13 @@ pub(crate) fn view_switch() -> Markup {
 }
 
 /// One list for both views. app.js switches the container between the classes "grid" and "rows".
-/// `back` is where a later action returns to; it is kept only when it is a path on this site.
+/// `back` is where each card's buttons return to; it is kept only when it is a path on this site.
 pub(crate) fn title_list(cards: &[Card], back: &str) -> Markup {
     let back = safe_back(Some(back), "/ui/library");
     html! {
         div class="titles grid" data-back=(back) {
             @for card in cards {
-                (card_markup(card))
+                (card_markup(card, back))
             }
         }
     }
@@ -181,7 +237,91 @@ mod tests {
             detail: Some("1080p BluRay".into()),
             on_my_list: true,
             kept_by_me: true,
+            notes: Vec::new(),
         }
+    }
+
+    /// The forms in `out`, each from its opening tag to its closing one.
+    fn forms(out: &str) -> Vec<&str> {
+        out.match_indices("<form")
+            .map(|(at, _)| &out[at..at + out[at..].find("</form>").unwrap()])
+            .collect()
+    }
+
+    #[test]
+    fn a_card_carries_the_buttons_that_change_the_viewers_own_list() {
+        let back = "/ui/library?show=mine";
+        let carries_the_title = |form: &str, media: &str| {
+            for part in [
+                format!(r#"<input type="hidden" name="media_type" value="{media}">"#),
+                r#"<input type="hidden" name="tmdb_id" value="1">"#.to_string(),
+                format!(r#"<input type="hidden" name="back" value="{back}">"#),
+            ] {
+                assert!(form.contains(&part), "{part} in {form}");
+            }
+            assert!(form.contains(r#"method="post""#), "{form}");
+            assert!(!form.contains("user_id"), "{form}");
+        };
+
+        // Kept forever on the viewer's list: stop keeping it, or remove it.
+        let out = title_list(&[card("Alpha", None)], back).into_string();
+        let f = forms(&out);
+        assert_eq!(f.len(), 2, "{out}");
+        assert!(f[0].contains(r#"action="/ui/list/keep""#), "{}", f[0]);
+        assert!(f[0].contains(r#"name="keep" value="0""#), "{}", f[0]);
+        assert!(f[0].contains(">Stop keeping</button>"), "{}", f[0]);
+        assert!(f[1].contains(r#"action="/ui/list/remove""#), "{}", f[1]);
+        assert!(f[1].contains(">Remove</button>"), "{}", f[1]);
+        for form in &f {
+            carries_the_title(form, "m");
+        }
+
+        // On the viewer's list and not kept: keep it forever, or remove it.
+        let mut c = card("Alpha", None);
+        c.kept_by_me = false;
+        c.status = CardStatus::Listed;
+        let out = title_list(&[c], back).into_string();
+        let f = forms(&out);
+        assert_eq!(f.len(), 2, "{out}");
+        assert!(f[0].contains(r#"name="keep" value="1""#), "{}", f[0]);
+        assert!(f[0].contains(">Keep forever</button>"), "{}", f[0]);
+        assert!(f[1].contains(">Remove</button>"), "{}", f[1]);
+
+        // Not on the viewer's list, a show: add it.
+        let mut c = card("Bravo", None);
+        c.title_ref = Some((MediaType::Show, 1));
+        c.on_my_list = false;
+        c.kept_by_me = false;
+        let out = title_list(&[c], back).into_string();
+        let f = forms(&out);
+        assert_eq!(f.len(), 1, "{out}");
+        assert!(f[0].contains(r#"action="/ui/list/add""#), "{}", f[0]);
+        assert!(f[0].contains(">Add to my list</button>"), "{}", f[0]);
+        carries_the_title(f[0], "s");
+
+        // An unmatched item has no title to list.
+        let mut c = card("Unknown", None);
+        c.title_ref = None;
+        c.on_my_list = false;
+        c.kept_by_me = false;
+        assert!(forms(&title_list(&[c], back).into_string()).is_empty());
+
+        // A way back that is not safe is replaced in every form.
+        let out = title_list(&[card("Alpha", None)], "https://evil.example").into_string();
+        assert!(!out.contains("evil"), "{out}");
+        assert!(forms(&out)
+            .iter()
+            .all(|f| f.contains(r#"name="back" value="/ui/library""#)));
+    }
+
+    #[test]
+    fn a_card_shows_the_lines_a_page_adds_to_it() {
+        let mut c = card("Alpha", None);
+        c.notes = vec!["Watched".into(), "Added by <you>".into()];
+        let out = title_list(&[c], "/ui/watchlist").into_string();
+        assert!(out.contains(r#"<p class="note">Watched</p>"#), "{out}");
+        assert!(out.contains("Added by &lt;you&gt;"), "{out}");
+        assert!(!out.contains("<you>"), "{out}");
     }
 
     #[test]

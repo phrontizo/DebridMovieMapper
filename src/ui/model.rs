@@ -4,7 +4,7 @@
 use crate::app_state::AppState;
 use crate::error::AppError;
 use crate::release::{quality_rank, QualitySummary};
-use crate::store::{title_of_miss_slot, OwnedRecord, OwnedStatus};
+use crate::store::{title_of_miss_slot, ListSnapshot, OwnedRecord, OwnedStatus};
 use crate::tasks::{group_owned, multi_feature_hashes};
 use crate::titles::TitleRecord;
 use crate::users::UserRecord;
@@ -67,7 +67,7 @@ pub(crate) fn status_of(f: &TitleFacts, removal_delay_secs: u64) -> CardStatus {
 }
 
 /// "A's", "A's and B's" or "A's, B's and C's".
-fn possessives(names: &[String]) -> String {
+pub(crate) fn possessives(names: &[String]) -> String {
     let owned: Vec<String> = names.iter().map(|n| format!("{n}'s")).collect();
     match owned.split_last() {
         None => String::new(),
@@ -162,6 +162,8 @@ pub(crate) struct Card {
     pub detail: Option<String>,
     pub on_my_list: bool,
     pub kept_by_me: bool,
+    /// Lines a page adds under the reason, such as the viewer's progress on their watchlist.
+    pub notes: Vec<String>,
 }
 
 /// A poster file name TMDB's image host and this service's poster route both accept: letters,
@@ -202,6 +204,8 @@ pub(crate) struct Library {
     /// User id to name.
     names: HashMap<String, String>,
     removal_delay_secs: u64,
+    /// The lists the cards were built from.
+    lists: ListSnapshot,
 }
 
 /// Read the library. Fails when the lists cannot be read, so a title is never shown as on no list
@@ -343,10 +347,16 @@ pub(crate) async fn load_library(app: &AppState) -> Result<Library, AppError> {
         unmatched,
         names: users.into_iter().map(|u| (u.id, u.name)).collect(),
         removal_delay_secs: app.config.watchlist.removal_delay_secs,
+        lists,
     })
 }
 
 impl Library {
+    /// The entries, left records and leaving times the cards were built from, read in one go.
+    pub fn lists(&self) -> &ListSnapshot {
+        &self.lists
+    }
+
     fn card_of(&self, t: &TitleEntry, viewer: &UserRecord) -> Card {
         let on_my_list = t.listers.contains(&viewer.id);
         let mut others: Vec<&String> = t
@@ -374,6 +384,7 @@ impl Library {
             detail: t.detail.clone(),
             on_my_list,
             kept_by_me: t.keepers.contains(&viewer.id),
+            notes: Vec::new(),
         }
     }
 
@@ -395,6 +406,7 @@ impl Library {
             detail: None,
             on_my_list: false,
             kept_by_me: false,
+            notes: Vec::new(),
         }));
         cards.sort_by_cached_key(|c| (c.title.to_lowercase(), c.year.clone(), c.title_ref.clone()));
         cards

@@ -148,6 +148,14 @@ impl Form {
     }
 }
 
+/// The `media_type` value a form sends for `media_type`, as [`Form::title`] reads it back.
+pub(crate) fn media_code(media_type: &MediaType) -> &'static str {
+    match media_type {
+        MediaType::Movie => "m",
+        MediaType::Show => "s",
+    }
+}
+
 /// Read a form body of at most `max_bytes`. A body that declares a longer length is refused before
 /// any of it is read, and one that runs past the limit is refused at the chunk that crosses it, so
 /// a large body is never read to its end.

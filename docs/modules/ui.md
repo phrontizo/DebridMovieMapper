@@ -23,6 +23,7 @@ The web UI, served under `/ui` on the WebDAV listener.
 6. Every other route needs a session.
    Without one, a GET is redirected to `/ui/signin?next=<path and query>`, and any other method answers 401.
 7. `GET /ui` redirects to `/ui/library`, `GET /ui/library` and `GET /ui/posters/...` go to the library page and the poster route (below), and `/ui/users` and every path under it go to the users page.
+   `GET /ui/watchlist` goes to the watchlist page, and `POST /ui/list/add`, `/ui/list/remove` and `/ui/list/keep` go to the list routes (below).
    Any other path answers 404, with the navigation for the signed-in user.
 
 Both guards log the values they compared at warn level, never a cookie or a form field.
@@ -220,7 +221,11 @@ A card whose poster is not a poster file (`model::is_poster_file`) shows the pla
 One container holds both views, and `app.js` switches it between the classes `grid` and `rows`.
 The choice is kept in this browser under `dmm-view` in `localStorage`, every access guarded, and the grid is the default.
 A card shows the poster with a status ribbon, the name and year, the reason, the quality of the best copy, and the initials of the users who list it.
-The container's `data-back` is where a later action returns to, kept only when `http::safe_back` accepts it.
+A page can add lines of its own under the reason (`Card::notes`), as the watchlist does.
+A card for a title carries small forms that change the signed-in user's own list: "Add to my list" for a title they do not list, else "Keep forever" or "Stop keeping", and "Remove".
+Each form posts to one of the list routes with hidden `media_type`, `tmdb_id` and `back` fields, and none sends a `user_id`.
+An unmatched item has no title to list, and no form.
+The way back is the path `title_list` is given, kept only when `http::safe_back` accepts it; the container carries it as `data-back` too.
 
 `GET /ui/posters/{size}/{file}` needs a session.
 `size` is `w185` or `w342`, and `file` is letters, digits, `_` and `-` followed by `.jpg` or `.png`; anything else answers 400 without a request.
@@ -229,6 +234,71 @@ A success carries the content type of the extension and `Cache-Control: private,
 A failed fetch, or an image over the size limit, answers 404, is not cached, and puts nothing about the upstream error in the response.
 The image tag carries `loading="lazy"`, the title as `alt`, and a width and height.
 A title with no poster, or whose image fails to load, shows a plain block with its name; `app.js` handles the failure, with no inline handler.
+
+## Watchlist page and list routes
+
+`pages/watchlist.rs` serves `GET /ui/watchlist` and the three routes that change a list.
+
+| Route | What it does |
+|---|---|
+| `POST /ui/list/add` | Puts the title on the list as added in the UI (`EntryOrigin::Ui`). |
+| `POST /ui/list/remove` | Takes the title off the list (`ListChange::Remove` with `LeftReason::Removed`). |
+| `POST /ui/list/keep` | Marks the entry "keep forever" with `keep=1` and clears the mark with `keep=0` (`ListChange::SetKeep`). |
+
+Each takes `media_type` (`m` or `s`) and `tmdb_id`, read with `Form::title`, an optional `user_id` and an optional `back`.
+A title the form gets wrong, or a `keep` other than `0` or `1` on the keep route, answers 400.
+`user_id` names whose list changes, and the signed-in user is the default.
+A user who is not an admin and names anyone else gets 403, judged from the user record read for the request, so an admin who is demoted loses this at once.
+An admin may name any user who exists, and a user id that names nobody answers 404 with "That user no longer exists."
+None of these refusals changes anything.
+The buttons on the library and the watchlist send no `user_id`, so they act on the signed-in user's own list.
+A change that succeeds redirects to `back` when `safe_back` accepts it, and to `/ui/watchlist` otherwise.
+A store failure answers 500 with "The change could not be saved. Try again.", and the store's own text goes to the log at warn.
+
+Every change goes through `Store::apply_list_changes`, which keeps the leaving table and the left records right (`store.md`).
+Removing a title's last entry starts it leaving, and an add stops it leaving and drops the user's left record for it.
+Removing or keeping a title that is not on the list changes nothing.
+
+The add fetches the title's details with `titles::ensure_title` first.
+When that returns nothing, it answers 404 with "That title could not be found, or its details could not be read. Try again." and adds nothing, since `ensure_title` cannot tell a title TMDB does not know from a TMDB outage.
+It then holds `users::user_changes_guard` while it reads the user's watch state and writes the entry.
+No TMDB request is made under the lock, and the add cannot fall between a Jellyfin link's reading and the `counts_from` changes the link makes from it.
+The entry counts watching from the moment of the add when `watchlist::counts_as_finished` judges the title finished from the record `ensure_title` returned.
+That is a played movie, a show the record judges done, or a show the user has watched a regular episode of whose record has no status or no episode count.
+The next list maintenance therefore leaves a title the user has finished and adds again to watch it again.
+A title already on the list changes nothing: the entry keeps its first `added_at`, its mark and its `counts_from`, and the title's fetch misses stay.
+A new entry clears the title's fetch misses (`Store::clear_fetch_misses_for`) and wakes the reconcile job and the episode monitor through `AppState::reconcile_nudge`, so the fetch starts without waiting for the next interval.
+
+"Stop keeping" sends `SetKeep` and nothing else, and is never refused for a finished title.
+The entry is then under the normal rules again.
+For a title its user has already finished, the next list maintenance takes the entry off as finished, and the title starts leaving if nobody else lists it.
+Beforehand the page marks such an entry with "Finished. It stays because it is kept forever."; afterwards it shows the title among those that left, with "Put back".
+"Remove" asks for no confirmation: the title then shows as leaving with its date, and "Put back" undoes it until the removal delay is over.
+
+The page shows the signed-in user's entries in the shared title list, in the library's order, with the view switch and the number of titles.
+Each card adds the user's progress (`progress_text`) and how the entry got there (`origin_text`).
+Progress is "Watched", "Partway through" or "Not started" for a movie.
+For a show it is "12 of 32 watched" when the title record has an episode count, "12 watched" when it has none, and "Not started" when no regular episode is watched; specials are not counted.
+How the entry got there is "Added by you, 2 Nov", "Added when you started watching, 26 Nov", "Imported from Trakt", "Added at setup" or "Added to the library directly, 27 Nov".
+A kept entry whose user has finished the title adds "Finished. It stays because it is kept forever."
+It is judged as the list maintenance would judge it without the mark: with `movie_finished` from the entry's `counts_from` for a movie, and with `show_probably_finished` for a show.
+A list with no entries says "Nothing on your list yet."
+
+Below the entries, "Left your list in the last 7 days" lists the user's left records from the last seven days, newest first.
+Each line names the title, says "You removed it on 20 Nov." or "You finished it on 20 Nov.", and ends with what happens to the title now:
+
+| The title now | The line ends | "Put back" |
+|---|---|---|
+| Another user lists it | "It stays, because it is on Alex's list." | no |
+| On no list, with a leaving time | "It is on no list and leaves on 3 Dec." | yes |
+| A collection on no list | "It is on no list, but stays because it holds several films." | no |
+| Neither listed nor in the library | "It is no longer in the library." | yes |
+| In the library on no list, with no leaving time yet | "It is on no list." | yes |
+
+"Put back" posts to `/ui/list/add` with `back=/ui/watchlist`, so it is an add like any other.
+It cancels the leaving time, or fetches again a title that has gone, and a title the user finished counts watching from then.
+The page reads the lists once, through `model::load_library`, and a failed read answers 503 with "The library could not be read. Try again." and no entry.
+Dates are written with `short_date`.
 
 ## Forms
 
@@ -239,6 +309,7 @@ A body that cannot be read, is not UTF-8, or holds a field that is not UTF-8 onc
 `form_urlencoded` turns such an escape into U+FFFD, so a field holding U+FFFD is refused.
 `Form::get` returns a field's first value and `Form::all` every value, in the order sent.
 `Form::title` reads the `media_type` (`m` or `s`) and `tmdb_id` (digits only) fields as a title, and gives `None` when either is missing or wrong.
+`http::media_code` gives the `media_type` value a form sends for a title.
 `MAX_SETUP_FORM_BYTES` (2 MiB) is the limit for the setup library step, which sends a choice for every title in the library.
 `http::cookie` returns a cookie's value from the first pair that names it, across every `Cookie` header.
 

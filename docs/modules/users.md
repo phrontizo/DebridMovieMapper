@@ -23,6 +23,8 @@ Removing or demoting the last such admin fails with `LastAdmin`, and clearing th
 The same error stops the first admin being created with only a Jellyfin link; a later admin may have only a link while another admin keeps a password.
 Ids are 16 lowercase hex characters from 8 random bytes.
 One lock serialises the changes, so two admin requests cannot interleave a check and a write.
+`user_changes_guard()` returns that lock's guard to code elsewhere that must not interleave with a user change.
+A list add in the UI holds it while it reads the user's watch state and writes the entry (`ui.md`), so the add cannot fall between a link's reading and the `counts_from` changes the link writes from that reading.
 `remove_user` wraps `Store::remove_user` and returns the titles that started leaving.
 
 `link_jellyfin_with_reading(store, jellyfin, id, link, now)` links a user to a Jellyfin account and takes that account's reading of their watch state as part of the link, holding the same lock.

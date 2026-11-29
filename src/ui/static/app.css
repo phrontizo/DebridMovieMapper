@@ -591,3 +591,56 @@ form.row input[type="password"] {
 .titles.rows .who {
   margin-top: 0.15rem;
 }
+
+/* The lines a page adds to a card: the first plain, the others dimmed. */
+.titles .note {
+  margin: 0;
+  font-size: 0.8rem;
+}
+
+.titles .note + .note {
+  color: var(--text-dim);
+}
+
+/* The small forms on a card that change the viewer's list. */
+.titles .buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin-top: 0.4rem;
+}
+
+.titles .buttons button,
+.left button {
+  padding: 0.1rem 0.5rem;
+  font-size: 0.75rem;
+}
+
+/* The watchlist page: the titles that left the list lately. */
+.left {
+  margin-top: 2rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.left h2 {
+  margin: 0 0 0.4rem;
+  color: var(--text-dim);
+  font-size: 0.95rem;
+}
+
+.left ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.left li {
+  padding: 0.3rem 0;
+  font-size: 0.9rem;
+}
+
+.left .name {
+  font-weight: 600;
+}
