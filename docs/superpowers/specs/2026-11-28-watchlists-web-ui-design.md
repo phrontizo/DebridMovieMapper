@@ -43,6 +43,9 @@ Agreed so far for the later stages:
   A hand-added copy whose files carry no episode code, such as an anime numbered straight through or a special, gets those files mapped to episodes as a fetched copy does, so that dedup can judge it.
   Every hand-added copy is fully adopted, as the owner decided: its audio and subtitle tracks are read, its quality is recorded, and it is then upgraded like any other copy.
   The stage's design settles only how that first wave of checks and upgrades is paced.
+  The exception is a hand-added copy that still holds a file the service cannot place: dedup does not remove it and no upgrade replaces it, because the owner decided that what the service did not add and cannot identify stays in the account.
+  Stage 2 widens what can be placed by reading such a copy's files as it reads a fetched copy's, and changes nothing else for them.
+  The copy still leaves with its title once nobody lists the title, like any other.
   The Trakt tables, their stored types, setup's import step and the `Trakt` origin of an entry go, and so do the `InProgress` kind of provenance and the user name a `Watchlist` entry records, which nothing reads.
   A release the service fetched to replace a hand-added copy is shown as "added directly" on the title's page; the record of how a copy arrived is corrected with the rest.
 - A release picked above `MAX_RESOLUTION` stays while `ALLOW_RESOLUTION_DOWNGRADE` is off, which remains the default.
