@@ -32,4 +32,9 @@ pub struct AppState {
     /// Runs the reconcile job and the episode monitor early (`scheduler::periodic_or_nudged`).
     /// Each job subscribes; a nudge is `send_modify(|n| *n = n.wrapping_add(1))`.
     pub reconcile_nudge: tokio::sync::watch::Sender<u64>,
+    /// Unix time of the last accepted event, 0 for none: the last one from Jellyfin's Webhook
+    /// plugin that `jellyfin_sync::apply_event` applied. The Jellyfin job reads it to back its full
+    /// read off to hourly while events arrive (`jellyfin_sync::full_read_due`). Kept in memory, so
+    /// a restart starts with none.
+    pub jellyfin_events: Arc<std::sync::atomic::AtomicU64>,
 }

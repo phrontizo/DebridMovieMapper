@@ -1,7 +1,8 @@
 //! The web UI, served under `/ui` on the WebDAV listener.
 //!
 //! Every request passes the browser guards first: the `Host` allowlist (DNS rebinding) and, for a
-//! POST, the same-origin check (cross-site form posts). The static files are open. Until first-start
+//! POST, the same-origin check (cross-site form posts). The static files are open, and so is the
+//! Jellyfin webhook, which a secret in its path protects ([`UiService::webhook`]). Until first-start
 //! setup is finished, the setup pages are open too and every other route leads to them; afterwards
 //! the sign-in routes are open and every other route needs a session. Every response carries the
 //! headers `http::harden` adds, among them a content security policy that allows only the
@@ -14,14 +15,16 @@ pub(crate) mod pages;
 
 use crate::app_state::AppState;
 use crate::auth::SignInThrottle;
+use crate::jellyfin_sync::{apply_event, is_jellyfin_id, WEBHOOK_SECRET};
 use crate::users::UserRecord;
 use dav_server::body::Body;
-use http::{host_is_allowed, is_cross_origin, redirect};
+use http::{host_is_allowed, is_cross_origin, redirect, FormError};
 use hyper::header::{self, HeaderMap};
 use hyper::{Method, Request, Response, StatusCode};
 use maud::html;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// The cookie that carries the session token.
 pub const SESSION_COOKIE: &str = "dmm_session";
@@ -56,6 +59,9 @@ pub(crate) struct Ctx {
     pub user: UserRecord,
     /// The request's time, in seconds since the Unix epoch.
     pub now: u64,
+    /// The scheme and host the browser used for the request (`http::request_origin`), for an
+    /// address the page shows in full.
+    pub origin: Option<String>,
     /// The posters already fetched.
     pub(crate) posters: Arc<pages::library::PosterCache>,
     /// The checks of what is available for a title.
@@ -109,8 +115,9 @@ impl UiService {
                 .is_ok_and(|h| host_is_allowed(h, &self.app.config.watchlist.ui_allowed_hosts));
             if !allowed {
                 warn!(
-                    "Rejecting {method} {path} for Host {host:?}: not a local-network name \
-                     (add it to UI_ALLOWED_HOSTS to allow it)"
+                    "Rejecting {method} {} for Host {host:?}: not a local-network name \
+                     (add it to UI_ALLOWED_HOSTS to allow it)",
+                    logged_path(&path)
                 );
                 return pages::message(
                     StatusCode::MISDIRECTED_REQUEST,
@@ -126,8 +133,9 @@ impl UiService {
         if method == Method::POST && is_cross_origin(&req) {
             let headers = req.headers();
             warn!(
-                "Rejecting cross-origin POST to {path}: Origin {:?}, Host {:?}, Sec-Fetch-Site {:?} \
+                "Rejecting cross-origin POST to {}: Origin {:?}, Host {:?}, Sec-Fetch-Site {:?} \
                  (behind a reverse proxy, forward the browser's Host header unchanged)",
+                logged_path(&path),
                 headers.get(header::ORIGIN),
                 headers.get(header::HOST),
                 headers.get("sec-fetch-site"),
@@ -153,6 +161,10 @@ impl UiService {
 
         // Until first-start setup is finished, every page leads to it; afterwards it is gone.
         let setup_finished = self.app.store.setup_finished_at().await.is_some();
+        // The webhook needs no session, and does not lead to setup.
+        if let Some(given) = path.strip_prefix(WEBHOOK_PATH) {
+            return self.webhook(req, given, setup_finished, now).await;
+        }
         if pages::setup::is_setup_path(&path) {
             if setup_finished {
                 return redirect("/ui/library");
@@ -197,6 +209,7 @@ impl UiService {
                 app: self.app.clone(),
                 user,
                 now,
+                origin: http::request_origin(req.headers()),
                 posters: self.posters.clone(),
                 checks: self.checks.clone(),
             },
@@ -223,6 +236,116 @@ impl UiService {
         }
         None
     }
+
+    /// `POST /ui/api/jellyfin/webhook/{secret}`: an event from Jellyfin's Webhook plugin, `given`
+    /// being what the path holds after [`WEBHOOK_PATH`]. It needs no session; the secret protects
+    /// it, and nothing logged here holds the path or the secret.
+    ///
+    /// It answers 404 to any other method, before setup is finished, without a Jellyfin client,
+    /// with no secret stored, and to a secret that does not match. The body is JSON of at most
+    /// `MAX_FORM_BYTES` (413 past that) with the string fields `UserId` and `ItemId`, each a
+    /// Jellyfin id ([`is_jellyfin_id`]), and anything else answers 400 before Jellyfin is asked.
+    /// Otherwise it answers 204 whatever [`apply_event`] returns, and only an event it applied
+    /// sets `AppState::jellyfin_events`: an unknown user or item, or a failure (logged at warn),
+    /// leaves it as it was.
+    async fn webhook<B>(
+        &self,
+        req: Request<B>,
+        given: &str,
+        setup_finished: bool,
+        now: u64,
+    ) -> Response<Body>
+    where
+        B: hyper::body::Body,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        if req.method() != Method::POST || !setup_finished || self.app.jellyfin_client.is_none() {
+            return pages::not_found(None);
+        }
+        let stored = self
+            .app
+            .store
+            .ui_setting(WEBHOOK_SECRET)
+            .await
+            .unwrap_or_default();
+        if stored.is_empty() || !secrets_match(given, &stored) {
+            debug!("Refused a Jellyfin webhook request whose secret does not match");
+            return pages::not_found(None);
+        }
+        let body = match http::read_body(req.into_body(), http::MAX_FORM_BYTES).await {
+            Ok(body) => body,
+            Err(FormError::TooLarge) => {
+                return pages::message(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    None,
+                    "Event too large",
+                    html! { "The event sent was larger than the service accepts." },
+                )
+            }
+            Err(FormError::Malformed) => return unreadable_event(),
+        };
+        let event = match serde_json::from_slice::<WebhookEvent>(&body) {
+            Ok(event) if is_jellyfin_id(&event.user_id) && is_jellyfin_id(&event.item_id) => event,
+            _ => return unreadable_event(),
+        };
+        match apply_event(&self.app, &event.user_id, &event.item_id, now).await {
+            Ok(true) => self.app.jellyfin_events.store(now, Ordering::SeqCst),
+            Ok(false) => debug!("A Jellyfin webhook event named a user or item that is not known"),
+            Err(e) => warn!("A Jellyfin webhook event could not be applied: {e}"),
+        }
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NO_CONTENT;
+        resp
+    }
+}
+
+/// Where Jellyfin's Webhook plugin sends its events: this path, then the secret.
+pub(crate) const WEBHOOK_PATH: &str = "/ui/api/jellyfin/webhook/";
+
+/// `path` as a log line may show it. A path under the webhook's carries its secret, so it is shown
+/// without it; any other path is shown as it is.
+fn logged_path(path: &str) -> &str {
+    if path.starts_with(WEBHOOK_PATH.trim_end_matches('/')) {
+        "/ui/api/jellyfin/webhook/(secret not logged)"
+    } else {
+        path
+    }
+}
+
+/// The fields of a Webhook plugin event that the service reads. It ignores the others.
+#[derive(serde::Deserialize)]
+struct WebhookEvent {
+    #[serde(rename = "UserId")]
+    user_id: String,
+    #[serde(rename = "ItemId")]
+    item_id: String,
+}
+
+/// The answer to a webhook body that is not JSON with a `UserId` and an `ItemId` that are
+/// Jellyfin ids. What it held is not logged.
+fn unreadable_event() -> Response<Body> {
+    debug!("Refused a Jellyfin webhook event without a UserId and an ItemId that are Jellyfin ids");
+    pages::message(
+        StatusCode::BAD_REQUEST,
+        None,
+        "Event not readable",
+        html! { "The event sent has no UserId and ItemId that are Jellyfin ids." },
+    )
+}
+
+/// Whether `given` is `stored`, compared in constant time. Every byte position up to the longer
+/// of the two is compared, and the difference in length is folded into the result instead of
+/// being checked first, so how long the comparison takes says nothing about how much of `given`
+/// was right.
+fn secrets_match(given: &str, stored: &str) -> bool {
+    let (given, stored) = (given.as_bytes(), stored.as_bytes());
+    let mut diff = given.len() ^ stored.len();
+    for i in 0..given.len().max(stored.len()) {
+        let a = given.get(i).copied().unwrap_or(0);
+        let b = stored.get(i).copied().unwrap_or(0);
+        diff |= usize::from(a ^ b);
+    }
+    std::hint::black_box(diff) == 0
 }
 
 /// Requests, responses and a UI before setup, for the UI's tests.
@@ -1342,5 +1465,371 @@ mod tests {
             StatusCode::UNAUTHORIZED,
             "the test draft's hash is no real password"
         );
+    }
+
+    // ── the Jellyfin webhook ──────────────────────────────────────────────────
+
+    use crate::test_loopback::{serve_fn, Loopback, Reply};
+
+    /// The secret the fixture stores.
+    const SECRET: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    /// Sam's Jellyfin account, and the item of movie 1 on it.
+    const JF_SAM: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+    const ITEM: &str = "17171717171717171717171717171717";
+
+    struct Hook {
+        ui: UiService,
+        store: Store,
+        app: crate::app_state::AppState,
+        jellyfin: Loopback,
+    }
+
+    /// A UI after setup with the webhook secret `SECRET` stored, over a library holding movie 1,
+    /// with one user, Sam, linked to the Jellyfin account `JF_SAM` and tracked since 100. On the
+    /// fake Jellyfin, Sam is ten minutes into movie 1 (item `ITEM`), last played at 500. With
+    /// `fail`, every Jellyfin request answers 404.
+    async fn hook(fail: bool) -> Hook {
+        let jellyfin = serve_fn(move |req| {
+            // Jellyfin reads an id with or without the dashes of a GUID.
+            let target = req.split(' ').nth(1).unwrap_or_default().replace('-', "");
+            if fail {
+                return Reply::json(404, "{}");
+            }
+            let items = if target.contains(&format!("userId={JF_SAM}"))
+                && target.contains(&format!("ids={ITEM}"))
+            {
+                serde_json::json!([{
+                    "Id": ITEM, "Type": "Movie", "ProviderIds": {"Tmdb": "1"},
+                    "UserData": {"Played": false, "PlaybackPositionTicks": 6_000_000_000u64,
+                                 "LastPlayedDate": "1970-01-01T00:08:20Z"}
+                }])
+            } else {
+                serde_json::json!([])
+            };
+            let total = items.as_array().map_or(0, Vec::len);
+            Reply::json(
+                200,
+                serde_json::json!({"Items": items, "TotalRecordCount": total}).to_string(),
+            )
+        })
+        .await;
+        let f = before_setup(Some(&jellyfin.base)).await;
+        crate::tasks::test_support::finish_setup(&f.store).await;
+        f.store
+            .set_ui_setting(WEBHOOK_SECRET, SECRET.into())
+            .await
+            .unwrap();
+        own(&f.store, MediaType::Movie, 1).await;
+        f.store
+            .put_user(UserRecord {
+                id: "0123456789abcdef".into(),
+                name: "Sam".into(),
+                role: Role::Admin,
+                password_hash: None,
+                jellyfin_user_id: Some(JF_SAM.into()),
+                jellyfin_username: Some("sam".into()),
+                created_at: 1,
+                tracking_since: Some(100),
+            })
+            .await
+            .unwrap();
+        Hook {
+            ui: f.ui,
+            store: f.store,
+            app: f.app,
+            jellyfin,
+        }
+    }
+
+    /// A POST as the Webhook plugin sends it: to the service's name on the Docker network, with
+    /// no Origin, no Referer and no cookie.
+    fn hook_post(secret: &str, body: &str) -> Req {
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/ui/api/jellyfin/webhook/{secret}"))
+            .header("host", "debridmoviemapper:8080")
+            .header("content-type", "application/json")
+            .body(http_body_util::Full::new(bytes::Bytes::copy_from_slice(
+                body.as_bytes(),
+            )))
+            .unwrap()
+    }
+
+    /// An event as the plugin's generic destination sends it, with the fields this service
+    /// ignores.
+    fn event(user_id: &str, item_id: &str) -> String {
+        serde_json::json!({
+            "NotificationType": "PlaybackStop", "ServerName": "jellyfin",
+            "UserId": user_id, "ItemId": item_id, "Name": "Movie 1", "ItemType": "Movie"
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn the_webhook_accepts_an_event_without_a_session_and_answers_204() {
+        use crate::watchlist::EntryOrigin;
+        let h = hook(false).await;
+        let before = crate::now_unix_secs();
+        let resp = h.ui.handle(hook_post(SECRET, &event(JF_SAM, ITEM))).await;
+        let after = crate::now_unix_secs();
+
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert!(resp.headers().get("set-cookie").is_none());
+        assert_eq!(body_text(resp).await, "");
+        let at = h.app.jellyfin_events.load(Ordering::SeqCst);
+        assert!((before..=after).contains(&at), "{at}");
+        let w = h
+            .store
+            .get_watch("0123456789abcdef".into(), MediaType::Movie, 1)
+            .await
+            .unwrap();
+        assert_eq!(w.items[0].position_secs, 600);
+        // The list rules ran: Sam started a library movie after tracking began.
+        let entries: Vec<_> = h
+            .store
+            .all_list_entries()
+            .await
+            .into_iter()
+            .map(|e| (e.tmdb_id, e.origin))
+            .collect();
+        assert_eq!(entries, vec![(1, EntryOrigin::StartedWatching)]);
+    }
+
+    #[tokio::test]
+    async fn the_webhook_refuses_a_wrong_secret_with_404_and_reads_nothing_from_jellyfin() {
+        let h = hook(false).await;
+        let mut flipped = SECRET.to_string();
+        flipped.replace_range(63.., "1");
+        let longer = format!("{SECRET}0");
+        let with_slash = format!("{SECRET}/");
+        let upper = SECRET.to_uppercase();
+        for secret in [
+            flipped.as_str(),
+            &SECRET[..63],
+            &SECRET[..1],
+            "",
+            &longer,
+            &with_slash,
+            &upper,
+        ] {
+            let resp = h.ui.handle(hook_post(secret, &event(JF_SAM, ITEM))).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{secret}");
+        }
+        // The right secret on any other method is not found either.
+        for method in [Method::GET, Method::PUT, Method::DELETE] {
+            let mut req = hook_post(SECRET, &event(JF_SAM, ITEM));
+            *req.method_mut() = method.clone();
+            let resp = h.ui.handle(req).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method}");
+            assert!(resp.headers().get("location").is_none(), "{method}");
+        }
+        assert!(h.jellyfin.heads().is_empty(), "{:#?}", h.jellyfin.heads());
+        assert_eq!(h.app.jellyfin_events.load(Ordering::SeqCst), 0);
+        assert!(h.store.all_watch().await.is_empty());
+    }
+
+    // Task 22 notes, ruling 3
+    #[tokio::test]
+    async fn with_no_stored_secret_any_secret_answers_404() {
+        let jellyfin = fake_jellyfin(false).await;
+        let f = before_setup(Some(&jellyfin.base)).await;
+        crate::tasks::test_support::finish_setup(&f.store).await;
+        for secret in [SECRET, "", "x"] {
+            let resp = f.ui.handle(hook_post(secret, &event(JF_SAM, ITEM))).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{secret:?}");
+        }
+        // An empty secret stored is no secret.
+        f.store
+            .set_ui_setting(WEBHOOK_SECRET, String::new())
+            .await
+            .unwrap();
+        let resp = f.ui.handle(hook_post("", &event(JF_SAM, ITEM))).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Before setup is finished, the route answers 404 too, and does not lead to setup.
+        let f = before_setup(Some(&jellyfin.base)).await;
+        f.store
+            .set_ui_setting(WEBHOOK_SECRET, SECRET.into())
+            .await
+            .unwrap();
+        let resp = f.ui.handle(hook_post(SECRET, &event(JF_SAM, ITEM))).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(resp.headers().get("location").is_none());
+        // Nor is it there without a Jellyfin client.
+        let f = before_setup(None).await;
+        crate::tasks::test_support::finish_setup(&f.store).await;
+        f.store
+            .set_ui_setting(WEBHOOK_SECRET, SECRET.into())
+            .await
+            .unwrap();
+        let resp = f.ui.handle(hook_post(SECRET, &event(JF_SAM, ITEM))).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(jellyfin.heads().is_empty(), "{:#?}", jellyfin.heads());
+    }
+
+    #[tokio::test]
+    async fn a_webhook_body_missing_a_field_answers_400_and_an_oversized_one_413() {
+        let h = hook(false).await;
+        let user_only = serde_json::json!({ "UserId": JF_SAM }).to_string();
+        let item_only = serde_json::json!({ "ItemId": ITEM }).to_string();
+        let numbers = serde_json::json!({ "UserId": 5, "ItemId": ITEM }).to_string();
+        let form = format!("UserId={JF_SAM}&ItemId={ITEM}");
+        for body in [
+            "",
+            "{}",
+            "null",
+            user_only.as_str(),
+            &item_only,
+            &numbers,
+            &form,
+            "{\"UserId\":",
+        ] {
+            let resp = h.ui.handle(hook_post(SECRET, body)).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{body}");
+        }
+        let padded = serde_json::json!({
+            "UserId": JF_SAM, "ItemId": ITEM, "Overview": "a".repeat(MAX_FORM_BYTES)
+        })
+        .to_string();
+        let resp = h.ui.handle(hook_post(SECRET, &padded)).await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(h.jellyfin.heads().is_empty(), "{:#?}", h.jellyfin.heads());
+        assert_eq!(h.app.jellyfin_events.load(Ordering::SeqCst), 0);
+    }
+
+    // Task 22 notes, ruling 2
+    #[tokio::test]
+    async fn an_id_that_is_not_a_jellyfin_id_answers_400_and_makes_no_jellyfin_request() {
+        let h = hook(false).await;
+        let two = format!("{ITEM},{ITEM}");
+        let longer = format!("{ITEM}0");
+        for (user_id, item_id) in [
+            ("jf-sam", ITEM),
+            (JF_SAM, "../../Users"),
+            (JF_SAM, two.as_str()),
+            (JF_SAM, &longer),
+            (JF_SAM, &ITEM[1..]),
+            (JF_SAM, ""),
+            ("", ITEM),
+            (JF_SAM, "1717171717171717171717171717171g"),
+        ] {
+            let resp =
+                h.ui.handle(hook_post(SECRET, &event(user_id, item_id)))
+                    .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "{user_id} {item_id}"
+            );
+        }
+        assert!(h.jellyfin.heads().is_empty(), "{:#?}", h.jellyfin.heads());
+        assert!(h.store.all_watch().await.is_empty());
+        // The ids as GUIDs, with dashes, are Jellyfin ids.
+        let guid = |id: &str| {
+            format!(
+                "{}-{}-{}-{}-{}",
+                &id[..8],
+                &id[8..12],
+                &id[12..16],
+                &id[16..20],
+                &id[20..]
+            )
+        };
+        let resp =
+            h.ui.handle(hook_post(SECRET, &event(&guid(JF_SAM), &guid(ITEM))))
+                .await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(h.store.all_watch().await.len(), 1);
+    }
+
+    // Task 22 notes, ruling 4
+    #[tokio::test]
+    async fn a_failed_event_answers_204_and_leaves_the_event_time_alone() {
+        let h = hook(true).await;
+        h.app.jellyfin_events.store(1234, Ordering::SeqCst);
+        let resp = h.ui.handle(hook_post(SECRET, &event(JF_SAM, ITEM))).await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert!(!h.jellyfin.heads().is_empty(), "Jellyfin was asked");
+        assert_eq!(h.app.jellyfin_events.load(Ordering::SeqCst), 1234);
+        assert!(h.store.all_watch().await.is_empty());
+
+        // An event for an account no user is linked to answers 204 and does not count either.
+        let h = hook(false).await;
+        let other = "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b";
+        let resp = h.ui.handle(hook_post(SECRET, &event(other, ITEM))).await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(h.app.jellyfin_events.load(Ordering::SeqCst), 0);
+    }
+
+    // Task 22 notes, ruling 1
+    #[tokio::test]
+    async fn the_secret_is_never_logged() {
+        let h = hook(false).await;
+        let failing = hook(true).await;
+        let wrong = SECRET.replace('0', "9");
+        let padded = serde_json::json!({
+            "UserId": JF_SAM, "ItemId": ITEM, "Overview": "a".repeat(MAX_FORM_BYTES)
+        })
+        .to_string();
+        let (statuses, logs) = crate::test_log::capture_async(tracing::Level::TRACE, async {
+            let mut statuses = Vec::new();
+            let requests = [
+                hook_post(&wrong, &event(JF_SAM, ITEM)),
+                hook_post(SECRET, &event(JF_SAM, ITEM)),
+                with_header(
+                    hook_post(SECRET, &event(JF_SAM, ITEM)),
+                    "host",
+                    "rebind.attacker.example",
+                ),
+                with_header(
+                    hook_post(&wrong, &event(JF_SAM, ITEM)),
+                    "host",
+                    "rebind.attacker.example",
+                ),
+                with_header(
+                    hook_post(SECRET, &event(JF_SAM, ITEM)),
+                    "origin",
+                    "https://evil.example",
+                ),
+                hook_post(SECRET, "{}"),
+                hook_post(SECRET, &event("jf-sam", ITEM)),
+                hook_post(SECRET, &padded),
+            ];
+            for req in requests {
+                statuses.push(h.ui.handle(req).await.status().as_u16());
+            }
+            let resp = failing
+                .ui
+                .handle(hook_post(SECRET, &event(JF_SAM, ITEM)))
+                .await;
+            statuses.push(resp.status().as_u16());
+            statuses
+        })
+        .await;
+        assert_eq!(statuses, vec![404, 204, 421, 421, 403, 400, 400, 413, 204]);
+        // The guards and the failed event did log, so the capture saw them.
+        assert_eq!(logs.matches("Rejecting").count(), 3, "{logs}");
+        assert!(
+            logs.contains("A Jellyfin webhook event could not be applied"),
+            "{logs}"
+        );
+        for secret in [SECRET, wrong.as_str()] {
+            assert!(!logs.contains(secret), "{logs}");
+        }
+        assert!(!logs.contains("/ui/api/jellyfin/webhook/0"), "{logs}");
+        assert!(!logs.contains("/ui/api/jellyfin/webhook/9"), "{logs}");
+    }
+
+    #[test]
+    fn secrets_match_only_when_every_byte_and_the_length_match() {
+        assert!(secrets_match(SECRET, SECRET));
+        assert!(!secrets_match(&SECRET[..63], SECRET));
+        assert!(!secrets_match(SECRET, &SECRET[..63]));
+        assert!(!secrets_match(&format!("{SECRET}0"), SECRET));
+        assert!(!secrets_match("", SECRET));
+        assert!(!secrets_match(&SECRET.to_uppercase(), SECRET));
+        let mut flipped = SECRET.to_string();
+        flipped.replace_range(..1, "1");
+        assert!(!secrets_match(&flipped, SECRET));
     }
 }

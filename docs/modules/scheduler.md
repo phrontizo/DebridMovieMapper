@@ -11,7 +11,11 @@ A tick of any of these schedules is cancelled when shutdown fires mid-tick, and 
 The upgrade job's first pass waits `upgrade_first_run_delay` (what is left of the read-activity start-up grace — `ReadActivity::startup_grace_remaining`).
 `run` also creates the episode monitor's `tasks::AssumedCoverage` once and passes it to every `monitor_episodes` tick.
 `run_scan_loop` takes the `AppState` directly.
-When a Jellyfin client is configured, `run` also spawns the Jellyfin watch sync, which calls `jellyfin_sync::sync_and_maintain_lists` (the sync, then the list rules) every `JELLYFIN_SYNC_INTERVAL_SECS`.
-It logs the outcome at debug, or at warn when a user failed.
+When a Jellyfin client is configured, `run` also spawns the Jellyfin watch sync, which wakes every `JELLYFIN_SYNC_INTERVAL_SECS` and runs `jellyfin_job`.
+`jellyfin_job` first asks `jellyfin_sync::full_read_due`, with the time of the job's last full read and `AppState::jellyfin_events`, so the full read drops to once an hour while events from Jellyfin's Webhook plugin arrive.
+A full read is `jellyfin_sync::sync_and_maintain_lists` (the sync, then the list rules).
+The job keeps the time of its last full read in memory, so the first wake after a restart always reads.
+It records that time only when no user's read failed, so a failed read is tried again on the next wake and not an hour later.
+It logs the outcome at debug, or at warn when a user failed, and a wake that skips the read at debug.
 Every job is spawned whether or not first-start setup is finished.
 Until it is, the list rules, the reconcile, the episode monitor and the upgrade pass return at once, and the scan loop holds back what it would fetch or remove (see `tasks.md`).

@@ -1,6 +1,6 @@
 //! The admin's users page: the users and their watchlists, adding and removing users, their
-//! passwords, roles and Jellyfin links, and the user who receives titles added to the library
-//! directly.
+//! passwords, roles and Jellyfin links, the user who receives titles added to the library
+//! directly, and, with Jellyfin, the URL of the Jellyfin webhook.
 //!
 //! Every route needs a session whose user is an admin, checked from the user record read for the
 //! request, and answers 403 to anyone else. Every change to a user goes through `users::`. A path's
@@ -13,11 +13,11 @@ use super::{
     user_error_message, JellyfinUsers, JELLYFIN_UNREADABLE,
 };
 use crate::auth::MIN_PASSWORD_CHARS;
-use crate::jellyfin_sync::sync_user;
+use crate::jellyfin_sync::{sync_user, WEBHOOK_SECRET};
 use crate::ui::html::{layout, Nav};
 use crate::ui::http::{cookie, page, read_form, redirect, Form, FormError, MAX_FORM_BYTES};
 use crate::ui::pages::signin::clear_session_cookie;
-use crate::ui::{Ctx, SESSION_COOKIE};
+use crate::ui::{Ctx, SESSION_COOKIE, WEBHOOK_PATH};
 use crate::users::{self, NewUser, Role, UserError, UserRecord};
 use crate::watchlist::{designated_among, DIRECT_ADD_USER};
 use dav_server::body::Body;
@@ -405,6 +405,17 @@ async fn list_page(
     };
     let jellyfin = jellyfin_users(ctx.app.jellyfin_client.as_deref()).await;
     let configured = !matches!(jellyfin, JellyfinUsers::NotConfigured);
+    // The webhook section, shown only with Jellyfin, holding the stored secret if there is one.
+    let webhook = if configured {
+        Some(
+            store
+                .ui_setting(WEBHOOK_SECRET)
+                .await
+                .filter(|s| !s.is_empty()),
+        )
+    } else {
+        None
+    };
     let setting = store.ui_setting(DIRECT_ADD_USER).await;
     let designated = designated_among(&users, setting.as_deref());
     let (problem, typed) = problem.map_or((None, ""), |(text, name)| (Some(text), name));
@@ -485,10 +496,40 @@ async fn list_page(
                         }
                         button type="submit" { "Save" }
                     }
+                    @if let Some(secret) = &webhook {
+                        (webhook_section(ctx.origin.as_deref(), secret.as_deref()))
+                    }
                 }
             },
         ),
     )
+}
+
+/// The Jellyfin webhook: the full URL Jellyfin's Webhook plugin sends its events to, built from
+/// the scheme and host of this request (`origin`) and the stored `secret`, with the notification
+/// types to tick. The page is the admin's and is never stored by the browser
+/// (`Cache-Control: no-store`). With no secret it says the webhook is not available.
+fn webhook_section(origin: Option<&str>, secret: Option<&str>) -> Markup {
+    html! {
+        h2 { "Jellyfin webhook" }
+        @match secret {
+            Some(secret) => {
+                p {
+                    "Jellyfin's Webhook plugin can tell the service at once when someone plays or "
+                    "marks a title, instead of waiting for the next read of Jellyfin. In the "
+                    "plugin, add a Generic destination with this URL, and tick the notification "
+                    "types User Data Saved and Playback Stop."
+                }
+                p { code.webhook { (origin.unwrap_or_default()) (WEBHOOK_PATH) (secret) } }
+                p.hint {
+                    "This address must be one Jellyfin can reach the service by, with a host name "
+                    "the service accepts: an IP address, a single-label name, or a name listed in "
+                    "UI_ALLOWED_HOSTS."
+                }
+            }
+            None => p { "The webhook is not available." }
+        }
+    }
 }
 
 /// One user's row: their name, role, password and link, each with the form that changes it, the
@@ -1414,6 +1455,95 @@ mod tests {
         let (status, body) = f.get("/ui/users/ffffffffffffffff/remove").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(body.contains("That user no longer exists."), "{body}");
+    }
+
+    // ── the Jellyfin webhook ──────────────────────────────────────────────────
+
+    const SECRET: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+
+    /// [`fixture`] with Jellyfin, and the webhook secret `SECRET` stored when `secret` is set.
+    async fn webhook_fixture(secret: bool) -> (Fixture, crate::test_loopback::Loopback) {
+        let jellyfin = fake_jellyfin(false).await;
+        let f = fixture(Some(&jellyfin.base)).await;
+        if secret {
+            f.store
+                .set_ui_setting(crate::jellyfin_sync::WEBHOOK_SECRET, SECRET.into())
+                .await
+                .unwrap();
+        }
+        (f, jellyfin)
+    }
+
+    // Task 22 notes, ruling 8
+    #[tokio::test]
+    async fn the_users_page_shows_the_admin_the_webhook_url_and_the_notifications_to_tick() {
+        let (f, _jellyfin) = webhook_fixture(true).await;
+        let req = with_header(get("/ui/users"), "host", "mediabox:8080");
+        let resp = f.ui.handle(signed(req, &f.token)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+        let body = body_text(resp).await;
+        assert!(
+            body.contains(&format!(
+                "http://mediabox:8080/ui/api/jellyfin/webhook/{SECRET}"
+            )),
+            "{body}"
+        );
+        for text in [
+            "Generic destination",
+            "User Data Saved",
+            "Playback Stop",
+            "Jellyfin can reach the service by",
+            "an IP address, a single-label name, or a name listed in UI_ALLOWED_HOSTS",
+        ] {
+            assert!(body.contains(text), "{text}: {body}");
+        }
+        // Behind a TLS proxy, the URL is the https one the browser used.
+        let req = with_header(get("/ui/users"), "host", "media.lan");
+        let req = with_header(req, "x-forwarded-proto", "https");
+        let body = body_text(f.ui.handle(signed(req, &f.token)).await).await;
+        assert!(
+            body.contains(&format!(
+                "https://media.lan/ui/api/jellyfin/webhook/{SECRET}"
+            )),
+            "{body}"
+        );
+    }
+
+    // Task 22 notes, ruling 8
+    #[tokio::test]
+    async fn without_a_secret_the_users_page_says_the_webhook_is_not_available() {
+        let (f, _jellyfin) = webhook_fixture(false).await;
+        let (status, body) = f.get("/ui/users").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("The webhook is not available."), "{body}");
+        assert!(!body.contains("/ui/api/jellyfin/webhook/"), "{body}");
+        // Without Jellyfin there is no webhook to set up, and the page does not mention one.
+        let f = fixture(None).await;
+        f.store
+            .set_ui_setting(crate::jellyfin_sync::WEBHOOK_SECRET, SECRET.into())
+            .await
+            .unwrap();
+        let (_, body) = f.get("/ui/users").await;
+        assert!(!body.contains("webhook"), "{body}");
+        assert!(!body.contains(SECRET), "{body}");
+    }
+
+    // Task 22 notes, "Tests the brief does not list"
+    #[tokio::test]
+    async fn a_user_who_is_not_an_admin_does_not_see_the_webhook_url() {
+        let (f, _jellyfin) = webhook_fixture(true).await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        let jo_token = session(&f.store, &jo).await;
+        for path in ["/ui/users", "/ui/library", "/ui/watchlist", "/ui/search"] {
+            let resp = f.ui.handle(signed(get(path), &jo_token)).await;
+            let status = resp.status();
+            let body = body_text(resp).await;
+            assert!(!body.contains(SECRET), "{path} ({status}): {body}");
+            assert!(!body.contains("/ui/api/jellyfin/webhook"), "{path}: {body}");
+        }
+        let resp = f.ui.handle(signed(get("/ui/users"), &jo_token)).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

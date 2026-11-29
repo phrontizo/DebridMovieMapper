@@ -2,10 +2,13 @@
 //!
 //! Each item Jellyfin reports is mapped to a title, by the library path the VFS writes or else by
 //! Jellyfin's own TMDB id, and written for that user with [`Store::merge_watch`].
-//! A title Jellyfin stops reporting keeps its stored state.
+//! A title Jellyfin stops reporting keeps its stored state. Besides the periodic full read
+//! ([`sync_all`]), an event from Jellyfin's Webhook plugin re-reads one user's item at once
+//! ([`apply_event`]).
 
+use crate::app_state::AppState;
 use crate::error::AppError;
-use crate::jellyfin_client::{JellyfinClient, JellyfinItem, JellyfinKind};
+use crate::jellyfin_client::{same_id, JellyfinClient, JellyfinItem, JellyfinKind};
 use crate::store::Store;
 use crate::users::UserRecord;
 use crate::vfs::{parse_se_all, MediaType};
@@ -185,8 +188,46 @@ fn undated_stamp(user: &UserRecord, first_reading: bool, now: u64) -> u64 {
     }
 }
 
+/// Store `items`, read from Jellyfin for the account `jellyfin_user_id`, as user `user_id`'s
+/// watch state, returning how many items were updated. `None` when the reading was discarded,
+/// because the user is gone or is no longer linked to that account.
+///
+/// It holds the user-changes lock ([`crate::users::user_changes_guard`]) while it reads the user
+/// again, works out the updates against the stored state and writes them, so a link moved in the
+/// meantime never has the old account's state written over the new one. The caller reads Jellyfin
+/// before and holds no lock, so the lock is never held across a Jellyfin request.
+async fn store_reading(
+    store: &Store,
+    mount: &str,
+    user_id: &str,
+    jellyfin_user_id: &str,
+    items: &[JellyfinItem],
+    now: u64,
+) -> Result<Option<usize>, AppError> {
+    let _guard = crate::users::user_changes_guard().await;
+    let Some(user) = store.get_user(user_id.to_string()).await else {
+        return Ok(None);
+    };
+    if user.jellyfin_user_id.as_deref() != Some(jellyfin_user_id) {
+        return Ok(None);
+    }
+    let first_reading = !store.has_watch_state(user.id.clone()).await?;
+    let previous = stored_state_of(store, &user.id, items, mount).await;
+    let stamp = undated_stamp(&user, first_reading, now);
+    let updates = updates_for(items, mount, &previous, stamp);
+    let count = updates.len();
+    if count > 0 {
+        store.merge_watch(user.id.clone(), updates).await?;
+    }
+    Ok(Some(count))
+}
+
 /// Write one user's Jellyfin watch state to the store, returning how many items were updated.
-/// A failed read, of Jellyfin or of the store, returns its error and writes nothing.
+/// A failed read, of Jellyfin or of the store, returns its error and writes nothing. Jellyfin is
+/// read first, holding no lock; the reading is then written by [`store_reading`], which discards
+/// it when the user is gone or no longer linked to the account read, and returns 0.
+///
+/// The caller must not hold the user-changes lock, which `store_reading` takes.
 pub async fn sync_user(
     store: &Store,
     jellyfin: &JellyfinClient,
@@ -197,16 +238,83 @@ pub async fn sync_user(
         return Ok(0);
     };
     let items = jellyfin.user_items(jellyfin_user_id).await?;
-    let first_reading = !store.has_watch_state(user.id.clone()).await?;
     let mount = jellyfin.mount_path();
-    let previous = stored_state_of(store, &user.id, &items, mount).await;
-    let stamp = undated_stamp(user, first_reading, now);
-    let updates = updates_for(&items, mount, &previous, stamp);
-    let count = updates.len();
-    if count > 0 {
-        store.merge_watch(user.id.clone(), updates).await?;
+    let written = store_reading(store, mount, &user.id, jellyfin_user_id, &items, now).await?;
+    Ok(written.unwrap_or(0))
+}
+
+/// Whether `id` has the form of a Jellyfin id: 32 hex digits, or the same with the four dashes of
+/// a GUID (8-4-4-4-12). An event's ids go into a Jellyfin request, so nothing else is let through.
+pub(crate) fn is_jellyfin_id(id: &str) -> bool {
+    let hex =
+        |part: &str, len: usize| part.len() == len && part.bytes().all(|b| b.is_ascii_hexdigit());
+    match id.split('-').collect::<Vec<_>>().as_slice() {
+        [whole] => hex(whole, 32),
+        [a, b, c, d, e] => hex(a, 8) && hex(b, 4) && hex(c, 4) && hex(d, 4) && hex(e, 12),
+        _ => false,
     }
-    Ok(count)
+}
+
+/// Applies one event: re-reads that user's item and stores its state. Ok(false) when the user or item is unknown.
+///
+/// `jellyfin_user_id` and `item_id` are the event's `UserId` and `ItemId`. An id that is not a
+/// Jellyfin id ([`is_jellyfin_id`]) is unknown and Jellyfin is not asked. The user is the one linked
+/// to that Jellyfin account, the ids compared without dashes or case, and the lookup names the
+/// account by the id the user record holds. Jellyfin is read holding no lock, and the reading is
+/// stored as [`sync_user`] stores one ([`store_reading`]), so an undated item is timed by the same
+/// rule, and a reading for an account the user is no longer linked to is discarded and gives
+/// Ok(false). After a stored reading the list rules run ([`crate::watchlist::maintain_lists`]); a
+/// failed list write is logged at warn, and the event still counts as applied. A failed read of
+/// Jellyfin or of the store returns its error and writes nothing.
+///
+/// The caller must not hold the user-changes lock, which `store_reading` takes.
+pub async fn apply_event(
+    app: &AppState,
+    jellyfin_user_id: &str,
+    item_id: &str,
+    now: u64,
+) -> Result<bool, AppError> {
+    let Some(jellyfin) = app.jellyfin_client.as_deref() else {
+        return Ok(false);
+    };
+    if !is_jellyfin_id(jellyfin_user_id) || !is_jellyfin_id(item_id) {
+        return Ok(false);
+    }
+    let store = &app.store;
+    let linked = store.all_users().await.into_iter().find_map(|u| {
+        let account = u.jellyfin_user_id?;
+        same_id(&account, jellyfin_user_id).then_some((u.id, account))
+    });
+    let Some((user_id, account)) = linked else {
+        return Ok(false);
+    };
+    let Some(item) = jellyfin.user_item(&account, item_id).await? else {
+        return Ok(false);
+    };
+    let items = std::slice::from_ref(&item);
+    let mount = jellyfin.mount_path();
+    let Some(count) = store_reading(store, mount, &user_id, &account, items, now).await? else {
+        return Ok(false);
+    };
+    debug!("Jellyfin event applied for user {user_id}: {count} items");
+    if let Err(e) = crate::watchlist::maintain_lists(store, now).await {
+        warn!("Watchlist maintenance after a Jellyfin event failed: {e}");
+    }
+    Ok(true)
+}
+
+/// While the Webhook plugin's events arrive, the periodic full read runs at most this often.
+const EVENT_BACKOFF_SECS: u64 = 3600;
+
+/// Whether the periodic full read should run now. It always runs when there has been none, and
+/// every time the job wakes while no event has been applied in the last hour. While events arrive,
+/// it runs once the last full read is an hour old.
+pub fn full_read_due(last_full_read: Option<u64>, last_event: Option<u64>, now: u64) -> bool {
+    let Some(last_full_read) = last_full_read else {
+        return true;
+    };
+    let events_arriving = last_event.is_some_and(|at| now.saturating_sub(at) < EVENT_BACKOFF_SECS);
+    !events_arriving || now.saturating_sub(last_full_read) >= EVENT_BACKOFF_SECS
 }
 
 /// How many linked users a pass synced and how many it could not read.
@@ -312,6 +420,14 @@ mod tests {
         }
     }
 
+    /// [`user`] `id` linked to `jellyfin`, put in `store`: `sync_user` writes only for a user the
+    /// store holds.
+    async fn stored_user(store: &Store, id: &str, jellyfin: &str) -> UserRecord {
+        let u = user(id, Some(jellyfin));
+        store.put_user(u.clone()).await.unwrap();
+        u
+    }
+
     fn played_movie(tmdb_id: u64) -> WatchUpdate {
         WatchUpdate {
             media_type: MediaType::Movie,
@@ -361,6 +477,15 @@ mod tests {
             "ProviderIds": {"Tmdb": tmdb.to_string()},
             "UserData": {"PlaybackPositionTicks": ticks, "Played": played}
         })
+    }
+
+    #[test]
+    fn the_full_read_backs_off_to_hourly_while_events_arrive() {
+        assert!(full_read_due(None, None, 10_000));
+        assert!(full_read_due(Some(9_700), None, 10_000)); // no events: read every time the job wakes
+        assert!(!full_read_due(Some(9_700), Some(9_900), 10_000)); // an event 100 s ago, a full read 300 s ago
+        assert!(full_read_due(Some(6_400), Some(9_900), 10_000)); // the full read is an hour old
+        assert!(full_read_due(Some(9_700), Some(6_399), 10_000)); // the last event is over an hour old
     }
 
     #[test]
@@ -604,8 +729,9 @@ mod tests {
             },
         };
         store.merge_watch("u1".into(), vec![show]).await.unwrap();
+        let jo = stored_user(&store, "u1", "jf1").await;
         let server = jellyfin_with(vec![movie_json(45745, false, 0)], false).await;
-        sync_user(&store, &client(&server), &user("u1", Some("jf1")), 2000)
+        sync_user(&store, &client(&server), &jo, 2000)
             .await
             .unwrap();
         assert_eq!(
@@ -625,8 +751,9 @@ mod tests {
             .merge_watch("u1".into(), vec![played_movie(45745)])
             .await
             .unwrap();
+        let jo = stored_user(&store, "u1", "jf1").await;
         let server = jellyfin_with(vec![movie_json(45745, false, 0)], false).await;
-        sync_user(&store, &client(&server), &user("u1", Some("jf1")), 2000)
+        sync_user(&store, &client(&server), &jo, 2000)
             .await
             .unwrap();
         assert!(store
@@ -638,8 +765,9 @@ mod tests {
     #[tokio::test]
     async fn a_played_movie_is_written_for_the_user_and_counted() {
         let store = Store::in_memory();
+        let jo = stored_user(&store, "u1", "jf1").await;
         let server = jellyfin_with(vec![movie_json(45745, true, 0)], false).await;
-        let n = sync_user(&store, &client(&server), &user("u1", Some("jf1")), 2000)
+        let n = sync_user(&store, &client(&server), &jo, 2000)
             .await
             .unwrap();
         assert_eq!(n, 1);
@@ -826,6 +954,7 @@ mod tests {
         let store = Store::in_memory();
         let mut jo = user("u1", Some("jf1"));
         jo.tracking_since = Some(1000);
+        store.put_user(jo.clone()).await.unwrap();
         store
             .merge_watch("u1".into(), vec![played_movie(45745)])
             .await
@@ -840,6 +969,277 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(w.items[0].last_played_at, Some(5000));
+    }
+
+    /// Wait until `server` has been asked anything.
+    async fn until_asked(server: &Loopback) {
+        for _ in 0..500 {
+            if !server.heads().is_empty() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("Jellyfin was never asked");
+    }
+
+    // Task 22 notes, ruling 6
+    #[tokio::test]
+    async fn a_user_moved_to_another_account_during_a_sync_gets_nothing_written() {
+        let store = Store::in_memory();
+        let jo = user("u1", Some("jf1"));
+        store.put_user(jo.clone()).await.unwrap();
+        let server = jellyfin_with(vec![movie_json(45745, true, 0)], false).await;
+        let jellyfin = std::sync::Arc::new(client(&server));
+
+        // The user changes wait while the test holds their lock, so the link moves between the
+        // read and the write.
+        let guard = crate::users::user_changes_guard().await;
+        let sync = {
+            let (store, jellyfin, jo) = (store.clone(), jellyfin.clone(), jo.clone());
+            tokio::spawn(async move { sync_user(&store, &jellyfin, &jo, 2000).await })
+        };
+        until_asked(&server).await;
+        store.put_user(user("u1", Some("jf2"))).await.unwrap();
+        drop(guard);
+
+        assert_eq!(sync.await.unwrap().unwrap(), 0);
+        assert!(
+            store.all_watch().await.is_empty(),
+            "jf1's reading is not written for a user now linked to jf2"
+        );
+
+        // A user removed in the meantime gets nothing written either.
+        let guard = crate::users::user_changes_guard().await;
+        let sync = {
+            let (store, jellyfin, jo) = (store.clone(), jellyfin.clone(), jo.clone());
+            tokio::spawn(async move { sync_user(&store, &jellyfin, &jo, 2000).await })
+        };
+        store.remove_user("u1".into(), 2000).await.unwrap();
+        drop(guard);
+        assert_eq!(sync.await.unwrap().unwrap(), 0);
+        assert!(store.all_watch().await.is_empty());
+    }
+
+    // ── events ───────────────────────────────────────────────────────────────
+
+    /// Jellyfin ids, as the Webhook plugin's events name them.
+    const JF1: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    const JF2: &str = "b2b2c3d4e5f60718293a4b5c6d7e8f90";
+    const IT1: &str = "c3b2c3d4e5f60718293a4b5c6d7e8f90";
+
+    /// A fake Jellyfin on which the account `account` sees one item, `item`. A lookup finds it
+    /// when it names that account and the item's `Id`, compared without dashes or case; any other
+    /// lookup finds nothing.
+    async fn jellyfin_holding(account: &'static str, item: serde_json::Value) -> Loopback {
+        serve_fn(move |req| {
+            let target = req.split(' ').nth(1).unwrap_or_default();
+            let query = target.split_once('?').map_or("", |(_, q)| q);
+            let param = |name: &str| {
+                query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let id = item["Id"].as_str().unwrap_or_default();
+            let found =
+                param("userId") == account && crate::jellyfin_client::same_id(&param("ids"), id);
+            let items = if found { vec![item.clone()] } else { vec![] };
+            let body = serde_json::json!({"Items": items, "TotalRecordCount": items.len()});
+            Reply::json(200, body.to_string())
+        })
+        .await
+    }
+
+    /// An app after setup over `store`, with a client for the fake Jellyfin `server`.
+    async fn app_with(store: &Store, server: &Loopback) -> crate::app_state::AppState {
+        let provider: std::sync::Arc<dyn crate::provider::DebridProvider> =
+            std::sync::Arc::new(crate::provider::MockProvider::default());
+        let mut app =
+            crate::tasks::test_support::test_app(store.clone(), provider, None, false).await;
+        app.jellyfin_client = Some(std::sync::Arc::new(client(server)));
+        app
+    }
+
+    /// Movie `tmdb` as item `IT1`, `ticks` into it and last played at `at` seconds after the epoch.
+    fn started_movie(tmdb: u64, ticks: u64, at: Option<u64>) -> serde_json::Value {
+        let mut item = movie_json(tmdb, false, ticks);
+        item["Id"] = serde_json::json!(IT1);
+        if let Some(at) = at {
+            let date = chrono::DateTime::from_timestamp(at as i64, 0).unwrap();
+            item["UserData"]["LastPlayedDate"] = serde_json::json!(date.to_rfc3339());
+        }
+        item
+    }
+
+    #[tokio::test]
+    async fn an_event_updates_that_item_and_can_put_the_title_on_the_watchers_list() {
+        use crate::watchlist::EntryOrigin;
+        // u1 is linked to JF1 and tracked since 100. Movie 45745 is owned. Jellyfin returns item
+        // IT1 with a resume position, last played 500.
+        let store = Store::in_memory();
+        let mut u1 = user("u1", Some(JF1));
+        u1.tracking_since = Some(100);
+        store.put_user(u1).await.unwrap();
+        crate::setup::test_support::own(&store, MediaType::Movie, 45745).await;
+        let server = jellyfin_holding(JF1, started_movie(45745, 6_000_000_000, Some(500))).await;
+        let app = app_with(&store, &server).await;
+
+        assert!(apply_event(&app, JF1, IT1, 600).await.unwrap());
+
+        assert_eq!(
+            store.all_list_entries().await[0].origin,
+            EntryOrigin::StartedWatching
+        );
+        let w = store
+            .get_watch("u1".into(), MediaType::Movie, 45745)
+            .await
+            .unwrap();
+        assert_eq!(
+            (w.items[0].position_secs, w.items[0].last_played_at),
+            (600, Some(500))
+        );
+        // One lookup of that item, for that account.
+        let heads = server.heads();
+        assert_eq!(heads.len(), 1, "{heads:#?}");
+        assert!(
+            heads[0].contains(&format!("ids={IT1}")) && heads[0].contains(&format!("userId={JF1}")),
+            "{heads:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_event_for_an_unknown_user_changes_nothing() {
+        let store = Store::in_memory();
+        store.put_user(user("u1", Some(JF1))).await.unwrap();
+        store.put_user(user("u2", None)).await.unwrap();
+        crate::setup::test_support::own(&store, MediaType::Movie, 45745).await;
+        let server = jellyfin_holding(JF2, started_movie(45745, 6_000_000_000, Some(500))).await;
+        let app = app_with(&store, &server).await;
+
+        assert!(!apply_event(&app, JF2, IT1, 600).await.unwrap());
+        assert!(server.heads().is_empty(), "Jellyfin is not asked");
+        assert!(store.all_watch().await.is_empty());
+        assert!(store.all_list_entries().await.is_empty());
+
+        // An item Jellyfin does not hold for a linked user is unknown too.
+        assert!(!apply_event(&app, JF1, IT1, 600).await.unwrap());
+        assert_eq!(server.heads().len(), 1);
+        assert!(store.all_watch().await.is_empty());
+    }
+
+    // Task 22 notes, ruling 2
+    #[tokio::test]
+    async fn an_event_whose_ids_are_not_jellyfin_ids_asks_jellyfin_nothing() {
+        let store = Store::in_memory();
+        store.put_user(user("u1", Some(JF1))).await.unwrap();
+        let server = jellyfin_holding(JF1, started_movie(45745, 6_000_000_000, Some(500))).await;
+        let app = app_with(&store, &server).await;
+        let with_comma = format!("{IT1},{IT1}");
+        for (account, item) in [
+            (JF1, "it1"),
+            (JF1, with_comma.as_str()),
+            (JF1, ""),
+            ("jf1", IT1),
+        ] {
+            assert!(
+                !apply_event(&app, account, item, 600).await.unwrap(),
+                "{account} {item}"
+            );
+        }
+        assert!(server.heads().is_empty(), "{:#?}", server.heads());
+        // The same ids written as GUIDs, with dashes and in upper case, are Jellyfin ids.
+        let guid = |id: &str| {
+            let id = id.to_uppercase();
+            format!(
+                "{}-{}-{}-{}-{}",
+                &id[..8],
+                &id[8..12],
+                &id[12..16],
+                &id[16..20],
+                &id[20..]
+            )
+        };
+        assert!(apply_event(&app, &guid(JF1), &guid(IT1), 600)
+            .await
+            .unwrap());
+        assert_eq!(store.all_watch().await.len(), 1);
+    }
+
+    #[test]
+    fn a_jellyfin_id_is_32_hex_digits_with_or_without_the_dashes_of_a_guid() {
+        for id in [
+            "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+            "A1B2C3D4E5F60718293A4B5C6D7E8F90",
+            "a1b2c3d4-e5f6-0718-293a-4b5c6d7e8f90",
+        ] {
+            assert!(is_jellyfin_id(id), "{id}");
+        }
+        for id in [
+            "",
+            "jf1",
+            "a1b2c3d4e5f60718293a4b5c6d7e8f9",
+            "a1b2c3d4e5f60718293a4b5c6d7e8f900",
+            "a1b2c3d4e5f60718293a4b5c6d7e8f9g",
+            "a1b2c3d4-e5f6-0718-293a-4b5c6d7e8f9",
+            "a1b2c3d4e-5f6-0718-293a-4b5c6d7e8f90",
+            "a1b2c3d4-e5f6-0718-293a4b5c6d7e8f90",
+            "-a1b2c3d4e5f60718293a4b5c6d7e8f90",
+            "a1b2c3d4e5f60718293a4b5c6d7e8f90,a1b2c3d4e5f60718293a4b5c6d7e8f90",
+            "../../Users",
+            "a1b2c3d4e5f60718293a4b5c6d7e8f9\u{0660}",
+        ] {
+            assert!(!is_jellyfin_id(id), "{id:?}");
+        }
+    }
+
+    // Task 22 notes, ruling 5
+    #[tokio::test]
+    async fn an_event_on_a_first_reading_times_an_undated_item_before_tracking_began() {
+        // Jo was linked at 1000 and has no watch state yet. The event's item is a library movie
+        // half watched, with no date.
+        let store = Store::in_memory();
+        let mut jo = user("u1", Some(JF1));
+        jo.tracking_since = Some(1000);
+        store.put_user(jo).await.unwrap();
+        crate::setup::test_support::own(&store, MediaType::Movie, 45745).await;
+        let server = jellyfin_holding(JF1, started_movie(45745, 6_000_000_000, None)).await;
+        let app = app_with(&store, &server).await;
+
+        assert!(apply_event(&app, JF1, IT1, 5000).await.unwrap());
+
+        let w = store
+            .get_watch("u1".into(), MediaType::Movie, 45745)
+            .await
+            .unwrap();
+        assert_eq!(w.items[0].last_played_at, Some(999));
+        assert!(
+            store.all_list_entries().await.is_empty(),
+            "what happened before the link puts nothing on the list"
+        );
+    }
+
+    // Task 22 notes, ruling 6
+    #[tokio::test]
+    async fn a_user_moved_to_another_account_during_an_event_gets_nothing_written() {
+        let store = Store::in_memory();
+        store.put_user(user("u1", Some(JF1))).await.unwrap();
+        crate::setup::test_support::own(&store, MediaType::Movie, 45745).await;
+        let server = jellyfin_holding(JF1, started_movie(45745, 6_000_000_000, Some(500))).await;
+        let app = app_with(&store, &server).await;
+
+        let guard = crate::users::user_changes_guard().await;
+        let event = {
+            let app = app.clone();
+            tokio::spawn(async move { apply_event(&app, JF1, IT1, 600).await })
+        };
+        until_asked(&server).await;
+        store.put_user(user("u1", Some(JF2))).await.unwrap();
+        drop(guard);
+
+        assert!(!event.await.unwrap().unwrap(), "the reading is discarded");
+        assert!(store.all_watch().await.is_empty());
+        assert!(store.all_list_entries().await.is_empty());
     }
 
     #[tokio::test]

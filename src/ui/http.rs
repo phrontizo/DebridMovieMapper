@@ -157,10 +157,10 @@ pub(crate) fn media_code(media_type: &MediaType) -> &'static str {
     }
 }
 
-/// Read a form body of at most `max_bytes`. A body that declares a longer length is refused before
-/// any of it is read, and one that runs past the limit is refused at the chunk that crosses it, so
-/// a large body is never read to its end.
-pub(crate) async fn read_form<B>(body: B, max_bytes: usize) -> Result<Form, FormError>
+/// Read a request body of at most `max_bytes`. A body that declares a longer length is refused
+/// before any of it is read, and one that runs past the limit is refused at the chunk that crosses
+/// it, so a large body is never read to its end.
+pub(crate) async fn read_body<B>(body: B, max_bytes: usize) -> Result<bytes::Bytes, FormError>
 where
     B: hyper::body::Body,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -169,12 +169,20 @@ where
     if body.size_hint().lower() > limit {
         return Err(FormError::TooLarge);
     }
-    let bytes = match Limited::new(body, max_bytes).collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(e) if e.is::<LengthLimitError>() => return Err(FormError::TooLarge),
-        Err(_) => return Err(FormError::Malformed),
-    };
-    Form::parse(&bytes)
+    match Limited::new(body, max_bytes).collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(e) if e.is::<LengthLimitError>() => Err(FormError::TooLarge),
+        Err(_) => Err(FormError::Malformed),
+    }
+}
+
+/// Read a form body of at most `max_bytes`, as [`read_body`] reads it.
+pub(crate) async fn read_form<B>(body: B, max_bytes: usize) -> Result<Form, FormError>
+where
+    B: hyper::body::Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    Form::parse(&read_body(body, max_bytes).await?)
 }
 
 /// The value of the cookie `name`, from the first `Cookie` header pair that names it.
@@ -188,6 +196,24 @@ pub(crate) fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> 
             let (n, value) = pair.trim().split_once('=')?;
             (n.trim() == name).then(|| value.trim())
         })
+}
+
+/// Whether a TLS proxy in front says the browser used https (`X-Forwarded-Proto`, first hop).
+pub(crate) fn behind_tls(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
+}
+
+/// The scheme and host the browser used for a request, as `http://host:port`: https when a TLS
+/// proxy in front says so ([`behind_tls`]), and the `Host` header as it was sent. `None` without a
+/// `Host` header that is text.
+pub(crate) fn request_origin(headers: &HeaderMap) -> Option<String> {
+    let host = headers.get(header::HOST)?.to_str().ok()?;
+    let scheme = if behind_tls(headers) { "https" } else { "http" };
+    Some(format!("{scheme}://{host}"))
 }
 
 /// A path the user may be sent back to: it must start with "/ui/". Anything else yields `fallback`.

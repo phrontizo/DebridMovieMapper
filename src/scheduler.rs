@@ -18,9 +18,10 @@
 //!   `UPGRADE_INTERVAL_SECS`; the first pass waits out the read-activity start-up grace
 //!   ([`upgrade_first_run_delay`]), during which it could do nothing.
 //!
-//! - **Jellyfin watch sync task** = `jellyfin_sync::sync_and_maintain_lists`: `sync_all`, then the
-//!   list rules. Spawned ONLY when a Jellyfin client is configured. Cadence:
-//!   `JELLYFIN_SYNC_INTERVAL_SECS`.
+//! - **Jellyfin watch sync task** = [`jellyfin_job`]: `jellyfin_sync::sync_and_maintain_lists`
+//!   (`sync_all`, then the list rules) when `jellyfin_sync::full_read_due` says so. Spawned ONLY
+//!   when a Jellyfin client is configured. Cadence: `JELLYFIN_SYNC_INTERVAL_SECS`, the full read
+//!   dropping to hourly while the Webhook plugin's events arrive (`AppState::jellyfin_events`).
 //!
 //! The scan, reconcile and episode monitor tasks always run; the upgrade task runs unless
 //! `UPGRADE_INTERVAL_SECS=0`, and the Jellyfin task when a Jellyfin client is configured. Until
@@ -29,10 +30,12 @@
 //! `tasks::scan_tick`).
 
 use crate::app_state::AppState;
-use crate::jellyfin_sync::sync_and_maintain_lists;
+use crate::jellyfin_sync::{full_read_due, sync_and_maintain_lists};
 use crate::tasks::{monitor_episodes, reconcile_wanted, run_scan_loop, ReconcileRun};
 use crate::upgrade::run_upgrade_once;
 use crate::watchlist::maintain_lists;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use tracing::info;
@@ -225,6 +228,35 @@ pub(crate) async fn reconcile_job(app: &AppState, now: u64) {
     .await;
 }
 
+/// One wake of the Jellyfin job at `now`. It asks [`full_read_due`] first, with `last_full_read`
+/// (the job's own memory of its last full read, 0 for none) and `AppState::jellyfin_events`, so the
+/// full read drops to hourly while the Webhook plugin's events arrive. A full read is
+/// [`sync_and_maintain_lists`]; it is remembered only when no user's read failed, so a failing
+/// read never holds the next one back for an hour.
+pub(crate) async fn jellyfin_job(app: &AppState, last_full_read: &AtomicU64, now: u64) {
+    let Some(jellyfin) = app.jellyfin_client.as_ref() else {
+        return;
+    };
+    let since = |at: u64| (at != 0).then_some(at);
+    let last_read = since(last_full_read.load(Ordering::SeqCst));
+    let last_event = since(app.jellyfin_events.load(Ordering::SeqCst));
+    if !full_read_due(last_read, last_event, now) {
+        tracing::debug!("Jellyfin watch sync skipped: webhook events are arriving");
+        return;
+    }
+    let outcome = sync_and_maintain_lists(&app.store, jellyfin, now).await;
+    if outcome.failed > 0 {
+        tracing::warn!(
+            "Jellyfin watch sync: {} users synced, {} failed",
+            outcome.synced,
+            outcome.failed
+        );
+    } else {
+        last_full_read.store(now, Ordering::SeqCst);
+        tracing::debug!("Jellyfin watch sync: {} users synced", outcome.synced);
+    }
+}
+
 /// Backoff before restarting a panicked scan loop — long enough to avoid a tight respawn storm on a
 /// deterministic panic, short enough that the library refreshes again promptly.
 const SCAN_RESTART_BACKOFF: Duration = Duration::from_secs(5);
@@ -339,27 +371,15 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
         let secs = app.config.watchlist.jellyfin_sync_interval_secs;
         info!("Jellyfin watch sync enabled: every {}s", secs);
         let jellyfin_app = app.clone();
+        // In memory only, so the first wake after a restart always reads.
+        let last_full_read = Arc::new(AtomicU64::new(0));
         handles.push(tokio::spawn(periodic(
             Duration::from_secs(secs),
             shutdown.clone(),
             move || {
                 let app = jellyfin_app.clone();
-                async move {
-                    let Some(jellyfin) = app.jellyfin_client.as_ref() else {
-                        return;
-                    };
-                    let outcome =
-                        sync_and_maintain_lists(&app.store, jellyfin, crate::now_unix_secs()).await;
-                    if outcome.failed > 0 {
-                        tracing::warn!(
-                            "Jellyfin watch sync: {} users synced, {} failed",
-                            outcome.synced,
-                            outcome.failed
-                        );
-                    } else {
-                        tracing::debug!("Jellyfin watch sync: {} users synced", outcome.synced);
-                    }
-                }
+                let last_full_read = last_full_read.clone();
+                async move { jellyfin_job(&app, &last_full_read, crate::now_unix_secs()).await }
             },
         )));
     }
@@ -461,6 +481,7 @@ fn make_test_app() -> crate::app_state::AppState {
         engine,
         read_activity: Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
         reconcile_nudge: tokio::sync::watch::channel(0).0,
+        jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     }
 }
 
@@ -521,7 +542,7 @@ mod gate_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
 
     /// `periodic` runs the job immediately, then once per interval, until shutdown.
@@ -1139,6 +1160,94 @@ mod tests {
             assert!(deleted.lock().unwrap().is_empty(), "{started}");
             assert!(store.get_owned("h1".into()).await.is_some(), "{started}");
         }
+    }
+
+    /// An app whose Jellyfin client points at `server`, with one user linked to `jf1`.
+    async fn jellyfin_app(server: &crate::test_loopback::Loopback) -> AppState {
+        let mut app = make_test_app();
+        app.jellyfin_client = Some(Arc::new(
+            crate::jellyfin_client::JellyfinClient::new(
+                server.base.clone(),
+                "test-key".into(),
+                "/media".into(),
+            )
+            .unwrap(),
+        ));
+        app.store
+            .put_user(crate::users::UserRecord {
+                id: "u1".into(),
+                name: "Jo".into(),
+                role: crate::users::Role::User,
+                password_hash: None,
+                jellyfin_user_id: Some("jf1".into()),
+                jellyfin_username: Some("jo".into()),
+                created_at: 1,
+                tracking_since: Some(1),
+            })
+            .await
+            .unwrap();
+        app
+    }
+
+    /// How many times `server` has been asked for jf1's items: once per full read.
+    fn full_reads(server: &crate::test_loopback::Loopback) -> usize {
+        server
+            .heads()
+            .iter()
+            .filter(|h| h.contains("userId=jf1"))
+            .count()
+    }
+
+    // Task 22 notes, ruling 7
+    #[tokio::test]
+    async fn the_jellyfin_job_reads_on_every_wake_and_hourly_while_events_arrive() {
+        use crate::test_loopback::{serve_fn, Reply};
+        let server = serve_fn(|_| Reply::json(200, r#"{"Items":[],"TotalRecordCount":0}"#)).await;
+        let app = jellyfin_app(&server).await;
+        // The time of the last full read is the job's own; a restart starts with none.
+        let last_full_read = AtomicU64::new(0);
+
+        jellyfin_job(&app, &last_full_read, 10_000).await;
+        assert_eq!(full_reads(&server), 1, "the first wake reads");
+        assert_eq!(last_full_read.load(Ordering::SeqCst), 10_000);
+        jellyfin_job(&app, &last_full_read, 10_300).await;
+        assert_eq!(full_reads(&server), 2, "with no events, every wake reads");
+
+        app.jellyfin_events.store(10_500, Ordering::SeqCst);
+        jellyfin_job(&app, &last_full_read, 10_600).await;
+        assert_eq!(
+            full_reads(&server),
+            2,
+            "an event 100 s ago, a full read 300 s ago"
+        );
+        assert_eq!(last_full_read.load(Ordering::SeqCst), 10_300);
+        jellyfin_job(&app, &last_full_read, 13_900).await;
+        assert_eq!(full_reads(&server), 3, "the full read is an hour old");
+        jellyfin_job(&app, &last_full_read, 14_100).await;
+        assert_eq!(
+            full_reads(&server),
+            4,
+            "the last event is over an hour old, so every wake reads again"
+        );
+    }
+
+    // Task 22 notes, ruling 7
+    #[tokio::test]
+    async fn a_full_read_that_fails_is_not_counted_as_one() {
+        use crate::test_loopback::{serve_fn, Reply};
+        let server = serve_fn(|_| Reply::json(404, "{}")).await;
+        let app = jellyfin_app(&server).await;
+        let last_full_read = AtomicU64::new(0);
+        app.jellyfin_events.store(9_900, Ordering::SeqCst);
+
+        jellyfin_job(&app, &last_full_read, 10_000).await;
+        assert_eq!(last_full_read.load(Ordering::SeqCst), 0);
+        jellyfin_job(&app, &last_full_read, 10_300).await;
+        assert_eq!(
+            full_reads(&server),
+            2,
+            "a failed read does not hold the next one back for an hour"
+        );
     }
 
     /// A shutdown signalled MID-tick cancels the in-flight job promptly, rather than waiting for a

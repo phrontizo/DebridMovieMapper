@@ -482,6 +482,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         engine: engine.clone(),
         read_activity: read_activity.clone(),
         reconcile_nudge: tokio::sync::watch::channel(0).0,
+        jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };
 
     let scheduler_handle = tokio::spawn(debridmoviemapper::scheduler::run(

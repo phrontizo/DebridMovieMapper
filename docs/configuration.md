@@ -83,6 +83,7 @@ Under the shipped `compose.yml` none of them is passed into the container, so th
 - `FETCH_BUDGET_PER_RUN` (default `60`, minimum `1`) — the most searches, one per movie or episode, that one run of the reconcile job or of the episode monitor starts.
   Titles added in the UI go first, and the rest wait for a later run.
 - `JELLYFIN_SYNC_INTERVAL_SECS` (default `300`, minimum `60`) — how often the Jellyfin sync runs.
+  While events from Jellyfin's Webhook plugin arrive, the job still wakes this often but does its full read once an hour (`scheduler.md`).
 - `UI_ALLOWED_HOSTS` (default: unset) — extra host names accepted in the `Host` header of the web UI, comma-separated, on top of IP literals, `localhost`/`*.localhost`, single-label names and `.local`/`.lan`/`.internal`/`.home.arpa` names.
   A port in an entry is ignored.
   Any other `Host` gets `421 Misdirected Request` (a DNS-rebinding guard, checked before the same-origin guard, for every method; a request with no `Host` header is allowed).

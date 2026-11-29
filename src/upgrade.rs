@@ -4451,6 +4451,7 @@ mod tests {
             engine,
             read_activity: Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
             reconcile_nudge: tokio::sync::watch::channel(0).0,
+            jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 

@@ -330,6 +330,11 @@ table.list td {
   font-size: 1.15rem;
 }
 
+/* The webhook URL is one long word; it wraps rather than widening the page. */
+.users .webhook {
+  overflow-wrap: anywhere;
+}
+
 .notice {
   margin: 0 0 1rem;
   padding: 0.5rem 0.75rem;

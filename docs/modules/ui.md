@@ -17,17 +17,19 @@ The web UI, served under `/ui` on the WebDAV listener.
    It is flagged when `Sec-Fetch-Site` is `cross-site`, or when an `Origin` is present and its host and port differ from `Host` (the scheme's default port is evened out).
    A POST with neither header is let through.
 3. `GET /ui/static/app.css` and `GET /ui/static/app.js` need no session and carry `Cache-Control: public, max-age=3600`.
-4. The setup pages, `/ui/setup` and anything under `/ui/setup/` (`pages::setup::is_setup_path`), need no session while first-start setup is not finished, and redirect to `/ui/library` once it is.
+4. Every path under `/ui/api/jellyfin/webhook/` goes to the Jellyfin webhook (below), for any method, which needs no session and never leads to setup.
+5. The setup pages, `/ui/setup` and anything under `/ui/setup/` (`pages::setup::is_setup_path`), need no session while first-start setup is not finished, and redirect to `/ui/library` once it is.
    Until it is finished, every other path, sign-in and sign-out included, redirects to `/ui/setup` for any method.
-5. `GET /ui/signin`, `POST /ui/signin` and `POST /ui/signout` need no session.
-6. Every other route needs a session.
+6. `GET /ui/signin`, `POST /ui/signin` and `POST /ui/signout` need no session.
+7. Every other route needs a session.
    Without one, a GET is redirected to `/ui/signin?next=<path and query>`, and any other method answers 401.
-7. `GET /ui` redirects to `/ui/library`, `GET /ui/library` and `GET /ui/posters/...` go to the library page and the poster route (below), and `/ui/users` and every path under it go to the users page.
+8. `GET /ui` redirects to `/ui/library`, `GET /ui/library` and `GET /ui/posters/...` go to the library page and the poster route (below), and `/ui/users` and every path under it go to the users page.
    `GET /ui/watchlist` goes to the watchlist page, and `POST /ui/list/add`, `/ui/list/remove` and `/ui/list/keep` go to the list routes (below).
    `GET /ui/title/{m|s}/{id}` and `GET /ui/title/{m|s}/{id}/availability` go to a title's page (below).
    Any other path answers 404, with the navigation for the signed-in user.
 
 Both guards log the values they compared at warn level, never a cookie or a form field.
+A path that starts with `/ui/api/jellyfin/webhook` carries the webhook's secret, so both log it as `/ui/api/jellyfin/webhook/(secret not logged)` (`logged_path`), and log every other path as it is.
 
 ## Headers on every response
 
@@ -145,7 +147,7 @@ A draft that does not decode is logged by the line and column where it stopped d
 
 `pages/users.rs` serves the admin's users page.
 Every route answers 403 to a signed-in user who is not an admin, judged from the user record read for that request, so an admin who is demoted loses the page at once.
-Without a session, step 6 applies: a GET is redirected to sign-in and a POST answers 401.
+Without a session, step 7 applies: a GET is redirected to sign-in and a POST answers 401.
 The `{id}` in a path is a user id, 16 lowercase hex characters, and any other id answers 404 before any lookup.
 
 | Route | What it does |
@@ -193,7 +195,29 @@ An admin who removes themselves, when the rules allow it, gets a response that c
 
 The page names who receives titles added to the library directly as `watchlist::designated_among` resolves it: the user the `DIRECT_ADD_USER` setting names while that user exists, else the admin created first.
 `POST /ui/users/direct-add` stores its `user` field under that setting with `Store::set_ui_setting` when it names an existing user; any other value shows "That user no longer exists." and changes nothing.
-The webhook URL is not on this page yet.
+
+When Jellyfin is configured, the page ends with a "Jellyfin webhook" section.
+It shows the full URL of the webhook, built from the scheme and `Host` of the request (`Ctx::origin`, from `http::request_origin`: https when `X-Forwarded-Proto` says so), `/ui/api/jellyfin/webhook/` and the stored secret.
+It says to add a Generic destination with that URL and to tick the notification types User Data Saved and Playback Stop.
+Under it, one sentence says the address must be one Jellyfin can reach the service by, with a host name the service accepts: an IP address, a single-label name, or a name listed in `UI_ALLOWED_HOSTS`.
+When no secret is stored, the section says "The webhook is not available."
+Only an admin sees the page, and like every UI page it carries `Cache-Control: no-store`, so the browser does not keep the secret.
+`.users .webhook` in `app.css` lets the long URL wrap on a narrow screen.
+
+## Jellyfin webhook
+
+`POST /ui/api/jellyfin/webhook/{secret}` takes events from Jellyfin's Webhook plugin (`UiService::webhook`).
+It needs no session: the secret in its path protects it, and the route is the only one besides sign-in and setup that is open.
+The Host check and the same-origin check run first, as on every `/ui` path; the plugin sends no `Origin` and no `Referer`, so it passes the second.
+It answers 404 to any other method, before first-start setup is finished, without a Jellyfin client, when no secret (or an empty one) is stored under `jellyfin_sync::WEBHOOK_SECRET`, and when the path's secret is not the stored one.
+`secrets_match` compares the two in constant time: it compares every byte position up to the longer of the two and folds the difference in length into the result, so the lengths are not compared first.
+The body is read with `http::read_body` up to `MAX_FORM_BYTES`, and a longer one answers 413.
+It must be JSON with the string fields `UserId` and `ItemId`, as the plugin's Generic destination sends with Send All Properties ticked, and other fields are ignored.
+A body that is not such JSON, or whose ids are not Jellyfin ids (`jellyfin_sync::is_jellyfin_id`), answers 400 before Jellyfin is asked anything.
+Otherwise the route calls `jellyfin_sync::apply_event` (`jellyfin_sync.md`), which re-reads that user's item, stores its state and runs the list rules, and answers 204.
+Only an event that `apply_event` applied (`Ok(true)`) sets `AppState::jellyfin_events` to the request's time.
+An unknown user or item (`Ok(false)`) and a failure, logged at warn, also answer 204 and leave it as it was, so the Jellyfin job's full read keeps its normal pace while events fail.
+No line logged while a webhook request is handled holds its path, its secret or its body.
 
 ## Library page and posters
 
@@ -377,7 +401,7 @@ The page changes no list: the add button posts to `/ui/list/add`.
 
 ## Forms
 
-`http::read_form` reads a form body of at most `MAX_FORM_BYTES` (64 KiB) through `http_body_util::Limited`.
+`http::read_form` reads a form body of at most `MAX_FORM_BYTES` (64 KiB) through `http::read_body`, which reads any request body through `http_body_util::Limited`.
 A body whose declared length is over the limit is refused before any of it is read, and one with no declared length is refused at the chunk that crosses the limit, so a large body is never read to its end.
 Either answers 413.
 A body that cannot be read, is not UTF-8, or holds a field that is not UTF-8 once its percent escapes are decoded answers 400.
@@ -395,7 +419,7 @@ With a signed-in user the navigation lists Library, My watchlist and Search, plu
 The entry for `active` is marked `aria-current="page"`.
 A page without a user, such as sign-in, has no navigation.
 `maud` escapes every value, and no page passes anything from a request, a user name or a title through `PreEscaped`.
-A signed-in page is handed a `Ctx`: the `AppState`, the user, the request's time, the poster cache and the availability checks.
+A signed-in page is handed a `Ctx`: the `AppState`, the user, the request's time, the scheme and host the browser used (`origin`), the poster cache and the availability checks.
 
 `app.css` gives the navigation bar, a centred sign-in card and readable defaults, and follows the browser's light or dark preference through `prefers-color-scheme`.
 `app.js` also switches the title list between its views, loads what is available on a title's page, and stops a form being sent twice, so a double click on "Sign in" counts as one attempt, and lets a page restored from the back-forward cache send it again.

@@ -4,7 +4,9 @@ use super::form_error;
 use crate::auth::{sign_in, SignIn, SESSION_TTL_SECS};
 use crate::store::Store;
 use crate::ui::html::{layout, Nav};
-use crate::ui::http::{cookie, page, read_form, redirect, safe_back, Form, MAX_FORM_BYTES};
+use crate::ui::http::{
+    behind_tls, cookie, page, read_form, redirect, safe_back, Form, MAX_FORM_BYTES,
+};
 use crate::ui::{UiService, SESSION_COOKIE};
 use dav_server::body::Body;
 use hyper::header::{self, HeaderMap, HeaderValue};
@@ -137,13 +139,4 @@ pub(crate) fn clear_session_cookie(resp: &mut Response<Body>, headers: &HeaderMa
     if let Ok(value) = HeaderValue::from_str(&cleared) {
         resp.headers_mut().insert(header::SET_COOKIE, value);
     }
-}
-
-/// Whether a TLS proxy in front says the browser used https (`X-Forwarded-Proto`, first hop).
-fn behind_tls(headers: &HeaderMap) -> bool {
-    headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
 }
