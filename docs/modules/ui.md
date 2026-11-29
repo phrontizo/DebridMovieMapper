@@ -6,6 +6,7 @@ The web UI, served under `/ui` on the WebDAV listener.
 `static/app.css`, `static/app.js` and `static/tmdb.svg` (TMDB's logo, for the About page) are compiled in with `include_str!`.
 The pages read the configuration they show, such as the removal delay behind a leaving date, through `AppState::config` on each request, so a change shows on the next page served.
 The one exception is a title page's answer of what could be fetched, which is kept for up to ten minutes (`KEEP_ANSWER`) under the quality prefs it was worked out with.
+The check behind that answer reads the configuration once, when it starts, and ranks the releases (`AcquisitionEngine::rank_candidates_under`) and labels the best one under that snapshot (`a_check_ranks_and_labels_under_the_configuration_it_started_with`).
 
 ## How a request is handled
 

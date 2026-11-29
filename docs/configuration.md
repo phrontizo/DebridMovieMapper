@@ -38,7 +38,7 @@ The first start writes the record before it checks them, so after a start that l
   Front-loads the container header + early index so a player's open/ffprobe burst is served from one cold fetch instead of several round-trips (the dominant on-demand-streaming startup cost).
   Subsequent reads use the normal `BUFFER_SIZE` (2 MB) window.
   Set `2` to disable the enlargement (= prior behaviour).
-  Read through `DebridFileSystem::with_config` each time a file is opened.
+  `DebridFileSystem` reads it from the configuration handle that `with_config` gives it, each time it opens a file (`open`).
 - `EPISODE_FILE_NAMES` (default: `canonical`) — how the VFS names episode files.
   `canonical` serves `Show (Year) - S01E02.mkv`, built from the episode the service reads the file as (see `docs/modules/vfs.md`), so Kodi, Jellyfin and Plex read the same episode; Kodi's default rules otherwise read more episodes out of an episode title such as `Inside the Episode S2 E1`.
   `original` serves the torrents' own file names.

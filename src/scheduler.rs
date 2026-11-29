@@ -135,7 +135,7 @@ pub async fn periodic_or_nudged<F, Fut>(
     Fut: std::future::Future<Output = ()>,
 {
     schedule(
-        Duration::ZERO,
+        &|| Duration::ZERO,
         &interval,
         &|| true,
         &mut changed,
@@ -159,7 +159,7 @@ pub async fn periodic_after<F, Fut>(
     Fut: std::future::Future<Output = ()>,
 {
     schedule(
-        first_delay,
+        &|| first_delay,
         &interval,
         &|| true,
         &mut changed,
@@ -187,11 +187,12 @@ enum Waited {
 }
 
 /// The schedule of [`periodic_after`], [`periodic_or_nudged`] and [`upgrade_schedule`]: wait
-/// `first_delay`, then run `job` and wait `interval` ([`wait_out`]) in turn, until shutdown, or
-/// until a configuration change makes `on()` read false. A run in progress is not cut off by that
-/// change: it ends with the configuration it started with.
+/// `first_delay()` (read as the wait starts, and again at each configuration change, as
+/// [`wait_out`] reads an interval), then run `job` and wait `interval` in turn, until shutdown, or
+/// until `on()` reads false: at a configuration change, or as a run ends. A run in progress is not
+/// cut off by that change: it ends with the configuration it started with, and no run follows it.
 async fn schedule<F, Fut>(
-    first_delay: Duration,
+    first_delay: &impl Fn() -> Duration,
     interval: &impl Fn() -> Duration,
     on: &impl Fn() -> bool,
     changed: &mut watch::Receiver<u64>,
@@ -203,8 +204,8 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    if !first_delay.is_zero() {
-        match wait_out(&|| first_delay, on, changed, None, shutdown).await {
+    if !first_delay().is_zero() {
+        match wait_out(first_delay, on, changed, None, shutdown).await {
             Waited::Elapsed | Waited::Nudged => {}
             Waited::TurnedOff => return Ended::TurnedOff,
             Waited::Shutdown => return Ended::Shutdown,
@@ -220,6 +221,10 @@ where
         }
         if !run_tick(shutdown, job).await {
             return Ended::Shutdown;
+        }
+        // A change that turned it off during the run: no wait, and no run after it.
+        if !on() {
+            return Ended::TurnedOff;
         }
         match wait_out(interval, on, changed, nudge.as_deref_mut(), shutdown).await {
             Waited::Elapsed | Waited::Nudged => {}
@@ -297,12 +302,14 @@ pub(crate) async fn wait_interval(
 
 /// The upgrade job: `job` runs while the configuration has the engine on
 /// (`UpgradeConfig::enabled`, `UPGRADE_INTERVAL_SECS` not 0), and the job waits for a change while
-/// it is off, with no timer. Each time the engine is on, at start-up or when a change turns it on,
-/// `announce` is told the first delay (`first_delay()`, read then), the first pass comes after it,
-/// and the passes then follow every `UPGRADE_INTERVAL_SECS`, read before each wait, as in
+/// it is off, with no timer. A save never starts a pass. At process start, with the engine on, the
+/// first pass waits `first_delay()` (what is left of the start-up grace). After a change that turns
+/// the engine on, it waits an interval from that change, or `first_delay()` if that is longer, as
+/// a waiting job waits out a changed interval. Each time, `announce` is told that first delay, and
+/// the passes then follow every `UPGRADE_INTERVAL_SECS`, read before each wait, as in
 /// [`periodic_after`]. A change that turns the engine off ends the wait in progress, and no pass
 /// follows until one turns it on again; a pass in progress then ends with the configuration it
-/// started with.
+/// started with, and no pass follows it.
 async fn upgrade_schedule<F, Fut, A, AFut>(
     config: crate::config::ConfigHandle,
     first_delay: impl Fn() -> Duration + Send,
@@ -318,11 +325,13 @@ async fn upgrade_schedule<F, Fut, A, AFut>(
     let mut changed = config.changed();
     let on = || config.get().upgrade.enabled();
     let interval = || Duration::from_secs(config.get().upgrade.interval_secs);
+    let mut at_start = true;
     loop {
         if *shutdown.borrow() {
             return;
         }
         if !on() {
+            at_start = false;
             info!("Upgrade engine disabled (UPGRADE_INTERVAL_SECS=0)");
             while !on() {
                 tokio::select! {
@@ -340,10 +349,19 @@ async fn upgrade_schedule<F, Fut, A, AFut>(
                 }
             }
         }
-        let first = first_delay();
-        announce(first).await;
+        // After a change that turned the engine on, an interval from that change, or the rest of
+        // the start-up grace if that is longer; at start-up, the rest of the grace.
+        let from_start = std::mem::replace(&mut at_start, false);
+        let first = || {
+            if from_start {
+                first_delay()
+            } else {
+                first_delay().max(interval())
+            }
+        };
+        announce(first()).await;
         match schedule(
-            first,
+            &first,
             &interval,
             &on,
             &mut changed,
@@ -395,6 +413,7 @@ pub(crate) async fn reconcile_job(app: &AppState, namer: &TitleNamer, now: u64) 
             now,
             removal_delay_secs: config.watchlist.removal_delay_secs,
             fetch_budget: config.watchlist.fetch_budget_per_run,
+            config: &config,
         },
     )
     .await;
@@ -660,7 +679,7 @@ where
 async fn announce_upgrade_engine(app: &AppState, secs: u64, first: Duration) {
     if app.store.setup_finished_at().await.is_some() {
         info!(
-            "Upgrade engine enabled: re-scoring owned titles every {}s (first pass in {}s, after the start-up idle grace)",
+            "Upgrade engine enabled: re-scoring owned titles every {}s (first pass in {}s)",
             secs,
             first.as_secs()
         );
@@ -741,7 +760,7 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
                     &app.store,
                     &assumed,
                     crate::now_unix_secs(),
-                    config.watchlist.fetch_budget_per_run,
+                    &config,
                 )
                 .await;
             }
@@ -1086,9 +1105,10 @@ mod tests {
     }
 
     /// The upgrade job is spawned whether or not the engine is on. While it is off no pass runs,
-    /// however long it waits. Turning it on runs a pass at once (no start-up grace is left), then
-    /// one per interval; turning it off stops the passes, and turning it on again starts them, all
-    /// with no restart.
+    /// however long it waits. A save never starts a pass: once a change turns the engine on, the
+    /// first pass comes one interval after that change (no start-up grace is left), then one per
+    /// interval; turning it off stops the passes, and turning it on again waits an interval again,
+    /// all with no restart.
     #[tokio::test(start_paused = true)]
     async fn the_upgrade_job_starts_when_the_engine_is_turned_on_and_stops_when_it_is_turned_off() {
         let app = make_test_app();
@@ -1124,10 +1144,20 @@ mod tests {
         settle().await;
         assert_eq!(
             passes.load(Ordering::SeqCst),
-            1,
-            "turned on: a pass at once"
+            0,
+            "turned on: no pass at once"
         );
-        assert_eq!(*announced.lock().unwrap(), vec![Duration::ZERO]);
+        assert_eq!(*announced.lock().unwrap(), vec![Duration::from_secs(3600)]);
+        tokio::time::advance(Duration::from_secs(3599)).await;
+        settle().await;
+        assert_eq!(passes.load(Ordering::SeqCst), 0, "not before an interval");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        settle().await;
+        assert_eq!(
+            passes.load(Ordering::SeqCst),
+            1,
+            "the first pass, an interval after the change"
+        );
         tokio::time::advance(Duration::from_secs(3600)).await;
         settle().await;
         assert_eq!(passes.load(Ordering::SeqCst), 2, "then one per interval");
@@ -1141,8 +1171,15 @@ mod tests {
         settle().await;
         assert_eq!(
             passes.load(Ordering::SeqCst),
+            2,
+            "turned on again: no pass at once"
+        );
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        settle().await;
+        assert_eq!(
+            passes.load(Ordering::SeqCst),
             3,
-            "turned on again: a pass at once"
+            "turned on again: a pass an interval after the change"
         );
         assert_eq!(announced.lock().unwrap().len(), 2);
         tx.send(true).unwrap();
@@ -1150,6 +1187,90 @@ mod tests {
             .await
             .expect("shutdown ends the job")
             .unwrap();
+    }
+
+    /// At process start with the engine on, the first pass waits what is left of the start-up
+    /// grace (`first_delay`) and no longer, and the passes then follow every interval.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_pass_at_start_up_waits_the_rest_of_the_grace_and_no_longer() {
+        let app = make_test_app();
+        let mut c = (*app.config.get()).clone();
+        c.upgrade = crate::config::UpgradeConfig::from_parts(Some("3600".into()), None, None);
+        app.config.set(c);
+        let passes = Arc::new(AtomicUsize::new(0));
+        let announced = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(upgrade_schedule(
+            app.config.clone(),
+            || Duration::from_secs(300),
+            {
+                let announced = announced.clone();
+                move |first: Duration| {
+                    announced.lock().unwrap().push(first);
+                    std::future::ready(())
+                }
+            },
+            rx,
+            counting_job(&passes),
+        ));
+        settle().await;
+        assert_eq!(*announced.lock().unwrap(), vec![Duration::from_secs(300)]);
+        tokio::time::advance(Duration::from_secs(299)).await;
+        settle().await;
+        assert_eq!(passes.load(Ordering::SeqCst), 0, "inside the grace");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        settle().await;
+        assert_eq!(
+            passes.load(Ordering::SeqCst),
+            1,
+            "the first pass, as the grace ends"
+        );
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        settle().await;
+        assert_eq!(passes.load(Ordering::SeqCst), 2, "then one per interval");
+        tx.send(true).unwrap();
+        handle.await.unwrap();
+    }
+
+    /// A change that turns the engine off while a pass runs is followed by no further pass, not
+    /// even one that would do nothing: the schedule looks at the engine as the pass ends, before it
+    /// waits. Repeated, since the wait would otherwise race a ready change against a zero interval.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_off_during_a_pass_is_followed_by_no_further_pass() {
+        for round in 0..32 {
+            let app = make_test_app();
+            let mut c = (*app.config.get()).clone();
+            c.upgrade = crate::config::UpgradeConfig::from_parts(Some("3600".into()), None, None);
+            app.config.set(c);
+            let passes = Arc::new(AtomicUsize::new(0));
+            let (tx, rx) = watch::channel(false);
+            let job = {
+                let (passes, config) = (passes.clone(), app.config.clone());
+                move || {
+                    let (passes, config) = (passes.clone(), config.clone());
+                    async move {
+                        passes.fetch_add(1, Ordering::SeqCst);
+                        let mut off = (*config.get()).clone();
+                        off.upgrade =
+                            crate::config::UpgradeConfig::from_parts(Some("0".into()), None, None);
+                        config.set(off);
+                    }
+                }
+            };
+            let handle = tokio::spawn(upgrade_schedule(
+                app.config.clone(),
+                || Duration::ZERO,
+                |_first: Duration| std::future::ready(()),
+                rx,
+                job,
+            ));
+            settle().await;
+            tokio::time::advance(Duration::from_secs(10 * 3600)).await;
+            settle().await;
+            assert_eq!(passes.load(Ordering::SeqCst), 1, "round {round}");
+            tx.send(true).unwrap();
+            handle.await.unwrap();
+        }
     }
 
     /// `periodic` runs the job immediately, then once per interval, until shutdown.

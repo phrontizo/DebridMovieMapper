@@ -204,8 +204,10 @@ pub(crate) async fn availability(
 
 /// Ask the scraper what the fetch engine would try for `title`: a movie, or a show's first
 /// episode. The request is built as the fetch engine builds it, from the IMDB id the title record
-/// holds, else TMDB's.
+/// holds, else TMDB's. The check reads the configuration once, when it starts, and ranks and labels
+/// under that snapshot.
 async fn check(app: &AppState, title: &(MediaType, u64)) -> Availability {
+    let config = app.config.get();
     let (media_type, tmdb_id) = title.clone();
     let (kind, season, episode) = match media_type {
         MediaType::Movie => (MediaKind::Movie, None, None),
@@ -225,10 +227,10 @@ async fn check(app: &AppState, title: &(MediaType, u64)) -> Availability {
             return Availability::Unknown;
         }
     };
-    match app.engine.rank_candidates(&req).await {
+    match app.engine.rank_candidates_under(&config, &req).await {
         Ok(ranked) => match ranked.first() {
             Some(best) => Availability::Available {
-                best: QualitySummary::of(best, &app.config.get().acquisition.prefs).label(),
+                best: QualitySummary::of(best, &config.acquisition.prefs).label(),
             },
             None => Availability::Nothing,
         },
@@ -784,6 +786,9 @@ mod tests {
             max_resolution: MaxResolution::P2160,
             ..AcquisitionConfig::default().prefs
         };
+        let mut config = (*app.config.get()).clone();
+        config.acquisition.prefs = prefs;
+        app.config.set(config);
         app.engine = Arc::new(AcquisitionEngine::new(
             app.provider.clone(),
             scraper.clone(),
@@ -794,13 +799,7 @@ mod tests {
                 http: reqwest::Client::new(),
             }),
             app.store.clone(),
-            // A configuration of the engine's own, with the 2160p ceiling; the pages keep reading
-            // the app's, as this rig did before the engine took a handle.
-            {
-                let mut config = (*app.config.get()).clone();
-                config.acquisition.prefs = prefs;
-                crate::config::ConfigHandle::new(config)
-            },
+            app.config.clone(),
         ));
         app.scraper = scraper;
         let sam = person(&f.store, "Sam", Role::User).await;
@@ -885,6 +884,62 @@ mod tests {
     }
 
     // ── what is available ────────────────────────────────────────────────────
+
+    /// A check of what could be fetched reads the configuration once, when it starts, and ranks
+    /// and labels under that snapshot. The ceiling is 2160p; a save that lowers it to 1080p lands
+    /// while the check asks TMDB for the title, and the page still names the 4K release.
+    #[tokio::test]
+    async fn a_check_ranks_and_labels_under_the_configuration_it_started_with() {
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![
+                remux_2160(),
+                candidate("a1080", "Alpha.2010.1080p.REMUX.x265", "1080p"),
+            ],
+            ..Default::default()
+        });
+        let r = rig(scraper).await;
+        known(&r.store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
+        assert_eq!(
+            r.app.config.get().acquisition.prefs.max_resolution,
+            MaxResolution::P2160
+        );
+        let mut lowered = (*r.app.config.get()).clone();
+        lowered.acquisition.prefs.max_resolution = MaxResolution::P1080;
+        let save = std::sync::Mutex::new(Some((r.app.config.clone(), lowered)));
+        let tmdb = crate::test_loopback::serve_fn(move |_request| {
+            if let Some((handle, config)) = save.lock().unwrap().take() {
+                handle.set(config);
+            }
+            crate::test_loopback::Reply::json(
+                200,
+                r#"{"title":"Alpha","release_date":"2010-01-01","original_language":"en","spoken_languages":[{"iso_639_1":"en"}]}"#,
+            )
+        })
+        .await;
+        let mut app = r.app.clone();
+        app.tmdb_client =
+            Arc::new(TmdbClient::with_base_url("k".into(), tmdb.base.clone()).unwrap());
+
+        let answer = availability(
+            &app,
+            &AvailabilityChecks::new(CHECK_WAIT),
+            MediaType::Movie,
+            1,
+        )
+        .await;
+
+        assert_eq!(
+            r.app.config.get().acquisition.prefs.max_resolution,
+            MaxResolution::P1080,
+            "the save landed during the check"
+        );
+        assert_eq!(
+            answer,
+            Some(Availability::Available {
+                best: "4K Remux".into()
+            })
+        );
+    }
 
     // Notes ruling 4
     #[tokio::test]

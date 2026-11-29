@@ -425,10 +425,13 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
     // A zero idle window: with nothing read through this process, the library counts as idle at
     // once, so the removal isn't deferred.
     let read_activity = Arc::new(ReadActivity::new());
+    // The runs' configuration: every setting at its default, as the engine's.
+    let config = test_config().get();
     let run = || ReconcileRun {
         now: debridmoviemapper::now_unix_secs(),
         removal_delay_secs: 0,
         fetch_budget: 60,
+        config: &config,
     };
 
     let imdb = common::SINTEL_IMDB;
@@ -775,19 +778,23 @@ fn acquisition_engine(
         validator,
         prober,
         store.clone(),
-        // Every setting at its default: 5 add attempts, a 30 min stall timeout and a 10 min dead
-        // timeout. The token and key are never read.
-        debridmoviemapper::config::ConfigHandle::new(
-            debridmoviemapper::config::Config::from_parts(
-                None,
-                Some("unused".into()),
-                Some("unused".into()),
-                None,
-                None,
-                None,
-            )
-            .unwrap(),
-        ),
+        test_config(),
+    )
+}
+
+/// Every setting at its default: 5 add attempts, a 30 min stall timeout and a 10 min dead timeout.
+/// The token and key are never read.
+fn test_config() -> debridmoviemapper::config::ConfigHandle {
+    debridmoviemapper::config::ConfigHandle::new(
+        debridmoviemapper::config::Config::from_parts(
+            None,
+            Some("unused".into()),
+            Some("unused".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
     )
 }
 

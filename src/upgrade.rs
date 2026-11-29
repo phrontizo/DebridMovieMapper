@@ -71,6 +71,11 @@ struct PassTitle {
 /// One upgrade pass: the shared state, and the configuration the pass read when it started. It
 /// reads as the [`AppState`] it wraps (`Deref`), except that `config` is that snapshot, so every
 /// step of the pass, and every helper it calls, sees one configuration from start to end.
+///
+/// `app.config` therefore means two things in this file: on an `UpgradePass` it is the pass's
+/// snapshot (`Arc<Config>`), and on an `AppState` it is the handle (`ConfigHandle`). A helper that
+/// takes an `&UpgradePass` cannot reach the handle by mistake: a field read such as
+/// `app.config.upgrade` on the handle does not compile, and the handle's `get` is not called here.
 struct UpgradePass<'a> {
     app: &'a AppState,
     config: std::sync::Arc<crate::config::Config>,
@@ -7717,8 +7722,7 @@ mod tests {
             ..Default::default()
         });
         let app = app_with(scraper, provider, store.clone());
-        // Budget of 1: only one (the stalest) title may be processed this tick. `app.config` is the
-        // sole strong Arc reference at this point, so `get_mut` succeeds.
+        // Budget of 1: only one (the stalest) title may be processed this tick.
         let mut config = (*app.config.get()).clone();
         config.upgrade.budget_per_tick = Some(1);
         app.config.set(config);
@@ -8191,8 +8195,7 @@ mod tests {
     }
 
     impl DowngradeHarness {
-        /// Flip `allow_resolution_downgrade` on the harness's `Config` (rebuilds the `Arc` since
-        /// `Config` doesn't expose interior mutability).
+        /// Set `allow_resolution_downgrade` in the harness's configuration (`ConfigHandle::set`).
         fn set_allow_downgrade(&mut self, v: bool) {
             let mut cfg = (*self.app.config.get()).clone();
             cfg.allow_resolution_downgrade = v;

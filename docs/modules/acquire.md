@@ -1,8 +1,10 @@
 # `acquire.rs`
 
 `AcquisitionEngine` — **optimistic `acquire`** (SP3): scrape → rank → add the best non-blacklisted candidate → best-effort `select_files` for an already-cached add → record `Pending` → return immediately (no synchronous validation/probe; the verdict is deferred to `observe`).
-The engine holds the `ConfigHandle` (`AcquisitionEngine::new` takes it), not the values: `acquire`, `observe` and `rank_candidates` each read the configuration once, when they start, and keep that snapshot to their end, so a change applies from the next call (`the_engine_ranks_with_the_preferences_set_after_it_was_built`).
-That snapshot gives the quality prefs, `MAX_ACQUIRE_ATTEMPTS`, `STALL_TIMEOUT_SECS` and `ACQUIRE_DEAD_TIMEOUT_SECS`, and the re-acquire `observe` starts for a copy it rejects uses `observe`'s own snapshot (`acquire_under`).
+The engine holds the `ConfigHandle` (`AcquisitionEngine::new` takes it), not the values.
+`acquire_under`, `observe_under` and `rank_candidates_under` take the configuration from the caller, and a run passes its own snapshot: the scan tick to `observe_under`, the reconcile run and the episode monitor's run to `acquire_under`, and a title page's check to `rank_candidates_under` (`tasks.md`, `ui.md`).
+`acquire`, `observe` and `rank_candidates` are the same calls for a caller that is not inside a run: each reads the handle once, when it starts, and keeps that snapshot to its end, so a change applies from the next call (`the_engine_ranks_with_the_preferences_set_after_it_was_built`).
+The configuration gives the quality prefs, `MAX_ACQUIRE_ATTEMPTS`, `STALL_TIMEOUT_SECS` and `ACQUIRE_DEAD_TIMEOUT_SECS`, and the re-acquire `observe` starts for a copy it rejects runs under `observe`'s configuration.
 A save that lands in the middle of an `acquire` does not change that call's preferences (`a_run_keeps_the_configuration_it_started_with`).
 `probe_file` and `audio_unchecked`, which the upgrade engine calls, take the prefs from the caller, so a pass probes under the configuration it started with.
 `rank_candidates` is the scrape, blacklist filter and rank that `acquire` starts with, on its own: it returns the candidates `acquire` would try, best first, and adds and records nothing.

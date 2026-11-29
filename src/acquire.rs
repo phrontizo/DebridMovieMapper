@@ -519,6 +519,15 @@ impl AcquisitionEngine {
         req: &AcquireRequest,
     ) -> Result<Vec<ReleaseInfo>, AppError> {
         let config = self.config.get();
+        self.rank_candidates_under(&config, req).await
+    }
+
+    /// [`Self::rank_candidates`] under `config`, the configuration of the caller's run or request.
+    pub(crate) async fn rank_candidates_under(
+        &self,
+        config: &crate::config::Config,
+        req: &AcquireRequest,
+    ) -> Result<Vec<ReleaseInfo>, AppError> {
         Ok(self
             .scrape_and_rank(&config.acquisition.prefs, req)
             .await?
@@ -597,8 +606,9 @@ impl AcquisitionEngine {
         self.acquire_under(&config, req, provenance).await
     }
 
-    /// [`Self::acquire`] under `config`, which `observe`'s re-acquire passes on from its own start.
-    async fn acquire_under(
+    /// [`Self::acquire`] under `config`: the configuration of the caller's run, which the reconcile
+    /// run, the episode monitor's run and `observe`'s re-acquire pass on from their own start.
+    pub(crate) async fn acquire_under(
         &self,
         config: &crate::config::Config,
         req: AcquireRequest,
@@ -640,12 +650,11 @@ impl AcquisitionEngine {
         // Order-independent idempotency pre-scan over EVERY ranked candidate (owned lookups only;
         // adds stay limited to `MAX_ACQUIRE_ATTEMPTS` add attempts below, and candidates skipped
         // there as already in the account don't count): if ANY is already owned for THIS title,
-        // supplies the
-        // request (`supplies_request`: for a show, the requested episode, or unknown/unsettled
-        // coverage) and is confirmed present on the provider, the request is already acquired —
-        // short-circuit regardless of rank order. Without this, a higher-ranked NON-owned candidate
-        // would be `add_magnet`'d (a DUPLICATE torrent) even though a lower-ranked owned+present
-        // candidate exists. A present owned copy of the show that does NOT provide the episode (a
+        // supplies the request (`supplies_request`: for a show, the requested episode, or
+        // unknown/unsettled coverage) and is confirmed present on the provider, the request is
+        // already acquired — short-circuit regardless of rank order. Without this, a higher-ranked
+        // NON-owned candidate would be `add_magnet`'d (a DUPLICATE torrent) even though a
+        // lower-ranked owned+present candidate exists. A present owned copy of the show that does NOT provide the episode (a
         // pack with only some files selected) is no short-circuit — the episode would never be
         // added — and the add loop never re-adds it either. A transient listing failure (inner
         // `None`) preserves the old idempotent behaviour (treat an owned record as present) rather
@@ -1210,7 +1219,16 @@ impl AcquisitionEngine {
         torrents: &[crate::rd_client::Torrent],
     ) -> std::collections::HashSet<String> {
         let config = self.config.get();
-        let config = config.as_ref();
+        self.observe_under(&config, torrents).await
+    }
+
+    /// [`Self::observe`] under `config`, the configuration of the caller's scan tick, which its
+    /// re-acquires use too.
+    pub(crate) async fn observe_under(
+        &self,
+        config: &crate::config::Config,
+        torrents: &[crate::rd_client::Torrent],
+    ) -> std::collections::HashSet<String> {
         let dead_timeout = dead_timeout(config);
         let stall_timeout = Duration::from_secs(config.acquisition.stall_timeout_secs);
         let mut deleted = std::collections::HashSet::new();

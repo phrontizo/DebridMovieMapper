@@ -253,9 +253,10 @@ struct ScanState {
             (crate::rd_client::TorrentInfo, MediaMetadata),
         ),
     >,
-    /// Ticks since the last daily prune tick, `None` before the first: the start-up tick is one,
-    /// and the next comes once [`prune_every_ticks`] at the tick's own scan interval have passed.
-    since_prune: Option<u64>,
+    /// The seconds of scan interval since the last daily prune tick, `None` before the first: the
+    /// start-up tick is one, and the next is the first tick a day or more after it ([`PRUNE_EVERY`]).
+    /// Each tick adds the interval of its own configuration.
+    since_prune_secs: Option<u64>,
     /// Consecutive wholesale-empty listings, and when the first of them came (see
     /// `empty_listing_is_suspect`).
     consecutive_empty: u32,
@@ -281,7 +282,7 @@ impl ScanState {
         Self {
             seen_torrents,
             tmdb_retry: HashMap::new(),
-            since_prune: None,
+            since_prune_secs: None,
             consecutive_empty: 0,
             first_empty_at: None,
             maintenance_due: false,
@@ -291,12 +292,11 @@ impl ScanState {
     }
 }
 
-/// How many scan ticks at `interval_secs` make a day: the daily prune tick comes once in that many.
-/// The blacklist is pruned on start-up and then roughly daily, so it can't grow unbounded over the
-/// deployment's lifetime (which would also slow the O(total) blacklist read paths).
-fn prune_every_ticks(interval_secs: u64) -> u64 {
-    (86_400 / interval_secs.max(1)).max(1)
-}
+/// How long after a daily prune tick the next one is due, in seconds of scan interval. The blacklist
+/// is pruned on start-up and then roughly daily, so it can't grow unbounded over the deployment's
+/// lifetime (which would also slow the O(total) blacklist read paths). With a scan interval of a
+/// day or more, every tick is a prune tick.
+const PRUNE_EVERY: u64 = 86_400;
 
 /// Fetch again the files of the listed `downloaded` torrents in `fileless` (index into
 /// `current_data`, torrent id), whose cached identification lists no emittable video file, once
@@ -462,11 +462,9 @@ async fn scan_tick(
     } = app;
     // The tick's configuration: a change made while it runs applies from the next tick.
     let config = app.config.get();
-    let is_prune_tick = state
-        .since_prune
-        .is_none_or(|n| n >= prune_every_ticks(config.scan_interval_secs));
+    let is_prune_tick = state.since_prune_secs.is_none_or(|n| n >= PRUNE_EVERY);
     if is_prune_tick {
-        state.since_prune = Some(0);
+        state.since_prune_secs = Some(0);
         state.maintenance_due = true;
         // At start-up and once a day: the gate holds everything back until setup is finished, and
         // every job that skips for it says so at debug only.
@@ -503,7 +501,9 @@ async fn scan_tick(
             Err(e) => warn!("Could not prune the removed hashes: {e}"),
         }
     }
-    state.since_prune = state.since_prune.map(|n| n.saturating_add(1));
+    state.since_prune_secs = state
+        .since_prune_secs
+        .map(|n| n.saturating_add(config.scan_interval_secs));
     // Consume repair replacements (new_id → old_id) before the listing: `prune_health_status` keeps
     // a repaired torrent's health entry only while its replacement is waiting here, so a repair that
     // completes during this tick must still be waiting for the next one. A skipped tick puts them
@@ -569,7 +569,7 @@ async fn scan_tick(
     engine.set_fetching_enabled(setup_finished);
     // The hashes whose listed torrents `observe` deleted (a rejected or dead release), dropped from
     // the listing below so this tick never shows, mirrors or dedups them.
-    let observed_deleted = engine.observe(&torrents).await;
+    let observed_deleted = engine.observe_under(&config, &torrents).await;
 
     if empty_listing_is_suspect(
         torrents.is_empty(),
@@ -3073,10 +3073,12 @@ async fn execute_remove(
 /// the acquisition engine (SP3 optimistic-add), recording the supplied provenance. A title with no
 /// IMDB id anywhere is skipped quietly (it can't be scraped). Its request building is tested
 /// offline ([`build_acquire_request`]); the engine drive itself is `acquire.rs`'s. Returns the
-/// engine's outcome, `None` when the engine wasn't asked.
+/// engine's outcome, `None` when the engine wasn't asked. The engine fetches under `config`, the
+/// configuration of the caller's run.
 #[allow(clippy::too_many_arguments)]
 async fn execute_acquire(
     engine: &AcquisitionEngine,
+    config: &crate::config::Config,
     tmdb: &TmdbClient,
     tmdb_id: u64,
     kind: MediaKind,
@@ -3087,7 +3089,7 @@ async fn execute_acquire(
 ) -> Option<crate::acquire::AcquireOutcome> {
     match build_acquire_request(tmdb, tmdb_id, kind, season, episode, imdb_hint).await {
         Ok(Some(req)) => {
-            let outcome = engine.acquire(req, provenance).await;
+            let outcome = engine.acquire_under(config, req, provenance).await;
             info!("reconcile: acquire tmdb {} -> {:?}", tmdb_id, outcome);
             Some(outcome)
         }
@@ -3110,13 +3112,16 @@ async fn execute_acquire(
 
 /// What one run of `reconcile_wanted` is given besides the shared handles.
 #[derive(Debug, Clone, Copy)]
-pub struct ReconcileRun {
+pub struct ReconcileRun<'a> {
     /// The time of the run (unix secs).
     pub now: u64,
     /// `REMOVAL_DELAY_SECS`: how long a title stays after it left its last list.
     pub removal_delay_secs: u64,
     /// `FETCH_BUDGET_PER_RUN`: how many searches the run may start.
     pub fetch_budget: usize,
+    /// The configuration the run took when it started: every fetch it starts runs under it
+    /// (`AcquisitionEngine::acquire_under`).
+    pub config: &'a crate::config::Config,
 }
 
 /// The fetch-miss slot of one fetch: the episode's when it names one, else the movie's.
@@ -3183,7 +3188,7 @@ pub async fn reconcile_wanted(
     store: &Store,
     read_activity: &Arc<crate::read_activity::ReadActivity>,
     idle_window: Duration,
-    run: ReconcileRun,
+    run: ReconcileRun<'_>,
 ) {
     if store.setup_finished_at().await.is_none() {
         debug!("reconcile: first-start setup is not finished; nothing is fetched or removed");
@@ -3335,7 +3340,7 @@ pub async fn reconcile_wanted(
             continue;
         }
         let outcome = execute_acquire(
-            engine, tmdb, tmdb_id, kind, season, episode, provenance, imdb_id,
+            engine, run.config, tmdb, tmdb_id, kind, season, episode, provenance, imdb_id,
         )
         .await;
         // `None`: the request could not be built, so no search started.
@@ -3726,7 +3731,8 @@ async fn take_finished_listers_off(
 ///
 /// Shows go in [`crate::fetch_pacing::ui_first`] order of the earliest UI entry among their
 /// listers, and each show's episodes in aired order. A [`crate::fetch_pacing::FetchPacer`] admits
-/// at most `fetch_budget` searches, none whose last search found nothing too recently. When a
+/// at most `FETCH_BUDGET_PER_RUN` searches, none whose last search found nothing too recently, and
+/// every fetch runs under `config`, the configuration the run took when it started. When a
 /// show's fetch cannot be built (no IMDB id, or TMDB failed), the rest of its episodes wait for the
 /// next run, since each would fail the same way. A fetch that records a copy of a show on no list
 /// starts it leaving ([`start_leaving_if_unlisted_after_fetch`]). Until first-start setup is
@@ -3739,7 +3745,7 @@ pub async fn monitor_episodes(
     store: &Store,
     assumed: &AssumedCoverage,
     now: u64,
-    fetch_budget: usize,
+    config: &crate::config::Config,
 ) {
     use crate::wanted::Action;
     use std::collections::HashSet;
@@ -3811,6 +3817,7 @@ pub async fn monitor_episodes(
         shows.len(),
         listers_by.len()
     );
+    let fetch_budget = config.watchlist.fetch_budget_per_run;
     let mut pacer = crate::fetch_pacing::FetchPacer::load(store, fetch_budget, now).await;
     // Once an add finds the provider busy, the run acquires no other episode, of this show or any
     // other (as in `reconcile_wanted`). A skipped fetch spends no budget.
@@ -3889,6 +3896,7 @@ pub async fn monitor_episodes(
             }
             let outcome = execute_acquire(
                 engine,
+                config,
                 tmdb,
                 tmdb_id,
                 MediaKind::Series,
@@ -4002,7 +4010,7 @@ pub(crate) mod test_support {
     }
 
     /// [`engine_before_setup`], reading `config`.
-    fn engine_with(
+    pub(super) fn engine_with(
         provider: Arc<dyn DebridProvider>,
         store: Store,
         scraper: Arc<dyn crate::scraper::Scraper>,
@@ -4020,6 +4028,19 @@ pub(crate) mod test_support {
             store,
             config,
         )
+    }
+
+    /// One snapshot of [`test_config`] with removing duplicates off, for a test that hands a run
+    /// its configuration.
+    pub(crate) fn default_config() -> Arc<crate::config::Config> {
+        test_config(false).get()
+    }
+
+    /// [`default_config`] with `FETCH_BUDGET_PER_RUN` at `budget`.
+    pub(crate) fn config_with_budget(budget: usize) -> crate::config::Config {
+        let mut config = (*default_config()).clone();
+        config.watchlist.fetch_budget_per_run = budget;
+        config
     }
 
     /// The configuration of the test apps and engines: every setting at its default, with
@@ -4192,6 +4213,52 @@ pub(crate) mod test_support {
 
     /// A cached stream every scrape returns, whatever title or episode it is asked for (the mock
     /// scraper ignores the request).
+    /// A scraper that answers each search from `answers`, keyed by IMDB id, season and episode
+    /// (nothing for any other search), and on its first search sets the configuration in `save` on
+    /// its handle: an admin's save landing while a run searches.
+    pub(super) struct SavesDuringSearch {
+        pub answers: std::collections::HashMap<
+            (String, Option<u32>, Option<u32>),
+            Vec<crate::release::RawCandidate>,
+        >,
+        pub save: std::sync::Mutex<Option<(crate::config::ConfigHandle, crate::config::Config)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::scraper::Scraper for SavesDuringSearch {
+        async fn find(
+            &self,
+            imdb_id: &str,
+            _kind: crate::scraper::MediaKind,
+            season: Option<u32>,
+            episode: Option<u32>,
+        ) -> Result<Vec<crate::release::RawCandidate>, crate::error::AppError> {
+            if let Some((handle, config)) = self.save.lock().unwrap().take() {
+                handle.set(config);
+            }
+            Ok(self
+                .answers
+                .get(&(imdb_id.to_string(), season, episode))
+                .cloned()
+                .unwrap_or_default())
+        }
+    }
+
+    /// A cached x265 BluRay candidate `hash` named `name`, at `resolution` (such as `2160p`).
+    pub(super) fn candidate_at(
+        hash: &str,
+        name: &str,
+        resolution: &str,
+    ) -> crate::release::RawCandidate {
+        crate::release::RawCandidate {
+            name: format!("Torrentio\n{resolution}"),
+            description: format!("{name}.{resolution}.BluRay.x265\nRD+"),
+            info_hash: hash.into(),
+            file_idx: Some(0),
+            file_name: Some(format!("{name}.{resolution}.BluRay.x265.mkv")),
+        }
+    }
+
     pub(super) fn any_title_candidate(hash: &str) -> crate::release::RawCandidate {
         crate::release::RawCandidate {
             name: "Torrentio\n1080p".into(),
@@ -9517,6 +9584,7 @@ mod reconcile_wanted_tests {
                 now: 10_000_000,
                 removal_delay_secs: 0,
                 fetch_budget: 60,
+                config: &super::test_support::default_config(),
             },
         )
         .await;
@@ -9561,6 +9629,7 @@ mod reconcile_wanted_tests {
         )
         .await;
         let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
+        let config = super::test_support::default_config();
         let run = |now: u64| {
             reconcile_wanted(
                 &engine,
@@ -9573,6 +9642,7 @@ mod reconcile_wanted_tests {
                     now,
                     removal_delay_secs: 604_800,
                     fetch_budget: 60,
+                    config: &config,
                 },
             )
         };
@@ -9690,6 +9760,7 @@ mod reconcile_wanted_tests {
             now: 1_000 + 604_800,
             removal_delay_secs: 604_800,
             fetch_budget: 60,
+            config: &super::test_support::default_config(),
         };
         assert_eq!(
             plan_reconcile_ops(
@@ -9775,6 +9846,7 @@ mod reconcile_wanted_tests {
                 now: 1_000 + 604_800,
                 removal_delay_secs: 604_800,
                 fetch_budget: 60,
+                config: &super::test_support::default_config(),
             },
         )
         .await;
@@ -9864,6 +9936,7 @@ mod reconcile_wanted_tests {
                 now: 100,
                 removal_delay_secs: 0,
                 fetch_budget: 60,
+                config: &super::test_support::default_config(),
             },
         )
         .await;
@@ -9937,6 +10010,7 @@ mod reconcile_wanted_tests {
                     now,
                     removal_delay_secs: 604_800,
                     fetch_budget,
+                    config: &super::test_support::default_config(),
                 },
             )
             .await
@@ -10208,6 +10282,7 @@ mod reconcile_wanted_tests {
                     now: 1000,
                     removal_delay_secs: 604_800,
                     fetch_budget: 60,
+                    config: &super::test_support::default_config(),
                 },
             )
             .await;
@@ -10225,6 +10300,87 @@ mod reconcile_wanted_tests {
         }
     }
 
+    /// Review focus 3: a reconcile run fetches every title under the configuration it took when it
+    /// started. Two listed movies each have a 1080p and a 2160p release, and the ceiling is 1080p;
+    /// a save that raises it to 2160p lands during the first search, and the second movie is still
+    /// fetched under the 1080p ceiling.
+    #[tokio::test]
+    async fn a_reconcile_run_fetches_every_title_under_the_configuration_it_started_with() {
+        use super::test_support::{candidate_at, SavesDuringSearch};
+        use crate::test_loopback::routes::{spawn, Reply};
+        let store = mem_store();
+        super::test_support::finish_setup(&store).await;
+        list_movie(&store, 10, EntryOrigin::Ui, 5).await;
+        list_movie(&store, 20, EntryOrigin::Ui, 6).await;
+        let details = r#"{"title":"Some Title","release_date":"2020-01-01","original_language":"en","spoken_languages":[]}"#;
+        let server = spawn(vec![
+            ("/movie/10?api_key=k", Reply::json(details)),
+            ("/movie/20?api_key=k", Reply::json(details)),
+        ])
+        .await;
+        let tmdb =
+            Arc::new(TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap());
+        let handle =
+            crate::config::ConfigHandle::new((*super::test_support::default_config()).clone());
+        let mut raised = (*handle.get()).clone();
+        raised.acquisition.prefs.max_resolution = crate::config::MaxResolution::P2160;
+        let answers = [10, 20]
+            .into_iter()
+            .map(|id| {
+                let releases = ["1080p", "2160p"]
+                    .map(|res| candidate_at(&format!("h{id}-{res}"), "Some.Title.2020", res));
+                ((format!("tt000000{id}"), None, None), releases.to_vec())
+            })
+            .collect();
+        let scraper = Arc::new(SavesDuringSearch {
+            answers,
+            save: std::sync::Mutex::new(Some((handle.clone(), raised))),
+        });
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            added: added.clone(),
+            ..Default::default()
+        });
+        let engine = super::test_support::engine_with(
+            provider.clone(),
+            store.clone(),
+            scraper,
+            None,
+            tmdb.clone(),
+            handle.clone(),
+        );
+        let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
+
+        let config = handle.get();
+        reconcile_wanted(
+            &engine,
+            &provider,
+            &tmdb,
+            &store,
+            &idle,
+            Duration::from_secs(300),
+            ReconcileRun {
+                now: 1000,
+                removal_delay_secs: 604_800,
+                fetch_budget: 60,
+                config: &config,
+            },
+        )
+        .await;
+
+        assert_eq!(
+            handle.get().acquisition.prefs.max_resolution,
+            crate::config::MaxResolution::P2160,
+            "the save landed during the run"
+        );
+        let mut added = added.lock().unwrap().clone();
+        added.sort();
+        assert_eq!(
+            added,
+            vec!["h10-1080p".to_string(), "h20-1080p".to_string()]
+        );
+    }
+
     /// One reconcile run and one episode-monitor run at 10 000 000, with a seven-day delay.
     async fn reconcile_and_monitor(
         engine: &AcquisitionEngine,
@@ -10237,6 +10393,7 @@ mod reconcile_wanted_tests {
             now: 10_000_000,
             removal_delay_secs: 604_800,
             fetch_budget: 60,
+            config: &super::test_support::default_config(),
         };
         reconcile_wanted(
             engine,
@@ -10249,7 +10406,16 @@ mod reconcile_wanted_tests {
         )
         .await;
         let assumed = AssumedCoverage::default();
-        monitor_episodes(engine, provider, tmdb, store, &assumed, run.now, 60).await;
+        monitor_episodes(
+            engine,
+            provider,
+            tmdb,
+            store,
+            &assumed,
+            run.now,
+            &super::test_support::default_config(),
+        )
+        .await;
     }
 
     /// Until setup is finished, neither the reconcile job nor the episode monitor lists the
@@ -10386,6 +10552,7 @@ mod reconcile_wanted_tests {
             now: 10_000_000,
             removal_delay_secs: 604_800,
             fetch_budget: 60,
+            config: &super::test_support::default_config(),
         };
         reconcile_wanted(
             &engine,
@@ -10401,7 +10568,16 @@ mod reconcile_wanted_tests {
 
         engine.set_fetching_enabled(false);
         let assumed = AssumedCoverage::default();
-        monitor_episodes(&engine, &provider, &tmdb, &store, &assumed, run.now, 60).await;
+        monitor_episodes(
+            &engine,
+            &provider,
+            &tmdb,
+            &store,
+            &assumed,
+            run.now,
+            &super::test_support::default_config(),
+        )
+        .await;
         assert_eq!(
             scraper.asked(),
             vec!["tt00000010".to_string(), "tt00000020".to_string()]
@@ -10856,7 +11032,7 @@ mod monitor_episodes_tests {
             &store,
             &AssumedCoverage::default(),
             100,
-            60,
+            &super::test_support::default_config(),
         )
         .await;
 
@@ -10903,7 +11079,7 @@ mod monitor_episodes_tests {
             &store,
             &AssumedCoverage::default(),
             100,
-            60,
+            &super::test_support::default_config(),
         )
         .await;
         assert!(server.requests().is_empty(), "{:?}", server.requests());
@@ -10981,7 +11157,8 @@ mod monitor_episodes_tests {
         )
         .await;
         let assumed = AssumedCoverage::default();
-        let run = || monitor_episodes(&engine, &provider, &tmdb, &store, &assumed, 100, 60);
+        let config = super::test_support::default_config();
+        let run = || monitor_episodes(&engine, &provider, &tmdb, &store, &assumed, 100, &config);
 
         run().await;
         let first = listings.load(Ordering::SeqCst);
@@ -11070,7 +11247,7 @@ mod monitor_episodes_tests {
             &store,
             &AssumedCoverage::default(),
             100,
-            60,
+            &super::test_support::default_config(),
         )
         .await;
         assert_eq!(
@@ -11144,10 +11321,87 @@ mod monitor_episodes_tests {
                 store,
                 &AssumedCoverage::default(),
                 now,
-                fetch_budget,
+                &super::test_support::config_with_budget(fetch_budget),
             )
             .await
         }
+    }
+
+    /// Review focus 3: an episode monitor run fetches every episode under the configuration it
+    /// took when it started. Show 7's two aired episodes each have a 1080p and a 2160p release,
+    /// and the ceiling is 1080p; a save that raises it to 2160p lands during the first search, and
+    /// the second episode is still fetched under the 1080p ceiling.
+    #[tokio::test]
+    async fn an_episode_run_fetches_under_the_configuration_it_started_with() {
+        use super::test_support::{candidate_at, SavesDuringSearch};
+        let store = Store::in_memory();
+        super::test_support::finish_setup(&store).await;
+        super::test_support::list(&store, "u1", MediaType::Show, 7, EntryOrigin::Ui, 10).await;
+        show_7_status(&store, None).await;
+        let routes = show_routes(7, &[1]);
+        let server = crate::test_loopback::routes::spawn(
+            routes
+                .iter()
+                .map(|(t, r)| (t.as_str(), r.clone()))
+                .collect(),
+        )
+        .await;
+        let tmdb =
+            Arc::new(TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap());
+        let handle =
+            crate::config::ConfigHandle::new((*super::test_support::default_config()).clone());
+        let mut raised = (*handle.get()).clone();
+        raised.acquisition.prefs.max_resolution = crate::config::MaxResolution::P2160;
+        let answers = [1, 2]
+            .into_iter()
+            .map(|e| {
+                let name = format!("Some.Show.S01E0{e}");
+                let releases =
+                    ["1080p", "2160p"].map(|res| candidate_at(&format!("e{e}-{res}"), &name, res));
+                (
+                    ("tt0000007".to_string(), Some(1), Some(e)),
+                    releases.to_vec(),
+                )
+            })
+            .collect();
+        let scraper = Arc::new(SavesDuringSearch {
+            answers,
+            save: std::sync::Mutex::new(Some((handle.clone(), raised))),
+        });
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(crate::provider::MockProvider {
+            added: added.clone(),
+            ..Default::default()
+        });
+        let engine = super::test_support::engine_with(
+            provider.clone(),
+            store.clone(),
+            scraper,
+            None,
+            tmdb.clone(),
+            handle.clone(),
+        );
+
+        let config = handle.get();
+        monitor_episodes(
+            &engine,
+            &provider,
+            &tmdb,
+            &store,
+            &AssumedCoverage::default(),
+            NOW,
+            &config,
+        )
+        .await;
+
+        assert_eq!(
+            handle.get().acquisition.prefs.max_resolution,
+            crate::config::MaxResolution::P2160,
+            "the save landed during the run"
+        );
+        let mut added = added.lock().unwrap().clone();
+        added.sort();
+        assert_eq!(added, vec!["e1-1080p".to_string(), "e2-1080p".to_string()]);
     }
 
     /// TMDB routes for show `tmdb_id`: it has `seasons`, and season 1 holds episodes 1 and 2,
@@ -11828,7 +12082,7 @@ mod monitor_episodes_tests {
             store,
             &AssumedCoverage::default(),
             now,
-            60,
+            &super::test_support::default_config(),
         )
         .await;
     }
@@ -12586,6 +12840,100 @@ mod scan_tick_tests {
         async fn invalidate(&self, l: &crate::provider::FileLocator) {
             self.inner.invalidate(l).await
         }
+    }
+
+    /// A provider that answers as `inner` and, the first time it is listed, sets the configuration
+    /// in `save` on its handle: an admin's save landing while a scan tick lists the account.
+    struct SavesDuringListing {
+        inner: MockProvider,
+        save: Mutex<Option<(crate::config::ConfigHandle, crate::config::Config)>>,
+    }
+    impl std::fmt::Debug for SavesDuringListing {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("SavesDuringListing")
+        }
+    }
+    #[async_trait::async_trait]
+    impl DebridProvider for SavesDuringListing {
+        fn name(&self) -> &'static str {
+            "saves-during-listing"
+        }
+        async fn get_torrents(&self) -> Result<Vec<Torrent>, reqwest::Error> {
+            if let Some((handle, config)) = self.save.lock().unwrap().take() {
+                handle.set(config);
+            }
+            self.inner.get_torrents().await
+        }
+        async fn get_torrent_info(&self, id: &str) -> Result<TorrentInfo, reqwest::Error> {
+            self.inner.get_torrent_info(id).await
+        }
+        async fn add_magnet(
+            &self,
+            magnet: &str,
+        ) -> Result<crate::rd_client::AddMagnetResponse, reqwest::Error> {
+            self.inner.add_magnet(magnet).await
+        }
+        async fn select_files(&self, t: &str, f: &str) -> Result<(), reqwest::Error> {
+            self.inner.select_files(t, f).await
+        }
+        async fn delete_torrent(&self, id: &str) -> Result<(), reqwest::Error> {
+            self.inner.delete_torrent(id).await
+        }
+        async fn resolve_url(
+            &self,
+            l: &crate::provider::FileLocator,
+        ) -> Result<String, crate::error::AppError> {
+            self.inner.resolve_url(l).await
+        }
+        async fn invalidate(&self, l: &crate::provider::FileLocator) {
+            self.inner.invalidate(l).await
+        }
+    }
+
+    /// Review focus 3: a scan tick's `observe` runs under the configuration the tick took when it
+    /// started. A `Pending` copy added 300 s ago is absent from the listing; under the tick's
+    /// 600 s dead timeout it waits. A save that lowers the timeout to 120 s lands while the tick
+    /// lists the account, and that tick still does not reap the copy; the next tick does.
+    #[tokio::test]
+    async fn a_scan_tick_observes_under_the_configuration_it_started_with() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let pending = OwnedRecord {
+            added_at: crate::now_unix_secs() - 300,
+            ..movie_record(1, OwnedStatus::Pending, 1080)
+        };
+        store.put_owned("hpend".into(), pending).await.unwrap();
+        let provider = Arc::new(SavesDuringListing {
+            // Another torrent keeps the listing from being empty, which `observe` never reaps on.
+            inner: MockProvider {
+                torrents: vec![listed("tother", "hother")],
+                ..Default::default()
+            },
+            save: Mutex::new(None),
+        });
+        let app = super::test_support::test_app(store.clone(), provider.clone(), None, false).await;
+        assert_eq!(app.config.get().acquisition.acquire_dead_timeout_secs, 600);
+        let mut shorter = (*app.config.get()).clone();
+        shorter.acquisition.acquire_dead_timeout_secs = 120;
+        *provider.save.lock().unwrap() = Some((app.config.clone(), shorter));
+        let mut state = ScanState::new(HashMap::new());
+
+        scan_tick(&app, &mut state, &mut shutdown).await;
+        assert_eq!(
+            app.config.get().acquisition.acquire_dead_timeout_secs,
+            120,
+            "the save landed during the tick"
+        );
+        assert!(
+            store.get_owned("hpend".into()).await.is_some(),
+            "the tick observed under the 600 s it started with"
+        );
+
+        scan_tick(&app, &mut state, &mut shutdown).await;
+        assert!(
+            store.get_owned("hpend".into()).await.is_none(),
+            "the next tick started with 120 s"
+        );
     }
 
     /// Every title check is a mismatch (the release is not the requested title).
@@ -13790,7 +14138,7 @@ mod scan_tick_tests {
         )
         .await;
         assert!(!logs.contains(SAYS), "the next tick: {logs}");
-        state.since_prune = Some(prune_every_ticks(60));
+        state.since_prune_secs = Some(PRUNE_EVERY);
         let (_, logs) = crate::test_log::capture_async(
             tracing::Level::WARN,
             scan_tick(&app, &mut state, &mut shutdown),
@@ -13910,41 +14258,59 @@ mod scan_tick_tests {
         );
     }
 
-    /// The daily prune tick comes once in as many ticks as make a day at the scan interval the
-    /// configuration holds now: at 60 s the tick after the start-up one is 1 440 ticks away, and
-    /// once the interval is 12 hours it is the second tick after the last one.
+    /// The daily prune tick is the first tick a day or more after the last one, each tick counting
+    /// the scan interval of its own configuration, so a change of the interval neither brings the
+    /// next one forward nor puts it off. At 6 hours the ticks come at 0, 6, 12 and 18 hours; with
+    /// the interval raised to 12 hours before the 18-hour tick, that tick is no prune tick (18 hours
+    /// have passed) and the 30-hour one is. From 12 hours lowered to 6 before the 24-hour tick, the
+    /// 24-hour tick is a prune tick.
     #[tokio::test]
     async fn the_daily_maintenance_tick_follows_a_changed_scan_interval() {
         let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
         let app =
             super::test_support::app_before_setup(Store::in_memory(), provider, None, false).await;
-        assert_eq!(app.config.get().scan_interval_secs, 60);
-        let mut state = ScanState::new(HashMap::new());
-        assert!(
-            a_prune_tick(&app, &mut state, &mut shutdown).await,
-            "tick 0"
-        );
-        assert!(
-            !a_prune_tick(&app, &mut state, &mut shutdown).await,
-            "tick 1"
-        );
+        let scan_every = |secs: u64| {
+            let mut config = (*app.config.get()).clone();
+            config.scan_interval_secs = secs;
+            app.config.set(config);
+        };
 
-        let mut twice_a_day = (*app.config.get()).clone();
-        twice_a_day.scan_interval_secs = 43_200;
-        app.config.set(twice_a_day);
-        assert!(
-            a_prune_tick(&app, &mut state, &mut shutdown).await,
-            "tick 2"
-        );
-        assert!(
-            !a_prune_tick(&app, &mut state, &mut shutdown).await,
-            "tick 3"
-        );
-        assert!(
-            a_prune_tick(&app, &mut state, &mut shutdown).await,
-            "tick 4"
-        );
+        scan_every(21_600);
+        let mut state = ScanState::new(HashMap::new());
+        for (hours, prunes) in [(0, true), (6, false), (12, false)] {
+            assert_eq!(
+                a_prune_tick(&app, &mut state, &mut shutdown).await,
+                prunes,
+                "raised, {hours} h"
+            );
+        }
+        scan_every(43_200);
+        for (hours, prunes) in [(18, false), (30, true)] {
+            assert_eq!(
+                a_prune_tick(&app, &mut state, &mut shutdown).await,
+                prunes,
+                "raised, {hours} h"
+            );
+        }
+
+        scan_every(43_200);
+        let mut state = ScanState::new(HashMap::new());
+        for (hours, prunes) in [(0, true), (12, false)] {
+            assert_eq!(
+                a_prune_tick(&app, &mut state, &mut shutdown).await,
+                prunes,
+                "lowered, {hours} h"
+            );
+        }
+        scan_every(21_600);
+        for (hours, prunes) in [(24, true), (30, false)] {
+            assert_eq!(
+                a_prune_tick(&app, &mut state, &mut shutdown).await,
+                prunes,
+                "lowered, {hours} h"
+            );
+        }
     }
 
     /// Before setup is finished, `observe` leaves the dead torrent and its record in place, and the
@@ -14112,6 +14478,7 @@ mod scan_tick_tests {
             now: crate::now_unix_secs(),
             removal_delay_secs: 604_800,
             fetch_budget: 60,
+            config: &super::test_support::default_config(),
         };
         reconcile_wanted(
             &engine,
