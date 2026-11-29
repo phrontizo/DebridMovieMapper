@@ -15,6 +15,8 @@ A settings record that cannot be read, or a seed that cannot be written, prints 
 `exit_on_start_up_error` drops the store before it exits, since `process::exit` runs no destructors and a database left open would need a repair at the next open.
 A seed that has been written stays written when `main` then exits for a missing provider or TMDB key, and a later start reads the record and not the environment.
 The Jellyfin client is built from `Config::jellyfin` (`JellyfinClient::from_config`).
+Once the clients are built, `main` puts the `Config` behind a `config::ConfigHandle`, which the acquisition engine, the `AppState` and the WebDAV file system (`DebridFileSystem::with_config`) share, and from then on each reads it through the handle.
+The listen port is read from it once, when the listener binds.
 Once the configuration is built, and before the UI or the scheduler starts, it applies the password reset with `users::reset_password_from_settings`, which logs its outcome at warn and never stops start-up (`users.md`).
 The accept loop is `serve(listener, max_connections, max_rejecters, handler, shutdown)`.
 It holds the connection semaphore, the 503 rejecter (capped by `MAX_REJECTERS`) and the keepalive setup.

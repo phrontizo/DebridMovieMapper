@@ -71,9 +71,10 @@ pub struct DebridFileSystem {
     repair_manager: Arc<RepairManager>,
     http_client: reqwest::Client,
     read_activity: Arc<crate::read_activity::ReadActivity>,
-    /// Size of the FIRST read-ahead fetch on each opened media file (later reads use `BUFFER_SIZE`).
-    /// Defaults to `BUFFER_SIZE` (no enlargement); `with_first_read_bytes` sets it from config.
-    first_read_bytes: u64,
+    /// The running configuration, read at each open for the size of the FIRST read-ahead fetch on
+    /// the opened media file (`CDN_FIRST_READ_MB`; later reads use `BUFFER_SIZE`). With none
+    /// (`with_config` not called) the first fetch is `BUFFER_SIZE`, no enlargement.
+    config: Option<crate::config::ConfigHandle>,
 }
 
 impl DebridFileSystem {
@@ -90,16 +91,28 @@ impl DebridFileSystem {
             repair_manager,
             http_client,
             read_activity,
-            first_read_bytes: BUFFER_SIZE as u64,
+            config: None,
         }
     }
 
-    /// Set the first-read-ahead window (from `Config::cdn_first_read_bytes`). Clamped to
-    /// [`BUFFER_SIZE`, `MAX_FETCH_SIZE`] so it can never undercut the normal window or exceed the
-    /// per-fetch cap, regardless of the configured value.
-    pub fn with_first_read_bytes(mut self, bytes: u64) -> Self {
-        self.first_read_bytes = bytes.clamp(BUFFER_SIZE as u64, MAX_FETCH_SIZE as u64);
+    /// Read the first-read-ahead window from `config` (`Config::cdn_first_read_bytes`) each time a
+    /// file is opened, so a change applies to the files opened after it; a file already open keeps
+    /// the window it was opened with.
+    pub fn with_config(mut self, config: crate::config::ConfigHandle) -> Self {
+        self.config = Some(config);
         self
+    }
+
+    /// The first-read-ahead window for a file opened now: the configured one, clamped to
+    /// [`BUFFER_SIZE`, `MAX_FETCH_SIZE`] so it can never undercut the normal window or exceed the
+    /// per-fetch cap, regardless of the configured value; `BUFFER_SIZE` with no configuration.
+    fn first_read_bytes(&self) -> u64 {
+        self.config
+            .as_ref()
+            .map_or(BUFFER_SIZE as u64, |config| {
+                config.get().cdn_first_read_bytes
+            })
+            .clamp(BUFFER_SIZE as u64, MAX_FETCH_SIZE as u64)
     }
 
     /// Resolve a path to a VfsNode reference without cloning.
@@ -218,7 +231,7 @@ impl DavFileSystem for DebridFileSystem {
                         read_activity: self.read_activity.clone(),
                         modified_time,
                         confirmed_read: false,
-                        first_read_bytes: self.first_read_bytes,
+                        first_read_bytes: self.first_read_bytes(),
                     }) as Box<dyn DavFile>)
                 }
                 Payload::Virtual {
@@ -2517,9 +2530,9 @@ mod provider_abstraction_tests {
     #[tokio::test]
     async fn first_read_window_is_the_files_first_read_bytes() {
         // A file whose `first_read_bytes` is BUFFER_SIZE (`DebridFileSystem::new`'s own default,
-        // kept when `with_first_read_bytes` isn't called) makes a BUFFER_SIZE cold fetch, i.e. no
+        // kept when `with_config` isn't called) makes a BUFFER_SIZE cold fetch, i.e. no
         // enlargement. Production always applies the configured CDN_FIRST_READ_MB (default 8 MB)
-        // through `with_first_read_bytes` in main.rs.
+        // through `with_config` in main.rs, read at each open.
         let total = 100 * 1024 * 1024u64;
         let (url, _conns, ranges) = spawn_keepalive_206(total).await;
         let mut f = proxied_for(url, 0, total); // proxied_for sets first_read_bytes = BUFFER_SIZE
@@ -2528,19 +2541,92 @@ mod provider_abstraction_tests {
         assert_eq!(r[0], (0, BUFFER_SIZE as u64 - 1));
     }
 
+    /// The first-read size comes from the configuration when a file is opened: a file opened after
+    /// `CDN_FIRST_READ_MB` changes makes its first CDN fetch at the new size, and a file opened
+    /// before keeps the size it was opened with, however late it reads.
+    #[tokio::test]
+    async fn a_file_opened_after_a_change_uses_the_new_first_read_size() {
+        use dav_server::fs::{DavFileSystem, OpenOptions};
+        let mib = 1024 * 1024u64;
+        let total = 100 * mib;
+        let (url, _conns, ranges) = spawn_keepalive_206(total).await;
+        let (info, meta) = one_movie_torrents().remove(0);
+        let file = crate::rd_client::TorrentFile {
+            bytes: total,
+            ..info.files[0].clone()
+        };
+        let info = crate::rd_client::TorrentInfo {
+            bytes: total,
+            files: vec![file],
+            ..info
+        };
+        let vfs = DebridVfs::build(vec![(info, meta)], &crate::vfs::SelectionMap::new());
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            resolved_url: Some(url),
+            ..Default::default()
+        });
+        let mut config = crate::config::Config::from_parts(
+            None,
+            Some("tb".into()),
+            Some("k".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        config.cdn_first_read_bytes = 2 * mib;
+        let handle = crate::config::ConfigHandle::new(config.clone());
+        let fs = DebridFileSystem::new(
+            provider.clone(),
+            Arc::new(RwLock::new(vfs)),
+            Arc::new(RepairManager::new(provider)),
+            reqwest::Client::new(),
+            Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
+        )
+        .with_config(handle.clone());
+        let path = DavPath::new("/Movies/Test Movie [tmdbid-123]/Test.mkv").unwrap();
+
+        let mut before = DavFileSystem::open(&fs, &path, OpenOptions::default())
+            .await
+            .unwrap();
+        config.cdn_first_read_bytes = 8 * mib;
+        handle.set(config);
+        let mut after = DavFileSystem::open(&fs, &path, OpenOptions::default())
+            .await
+            .unwrap();
+        after.read_bytes(8).await.unwrap();
+        before.read_bytes(8).await.unwrap();
+
+        assert_eq!(
+            *ranges.lock().unwrap(),
+            vec![(0, 8 * mib - 1), (0, 2 * mib - 1)],
+            "the file opened after the change reads 8 MB first, the one opened before 2 MB"
+        );
+    }
+
     #[test]
-    fn with_first_read_bytes_clamps_to_buffer_size_and_max_fetch_size() {
-        assert_eq!(one_movie_fs().first_read_bytes, BUFFER_SIZE as u64);
+    fn the_configured_first_read_bytes_are_clamped_to_buffer_size_and_max_fetch_size() {
+        assert_eq!(one_movie_fs().first_read_bytes(), BUFFER_SIZE as u64);
         let mib = 1024 * 1024u64;
         for (configured, applied) in [
             (0, BUFFER_SIZE as u64),
             (8 * mib, 8 * mib),
             (u64::MAX, MAX_FETCH_SIZE as u64),
         ] {
+            let mut config = crate::config::Config::from_parts(
+                None,
+                Some("tb".into()),
+                Some("k".into()),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            config.cdn_first_read_bytes = configured;
             assert_eq!(
                 one_movie_fs()
-                    .with_first_read_bytes(configured)
-                    .first_read_bytes,
+                    .with_config(crate::config::ConfigHandle::new(config))
+                    .first_read_bytes(),
                 applied,
                 "configured {configured}"
             );

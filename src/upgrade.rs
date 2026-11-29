@@ -68,6 +68,32 @@ struct PassTitle {
     rec: OwnedRecord,
 }
 
+/// One upgrade pass: the shared state, and the configuration the pass read when it started. It
+/// reads as the [`AppState`] it wraps (`Deref`), except that `config` is that snapshot, so every
+/// step of the pass, and every helper it calls, sees one configuration from start to end.
+struct UpgradePass<'a> {
+    app: &'a AppState,
+    config: std::sync::Arc<crate::config::Config>,
+}
+
+impl<'a> UpgradePass<'a> {
+    /// A pass over `app` under the configuration it holds now.
+    fn new(app: &'a AppState) -> Self {
+        Self {
+            app,
+            config: app.config.get(),
+        }
+    }
+}
+
+impl std::ops::Deref for UpgradePass<'_> {
+    type Target = AppState;
+
+    fn deref(&self) -> &AppState {
+        self.app
+    }
+}
+
 /// Run one upgrade tick over `app`: re-score a budgeted batch of owned titles. For MOVIES, stage any
 /// cached meaningful upgrade and — unless a player is reading a copy the swap changes — swap
 /// selection + prune the old torrent.
@@ -101,6 +127,16 @@ where
     A: Fn(u64) -> AFut,
     AFut: Future<Output = crate::tasks::AiredEpisodes>,
 {
+    // The pass's configuration, read once: every step below reads it through `app.config`, so a
+    // change made while the pass runs applies from the next pass.
+    let pass = UpgradePass::new(app);
+    let app = &pass;
+    // The scheduler runs no pass while the engine is off; this covers a change that turned it off
+    // between the scheduler's look and this pass's read.
+    if !app.config.upgrade.enabled() {
+        debug!("upgrade: the upgrade engine is off; skipping the pass");
+        return;
+    }
     // A swap deletes the copies it replaces, so nothing is upgraded until an admin has finished
     // first-start setup.
     if app.store.setup_finished_at().await.is_none() {
@@ -608,13 +644,23 @@ where
 /// Whether a staging probe for the in-hand representative `rec`, or for ANY owned record in
 /// `hashes` (the show paths probe with each record's own request), would check no audio language
 /// ([`crate::acquire::AcquisitionEngine::audio_unchecked`]).
-async fn audio_unchecked_in_group(app: &AppState, hashes: &[String], rec: &OwnedRecord) -> bool {
-    if app.engine.audio_unchecked(&rec.request) {
+async fn audio_unchecked_in_group(
+    app: &UpgradePass<'_>,
+    hashes: &[String],
+    rec: &OwnedRecord,
+) -> bool {
+    if app
+        .engine
+        .audio_unchecked(&app.config.acquisition.prefs, &rec.request)
+    {
         return true;
     }
     for h in hashes {
         if let Some(r) = app.store.get_owned(h.clone()).await {
-            if app.engine.audio_unchecked(&r.request) {
+            if app
+                .engine
+                .audio_unchecked(&app.config.acquisition.prefs, &r.request)
+            {
                 return true;
             }
         }
@@ -629,14 +675,22 @@ async fn audio_unchecked_in_group(app: &AppState, hashes: &[String], rec: &Owned
 /// adopt it as a checked copy and prune the one it replaces; like any `Accept` it is discarded
 /// without blacklisting.
 async fn staging_probe(
-    app: &AppState,
+    app: &UpgradePass<'_>,
     info: &crate::rd_client::TorrentInfo,
     hash: &str,
     file_path: &str,
     req: &crate::store::AcquireRequest,
 ) -> crate::acquire::VerifyResult {
-    match app.engine.probe_file(info, hash, file_path, req).await {
-        crate::acquire::VerifyResult::Pass if app.engine.audio_unchecked(req) => {
+    match app
+        .engine
+        .probe_file(&app.config.acquisition.prefs, info, hash, file_path, req)
+        .await
+    {
+        crate::acquire::VerifyResult::Pass
+            if app
+                .engine
+                .audio_unchecked(&app.config.acquisition.prefs, req) =>
+        {
             crate::acquire::VerifyResult::Accept
         }
         verdict => verdict,
@@ -687,7 +741,7 @@ impl StagedReject {
 /// A rejected candidate is deleted, and a wrong title (`WrongTitle`) or a probe reject (its reason)
 /// is blacklisted under `(kind, tmdb_id)`. Each site maps the [`StagedReject`] to its own next step.
 async fn check_staged(
-    app: &AppState,
+    app: &UpgradePass<'_>,
     staged: StagedCandidate<'_>,
     path: &str,
     kind: MediaKind,
@@ -821,7 +875,10 @@ async fn persist_title_languages(
 /// no longer masquerades as "best" and block its own corrective downgrade — e.g. owning only a 2160p
 /// copy under a 1080p ceiling must baseline off its (heavily penalised) effective score so a
 /// within-ceiling cached candidate can be recognised as an improvement.
-async fn best_owned_quality(app: &AppState, owned_hashes: &[String]) -> Option<QualitySummary> {
+async fn best_owned_quality(
+    app: &UpgradePass<'_>,
+    owned_hashes: &[String],
+) -> Option<QualitySummary> {
     let prefs = &app.config.acquisition.prefs;
     let ceiling = prefs.max_resolution.height();
     let key = |q: &QualitySummary| {
@@ -868,7 +925,7 @@ async fn best_owned_quality(app: &AppState, owned_hashes: &[String]) -> Option<Q
 /// The highest resolution among the owned copies `hashes` that sit within the `MAX_RESOLUTION`
 /// ceiling, known quality or not (0 when none does or none records one): the floor a corrective
 /// downgrade must not go below ([`drop_downgrades_below`]).
-async fn within_ceiling_floor(app: &AppState, hashes: &[String]) -> u16 {
+async fn within_ceiling_floor(app: &UpgradePass<'_>, hashes: &[String]) -> u16 {
     let ceiling = app.config.acquisition.prefs.max_resolution.height();
     let mut floor = 0;
     for h in hashes {
@@ -905,7 +962,7 @@ fn drop_downgrades_below(
 /// which prunes EVERY owned hash) would delete an over-ceiling engine copy (acquired under a
 /// previously-higher ceiling, so it still carries a known `quality`) as collateral of a
 /// within-ceiling upgrade, silently discarding content. With the flag on, every copy is prunable.
-async fn supersede_hashes(app: &AppState, owned_hashes: &[String]) -> Vec<String> {
+async fn supersede_hashes(app: &UpgradePass<'_>, owned_hashes: &[String]) -> Vec<String> {
     if app.config.allow_resolution_downgrade {
         return owned_hashes.to_vec();
     }
@@ -935,7 +992,7 @@ async fn supersede_hashes(app: &AppState, owned_hashes: &[String]) -> Vec<String
 /// Always `false` when the flag is on (the gated downgrade path handles it) or when the slot has no
 /// selection / points outside the group / at a within-ceiling copy.
 async fn served_slot_is_retained_over_ceiling(
-    app: &AppState,
+    app: &UpgradePass<'_>,
     slot: &str,
     owned_hashes: &[String],
 ) -> bool {
@@ -1292,7 +1349,7 @@ fn known_unverifiable(r: &release::ReleaseInfo) -> bool {
 /// only lowers the candidate's score). `score()`'s hard filters don't depend on audio, so these prefs
 /// filter exactly what the raw ones do.
 fn ordering_prefs(
-    app: &AppState,
+    app: &UpgradePass<'_>,
     req: &crate::store::AcquireRequest,
 ) -> crate::config::QualityPrefs {
     app.config.acquisition.prefs.with_resolved_audio(
@@ -1319,7 +1376,7 @@ fn ordering_prefs(
 /// `is_target_improvement` only rates a lower-resolution candidate as improving when the owned copy
 /// is over the ceiling.
 async fn rank_changes(
-    app: &AppState,
+    app: &UpgradePass<'_>,
     media: MediaKind,
     tmdb_id: u64,
     raws: &[release::RawCandidate],
@@ -1419,7 +1476,7 @@ async fn rank_changes(
 /// the flag OFF is logged (preview, including the current/old hash being downgraded) and rejected;
 /// with the flag ON it proceeds.
 fn downgrade_allowed_or_log(
-    app: &AppState,
+    app: &UpgradePass<'_>,
     tmdb_id: u64,
     imp: release::Improvement,
     old_hash: &str,
@@ -1446,7 +1503,7 @@ fn downgrade_allowed_or_log(
 
 /// Stage + (idle-gated) swap a single movie title. Returns Err(reason) on a non-fatal skip.
 async fn try_upgrade_movie(
-    app: &AppState,
+    app: &UpgradePass<'_>,
     tmdb_id: u64,
     owned_hashes: &[String],
     owned_rec: &OwnedRecord,
@@ -1674,7 +1731,7 @@ async fn staged_torrent_info(
 /// Verified with sticky provenance, and return (hash, torrent_id, selected_file_path). On any
 /// failure the candidate is cleaned up and the current release is left untouched (non-destructive).
 async fn stage_and_verify(
-    app: &AppState,
+    app: &UpgradePass<'_>,
     tmdb_id: u64,
     base_req: &crate::store::AcquireRequest,
     cand: &release::ReleaseInfo,
@@ -2292,10 +2349,10 @@ static EPISODE_RANGE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock
 /// skipped without staging for the rest of the process's life (staging it again would only repeat
 /// the add + poll + delete on every visit). In memory only: kept out of the acquisition blacklist,
 /// which would also keep the pack from being acquired for one of its episodes. Scoped to one
-/// `AppState` (by its `config`; a `Weak` keeps the address from being reused), so separate states
+/// `AppState` (by its `engine`; a `Weak` keeps the address from being reused), so separate states
 /// never share entries.
 type NotSeasonPacks = Vec<(
-    std::sync::Weak<crate::config::Config>,
+    std::sync::Weak<crate::acquire::AcquisitionEngine>,
     std::collections::HashSet<(u64, u32, String)>,
 )>;
 static NOT_SEASON_PACKS: std::sync::Mutex<NotSeasonPacks> = std::sync::Mutex::new(Vec::new());
@@ -2310,12 +2367,12 @@ fn with_not_season_packs<R>(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     memo.retain(|(w, _)| w.strong_count() > 0);
-    let me = std::sync::Arc::as_ptr(&app.config);
+    let me = std::sync::Arc::as_ptr(&app.engine);
     let i = match memo.iter().position(|(w, _)| std::ptr::eq(w.as_ptr(), me)) {
         Some(i) => i,
         None => {
             memo.push((
-                std::sync::Arc::downgrade(&app.config),
+                std::sync::Arc::downgrade(&app.engine),
                 std::collections::HashSet::new(),
             ));
             memo.len() - 1
@@ -2445,7 +2502,7 @@ async fn stage_and_await_cached(
 /// one — is added to `not_singles` ([`EpisodeTick::not_singles`]): it is rejected here for every
 /// target episode, so the caller skips it for the rest of the tick.
 async fn stage_episode_candidate(
-    app: &AppState,
+    app: &UpgradePass<'_>,
     tmdb_id: u64,
     base_req: &crate::store::AcquireRequest,
     cand: &release::ReleaseInfo,
@@ -2776,7 +2833,7 @@ enum EpisodeUpgrade {
 /// Candidates already found to be no single earlier this tick ([`EpisodeTick::not_singles`]) are
 /// skipped without staging; an adoption is recorded in `tick.adopted`.
 async fn upgrade_episode_slot(
-    app: &AppState,
+    app: &UpgradePass<'_>,
     tmdb_id: u64,
     target: EpisodeTarget<'_>,
     ranked: Vec<(release::ReleaseInfo, release::Improvement)>,
@@ -2936,7 +2993,7 @@ async fn upgrade_episode_slot(
 /// a staging add found the provider busy; [`PackCorrection::Done`] on normal completion (whether
 /// or not a correction was applied).
 async fn correct_over_ceiling_packs(
-    app: &AppState,
+    app: &UpgradePass<'_>,
     tmdb_id: u64,
     owned: &[(String, OwnedRecord)],
     exclude_hashes: &[String],
@@ -3190,7 +3247,7 @@ enum PackCorrection {
 /// caller then ends the pass without consolidating. Either way it also returns what the phases
 /// adopted, for consolidation.
 async fn upgrade_show_episodes_and_packs(
-    app: &AppState,
+    app: &UpgradePass<'_>,
     tmdb_id: u64,
     group_hashes: &[String],
     idle_window: Duration,
@@ -3567,7 +3624,7 @@ struct ShowEpisodePass {
 /// found the provider busy ([`ShowEpisodePass::busy`]), it returns `Busy` before consolidating,
 /// which ends the pass: consolidation's pack adds would be queued too.
 async fn try_upgrade_show<A, AFut>(
-    app: &AppState,
+    app: &UpgradePass<'_>,
     tmdb_id: u64,
     group_hashes: &[String],
     absent: &[String],
@@ -3656,7 +3713,7 @@ async fn current_show_hashes(app: &AppState, tmdb_id: u64) -> Vec<String> {
 /// counted, though, as part of `group_hashes`, never staged either. `adopted` are the copies the
 /// visit's earlier phases adopted ([`ShowEpisodePass::adopted`]).
 async fn try_consolidate_show<A, AFut>(
-    app: &AppState,
+    app: &UpgradePass<'_>,
     tmdb_id: u64,
     group_hashes: &[String],
     absent: &[String],
@@ -3735,7 +3792,7 @@ where
 /// ([`ShowEpisodePass::adopted`]): each counts as present, and is pruned by its id when the listing
 /// doesn't show it yet.
 async fn consolidate_show_seasons(
-    app: &AppState,
+    app: &UpgradePass<'_>,
     tmdb_id: u64,
     group_hashes: &[String],
     owned: &[(String, OwnedRecord)],
@@ -4445,6 +4502,7 @@ mod tests {
             Config::from_parts(None, Some("tb".into()), Some("k".into()), None, None, None)
                 .unwrap();
         config.acquisition = AcquisitionConfig::default();
+        let config = crate::config::ConfigHandle::new(config);
         let tmdb = Arc::new(offline_tmdb());
         let engine = Arc::new(crate::acquire::AcquisitionEngine::new(
             provider.clone(),
@@ -4452,10 +4510,7 @@ mod tests {
             validator,
             prober,
             store.clone(),
-            config.acquisition.prefs.clone(),
-            5,
-            Duration::from_secs(1800),
-            Duration::from_secs(600),
+            config.clone(),
         ));
         AppState {
             provider: provider.clone(),
@@ -4463,7 +4518,7 @@ mod tests {
             vfs: Arc::new(RwLock::new(DebridVfs::new())),
             store,
             repair_manager: Arc::new(RepairManager::new(provider)),
-            config: Arc::new(config),
+            config,
             jellyfin_client: None,
             http_client: reqwest::Client::new(),
             scraper,
@@ -4604,7 +4659,7 @@ mod tests {
             Arc::new(FixedValidator(TitleCheck::Unavailable)),
         );
         let res = try_upgrade_movie(
-            &app,
+            &UpgradePass::new(&app),
             27205,
             &["hold".to_string()],
             &hold,
@@ -4718,7 +4773,7 @@ mod tests {
         );
         let staged = tokio::time::timeout(
             Duration::from_secs(2),
-            stage_and_verify(&app, 27205, &movie_req(), &cand, &prov),
+            stage_and_verify(&UpgradePass::new(&app), 27205, &movie_req(), &cand, &prov),
         )
         .await;
         assert!(
@@ -4743,7 +4798,7 @@ mod tests {
             hnew_staging_provider(deleted.clone(), false),
             store.clone(),
         );
-        stage_and_verify(&app, 27205, &movie_req(), &cand, &prov)
+        stage_and_verify(&UpgradePass::new(&app), 27205, &movie_req(), &cand, &prov)
             .await
             .unwrap();
         assert!(store.get_owned("hnew".into()).await.is_some());
@@ -4764,7 +4819,8 @@ mod tests {
                 store.clone(),
                 unverifiable_prober(),
             );
-            let r = stage_and_verify(&app, 27205, &movie_req(), &cand, &prov).await;
+            let r =
+                stage_and_verify(&UpgradePass::new(&app), 27205, &movie_req(), &cand, &prov).await;
             assert!(matches!(r, Err(UpgradeSkip::NoChange(_))), "{r:?}");
             assert_eq!(*deleted.lock().unwrap(), vec!["tnew".to_string()]);
             let intents = store.all_staging_intents().await;
@@ -4786,7 +4842,7 @@ mod tests {
         });
         let app = app_with(Arc::new(MockScraper::default()), provider, store.clone());
         let r = stage_and_verify(
-            &app,
+            &UpgradePass::new(&app),
             27205,
             &movie_req(),
             &release::parse(&remux_candidate()),
@@ -5170,11 +5226,11 @@ mod tests {
             )
         });
         let app = app_with(scraper, provider, store.clone());
-        assert!(!app.config.allow_resolution_downgrade);
+        assert!(!app.config.get().allow_resolution_downgrade);
 
         let rec = store.get_owned("hold".into()).await.unwrap();
         let r = try_upgrade_movie(
-            &app,
+            &UpgradePass::new(&app),
             27205,
             &["h2160".to_string(), "hold".to_string()],
             &rec,
@@ -5269,11 +5325,11 @@ mod tests {
             ..Default::default()
         });
         let app = app_with(scraper, provider, store.clone());
-        assert!(!app.config.allow_resolution_downgrade);
+        assert!(!app.config.get().allow_resolution_downgrade);
 
         let rec = store.get_owned("hold".into()).await.unwrap();
         let r = try_upgrade_movie(
-            &app,
+            &UpgradePass::new(&app),
             27205,
             &["h2160".to_string(), "hold".to_string()],
             &rec,
@@ -6817,7 +6873,7 @@ mod tests {
         req.original_language = None;
         req.spoken_languages = None;
         let r = stage_and_verify(
-            &app,
+            &UpgradePass::new(&app),
             27205,
             &req,
             &release::parse(&remux_candidate()),
@@ -6837,7 +6893,7 @@ mod tests {
         let store = mem_store().await;
         let app = mirror_film_without_languages_app(&store).await;
         let r = stage_and_verify(
-            &app,
+            &UpgradePass::new(&app),
             27205,
             &movie_req(),
             &release::parse(&remux_candidate()),
@@ -7013,11 +7069,10 @@ mod tests {
             candidates: vec![remux_candidate()],
             ..Default::default()
         });
-        let mut app = app_with(scraper.clone(), provider, store.clone());
-        Arc::get_mut(&mut app.config)
-            .unwrap()
-            .upgrade
-            .budget_per_tick = budget;
+        let app = app_with(scraper.clone(), provider, store.clone());
+        let mut config = (*app.config.get()).clone();
+        config.upgrade.budget_per_tick = budget;
+        app.config.set(config);
         (store, app, scraper, deleted)
     }
 
@@ -7388,7 +7443,7 @@ mod tests {
         let rec = store.get_owned("hold".into()).await.unwrap();
 
         let r = try_upgrade_movie(
-            &app,
+            &UpgradePass::new(&app),
             27205,
             &["hold".to_string(), "hpend".to_string()],
             &rec,
@@ -7661,13 +7716,12 @@ mod tests {
             ],
             ..Default::default()
         });
-        let mut app = app_with(scraper, provider, store.clone());
+        let app = app_with(scraper, provider, store.clone());
         // Budget of 1: only one (the stalest) title may be processed this tick. `app.config` is the
         // sole strong Arc reference at this point, so `get_mut` succeeds.
-        Arc::get_mut(&mut app.config)
-            .unwrap()
-            .upgrade
-            .budget_per_tick = Some(1);
+        let mut config = (*app.config.get()).clone();
+        config.upgrade.budget_per_tick = Some(1);
+        app.config.set(config);
 
         run_upgrade_once(&app).await;
 
@@ -7732,11 +7786,10 @@ mod tests {
             torrents: listing_of(&["h101", "h202", "h303"]),
             ..Default::default()
         });
-        let mut app = app_with(scraper, provider, store.clone());
-        Arc::get_mut(&mut app.config)
-            .unwrap()
-            .upgrade
-            .budget_per_tick = Some(2);
+        let app = app_with(scraper, provider, store.clone());
+        let mut config = (*app.config.get()).clone();
+        config.upgrade.budget_per_tick = Some(2);
+        app.config.set(config);
 
         run_upgrade_once(&app).await;
 
@@ -7786,11 +7839,10 @@ mod tests {
             torrents: listing_of(&["h101", "h202", "h303"]),
             ..Default::default()
         });
-        let mut app = app_with(scraper, provider, store.clone());
-        Arc::get_mut(&mut app.config)
-            .unwrap()
-            .upgrade
-            .budget_per_tick = None;
+        let app = app_with(scraper, provider, store.clone());
+        let mut config = (*app.config.get()).clone();
+        config.upgrade.budget_per_tick = None;
+        app.config.set(config);
 
         run_upgrade_once(&app).await;
 
@@ -7916,11 +7968,11 @@ mod tests {
             Arc::new(MockProvider::default()),
             store.clone(),
         );
-        let best = best_owned_quality(&app, &["a720web".into(), "b1080".into()])
+        let best = best_owned_quality(&UpgradePass::new(&app), &["a720web".into(), "b1080".into()])
             .await
             .expect("a baseline exists");
         assert_eq!((best.resolution, best.source_tier), (1080, 0));
-        let prefs = &app.config.acquisition.prefs;
+        let prefs = &app.config.get().acquisition.prefs;
         let cand = |resolution: u16, tier: i64| QualitySummary {
             cached: true,
             source_tier: tier,
@@ -7944,7 +7996,7 @@ mod tests {
             .put_owned("cremux".into(), rec(0, 8_000, 9_000_000))
             .await
             .unwrap();
-        let best = best_owned_quality(&app, &["b1080".into(), "cremux".into()])
+        let best = best_owned_quality(&UpgradePass::new(&app), &["b1080".into(), "cremux".into()])
             .await
             .expect("a baseline exists");
         assert_eq!(best.resolution, 1080);
@@ -7981,7 +8033,7 @@ mod tests {
             Arc::new(MockProvider::default()),
             store.clone(),
         );
-        let best = best_owned_quality(&app, &["aweb".into(), "zremux".into()])
+        let best = best_owned_quality(&UpgradePass::new(&app), &["aweb".into(), "zremux".into()])
             .await
             .expect("both qualities known");
         assert_eq!(
@@ -8001,7 +8053,7 @@ mod tests {
         partial.quality.as_mut().unwrap().source_tier = 0;
         store.put_owned("cpartial".into(), partial).await.unwrap();
         let best = best_owned_quality(
-            &app,
+            &UpgradePass::new(&app),
             &[
                 "aweb".into(),
                 "bunknown".into(),
@@ -8017,7 +8069,7 @@ mod tests {
         );
         // …and a title owned ONLY as unknown copies baselines as unknown, so any known cached
         // within-ceiling candidate is an improvement.
-        let best = best_owned_quality(&app, &["bunknown".into()])
+        let best = best_owned_quality(&UpgradePass::new(&app), &["bunknown".into()])
             .await
             .expect("unknown baseline");
         assert!(release::is_unknown_quality(&best, 1080));
@@ -8031,12 +8083,16 @@ mod tests {
                     score: 1,
                     unverified: false,
                 },
-                &app.config.acquisition.prefs
+                &app.config.get().acquisition.prefs
             ),
             release::Improvement::Upgrade
         );
         // No owned record at all → no baseline.
-        assert!(best_owned_quality(&app, &["gone".into()]).await.is_none());
+        assert!(
+            best_owned_quality(&UpgradePass::new(&app), &["gone".into()])
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -8138,9 +8194,9 @@ mod tests {
         /// Flip `allow_resolution_downgrade` on the harness's `Config` (rebuilds the `Arc` since
         /// `Config` doesn't expose interior mutability).
         fn set_allow_downgrade(&mut self, v: bool) {
-            let mut cfg = (*self.app.config).clone();
+            let mut cfg = (*self.app.config.get()).clone();
             cfg.allow_resolution_downgrade = v;
-            self.app.config = Arc::new(cfg);
+            self.app.config.set(cfg);
         }
     }
 
@@ -8231,15 +8287,91 @@ mod tests {
         }
     }
 
+    /// A scraper that answers as `inner` and, the first time it is asked, sets the configuration
+    /// in `save`: an admin's save landing in the middle of an upgrade pass.
+    struct SavesDuringThePass {
+        inner: MockScraper,
+        save: std::sync::Mutex<Option<(crate::config::ConfigHandle, Config)>>,
+    }
+
+    #[async_trait]
+    impl Scraper for SavesDuringThePass {
+        async fn find(
+            &self,
+            imdb_id: &str,
+            kind: MediaKind,
+            season: Option<u32>,
+            episode: Option<u32>,
+        ) -> Result<Vec<RawCandidate>, crate::error::AppError> {
+            if let Some((handle, config)) = self.save.lock().unwrap().take() {
+                handle.set(config);
+            }
+            self.inner.find(imdb_id, kind, season, episode).await
+        }
+    }
+
+    /// Review focus 3: a pass keeps the configuration it started with to its end. The movie owned
+    /// above the 1080p ceiling has a cached 1080p replacement, and corrective downgrades are off
+    /// when the pass starts; a save that turns them on while the pass scrapes changes nothing in
+    /// that pass. The next pass starts with the save, and corrects the copy.
+    #[tokio::test]
+    async fn an_upgrade_pass_keeps_one_configuration_from_start_to_end() {
+        let h = harness_with_owned_movie_2160_and_1080_candidate().await;
+        let scraper = Arc::new(SavesDuringThePass {
+            inner: MockScraper {
+                candidates: vec![remux_candidate()],
+                ..Default::default()
+            },
+            save: std::sync::Mutex::new(None),
+        });
+        let app = app_with(scraper.clone(), h.app.provider.clone(), h.app.store.clone());
+        assert!(!app.config.get().allow_resolution_downgrade);
+        let mut allowed = (*app.config.get()).clone();
+        allowed.allow_resolution_downgrade = true;
+        *scraper.save.lock().unwrap() = Some((app.config.clone(), allowed));
+        let served = || async {
+            app.store
+                .get_selection(movie_slot(h.tmdb))
+                .await
+                .unwrap()
+                .hash
+        };
+
+        run_upgrade_once(&app).await;
+        assert!(
+            app.config.get().allow_resolution_downgrade,
+            "the save landed during the pass"
+        );
+        assert!(
+            app.store
+                .get_owned(h.owned_2160_hash.clone())
+                .await
+                .is_some(),
+            "the pass kept the downgrades off it started with"
+        );
+        assert_eq!(served().await, h.owned_2160_hash);
+        assert_eq!(scraper.inner.call_count(), 1);
+
+        run_upgrade_once(&app).await;
+        assert!(
+            app.store
+                .get_owned(h.owned_2160_hash.clone())
+                .await
+                .is_none(),
+            "the next pass started with downgrades on"
+        );
+        assert_eq!(served().await, h.cand_1080_hash);
+    }
+
     #[tokio::test]
     async fn movie_over_ceiling_downgrade_is_dry_run_by_default() {
         // Own a cached 2160p movie; ceiling = 1080; a cached 1080p candidate is scrape-available.
         // Flag OFF (default): no swap, no prune — the 2160p copy stays owned and its selection
         // unchanged.
         let h = harness_with_owned_movie_2160_and_1080_candidate().await;
-        assert!(!h.app.config.allow_resolution_downgrade);
+        assert!(!h.app.config.get().allow_resolution_downgrade);
         let r = try_upgrade_movie(
-            &h.app,
+            &UpgradePass::new(&h.app),
             h.tmdb,
             &h.owned_hashes,
             &h.rec,
@@ -8272,7 +8404,7 @@ mod tests {
         let mut h = harness_with_owned_movie_2160_and_1080_candidate().await;
         h.set_allow_downgrade(true);
         let r = try_upgrade_movie(
-            &h.app,
+            &UpgradePass::new(&h.app),
             h.tmdb,
             &h.owned_hashes,
             &h.rec,
@@ -8365,7 +8497,7 @@ mod tests {
             deleted: deleted.clone(),
             ..Default::default()
         });
-        let mut app = app_with(
+        let app = app_with(
             Arc::new(MockScraper {
                 candidates: vec![cand],
                 ..Default::default()
@@ -8373,9 +8505,9 @@ mod tests {
             provider,
             store,
         );
-        let mut cfg = (*app.config).clone();
+        let mut cfg = (*app.config.get()).clone();
         cfg.allow_resolution_downgrade = true;
-        app.config = Arc::new(cfg);
+        app.config.set(cfg);
         (app, deleted, a2160)
     }
 
@@ -8393,7 +8525,7 @@ mod tests {
         let (app, deleted, rep) = floor_fixture(cand, "M.2020.720p.WEB-DL.mkv").await;
         let owned = vec!["a2160".to_string(), "b1080".to_string()];
         let r = try_upgrade_movie(
-            &app,
+            &UpgradePass::new(&app),
             27205,
             &owned,
             &rep,
@@ -8423,7 +8555,7 @@ mod tests {
         let (app, deleted, rep) = floor_fixture(cand, "M.2020.1080p.BluRay.mkv").await;
         let owned = vec!["a2160".to_string(), "b1080".to_string()];
         try_upgrade_movie(
-            &app,
+            &UpgradePass::new(&app),
             27205,
             &owned,
             &rep,
@@ -8462,7 +8594,7 @@ mod tests {
         let mut h = harness_with_owned_movie_2160_and(rus, "M.2020.1080p.REMUX.Rus.mkv").await;
         h.set_allow_downgrade(true);
         let r = try_upgrade_movie(
-            &h.app,
+            &UpgradePass::new(&h.app),
             h.tmdb,
             &h.owned_hashes,
             &h.rec,
@@ -8493,7 +8625,7 @@ mod tests {
         let mut h = harness_with_owned_movie_2160_and(eng, "M.2020.1080p.REMUX.ENG.mkv").await;
         h.set_allow_downgrade(true);
         let r = try_upgrade_movie(
-            &h.app,
+            &UpgradePass::new(&h.app),
             h.tmdb,
             &h.owned_hashes,
             &h.rec,
@@ -8632,7 +8764,7 @@ mod tests {
         let owned = vec![owned_hash.clone()];
         let rec = app.store.get_owned(owned_hash.clone()).await.unwrap();
         let r = try_upgrade_movie(
-            &app,
+            &UpgradePass::new(&app),
             TMDB,
             &owned,
             &rec,
@@ -8785,7 +8917,7 @@ mod tests {
         .await;
         let rec = app.store.get_owned(owned.clone()).await.unwrap();
         let r = try_upgrade_movie(
-            &app,
+            &UpgradePass::new(&app),
             550,
             std::slice::from_ref(&owned),
             &rec,
@@ -8820,7 +8952,7 @@ mod tests {
         .await;
         let rec = app.store.get_owned(owned.clone()).await.unwrap();
         let r = try_upgrade_movie(
-            &app,
+            &UpgradePass::new(&app),
             550,
             std::slice::from_ref(&owned),
             &rec,
@@ -8905,12 +9037,12 @@ mod tests {
             store.clone(),
         );
         assert!(
-            !app.config.allow_resolution_downgrade,
+            !app.config.get().allow_resolution_downgrade,
             "flag must be off for this test"
         );
         let rec = app.store.get_owned(owned.clone()).await.unwrap();
         let r = try_upgrade_movie(
-            &app,
+            &UpgradePass::new(&app),
             TMDB,
             std::slice::from_ref(&owned),
             &rec,
@@ -9171,10 +9303,10 @@ mod tests {
                 )])
                 .await
                 .unwrap();
-            let (mut app, added, deleted) = unknown_movie_app(&store, vec![remux_candidate()]);
-            let mut cfg = (*app.config).clone();
+            let (app, added, deleted) = unknown_movie_app(&store, vec![remux_candidate()]);
+            let mut cfg = (*app.config.get()).clone();
             cfg.allow_resolution_downgrade = allow_downgrade;
-            app.config = Arc::new(cfg);
+            app.config.set(cfg);
 
             run_upgrade_once(&app).await;
 
@@ -9424,14 +9556,14 @@ mod tests {
             raw("huntagged", "M.2020.1080p.HEVC.x265-GRP"),
             raw("hweb", "M.2020.1080p.WEB.h264-GRP"),
         ];
-        let prefs = &app.config.acquisition.prefs;
+        let prefs = &app.config.get().acquisition.prefs;
         assert!(
             release::score(&release::parse(&raws[0]), prefs)
                 > release::score(&release::parse(&raws[1]), prefs),
             "the plain score prefers the untagged encode"
         );
         let ranked = rank_changes(
-            &app,
+            &UpgradePass::new(&app),
             MediaKind::Movie,
             27205,
             &raws,
@@ -9481,7 +9613,7 @@ mod tests {
             remux_named("hmp4", Some("M.2020.1080p.REMUX.mp4")),
         ];
         let ranked = rank_changes(
-            &app,
+            &UpgradePass::new(&app),
             MediaKind::Movie,
             27205,
             &raws,
@@ -9536,7 +9668,7 @@ mod tests {
             },
         ] {
             let ranked = rank_changes(
-                &app,
+                &UpgradePass::new(&app),
                 MediaKind::Movie,
                 27205,
                 &raws,
@@ -9768,7 +9900,7 @@ mod tests {
 
         // S01 aired E01-E02 (deterministic, injected — no TMDB call). No season copy is read.
         let res = consolidate_show_seasons(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &group_two(),
             &owned_two(),
@@ -9863,7 +9995,7 @@ mod tests {
         let app = app_with(scraper, provider, store.clone());
 
         let res = consolidate_show_seasons(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &group_two(),
             &owned_two(),
@@ -10022,7 +10154,7 @@ mod tests {
         let app = app_with(scraper, provider, store.clone());
 
         let res = consolidate_show_seasons(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &group_two(),
             &owned_two(),
@@ -10091,7 +10223,7 @@ mod tests {
         let app = app_with(scraper, provider, store.clone());
 
         let res = consolidate_show_seasons(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &group_two(),
             &owned_two(),
@@ -10152,7 +10284,7 @@ mod tests {
         app.read_activity.touch("hsomeotherfilm").await;
 
         let res = consolidate_show_seasons(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &group_two(),
             &owned_two(),
@@ -10203,7 +10335,7 @@ mod tests {
         app.read_activity.touch("e2").await;
 
         let res = consolidate_show_seasons(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &group_two(),
             &owned_two(),
@@ -10278,7 +10410,7 @@ mod tests {
         // records (owned, authoritative, then the intent closed) commit; the selection repoint fails.
         switch.arm_after(5, per_commit);
         let res = consolidate_show_seasons(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &group_two(),
             &owned_two(),
@@ -10363,7 +10495,7 @@ mod tests {
         let per_commit = syncs_per_commit(&store, &switch).await;
         switch.arm_after(2, per_commit);
         let res = consolidate_show_seasons(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &group_two(),
             &owned_two(),
@@ -10420,7 +10552,7 @@ mod tests {
         let per_commit = syncs_per_commit(&store, &switch).await;
         switch.arm_after(2, per_commit);
         let res = try_upgrade_movie(
-            &app,
+            &UpgradePass::new(&app),
             27205,
             &["hold".to_string()],
             &hold,
@@ -10445,7 +10577,7 @@ mod tests {
         let per_commit = syncs_per_commit(&store, &switch).await;
         switch.arm_after(2, per_commit);
         let res = stage_episode_candidate(
-            &h.app,
+            &UpgradePass::new(&h.app),
             h.tmdb,
             &ep_record(1, 1, q720_web()).request,
             &release::parse(&ep_1080_web_candidate()),
@@ -10486,7 +10618,7 @@ mod tests {
         let per_commit = syncs_per_commit(&store, &switch).await;
         switch.arm_after(2, per_commit);
         let deferred = correct_over_ceiling_packs(
-            &h.app,
+            &UpgradePass::new(&h.app),
             h.tmdb,
             &owned,
             &h.group_hashes,
@@ -10571,7 +10703,7 @@ mod tests {
         ];
         let group = vec!["e1".to_string(), "e2".to_string(), "hpack".to_string()];
         let res = consolidate_show_seasons(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &group,
             &owned,
@@ -10709,9 +10841,9 @@ mod tests {
 
     impl ShowUpgradeHarness {
         fn set_allow_downgrade(&mut self, v: bool) {
-            let mut cfg = (*self.app.config).clone();
+            let mut cfg = (*self.app.config.get()).clone();
             cfg.allow_resolution_downgrade = v;
-            self.app.config = Arc::new(cfg);
+            self.app.config.set(cfg);
         }
     }
 
@@ -10950,7 +11082,7 @@ mod tests {
             added: added.clone(),
             ..Default::default()
         });
-        let mut app = app_with(
+        let app = app_with(
             Arc::new(MockScraper {
                 candidates: vec![RawCandidate {
                     name: "Torrentio\n720p".into(),
@@ -10964,12 +11096,12 @@ mod tests {
             provider,
             store.clone(),
         );
-        let mut cfg = (*app.config).clone();
+        let mut cfg = (*app.config.get()).clone();
         cfg.allow_resolution_downgrade = true;
-        app.config = Arc::new(cfg);
+        app.config.set(cfg);
 
         upgrade_show_episodes_and_packs(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &["e2160".to_string(), "p1080".to_string()],
             Duration::ZERO,
@@ -11419,7 +11551,7 @@ mod tests {
             validator.clone(),
         );
         let res = consolidate_show_seasons(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &group_two(),
             &owned_two(),
@@ -11475,18 +11607,23 @@ mod tests {
             ..Default::default()
         });
         let validator = Arc::new(RecordingValidator::default());
-        let mut app = app_with_validator(
+        let app = app_with_validator(
             h.app.scraper.clone(),
             provider,
             h.app.store.clone(),
             passing_prober(),
             validator.clone(),
         );
-        let mut cfg = (*app.config).clone();
+        let mut cfg = (*app.config.get()).clone();
         cfg.allow_resolution_downgrade = true;
-        app.config = Arc::new(cfg);
-        upgrade_show_episodes_and_packs(&app, h.tmdb, &h.group_hashes, Duration::from_secs(0))
-            .await;
+        app.config.set(cfg);
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&app),
+            h.tmdb,
+            &h.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
         let rec = app
             .store
             .get_owned(h.cand_1080_hash.clone())
@@ -11583,7 +11720,7 @@ mod tests {
             deleted: deleted.clone(),
             ..Default::default()
         });
-        let mut app = app_with(
+        let app = app_with(
             Arc::new(MockScraper {
                 candidates: vec![RawCandidate {
                     name: "Torrentio\n1080p".into(),
@@ -11597,16 +11734,16 @@ mod tests {
             provider,
             store.clone(),
         );
-        let mut cfg = (*app.config).clone();
+        let mut cfg = (*app.config.get()).clone();
         cfg.allow_resolution_downgrade = true;
-        app.config = Arc::new(cfg);
+        app.config.set(cfg);
         let owned = vec![
             ("pack2160".to_string(), pack),
             ("e2remux".to_string(), single),
         ];
         let group: Vec<String> = owned.iter().map(|(h, _)| h.clone()).collect();
         let deferred = correct_over_ceiling_packs(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &owned,
             &group,
@@ -11650,7 +11787,7 @@ mod tests {
             show_harness_pack_2160_with(false, "S.2019.S01.1080p.BluRay.x265.Rus\n🇷🇺\nRD+").await;
         h.set_allow_downgrade(true);
         let deferred = upgrade_show_episodes_and_packs(
-            &h.app,
+            &UpgradePass::new(&h.app),
             h.tmdb,
             &h.group_hashes,
             Duration::from_secs(0),
@@ -11704,7 +11841,7 @@ mod tests {
             store.clone(),
         );
         let res = consolidate_show_seasons(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &group_two(),
             &owned_two(),
@@ -11820,7 +11957,7 @@ mod tests {
             store.clone(),
         );
         upgrade_show_episodes_and_packs(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &["a1080".to_string(), "b720".to_string()],
             Duration::from_secs(0),
@@ -11846,8 +11983,13 @@ mod tests {
     async fn singleton_episode_upgrades_to_better_cached_release() {
         // Own S1E1 as a cached 720p singleton; a cached 1080p S1E1 is scrape-available; ceiling 1080.
         let h = show_harness_singleton_720_ep().await;
-        upgrade_show_episodes_and_packs(&h.app, h.tmdb, &h.group_hashes, Duration::from_secs(0))
-            .await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&h.app),
+            h.tmdb,
+            &h.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
         let sel = h
             .app
             .store
@@ -11873,9 +12015,14 @@ mod tests {
         // Own S1E1 cached 2160p singleton; ceiling 1080 (default); cached 1080p available.
         let mut h = show_harness_singleton_2160_ep().await;
         // Flag OFF: kept.
-        assert!(!h.app.config.allow_resolution_downgrade);
-        upgrade_show_episodes_and_packs(&h.app, h.tmdb, &h.group_hashes, Duration::from_secs(0))
-            .await;
+        assert!(!h.app.config.get().allow_resolution_downgrade);
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&h.app),
+            h.tmdb,
+            &h.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
         assert!(
             h.app
                 .store
@@ -11896,8 +12043,13 @@ mod tests {
         );
         // Flag ON: corrected.
         h.set_allow_downgrade(true);
-        upgrade_show_episodes_and_packs(&h.app, h.tmdb, &h.group_hashes, Duration::from_secs(0))
-            .await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&h.app),
+            h.tmdb,
+            &h.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
         assert!(
             h.app
                 .store
@@ -12017,13 +12169,18 @@ mod tests {
             deleted: deleted.clone(),
             ..Default::default()
         });
-        let mut app = app_with(scraper, provider, store.clone());
+        let app = app_with(scraper, provider, store.clone());
         let group_hashes = vec![single_hash.clone(), pack_hash.clone()];
 
         // Flag OFF (default): the guard keeps the slot on the over-ceiling pack.
-        assert!(!app.config.allow_resolution_downgrade);
-        upgrade_show_episodes_and_packs(&app, SHOW_TMDB, &group_hashes, Duration::from_secs(0))
-            .await;
+        assert!(!app.config.get().allow_resolution_downgrade);
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&app),
+            SHOW_TMDB,
+            &group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
         assert_eq!(
             store
                 .get_selection(crate::store::episode_slot(SHOW_TMDB, 1, 1))
@@ -12036,12 +12193,17 @@ mod tests {
 
         // Flag ON: the guard steps aside and the per-episode upgrade proceeds.
         {
-            let mut cfg = (*app.config).clone();
+            let mut cfg = (*app.config.get()).clone();
             cfg.allow_resolution_downgrade = true;
-            app.config = Arc::new(cfg);
+            app.config.set(cfg);
         }
-        upgrade_show_episodes_and_packs(&app, SHOW_TMDB, &group_hashes, Duration::from_secs(0))
-            .await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&app),
+            SHOW_TMDB,
+            &group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
         assert_eq!(
             store
                 .get_selection(crate::store::episode_slot(SHOW_TMDB, 1, 1))
@@ -12058,8 +12220,13 @@ mod tests {
         // Own a cached 2160p full-season pack; ceiling 1080; scraper returns NO within-ceiling pack.
         let mut h = show_harness_pack_2160_no_candidate().await;
         h.set_allow_downgrade(true);
-        upgrade_show_episodes_and_packs(&h.app, h.tmdb, &h.group_hashes, Duration::from_secs(0))
-            .await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&h.app),
+            h.tmdb,
+            &h.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
         assert!(
             h.app.store.get_owned(h.pack_hash.clone()).await.is_some(),
             "sole over-ceiling pack kept when no conforming replacement exists"
@@ -12084,8 +12251,13 @@ mod tests {
         // pack pruned. This is the destructive SUCCESS path — the most impactful new behaviour.
         let mut h = show_harness_pack_2160_with_1080_candidate().await;
         h.set_allow_downgrade(true);
-        upgrade_show_episodes_and_packs(&h.app, h.tmdb, &h.group_hashes, Duration::from_secs(0))
-            .await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&h.app),
+            h.tmdb,
+            &h.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
 
         // Both episode slots repointed to the within-ceiling replacement.
         assert_eq!(
@@ -12130,15 +12302,15 @@ mod tests {
     /// Rebuild a harness's app around an UNVERIFIABLE prober (probe `Accept`), keeping its scraper,
     /// provider, store and downgrade flag.
     fn with_unverifiable_prober(app: &AppState) -> AppState {
-        let mut rebuilt = app_with_prober(
+        let rebuilt = app_with_prober(
             app.scraper.clone(),
             app.provider.clone(),
             app.store.clone(),
             unverifiable_prober(),
         );
-        let mut cfg = (*rebuilt.config).clone();
-        cfg.allow_resolution_downgrade = app.config.allow_resolution_downgrade;
-        rebuilt.config = Arc::new(cfg);
+        let mut cfg = (*rebuilt.config.get()).clone();
+        cfg.allow_resolution_downgrade = app.config.get().allow_resolution_downgrade;
+        rebuilt.config.set(cfg);
         rebuilt
     }
 
@@ -12149,10 +12321,10 @@ mod tests {
         scraper: Arc<dyn Scraper>,
         provider: Arc<dyn DebridProvider>,
     ) -> AppState {
-        let mut rebuilt = app_with(scraper, provider, app.store.clone());
-        let mut cfg = (*rebuilt.config).clone();
-        cfg.allow_resolution_downgrade = app.config.allow_resolution_downgrade;
-        rebuilt.config = Arc::new(cfg);
+        let rebuilt = app_with(scraper, provider, app.store.clone());
+        let mut cfg = (*rebuilt.config.get()).clone();
+        cfg.allow_resolution_downgrade = app.config.get().allow_resolution_downgrade;
+        rebuilt.config.set(cfg);
         rebuilt
     }
 
@@ -12193,9 +12365,13 @@ mod tests {
             ..Default::default()
         });
         let app = with_scraper_and_provider(&h.app, h.app.scraper.clone(), provider);
-        let pass =
-            upgrade_show_episodes_and_packs(&app, h.tmdb, &h.group_hashes, Duration::from_secs(0))
-                .await;
+        let pass = upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&app),
+            h.tmdb,
+            &h.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
         assert!(!pass.deferred && !pass.busy);
         assert_eq!(*added.lock().unwrap(), vec![h.cand_1080_hash.clone()]);
         assert_eq!(*deleted.lock().unwrap(), vec!["tep1080".to_string()]);
@@ -12241,7 +12417,7 @@ mod tests {
         )
         .await;
         let pass = upgrade_show_episodes_and_packs(
-            &f.app,
+            &UpgradePass::new(&f.app),
             SHOW_TMDB,
             &f.group_hashes,
             Duration::from_secs(0),
@@ -12293,9 +12469,13 @@ mod tests {
             ..Default::default()
         });
         let app = with_scraper_and_provider(&h.app, scraper, provider);
-        let pass =
-            upgrade_show_episodes_and_packs(&app, h.tmdb, &h.group_hashes, Duration::from_secs(0))
-                .await;
+        let pass = upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&app),
+            h.tmdb,
+            &h.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
         assert!(pass.busy, "the visit reports the provider busy");
         assert_eq!(
             added.lock().unwrap().len(),
@@ -12344,7 +12524,7 @@ mod tests {
             store.clone(),
         );
         let res = consolidate_show_seasons(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &group_two(),
             &owned_two(),
@@ -12370,8 +12550,13 @@ mod tests {
         // checked leaves the 720p episode in place, unblacklisted.
         let h = show_harness_singleton_720_ep().await;
         let app = with_unverifiable_prober(&h.app);
-        upgrade_show_episodes_and_packs(&app, h.tmdb, &h.group_hashes, Duration::from_secs(0))
-            .await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&app),
+            h.tmdb,
+            &h.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
         assert_eq!(
             app.store
                 .get_selection(crate::store::episode_slot(h.tmdb, 1, 1))
@@ -12410,8 +12595,13 @@ mod tests {
         let mut h = show_harness_pack_2160_with_1080_candidate().await;
         h.set_allow_downgrade(true);
         let app = with_unverifiable_prober(&h.app);
-        upgrade_show_episodes_and_packs(&app, h.tmdb, &h.group_hashes, Duration::from_secs(0))
-            .await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&app),
+            h.tmdb,
+            &h.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
         for e in [1, 2] {
             assert_eq!(
                 app.store
@@ -12473,7 +12663,7 @@ mod tests {
             unverifiable_prober(),
         );
         let res = consolidate_show_seasons(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &group_two(),
             &owned_two(),
@@ -12512,7 +12702,7 @@ mod tests {
         h.app.read_activity.touch("hsomeotherfilm").await;
 
         let deferred = upgrade_show_episodes_and_packs(
-            &h.app,
+            &UpgradePass::new(&h.app),
             h.tmdb,
             &h.group_hashes,
             Duration::from_secs(60),
@@ -12547,7 +12737,7 @@ mod tests {
         h.app.read_activity.touch(&h.old_720_hash).await;
 
         let deferred = upgrade_show_episodes_and_packs(
-            &h.app,
+            &UpgradePass::new(&h.app),
             h.tmdb,
             &h.group_hashes,
             Duration::from_secs(60),
@@ -12613,7 +12803,7 @@ mod tests {
                 .await
                 .unwrap();
             let deferred = upgrade_show_episodes_and_packs(
-                &h.app,
+                &UpgradePass::new(&h.app),
                 h.tmdb,
                 &h.group_hashes,
                 Duration::from_secs(0),
@@ -12687,7 +12877,7 @@ mod tests {
                 .unwrap();
             h.group_hashes = vec![h.old_720_hash.clone(), pack.clone()];
             let deferred = upgrade_show_episodes_and_packs(
-                &h.app,
+                &UpgradePass::new(&h.app),
                 h.tmdb,
                 &h.group_hashes,
                 Duration::from_secs(0),
@@ -12722,7 +12912,7 @@ mod tests {
             );
             assert!(
                 !upgrade_show_episodes_and_packs(
-                    &app,
+                    &UpgradePass::new(&app),
                     h.tmdb,
                     &h.group_hashes,
                     Duration::from_secs(0)
@@ -12767,7 +12957,7 @@ mod tests {
             .await
             .unwrap();
         let deferred = upgrade_show_episodes_and_packs(
-            &f.app,
+            &UpgradePass::new(&f.app),
             SHOW_TMDB,
             &f.group_hashes,
             Duration::from_secs(0),
@@ -12873,7 +13063,7 @@ mod tests {
         let app = app_with(scraper, provider, store.clone());
 
         let deferred = upgrade_show_episodes_and_packs(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             std::slice::from_ref(&old),
             Duration::from_secs(0),
@@ -12976,7 +13166,7 @@ mod tests {
         let app = app_with(scraper, provider, store.clone());
 
         let deferred = upgrade_show_episodes_and_packs(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             std::slice::from_ref(&old),
             Duration::from_secs(0),
@@ -13068,7 +13258,7 @@ mod tests {
         let app = app_with(scraper, provider, store.clone());
 
         let deferred = upgrade_show_episodes_and_packs(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             std::slice::from_ref(&old),
             Duration::from_secs(0),
@@ -13190,15 +13380,15 @@ mod tests {
             ..Default::default()
         });
         let app = {
-            let mut a = app_with(scraper, provider, store.clone());
-            let mut cfg = (*a.config).clone();
+            let a = app_with(scraper, provider, store.clone());
+            let mut cfg = (*a.config.get()).clone();
             cfg.allow_resolution_downgrade = true; // permit the corrective downgrade
-            a.config = Arc::new(cfg);
+            a.config.set(cfg);
             a
         };
 
         let deferred = upgrade_show_episodes_and_packs(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             std::slice::from_ref(&pack_hash),
             Duration::from_secs(0),
@@ -13645,7 +13835,7 @@ mod tests {
         )
         .await;
         let deferred = upgrade_show_episodes_and_packs(
-            &f.app,
+            &UpgradePass::new(&f.app),
             SHOW_TMDB,
             &f.group_hashes,
             Duration::from_secs(0),
@@ -13728,7 +13918,7 @@ mod tests {
             let files: Vec<&str> = files.iter().map(String::as_str).collect();
             persist_show_files(&f.store, &format!("t{PACK}"), PACK, &files).await;
             upgrade_show_episodes_and_packs(
-                &f.app,
+                &UpgradePass::new(&f.app),
                 SHOW_TMDB,
                 &f.group_hashes,
                 Duration::from_secs(0),
@@ -13815,7 +14005,7 @@ mod tests {
             });
             let app = app_with(scraper, provider, store.clone());
             let res = consolidate_show_seasons(
-                &app,
+                &UpgradePass::new(&app),
                 SHOW_TMDB,
                 &["opack".to_string(), "e3".to_string()],
                 &[("opack".to_string(), opack), ("e3".to_string(), e3)],
@@ -13858,7 +14048,7 @@ mod tests {
             }
             persist_show_files(&h.app.store, "tpack2160", &h.pack_hash, &files).await;
             upgrade_show_episodes_and_packs(
-                &h.app,
+                &UpgradePass::new(&h.app),
                 h.tmdb,
                 &h.group_hashes,
                 Duration::from_secs(0),
@@ -13973,8 +14163,13 @@ mod tests {
             &[path],
         )
         .await;
-        upgrade_show_episodes_and_packs(&app, SHOW_TMDB, &["e720".into()], Duration::from_secs(0))
-            .await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&app),
+            SHOW_TMDB,
+            &["e720".into()],
+            Duration::from_secs(0),
+        )
+        .await;
         let sel = app
             .store
             .get_selection(crate::store::episode_slot(SHOW_TMDB, 1, 1))
@@ -14018,7 +14213,7 @@ mod tests {
                 file_name: None,
             };
             let res = stage_episode_candidate(
-                &app,
+                &UpgradePass::new(&app),
                 SHOW_TMDB,
                 &ep_record(1, 1, q720_web()).request,
                 &release::parse(&cand),
@@ -14057,7 +14252,7 @@ mod tests {
             let h = show_harness_singleton_720_ep().await;
             persist_show_files(&h.app.store, "told720", &h.old_720_hash, &files).await;
             upgrade_show_episodes_and_packs(
-                &h.app,
+                &UpgradePass::new(&h.app),
                 h.tmdb,
                 &h.group_hashes,
                 Duration::from_secs(0),
@@ -14103,7 +14298,7 @@ mod tests {
         )
         .await;
         let deferred = upgrade_show_episodes_and_packs(
-            &f.app,
+            &UpgradePass::new(&f.app),
             SHOW_TMDB,
             &f.group_hashes,
             Duration::from_secs(0),
@@ -14142,7 +14337,7 @@ mod tests {
         .await;
         f.app.read_activity.touch(PACK).await;
         let deferred = upgrade_show_episodes_and_packs(
-            &f.app,
+            &UpgradePass::new(&f.app),
             SHOW_TMDB,
             &f.group_hashes,
             Duration::from_secs(60),
@@ -14178,7 +14373,7 @@ mod tests {
         )
         .await;
         let deferred = upgrade_show_episodes_and_packs(
-            &f.app,
+            &UpgradePass::new(&f.app),
             SHOW_TMDB,
             &f.group_hashes,
             Duration::from_secs(0),
@@ -14214,8 +14409,13 @@ mod tests {
             false,
         )
         .await;
-        upgrade_show_episodes_and_packs(&f.app, SHOW_TMDB, &f.group_hashes, Duration::from_secs(0))
-            .await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&f.app),
+            SHOW_TMDB,
+            &f.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
         assert_eq!(
             f.calls.lock().unwrap().clone(),
             vec![(Some(1), Some(1))],
@@ -14240,7 +14440,7 @@ mod tests {
         )
         .await;
         let deferred = upgrade_show_episodes_and_packs(
-            &f.app,
+            &UpgradePass::new(&f.app),
             SHOW_TMDB,
             &f.group_hashes,
             Duration::from_secs(0),
@@ -14275,8 +14475,13 @@ mod tests {
         let mut s3 = f.store.get_owned("s3".into()).await.unwrap();
         s3.status = OwnedStatus::Pending;
         f.store.put_owned("s3".into(), s3).await.unwrap();
-        upgrade_show_episodes_and_packs(&f.app, SHOW_TMDB, &f.group_hashes, Duration::from_secs(0))
-            .await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&f.app),
+            SHOW_TMDB,
+            &f.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
         assert_eq!(slot_hash(&f.store, 4).await, "hy4", "E4 repointed");
         assert!(
             f.store.get_owned(PACK.into()).await.is_some(),
@@ -14305,8 +14510,13 @@ mod tests {
             false,
         )
         .await;
-        upgrade_show_episodes_and_packs(&f.app, SHOW_TMDB, &f.group_hashes, Duration::from_secs(0))
-            .await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&f.app),
+            SHOW_TMDB,
+            &f.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
         assert_eq!(
             slot_hash(&f.store, 1).await,
             "hy1",
@@ -14342,7 +14552,7 @@ mod tests {
         )
         .await;
         let deferred = upgrade_show_episodes_and_packs(
-            &f.app,
+            &UpgradePass::new(&f.app),
             SHOW_TMDB,
             &f.group_hashes,
             Duration::from_secs(0),
@@ -14377,8 +14587,13 @@ mod tests {
             false,
         )
         .await;
-        upgrade_show_episodes_and_packs(&f.app, SHOW_TMDB, &f.group_hashes, Duration::from_secs(0))
-            .await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&f.app),
+            SHOW_TMDB,
+            &f.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
         assert_eq!(slot_hash(&f.store, 3).await, "hy3", "E3 repointed");
         assert_eq!(slot_hash(&f.store, 4).await, "hy4", "E4 repointed");
         assert!(
@@ -14441,7 +14656,13 @@ mod tests {
         });
         let app = app_with(scraper, provider, store.clone());
         let group = vec!["p1".to_string(), "p2".to_string()];
-        upgrade_show_episodes_and_packs(&app, SHOW_TMDB, &group, Duration::from_secs(0)).await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&app),
+            SHOW_TMDB,
+            &group,
+            Duration::from_secs(0),
+        )
+        .await;
         assert_eq!(slot_hash(&store, 1).await, "h1", "E1 repointed");
         assert_eq!(slot_hash(&store, 2).await, "h2", "E2 repointed");
         let d = deleted.lock().unwrap().clone();
@@ -14495,8 +14716,13 @@ mod tests {
             },
         )
         .await;
-        upgrade_show_episodes_and_packs(&f.app, SHOW_TMDB, &f.group_hashes, Duration::from_secs(0))
-            .await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&f.app),
+            SHOW_TMDB,
+            &f.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
         let d = f.deleted.lock().unwrap().clone();
         assert_eq!(
             d.iter().filter(|h| *h == "hseason").count(),
@@ -14570,7 +14796,13 @@ mod tests {
             PackOpts::default(),
         )
         .await;
-        upgrade_show_episodes_and_packs(&f.app, SHOW_TMDB, &f.group_hashes, Duration::ZERO).await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&f.app),
+            SHOW_TMDB,
+            &f.group_hashes,
+            Duration::ZERO,
+        )
+        .await;
         assert!(f.added.lock().unwrap().is_empty(), "nothing is staged");
         assert_eq!(
             f.calls.lock().unwrap().clone(),
@@ -14605,7 +14837,13 @@ mod tests {
             },
         )
         .await;
-        upgrade_show_episodes_and_packs(&f.app, SHOW_TMDB, &f.group_hashes, Duration::ZERO).await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&f.app),
+            SHOW_TMDB,
+            &f.group_hashes,
+            Duration::ZERO,
+        )
+        .await;
         assert_eq!(
             f.added.lock().unwrap().clone(),
             vec!["hseason".to_string()],
@@ -14644,7 +14882,13 @@ mod tests {
             },
         )
         .await;
-        upgrade_show_episodes_and_packs(&f.app, SHOW_TMDB, &f.group_hashes, Duration::ZERO).await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&f.app),
+            SHOW_TMDB,
+            &f.group_hashes,
+            Duration::ZERO,
+        )
+        .await;
         assert_eq!(
             f.added.lock().unwrap().clone(),
             vec!["hseason".to_string()],
@@ -14667,7 +14911,7 @@ mod tests {
         // be recognised as already owned and never re-staged — on TorBox a re-add of an owned
         // infohash returns the SAME torrent id (as the mock does), so the coverage-miss cleanup would
         // delete the freshly-adopted single out from under its record and selection.
-        let mut f = pack_fixture(
+        let f = pack_fixture(
             &[(1, q720_web())],
             &[2, 3],
             &[2, 3],
@@ -14677,12 +14921,17 @@ mod tests {
         )
         .await;
         {
-            let mut cfg = (*f.app.config).clone();
+            let mut cfg = (*f.app.config.get()).clone();
             cfg.allow_resolution_downgrade = true;
-            f.app.config = Arc::new(cfg);
+            f.app.config.set(cfg);
         }
-        upgrade_show_episodes_and_packs(&f.app, SHOW_TMDB, &f.group_hashes, Duration::from_secs(0))
-            .await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&f.app),
+            SHOW_TMDB,
+            &f.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
         assert_eq!(
             slot_hash(&f.store, 1).await,
             "hy1",
@@ -14727,7 +14976,7 @@ mod tests {
     async fn show_upgrade_visit(app: &AppState, aired: &[(u32, u32)]) {
         let hashes = current_show_hashes(app, SHOW_TMDB).await;
         let _ = try_upgrade_show(
-            app,
+            &UpgradePass::new(app),
             SHOW_TMDB,
             &hashes,
             &[],
@@ -14773,7 +15022,7 @@ mod tests {
             }
         };
         let r = try_consolidate_show(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &group_two(),
             &[],
@@ -14785,7 +15034,7 @@ mod tests {
         assert!(matches!(r, Err(UpgradeSkip::NoChange(_))), "{r:?}");
         // A failed lookup (incomplete, nothing known) still defers.
         let r = try_consolidate_show(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &group_two(),
             &[],
@@ -15201,8 +15450,13 @@ mod tests {
             false,
         )
         .await;
-        upgrade_show_episodes_and_packs(&f.app, SHOW_TMDB, &f.group_hashes, Duration::from_secs(0))
-            .await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&f.app),
+            SHOW_TMDB,
+            &f.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
         assert_eq!(
             f.added.lock().unwrap().clone(),
             Vec::<String>::new(),
@@ -15262,8 +15516,13 @@ mod tests {
             false,
         )
         .await;
-        upgrade_show_episodes_and_packs(&f.app, SHOW_TMDB, &f.group_hashes, Duration::from_secs(0))
-            .await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&f.app),
+            SHOW_TMDB,
+            &f.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
         assert_eq!(
             f.added.lock().unwrap().clone(),
             vec!["heng4".to_string()],
@@ -15332,7 +15591,7 @@ mod tests {
             store.clone(),
         );
         consolidate_show_seasons(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &group_two(),
             &owned_two(),
@@ -15658,8 +15917,13 @@ mod tests {
     async fn episode_upgrade_never_stages_a_candidate_already_in_the_account() {
         let h = show_harness_singleton_720_ep_with(true).await;
         let app = with_unverifiable_prober(&h.app);
-        upgrade_show_episodes_and_packs(&app, h.tmdb, &h.group_hashes, Duration::from_secs(0))
-            .await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&app),
+            h.tmdb,
+            &h.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
         assert_eq!(
             h.added.lock().unwrap().clone(),
             Vec::<String>::new(),
@@ -15685,8 +15949,13 @@ mod tests {
         let mut h = show_harness_pack_2160_with_1080_candidate_with(true).await;
         h.set_allow_downgrade(true);
         let app = with_unverifiable_prober(&h.app);
-        upgrade_show_episodes_and_packs(&app, h.tmdb, &h.group_hashes, Duration::from_secs(0))
-            .await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&app),
+            h.tmdb,
+            &h.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
         assert_eq!(
             h.added.lock().unwrap().clone(),
             Vec::<String>::new(),
@@ -15736,7 +16005,7 @@ mod tests {
             unverifiable_prober(),
         );
         let res = consolidate_show_seasons(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &group_two(),
             &owned_two(),
@@ -15880,10 +16149,14 @@ mod tests {
         let mut app = h.app.clone();
         app.provider = NotListedYet::wrap(app.provider.clone(), 2);
 
-        let deferred =
-            upgrade_show_episodes_and_packs(&app, h.tmdb, &h.group_hashes, Duration::from_secs(60))
-                .await
-                .deferred;
+        let deferred = upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&app),
+            h.tmdb,
+            &h.group_hashes,
+            Duration::from_secs(60),
+        )
+        .await
+        .deferred;
 
         assert!(!deferred);
         assert_eq!(
@@ -15921,7 +16194,7 @@ mod tests {
         app.provider = NotListedYet::wrap(app.provider.clone(), 2);
 
         let res = consolidate_show_seasons(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &group_two(),
             &owned_two(),
@@ -15959,7 +16232,7 @@ mod tests {
             .await
             .unwrap();
         upgrade_show_episodes_and_packs(
-            &h.app,
+            &UpgradePass::new(&h.app),
             h.tmdb,
             &["e2".to_string(), "e720".to_string()],
             Duration::from_secs(0),
@@ -16015,7 +16288,7 @@ mod tests {
             )];
             let group = vec![h.pack_hash.clone(), "s2e1".to_string()];
             let deferred = correct_over_ceiling_packs(
-                &h.app,
+                &UpgradePass::new(&h.app),
                 h.tmdb,
                 &owned,
                 &group,
@@ -16059,7 +16332,13 @@ mod tests {
         )
         .await;
         make_mirror(&f.store, PACK).await;
-        upgrade_show_episodes_and_packs(&f.app, SHOW_TMDB, &f.group_hashes, Duration::ZERO).await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&f.app),
+            SHOW_TMDB,
+            &f.group_hashes,
+            Duration::ZERO,
+        )
+        .await;
         let single = f.store.get_owned("hy4".into()).await.expect("adopted");
         assert!(
             single.provenance.entries.is_empty(),
@@ -16107,7 +16386,7 @@ mod tests {
                 owned.push((h.clone(), store.get_owned(h).await.unwrap()));
             }
             consolidate_show_seasons(
-                &app,
+                &UpgradePass::new(&app),
                 SHOW_TMDB,
                 &group_two(),
                 &owned,
@@ -16186,7 +16465,7 @@ mod tests {
             store.clone(),
         );
         upgrade_show_episodes_and_packs(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &["a1".to_string(), "p2".to_string()],
             Duration::from_secs(0),
@@ -16226,7 +16505,7 @@ mod tests {
             owned.push((h.clone(), store.get_owned(h).await.unwrap()));
         }
         let r = consolidate_show_seasons(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &group_two(),
             &owned,
@@ -16271,7 +16550,7 @@ mod tests {
             store.clone(),
         );
         consolidate_show_seasons(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &group_two(),
             &owned_two(),
@@ -16425,7 +16704,7 @@ mod tests {
         );
         for _ in 0..2 {
             consolidate_show_seasons(
-                &app,
+                &UpgradePass::new(&app),
                 SHOW_TMDB,
                 &group_two(),
                 &owned_two(),
@@ -16465,7 +16744,7 @@ mod tests {
             store.clone(),
         );
         let r = consolidate_show_seasons(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &group_two(),
             &owned_two(),
@@ -16605,7 +16884,7 @@ mod tests {
             store.clone(),
         );
         let r = try_upgrade_show(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &["e1".to_string(), "e2".to_string(), "e3".to_string()],
             &[],
@@ -16729,7 +17008,7 @@ mod tests {
     async fn consolidation_deletes_a_single_adopted_this_visit_that_the_listing_lacks() {
         let (app, store, deleted) = fold_after_adoption_app(false).await;
         let r = try_upgrade_show(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &["e1".to_string(), "e2".to_string()],
             &[],
@@ -16764,7 +17043,7 @@ mod tests {
     async fn consolidation_folds_singles_adopted_this_visit_before_the_listing_shows_them() {
         let (app, store, deleted) = fold_after_adoption_app(true).await;
         let r = try_upgrade_show(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &["e1".to_string(), "e2".to_string()],
             &[],
@@ -16803,7 +17082,7 @@ mod tests {
         h.app.read_activity.touch("e720").await;
         let calls = Arc::new(AtomicUsize::new(0));
         let r = try_upgrade_show(
-            &h.app,
+            &UpgradePass::new(&h.app),
             SHOW_TMDB,
             &["e2".to_string(), "e720".to_string()],
             &[],
@@ -17202,7 +17481,7 @@ mod tests {
         h.app.provider = DeletedDuringPass::wrap(h.app.provider.clone(), &["pack2160"]);
 
         let deferred = upgrade_show_episodes_and_packs(
-            &h.app,
+            &UpgradePass::new(&h.app),
             h.tmdb,
             &h.group_hashes,
             Duration::from_secs(0),
@@ -17258,7 +17537,7 @@ mod tests {
                 store.clone(),
             );
             let res = consolidate_show_seasons(
-                &app,
+                &UpgradePass::new(&app),
                 SHOW_TMDB,
                 &group_two(),
                 &owned_two(),
@@ -17309,7 +17588,7 @@ mod tests {
         own_under_another_title(&store, "hnew").await;
         let (app, ..) = unknown_movie_app(&store, vec![]);
         let ranked = rank_changes(
-            &app,
+            &UpgradePass::new(&app),
             MediaKind::Movie,
             27205,
             &[remux_candidate()],
@@ -17326,8 +17605,13 @@ mod tests {
         let mut h = show_harness_pack_2160_with_1080_candidate().await;
         h.set_allow_downgrade(true);
         let other = own_under_another_title(&h.app.store, &h.cand_1080_hash).await;
-        upgrade_show_episodes_and_packs(&h.app, h.tmdb, &h.group_hashes, Duration::from_secs(0))
-            .await;
+        upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&h.app),
+            h.tmdb,
+            &h.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
         assert!(h.added.lock().unwrap().is_empty(), "never staged");
         let rec = h.app.store.get_owned(h.cand_1080_hash.clone()).await;
         assert_eq!(rec.map(|r| r.request.tmdb_id), Some(other.request.tmdb_id));
@@ -17360,7 +17644,7 @@ mod tests {
             store.clone(),
         );
         let res = consolidate_show_seasons(
-            &app,
+            &UpgradePass::new(&app),
             SHOW_TMDB,
             &group_two(),
             &owned_two(),
@@ -17426,11 +17710,10 @@ mod tests {
             torrents: listing_of(listed),
             ..Default::default()
         });
-        let mut app = app_with(Arc::new(MockScraper::default()), provider, store.clone());
-        Arc::get_mut(&mut app.config)
-            .unwrap()
-            .upgrade
-            .budget_per_tick = Some(budget);
+        let app = app_with(Arc::new(MockScraper::default()), provider, store.clone());
+        let mut config = (*app.config.get()).clone();
+        config.upgrade.budget_per_tick = Some(budget);
+        app.config.set(config);
         app
     }
 

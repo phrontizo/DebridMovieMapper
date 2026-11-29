@@ -31,7 +31,7 @@ pub enum AcquireOutcome {
     /// No non-blacklisted candidate within the ceiling and filters could be added: none scraped or
     /// all filtered/blacklisted, every remaining candidate already in the account (untracked, owned
     /// under another title, or a present copy of the show that doesn't provide the episode), the
-    /// `max_attempts` add attempts all failed, or the request names no episode for a show.
+    /// `MAX_ACQUIRE_ATTEMPTS` add attempts all failed, or the request names no episode for a show.
     NoAcceptableRelease,
     /// Retry later: the scraper or the provider listing was unreachable, the staging intent could
     /// not be written or another stager holds it (nothing was added), or an added candidate couldn't
@@ -252,12 +252,12 @@ pub struct AcquisitionEngine {
     validator: Arc<dyn TitleValidator>,
     prober: Arc<dyn Prober>,
     store: Store,
-    prefs: QualityPrefs,
-    max_attempts: u32,
-    stall_timeout: Duration,
-    /// How long an optimistically-added torrent may stay Pending without resolving its file list
-    /// (or seeding) before `observe` reaps it as dead and re-scrapes (SP3).
-    dead_timeout: Duration,
+    /// The running configuration. [`AcquisitionEngine::acquire`], [`AcquisitionEngine::observe`]
+    /// and [`AcquisitionEngine::rank_candidates`] each read it once, when they start: the quality
+    /// prefs, `MAX_ACQUIRE_ATTEMPTS`, `STALL_TIMEOUT_SECS` and `ACQUIRE_DEAD_TIMEOUT_SECS` (how
+    /// long an optimistically-added torrent may stay Pending without resolving its file list, or
+    /// seeding, before `observe` reaps it as dead and re-scrapes).
+    config: crate::config::ConfigHandle,
     /// torrent_id -> (last progress, when first seen at that progress) for stall detection.
     progress: Arc<Mutex<HashMap<String, (f64, Instant)>>>,
     /// hash -> deferred-probe state (count + last-probe time): bounds the initial fast re-probe
@@ -328,6 +328,11 @@ fn supplies_request(rec: &OwnedRecord, req: &AcquireRequest) -> bool {
 /// episode whether listed or not.
 fn in_flight(rec: &OwnedRecord, now: u64, dead_timeout: Duration) -> bool {
     rec.status == OwnedStatus::Pending && now.saturating_sub(rec.added_at) <= dead_timeout.as_secs()
+}
+
+/// `ACQUIRE_DEAD_TIMEOUT_SECS` from `config`.
+fn dead_timeout(config: &crate::config::Config) -> Duration {
+    Duration::from_secs(config.acquisition.acquire_dead_timeout_secs)
 }
 
 /// A show request that names no single episode (an account-mirror season pack's record). Shows are
@@ -453,17 +458,13 @@ struct DeferState {
 }
 
 impl AcquisitionEngine {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         provider: Arc<dyn DebridProvider>,
         scraper: Arc<dyn Scraper>,
         validator: Arc<dyn TitleValidator>,
         prober: Arc<dyn Prober>,
         store: Store,
-        prefs: QualityPrefs,
-        max_attempts: u32,
-        stall_timeout: Duration,
-        dead_timeout: Duration,
+        config: crate::config::ConfigHandle,
     ) -> Self {
         Self {
             provider,
@@ -471,10 +472,7 @@ impl AcquisitionEngine {
             validator,
             prober,
             store,
-            prefs,
-            max_attempts,
-            stall_timeout,
-            dead_timeout,
+            config,
             progress: Arc::new(Mutex::new(HashMap::new())),
             verify_attempts: Arc::new(Mutex::new(HashMap::new())),
             validate_fails: Arc::new(Mutex::new(HashMap::new())),
@@ -515,17 +513,25 @@ impl AcquisitionEngine {
     /// [`Self::acquire`] would try for `req`, best first, without those on the title's blacklist or
     /// those the filters refuse. `acquire` runs these same steps. It adds and records nothing, so
     /// it runs whether or not fetching is on ([`Self::set_fetching_enabled`]). A failed scrape is
-    /// the error.
+    /// the error. It ranks with the quality prefs the configuration holds when it starts.
     pub async fn rank_candidates(
         &self,
         req: &AcquireRequest,
     ) -> Result<Vec<ReleaseInfo>, AppError> {
-        Ok(self.scrape_and_rank(req).await?.ranked)
+        let config = self.config.get();
+        Ok(self
+            .scrape_and_rank(&config.acquisition.prefs, req)
+            .await?
+            .ranked)
     }
 
-    /// [`Self::rank_candidates`], with how many candidates the scrape returned, which `acquire`'s
-    /// log lines report.
-    async fn scrape_and_rank(&self, req: &AcquireRequest) -> Result<Scraped, AppError> {
+    /// [`Self::rank_candidates`] under `prefs`, with how many candidates the scrape returned, which
+    /// `acquire`'s log lines report.
+    async fn scrape_and_rank(
+        &self,
+        prefs: &QualityPrefs,
+        req: &AcquireRequest,
+    ) -> Result<Scraped, AppError> {
         let candidates = self
             .scraper
             .find(&req.imdb_id, req.kind, req.season, req.episode)
@@ -555,7 +561,7 @@ impl AcquisitionEngine {
         // Resolve `AUDIO_LANGUAGE=original` (the default) against this title's original + spoken
         // languages so a wrong-language release is down-ranked here, not just rejected later at probe
         // time (which would burn an acquire cycle). Matches `probe::verify`'s resolution of `Original`.
-        let prefs = self.prefs.with_resolved_audio(
+        let prefs = prefs.with_resolved_audio(
             req.original_language.as_deref(),
             req.spoken_languages.as_deref().unwrap_or_default(),
         );
@@ -584,8 +590,21 @@ impl AcquisitionEngine {
     /// once the torrent's files resolve. A slow-to-seed release is therefore no longer judged or
     /// deleted prematurely. `provenance` is recorded and preserved across `observe`'s re-acquire
     /// (sticky). While fetching is off ([`Self::set_fetching_enabled`]) it does none of this and
-    /// answers `TemporarilyUnavailable`.
+    /// answers `TemporarilyUnavailable`. The call reads the configuration once, when it starts, and
+    /// keeps it to its end: a change made meanwhile applies from the next call.
     pub async fn acquire(&self, req: AcquireRequest, provenance: Provenance) -> AcquireOutcome {
+        let config = self.config.get();
+        self.acquire_under(&config, req, provenance).await
+    }
+
+    /// [`Self::acquire`] under `config`, which `observe`'s re-acquire passes on from its own start.
+    async fn acquire_under(
+        &self,
+        config: &crate::config::Config,
+        req: AcquireRequest,
+        provenance: Provenance,
+    ) -> AcquireOutcome {
+        let dead_timeout = dead_timeout(config);
         if !self.fetching_enabled() {
             debug!(
                 "acquire: tmdb {} — fetching is off until first-start setup is finished",
@@ -603,13 +622,14 @@ impl AcquisitionEngine {
             );
             return AcquireOutcome::NoAcceptableRelease;
         }
-        let Scraped { found, ranked } = match self.scrape_and_rank(&req).await {
-            Ok(scraped) => scraped,
-            Err(e) => {
-                warn!("scrape failed for {}: {}", req.imdb_id, e);
-                return AcquireOutcome::TemporarilyUnavailable;
-            }
-        };
+        let Scraped { found, ranked } =
+            match self.scrape_and_rank(&config.acquisition.prefs, &req).await {
+                Ok(scraped) => scraped,
+                Err(e) => {
+                    warn!("scrape failed for {}: {}", req.imdb_id, e);
+                    return AcquireOutcome::TemporarilyUnavailable;
+                }
+            };
 
         // Live provider listing (lazily fetched once: at the first candidate owned for this title,
         // or before the first add). Outer Option = "fetched?", inner = "fetch succeeded?". Used to
@@ -618,8 +638,9 @@ impl AcquisitionEngine {
         let mut present: Option<Option<std::collections::HashSet<String>>> = None;
 
         // Order-independent idempotency pre-scan over EVERY ranked candidate (owned lookups only;
-        // adds stay limited to `max_attempts` add attempts below, and candidates skipped there as
-        // already in the account don't count): if ANY is already owned for THIS title, supplies the
+        // adds stay limited to `MAX_ACQUIRE_ATTEMPTS` add attempts below, and candidates skipped
+        // there as already in the account don't count): if ANY is already owned for THIS title,
+        // supplies the
         // request (`supplies_request`: for a show, the requested episode, or unknown/unsettled
         // coverage) and is confirmed present on the provider, the request is already acquired —
         // short-circuit regardless of rank order. Without this, a higher-ranked NON-owned candidate
@@ -656,7 +677,7 @@ impl AcquisitionEngine {
             let owned_present = match present.as_ref().expect("just fetched") {
                 Some(p) => {
                     p.contains(&cand.info_hash.to_ascii_lowercase())
-                        || in_flight(&rec, now_secs(), self.dead_timeout)
+                        || in_flight(&rec, now_secs(), dead_timeout)
                 }
                 None => true, // listing unavailable → keep the old idempotent behaviour
             };
@@ -694,7 +715,7 @@ impl AcquisitionEngine {
         };
 
         // Add the best eligible candidate, trying the next one only when the add itself fails, for
-        // at most `max_attempts` adds.
+        // at most `MAX_ACQUIRE_ATTEMPTS` adds.
         let mut attempts = 0u32;
         for cand in ranked {
             let hash_lc = cand.info_hash.to_ascii_lowercase();
@@ -740,7 +761,7 @@ impl AcquisitionEngine {
                 }
                 None => {}
             }
-            if attempts >= self.max_attempts {
+            if attempts >= config.acquisition.max_acquire_attempts {
                 break;
             }
             // Claim the hash's staging intent BEFORE the add, as the upgrade engine's
@@ -868,7 +889,10 @@ impl AcquisitionEngine {
                         added_at: now_secs(),
                         status: OwnedStatus::Pending,
                         provides,
-                        quality: Some(release::QualitySummary::of(&cand, &self.prefs)),
+                        quality: Some(release::QualitySummary::of(
+                            &cand,
+                            &config.acquisition.prefs,
+                        )),
                     },
                 )
                 .await
@@ -939,7 +963,7 @@ impl AcquisitionEngine {
             // added a better/replacement release above it). Reap its orphaned records — but only
             // against a non-empty listing, so a spurious empty one can't reap a still-owned record.
             if !present_set.is_empty() {
-                self.reap_lapsed_superseded(&req, &cand.info_hash, present_set)
+                self.reap_lapsed_superseded(&req, &cand.info_hash, present_set, dead_timeout)
                     .await;
             }
             return AcquireOutcome::Pending(cand.info_hash);
@@ -980,20 +1004,27 @@ impl AcquisitionEngine {
             .await
     }
 
-    /// Probe a specific selected file (by path) within `info` and return the verify verdict.
-    /// Used by the upgrade/consolidation engine to apply the same probe gate as acquisition.
+    /// Probe a specific selected file (by path) within `info` and return the verify verdict against
+    /// the languages `prefs` want. Used by the upgrade/consolidation engine to apply the same probe
+    /// gate as acquisition, with the prefs of its own pass.
     pub async fn probe_file(
         &self,
+        prefs: &QualityPrefs,
         info: &TorrentInfo,
         hash: &str,
         file_path: &str,
         req: &AcquireRequest,
     ) -> VerifyResult {
         let locator = locator_for(info, hash, file_path);
-        self.verify_file(&locator, req).await
+        self.verify_file(prefs, &locator, req).await
     }
 
-    async fn verify_file(&self, locator: &FileLocator, req: &AcquireRequest) -> VerifyResult {
+    async fn verify_file(
+        &self,
+        prefs: &QualityPrefs,
+        locator: &FileLocator,
+        req: &AcquireRequest,
+    ) -> VerifyResult {
         let url = match self.provider.resolve_url(locator).await {
             Ok(u) => u,
             Err(e) => {
@@ -1007,8 +1038,8 @@ impl AcquisitionEngine {
             }
         };
         let langreq = probe::LangReq {
-            audio: self.prefs.audio.clone(),
-            subtitle: self.prefs.subtitle.clone(),
+            audio: prefs.audio.clone(),
+            subtitle: prefs.subtitle.clone(),
             original_language: req.original_language.clone(),
             spoken_languages: req.spoken_languages.clone().unwrap_or_default(),
         };
@@ -1172,11 +1203,16 @@ impl AcquisitionEngine {
     /// shows or adopts them (`torrents` is the listing from before the deletes). While fetching is
     /// off ([`Self::set_fetching_enabled`]) a `Verified` copy whose torrent the provider reports
     /// dead is left in place, and a copy it rejects (a dead `Pending` one included) is deleted but
-    /// not replaced.
+    /// not replaced. The call reads the configuration once, when it starts, and keeps it to its
+    /// end, its re-acquires included.
     pub async fn observe(
         &self,
         torrents: &[crate::rd_client::Torrent],
     ) -> std::collections::HashSet<String> {
+        let config = self.config.get();
+        let config = config.as_ref();
+        let dead_timeout = dead_timeout(config);
+        let stall_timeout = Duration::from_secs(config.acquisition.stall_timeout_secs);
         let mut deleted = std::collections::HashSet::new();
         let owned = self.store.all_owned().await;
         // Key by lowercased provider hash so it matches the lowercased candidate hashes we store.
@@ -1229,20 +1265,13 @@ impl AcquisitionEngine {
                 // when the listing isn't wholesale empty.
                 if rec.status == OwnedStatus::Pending {
                     let age = now_secs().saturating_sub(rec.added_at);
-                    if age > self.dead_timeout.as_secs() && !listing_empty {
-                        self.reject(
-                            hash,
-                            &[],
-                            &rec.request,
-                            "NeverResolved",
-                            &rec.provenance,
-                            &mut deleted,
-                        )
-                        .await;
+                    if age > dead_timeout.as_secs() && !listing_empty {
+                        self.reject(config, hash, &[], rec, "NeverResolved", &mut deleted)
+                            .await;
                     } else {
                         debug!(
                             "observe: tmdb {} hash {} absent from listing ({}s/{}s before reap, listing_empty={}) — waiting",
-                            rec.request.tmdb_id, hash, age, self.dead_timeout.as_secs(), listing_empty
+                            rec.request.tmdb_id, hash, age, dead_timeout.as_secs(), listing_empty
                         );
                     }
                 }
@@ -1280,15 +1309,8 @@ impl AcquisitionEngine {
                     "observe: tmdb {} hash {} provider status={:?} — dead",
                     rec.request.tmdb_id, hash, t.status
                 );
-                self.reject(
-                    hash,
-                    ids,
-                    &rec.request,
-                    "Dead",
-                    &rec.provenance,
-                    &mut deleted,
-                )
-                .await;
+                self.reject(config, hash, ids, rec, "Dead", &mut deleted)
+                    .await;
                 continue;
             }
             if rec.status == OwnedStatus::Verified {
@@ -1311,16 +1333,9 @@ impl AcquisitionEngine {
                         let mut map = self.info_fail_since.lock().await;
                         *map.entry(t.id.clone()).or_insert_with(Instant::now)
                     };
-                    if !listing_empty && first.elapsed() >= self.dead_timeout {
-                        self.reject(
-                            hash,
-                            ids,
-                            &rec.request,
-                            "InfoUnfetchable",
-                            &rec.provenance,
-                            &mut deleted,
-                        )
-                        .await;
+                    if !listing_empty && first.elapsed() >= dead_timeout {
+                        self.reject(config, hash, ids, rec, "InfoUnfetchable", &mut deleted)
+                            .await;
                     } else {
                         debug!(
                             "observe: hash {} get_torrent_info({}) failed: {} — retry next tick ({}s unfetchable)",
@@ -1336,22 +1351,15 @@ impl AcquisitionEngine {
                 .any(|f| crate::vfs::is_video_file(&f.path));
             if !has_files {
                 let age = now_secs().saturating_sub(rec.added_at);
-                if age > self.dead_timeout.as_secs() {
-                    self.reject(
-                        hash,
-                        ids,
-                        &rec.request,
-                        "NeverResolved",
-                        &rec.provenance,
-                        &mut deleted,
-                    )
-                    .await;
+                if age > dead_timeout.as_secs() {
+                    self.reject(config, hash, ids, rec, "NeverResolved", &mut deleted)
+                        .await;
                 } else {
                     debug!(
                         "observe: hash {} no video files yet ({}s/{}s before reap) — waiting",
                         hash,
                         age,
-                        self.dead_timeout.as_secs()
+                        dead_timeout.as_secs()
                     );
                 }
                 continue;
@@ -1366,16 +1374,9 @@ impl AcquisitionEngine {
                 // doesn't waste a select_files round-trip on a hash we're about to reap. A provider
                 // OUTAGE instead fails the get_torrent_info above and skips this branch, so this only
                 // fires on a stuck hash.
-                if now_secs().saturating_sub(rec.added_at) > self.dead_timeout.as_secs() {
-                    self.reject(
-                        hash,
-                        ids,
-                        &rec.request,
-                        "SelectStuck",
-                        &rec.provenance,
-                        &mut deleted,
-                    )
-                    .await;
+                if now_secs().saturating_sub(rec.added_at) > dead_timeout.as_secs() {
+                    self.reject(config, hash, ids, rec, "SelectStuck", &mut deleted)
+                        .await;
                     continue;
                 }
                 // No candidate hint preserved in OwnedRecord; use the kind-appropriate fallback (largest video for movies, all videos for series).
@@ -1397,15 +1398,8 @@ impl AcquisitionEngine {
             }
             // Movie-pack guard (deferred from acquire).
             if rec.request.kind == MediaKind::Movie && count_feature_videos(&info) > 1 {
-                self.reject(
-                    hash,
-                    ids,
-                    &rec.request,
-                    "MoviePack",
-                    &rec.provenance,
-                    &mut deleted,
-                )
-                .await;
+                self.reject(config, hash, ids, rec, "MoviePack", &mut deleted)
+                    .await;
                 continue;
             }
             // Choose the representative file to validate + probe. Movie: the feature video.
@@ -1420,16 +1414,9 @@ impl AcquisitionEngine {
                 // The requested episode isn't present (or no video resolved). Past the dead-timeout,
                 // treat it as a wrong/incomplete pick and re-acquire; otherwise wait (metadata may
                 // still be settling).
-                if now_secs().saturating_sub(rec.added_at) > self.dead_timeout.as_secs() {
-                    self.reject(
-                        hash,
-                        ids,
-                        &rec.request,
-                        "EpisodeMissing",
-                        &rec.provenance,
-                        &mut deleted,
-                    )
-                    .await;
+                if now_secs().saturating_sub(rec.added_at) > dead_timeout.as_secs() {
+                    self.reject(config, hash, ids, rec, "EpisodeMissing", &mut deleted)
+                        .await;
                 } else {
                     debug!(
                         "observe: tmdb {} hash {} target file (s={:?} e={:?}) not present yet — waiting",
@@ -1443,16 +1430,9 @@ impl AcquisitionEngine {
                 // ceiling). Defer title-validation + probe until the torrent is downloaded so we
                 // don't burn a TMDB lookup (and a 4 MB CDN probe) on EVERY scan tick for the whole
                 // download. A wrong-title torrent is still caught — just once it finishes.
-                if self.is_stalled(&t.id, t.progress).await {
-                    self.reject(
-                        hash,
-                        ids,
-                        &rec.request,
-                        "Stalled",
-                        &rec.provenance,
-                        &mut deleted,
-                    )
-                    .await;
+                if self.is_stalled(stall_timeout, &t.id, t.progress).await {
+                    self.reject(config, hash, ids, rec, "Stalled", &mut deleted)
+                        .await;
                 } else {
                     debug!(
                         "observe: tmdb {} hash {} downloading (status={:?}, progress={:.0}%) — waiting",
@@ -1535,14 +1515,7 @@ impl AcquisitionEngine {
                     };
                     if fails >= 2 {
                         if self
-                            .reject(
-                                hash,
-                                ids,
-                                &rec.request,
-                                "WrongTitle",
-                                &rec.provenance,
-                                &mut deleted,
-                            )
+                            .reject(config, hash, ids, rec, "WrongTitle", &mut deleted)
                             .await
                         {
                             self.validate_fails.lock().await.remove(hash);
@@ -1557,23 +1530,24 @@ impl AcquisitionEngine {
                 }
             }
             let locator = locator_for(&info, hash, &selected_path);
-            match self.verify_file(&locator, &rec.request).await {
+            match self
+                .verify_file(&config.acquisition.prefs, &locator, &rec.request)
+                .await
+            {
                 // The tracks couldn't be read, so the release's own name is the only evidence of
                 // its audio, and it tags only languages the title doesn't want (a `Rus` dub in an
                 // `.avi`). Accepting it would count the title as owned, and nothing would look for
                 // another release until the daily upgrade pass.
                 VerifyResult::Accept
-                    if self.named_wrong_audio(&info, &selected_path, &rec.request) =>
-                {
-                    self.reject(
-                        hash,
-                        ids,
+                    if self.named_wrong_audio(
+                        &config.acquisition.prefs,
+                        &info,
+                        &selected_path,
                         &rec.request,
-                        "BadAudio",
-                        &rec.provenance,
-                        &mut deleted,
-                    )
-                    .await;
+                    ) =>
+                {
+                    self.reject(config, hash, ids, rec, "BadAudio", &mut deleted)
+                        .await;
                 }
                 verdict @ (VerifyResult::Pass | VerifyResult::Accept) => {
                     // Acquisition policy is unchanged — an unverifiable release (`Accept`: unreadable
@@ -1582,7 +1556,7 @@ impl AcquisitionEngine {
                     // that had no audio language to check (a re-acquire whose title languages could
                     // not be looked up, see `fill_missing_languages`).
                     let unverified = matches!(verdict, VerifyResult::Accept)
-                        || self.audio_unchecked(&rec.request);
+                        || self.audio_unchecked(&config.acquisition.prefs, &rec.request);
                     if self
                         .record_verified(hash, &rec.request, &info, &selected_path, unverified)
                         .await
@@ -1624,15 +1598,8 @@ impl AcquisitionEngine {
                         && now.saturating_sub(rec.added_at) > VERIFY_DEADLINE_SECS
                         && now.saturating_sub(first_defer_at) >= VERIFY_DEADLINE_MIN_DEFER.as_secs()
                     {
-                        self.reject(
-                            hash,
-                            ids,
-                            &rec.request,
-                            "ProbeUnfetchable",
-                            &rec.provenance,
-                            &mut deleted,
-                        )
-                        .await;
+                        self.reject(config, hash, ids, rec, "ProbeUnfetchable", &mut deleted)
+                            .await;
                     } else {
                         debug!(
                             "observe: tmdb {} hash {} probe deferred (attempt {}) — CDN transient, will re-probe",
@@ -1641,15 +1608,8 @@ impl AcquisitionEngine {
                     }
                 }
                 VerifyResult::Reject(reason) => {
-                    self.reject(
-                        hash,
-                        ids,
-                        &rec.request,
-                        reason,
-                        &rec.provenance,
-                        &mut deleted,
-                    )
-                    .await;
+                    self.reject(config, hash, ids, rec, reason, &mut deleted)
+                        .await;
                 }
             }
         }
@@ -1684,7 +1644,7 @@ impl AcquisitionEngine {
         deleted
     }
 
-    async fn is_stalled(&self, torrent_id: &str, progress: f64) -> bool {
+    async fn is_stalled(&self, stall_timeout: Duration, torrent_id: &str, progress: f64) -> bool {
         let mut map = self.progress.lock().await;
         let entry = map
             .entry(torrent_id.to_string())
@@ -1693,23 +1653,31 @@ impl AcquisitionEngine {
             *entry = (progress, Instant::now()); // progressed — reset
             false
         } else {
-            entry.1.elapsed() >= self.stall_timeout
+            entry.1.elapsed() >= stall_timeout
         }
     }
 
-    /// [`Self::fail_and_reacquire`] for `observe`, noting in `deleted` a hash whose listed torrents
-    /// it deleted. Returns whether the rejection went through (every delete succeeded).
+    /// [`Self::fail_and_reacquire`] of `hash`, owned as `rec`, for `observe` under its `config`,
+    /// noting in `deleted` a hash whose listed torrents it deleted. Returns whether the rejection
+    /// went through (every delete succeeded).
     async fn reject(
         &self,
+        config: &crate::config::Config,
         hash: &str,
         torrent_ids: &[&str],
-        req: &AcquireRequest,
+        rec: &OwnedRecord,
         reason: &str,
-        provenance: &Provenance,
         deleted: &mut std::collections::HashSet<String>,
     ) -> bool {
         let removed = self
-            .fail_and_reacquire(hash, torrent_ids, req, reason, provenance)
+            .fail_and_reacquire(
+                config,
+                hash,
+                torrent_ids,
+                &rec.request,
+                reason,
+                &rec.provenance,
+            )
             .await;
         if removed && !torrent_ids.is_empty() {
             deleted.insert(hash.to_ascii_lowercase());
@@ -1719,13 +1687,15 @@ impl AcquisitionEngine {
 
     /// Reject the owned `hash`: delete it from the provider under every listing id in
     /// `torrent_ids` (empty = absent from the listing, nothing to delete), then blacklist it, drop
-    /// its records and re-acquire `req` with the failed record's (sticky) `provenance` (unless
-    /// fetching is off, see [`Self::set_fetching_enabled`]). Returns
+    /// its records and re-acquire `req` with the failed record's (sticky) `provenance` under
+    /// `config`, the configuration `observe` started with (unless fetching is off, see
+    /// [`Self::set_fetching_enabled`]). Returns
     /// `false` when a delete failed: then nothing else happens, and the state that led to the
     /// rejection (the stall timer, the info-failure timer, the probe back-off) is kept, so the next
     /// `observe` that sees the hash in that state rejects it again and retries the delete.
     async fn fail_and_reacquire(
         &self,
+        config: &crate::config::Config,
         hash: &str,
         torrent_ids: &[&str],
         req: &AcquireRequest,
@@ -1855,8 +1825,10 @@ impl AcquisitionEngine {
             }
         }
         let mut req = req.clone();
-        self.fill_missing_languages(&mut req).await;
-        let _ = self.acquire(req, provenance.clone()).await; // promotes the next candidate (bad hash now blacklisted)
+        self.fill_missing_languages(&config.acquisition.prefs, &mut req)
+            .await;
+        // Promotes the next candidate (the bad hash is now blacklisted).
+        let _ = self.acquire_under(config, req, provenance.clone()).await;
         true
     }
 
@@ -1894,8 +1866,8 @@ impl AcquisitionEngine {
     /// that checks no language. The languages are persisted on the replacement's record. A failed
     /// lookup leaves the request as it is: `observe` then records the replacement's probe `Pass` as
     /// unchecked (see [`Self::audio_unchecked`]), so the upgrade pass replaces it with a checked copy.
-    async fn fill_missing_languages(&self, req: &mut AcquireRequest) {
-        if self.prefs.audio != crate::config::AudioReq::Original || req.spoken_languages.is_some() {
+    async fn fill_missing_languages(&self, prefs: &QualityPrefs, req: &mut AcquireRequest) {
+        if prefs.audio != crate::config::AudioReq::Original || req.spoken_languages.is_some() {
             return;
         }
         match self.validator.title_languages(req.tmdb_id, req.kind).await {
@@ -1922,8 +1894,14 @@ impl AcquisitionEngine {
     /// one the title wants. `observe` asks it of a release whose tracks it couldn't read. A language
     /// word in the title itself is no evidence (every release of "Russian Doll" carries `Russian`),
     /// so the languages the title's own words tag don't count.
-    fn named_wrong_audio(&self, info: &TorrentInfo, file_path: &str, req: &AcquireRequest) -> bool {
-        let prefs = self.prefs.with_resolved_audio(
+    fn named_wrong_audio(
+        &self,
+        prefs: &QualityPrefs,
+        info: &TorrentInfo,
+        file_path: &str,
+        req: &AcquireRequest,
+    ) -> bool {
+        let prefs = prefs.with_resolved_audio(
             req.original_language.as_deref(),
             req.spoken_languages.as_deref().unwrap_or_default(),
         );
@@ -1945,10 +1923,10 @@ impl AcquisitionEngine {
     /// Whether a probe of a file for `req` checked no audio language at all: under
     /// `AUDIO_LANGUAGE=original`, with the title's languages never fetched and no original language
     /// recorded, the wanted set is empty and `probe::verify` skips the audio check, so its `Pass`
-    /// proves nothing about the audio. The upgrade engine asks the same before it stages or adopts
-    /// anything (`upgrade::staging_probe`).
-    pub(crate) fn audio_unchecked(&self, req: &AcquireRequest) -> bool {
-        self.prefs.audio == crate::config::AudioReq::Original
+    /// proves nothing about the audio. The upgrade engine asks the same, with the prefs of its own
+    /// pass, before it stages or adopts anything (`upgrade::staging_probe`).
+    pub(crate) fn audio_unchecked(&self, prefs: &QualityPrefs, req: &AcquireRequest) -> bool {
+        prefs.audio == crate::config::AudioReq::Original
             && req.spoken_languages.is_none()
             && crate::config::original_audio_languages(req.original_language.as_deref(), &[])
                 .is_empty()
@@ -1974,6 +1952,7 @@ impl AcquisitionEngine {
         req: &AcquireRequest,
         new_hash: &str,
         present: &std::collections::HashSet<String>,
+        dead_timeout: Duration,
     ) {
         for (hash, rec) in self.store.all_owned().await {
             if hash.eq_ignore_ascii_case(new_hash) {
@@ -1998,7 +1977,7 @@ impl AcquisitionEngine {
             if present.contains(&hash.to_ascii_lowercase()) {
                 continue; // still present on the provider → keep
             }
-            if in_flight(&rec, now_secs(), self.dead_timeout) {
+            if in_flight(&rec, now_secs(), dead_timeout) {
                 // A young `Pending` add the listing may not show yet: keep it (`observe` reaps it
                 // if it is still absent past the dead timeout).
                 continue;
@@ -2162,6 +2141,29 @@ mod tests {
 
     fn store() -> Store {
         Store::in_memory()
+    }
+    /// An engine's configuration: `prefs`, `attempts` add attempts, a `stall_secs` stall timeout
+    /// and a `dead_secs` dead timeout, each set as given (no clamp).
+    fn config_with(
+        prefs: QualityPrefs,
+        attempts: u32,
+        stall_secs: u64,
+        dead_secs: u64,
+    ) -> crate::config::ConfigHandle {
+        let mut config = crate::config::Config::from_parts(
+            None,
+            Some("tb".into()),
+            Some("k".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        config.acquisition.prefs = prefs;
+        config.acquisition.max_acquire_attempts = attempts;
+        config.acquisition.stall_timeout_secs = stall_secs;
+        config.acquisition.acquire_dead_timeout_secs = dead_secs;
+        crate::config::ConfigHandle::new(config)
     }
     fn prefs() -> QualityPrefs {
         QualityPrefs {
@@ -2405,10 +2407,7 @@ mod tests {
             validator,
             prober,
             store,
-            prefs(),
-            5,
-            Duration::from_secs(1800),
-            Duration::from_secs(600),
+            config_with(prefs(), 5, 1800, 600),
         )
     }
 
@@ -2426,10 +2425,7 @@ mod tests {
             validator,
             prober,
             store,
-            prefs(),
-            5,
-            Duration::from_secs(1800),
-            Duration::from_secs(dead_secs),
+            config_with(prefs(), 5, 1800, dead_secs),
         )
     }
 
@@ -2525,10 +2521,7 @@ mod tests {
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             store,
-            prefs,
-            5,
-            Duration::from_secs(1800),
-            Duration::from_secs(600),
+            config_with(prefs, 5, 1800, 600),
         );
         (eng, added)
     }
@@ -2578,6 +2571,126 @@ mod tests {
             hashes(ranked)
         );
         assert_eq!(scraper.call_count(), 2);
+    }
+
+    /// The engine takes its preferences from the configuration when it ranks, not from the
+    /// configuration it was built with: once the ceiling is raised to 2160p, the 2160p candidate the
+    /// 1080p ceiling left out ranks first, for `rank_candidates` and for `acquire`.
+    #[tokio::test]
+    async fn the_engine_ranks_with_the_preferences_set_after_it_was_built() {
+        let config = config_with(prefs(), 5, 1800, 600);
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![cand_at("hash1080", "1080p"), cand_at("hash2160", "2160p")],
+            ..Default::default()
+        });
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            added: added.clone(),
+            ..Default::default()
+        });
+        let eng = AcquisitionEngine::new(
+            provider,
+            scraper,
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            store(),
+            config.clone(),
+        );
+        let hashes = |ranked: Vec<ReleaseInfo>| -> Vec<String> {
+            ranked.into_iter().map(|r| r.info_hash).collect()
+        };
+        assert_eq!(
+            hashes(eng.rank_candidates(&req()).await.unwrap()),
+            vec!["hash1080"]
+        );
+
+        let mut raised = (*config.get()).clone();
+        raised.acquisition.prefs.max_resolution = crate::config::MaxResolution::P2160;
+        config.set(raised);
+        assert_eq!(
+            hashes(eng.rank_candidates(&req()).await.unwrap()),
+            vec!["hash2160", "hash1080"]
+        );
+        assert_eq!(
+            eng.acquire(req(), Provenance::watchlist("a")).await,
+            AcquireOutcome::Pending("hash2160".into())
+        );
+        assert_eq!(*added.lock().unwrap(), vec!["hash2160".to_string()]);
+    }
+
+    /// A scraper offering `candidates` that, on its first `find`, sets `config` to `then`: a
+    /// settings save that lands while an `acquire` scrapes.
+    struct SavesOnFind {
+        candidates: Vec<RawCandidate>,
+        config: crate::config::ConfigHandle,
+        then: std::sync::Mutex<Option<crate::config::Config>>,
+    }
+
+    #[async_trait]
+    impl Scraper for SavesOnFind {
+        async fn find(
+            &self,
+            _imdb_id: &str,
+            _kind: MediaKind,
+            _season: Option<u32>,
+            _episode: Option<u32>,
+        ) -> Result<Vec<RawCandidate>, AppError> {
+            if let Some(then) = self.then.lock().unwrap().take() {
+                self.config.set(then);
+            }
+            Ok(self.candidates.clone())
+        }
+    }
+
+    /// Review focus 3: a save that lands in the middle of an `acquire` does not change that call's
+    /// preferences. The call ranks under the 1080p ceiling it started with and adds the 1080p
+    /// release; the next call starts with the 2160p ceiling the save set, and adds the 2160p one.
+    #[tokio::test]
+    async fn a_run_keeps_the_configuration_it_started_with() {
+        let config = config_with(prefs(), 5, 1800, 600);
+        let mut raised = (*config.get()).clone();
+        raised.acquisition.prefs.max_resolution = crate::config::MaxResolution::P2160;
+        let scraper = Arc::new(SavesOnFind {
+            candidates: vec![cand_at("hash1080", "1080p"), cand_at("hash2160", "2160p")],
+            config: config.clone(),
+            then: std::sync::Mutex::new(Some(raised)),
+        });
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            added: added.clone(),
+            ..Default::default()
+        });
+        let eng = AcquisitionEngine::new(
+            provider,
+            scraper,
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            store(),
+            config.clone(),
+        );
+
+        assert_eq!(
+            eng.acquire(req(), Provenance::watchlist("a")).await,
+            AcquireOutcome::Pending("hash1080".into())
+        );
+        assert_eq!(
+            config.get().acquisition.prefs.max_resolution,
+            crate::config::MaxResolution::P2160,
+            "the save landed during the call"
+        );
+
+        let mut other = req();
+        other.tmdb_id = 999;
+        other.imdb_id = "tt999".into();
+        other.metadata.external_id = Some("tmdb:999".into());
+        assert_eq!(
+            eng.acquire(other, Provenance::watchlist("a")).await,
+            AcquireOutcome::Pending("hash2160".into())
+        );
+        assert_eq!(
+            *added.lock().unwrap(),
+            vec!["hash1080".to_string(), "hash2160".to_string()]
+        );
     }
 
     // Notes, "Tests the brief does not list"
@@ -3308,10 +3421,7 @@ mod tests {
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
-            prefs(),
-            1,
-            Duration::from_secs(1800),
-            Duration::from_secs(600),
+            config_with(prefs(), 1, 1800, 600),
         );
         let out = eng.acquire(req(), Provenance::watchlist("alice")).await;
         assert_eq!(out, AcquireOutcome::Acquired("h2".into()));
@@ -5990,14 +6100,12 @@ mod tests {
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
-            prefs(),
-            5,
-            Duration::from_millis(300),
-            Duration::from_secs(600),
+            // The configuration holds whole seconds: the shortest stall timeout that is not 0.
+            config_with(prefs(), 5, 1, 600),
         );
         let listing = [torrent("tid_h1", "h1", "downloading", 10.0)];
         eng.observe(&listing).await; // starts the stall timer
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
         eng.observe(&listing).await; // stalled: the delete fails
         assert_eq!(provider.take_deleted(), vec!["tid_h1"]);
         assert!(st.get_owned("h1".into()).await.is_some());
@@ -6539,10 +6647,8 @@ mod tests {
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
-            prefs(),
-            5,
-            Duration::ZERO, // stall_timeout=0 → any no-progress tick is stalled
-            Duration::from_secs(600),
+            // A stall timeout of 0: any no-progress tick is stalled.
+            config_with(prefs(), 5, 0, 600),
         );
         eng.observe(&[torrent("tid_h1", "h1", "downloading", 10.0)])
             .await;
@@ -6572,26 +6678,23 @@ mod tests {
             Arc::new(OkValidator(true)),
             Arc::new(CannedProber(Ok(vec![]))),
             store(),
-            prefs(),
-            5,
-            Duration::ZERO,
-            Duration::from_secs(600),
+            config_with(prefs(), 5, 0, 600),
         );
         // First sighting at 10% primes the map; with the zero timeout a no-movement tick reads stalled.
         assert!(
-            eng.is_stalled("tid", 10.0).await,
+            eng.is_stalled(Duration::ZERO, "tid", 10.0).await,
             "a no-progress tick is stalled at timeout 0"
         );
         // Progress ADVANCED 10% → 20%: the reset arm fires, so it is NOT stalled even though the zero
         // timeout would otherwise trip. This is the bug-class guard — an actively-moving download survives.
         assert!(
-            !eng.is_stalled("tid", 20.0).await,
+            !eng.is_stalled(Duration::ZERO, "tid", 20.0).await,
             "an advancing download must NOT be stalled (reset fires)"
         );
         // Progress now HOLDS at 20%: no advance → stalled again, confirming the reset protects only an
         // actively-moving download (not a one-shot exemption that sticks after movement stops).
         assert!(
-            eng.is_stalled("tid", 20.0).await,
+            eng.is_stalled(Duration::ZERO, "tid", 20.0).await,
             "held progress is stalled again once movement stops"
         );
     }
@@ -6708,7 +6811,7 @@ mod tests {
             }]))),
             st.clone(),
         );
-        assert_eq!(eng.prefs.audio, AudioReq::Original);
+        assert_eq!(eng.config.get().acquisition.prefs.audio, AudioReq::Original);
         eng.observe(&[torrent("tid_h1", "h1", "downloaded", 100.0)])
             .await;
         assert_eq!(
@@ -8160,6 +8263,7 @@ mod tests {
         switch.arm_after(2, per_commit); // the blacklist entry, then the forget
         assert!(
             eng.fail_and_reacquire(
+                &eng.config.get(),
                 "h1",
                 &["tid_h1"],
                 &req(),
@@ -8189,7 +8293,8 @@ mod tests {
         );
         switch.arm_after(1, per_commit);
         let present: std::collections::HashSet<String> = ["hnew".to_string()].into();
-        eng.reap_lapsed_superseded(&req(), "hnew", &present).await;
+        eng.reap_lapsed_superseded(&req(), "hnew", &present, Duration::from_secs(600))
+            .await;
         switch.disarm();
         assert_forgotten(&switch.reopen(), "hold").await;
     }

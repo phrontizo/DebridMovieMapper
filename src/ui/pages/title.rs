@@ -228,7 +228,7 @@ async fn check(app: &AppState, title: &(MediaType, u64)) -> Availability {
     match app.engine.rank_candidates(&req).await {
         Ok(ranked) => match ranked.first() {
             Some(best) => Availability::Available {
-                best: QualitySummary::of(best, &app.config.acquisition.prefs).label(),
+                best: QualitySummary::of(best, &app.config.get().acquisition.prefs).label(),
             },
             None => Availability::Nothing,
         },
@@ -794,10 +794,13 @@ mod tests {
                 http: reqwest::Client::new(),
             }),
             app.store.clone(),
-            prefs,
-            5,
-            Duration::from_secs(1800),
-            Duration::from_secs(600),
+            // A configuration of the engine's own, with the 2160p ceiling; the pages keep reading
+            // the app's, as this rig did before the engine took a handle.
+            {
+                let mut config = (*app.config.get()).clone();
+                config.acquisition.prefs = prefs;
+                crate::config::ConfigHandle::new(config)
+            },
         ));
         app.scraper = scraper;
         let sam = person(&f.store, "Sam", Role::User).await;

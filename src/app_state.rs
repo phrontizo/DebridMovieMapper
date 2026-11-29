@@ -1,5 +1,5 @@
 use crate::acquire::AcquisitionEngine;
-use crate::config::Config;
+use crate::config::ConfigHandle;
 use crate::jellyfin_client::JellyfinClient;
 use crate::provider::DebridProvider;
 use crate::repair::RepairManager;
@@ -20,7 +20,8 @@ pub struct AppState {
     pub vfs: Arc<RwLock<DebridVfs>>,
     pub store: Store,
     pub repair_manager: Arc<RepairManager>,
-    pub config: Arc<Config>,
+    /// The running configuration. A job reads it once at the start of each run.
+    pub config: ConfigHandle,
     pub jellyfin_client: Option<Arc<JellyfinClient>>,
     pub http_client: reqwest::Client,
     pub scraper: Arc<dyn Scraper>,

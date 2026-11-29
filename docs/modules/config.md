@@ -2,6 +2,11 @@
 
 `Config` is the running configuration, and this module holds the parsers every setting is read with.
 `Config` is built at start-up by `settings::Settings::to_config` from the settings record and from `EnvOnly`, the values that stay in the environment (`settings.md`).
+`main` then puts it behind a `ConfigHandle`, which every part of the service holds a clone of: `AppState::config`, the acquisition engine and the WebDAV file system.
+`ConfigHandle::get` returns the configuration as it is now, as an `Arc<Config>` snapshot that does not change when the configuration does.
+`ConfigHandle::set` replaces it for every clone and then wakes each receiver that `ConfigHandle::changed` gave out (`set_is_seen_by_the_next_get_and_wakes_changed`).
+A job takes one snapshot at the start of each run and keeps it to the run's end, and a job waiting for its next run listens on `changed` to read its interval again (`scheduler.md`).
+Nothing calls `set` yet outside the tests.
 Nothing here reads a moved setting from the environment any more: the record's seed reads those through the parsers here, by name.
 `EnvOnly::from_env` reads `DB_PATH` (blank gives `metadata.db`), `PORT` (`resolve_port`), `UI_ALLOWED_HOSTS` (`parse_allowed_hosts`) and the password reset (`parse_password_reset`), and `main` reads it before it opens the store, since `DB_PATH` names the database.
 `EnvOnly::from_parts` is the same on values already read.

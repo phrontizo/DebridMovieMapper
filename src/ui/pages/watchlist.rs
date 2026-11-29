@@ -1623,7 +1623,7 @@ mod tests {
             bravo.contains(&format!("You finished it on {}.", short_date(now - day))),
             "{bravo}"
         );
-        let leaves = short_date(now - day + f.app.config.watchlist.removal_delay_secs);
+        let leaves = short_date(now - day + f.app.config.get().watchlist.removal_delay_secs);
         assert!(
             bravo.contains(&format!("It is on no list and leaves on {leaves}.")),
             "{bravo}"

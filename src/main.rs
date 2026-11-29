@@ -503,16 +503,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(debridmoviemapper::acquire::HttpProber {
             http: http_client.clone(),
         });
+    // From here on the configuration is read through the handle, by each job at the start of each
+    // run.
+    let config = debridmoviemapper::config::ConfigHandle::new(config);
     let engine = Arc::new(debridmoviemapper::acquire::AcquisitionEngine::new(
         provider.clone(),
         scraper.clone(),
         validator,
         prober,
         store.clone(),
-        config.acquisition.prefs.clone(),
-        config.acquisition.max_acquire_attempts,
-        std::time::Duration::from_secs(config.acquisition.stall_timeout_secs),
-        std::time::Duration::from_secs(config.acquisition.acquire_dead_timeout_secs),
+        config.clone(),
     ));
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -525,7 +525,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         vfs: vfs.clone(),
         store: store.clone(),
         repair_manager: repair_manager.clone(),
-        config: Arc::new(config),
+        config,
         jellyfin_client,
         http_client: http_client.clone(),
         scraper: scraper.clone(),
@@ -547,7 +547,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         app_state.http_client.clone(),
         app_state.read_activity.clone(),
     )
-    .with_first_read_bytes(app_state.config.cdn_first_read_bytes);
+    .with_config(app_state.config.clone());
     let dav_handler = DavHandler::builder()
         .filesystem(Box::new(dav_fs))
         .locksystem(dav_server::fakels::FakeLs::new())
@@ -565,7 +565,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ui = Arc::new(UiService::new(app_state.clone()));
     info!("Web UI available at /ui");
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], app_state.config.port));
+    let addr = SocketAddr::from(([0, 0, 0, 0], app_state.config.get().port));
     let listener = TcpListener::bind(addr).await?;
     info!("WebDAV server listening on http://{}", addr);
 

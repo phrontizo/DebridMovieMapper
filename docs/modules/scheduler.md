@@ -1,7 +1,11 @@
 # `scheduler.rs`
 
 `periodic` primitive (+ `periodic_after`, the same with a delayed first run, and `periodic_or_nudged`, which also runs the job as soon as its `watch::Receiver<u64>` sees a new value) + `run` that spawns the cooperating periodic jobs over `AppState`.
-`run` always spawns the scan loop, the reconcile job (`reconcile_job`, every `WATCHLIST_SYNC_INTERVAL_SECS`) and the episode monitor (`tasks::monitor_episodes`, every `EPISODE_CHECK_INTERVAL_SECS`).
+Each schedule takes its interval as a function and calls it before each wait, so a value changed during a run is the interval of the wait that follows it (`periodic_reads_its_interval_before_each_wait`).
+Each also takes a `ConfigHandle::changed` receiver, which wakes a wait in progress when the configuration changes (`wait_out`).
+When the interval then reads differently, the job waits the new interval out in full from that moment, and does not run early; when it reads the same, the wait goes on as it was (`a_waiting_job_wakes_when_the_configuration_changes_and_waits_the_new_interval`).
+The scan loop waits between ticks the same way (`wait_interval`, `tasks.md`).
+`run` always spawns the scan loop, the reconcile job (`reconcile_job`, every `WATCHLIST_SYNC_INTERVAL_SECS`), the episode monitor (`tasks::monitor_episodes`, every `EPISODE_CHECK_INTERVAL_SECS`) and the upgrade job (`upgrade_schedule`), each reading its interval from `AppState::config` before each wait.
 A run of `reconcile_job` applies the list rules (`watchlist::maintain_lists`) and then calls `tasks::reconcile_wanted` with the same time, so a title a user has started or finished is on or off their list before the reconcile decides what to fetch and remove.
 When the list rules fail, because a list cannot be read or a write fails, the run is logged at warn and ends there, since an entry the rules could not write may be one that would have kept a title from removal.
 The rules read the leaving times as well (`Store::list_snapshot`), so while one of them cannot be read the run ends there and fetches nothing; `observe` replaces a listed title's dead copy itself then (`docs/modules/acquire.md`).
@@ -16,14 +20,18 @@ A permanent failure (a 4xx other than 401, 403 and 429) skips that title, and th
 The titles TMDB refused permanently, or answered without a name, are remembered for as long as the process runs and left to the daily pass, so they cost no request on every run.
 A pass waits for first-start setup, does nothing when the lists cannot be read, and stops when the scheduler's shutdown signal fires; after it fires no pass starts.
 Both watchlist jobs run on `periodic_or_nudged`, each with its own receiver of `AppState::reconcile_nudge`, so one nudge runs both.
-Each of their runs is given `FETCH_BUDGET_PER_RUN` and the time from `now_unix_secs`, and the reconcile job also gets `REMOVAL_DELAY_SECS`.
+Each of their runs is given `FETCH_BUDGET_PER_RUN` and the time from `now_unix_secs`, and the reconcile job also gets `REMOVAL_DELAY_SECS` and `UPGRADE_IDLE_SECS`, all from the one snapshot of the configuration the run takes when it starts (`ConfigHandle::get`).
+An acquisition the run starts takes its own snapshot when it starts (`acquire.md`).
 A nudge that arrives while a job runs starts its next run as soon as the current one ends, and any number of such nudges make one run.
 A tick of any of these schedules is cancelled when shutdown fires mid-tick, and a panicking tick is logged and the schedule goes on (`run_tick`).
-The upgrade job's first pass waits `upgrade_first_run_delay` (what is left of the read-activity start-up grace — `ReadActivity::startup_grace_remaining`).
-Its start-up line (`announce_upgrade_engine`) gives the cadence and the first pass, and while first-start setup is not finished it says the engine waits until setup is finished and each pass does nothing until then.
+The upgrade job runs `upgrade::run_upgrade_once` only while the configuration has the engine on (`UPGRADE_INTERVAL_SECS` not 0).
+While the engine is off it logs "Upgrade engine disabled (UPGRADE_INTERVAL_SECS=0)" and waits for the configuration to change, with no timer.
+Each time the engine is on, at start-up or after a change that turns it on, the first pass waits `upgrade_first_run_delay` (what is left of the read-activity start-up grace, `ReadActivity::startup_grace_remaining`, so none once the grace is over), and the passes then follow every `UPGRADE_INTERVAL_SECS`.
+A change that turns the engine off ends the wait in progress, and no pass follows until a change turns it on again; a pass in progress ends with the configuration it started with (`the_upgrade_job_starts_when_the_engine_is_turned_on_and_stops_when_it_is_turned_off`).
+The line the job logs each time the engine is on (`announce_upgrade_engine`) gives the cadence and the first pass, and while first-start setup is not finished it says the engine waits until setup is finished and each pass does nothing until then.
 `run` also creates the episode monitor's `tasks::AssumedCoverage` once and passes it to every `monitor_episodes` tick.
 `run_scan_loop` takes the `AppState` directly.
-When a Jellyfin client is configured, `run` also spawns the Jellyfin watch sync, which wakes every `JELLYFIN_SYNC_INTERVAL_SECS` and runs `jellyfin_job`.
+When a Jellyfin client is configured, `run` also spawns the Jellyfin watch sync, which wakes every `JELLYFIN_SYNC_INTERVAL_SECS`, read before each wait, and runs `jellyfin_job`.
 `jellyfin_job` first asks `jellyfin_sync::full_read_due`, with the time of the job's last full read and `AppState::jellyfin_events`, so the full read drops to once an hour while events from Jellyfin's Webhook plugin arrive.
 A full read is `jellyfin_sync::sync_and_maintain_lists` (the sync, then the list rules).
 The job keeps the time of its last full read in memory, so the first wake after a restart always reads.

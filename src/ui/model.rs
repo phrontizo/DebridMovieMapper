@@ -354,7 +354,7 @@ pub(crate) async fn load_library(app: &AppState) -> Result<Library, AppError> {
         titles,
         unmatched,
         names: users.into_iter().map(|u| (u.id, u.name)).collect(),
-        removal_delay_secs: app.config.watchlist.removal_delay_secs,
+        removal_delay_secs: app.config.get().watchlist.removal_delay_secs,
         lists,
     })
 }

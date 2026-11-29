@@ -691,7 +691,8 @@ fn parse_upgrade_budget(v: Option<String>) -> Option<u32> {
 }
 
 /// The running configuration: the settings record (`settings::Settings::to_config`) and the values
-/// that stay in the environment ([`EnvOnly`]). Built once at start-up.
+/// that stay in the environment ([`EnvOnly`]). Built at start-up and held behind a [`ConfigHandle`],
+/// which the jobs read at the start of each run.
 #[derive(Clone)]
 pub struct Config {
     /// The provider and its token (`RD_API_TOKEN` or `TORBOX_API_KEY`); `None` while the settings
@@ -727,6 +728,58 @@ pub struct Config {
     /// The Jellyfin connection, present when the settings hold all three of its values. Whether
     /// they are usable is decided when the client is built (`JellyfinClient::from_config`).
     pub jellyfin: Option<JellyfinConfig>,
+}
+
+/// The running configuration, shared by every job, the engine, the WebDAV file system and the web
+/// UI. A run reads it once at its start ([`ConfigHandle::get`]) and keeps that snapshot to its end,
+/// so a [`ConfigHandle::set`] made meanwhile applies from the next run. Clones share one
+/// configuration.
+#[derive(Clone)]
+pub struct ConfigHandle {
+    inner: std::sync::Arc<ConfigShared>,
+}
+
+struct ConfigShared {
+    current: std::sync::RwLock<std::sync::Arc<Config>>,
+    /// Counts the `set` calls, so a waiting job can wake on one ([`ConfigHandle::changed`]).
+    version: tokio::sync::watch::Sender<u64>,
+}
+
+impl ConfigHandle {
+    pub fn new(config: Config) -> Self {
+        Self {
+            inner: std::sync::Arc::new(ConfigShared {
+                current: std::sync::RwLock::new(std::sync::Arc::new(config)),
+                version: tokio::sync::watch::channel(0).0,
+            }),
+        }
+    }
+
+    /// The configuration as it is now. The snapshot does not change when the configuration does.
+    pub fn get(&self) -> std::sync::Arc<Config> {
+        self.inner
+            .current
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replace the configuration, then wake every receiver [`Self::changed`] gave, so the next
+    /// `get` anywhere returns `config`. A snapshot taken before keeps the old values.
+    pub fn set(&self, config: Config) {
+        *self
+            .inner
+            .current
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = std::sync::Arc::new(config);
+        self.inner.version.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    /// A receiver that wakes at each later [`Self::set`]: a job waiting for its next run listens
+    /// on one to read its interval again.
+    pub fn changed(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.version.subscribe()
+    }
 }
 
 /// The values a Jellyfin client is built from: `JELLYFIN_URL`, `JELLYFIN_API_KEY` and
@@ -2396,5 +2449,50 @@ mod tests {
             "compose.yml doesn't pass these settings through to the container, so a value set in \
              .env is ignored; add `- NAME=${{NAME:-}}` for each: {missing:?}"
         );
+    }
+
+    /// A configuration `set` on a handle is what the next `get` returns, on every clone of the
+    /// handle, while a snapshot taken before keeps the old values. Each `set` wakes every receiver
+    /// from `changed`, a clone's included, and a receiver taken after a `set` waits for the next.
+    #[tokio::test]
+    async fn set_is_seen_by_the_next_get_and_wakes_changed() {
+        let config = |scan: &str| {
+            Config::from_parts(
+                None,
+                Some("tb".into()),
+                Some("k".into()),
+                Some(scan.into()),
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let handle = ConfigHandle::new(config("60"));
+        let other = handle.clone();
+        let mut woken = handle.changed();
+        let mut woken_on_clone = other.changed();
+        let before = handle.get();
+        assert_eq!(before.scan_interval_secs, 60);
+        assert!(!woken.has_changed().unwrap(), "nothing set yet");
+
+        other.set(config("120"));
+
+        assert_eq!(handle.get().scan_interval_secs, 120);
+        assert_eq!(other.get().scan_interval_secs, 120);
+        assert_eq!(before.scan_interval_secs, 60, "a snapshot keeps its values");
+        tokio::time::timeout(std::time::Duration::from_secs(5), woken.changed())
+            .await
+            .expect("set wakes a receiver")
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), woken_on_clone.changed())
+            .await
+            .expect("set wakes a receiver taken from a clone")
+            .unwrap();
+
+        let late = handle.changed();
+        assert!(!late.has_changed().unwrap(), "a set before it was taken");
+        handle.set(config("30"));
+        assert!(late.has_changed().unwrap());
+        assert_eq!(handle.get().scan_interval_secs, 30);
     }
 }

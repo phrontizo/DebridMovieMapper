@@ -1,6 +1,9 @@
 # `upgrade.rs`
 
 Daily quality-upgrade/downgrade + full-season consolidation engine (SP3).
+A pass reads the configuration once, when it starts, and carries that snapshot to every step in an `UpgradePass`, which reads as the `AppState` it wraps except that its `config` is the snapshot.
+So the quality prefs, `MAX_RESOLUTION`, `ALLOW_RESOLUTION_DOWNGRADE`, `UPGRADE_BUDGET_PER_TICK` and `UPGRADE_IDLE_SECS` stay as they were when the pass started, and the engine's `probe_file` and `audio_unchecked` are given the pass's prefs; a change made during the pass applies from the next one (`an_upgrade_pass_keeps_one_configuration_from_start_to_end`).
+A pass whose snapshot has the engine off (`UPGRADE_INTERVAL_SECS=0`) does nothing; the scheduler runs none while the engine is off (`scheduler.md`).
 `run_upgrade_once` visits every owned title each pass, except a title with `Manual` provenance (never auto-managed, M-1, its mirror and engine copies included), a title that is leaving, and a title whose representative owned record (its lexicographically-first hash) is not yet `Verified`; that title waits, all its copies included, until the record settles.
 A title is leaving while it has a leaving time (on no list, waiting out `REMOVAL_DELAY_SECS`), and it is left out before the queue is built: no stage of the pass searches for it or touches its copies, it takes no budget slot, and its cursor is left as it was, so the next pass after it goes back on a list visits it as soon as its turn allows.
 The pass reads the leaving times with `Store::try_all_leaving`, after the quality backfill and the provider listing, and when they cannot be read it ends there: it searches for nothing, stages nothing and leaves every cursor as it was, since any title might be leaving.

@@ -1058,7 +1058,7 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
         Ok(rows) => rows,
         Err(e) => return library_unreadable(&e),
     };
-    let delay = ui.app.config.watchlist.removal_delay_secs;
+    let delay = ui.app.config.get().watchlist.removal_delay_secs;
     let leaving = rows.iter().filter(|r| r.choice.lists.is_empty()).count();
     let heading = match rows.len() {
         0 => "Nothing is in the library yet".to_string(),
@@ -1165,7 +1165,7 @@ async fn finished_page(ui: &UiService, s: &Setup, now: u64) -> Option<Response<B
                 .collect(),
         })
         .collect();
-    let delay = ui.app.config.watchlist.removal_delay_secs;
+    let delay = ui.app.config.get().watchlist.removal_delay_secs;
     Some(setup_page(
         StatusCode::OK,
         s,
@@ -1203,7 +1203,7 @@ async fn confirm_page(
         Ok(watch) => watch,
         Err(_) => return unreadable(s, Screen::Confirm),
     };
-    let delay = ui.app.config.watchlist.removal_delay_secs;
+    let delay = ui.app.config.get().watchlist.removal_delay_secs;
     let summary = match setup::summarise(&ui.app.store, &s.draft, &watch, now, delay).await {
         Ok(summary) => summary,
         Err(e) => return library_unreadable(&e),

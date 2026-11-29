@@ -385,7 +385,7 @@ async fn notice(ctx: &Ctx, query: Option<&str>) -> Option<String> {
         let name = linked_user("linked").await?;
         let on = ctx
             .now
-            .saturating_add(ctx.app.config.watchlist.removal_delay_secs);
+            .saturating_add(ctx.app.config.get().watchlist.removal_delay_secs);
         return Some(link_notice(&name, finished, leaving.min(finished), on));
     }
     let name = linked_user("unread").await?;

@@ -112,9 +112,9 @@ impl UiService {
         // same-origin as far as the browser knows, so only its Host gives it away. A request with
         // no Host header isn't from a browser.
         if let Some(host) = req.headers().get(header::HOST) {
-            let allowed = host
-                .to_str()
-                .is_ok_and(|h| host_is_allowed(h, &self.app.config.watchlist.ui_allowed_hosts));
+            let allowed = host.to_str().is_ok_and(|h| {
+                host_is_allowed(h, &self.app.config.get().watchlist.ui_allowed_hosts)
+            });
             if !allowed {
                 warn!(
                     "Rejecting {method} {} for Host {host:?}: not a local-network name \

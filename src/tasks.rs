@@ -184,19 +184,24 @@ fn empty_listing_is_suspect(
         && (consecutive_empty < EMPTY_LISTINGS_BEFORE_TRUSTED || empty_for < MIN_EMPTY_DURATION)
 }
 
-/// Sleep until the next scan tick. `false` when shutdown was requested meanwhile.
+/// Sleep until the next scan tick: `SCAN_INTERVAL_SECS`, read from `config` as the wait starts. A
+/// change on `changed` that gives a new interval waits that out from the change
+/// (`scheduler::wait_interval`). `false` when shutdown was requested meanwhile.
 async fn sleep_until_next_scan(
-    interval_secs: u64,
+    config: &crate::config::ConfigHandle,
+    changed: &mut tokio::sync::watch::Receiver<u64>,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
 ) -> bool {
-    info!("Scan task: sleeping {}s until next scan", interval_secs);
-    tokio::select! {
-        _ = tokio::time::sleep(Duration::from_secs(interval_secs)) => true,
-        _ = shutdown.changed() => {
-            info!("Scan task: shutdown requested, exiting");
-            false
-        }
+    info!(
+        "Scan task: sleeping {}s until next scan",
+        config.get().scan_interval_secs
+    );
+    let interval = || Duration::from_secs(config.get().scan_interval_secs);
+    if crate::scheduler::wait_interval(interval, changed, shutdown).await {
+        return true;
     }
+    info!("Scan task: shutdown requested, exiting");
+    false
 }
 
 pub async fn run_scan_loop(app: AppState, mut shutdown: tokio::sync::watch::Receiver<bool>) {
@@ -219,7 +224,8 @@ pub async fn run_scan_loop(app: AppState, mut shutdown: tokio::sync::watch::Rece
     }
 
     info!("Scan task: running initial scan immediately");
-    let mut state = ScanState::new(persisted, app.config.scan_interval_secs);
+    let mut state = ScanState::new(persisted);
+    let mut changed = app.config.changed();
     loop {
         if *shutdown.borrow() {
             info!("Scan task: shutdown requested, exiting");
@@ -228,7 +234,7 @@ pub async fn run_scan_loop(app: AppState, mut shutdown: tokio::sync::watch::Rece
         if let TickEnd::Shutdown = scan_tick(&app, &mut state, &mut shutdown).await {
             return;
         }
-        if !sleep_until_next_scan(app.config.scan_interval_secs, &mut shutdown).await {
+        if !sleep_until_next_scan(&app.config, &mut changed, &mut shutdown).await {
             return;
         }
     }
@@ -247,9 +253,9 @@ struct ScanState {
             (crate::rd_client::TorrentInfo, MediaMetadata),
         ),
     >,
-    tick: u64,
-    /// The daily prune tick comes every this many ticks (tick 0, the start-up tick, is one).
-    prune_every_ticks: u64,
+    /// Ticks since the last daily prune tick, `None` before the first: the start-up tick is one,
+    /// and the next comes once [`prune_every_ticks`] at the tick's own scan interval have passed.
+    since_prune: Option<u64>,
     /// Consecutive wholesale-empty listings, and when the first of them came (see
     /// `empty_listing_is_suspect`).
     consecutive_empty: u32,
@@ -271,18 +277,11 @@ struct ScanState {
 }
 
 impl ScanState {
-    fn new(
-        seen_torrents: HashMap<String, (crate::rd_client::TorrentInfo, MediaMetadata)>,
-        interval_secs: u64,
-    ) -> Self {
+    fn new(seen_torrents: HashMap<String, (crate::rd_client::TorrentInfo, MediaMetadata)>) -> Self {
         Self {
             seen_torrents,
             tmdb_retry: HashMap::new(),
-            tick: 0,
-            // Prune the append-only blacklist on startup and then roughly daily, so it can't grow
-            // unbounded over the deployment's lifetime (which would also slow the O(total)
-            // blacklist read paths).
-            prune_every_ticks: (86_400 / interval_secs.max(1)).max(1),
+            since_prune: None,
             consecutive_empty: 0,
             first_empty_at: None,
             maintenance_due: false,
@@ -290,6 +289,13 @@ impl ScanState {
             info_refresh: HashMap::new(),
         }
     }
+}
+
+/// How many scan ticks at `interval_secs` make a day: the daily prune tick comes once in that many.
+/// The blacklist is pruned on start-up and then roughly daily, so it can't grow unbounded over the
+/// deployment's lifetime (which would also slow the O(total) blacklist read paths).
+fn prune_every_ticks(interval_secs: u64) -> u64 {
+    (86_400 / interval_secs.max(1)).max(1)
 }
 
 /// Fetch again the files of the listed `downloaded` torrents in `fileless` (index into
@@ -450,13 +456,17 @@ async fn scan_tick(
         vfs,
         store,
         repair_manager,
-        config,
         jellyfin_client,
         engine,
         ..
     } = app;
-    let is_prune_tick = state.tick.is_multiple_of(state.prune_every_ticks);
+    // The tick's configuration: a change made while it runs applies from the next tick.
+    let config = app.config.get();
+    let is_prune_tick = state
+        .since_prune
+        .is_none_or(|n| n >= prune_every_ticks(config.scan_interval_secs));
     if is_prune_tick {
+        state.since_prune = Some(0);
         state.maintenance_due = true;
         // At start-up and once a day: the gate holds everything back until setup is finished, and
         // every job that skips for it says so at debug only.
@@ -493,7 +503,7 @@ async fn scan_tick(
             Err(e) => warn!("Could not prune the removed hashes: {e}"),
         }
     }
-    state.tick = state.tick.saturating_add(1);
+    state.since_prune = state.since_prune.map(|n| n.saturating_add(1));
     // Consume repair replacements (new_id → old_id) before the listing: `prune_health_status` keeps
     // a repaired torrent's health entry only while its replacement is waiting here, so a repair that
     // completes during this tick must still be waiting for the next one. A skipped tick puts them
@@ -894,6 +904,7 @@ async fn scan_tick(
     let hidden_ids = repair_manager.hidden_torrent_ids().await;
     dedup_owned(
         app,
+        &config,
         &torrents,
         &hidden_ids,
         &multi_feature_hashes(current_data.iter().map(|(info, _)| info)),
@@ -2547,8 +2558,9 @@ pub(crate) fn fresh_dedup_groups(
         .collect()
 }
 
-/// Run the duplicate-dedup pass over the current owned set + provider listing. Computes a
-/// [`plan_dedup`] and either logs it (dry-run) or executes removals. Destructive removal needs
+/// Run the duplicate-dedup pass over the current owned set + provider listing, under `config`, the
+/// scan tick's configuration. Computes a [`plan_dedup`] and either logs it (dry-run) or executes
+/// removals. Destructive removal needs
 /// `removing` (the scan tick passes `DEDUP_REMOVE_DUPLICATES`, which the settings record defaults
 /// to `true`; `false` is a dry run that only logs the plan; and only once first-start setup is
 /// finished) AND an idle library
@@ -2574,6 +2586,7 @@ pub(crate) fn fresh_dedup_groups(
 /// film). The removal still deletes every listed torrent id of a removed hash.
 pub(crate) async fn dedup_owned(
     app: &AppState,
+    config: &crate::config::Config,
     torrents: &[Torrent],
     hidden_ids: &std::collections::HashSet<String>,
     collections: &std::collections::HashSet<String>,
@@ -2625,7 +2638,7 @@ pub(crate) async fn dedup_owned(
         &selected,
         collections,
         &files,
-        &app.config.acquisition.prefs,
+        &config.acquisition.prefs,
     );
     // Don't dedup a title with a FRESHLY-staged copy. The upgrade engine records a staged hash owned
     // BEFORE it repoints the selection and prunes the copies it replaces. For an ordinary upgrade
@@ -2635,7 +2648,7 @@ pub(crate) async fn dedup_owned(
     // or a consolidation pack of equal quality rank but a lower score than the singles covering it
     // ([`fresh_dedup_groups`]). Skipping any group touched within the idle window lets an in-flight
     // swap finish; a genuine duplicate is reclaimed on a later pass once the stage settles.
-    let fresh = fresh_dedup_groups(&owned, crate::now_unix_secs(), app.config.upgrade.idle_secs);
+    let fresh = fresh_dedup_groups(&owned, crate::now_unix_secs(), config.upgrade.idle_secs);
     plans.retain(|p| !fresh.contains(&(p.media_type.clone(), p.tmdb_id)));
     if plans.is_empty() {
         return;
@@ -2649,7 +2662,7 @@ pub(crate) async fn dedup_owned(
             // NOT "REMOVING": removal is still idle-gated below, so it may be deferred this tick. The
             // "dedup: removed N" line at the end reports what was actually deleted.
             "removal enabled (idle-gated)"
-        } else if app.config.dedup_remove_duplicates {
+        } else if config.dedup_remove_duplicates {
             "DRY RUN until first-start setup is finished"
         } else {
             "DRY RUN (set DEDUP_REMOVE_DUPLICATES=true to remove)"
@@ -2677,7 +2690,7 @@ pub(crate) async fn dedup_owned(
         return;
     }
     // Idle-gate the destructive removals (don't interrupt an active stream).
-    let idle_window = Duration::from_secs(app.config.upgrade.idle_secs);
+    let idle_window = Duration::from_secs(config.upgrade.idle_secs);
     if !app.read_activity.all_idle(idle_window).await {
         debug!("dedup: library not idle — deferring removals to a later pass");
         return;
@@ -3948,7 +3961,6 @@ pub(crate) mod test_support {
     use crate::store::Store;
     use crate::tmdb_client::TmdbClient;
     use std::sync::Arc;
-    use std::time::Duration;
 
     /// Mark first-start setup finished in `store`, so the jobs the setup gate holds back run.
     pub(crate) async fn finish_setup(store: &Store) {
@@ -3969,14 +3981,34 @@ pub(crate) mod test_support {
     }
 
     /// An acquisition engine over `provider` and `store`: `scraper`, `validator` (by default the real
-    /// title check against `tmdb`), an HTTP prober, the default acquisition prefs, 5 add attempts, a
-    /// 30 min stall timeout and a 10 min dead timeout. It leaves `store`'s setup as it is.
+    /// title check against `tmdb`), an HTTP prober, and the [`test_config`] with removing duplicates
+    /// off: the default acquisition prefs, 5 add attempts, a 30 min stall timeout and a 10 min dead
+    /// timeout. It leaves `store`'s setup as it is.
     pub(super) fn engine_before_setup(
         provider: Arc<dyn DebridProvider>,
         store: Store,
         scraper: Arc<dyn crate::scraper::Scraper>,
         validator: Option<Arc<dyn TitleValidator>>,
         tmdb: Arc<TmdbClient>,
+    ) -> AcquisitionEngine {
+        engine_with(
+            provider,
+            store,
+            scraper,
+            validator,
+            tmdb,
+            test_config(false),
+        )
+    }
+
+    /// [`engine_before_setup`], reading `config`.
+    fn engine_with(
+        provider: Arc<dyn DebridProvider>,
+        store: Store,
+        scraper: Arc<dyn crate::scraper::Scraper>,
+        validator: Option<Arc<dyn TitleValidator>>,
+        tmdb: Arc<TmdbClient>,
+        config: crate::config::ConfigHandle,
     ) -> AcquisitionEngine {
         AcquisitionEngine::new(
             provider,
@@ -3986,11 +4018,24 @@ pub(crate) mod test_support {
                 http: reqwest::Client::new(),
             }),
             store,
-            crate::config::AcquisitionConfig::default().prefs,
-            5,
-            Duration::from_secs(1800),
-            Duration::from_secs(600),
+            config,
         )
+    }
+
+    /// The configuration of the test apps and engines: every setting at its default, with
+    /// `DEDUP_REMOVE_DUPLICATES` set to `remove_dupes`.
+    fn test_config(remove_dupes: bool) -> crate::config::ConfigHandle {
+        let mut config = crate::config::Config::from_parts(
+            None,
+            Some("tb".into()),
+            Some("k".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        config.dedup_remove_duplicates = remove_dupes;
+        crate::config::ConfigHandle::new(config)
     }
 
     /// [`app_before_setup`] over a `store` whose first-start setup is finished.
@@ -4014,25 +4059,17 @@ pub(crate) mod test_support {
         validator: Option<Arc<dyn TitleValidator>>,
         remove_dupes: bool,
     ) -> AppState {
-        let mut config = crate::config::Config::from_parts(
-            None,
-            Some("tb".into()),
-            Some("k".into()),
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        config.dedup_remove_duplicates = remove_dupes;
+        let config = test_config(remove_dupes);
         let tmdb = Arc::new(TmdbClient::offline().await);
         let scraper: Arc<dyn crate::scraper::Scraper> =
             Arc::new(crate::scraper::MockScraper::default());
-        let engine = Arc::new(engine_before_setup(
+        let engine = Arc::new(engine_with(
             provider.clone(),
             store.clone(),
             scraper.clone(),
             validator,
             tmdb.clone(),
+            config.clone(),
         ));
         AppState {
             provider: provider.clone(),
@@ -4040,7 +4077,7 @@ pub(crate) mod test_support {
             vfs: Arc::new(tokio::sync::RwLock::new(crate::vfs::DebridVfs::new())),
             store,
             repair_manager: Arc::new(crate::repair::RepairManager::new(provider)),
-            config: Arc::new(config),
+            config,
             jellyfin_client: None,
             http_client: reqwest::Client::new(),
             scraper,
@@ -8498,7 +8535,7 @@ mod reconcile_wanted_tests {
         let app = super::test_support::test_app(store.clone(), provider, None, false).await;
         assert!(store.load_all_matches().await.is_empty());
 
-        let mut state = ScanState::new(HashMap::new(), 60);
+        let mut state = ScanState::new(HashMap::new());
         assert!(matches!(
             scan_tick(&app, &mut state, &mut shutdown).await,
             TickEnd::Done(_)
@@ -12016,11 +12053,12 @@ mod dedup_owned_tests {
             let app = build_app(store.clone(), provider, true).await;
             dedup_owned(
                 &app,
+                &app.config.get(),
                 &torrents,
                 &std::collections::HashSet::new(),
                 &multi_feature_hashes(current.iter().map(|(i, _)| i)),
                 &current,
-                app.config.dedup_remove_duplicates,
+                app.config.get().dedup_remove_duplicates,
             )
             .await;
             if case == "both" {
@@ -12093,11 +12131,12 @@ mod dedup_owned_tests {
         let app = build_app(store.clone(), provider, true).await;
         dedup_owned(
             &app,
+            &app.config.get(),
             &torrents,
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
             &servable(&torrents),
-            app.config.dedup_remove_duplicates,
+            app.config.get().dedup_remove_duplicates,
         )
         .await;
         assert_eq!(
@@ -12212,11 +12251,12 @@ mod dedup_owned_tests {
         let app = build_app(store.clone(), provider, true).await;
         dedup_owned(
             &app,
+            &app.config.get(),
             &torrents,
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
             &servable(&torrents),
-            app.config.dedup_remove_duplicates,
+            app.config.get().dedup_remove_duplicates,
         )
         .await;
         assert!(store.get_owned("worse".into()).await.is_none(), "deduped");
@@ -12269,11 +12309,12 @@ mod dedup_owned_tests {
         let app = build_app(store.clone(), provider, true).await;
         dedup_owned(
             &app,
+            &app.config.get(),
             &torrents,
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
             &servable(&torrents),
-            app.config.dedup_remove_duplicates,
+            app.config.get().dedup_remove_duplicates,
         )
         .await;
         let mut ids = deleted.lock().unwrap().clone();
@@ -12301,11 +12342,12 @@ mod dedup_owned_tests {
         let app = build_app(store.clone(), provider, true).await;
         dedup_owned(
             &app,
+            &app.config.get(),
             &torrents,
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
             &servable(&torrents),
-            app.config.dedup_remove_duplicates,
+            app.config.get().dedup_remove_duplicates,
         )
         .await;
         assert!(
@@ -12343,11 +12385,12 @@ mod dedup_owned_tests {
             let app = build_app(store.clone(), provider, true).await;
             dedup_owned(
                 &app,
+                &app.config.get(),
                 &torrents,
                 &hidden,
                 &std::collections::HashSet::new(),
                 &servable(&torrents),
-                app.config.dedup_remove_duplicates,
+                app.config.get().dedup_remove_duplicates,
             )
             .await;
             if case == "servable" {
@@ -12371,11 +12414,12 @@ mod dedup_owned_tests {
         app.read_activity.touch("unrelated").await;
         dedup_owned(
             &app,
+            &app.config.get(),
             &torrents,
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
             &servable(&torrents),
-            app.config.dedup_remove_duplicates,
+            app.config.get().dedup_remove_duplicates,
         )
         .await;
         assert!(
@@ -12398,11 +12442,12 @@ mod dedup_owned_tests {
         app.read_activity = Arc::new(crate::read_activity::ReadActivity::new());
         dedup_owned(
             &app,
+            &app.config.get(),
             &torrents,
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
             &servable(&torrents),
-            app.config.dedup_remove_duplicates,
+            app.config.get().dedup_remove_duplicates,
         )
         .await;
         assert!(
@@ -12418,11 +12463,12 @@ mod dedup_owned_tests {
         let app = build_app(store.clone(), provider, false).await; // DEDUP_REMOVE_DUPLICATES=false
         dedup_owned(
             &app,
+            &app.config.get(),
             &torrents,
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
             &servable(&torrents),
-            app.config.dedup_remove_duplicates,
+            app.config.get().dedup_remove_duplicates,
         )
         .await;
         assert!(
@@ -12464,11 +12510,12 @@ mod dedup_owned_tests {
             let app = build_app(store.clone(), provider, true).await;
             dedup_owned(
                 &app,
+                &app.config.get(),
                 &torrents,
                 &std::collections::HashSet::new(),
                 &std::collections::HashSet::new(),
                 &servable(&torrents),
-                app.config.dedup_remove_duplicates,
+                app.config.get().dedup_remove_duplicates,
             )
             .await;
             if fresh {
@@ -12653,7 +12700,10 @@ mod scan_tick_tests {
         use crate::vfs::EpisodeNames;
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
         let first = app(Store::in_memory(), provider, None, false).await;
-        assert_eq!(first.config.episode_file_names, EpisodeNames::Canonical);
+        assert_eq!(
+            first.config.get().episode_file_names,
+            EpisodeNames::Canonical
+        );
         let show = MediaMetadata {
             title: "Some Show".into(),
             year: Some("2020".into()),
@@ -12676,7 +12726,7 @@ mod scan_tick_tests {
                 &state.repair_manager,
                 &None,
                 &state.store,
-                state.config.episode_file_names,
+                state.config.get().episode_file_names,
             )
             .await
         }
@@ -12723,7 +12773,7 @@ mod scan_tick_tests {
         let app = app(Store::in_memory(), provider, None, false).await;
 
         // Three in a row within ten minutes: still suspect.
-        let mut state = ScanState::new(known(), 60);
+        let mut state = ScanState::new(known());
         for _ in 0..3 {
             let end = scan_tick(&app, &mut state, &mut shutdown).await;
             assert!(matches!(end, TickEnd::Skipped));
@@ -12742,7 +12792,7 @@ mod scan_tick_tests {
         );
 
         // Ten minutes but only two in a row: still suspect; the third is trusted.
-        let mut state = ScanState::new(known(), 60);
+        let mut state = ScanState::new(known());
         let end = scan_tick(&app, &mut state, &mut shutdown).await;
         assert!(matches!(end, TickEnd::Skipped));
         state.first_empty_at = tokio::time::Instant::now().checked_sub(MIN_EMPTY_DURATION);
@@ -12785,7 +12835,7 @@ mod scan_tick_tests {
             ("t1".to_string(), (info("t1", "h1", &[]), movie_meta(1))),
             ("t2".to_string(), (kept.clone(), movie_meta(2))),
         ]);
-        let mut state = ScanState::new(seen, 60);
+        let mut state = ScanState::new(seen);
 
         let first = done(scan_tick(&app, &mut state, &mut shutdown).await);
         assert!(first[0].0.files.is_empty(), "not due yet");
@@ -12887,7 +12937,7 @@ mod scan_tick_tests {
         app.tmdb_client =
             Arc::new(TmdbClient::with_base_url("k".into(), tmdb.base_url.clone()).unwrap());
         let seen = HashMap::from([("t1".to_string(), (info("t1", "h1", &[]), movie_meta(1)))]);
-        let mut state = ScanState::new(seen, 60);
+        let mut state = ScanState::new(seen);
         state
             .info_refresh
             .insert("t1".into(), tokio::time::Instant::now());
@@ -12959,7 +13009,7 @@ mod scan_tick_tests {
                 torrent_info_by_id: HashMap::from([("t1".to_string(), pack.clone())]),
                 ..Default::default()
             };
-            let mut state = ScanState::new(HashMap::new(), 60);
+            let mut state = ScanState::new(HashMap::new());
             state
                 .info_refresh
                 .insert("t1".into(), tokio::time::Instant::now());
@@ -13013,7 +13063,7 @@ mod scan_tick_tests {
             .iter()
             .map(|id| (info(id, id, &[]), movie_meta(1)))
             .collect();
-        let mut state = ScanState::new(HashMap::new(), 60);
+        let mut state = ScanState::new(HashMap::new());
         let down = std::sync::atomic::AtomicBool::new(false);
         // A fetched torrent is asked again an hour on; one not fetched keeps its due time.
         let backed_off = |state: &ScanState, since: tokio::time::Instant| {
@@ -13114,7 +13164,7 @@ mod scan_tick_tests {
             ..Default::default()
         });
         let app = app(store, provider, None, false).await;
-        let mut state = ScanState::new(HashMap::new(), 60);
+        let mut state = ScanState::new(HashMap::new());
 
         let first = done(scan_tick(&app, &mut state, &mut shutdown).await);
         assert_eq!(ids(&first), vec!["t0", "t1", "t2"]);
@@ -13179,7 +13229,7 @@ mod scan_tick_tests {
                 ..Default::default()
             });
             let app = app(store.clone(), provider, None, true).await;
-            let mut state = ScanState::new(seen, 60);
+            let mut state = ScanState::new(seen);
             done(scan_tick(&app, &mut state, &mut shutdown).await);
             if collection {
                 assert!(deleted.lock().unwrap().is_empty(), "the collection is kept");
@@ -13223,7 +13273,7 @@ mod scan_tick_tests {
             ..Default::default()
         });
         let app = app(store.clone(), provider, None, false).await;
-        let mut state = ScanState::new(seen, 60);
+        let mut state = ScanState::new(seen);
         let data = done(scan_tick(&app, &mut state, &mut shutdown).await);
         assert_eq!(*deleted.lock().unwrap(), vec!["tcut".to_string()]);
         assert_eq!(ids(&data), vec!["tkeep"]);
@@ -13264,7 +13314,7 @@ mod scan_tick_tests {
             ..Default::default()
         });
         let app = app(store.clone(), provider, None, false).await;
-        let mut state = ScanState::new(HashMap::new(), 60);
+        let mut state = ScanState::new(HashMap::new());
 
         let data = done(scan_tick(&app, &mut state, &mut shutdown).await);
         assert_eq!(ids(&data), vec!["tkeep"]);
@@ -13383,7 +13433,7 @@ mod scan_tick_tests {
             hash: "hstage".into(),
         });
         let app = app(store.clone(), provider, None, false).await;
-        let mut state = ScanState::new(HashMap::new(), 60);
+        let mut state = ScanState::new(HashMap::new());
 
         let data = done(scan_tick(&app, &mut state, &mut shutdown).await);
         assert!(store.all_staging_intents().await.is_empty(), "closed");
@@ -13423,7 +13473,7 @@ mod scan_tick_tests {
         app.repair_manager
             .restore_repair_replacements(HashMap::from([("tnew".to_string(), "told".to_string())]))
             .await;
-        let mut state = ScanState::new(seen, 60);
+        let mut state = ScanState::new(seen);
         assert!(matches!(
             scan_tick(&app, &mut state, &mut shutdown).await,
             TickEnd::Skipped
@@ -13472,7 +13522,7 @@ mod scan_tick_tests {
             false,
         )
         .await;
-        let mut state = ScanState::new(HashMap::new(), 60);
+        let mut state = ScanState::new(HashMap::new());
 
         // Strike 1: shown (no managed slot yet, so through the VFS fallback).
         let first = done(scan_tick(&app, &mut state, &mut shutdown).await);
@@ -13511,7 +13561,7 @@ mod scan_tick_tests {
             listings: Mutex::new(VecDeque::from([Err(())])),
         });
         let app = app(store.clone(), provider, None, false).await;
-        let mut state = ScanState::new(seen, 60);
+        let mut state = ScanState::new(seen);
         assert!(matches!(
             scan_tick(&app, &mut state, &mut shutdown).await,
             TickEnd::Skipped
@@ -13576,7 +13626,7 @@ mod scan_tick_tests {
                 listings: Mutex::new(VecDeque::from([Ok(without), Ok(second)])),
             });
             let app = app(store.clone(), provider, None, false).await;
-            let mut state = ScanState::new(seen, 60);
+            let mut state = ScanState::new(seen);
             done(scan_tick(&app, &mut state, &mut shutdown).await);
             assert!(
                 store.get_owned("hblip".into()).await.is_some(),
@@ -13663,7 +13713,7 @@ mod scan_tick_tests {
             deleted: deleted.clone(),
             ..Default::default()
         });
-        (provider, deleted, ScanState::new(seen, 60))
+        (provider, deleted, ScanState::new(seen))
     }
 
     /// The ids deleted so far, sorted, once the same-hash deletion the tick spawned has had its
@@ -13708,7 +13758,7 @@ mod scan_tick_tests {
             .unwrap();
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
         let app = super::test_support::test_app(store.clone(), provider, None, false).await;
-        let mut state = ScanState::new(HashMap::new(), 60);
+        let mut state = ScanState::new(HashMap::new());
 
         done(scan_tick(&app, &mut state, &mut shutdown).await);
 
@@ -13727,7 +13777,7 @@ mod scan_tick_tests {
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
         let app = super::test_support::app_before_setup(store.clone(), provider, None, false).await;
         // A 60 s scan makes one prune tick in 1440.
-        let mut state = ScanState::new(HashMap::new(), 60);
+        let mut state = ScanState::new(HashMap::new());
         let (_, logs) = crate::test_log::capture_async(
             tracing::Level::WARN,
             scan_tick(&app, &mut state, &mut shutdown),
@@ -13740,7 +13790,7 @@ mod scan_tick_tests {
         )
         .await;
         assert!(!logs.contains(SAYS), "the next tick: {logs}");
-        state.tick = state.prune_every_ticks;
+        state.since_prune = Some(prune_every_ticks(60));
         let (_, logs) = crate::test_log::capture_async(
             tracing::Level::WARN,
             scan_tick(&app, &mut state, &mut shutdown),
@@ -13753,7 +13803,7 @@ mod scan_tick_tests {
         );
 
         super::test_support::finish_setup(&store).await;
-        let mut state = ScanState::new(HashMap::new(), 60);
+        let mut state = ScanState::new(HashMap::new());
         let (_, logs) = crate::test_log::capture_async(
             tracing::Level::WARN,
             scan_tick(&app, &mut state, &mut shutdown),
@@ -13781,6 +13831,120 @@ mod scan_tick_tests {
         assert!(ids.contains(&"tdup2".to_string()), "{ids:?}");
         assert!(ids.contains(&"tworse".to_string()), "{ids:?}");
         assert!(store.get_owned("hworse".into()).await.is_none());
+    }
+
+    /// A tick reads `DEDUP_REMOVE_DUPLICATES` from the configuration as it is when the tick starts:
+    /// with the switch off a tick deletes no redundant copy, and the tick after it is turned on
+    /// deletes it, with no restart.
+    #[tokio::test]
+    async fn a_scan_tick_reads_the_dedup_switch_set_since_the_last_tick() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let (provider, deleted, mut state) = held_back_work(&store).await;
+        let app = super::test_support::test_app(store.clone(), provider, None, false).await;
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        let ids = deleted_after_spawns(&deleted).await;
+        assert!(!ids.contains(&"tworse".to_string()), "{ids:?}");
+        assert!(store.get_owned("hworse".into()).await.is_some());
+
+        let mut on = (*app.config.get()).clone();
+        on.dedup_remove_duplicates = true;
+        app.config.set(on);
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        let ids = deleted_after_spawns(&deleted).await;
+        assert!(ids.contains(&"tworse".to_string()), "{ids:?}");
+        assert!(store.get_owned("hworse".into()).await.is_none());
+    }
+
+    /// Whether a tick says at warn that first-start setup is pending, which it says on each daily
+    /// prune tick.
+    async fn a_prune_tick(
+        app: &AppState,
+        state: &mut ScanState,
+        shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> bool {
+        let (_, logs) =
+            crate::test_log::capture_async(tracing::Level::WARN, scan_tick(app, state, shutdown))
+                .await;
+        logs.contains("First-start setup is not finished")
+    }
+
+    /// The scan loop's wait between ticks reads `SCAN_INTERVAL_SECS` when it starts, and a change
+    /// while it waits gives the new interval from the change: a wait of an hour shortened to a
+    /// minute ten minutes in ends a minute after the change, not before.
+    #[tokio::test(start_paused = true)]
+    async fn the_scan_loop_waits_a_changed_interval_from_the_change() {
+        let mut config = crate::config::Config::from_parts(
+            None,
+            Some("tb".into()),
+            Some("k".into()),
+            Some("3600".into()),
+            None,
+            None,
+        )
+        .unwrap();
+        let handle = crate::config::ConfigHandle::new(config.clone());
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let mut changed = handle.changed();
+        let waiting = {
+            let handle = handle.clone();
+            tokio::spawn(async move {
+                sleep_until_next_scan(&handle, &mut changed, &mut shutdown).await
+            })
+        };
+        tokio::time::advance(Duration::from_secs(600)).await;
+        config.scan_interval_secs = 60;
+        handle.set(config);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(59)).await;
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "the minute counts from the change");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), waiting)
+                .await
+                .expect("the wait ended a minute after the change")
+                .unwrap(),
+            "it ended because the interval passed, not by shutdown"
+        );
+    }
+
+    /// The daily prune tick comes once in as many ticks as make a day at the scan interval the
+    /// configuration holds now: at 60 s the tick after the start-up one is 1 440 ticks away, and
+    /// once the interval is 12 hours it is the second tick after the last one.
+    #[tokio::test]
+    async fn the_daily_maintenance_tick_follows_a_changed_scan_interval() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
+        let app =
+            super::test_support::app_before_setup(Store::in_memory(), provider, None, false).await;
+        assert_eq!(app.config.get().scan_interval_secs, 60);
+        let mut state = ScanState::new(HashMap::new());
+        assert!(
+            a_prune_tick(&app, &mut state, &mut shutdown).await,
+            "tick 0"
+        );
+        assert!(
+            !a_prune_tick(&app, &mut state, &mut shutdown).await,
+            "tick 1"
+        );
+
+        let mut twice_a_day = (*app.config.get()).clone();
+        twice_a_day.scan_interval_secs = 43_200;
+        app.config.set(twice_a_day);
+        assert!(
+            a_prune_tick(&app, &mut state, &mut shutdown).await,
+            "tick 2"
+        );
+        assert!(
+            !a_prune_tick(&app, &mut state, &mut shutdown).await,
+            "tick 3"
+        );
+        assert!(
+            a_prune_tick(&app, &mut state, &mut shutdown).await,
+            "tick 4"
+        );
     }
 
     /// Before setup is finished, `observe` leaves the dead torrent and its record in place, and the
@@ -13844,7 +14008,7 @@ mod scan_tick_tests {
             } else {
                 super::test_support::app_before_setup(store.clone(), provider, None, false).await
             };
-            let mut state = ScanState::new(seen, 60);
+            let mut state = ScanState::new(seen);
 
             done(scan_tick(&app, &mut state, &mut shutdown).await);
 
@@ -14013,7 +14177,7 @@ mod scan_tick_tests {
         });
         let app = super::test_support::test_app(store.clone(), provider, None, false).await;
         let seen = HashMap::from([("t7".to_string(), (film, movie_meta(7)))]);
-        let mut state = ScanState::new(seen, 60);
+        let mut state = ScanState::new(seen);
 
         done(scan_tick(&app, &mut state, &mut shutdown).await);
         assert_eq!(*deleted.lock().unwrap(), vec!["t7".to_string()], "removed");

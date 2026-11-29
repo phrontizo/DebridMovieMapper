@@ -4,6 +4,8 @@ The web UI, served under `/ui` on the WebDAV listener.
 `main.rs` sends every path that `is_ui_path` accepts (`/ui`, or anything under `/ui/`) to one `UiService`; the WebDAV tree at `/` is unchanged.
 `mod.rs` holds `UiService`, `http.rs` the browser guards and the response, form and cookie helpers, `html.rs` the frame every page shares, and `pages/` the pages.
 `static/app.css`, `static/app.js` and `static/tmdb.svg` (TMDB's logo, for the About page) are compiled in with `include_str!`.
+The pages read the configuration they show, such as the removal delay behind a leaving date, through `AppState::config` on each request, so a change shows on the next page served.
+The one exception is a title page's answer of what could be fetched, which is kept for up to ten minutes (`KEEP_ANSWER`) under the quality prefs it was worked out with.
 
 ## How a request is handled
 

@@ -38,7 +38,7 @@ The first start writes the record before it checks them, so after a start that l
   Front-loads the container header + early index so a player's open/ffprobe burst is served from one cold fetch instead of several round-trips (the dominant on-demand-streaming startup cost).
   Subsequent reads use the normal `BUFFER_SIZE` (2 MB) window.
   Set `2` to disable the enlargement (= prior behaviour).
-  Wired via `DebridFileSystem::with_first_read_bytes`.
+  Read through `DebridFileSystem::with_config` each time a file is opened.
 - `EPISODE_FILE_NAMES` (default: `canonical`) — how the VFS names episode files.
   `canonical` serves `Show (Year) - S01E02.mkv`, built from the episode the service reads the file as (see `docs/modules/vfs.md`), so Kodi, Jellyfin and Plex read the same episode; Kodi's default rules otherwise read more episodes out of an episode title such as `Inside the Episode S2 E1`.
   `original` serves the torrents' own file names.
@@ -146,7 +146,7 @@ A value below a minimum is raised to it without a warning, and an unparseable va
   Dedup removals, `execute_remove`, the scan loop's same-hash duplicate deletion and `selection::repoint_to_better_copies` still check the whole library (`all_idle`).
 
   **Start-up grace:** read activity is in-memory only, so right after a (re)start there is no read history — for the first `UPGRADE_IDLE_SECS` after the process starts the library counts as **not idle**, so every idle-gated deletion defers instead of firing on the first tick (a redeploy once deleted 81 torrents 34 s after start-up).
-  The upgrade job therefore waits out the grace before its first pass (`scheduler::periodic_after` with `upgrade_first_run_delay`), rather than running a start-up pass that would defer every title and leave the next one a full `UPGRADE_INTERVAL_SECS` away (a service restarted at least daily would otherwise never upgrade).
+  The upgrade job therefore waits out the grace before its first pass (`scheduler::upgrade_schedule` with `upgrade_first_run_delay`), rather than running a start-up pass that would defer every title and leave the next one a full `UPGRADE_INTERVAL_SECS` away (a service restarted at least daily would otherwise never upgrade).
 - `ACQUIRE_DEAD_TIMEOUT_SECS` (default: 600, minimum: 120) — seconds an optimistically-added `Pending` torrent may remain unresolved before `observe` reaps it as dead, blacklists the hash, and re-scrapes.
 - `DEDUP_REMOVE_DUPLICATES` (default: `true`) — when `true`/`1`/`yes`/`on`, the duplicate-dedup pass actually **deletes** redundant torrents from the provider.
   `false`/`0`/`no`/`off` is a **dry-run** that only logs the plan (`dedup: …` lines) so it can be reviewed first.

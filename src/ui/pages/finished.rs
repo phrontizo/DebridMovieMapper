@@ -275,7 +275,7 @@ async fn show(ctx: &Ctx, notice: Option<String>) -> Response<Body> {
     rows.sort_by_cached_key(|r| table_order(&r.name, &r.year, &r.title.0, r.title.1));
     let leaves_on = ctx
         .now
-        .saturating_add(ctx.app.config.watchlist.removal_delay_secs);
+        .saturating_add(ctx.app.config.get().watchlist.removal_delay_secs);
     page(
         StatusCode::OK,
         layout(
@@ -373,7 +373,7 @@ fn notice(ctx: &Ctx, query: Option<&str>) -> Option<String> {
     let skipped: usize = query.get("skipped")?.parse().ok()?;
     let on = ctx
         .now
-        .saturating_add(ctx.app.config.watchlist.removal_delay_secs);
+        .saturating_add(ctx.app.config.get().watchlist.removal_delay_secs);
     Some(taken_notice(taken, skipped, on))
 }
 

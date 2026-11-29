@@ -775,10 +775,19 @@ fn acquisition_engine(
         validator,
         prober,
         store.clone(),
-        debridmoviemapper::config::AcquisitionConfig::default().prefs,
-        5,
-        Duration::from_secs(1800),
-        Duration::from_secs(600),
+        // Every setting at its default: 5 add attempts, a 30 min stall timeout and a 10 min dead
+        // timeout. The token and key are never read.
+        debridmoviemapper::config::ConfigHandle::new(
+            debridmoviemapper::config::Config::from_parts(
+                None,
+                Some("unused".into()),
+                Some("unused".into()),
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+        ),
     )
 }
 

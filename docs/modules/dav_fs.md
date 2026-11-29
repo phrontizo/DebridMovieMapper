@@ -8,4 +8,6 @@ A connection error while sending the request OR reading the body (a mid-body res
 
 **Connection reuse:** a bounded `206` (Content-Length ≤ the requested window) is instead read to its natural end so reqwest returns the TCP+TLS socket to the keep-alive pool — the next read-ahead window reuses it rather than re-handshaking per 2 MB.
 
-**First-read window:** the first fetch while the read-ahead buffer is empty — the FIRST fetch per opened file, and again after an instant-repair buffer reset — uses the larger `CDN_FIRST_READ_MB` window (`with_first_read_bytes`) to front-load the header/early index; later (warm-buffer) fetches use the 2 MB `BUFFER_SIZE`.
+**First-read window:** the first fetch while the read-ahead buffer is empty — the FIRST fetch per opened file, and again after an instant-repair buffer reset — uses the larger `CDN_FIRST_READ_MB` window to front-load the header/early index; later (warm-buffer) fetches use the 2 MB `BUFFER_SIZE`.
+The file system reads that window from the configuration (`with_config`, a `ConfigHandle`) each time it opens a file, clamped to [`BUFFER_SIZE`, `MAX_FETCH_SIZE`], so a change applies to the files opened after it and a file already open keeps the window it was opened with (`a_file_opened_after_a_change_uses_the_new_first_read_size`).
+Without `with_config` the window is `BUFFER_SIZE`.
