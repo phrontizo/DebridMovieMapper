@@ -161,16 +161,25 @@ fn card_markup(card: &Card, back: &str) -> Markup {
         (true, false) => "card mine",
         (false, false) => "card",
     };
+    let picture = html! {
+        @if let Some(file) = poster {
+            img src=(format!("/ui/posters/w342/{file}")) alt=(card.title)
+                width="342" height="513" loading="lazy";
+        }
+        span.fallback { (card.title) }
+        @if let Some((text, class)) = ribbon(&card.status) {
+            span class=(format!("ribbon ribbon-{class}")) { (text) }
+        }
+    };
     html! {
         article class=(class) {
             div class=(poster_class) {
-                @if let Some(file) = poster {
-                    img src=(format!("/ui/posters/w342/{file}")) alt=(card.title)
-                        width="342" height="513" loading="lazy";
-                }
-                span.fallback { (card.title) }
-                @if let Some((text, class)) = ribbon(&card.status) {
-                    span class=(format!("ribbon ribbon-{class}")) { (text) }
+                // The poster leads to the title's page as the name does. The name is the link a
+                // keyboard and a screen reader get, so this one is kept out of their way.
+                @if let Some(title) = &card.title_ref {
+                    a href=(title_path(title)) tabindex="-1" aria-hidden="true" { (picture) }
+                } @else {
+                    (picture)
                 }
             }
             div.info {
@@ -398,6 +407,33 @@ mod tests {
         c.title_ref = None;
         let out = title_list(&[c], "/ui/library").into_string();
         assert!(!out.contains("/ui/title/"), "{out}");
+    }
+
+    /// The poster is a second way to the title's page, for a mouse or a finger. The name stays the
+    /// one link a keyboard or a screen reader meets, so the poster's is out of the tab order and
+    /// hidden from the accessibility tree.
+    #[test]
+    fn a_card_links_its_poster_to_the_titles_page() {
+        const LINK: &str = r#"<a href="/ui/title/m/1" tabindex="-1" aria-hidden="true">"#;
+        let out = title_list(&[card("Alpha", Some("a.jpg"))], "/ui/library").into_string();
+        assert!(
+            out.contains(&format!(r#"<div class="poster">{LINK}<img "#)),
+            "{out}"
+        );
+        // The plain block of a title with no poster links too, and so does the ribbon over it.
+        let out = title_list(&[card("Alpha", None)], "/ui/library").into_string();
+        assert!(
+            out.contains(&format!(
+                r#"<div class="poster noposter">{LINK}<span class="fallback">Alpha</span><span class="ribbon"#
+            )),
+            "{out}"
+        );
+        // An unmatched item has no page, so its poster is no link.
+        let mut c = card("Unknown", Some("a.jpg"));
+        c.title_ref = None;
+        let out = title_list(&[c], "/ui/library").into_string();
+        assert!(out.contains(r#"<div class="poster"><img "#), "{out}");
+        assert!(!out.contains("<a "), "{out}");
     }
 
     #[test]

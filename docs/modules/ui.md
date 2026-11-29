@@ -268,6 +268,7 @@ One container holds both views, and `app.js` switches it between the classes `gr
 The choice is kept in this browser under `dmm-view` in `localStorage`, every access guarded, and the grid is the default.
 A card shows the poster with a status ribbon, the name and year, the reason, the quality of the best copy, and the initials of the users who list it.
 A card's name links to the title's page (`html::title_path`); an unmatched item's name is plain text.
+The poster links there too, with `tabindex="-1"` and `aria-hidden="true"`, so a keyboard and a screen reader meet one link per card, the name's; an unmatched item's poster is no link.
 A page can add lines of its own under the reason (`Card::notes`), as the watchlist does.
 A card for a title carries small forms that change the signed-in user's own list: "Add to my list" for a title they do not list, else "Keep forever" or "Stop keeping", and "Remove".
 Each form posts to one of the list routes with hidden `media_type`, `tmdb_id` and `back` fields, and none sends a `user_id`.
@@ -410,6 +411,7 @@ A check logs its failures at debug; TMDB and scraper errors carry no URL.
 
 `pages/search.rs` serves `GET /ui/search?q=...`.
 The query is trimmed and cut to 100 characters, and the form shows it back, escaped by `maud`.
+The form has the class `search`, by which `app.css` puts the label on its own line and the box and its button side by side.
 An empty query shows only the form and asks TMDB nothing.
 The page reads the library first, so a failed read answers 503 with "The library could not be read. Try again." and no TMDB request is made.
 It then searches movies and shows, merges the two sets by `popularity`, highest first, and shows the first 20 through `title_list`.

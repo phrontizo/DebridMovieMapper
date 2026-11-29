@@ -124,7 +124,7 @@ fn card_for(hit: &Hit, library: &Library, viewer: &UserRecord) -> Card {
 
 fn form(query: &str) -> Markup {
     html! {
-        form method="get" action="/ui/search" role="search" {
+        form method="get" action="/ui/search" role="search" class="search" {
             label for="q" { "Search for a movie or show" }
             input #q type="search" name="q" value=(query) maxlength="100" autofocus;
             button type="submit" { "Search" }
@@ -309,6 +309,8 @@ mod tests {
                 body.contains(r#"<form method="get" action="/ui/search""#),
                 "{body}"
             );
+            // The class the stylesheet lays the label, the box and the button out by.
+            assert!(body.contains(r#"role="search" class="search">"#), "{body}");
             assert!(body.contains(r#"name="q""#), "{body}");
             assert!(!body.contains("titles grid"), "{body}");
             assert!(!body.contains("Search is unavailable"), "{body}");

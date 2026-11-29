@@ -120,6 +120,7 @@ select {
 
 input[type="text"],
 input[type="password"],
+input[type="search"],
 select {
   width: 100%;
   padding: 0.45rem 0.6rem;
@@ -260,6 +261,26 @@ form.fields button {
 form.inline {
   display: inline;
   margin: 0;
+}
+
+/* The search form: the label on its own line, then the box and its button side by side. */
+form.search {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.5rem;
+  margin: 0.8rem 0 1.2rem;
+}
+
+form.search label {
+  flex-basis: 100%;
+  font-size: 0.9rem;
+}
+
+form.search input[type="search"] {
+  flex: 1 1 12rem;
+  width: auto;
+  max-width: 28rem;
 }
 
 .actions {
@@ -456,6 +477,14 @@ form.row input[type="password"] {
   overflow: hidden;
   border-radius: 6px;
   background: var(--poster-bg);
+}
+
+/* The poster links to the title's page when the title has one. */
+.titles .poster a {
+  display: block;
+  height: 100%;
+  color: inherit;
+  text-decoration: none;
 }
 
 .titles .poster img {
