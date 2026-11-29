@@ -38,6 +38,13 @@ Agreed so far for the later stages:
 - Stage 5 uses TMDB's per-title recommendation lists. Torrentio has nothing comparable.
 - The recommendation pages reuse the shared title list described below.
 
+Future work outside the five stages:
+
+- A direct swap of a season pack for a better season pack within `MAX_RESOLUTION`, for example a 720p pack for a 1080p one.
+  The upgrade pass has no such step: it moves the pack's episodes to better cached single-episode releases, and folds those into a cached season pack when one is at least as good.
+  A pack therefore stays when the better release is cached only as a season pack.
+  `docs/modules/upgrade.md` describes the two steps.
+
 ## Goals for stage 1
 
 - Users sign in to the UI, with a local password, Jellyfin credentials, or both.
