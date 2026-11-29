@@ -24,9 +24,10 @@ Failures older than 15 minutes are dropped, and the map never holds more than 10
 `sign_in(store, jellyfin, throttle, name, password, now)` returns a `SignIn`: `Ok { user, token }`, `WrongCredentials`, `Throttled(wait)`, `JellyfinUnreachable` or `SessionNotStored`.
 `SignIn` has no `Debug`, so a token cannot be printed by accident.
 
-1. The throttle is checked before anything else for that name.
-2. The name is matched against each user's `name`, and failing that against each user's `jellyfin_username`, without regard to case or surrounding spaces.
+1. The name is matched against each user's `name`, and failing that against each user's `jellyfin_username`, without regard to case or surrounding spaces.
    Names are unique and so are Jellyfin links, so each step finds at most one user.
+2. The attempt limit is checked next, before any password check.
+   It is kept under the matched user's id, so a user's name and Jellyfin user name share one count of five; a name that matches nobody is counted under the name as typed.
 3. The password is checked against the user's local hash.
    An unknown name, or a user with no local hash, is checked against a fixed dummy hash made with the same parameters as a real one, and that result is thrown away, so the attempt costs the same.
 4. A local hash that verifies signs in.
@@ -35,10 +36,17 @@ Failures older than 15 minutes are dropped, and the map never holds more than 10
    A refusal is `WrongCredentials`, and an error is `JellyfinUnreachable`.
 6. An empty password is `WrongCredentials` and never reaches Jellyfin, because Jellyfin signs a passwordless account in with one.
 
-A success stores a session that expires `SESSION_TTL_SECS` after `now` and clears the name's failures.
-`WrongCredentials` records a failure.
-`JellyfinUnreachable` records nothing, and neither does `SessionNotStored`, which means the password was right but the store could not save the session.
+Each failed attempt counts once.
+A local hash that was checked and did not match counts a failure at once, whatever Jellyfin then answers.
+For a user with both credentials, an unreachable Jellyfin still gives `JellyfinUnreachable`, because the password typed may have been the Jellyfin one, but the failure stays counted, so the local password cannot be guessed without limit during an outage.
+Any other `WrongCredentials` counts its failure when the attempt ends.
+A success stores a session that expires `SESSION_TTL_SECS` after `now` and clears the user's count, a failure its own local check counted included.
+An unreachable Jellyfin adds nothing of its own, so for a user with no local hash it records nothing.
+`SessionNotStored`, which means the password was right but the store could not save the session, records nothing either.
 
 Password checks run through `tokio::task::spawn_blocking`, at most four at a time (`VERIFY_SLOTS`), because each Argon2 check with the default parameters holds about 19 MiB and the sign-in form is open to anyone who can reach it.
-The throttle is checked a second time once a check slot is free.
-Attempts sent together all pass the first check before any of them has failed, so without the second one they would all be checked; with it, only the attempts already holding a slot when the name locks can get past the lock.
+The limit is checked a second time once a check slot is free, because attempts sent together all pass the first check before any of them has failed.
+A local hash that does not match counts its failure before its slot is given up.
+So for a local password, a burst of attempts gets at most eight passwords checked: the five that lock the user and the three already holding the other slots.
+A Jellyfin check runs outside the slots, and its failure counts only when Jellyfin answers.
+Attempts sent together against a user with no local hash can therefore all reach Jellyfin before the first refusal counts.

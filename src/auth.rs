@@ -226,18 +226,30 @@ fn find_user(mut users: Vec<UserRecord>, name: &str) -> Option<UserRecord> {
     Some(users.swap_remove(at))
 }
 
-/// Whether `password` matches `hash`. With no hash, the dummy hash is checked instead so the
-/// attempt costs the same, and the answer is false. The check runs off the async workers, inside
-/// one of the [`VERIFY_SLOTS`], and the throttle is looked at again once a slot is free: attempts
-/// that arrive together all pass the first look before any of them has failed.
-async fn password_matches(
+/// What the check against the local hash found.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Local {
+    Matched,
+    /// A local hash was checked and did not match. The failure is already counted.
+    Failed,
+    /// The user has no local hash, or there is no user.
+    NoHash,
+}
+
+/// Check `password` against `hash`. With no hash, the dummy hash is checked instead so the
+/// attempt costs the same, and the answer is `NoHash`. The check runs off the async workers,
+/// inside one of the [`VERIFY_SLOTS`], and the limit under `key` is looked at again once a slot is
+/// free: attempts that arrive together all pass the first look before any of them has failed. A
+/// hash that does not match counts a failure under `key` before the slot is given up, so an attempt
+/// waiting for the slot sees it.
+async fn check_local(
     throttle: &SignInThrottle,
-    name: &str,
+    key: &str,
     password: &str,
     hash: Option<String>,
-) -> Result<bool, Duration> {
+) -> Result<Local, Duration> {
     let _slot = VERIFY.acquire().await.ok();
-    throttle.check(name, Instant::now())?;
+    throttle.check(key, Instant::now())?;
     let has_hash = hash.is_some();
     let password = password.to_string();
     let matched = tokio::task::spawn_blocking(move || match hash.as_deref() {
@@ -246,7 +258,14 @@ async fn password_matches(
     })
     .await
     .unwrap_or(false);
-    Ok(has_hash && matched)
+    Ok(match (has_hash, matched) {
+        (true, true) => Local::Matched,
+        (true, false) => {
+            throttle.record_failure(key, Instant::now());
+            Local::Failed
+        }
+        (false, _) => Local::NoHash,
+    })
 }
 
 enum Verdict {
@@ -286,13 +305,19 @@ async fn jellyfin_verdict(jellyfin: &JellyfinClient, user: UserRecord, password:
 
 /// Sign in with a name and a password.
 ///
-/// The throttle is checked first. The name is the user's name or Jellyfin user name, whatever its
-/// case. A local hash that verifies signs in. Otherwise, for a user linked to Jellyfin while
-/// Jellyfin is configured, Jellyfin decides. An empty password never reaches Jellyfin, because
-/// Jellyfin signs a passwordless account in with one. An unknown name still costs one password
-/// check, against a fixed hash made the way a real one is. A success stores a session that lasts
-/// [`SESSION_TTL_SECS`] from `now`. A wrong password counts towards the throttle, a success clears
-/// it, and an unreachable Jellyfin leaves it alone.
+/// The name is the user's name or Jellyfin user name, whatever its case. The attempt limit is
+/// kept per user, so both of a user's names share it, and a name that matches nobody has its own.
+/// It is checked right after the user is looked up, before any password check. A local hash that
+/// verifies signs in. Otherwise, for a user linked to Jellyfin while Jellyfin is configured,
+/// Jellyfin decides. An empty password never reaches Jellyfin, because Jellyfin signs a
+/// passwordless account in with one. An unknown name still costs one password check, against a
+/// fixed hash made the way a real one is. A success stores a session that lasts
+/// [`SESSION_TTL_SECS`] from `now`.
+///
+/// Each failed attempt counts once. A local hash that does not match counts at once, whatever
+/// Jellyfin then answers, so an unreachable Jellyfin cannot leave the local password open to
+/// guessing. Otherwise a wrong password counts when the attempt ends. A success clears the count,
+/// and an unreachable Jellyfin adds nothing of its own.
 pub async fn sign_in(
     store: &Store,
     jellyfin: Option<&JellyfinClient>,
@@ -301,18 +326,21 @@ pub async fn sign_in(
     password: &str,
     now: u64,
 ) -> SignIn {
-    if let Err(wait) = throttle.check(name, Instant::now()) {
+    let user = find_user(store.all_users().await, name);
+    let key = user
+        .as_ref()
+        .map_or_else(|| name.to_string(), |u| u.id.clone());
+    if let Err(wait) = throttle.check(&key, Instant::now()) {
         return SignIn::Throttled(wait);
     }
-    let user = find_user(store.all_users().await, name);
     let hash = user.as_ref().and_then(|u| u.password_hash.clone());
-    let local = match password_matches(throttle, name, password, hash).await {
-        Ok(matched) => matched,
+    let local = match check_local(throttle, &key, password, hash).await {
+        Ok(local) => local,
         Err(wait) => return SignIn::Throttled(wait),
     };
     let verdict = match (user, jellyfin) {
         (None, _) => Verdict::Wrong,
-        (Some(user), _) if local => Verdict::Right(user),
+        (Some(user), _) if local == Local::Matched => Verdict::Right(user),
         (Some(_), _) if password.is_empty() => Verdict::Wrong,
         (Some(user), Some(jellyfin)) => jellyfin_verdict(jellyfin, user, password).await,
         (Some(_), None) => Verdict::Wrong,
@@ -328,13 +356,16 @@ pub async fn sign_in(
                 warn!("Could not store the session for {:?}: {e}", user.name);
                 return SignIn::SessionNotStored;
             }
-            throttle.record_success(name);
+            throttle.record_success(&key);
             SignIn::Ok { user, token }
         }
         Verdict::Wrong => {
-            throttle.record_failure(name, Instant::now());
+            if local != Local::Failed {
+                throttle.record_failure(&key, Instant::now());
+            }
             SignIn::WrongCredentials
         }
+        // A local hash that failed stays counted: the password may have been a guess at it.
         Verdict::Unreachable => SignIn::JellyfinUnreachable,
     }
 }
@@ -629,18 +660,118 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_unreachable_jellyfin_counts_no_failure() {
+        // Jo has no local password, so only Jellyfin could have checked it.
         let jf = client("http://127.0.0.1:9");
         let store = Store::in_memory();
         let t = SignInThrottle::new();
         user(&store, "Sam", Role::Admin, Some("password1"), None).await;
-        user(&store, "Jo", Role::User, None, Some(("jf-jo", "jo"))).await;
+        let jo = user(&store, "Jo", Role::User, None, Some(("jf-jo", "jo"))).await;
         for _ in 0..6 {
             assert!(matches!(
                 sign_in(&store, Some(&jf), &t, "Jo", "whatever1", 1000).await,
                 SignIn::JellyfinUnreachable
             ));
         }
+        assert!(t.check(&jo.id, Instant::now()).is_ok());
         assert!(t.check("jo", Instant::now()).is_ok());
+    }
+
+    // Fix round 1, finding 1
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_local_password_counts_while_jellyfin_is_unreachable() {
+        // Sam has a local password and a link. A wrong local password goes on to Jellyfin, which
+        // is down, so without the count the local password could be guessed without limit.
+        let jf = client("http://127.0.0.1:9");
+        let store = Store::in_memory();
+        let t = SignInThrottle::new();
+        user(
+            &store,
+            "Sam",
+            Role::Admin,
+            Some("password1"),
+            Some(("jf-sam", "sam")),
+        )
+        .await;
+        for _ in 0..5 {
+            // The password typed may have been the Jellyfin one, so that is still the answer.
+            assert!(matches!(
+                sign_in(&store, Some(&jf), &t, "Sam", "wrongpass1", 1000).await,
+                SignIn::JellyfinUnreachable
+            ));
+        }
+        assert!(matches!(
+            sign_in(&store, Some(&jf), &t, "Sam", "wrongpass1", 1000).await,
+            SignIn::Throttled(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_user_with_both_credentials_counts_one_failure_per_attempt() {
+        let server = jellyfin().await;
+        let jf = client(&server.base);
+        let store = Store::in_memory();
+        let t = SignInThrottle::new();
+        user(&store, "Sam", Role::Admin, Some("password1"), None).await;
+        user(
+            &store,
+            "Jo",
+            Role::User,
+            Some("password1"),
+            Some(("0a1b2c3d", "jo")),
+        )
+        .await;
+        // Neither password: the local check and Jellyfin both refuse, and each attempt counts once.
+        for _ in 0..4 {
+            assert!(matches!(
+                sign_in(&store, Some(&jf), &t, "Jo", "wrong", 1000).await,
+                SignIn::WrongCredentials
+            ));
+        }
+        // The Jellyfin password: its local check counts a fifth failure, and Jellyfin's success
+        // clears them all.
+        assert!(is_ok(
+            &sign_in(&store, Some(&jf), &t, "Jo", "right", 1000).await
+        ));
+        for _ in 0..5 {
+            assert!(matches!(
+                sign_in(&store, Some(&jf), &t, "Jo", "wrong", 1000).await,
+                SignIn::WrongCredentials
+            ));
+        }
+        assert!(matches!(
+            sign_in(&store, Some(&jf), &t, "Jo", "right", 1000).await,
+            SignIn::Throttled(_)
+        ));
+    }
+
+    // Fix round 1, finding 2
+    #[tokio::test]
+    async fn the_limit_is_per_user_whichever_of_their_names_is_typed() {
+        let store = Store::in_memory();
+        let t = SignInThrottle::new();
+        user(
+            &store,
+            "Alex",
+            Role::Admin,
+            Some("password1"),
+            Some(("jf-alex", "alexj")),
+        )
+        .await;
+        for name in ["Alex", "Alex", "Alex", "alexj", "alexj"] {
+            assert!(matches!(
+                sign_in(&store, None, &t, name, "wrongpass1", 1000).await,
+                SignIn::WrongCredentials
+            ));
+        }
+        for name in ["Alex", "ALEXJ"] {
+            assert!(
+                matches!(
+                    sign_in(&store, None, &t, name, "password1", 1000).await,
+                    SignIn::Throttled(_)
+                ),
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -677,10 +808,13 @@ mod tests {
         assert!(!verify_password("correct horse", dummy_hash()));
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_attempts_cannot_get_past_the_lock() {
         // Every attempt passes the first throttle check at once, before any has failed. The
-        // check repeated inside the verification slot is what stops the rest.
+        // check repeated inside the verification slot is what stops the rest. A failure is
+        // recorded before its slot is given up, so even on several threads only the attempts
+        // already holding the other slots when the name locks get checked: at most five plus
+        // three.
         let store = Store::in_memory();
         let t = std::sync::Arc::new(SignInThrottle::new());
         user(&store, "Sam", Role::Admin, Some("password1"), None).await;

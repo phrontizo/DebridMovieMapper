@@ -63,12 +63,13 @@ A failed attempt shows the form again with the name typed, never the password, a
 | Outcome | Status | Message |
 |---|---|---|
 | Unknown name, wrong password, or a sign-in Jellyfin refused | 401 | "Wrong name or password." |
-| Five failures for the name inside 15 minutes | 429, with `Retry-After` | "Too many attempts. Try again in a minute." |
+| Five failures for the user, under either of their names, inside 15 minutes | 429, with `Retry-After` | "Too many attempts. Try again in a minute." |
 | Only Jellyfin can check the password, and it cannot be reached | 503 | "Jellyfin could not be reached, so your password could not be checked." |
 | The store could not save the session | 500 | "Signing in did not finish. Try again." |
 
 An unknown name and a wrong password give the same page and status.
 During a Jellyfin outage, the 503 does tell a linked name apart from an unknown one.
+Timing does too, at any time: a linked name whose password is not the local one costs a round trip to Jellyfin, and an unknown name does not.
 The hint "A user linked to Jellyfin can use their Jellyfin password." is shown only when Jellyfin is configured.
 With no users, the form is shown and nobody can sign in.
 
