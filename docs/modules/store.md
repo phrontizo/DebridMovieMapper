@@ -41,6 +41,7 @@ Three more tables hold the watchlists, created by `ensure_schema` with no migrat
 The `watchlist` table holds `ListEntry`s keyed by `<user id>|<m|s>|<tmdb id>` (`all_list_entries`).
 The `list_left` table holds a `LeftRecord` for each entry that left, under the same key (`all_left`).
 The `leaving` table maps a `title_key` to the time its last entry left, and a title has a row only while no user lists it (`all_leaving`); a title nobody lists that never had an entry, such as one in the library before setup, has none.
+`try_all_leaving` reads the same rows, but fails on a read error or a key that names no title, where `all_leaving` skips the row or reads as none; the upgrade pass and `observe`'s re-acquire read it before they fetch, and fetch nothing when it fails.
 `apply_list_changes` applies a batch of `ListChange`s in one write transaction and keeps that rule for every title it touches: a new entry clears the row, and removing the last entry writes one holding the call's `now`.
 An `Add` also deletes that user's `list_left` row for the title, a `Remove` of an existing entry writes one, and a `Remove` or `SetKeep` of an entry that does not exist changes nothing.
 A `RemoveFinished` takes an entry off only while the stored entry is the one the decision was made on: the same `added_at` and `counts_from`, and not kept forever.

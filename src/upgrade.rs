@@ -185,17 +185,36 @@ where
         .map(|(h, r)| (h.to_ascii_lowercase(), r))
         .collect();
     let ceiling = app.config.acquisition.prefs.max_resolution.height();
+    // A title on no list is leaving, and is removed once its delay is over: nothing of the pass is
+    // spent on it. Unread leaving times may hide such a title, so the pass then stages nothing.
+    let leaving: std::collections::HashSet<(MediaType, u64)> = match app
+        .store
+        .try_all_leaving()
+        .await
+    {
+        Ok(rows) => rows.into_iter().map(|(mt, id, _)| (mt, id)).collect(),
+        Err(e) => {
+            warn!("upgrade: the leaving times could not be read ({e}); skipping the pass (cursors unchanged)");
+            return;
+        }
+    };
     // Group owned by tmdb_id (reuse the tasks helper); titles needing attention go first, then the
     // least-recently-checked.
     let groups = crate::tasks::group_owned_by_tmdb(&app.store).await;
     let mut queue = Vec::with_capacity(groups.len());
-    for ((_mt, tmdb_id), g) in &groups {
+    for ((mt, tmdb_id), g) in &groups {
         // Manual adds are never auto-managed (invariant M-1): skip upgrade/consolidation for them.
         if g.provenance.has_manual_entry() {
             tracing::debug!(
                 "upgrade: tmdb {} skipped (manual provenance — never auto-managed)",
                 tmdb_id
             );
+            continue;
+        }
+        // Left out before the queue, so a leaving title takes no budget slot, and its cursor is
+        // left as it was, so it is visited soon once it is back on a list.
+        if leaving.contains(&(mt.clone(), *tmdb_id)) {
+            debug!("upgrade: tmdb {tmdb_id} is on no list and leaving; not upgrading it");
             continue;
         }
         // Eligibility is gated on ONE representative record's status — the lexicographically-first
@@ -6941,6 +6960,151 @@ mod tests {
         );
         assert!(deleted.lock().unwrap().contains(&"t-hold".to_string()));
         assert!(store.get_upgrade_checked(&MediaType::Movie, 27205).await > 0);
+    }
+
+    // ── a title that is leaving is not upgraded ──────────────────────────
+
+    /// Put movie `tmdb_id` on user a's list.
+    async fn list_movie(store: &Store, tmdb_id: u64) {
+        let entry = crate::watchlist::new_entry(
+            "a",
+            MediaType::Movie,
+            tmdb_id,
+            crate::watchlist::EntryOrigin::Ui,
+            1,
+            false,
+        );
+        store
+            .apply_list_changes(vec![crate::watchlist::ListChange::Add(entry)], 1)
+            .await
+            .unwrap();
+    }
+
+    /// Two owned films the REMUX candidate would upgrade: 27205 (`hold`, checked at 1 000) and 500
+    /// (`h500`, checked at 2 000), both in the listing. Returns the store, the app with a budget of
+    /// `budget`, the scraper and the torrent ids the provider deletes.
+    async fn two_upgradable_films(
+        budget: Option<u32>,
+    ) -> (
+        Store,
+        AppState,
+        Arc<MockScraper>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let store = mem_store().await;
+        let a = put_movie_copy(&store, 27205, "tt1", "hold").await;
+        let b = put_movie_copy(&store, 500, "tt500", "h500").await;
+        store
+            .set_upgrade_checked(&MediaType::Movie, 27205, 1_000)
+            .await
+            .unwrap();
+        store
+            .set_upgrade_checked(&MediaType::Movie, 500, 2_000)
+            .await
+            .unwrap();
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = remux_staging_provider(vec![a, b], deleted.clone());
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![remux_candidate()],
+            ..Default::default()
+        });
+        let mut app = app_with(scraper.clone(), provider, store.clone());
+        Arc::get_mut(&mut app.config)
+            .unwrap()
+            .upgrade
+            .budget_per_tick = budget;
+        (store, app, scraper, deleted)
+    }
+
+    /// The pass visits no title that is leaving: no search, no staging, its copy, selection and
+    /// cursor untouched. It takes no budget either: with a budget of one, the listed film is
+    /// upgraded although the leaving one was checked longer ago.
+    #[tokio::test]
+    async fn a_leaving_title_is_not_visited_and_takes_no_budget() {
+        let (store, app, scraper, deleted) = two_upgradable_films(Some(1)).await;
+        store
+            .set_leaving_if_unlisted(vec![(MediaType::Movie, 27205)], 100)
+            .await
+            .unwrap();
+        list_movie(&store, 500).await;
+
+        run_upgrade_once(&app).await;
+
+        assert_eq!(scraper.asked(), vec!["tt500".to_string()]);
+        // The listed film is upgraded as before.
+        assert_eq!(
+            store.get_selection(movie_slot(500)).await.unwrap().hash,
+            "hnew"
+        );
+        assert!(store.get_owned("h500".into()).await.is_none());
+        assert_eq!(*deleted.lock().unwrap(), vec!["t-h500".to_string()]);
+        // The leaving one is left as it was.
+        assert_eq!(
+            store.get_selection(movie_slot(27205)).await.unwrap().hash,
+            "hold"
+        );
+        assert!(store.get_owned("hold".into()).await.is_some());
+        assert_eq!(
+            store.get_upgrade_checked(&MediaType::Movie, 27205).await,
+            1_000
+        );
+    }
+
+    /// A title that goes back on a list is treated as any other: the next pass upgrades it.
+    #[tokio::test]
+    async fn a_title_back_on_a_list_is_upgraded_at_the_next_pass() {
+        let (store, app, scraper, deleted) = two_upgradable_films(None).await;
+        // Film 500 stays leaving throughout, so only 27205 can be visited once it is back on a list.
+        store
+            .set_leaving_if_unlisted(vec![(MediaType::Movie, 27205)], 100)
+            .await
+            .unwrap();
+        store
+            .set_leaving_if_unlisted(vec![(MediaType::Movie, 500)], 100)
+            .await
+            .unwrap();
+        run_upgrade_once(&app).await;
+        assert_eq!(scraper.call_count(), 0);
+        assert!(store.get_owned("hold".into()).await.is_some());
+
+        list_movie(&store, 27205).await;
+        assert!(store
+            .all_leaving()
+            .await
+            .iter()
+            .all(|(_, id, _)| *id != 27205));
+        run_upgrade_once(&app).await;
+
+        assert_eq!(scraper.asked(), vec!["tt1".to_string()]);
+        assert_eq!(
+            store.get_selection(movie_slot(27205)).await.unwrap().hash,
+            "hnew"
+        );
+        assert_eq!(*deleted.lock().unwrap(), vec!["t-hold".to_string()]);
+    }
+
+    /// When the leaving table cannot be read, the pass stages nothing, since any title may be
+    /// leaving; the cursors stay as they were.
+    #[tokio::test]
+    async fn with_the_leaving_table_unreadable_the_pass_stages_nothing() {
+        let (store, app, scraper, deleted) = two_upgradable_films(None).await;
+        list_movie(&store, 27205).await;
+        list_movie(&store, 500).await;
+        store.put_undecodable_list_row(crate::store::ListTable::Leaving);
+
+        run_upgrade_once(&app).await;
+
+        assert_eq!(scraper.call_count(), 0);
+        assert!(store.get_owned("hnew".into()).await.is_none());
+        assert!(deleted.lock().unwrap().is_empty());
+        assert_eq!(
+            store.get_upgrade_checked(&MediaType::Movie, 27205).await,
+            1_000
+        );
+        assert_eq!(
+            store.get_upgrade_checked(&MediaType::Movie, 500).await,
+            2_000
+        );
     }
 
     fn mirror() -> Provenance {

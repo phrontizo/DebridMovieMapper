@@ -1778,6 +1778,32 @@ impl AcquisitionEngine {
             );
             return true;
         }
+        // A title on no list is leaving, and is removed once its delay is over, so it gets no
+        // replacement. Unread leaving times may hide such a title, so they fetch nothing either: a
+        // listed title's copy comes back through the reconcile job or the episode monitor, which
+        // fetch what a listed title lacks.
+        let title = (media_type_of(req.kind), req.tmdb_id);
+        match self.store.try_all_leaving().await {
+            Ok(leaving)
+                if leaving
+                    .iter()
+                    .any(|(mt, id, _)| (mt, *id) == (&title.0, title.1)) =>
+            {
+                debug!(
+                    "observe: tmdb {} reaped {}; the title is on no list and leaving, so no replacement is fetched",
+                    req.tmdb_id, hash
+                );
+                return true;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(
+                    "observe: tmdb {} reaped {}; the leaving times could not be read ({e}), so no replacement is fetched now",
+                    req.tmdb_id, hash
+                );
+                return true;
+            }
+        }
         let mut req = req.clone();
         self.fill_missing_languages(&mut req).await;
         let _ = self.acquire(req, provenance.clone()).await; // promotes the next candidate (bad hash now blacklisted)
@@ -2745,6 +2771,192 @@ mod tests {
         assert_eq!(*deleted.lock().unwrap(), vec!["d1".to_string()]);
         assert!(st.get_owned("deadhash".into()).await.is_none());
         assert!(added.lock().unwrap().is_empty());
+        assert_eq!(scraper.call_count(), 0);
+    }
+
+    // ── a title that is leaving gets no replacement ──────────────────────
+
+    /// What the lists say of movie 27205 in [`dead_copy_reaped`].
+    #[derive(Debug, Clone, Copy)]
+    enum Lists {
+        /// On u1's list.
+        Listed,
+        /// On no list, leaving since 100.
+        Leaving,
+        /// The leaving table holds a row nobody can read.
+        Unreadable,
+    }
+
+    /// Movie 27205's `Verified` copy `deadhash`, which the provider reports dead, with the lists
+    /// as `lists` says, through one `observe` with fetching on. Returns the store, the torrent ids
+    /// deleted, the torrents added and the scraper.
+    async fn dead_copy_reaped(lists: Lists) -> (Store, Vec<String>, Vec<String>, Arc<MockScraper>) {
+        let st = store();
+        st.put_owned(
+            "deadhash".into(),
+            OwnedRecord {
+                request: req(),
+                provenance: Provenance::watchlist("u1"),
+                added_at: 1,
+                status: OwnedStatus::Verified,
+                provides: vec![],
+                quality: None,
+            },
+        )
+        .await
+        .unwrap();
+        match lists {
+            Lists::Listed => {
+                let entry = crate::watchlist::new_entry(
+                    "u1",
+                    MediaType::Movie,
+                    27205,
+                    crate::watchlist::EntryOrigin::Ui,
+                    1,
+                    false,
+                );
+                st.apply_list_changes(vec![crate::watchlist::ListChange::Add(entry)], 1)
+                    .await
+                    .unwrap();
+            }
+            Lists::Leaving => {
+                st.set_leaving_if_unlisted(vec![(MediaType::Movie, 27205)], 100)
+                    .await
+                    .unwrap();
+            }
+            Lists::Unreadable => {
+                st.put_undecodable_list_row(crate::store::ListTable::Leaving);
+            }
+        }
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![cand("h1", true)],
+            ..Default::default()
+        });
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            add_magnet: Some(AddMagnetResponse {
+                id: "tid_h1".into(),
+                uri: String::new(),
+            }),
+            deleted: deleted.clone(),
+            added: added.clone(),
+            ..Default::default()
+        });
+        let eng = engine(
+            provider,
+            scraper.clone(),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+        );
+
+        eng.observe(&[dead_torrent("d1", "deadhash")]).await;
+
+        let deleted = deleted.lock().unwrap().clone();
+        let added = added.lock().unwrap().clone();
+        (st, deleted, added, scraper)
+    }
+
+    /// A dead copy of a leaving title is deleted, blacklisted and forgotten as any dead copy is,
+    /// and nothing is searched for in its place.
+    #[tokio::test]
+    async fn a_dead_copy_of_a_leaving_title_is_reaped_and_not_replaced() {
+        let (st, deleted, added, scraper) = dead_copy_reaped(Lists::Leaving).await;
+        assert_eq!(deleted, vec!["d1".to_string()]);
+        assert!(st.get_owned("deadhash".into()).await.is_none());
+        assert!(
+            st.is_blacklisted(crate::scraper::MediaKind::Movie, 27205, "deadhash".into())
+                .await
+        );
+        assert_eq!(scraper.call_count(), 0, "no search for a leaving title");
+        assert!(added.is_empty(), "{added:?}");
+    }
+
+    /// A dead copy of a listed title is replaced as before: the reap searches, and adds the best
+    /// candidate.
+    #[tokio::test]
+    async fn a_dead_copy_of_a_listed_title_is_replaced_as_before() {
+        let (st, deleted, added, scraper) = dead_copy_reaped(Lists::Listed).await;
+        assert_eq!(deleted, vec!["d1".to_string()]);
+        assert!(st.get_owned("deadhash".into()).await.is_none());
+        assert_eq!(scraper.call_count(), 1);
+        assert_eq!(added.len(), 1, "{added:?}");
+    }
+
+    /// When the leaving table cannot be read, the dead copy is still reaped, and nothing is
+    /// searched for: the title may be leaving. A listed title's copy comes back through the
+    /// reconcile job or the episode monitor, which fetch what a listed title lacks.
+    #[tokio::test]
+    async fn with_the_leaving_table_unreadable_a_reap_searches_for_nothing() {
+        let (st, deleted, added, scraper) = dead_copy_reaped(Lists::Unreadable).await;
+        assert_eq!(deleted, vec!["d1".to_string()]);
+        assert!(st.get_owned("deadhash".into()).await.is_none());
+        assert!(
+            st.is_blacklisted(crate::scraper::MediaKind::Movie, 27205, "deadhash".into())
+                .await
+        );
+        assert_eq!(scraper.call_count(), 0);
+        assert!(added.is_empty(), "{added:?}");
+    }
+
+    /// A `Pending` copy of a leaving title that `observe` rejects (it resolved no video file past
+    /// the dead timeout) is deleted and forgotten, and nothing is searched for in its place.
+    #[tokio::test]
+    async fn a_rejected_pending_copy_of_a_leaving_title_is_not_replaced() {
+        let st = store();
+        st.put_owned(
+            "hbad".into(),
+            OwnedRecord {
+                request: req(),
+                provenance: Provenance::watchlist("u1"),
+                added_at: 1,
+                status: OwnedStatus::Pending,
+                provides: vec![],
+                quality: None,
+            },
+        )
+        .await
+        .unwrap();
+        st.set_leaving_if_unlisted(vec![(MediaType::Movie, 27205)], 100)
+            .await
+            .unwrap();
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![cand("h1", true)],
+            ..Default::default()
+        });
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listing = vec![torrent("tbad", "hbad", "downloaded", 100.0)];
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: listing.clone(),
+            torrent_info: Some(TI {
+                id: "tbad".into(),
+                hash: "hbad".into(),
+                status: "downloaded".into(),
+                files: vec![TorrentFile {
+                    id: 0,
+                    path: "readme.txt".into(),
+                    bytes: 10,
+                    selected: 1,
+                }],
+                ..Default::default()
+            }),
+            deleted: deleted.clone(),
+            ..Default::default()
+        });
+        let eng = engine_dead(
+            provider,
+            scraper.clone(),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+            60,
+        );
+
+        eng.observe(&listing).await;
+
+        assert_eq!(*deleted.lock().unwrap(), vec!["tbad".to_string()]);
+        assert!(st.get_owned("hbad".into()).await.is_none());
         assert_eq!(scraper.call_count(), 0);
     }
 

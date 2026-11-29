@@ -9958,6 +9958,38 @@ mod reconcile_wanted_tests {
         assert_eq!(rig.scraper.call_count(), 2);
     }
 
+    /// A listed movie whose dead copy `observe` reaps while the leaving table holds a row nobody can
+    /// read gets no replacement from the reap, which cannot tell whether the movie is leaving. The
+    /// next reconcile run fetches it, as it fetches any listed movie the library lacks, so a listed
+    /// title loses nothing by the reap's caution.
+    #[tokio::test]
+    async fn a_listed_movie_reaped_while_the_leaving_times_are_unreadable_is_fetched_by_the_next_run(
+    ) {
+        let store = mem_store();
+        list_movie(&store, 1, EntryOrigin::Ui, 10).await;
+        let mut dead = owned_record(1, MediaKind::Movie, Provenance::watchlist("u1"));
+        dead.request.imdb_id = "tt0000001".into();
+        dead.status = OwnedStatus::Verified;
+        store.put_owned("deadhash".into(), dead).await.unwrap();
+        store.put_undecodable_list_row(crate::store::ListTable::Leaving);
+        let rig = ReconcileRig::new(&store, Arc::new(MockProvider::default()), &[1]).await;
+        let listing = vec![Torrent {
+            id: "d1".into(),
+            hash: "deadhash".into(),
+            status: "dead".into(),
+            ..Default::default()
+        }];
+
+        rig.engine.observe(&listing).await;
+
+        assert!(store.get_owned("deadhash".into()).await.is_none());
+        assert_eq!(rig.scraper.call_count(), 0, "the reap fetches nothing");
+
+        rig.run(&store, 1000, 60).await;
+
+        assert_eq!(rig.scraper.asked(), vec!["tt0000001".to_string()]);
+    }
+
     /// A title that has a leaving time and no owned record left loses both its leaving time and
     /// its fetch misses at the start of the next run.
     #[tokio::test]

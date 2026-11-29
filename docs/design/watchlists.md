@@ -154,6 +154,8 @@ Setup carries over the IMDB id stored with each Trakt row, so a title that depen
 ### Removal
 
 Removal deletes every copy of the title, engine-acquired and account-mirror alike, through `execute_remove`.
+While a title is leaving nothing new is fetched for it: the upgrade pass leaves it out, and when `observe` reaps a dead or rejected copy of it no replacement is searched for (`docs/modules/upgrade.md`, `docs/modules/acquire.md`).
+Both also fetch nothing when the leaving times cannot be read.
 It is idle-gated (`ReadActivity::all_idle`), so a removal never interrupts a stream, and a deferred removal is retried on a later run.
 A suspect provider listing plans no removal.
 The list rules read the lists through `Store::list_snapshot`, which fails on any table or row it cannot read, so an unreadable list never makes a title look unlisted.

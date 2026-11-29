@@ -6,7 +6,7 @@ This file is a summary and an index. The behaviour contracts, edge cases and inc
 
 DebridMovieMapper is a Rust async service that bridges a debrid service (Real-Debrid or TorBox) with media servers such as Jellyfin and Plex. It fetches the torrents in the configured debrid account, identifies them through TMDB, and serves them over WebDAV as a `Movies/` and `Shows/` tree whose media bytes are proxied from the provider's CDN on demand. Exactly one provider is active per deployment, chosen at startup by which token is set. A web UI under `/ui` on the same port holds users and watchlists.
 
-Each user's watchlist decides what the library holds: a listed title is fetched, and a title on no list is removed after `REMOVAL_DELAY_SECS`. A title goes on a list when the user adds it or starts watching it, and comes off when they remove or finish it. Whatever the lists hold, the account mirror, dedup, the selection repoint, the daily upgrade engine and `observe`'s reap of dead torrents act on the whole account.
+Each user's watchlist decides what the library holds: a listed title is fetched, and a title on no list is removed after `REMOVAL_DELAY_SECS`. A title goes on a list when the user adds it or starts watching it, and comes off when they remove or finish it. Whatever the lists hold, the account mirror, dedup, the selection repoint and `observe`'s reap of dead torrents act on the whole account; the daily upgrade engine skips a title that is leaving, and a reap fetches no replacement for one.
 
 ## Commands
 

@@ -2449,6 +2449,32 @@ impl Store {
         Self::join_or_default("all_leaving", r)
     }
 
+    /// [`Store::all_leaving`], except that it fails when the table or a row cannot be read, or a
+    /// key names no title, where `all_leaving` skips the row or reads as none. A path that decides
+    /// from it whether to fetch for a title must not take an unread table for one where nothing is
+    /// leaving.
+    pub async fn try_all_leaving(
+        &self,
+    ) -> Result<Vec<(crate::vfs::MediaType, u64, u64)>, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+            let txn = db.begin_read().map_err(db_err)?;
+            let table = txn.open_table(LEAVING_TABLE).map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in table.iter().map_err(db_err)? {
+                let (k, v) = row.map_err(db_err)?;
+                let (media_type, id) = parse_title_key(k.value()).ok_or_else(|| {
+                    AppError::Task(format!("leaving row {} has a malformed key", k.value()))
+                })?;
+                out.push((media_type, id, v.value()));
+            }
+            out.sort();
+            Ok(out)
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
     /// Apply list changes in one write transaction. Afterwards a title a change touched has a
     /// `leaving` row exactly when no user lists it, and the row holds `now`. An `Add` drops that
     /// user's `list_left` row for the title, a `Remove` of an existing entry writes one, and a
@@ -6947,6 +6973,22 @@ mod tests {
             vec![(MediaType::Movie, 1)]
         );
         assert_eq!(st.all_leaving().await, vec![(MediaType::Show, 1, 100)]);
+    }
+
+    /// `try_all_leaving` returns what `all_leaving` returns, and fails on a row whose key names no
+    /// title, which `all_leaving` skips.
+    #[tokio::test]
+    async fn try_all_leaving_reads_every_row_and_fails_on_one_it_cannot_read() {
+        let st = Store::in_memory();
+        leaving_at_100(&st, &[(MediaType::Show, 3), (MediaType::Movie, 1)]).await;
+        assert_eq!(
+            st.try_all_leaving().await.unwrap(),
+            vec![(MediaType::Movie, 1, 100), (MediaType::Show, 3, 100)]
+        );
+        assert_eq!(st.try_all_leaving().await.unwrap(), st.all_leaving().await);
+        st.put_undecodable_list_row(ListTable::Leaving);
+        assert!(st.try_all_leaving().await.is_err());
+        assert_eq!(st.all_leaving().await.len(), 2, "all_leaving skips the row");
     }
 
     #[tokio::test]
