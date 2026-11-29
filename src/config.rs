@@ -724,10 +724,6 @@ pub struct Config {
     pub cdn_first_read_bytes: u64,
     /// How the VFS names episode files, from `EPISODE_FILE_NAMES` (default canonical).
     pub episode_file_names: crate::vfs::EpisodeNames,
-    /// `RESET_PASSWORD_USER` and `RESET_PASSWORD`: an admin's password to set at start-up, a way
-    /// back from a lost one (`users::reset_password_from_settings`). Its `Debug` redacts the
-    /// password.
-    pub password_reset: Option<PasswordReset>,
     /// The Jellyfin connection, present when the settings hold all three of its values. Whether
     /// they are usable is decided when the client is built (`JellyfinClient::from_config`).
     pub jellyfin: Option<JellyfinConfig>,
@@ -762,6 +758,10 @@ pub struct EnvOnly {
     pub db_path: String,
     pub port: u16,
     pub ui_allowed_hosts: Vec<String>,
+    /// `RESET_PASSWORD_USER` and `RESET_PASSWORD`: an admin's password to set at start-up, a way
+    /// back from a lost one (`users::reset_password_from_settings`). `main` takes it out with
+    /// [`EnvOnly::take_password_reset`] before it keeps these values, and the running `Config`
+    /// has no place for it. Its `Debug` redacts the password.
     pub password_reset: Option<PasswordReset>,
 }
 
@@ -810,6 +810,24 @@ impl EnvOnly {
             ui_allowed_hosts: parse_allowed_hosts(ui_allowed_hosts),
             password_reset: parse_password_reset(reset_user, reset_password),
         }
+    }
+
+    /// The password reset, and these values without it, so the values that are kept never hold
+    /// the password.
+    pub fn take_password_reset(self) -> (Option<PasswordReset>, EnvOnly) {
+        let EnvOnly {
+            db_path,
+            port,
+            ui_allowed_hosts,
+            password_reset,
+        } = self;
+        let kept = EnvOnly {
+            db_path,
+            port,
+            ui_allowed_hosts,
+            password_reset: None,
+        };
+        (password_reset, kept)
     }
 }
 
@@ -926,8 +944,8 @@ const TMDB_KEY_MISSING: &str = "TMDB_API_KEY must be set";
 
 // Manual Debug redacts the provider token, the TMDB API key and the Jellyfin key, so a
 // `debug!("{config:?}")` (or a panic message carrying the Config) can never leak credentials.
-// `AcquisitionConfig` has its own redacting Debug impl (proxy URL), and so have `PasswordReset`
-// (the password) and `JellyfinConfig` (the key).
+// `AcquisitionConfig` has its own redacting Debug impl (proxy URL), and so has `JellyfinConfig`
+// (the key). The password reset is never in a `Config` (see `EnvOnly::password_reset`).
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
@@ -952,7 +970,6 @@ impl std::fmt::Debug for Config {
             )
             .field("cdn_first_read_bytes", &self.cdn_first_read_bytes)
             .field("episode_file_names", &self.episode_file_names)
-            .field("password_reset", &self.password_reset)
             .field("jellyfin", &self.jellyfin)
             .finish()
     }
@@ -1011,7 +1028,6 @@ impl Config {
             allow_resolution_downgrade: false,
             cdn_first_read_bytes: parse_cdn_first_read_bytes(None),
             episode_file_names: crate::vfs::EpisodeNames::default(),
-            password_reset: None,
             jellyfin: None,
         })
     }
@@ -2211,7 +2227,8 @@ mod tests {
 
     /// `RESET_PASSWORD_USER` and `RESET_PASSWORD` do something only together and non-blank; one
     /// without the other warns, naming the one missing. The password reaches no log line and is
-    /// redacted in `Config`'s `Debug`.
+    /// redacted in the `Debug` of `EnvOnly`, which holds the reset, and of the reset `main` takes
+    /// out of it.
     #[test]
     fn a_password_reset_needs_both_settings_and_never_shows_the_password() {
         const PW: &str = "n3w-secret-pass";
@@ -2243,16 +2260,46 @@ mod tests {
         assert!(logs.is_empty(), "{logs}");
         let reset = out.expect("both set");
         assert_eq!((reset.user.as_str(), reset.password.as_str()), ("Sam", PW));
-        let mut cfg =
-            Config::from_parts(None, Some("tb".into()), Some("k".into()), None, None, None)
-                .unwrap();
-        cfg.password_reset = Some(reset);
-        let shown = format!("{cfg:?}");
+        let env = EnvOnly::from_parts(None, None, None, Some(" Sam ".into()), Some(PW.into()));
+        let shown = format!("{env:?}");
         assert!(!shown.contains(PW), "{shown}");
         assert!(
             shown.contains("Sam") && shown.contains("<redacted>"),
             "{shown}"
         );
+        let (taken, _) = env.take_password_reset();
+        let shown = format!("{taken:?}");
+        assert!(!shown.contains(PW), "{shown}");
+        assert!(
+            shown.contains("Sam") && shown.contains("<redacted>"),
+            "{shown}"
+        );
+    }
+
+    /// `main` takes the password reset out of the environment-only values before anything else
+    /// keeps them, and the values it keeps hold none, whatever they are later used for.
+    #[test]
+    fn taking_the_password_reset_leaves_none_behind() {
+        const PW: &str = "n3w-SECRET-pass";
+        let s = |v: &str| Some(v.to_string());
+        let env = EnvOnly::from_parts(s("/data/x.db"), s("9000"), s("tv"), s("Sam"), s(PW));
+        let (reset, kept) = env.take_password_reset();
+        let reset = reset.expect("both reset values are set");
+        assert_eq!((reset.user.as_str(), reset.password.as_str()), ("Sam", PW));
+        assert!(kept.password_reset.is_none());
+        assert_eq!(
+            (
+                kept.db_path.as_str(),
+                kept.port,
+                kept.ui_allowed_hosts.clone()
+            ),
+            ("/data/x.db", 9000, vec!["tv".to_string()]),
+            "the other values are kept as they were"
+        );
+        let shown = format!("{kept:?}");
+        assert!(!shown.contains(PW) && !shown.contains("Sam"), "{shown}");
+        let (none, _) = EnvOnly::from_parts(None, None, None, None, None).take_password_reset();
+        assert!(none.is_none());
     }
 
     /// In the container the app reads no `.env` (its working directory is `/data`), so compose.yml's
@@ -2262,7 +2309,7 @@ mod tests {
     /// ignored when set in `.env`, as `UPGRADE_INTERVAL_SECS=0` once was. PORT is the exception: it
     /// sets only the published host port and must not reach the container. The settings record's
     /// seed, in settings.rs, reads each moved setting by name through its `lookup` closure, and the
-    /// scan must find every name in `settings::MOVED` read.
+    /// scan must find every name in `settings::MOVED` read there, in the code before its tests.
     #[test]
     fn compose_passes_every_setting_through_to_the_container() {
         let compose = include_str!("../compose.yml");
@@ -2270,11 +2317,17 @@ mod tests {
             .split("\n  rclone:")
             .next()
             .expect("compose.yml lists the debridmoviemapper service first");
+        // The seed's reads only: a `lookup` in settings.rs's tests or comments below them must not
+        // count as the seed reading a moved setting.
+        const TESTS: &str = "\n#[cfg(test)]\nmod tests {";
+        let settings = include_str!("settings.rs");
+        assert!(settings.contains(TESTS), "settings.rs keeps its tests last");
+        let seed = settings.split(TESTS).next().unwrap_or_default();
         let sources = [
             include_str!("config.rs"),
             include_str!("main.rs"),
             include_str!("jellyfin_client.rs"),
-            include_str!("settings.rs"),
+            seed,
         ];
         let reads =
             regex::Regex::new(r#"(?:env::var|flag|lookup)\("([A-Z][A-Z0-9_]*)"\)"#).unwrap();

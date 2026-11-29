@@ -2,6 +2,7 @@ use dav_server::DavHandler;
 use debridmoviemapper::app_state::AppState;
 use debridmoviemapper::config::EnvOnly;
 use debridmoviemapper::dav_fs::DebridFileSystem;
+use debridmoviemapper::error::AppError;
 use debridmoviemapper::jellyfin_client::JellyfinClient;
 use debridmoviemapper::provider::{DebridProvider, ProviderKind};
 use debridmoviemapper::rd_client::RealDebridClient;
@@ -350,15 +351,23 @@ async fn serve<H, Fut>(
     }
 }
 
-/// Print a configuration error found once the store is open, close the store and exit 1.
-/// `process::exit` runs no destructors, so the store is dropped first: a database left open would
-/// need a repair at the next open.
-fn exit_on_configuration_error(
-    store: debridmoviemapper::store::Store,
-    e: debridmoviemapper::error::AppError,
-) -> ! {
+/// What `main` prints for an error that stops the start once the store is open. A configuration
+/// error (an environment the seed refuses, no provider or no TMDB key) prints as
+/// "Configuration error: …", as it always has. A settings record that cannot be read or written
+/// prints its own sentence, which says what happened and what to do.
+fn start_up_error_text(e: &AppError) -> String {
+    match e {
+        AppError::SettingsRecord(_) => e.to_string(),
+        _ => format!("Configuration error: {e}"),
+    }
+}
+
+/// Print an error that stops the start once the store is open ([`start_up_error_text`]), close
+/// the store and exit 1. `process::exit` runs no destructors, so the store is dropped first: a
+/// database left open would need a repair at the next open.
+fn exit_on_start_up_error(store: debridmoviemapper::store::Store, e: AppError) -> ! {
     drop(store);
-    eprintln!("Configuration error: {e}");
+    eprintln!("{}", start_up_error_text(&e));
     std::process::exit(1);
 }
 
@@ -400,11 +409,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     debridmoviemapper::config::warn_retired_settings(|name| std::env::var(name).ok());
 
     // The settings that stay in the environment, `DB_PATH` among them, are read before the store
-    // opens.
-    let mut env_only = EnvOnly::from_env();
-    // Taken out before the config is built and shared, so the password lives no longer than its
-    // use below.
-    let password_reset = env_only.password_reset.take();
+    // opens. The password reset is taken out at once, so the values kept hold none and the
+    // password lives no longer than its use below.
+    let (password_reset, env_only) = EnvOnly::from_env().take_password_reset();
 
     // Open the metadata store. A genuinely corrupt DB is moved aside (<db_path>.corrupt[.N]) and
     // recreated; an intact-but-unusable one (newer schema, older redb format, locked by another
@@ -416,13 +423,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let env = |name: &str| std::env::var(name).ok();
     let stored = match settings::load_or_seed(&store, &env).await {
         Ok(stored) => stored,
-        Err(e) => exit_on_configuration_error(store, e),
+        Err(e) => exit_on_start_up_error(store, e),
     };
     settings::warn_env_differing(&stored, &env);
     let config = stored.to_config(&env_only);
     let ((provider_kind, provider_token), tmdb_api_key) = match config.provider_and_tmdb_key() {
         Ok(connections) => connections,
-        Err(e) => exit_on_configuration_error(store, e),
+        Err(e) => exit_on_start_up_error(store, e),
     };
 
     // Construct the selected provider from the chosen token. Either client surfaces
@@ -646,15 +653,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::{
         dbg_is_ignorable_disconnect, healthcheck, http1_builder, is_benign_connection_error,
-        log_directive, route, serve, set_tcp_keepalive,
+        log_directive, route, serve, set_tcp_keepalive, start_up_error_text,
     };
     use dav_server::DavHandler;
+    use debridmoviemapper::error::AppError;
     use hyper::Request;
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::Notify;
+
+    /// A configuration error prints as it always has, and a settings record that cannot be read
+    /// or written prints in its own words, called neither a configuration error nor a background
+    /// task.
+    #[test]
+    fn a_start_up_error_prints_as_what_it_is() {
+        assert_eq!(
+            start_up_error_text(&AppError::Config("TMDB_API_KEY must be set".into())),
+            "Configuration error: Invalid configuration: TMDB_API_KEY must be set"
+        );
+        let unreadable = "The settings record in the database cannot be read (x). It has been \
+                          left as it is; restore the database from a copy, or start the build \
+                          that wrote the record.";
+        assert_eq!(
+            start_up_error_text(&AppError::SettingsRecord(unreadable.into())),
+            unreadable
+        );
+    }
 
     #[tokio::test]
     async fn set_tcp_keepalive_enables_keepalive_on_accepted_socket() {

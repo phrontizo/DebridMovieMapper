@@ -29,6 +29,12 @@ pub enum AppError {
     /// truncated/partial read.
     #[error("Unexpected upstream response: {0}")]
     Upstream(String),
+
+    /// The settings record could not be read from the database, or could not be written to it
+    /// (`settings::load_or_seed`). The message is a whole sentence that says which, and what the
+    /// operator can do; it never holds the record's contents.
+    #[error("{0}")]
+    SettingsRecord(String),
 }
 
 #[cfg(test)]

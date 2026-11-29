@@ -2549,8 +2549,9 @@ pub(crate) fn fresh_dedup_groups(
 
 /// Run the duplicate-dedup pass over the current owned set + provider listing. Computes a
 /// [`plan_dedup`] and either logs it (dry-run) or executes removals. Destructive removal needs
-/// `removing` (the scan tick passes `DEDUP_REMOVE_DUPLICATES`, default `false` = dry-run so the plan
-/// can be reviewed first, and only once first-start setup is finished) AND an idle library
+/// `removing` (the scan tick passes `DEDUP_REMOVE_DUPLICATES`, which the settings record defaults
+/// to `true`; `false` is a dry run that only logs the plan; and only once first-start setup is
+/// finished) AND an idle library
 /// (`upgrade.idle_secs`), so a removal never interrupts an active
 /// stream — a redundant torrent being read is left until the next idle pass. Execution: delete each
 /// redundant torrent from the provider, drop its owned record and authoritative identification,
@@ -12412,9 +12413,9 @@ mod dedup_owned_tests {
     }
 
     #[tokio::test]
-    async fn dry_run_default_logs_but_does_not_remove() {
+    async fn the_switch_off_logs_but_does_not_remove() {
         let (store, deleted, torrents, provider) = fixture().await;
-        let app = build_app(store.clone(), provider, false).await; // DEDUP_REMOVE_DUPLICATES unset
+        let app = build_app(store.clone(), provider, false).await; // DEDUP_REMOVE_DUPLICATES=false
         dedup_owned(
             &app,
             &torrents,
@@ -12426,7 +12427,7 @@ mod dedup_owned_tests {
         .await;
         assert!(
             deleted.lock().unwrap().is_empty(),
-            "dry-run (default) must not delete anything"
+            "with the switch off, a dry run must not delete anything"
         );
         assert!(store.get_owned("worse".into()).await.is_some());
     }

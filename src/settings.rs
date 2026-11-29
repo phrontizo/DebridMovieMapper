@@ -490,22 +490,52 @@ impl Settings {
             allow_resolution_downgrade: u.allow_resolution_downgrade,
             cdn_first_read_bytes: parse_cdn_first_read_bytes(text(a.cdn_first_read_mb)),
             episode_file_names: parse_episode_file_names(text(&l.episode_file_names)),
-            password_reset: env.password_reset.clone(),
             jellyfin: self.jellyfin.connection(),
         }
     }
 }
 
+/// What a store error says, without the wrapper an operator need not read ("Background task
+/// failed", "Database error"). Store errors name a key at most, never a row's contents.
+fn cause(e: &AppError) -> String {
+    match e {
+        AppError::Task(cause) => cause.clone(),
+        AppError::Db(e) => e.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// The error for a record that cannot be read, saying what the operator can do.
+fn unreadable(cause: &str) -> AppError {
+    AppError::SettingsRecord(format!(
+        "The settings record in the database cannot be read ({cause}). It has been left as it \
+         is; restore the database from a copy, or start the build that wrote the record."
+    ))
+}
+
+/// The error for a seeded record the store could not write, saying what the operator can do.
+fn unwritable(cause: &str) -> AppError {
+    AppError::SettingsRecord(format!(
+        "The settings could not be written to the database ({cause}). Nothing was stored, so the \
+         next start reads them from the environment again; check that the database file can be \
+         written and that its disk has space."
+    ))
+}
+
 /// The stored record, or `None` when the database has none. A record that cannot be read, or does
-/// not decode as settings, is an error that names where it stopped decoding, never what the record
-/// holds.
+/// not decode as settings, is an `AppError::SettingsRecord` that says so and names the cause (the
+/// store's, or where decoding stopped), never what the record holds.
 pub async fn load(store: &Store) -> Result<Option<Settings>, AppError> {
-    let Some(stored) = store.try_ui_setting(SETTINGS_KEY).await? else {
+    let stored = store
+        .try_ui_setting(SETTINGS_KEY)
+        .await
+        .map_err(|e| unreadable(&cause(&e)))?;
+    let Some(stored) = stored else {
         return Ok(None);
     };
     serde_json::from_str(&stored).map(Some).map_err(|e| {
-        AppError::Task(format!(
-            "the settings record does not decode (line {}, column {})",
+        unreadable(&format!(
+            "it does not decode as settings at line {}, column {}",
             e.line(),
             e.column()
         ))
@@ -522,21 +552,20 @@ pub async fn save(store: &Store, s: &Settings) -> Result<(), AppError> {
 /// The stored record, or, when the database has none, the record the environment gives
 /// ([`Settings::seed`]), stored. `main` calls it once the store is open. A record that cannot be
 /// read stops the start, with nothing written over it, since seeding a new record would replace the
-/// settings it holds.
+/// settings it holds. A seed the store cannot write stops it too, as an
+/// `AppError::SettingsRecord` that says nothing was stored; an environment the seed refuses is
+/// the seed's `AppError::Config`.
 pub async fn load_or_seed(
     store: &Store,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Settings, AppError> {
-    let stored = load(store).await.map_err(|e| {
-        AppError::Config(format!(
-            "the settings record cannot be read, so it is left as it is: {e}"
-        ))
-    })?;
-    if let Some(stored) = stored {
+    if let Some(stored) = load(store).await? {
         return Ok(stored);
     }
     let seeded = Settings::seed(lookup)?;
-    save(store, &seeded).await?;
+    save(store, &seeded)
+        .await
+        .map_err(|e| unwritable(&cause(&e)))?;
     info!("The database had no settings; stored the settings the environment gives");
     Ok(seeded)
 }
@@ -1170,13 +1199,13 @@ mod tests {
             allow_resolution_downgrade: false,
             cdn_first_read_bytes: 8 * 1024 * 1024,
             episode_file_names: EpisodeNames::Canonical,
-            password_reset: None,
             jellyfin: None,
         }
     }
 
     /// Compare every field of two configurations; a field added to `Config` fails to compile here
-    /// until it is compared.
+    /// until it is compared. `Config` has no password reset: the old one held it, and the oracle's
+    /// value is compared with `EnvOnly`'s instead.
     fn assert_same_config(label: &str, got: &Config, want: &Config) {
         let Config {
             provider,
@@ -1191,7 +1220,6 @@ mod tests {
             allow_resolution_downgrade,
             cdn_first_read_bytes,
             episode_file_names,
-            password_reset,
             jellyfin,
         } = want;
         assert_eq!(&got.provider, provider, "{label}: provider");
@@ -1243,14 +1271,6 @@ mod tests {
         assert_eq!(
             &got.episode_file_names, episode_file_names,
             "{label}: names"
-        );
-        let reset = |r: &Option<crate::config::PasswordReset>| {
-            r.as_ref().map(|r| (r.user.clone(), r.password.clone()))
-        };
-        assert_eq!(
-            reset(&got.password_reset),
-            reset(password_reset),
-            "{label}: reset"
         );
         assert_eq!(&got.jellyfin, jellyfin, "{label}: jellyfin");
     }
@@ -1341,10 +1361,6 @@ mod tests {
         want2.allow_resolution_downgrade = true;
         want2.cdn_first_read_bytes = 12 * 1024 * 1024;
         want2.episode_file_names = EpisodeNames::Original;
-        want2.password_reset = Some(crate::config::PasswordReset {
-            user: "Sam".into(),
-            password: "n3w-secret-pass".into(),
-        });
         want2.jellyfin = Some(JellyfinConfig {
             url: "http://jellyfin:8096".into(),
             api_key: "jf-key".into(),
@@ -1441,15 +1457,25 @@ mod tests {
         });
 
         // (environment, the Config it must give, the mount path of the Jellyfin client the old
-        // `JellyfinClient::from_env` built, `None` for no client)
+        // `JellyfinClient::from_env` built, `None` for no client, and the password reset the old
+        // `Config` held, which `EnvOnly` holds now)
+        const RESET: Option<(&str, &str)> = Some(("Sam", "n3w-secret-pass"));
         let table = [
-            ("E1", E1, want1, None),
-            ("E2", E2, want2, Some("/media")),
-            ("E3", E3, want3, None),
-            ("E4", E4, want4, None),
+            ("E1", E1, want1, None, None),
+            ("E2", E2, want2, Some("/media"), RESET),
+            ("E3", E3, want3, None, None),
+            ("E4", E4, want4, None, None),
         ];
-        for (label, pairs, want, client) in table {
-            let config = seeded(pairs).to_config(&env_only(pairs));
+        for (label, pairs, want, client, reset) in table {
+            let env = env_only(pairs);
+            assert_eq!(
+                env.password_reset
+                    .as_ref()
+                    .map(|r| (r.user.as_str(), r.password.as_str())),
+                reset,
+                "{label}: reset"
+            );
+            let config = seeded(pairs).to_config(&env);
             assert_same_config(label, &config, &want);
             let built = config
                 .jellyfin
@@ -1756,5 +1782,97 @@ mod tests {
         let store = Store::in_memory();
         store.make_ui_table_unreadable(crate::store::UiTable::UiSettings);
         assert!(load_or_seed(&store, &env(WITH_A_TOKEN)).await.is_err());
+    }
+
+    /// The text `main` prints for a record it cannot read: what happened and what the operator can
+    /// do, with the cause and never the row's contents, and neither a configuration error nor a
+    /// background task.
+    const UNREADABLE: &str = "The settings record in the database cannot be read (";
+    const UNREADABLE_END: &str = "). It has been left as it is; restore the database from a \
+                                  copy, or start the build that wrote the record.";
+
+    #[tokio::test]
+    async fn a_record_that_cannot_be_read_is_reported_as_such() {
+        let store = Store::in_memory();
+        store.put_raw_ui_setting_row(SETTINGS_KEY, b"tok-SECRET from a later build");
+        let e = load_or_seed(&store, &env(WITH_A_TOKEN)).await.unwrap_err();
+        assert!(matches!(e, AppError::SettingsRecord(_)), "{e:?}");
+        assert_eq!(
+            e.to_string(),
+            format!("{UNREADABLE}ui_settings row settings does not decode{UNREADABLE_END}")
+        );
+
+        let store = Store::in_memory();
+        let not_settings =
+            serde_json::to_vec(r#"{"advanced":{"scan_interval_secs":"tok-SECRET"}}"#).unwrap();
+        store.put_raw_ui_setting_row(SETTINGS_KEY, &not_settings);
+        let e = load_or_seed(&store, &env(WITH_A_TOKEN))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.starts_with(UNREADABLE) && e.ends_with(UNREADABLE_END),
+            "{e}"
+        );
+        assert!(
+            e.contains("it does not decode as settings at line 1, column "),
+            "{e}"
+        );
+        for misleading in ["SECRET", "Background task", "Invalid configuration"] {
+            assert!(!e.contains(misleading), "{misleading}: {e}");
+        }
+    }
+
+    /// A seed the store cannot write stops the start with what happened and what to do, and says
+    /// the next start reads the environment again, since nothing was stored.
+    #[tokio::test]
+    async fn a_seed_that_cannot_be_written_is_reported_as_such() {
+        let (store, switch) = crate::store::fail_writes::fail_after_arm_store();
+        switch.arm_after(0, 1);
+        let e = load_or_seed(
+            &store,
+            &env(&[
+                ("TORBOX_API_KEY", "tb-SECRET"),
+                ("SCAN_INTERVAL_SECS", "120"),
+            ]),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, AppError::SettingsRecord(_)), "{e:?}");
+        let e = e.to_string();
+        // The cause in brackets is the store's error, here the test backend's refused write.
+        assert_eq!(
+            e,
+            "The settings could not be written to the database (I/O error: write blocked \
+             (armed)). Nothing was stored, so the next start reads them from the environment \
+             again; check that the database file can be written and that its disk has space."
+        );
+        for misleading in ["SECRET", "Background task", "Invalid configuration"] {
+            assert!(!e.contains(misleading), "{misleading}: {e}");
+        }
+        switch.disarm();
+        assert_eq!(
+            load(&switch.reopen()).await.unwrap(),
+            None,
+            "nothing was stored"
+        );
+    }
+
+    /// The running configuration has no place for the password reset, so a configuration built from
+    /// environment-only values that still hold one carries none of it.
+    #[test]
+    fn to_config_carries_no_password_reset() {
+        let env = EnvOnly::from_parts(
+            None,
+            None,
+            None,
+            Some("Sam-the-admin".into()),
+            Some("n3w-SECRET-pass".into()),
+        );
+        assert!(env.password_reset.is_some());
+        let shown = format!("{:?}", seeded(&[]).to_config(&env));
+        for absent in ["n3w-SECRET-pass", "Sam-the-admin", "password_reset"] {
+            assert!(!shown.contains(absent), "{absent}: {shown}");
+        }
     }
 }

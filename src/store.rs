@@ -6798,9 +6798,6 @@ mod tests {
         assert_eq!(st.all_watch().await.len(), 1);
     }
 
-    /// `try_all_watch` returns every user's state as `all_watch` does, and fails, naming the row's
-    /// key only, when a row does not decode or its key names no user and title, where `all_watch`
-    /// skips the row.
     /// `try_ui_setting` reads what `set_ui_setting` wrote, and a missing key as none. A row that
     /// does not decode, or a table that cannot be opened, fails the call where `ui_setting` reads
     /// as none; the error names the key and never the row's bytes.
@@ -6836,6 +6833,9 @@ mod tests {
         assert!(st.try_ui_setting("settings").await.is_err());
     }
 
+    /// `try_all_watch` returns every user's state as `all_watch` does, and fails, naming the row's
+    /// key only, when a row does not decode or its key names no user and title, where `all_watch`
+    /// skips the row.
     #[tokio::test]
     async fn try_all_watch_reads_every_row_and_fails_on_one_it_cannot_read() {
         let st = Store::in_memory();

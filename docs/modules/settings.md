@@ -31,8 +31,11 @@ The three Jellyfin values are kept as they are set, trimmed, and Jellyfin is on 
 It returns the stored record when there is one, and the environment is then not read for any moved setting.
 When the database has none, it seeds one, saves it and logs at info that it did.
 A record that cannot be read stops the start and nothing is written over it: `load` reads it with `Store::try_ui_setting`, which fails on a read error or a row that does not decode where `Store::ui_setting` reads as none, and fails itself on text that does not decode as `Settings`, naming only the line and column where decoding stopped.
-`load_or_seed` wraps that failure in "the settings record cannot be read, so it is left as it is", and `main` prints it as a `Configuration error` and exits 1.
+Either failure is an `AppError::SettingsRecord` whose text `main` prints as it is and then exits 1: "The settings record in the database cannot be read (cause). It has been left as it is; restore the database from a copy, or start the build that wrote the record."
+The cause is the store's own (such as "ui_settings row settings does not decode") or "it does not decode as settings at line L, column C", and never the row's contents (`a_record_that_cannot_be_read_is_reported_as_such`).
 `save` writes the record with `Store::set_ui_setting`.
+When the seed cannot be written, `load_or_seed` stops the start with "The settings could not be written to the database (cause). Nothing was stored, so the next start reads them from the environment again; check that the database file can be written and that its disk has space." (`a_seed_that_cannot_be_written_is_reported_as_such`).
+An environment the seed refuses is the seed's `AppError::Config`, which `main` prints as a `Configuration error`.
 
 `env_set(lookup)` lists the moved variables set to something other than blank, in the order of `MOVED`.
 `env_differing(s, lookup)` lists those of them whose value differs from what `s` holds, comparing each as its parser reads it, so `MAX_RESOLUTION=4k` does not differ from a stored `2160p`, nor `SCAN_INTERVAL_SECS=1` from a stored 10.
@@ -46,5 +49,7 @@ It reads the environment's values with their parsers' warnings silenced (a `NoSu
 `Settings::to_config(&self, env: &EnvOnly)` builds the running `Config` from the record and the environment-only values.
 Each value goes through its variable's parser again as the text the variable would hold, so a value outside a limit (one written by hand, say) is clamped or replaced as the variable's would be, and the `Config` is always one the environment could have given (`to_config_reads_a_value_outside_its_limits_as_its_variable_would`).
 `Config::provider` is set only when `debrid.provider` names a provider this build knows and the token is not blank, `Config::tmdb_api_key` only when the key is not blank, and `Config::jellyfin` only when all three Jellyfin values are set.
+It takes the database path, the port and the allowed hosts from `EnvOnly`, and never the password reset: `Config` has no field for it, so a `Config` built again from the record and an `EnvOnly` cannot carry the password (`to_config_carries_no_password_reset`).
 `to_config_of_a_seeded_record_equals_the_config_the_environment_gave` pins, for four environments the old `Config::from_env` accepted, every field of the `Config` that function built; its expected values were taken by running it before it was removed.
+The password reset that function put in the old `Config` is compared with `EnvOnly`'s, which holds it now.
 The only field that differs is `dedup_remove_duplicates`, `true` for an environment that leaves the variable unset.

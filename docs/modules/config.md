@@ -22,9 +22,11 @@ Booleans go through the single parser `AcquisitionConfig::parse_bool(value, name
 An unrecognised non-blank value is `warn!`ed (`Invalid <NAME> value ..., falling back to <default>`), like the numeric knobs; absent or blank stays silent.
 `AudioReq::parse` / `SubReq::parse` check each value with `parse_lang_code` (`probe::is_known_language_code`; see `AUDIO_LANGUAGE`).
 `RESET_PASSWORD_USER` (an admin's name) and `RESET_PASSWORD` (their new password) are read together by `parse_password_reset` into `EnvOnly::password_reset`, a way back from a lost admin password that `main` applies at start-up (`main.md`, `users.md`).
+`EnvOnly::take_password_reset` returns the reset and the other values without it, and `main` keeps only that `EnvOnly`, so nothing that outlives start-up holds the password (`taking_the_password_reset_leaves_none_behind`).
+`Config` has no field for the reset.
 Both must be set and non-blank; the name is trimmed and the password kept as it is.
 With one and not the other it warns "RESET_PASSWORD_USER is set but RESET_PASSWORD is not set, so no password is reset" (or the reverse) and gives none.
-`PasswordReset`'s `Debug` prints the password as `<redacted>`, so neither `EnvOnly`'s nor `Config`'s `Debug` shows it, and nothing logs `RESET_PASSWORD`.
+`PasswordReset`'s `Debug` prints the password as `<redacted>`, so `EnvOnly`'s `Debug` does not show it, and nothing logs `RESET_PASSWORD`.
 The value of `RESET_PASSWORD_USER` is not logged as given either: when no user has that name the warning leaves it out, and the other warnings give the stored name of the user it matched (`users.md`).
 An operator who swaps the two settings therefore does not write the password to the log.
 `PasswordReset`'s `Debug` does print `user` as given, so with the settings swapped a debug print of `EnvOnly` would show the password; no code prints one.
@@ -32,4 +34,5 @@ The compose test also checks that it finds both names read, and compose.yml pass
 `load_dotenv` (moved here from `main.rs` with its `dotenv_failure` helper) loads `.env` and returns a token-free `Err` when the file exists but can't be loaded; `main` exits on it and `tests/common`'s `load_env` panics on it.
 The source-guard test `compose_passes_every_setting_through_to_the_container` fails when a variable the service reads (`env::var("X")`/`flag("X")` in config.rs, main.rs or jellyfin_client.rs, or the seed's `lookup("X")` in settings.rs) isn't passed through compose.yml as `X=${X:...}`.
 It also fails when the scan does not find every name in `settings::MOVED` read, so a moved setting the seed stopped reading by name, or read across a line break the scan cannot see, is caught.
+It scans settings.rs only up to its test module, so a `lookup` written in a test cannot stand in for the seed's read.
 `DB_PATH`, `JELLYFIN_URL` and `JELLYFIN_RCLONE_MOUNT_PATH` need only be listed (they are fixed there), and `PORT` must not be listed, since it sets only the published host port

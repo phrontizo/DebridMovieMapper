@@ -7,11 +7,12 @@ The message never repeats the line, which may hold a token.
 A missing `.env` is fine.
 Once the logger is up, `main` warns once, naming the retired settings that are still set to a non-blank value (`config::warn_retired_settings`), and carries on.
 It then reads the values that stay in the environment (`config::EnvOnly::from_env`) and opens the store at `DB_PATH`.
-It takes `EnvOnly::password_reset` (from `RESET_PASSWORD_USER` and `RESET_PASSWORD`) out before the configuration is built, so the password is not kept in the `AppState`.
+It takes the password reset (from `RESET_PASSWORD_USER` and `RESET_PASSWORD`) out of them at once with `EnvOnly::take_password_reset`, so the `EnvOnly` it keeps holds none, and `Config` has no field for one: the password is never in the `AppState`.
 `settings::load_or_seed` gives the settings record, writing one from the environment when the database has none (`settings.md`).
 `settings::warn_env_differing` then warns once, naming each moved variable the environment sets to a value the record does not hold, and `Settings::to_config` builds the `Config`.
-A record that cannot be read, an environment the seed refuses (both provider tokens set, or a proxy address that is not http(s)), and a record with no provider or no TMDB key (`Config::provider_and_tmdb_key`) each print a `Configuration error` to stderr and exit 1.
-`exit_on_configuration_error` drops the store before it exits, since `process::exit` runs no destructors and a database left open would need a repair at the next open.
+An environment the seed refuses (both provider tokens set, or a proxy address that is not http(s)) and a record with no provider or no TMDB key (`Config::provider_and_tmdb_key`) each print a `Configuration error` to stderr and exit 1.
+A settings record that cannot be read, or a seed that cannot be written, prints its own sentence instead (`start_up_error_text`), which says which of the two happened and what the operator can do, and exits 1.
+`exit_on_start_up_error` drops the store before it exits, since `process::exit` runs no destructors and a database left open would need a repair at the next open.
 A seed that has been written stays written when `main` then exits for a missing provider or TMDB key, and a later start reads the record and not the environment.
 The Jellyfin client is built from `Config::jellyfin` (`JellyfinClient::from_config`).
 Once the configuration is built, and before the UI or the scheduler starts, it applies the password reset with `users::reset_password_from_settings`, which logs its outcome at warn and never stops start-up (`users.md`).
