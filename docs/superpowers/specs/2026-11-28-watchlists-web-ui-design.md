@@ -50,7 +50,8 @@ Agreed so far for the later stages:
 
 ## Non-goals for stage 1
 
-- Re-match, mark-as-bad, the Kodi connection, write-back to players and recommendations (stages 2 to 4).
+- Re-match, mark-as-bad, the Kodi connection, write-back to players and recommendations (stages 2, 3 and 5).
+- A second factor at sign-in and changes to the lock after failed sign-ins (stage 4).
 - Changing watch state in the service's UI. The players are the only place a watched mark or resume position is changed.
 - Importing from Trakt's API. Setup carries over the lists the service already stores.
 - A JavaScript framework or a Node toolchain.

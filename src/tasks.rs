@@ -1684,7 +1684,7 @@ pub(crate) fn multi_feature_hashes<'a>(
 /// it skips get an empty id, filled by the daily [`backfill_missing_imdb_ids`].
 ///
 /// Nor does it adopt a hash the reconcile job removed at or after `listing_at`, the time the scan
-/// tick asked for the listing behind `current_data`, or less than [`MIRROR_REMOVAL_LAG_SECS`]
+/// tick asked for the listing behind `current_data`, or at most [`MIRROR_REMOVAL_LAG_SECS`]
 /// before it: that listing may predate the delete, or lag it.
 ///
 /// Returns the titles this pass brought into the library, in the order it first recorded each: a
@@ -1729,7 +1729,7 @@ pub(crate) async fn record_mirror_owned(
         .iter()
         .map(|(_, rec)| (media_type_of(rec.request.kind), rec.request.tmdb_id))
         .collect();
-    // Hashes the reconcile job removed after, or less than the provider's listing lag before,
+    // Hashes the reconcile job removed after, or at most the provider's listing lag before,
     // `listing_at`: the listing may predate the delete, or lag it (TorBox's lags by tens of
     // seconds), so a torrent it shows may already be gone. A user who adds the same torrent back is
     // adopted at most that lag later. `execute_remove` writes the mark in the transaction that

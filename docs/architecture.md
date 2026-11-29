@@ -75,7 +75,7 @@ When the service cannot read whether setup is finished, or a session's user, the
 The pages are the library, the watchlist, a title's page, search and, for an admin, users.
 The UI changes the database only through `Store` and the `users`, `watchlist` and `setup` modules.
 No page sets a watched mark or a resume position.
-Watch state comes from Jellyfin, through the sync, the webhook's events and the reading a link takes, and from the played marks setup imports from a Trakt setup.
+Watch state comes from Jellyfin, through the sync, the webhook's events, the reading a link takes and the reading setup takes for the users it links (which `setup::confirm` writes), and from the played marks setup imports from a Trakt setup.
 `docs/design/watchlists.md` gives the rules the pages show and `docs/modules/ui.md` the routes.
 
 ## On-demand (synchronous, during WebDAV file reads)

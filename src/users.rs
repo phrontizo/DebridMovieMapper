@@ -15,7 +15,8 @@ use tracing::warn;
 
 // `Role`, `UserRecord` and `SessionRecord` are stored as JSON rows (the `users` and `sessions`
 // tables). A new enum variant, or a new field without `#[serde(default)]`, needs a schema version
-// step (`store::SCHEMA_VERSION`): a build that does not know it cannot read the row.
+// step (`store::SCHEMA_VERSION`): an earlier build cannot read a row holding a variant it does not
+// know, and the build that adds a required field cannot read the rows written before it.
 
 /// What a user may do in the web UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -529,8 +530,9 @@ fn finished_by_history(
 ///    meanwhile is [`UserError::NotFound`], and one changed meanwhile
 ///    [`UserError::ChangedMeanwhile`], and the checks of step 1 are made again. Each writes nothing.
 /// 4. The items become updates against the user's stored state
-///    ([`crate::jellyfin_sync::updates_for`]). A play with no date for an item the store has no
-///    state for is stored with no time, and any time at or after `now` is lowered to `now - 1`.
+///    ([`crate::jellyfin_sync::updates_for`]). A report with no date of a state the store does
+///    not hold for that item is stored with no time, one of the stored state keeps the stored
+///    time, and any time at or after `now` is lowered to `now - 1`.
 /// 5. Every entry of the user with no `counts_from` that is not kept forever is judged against
 ///    the state the user will then have ([`finished_by_history`]); one whose title it shows
 ///    finished leaves through a `ListChange::RemoveFinished`. An entry with a `counts_from` is left

@@ -90,7 +90,9 @@ The service learns of the change from Jellyfin at once through the Webhook plugi
 
 A kept title is a separate case.
 "Stop keeping" on a title its user has finished lets the entry come off as finished: a movie at the next list maintenance and a show at the next episode check.
-The page for the entry says "Finished. It stays because it is kept forever." beforehand, judged by the same rule as the entry.
+Beforehand the page for the entry says "Finished. It stays because it is kept forever." (`ui/pages/watchlist.rs`, `finished`).
+For a movie the note follows the entry's own rule, `movie_entry_finished`.
+For a show it follows the estimate, `show_probably_finished_from` over the plays since `counts_from`, while the episode monitor takes the entry off by `show_finished` over the aired episodes, so the two can differ: the note can show for a show the monitor keeps, or be missing for one it takes off, and the monitor's rule decides.
 
 ### Which episodes are fetched
 
@@ -163,7 +165,8 @@ Jellyfin stops reporting an item when its title leaves the library, and the serv
 Only a report about an item Jellyfin still holds changes the stored state, and that includes a user marking it unplayed.
 A reading that repeats what is stored writes nothing (`Store::merge_watch`).
 Without Jellyfin the service learns of no new plays.
-The only watch state is then what setup imported from a Trakt setup, so nothing goes on a list by being watched, and only that imported history can finish a title.
+The watch state it holds then is what setup imported from a Trakt setup and what it read from Jellyfin while Jellyfin was configured, which the store keeps when Jellyfin goes.
+Nothing goes on a list by being watched, and only that stored history can finish a title.
 Lists still change through the UI, a direct add and the safety net.
 
 ### Reading Jellyfin

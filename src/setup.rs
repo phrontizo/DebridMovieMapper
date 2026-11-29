@@ -26,8 +26,9 @@ pub const SETUP_DRAFT: &str = "setup_draft";
 
 // The draft types below (`SetupStep`, `DraftUser`, `RowChoice`, `SetupDraft`) are stored as JSON
 // under `SETUP_DRAFT`. A new enum variant, or a new field without `#[serde(default)]`, needs a
-// schema version step (`store::SCHEMA_VERSION`): a build that does not know it cannot read the
-// row.
+// schema version step (`store::SCHEMA_VERSION`): an earlier build cannot read a draft holding a
+// variant it does not know, and the build that adds a required field cannot read the drafts
+// written before it.
 
 /// The steps of setup, in order.
 #[derive(

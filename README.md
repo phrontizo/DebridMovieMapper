@@ -403,7 +403,7 @@ So does an entry made on purpose for a title the user had already finished, such
 Any other show on the list stays, and the next episode check decides whether it is finished.
 The users page then says how many titles came off the list, and how many of them are in the library and now on no list, with the date their removal delay ends.
 One Jellyfin account links to one user, and a user's name may not equal another user's Jellyfin user name.
-Without Jellyfin the service learns of no new plays, so nothing goes on a list by being watched, and nothing comes off by being finished except on the strength of watch history setup imported from a Trakt setup.
+Without Jellyfin the service learns of no new plays, so nothing goes on a list by being watched, and nothing comes off by being finished except on the strength of watch history it already holds: what setup imported from a Trakt setup, or what it read from Jellyfin while Jellyfin was configured.
 Lists still change when you add or remove a title, and when a title arrives in the library directly (see above).
 Jellyfin's Webhook plugin makes the service pick up a change at once, as the [Jellyfin Webhook Plugin](#jellyfin-webhook-plugin) section describes.
 
@@ -434,10 +434,12 @@ An earlier v2 build synced users' Trakt watchlists and removed titles by Trakt's
 That integration is gone, and the service never contacts Trakt.
 
 Copy `metadata.db` before you upgrade, and keep the copy.
-The first start of this version stamps the file with schema version 9 and logs "Migrated the database from schema v8 to v9" (or from the version your build had), and every build that used Trakt refuses to open a database stamped with a newer schema than its own, so the copy is the only way back to that build.
+The first start of this version stamps the file with schema version 9 and logs "Migrated the database from schema v8 to v9" (or from the version your build had).
+A build that used Trakt then can't use the file: one from 11 July 2026 on (late schema v7, and v8) refuses to start on it, and an earlier one (schema v3 to early v7) takes it for a corrupt file, moves it to `metadata.db.corrupt` and starts with an empty database.
+The copy is the only way back to that build.
 Confirming setup also deletes the stored Trakt names, tokens and lists, which the copy keeps.
 
-Your database still holds the Trakt names it stored and the lists and watched episodes that came with them.
+Your database still holds the Trakt names it stored and the lists and watched episodes that came with them, unless it comes from a build at schema v3 or v4: the upgrade empties those lists, whose rows use a key this version can't read, and keeps only the names.
 Setup reads them and shows an extra step: each stored Trakt name goes to a user you create in setup, or is skipped.
 The titles on a name's lists, including the ones Trakt had as in progress, become entries on that user's list, and the watched movies and episodes become that user's watch state, so episodes Trakt knew were watched are not fetched again.
 A title the user had already finished is the exception: its entry counts only what they watch after setup, so the service fetches the episodes of it that the library does not hold.

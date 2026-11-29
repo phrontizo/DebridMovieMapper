@@ -14,8 +14,9 @@ use tracing::{info, warn};
 
 // `EntryOrigin`, `ListEntry`, `LeftReason` and `LeftRecord` are stored as JSON rows (the
 // `watchlist` and `list_left` tables). A new enum variant, or a new field without
-// `#[serde(default)]`, needs a schema version step (`store::SCHEMA_VERSION`): a build that does not
-// know it cannot read the row.
+// `#[serde(default)]`, needs a schema version step (`store::SCHEMA_VERSION`): an earlier build
+// cannot read a row holding a variant it does not know, and the build that adds a required field
+// cannot read the rows written before it.
 
 /// How an entry got onto a user's list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -410,7 +411,8 @@ async fn designated_user(store: &Store) -> Option<String> {
 }
 
 /// Whether an entry for `user_id` made now counts watching from now, by their stored watch state
-/// and, for a show, its title record: [`counts_as_finished`], as setup and a link judge it. A show
+/// and, for a show, its title record: [`counts_as_finished`], as setup and a UI add judge it (a
+/// link sets no `counts_from`; it judges by `users::finished_by_history`). A show
 /// whose record is missing or cannot tell counts as finished once one of its regular episodes is
 /// watched. With no watch state it is not finished. Fails when the watch state cannot be read
 /// ([`Store::try_get_watch`]), since an unread state taken for none would make a finished title

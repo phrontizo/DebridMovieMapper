@@ -7,10 +7,16 @@ The current schema is v9.
 The v8 to v9 step only creates the tables the watchlists and the web UI need, so it needs no migration code: `users`, `sessions`, `ui_settings`, `watchlist`, `list_left`, `leaving`, `watch_state`, `titles`, `fetch_misses` and `removed_hashes`.
 A 1.x database has no schema version and holds only `matches`.
 It opens as version 0: the migration steps run, though the only tables they clear are ones it does not have, every table is created, its identifications are kept, and it is stamped v9 with setup unfinished (`open_keeps_data_from_unversioned_db`).
-A database at schema v1 or later runs the migration steps from its own version up (`Store::run_migrations`) and keeps its data (`migrates_v1_db_to_current_preserving_matches`).
+A database at schema v1 or later runs the migration steps from its own version up (`Store::run_migrations`).
+Its identifications, owned records and selections are kept (`migrates_v1_db_to_current_preserving_matches`), but the steps empty three tables: `upgrade_checks` (the upgrade cursor) below v6, `blacklist` below v7, and, at v3 and v4, `wanted`, whose rows (the stored Trakt lists, with their watched state and IMDB ids) use a key later builds cannot read.
 Opening an older database logs at info "Migrated the database from schema v{old} to v9", or for a 1.x one "The database had no schema version; it is now at schema v9".
-Every earlier build that records a schema version refuses a database stamped with a newer one, so the stamp is one-way; 1.x reads no version and opens the file as before.
-The setup gate keeps the service from fetching and removing on either until setup is finished.
+The stamp is one-way.
+A build from `cb14e0d` (schema v7) on, the last Trakt build at v8 included, refuses to start on a database stamped with a newer schema and leaves the file in place.
+An earlier versioned build, from `533531f` (schema v1) to just before `cb14e0d`, takes such a file for a corrupt one: its `Store::open` moves it to `<db_path>.corrupt` and starts an empty database, since its refusal was only in `Store::from_database`.
+1.x reads no version and opens the file as before.
+On either kind of database, until setup is finished, the setup gate keeps the service from fetching anything and from removing anything except in two cases that finish work the engine had already begun.
+`observe` settles acquisitions that were in flight, deleting a copy it rejects (a dead one included) without replacing it, and the staging sweep deletes torrents the engine added and never recorded.
+A database from a Trakt build can hold both; a 1.x one holds neither.
 
 Authoritative tables hold what exists nowhere else:
 
@@ -38,7 +44,8 @@ The test-only constructor `Store::from_database` (`#[cfg(test)]`, behind `Store:
 
 ## Stored types and the schema version
 
-Every row is a JSON record of a type in `store.rs`, `watchlist.rs`, `users.rs`, `setup.rs`, `watch_state.rs` or `titles.rs`.
+The rule below covers the rows stored as JSON records: those of the record types in `store.rs`, `watchlist.rs`, `users.rs`, `watch_state.rs` and `titles.rs`, the setup draft (`setup.rs`, under a `ui_settings` key), and the `matches` rows, each a `TorrentInfo` (`rd_client.rs`) with a `MediaMetadata` (`vfs.rs`).
+`leaving`, `removed_hashes`, `upgrade_checks` and `meta` hold integers, and the other `ui_settings` values are plain strings, so it does not reach them.
 A new enum variant, or a new field without `#[serde(default)]`, in a stored type raises the schema version, as the comment above the stored types in `store.rs` says.
 The two break different builds.
 An earlier build cannot read a row that holds a variant it does not know, so a rollback past the change would leave rows it skips or fails on.

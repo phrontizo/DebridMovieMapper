@@ -317,7 +317,9 @@ async fn add(
 const LEFT_SHOWN_SECS: u64 = 7 * 86_400;
 
 /// What a kept entry says when its user has finished the title. Clearing the mark puts the entry
-/// back under the normal rules, so the next list maintenance takes it off as finished.
+/// back under the normal rules, so it comes off as finished: a movie at the next list maintenance,
+/// a show at the next episode check, which decides by the aired episodes rather than this page's
+/// estimate.
 const KEPT_FINISHED: &str = "Finished. It stays because it is kept forever.";
 
 pub(crate) fn is_watchlist_path(path: &str) -> bool {

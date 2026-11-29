@@ -577,10 +577,12 @@ fn apply_list_changes_in(
 }
 
 // The record types below, from `AcquireRequest` through `WantedRecord`, are stored as JSON rows, as
-// are the record types of `watchlist.rs`, `users.rs`, `setup.rs`, `watch_state.rs` and `titles.rs`.
-// A new enum variant, or a new field without `#[serde(default)]`, in any of them needs a schema
-// version step (`SCHEMA_VERSION` and `run_migrations`): a build that does not know it cannot read
-// the row, so a rollback past it would leave rows that build skips or fails on.
+// are the record types of `watchlist.rs`, `users.rs`, `setup.rs`, `watch_state.rs` and `titles.rs`,
+// and the `matches` rows (`rd_client::TorrentInfo` with `vfs::MediaMetadata`). A new enum variant,
+// or a new field without `#[serde(default)]`, in any of them needs a schema version step
+// (`SCHEMA_VERSION` and `run_migrations`). An earlier build cannot read a row holding a variant it
+// does not know, so a rollback past it would leave rows that build skips or fails on; the build
+// that adds a required field cannot read the rows written before it, so its step must fill it in.
 
 /// The persisted "what to acquire" spec (also used by `acquire.rs`). Stored in `owned_hashes`
 /// so `observe` can re-acquire a title after a stall/failure without external context.
@@ -1193,8 +1195,9 @@ impl Store {
             }
         }
         write_txn.commit()?;
-        // An earlier build refuses a database stamped with a newer schema, so say when this one
-        // was moved on.
+        // An earlier versioned build cannot use a database stamped with a newer schema (from
+        // `cb14e0d` on it refuses to start; before that it moves the file aside as corrupt), so
+        // say when this one was moved on.
         if unversioned {
             info!("The database had no schema version; it is now at schema v{SCHEMA_VERSION}");
         } else if (1..SCHEMA_VERSION).contains(&version) {
