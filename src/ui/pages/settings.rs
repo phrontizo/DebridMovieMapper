@@ -729,11 +729,20 @@ pub(crate) fn fingerprint(group: Group, s: &Settings) -> Option<String> {
 
 /// Whether a form of value group `group` that carried the fingerprint `drawn` was drawn from
 /// another state of the group than the record `s` holds now, asked under the saves lock. A form
-/// that carries none, as one built by hand or left open from a build before the fingerprint, is
-/// refused as such a form is, since nothing shows which state it was drawn from. A connection's
-/// group has no fingerprint, and its forms keep their own check.
+/// that carries none, as one built by hand or left open from a build before the fingerprint,
+/// counts as such a form too, since nothing shows which state it was drawn from; the saves ask
+/// [`carries_no_fingerprint`] first, to say which it was. A connection's group has no
+/// fingerprint, and its forms keep their own check.
 pub(crate) fn drawn_stale(group: Group, drawn: Option<&str>, s: &Settings) -> bool {
     drawn != fingerprint(group, s).as_deref()
+}
+
+/// Whether a value group's form carried no fingerprint, or an empty one: a form sent with none
+/// carries an empty one once it is refused for a value and drawn again. Such a form is refused
+/// with [`UNMARKED_FORM`] rather than [`STALE_FORM`], since nothing shows that the group changed
+/// after it was drawn.
+pub(crate) fn carries_no_fingerprint(drawn: Option<&str>) -> bool {
+    drawn.is_none_or(str::is_empty)
 }
 
 /// Whether a checkbox's value is a ticked box.
@@ -1091,9 +1100,10 @@ fn notice(query: Option<&str>) -> Option<String> {
 /// `POST /ui/settings/{group}` for a group that is not a connection: read the group from the form
 /// and put it in the record as it is stored now. The upgrades group's change also refuses a switch
 /// that deletes which it turns on, off in the stored record and on in the form, without its tick.
-/// A form drawn before another save of its group, or one that carries no fingerprint
-/// ([`drawn_stale`]), saves nothing: the page answers 409 with [`STALE_FORM`] above the group as
-/// it is now, so a save never puts back what another changed.
+/// A form drawn before another save of its group ([`drawn_stale`]) saves nothing: the page answers
+/// 409 with [`STALE_FORM`] above the group as it is now, so a save never puts back what another
+/// changed. A form that carries no fingerprint ([`carries_no_fingerprint`]) is refused the same
+/// way, under [`UNMARKED_FORM`].
 async fn save(ctx: &Ctx, values: Values, form: &Form) -> Response<Body> {
     let get = |name: &str| form.get(name).map(str::to_string);
     let app = &ctx.app;
@@ -1173,9 +1183,15 @@ async fn save(ctx: &Ctx, values: Values, form: &Form) -> Response<Body> {
             };
             show(ctx, StatusCode::BAD_REQUEST, None, Some(refused)).await
         }
-        Err(SettingsNotChanged::Refused(GroupRefusal::Stale)) => {
+        Err(SettingsNotChanged::Refused(
+            refusal @ (GroupRefusal::Stale | GroupRefusal::Unmarked),
+        )) => {
+            let (what, alert) = match refusal {
+                GroupRefusal::Unmarked => ("that carried no fingerprint", UNMARKED_FORM),
+                _ => ("drawn before another save of it", STALE_FORM),
+            };
             info!(
-                "User {} sent a {} form drawn before another save of it; nothing was saved",
+                "User {} sent a {} form {what}; nothing was saved",
                 ctx.user.id,
                 group.slug()
             );
@@ -1183,7 +1199,7 @@ async fn save(ctx: &Ctx, values: Values, form: &Form) -> Response<Body> {
                 group,
                 sent: None,
                 errors: &[],
-                alert: Some(STALE_FORM),
+                alert: Some(alert),
             };
             show(ctx, StatusCode::CONFLICT, None, Some(refused)).await
         }
@@ -1192,18 +1208,25 @@ async fn save(ctx: &Ctx, values: Values, form: &Form) -> Response<Body> {
 }
 
 /// Above a value group's form that was drawn before another save of the group (B-M7 of the final
-/// review), or that carried no fingerprint, drawn again as the group is now.
+/// review), drawn again as the group is now.
 pub(crate) const STALE_FORM: &str = "These settings were changed after this form was drawn, \
      from another tab or by another admin, so nothing was saved. They are shown as they are now: \
      look at them again and save once more.";
+
+/// Above a value group's form that carried no fingerprint (M5 of round 1), drawn again as the
+/// group is now.
+pub(crate) const UNMARKED_FORM: &str = "This form carried no mark of when it was drawn, as a \
+     form left open from an earlier version of this page does, so nothing was saved. The settings \
+     are shown as they are now: look at them again and save once more.";
 
 /// Why a value group's save saved nothing.
 pub(crate) enum GroupRefusal {
     /// Values the form refused, each beside its field (400).
     Fields(Vec<FieldError>),
-    /// The form was drawn before another save of its group, or carried no fingerprint
-    /// ([`drawn_stale`], 409).
+    /// The form was drawn before another save of its group ([`drawn_stale`], 409).
     Stale,
+    /// The form carried no fingerprint, or an empty one ([`carries_no_fingerprint`], 409).
+    Unmarked,
 }
 
 /// The answer when a save could not read or write the record, or build a client: nothing was
@@ -1226,8 +1249,8 @@ fn not_saved(ctx: &Ctx, group: Group, e: &AppError) -> Response<Body> {
 /// stored now, through `change`, which assigns it and may refuse (`AppState::change_settings`).
 /// Under the saves lock the group's fingerprint is worked out again from the record, and a form
 /// whose `drawn` fingerprint differs from it was drawn before another save of the group, so it
-/// saves nothing ([`GroupRefusal::Stale`]); so does a form with none. A form the function refused
-/// saves nothing either.
+/// saves nothing ([`GroupRefusal::Stale`]); so does a form with none ([`GroupRefusal::Unmarked`]).
+/// A form the function refused saves nothing either.
 async fn change_group<T: Send + 'static>(
     app: &crate::app_state::AppState,
     group: Group,
@@ -1238,6 +1261,9 @@ async fn change_group<T: Send + 'static>(
     match parsed {
         Ok(values) => {
             app.change_settings(move |s| {
+                if carries_no_fingerprint(drawn.as_deref()) {
+                    return Err(GroupRefusal::Unmarked);
+                }
                 if drawn_stale(group, drawn.as_deref(), s) {
                     return Err(GroupRefusal::Stale);
                 }
@@ -2492,9 +2518,9 @@ mod tests {
 
     /// R2 of the residual review: a value group's form that carries no fingerprint, as one built by
     /// hand or left open from a build before the fingerprint, is refused as a form drawn before
-    /// another save of its group is. Nothing is saved, the page answers 409 with the sentence that
-    /// says so, and the group is drawn as it is now with its fingerprint, so the page's own form
-    /// sent again goes through. A fingerprint sent empty is refused the same way.
+    /// another save of its group is. Nothing is saved, the page answers 409 with its own sentence
+    /// ([`UNMARKED_FORM`]), and the group is drawn as it is now with its fingerprint, so the page's
+    /// own form sent again goes through. A fingerprint sent empty is refused the same way.
     #[tokio::test]
     async fn a_form_with_no_fingerprint_saves_nothing() {
         let f = fixture().await;
@@ -2518,11 +2544,23 @@ mod tests {
             let before = f.store.raw_ui_setting_row(SETTINGS_KEY);
             let config = f.app.config.get();
 
-            let resp = f.post(&action, &sent).await;
+            let (resp, logs) =
+                crate::test_log::capture_async(tracing::Level::INFO, f.post(&action, &sent)).await;
 
             assert_eq!(resp.status(), StatusCode::CONFLICT, "{group}");
             let body = body_text(resp).await;
-            assert!(body.contains(STALE_FORM), "{group}: {body}");
+            // M5 of round 1: the page and the log say the form carried no fingerprint, not that
+            // the settings changed after it was drawn.
+            assert!(body.contains(UNMARKED_FORM), "{group}: {body}");
+            assert!(!body.contains(STALE_FORM), "{group}: {body}");
+            assert!(
+                logs.contains(&format!("sent a {group} form that carried no fingerprint")),
+                "{group}: {logs}"
+            );
+            assert!(
+                !logs.contains("drawn before another save"),
+                "{group}: {logs}"
+            );
             assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before, "{group}");
             assert!(Arc::ptr_eq(&f.app.config.get(), &config), "{group}");
             let stored = f.stored().await;

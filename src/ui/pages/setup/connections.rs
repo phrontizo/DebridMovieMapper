@@ -17,10 +17,10 @@ use crate::store::Store;
 use crate::ui::http::{redirect, Form};
 use crate::ui::pages::message;
 use crate::ui::pages::settings::{
-    connection_outcome, drawn_field, drawn_stale, group_fields, is_ticked, secrets_set,
-    stored_values, test_stored, tick_name, ticks_to_draw, unusable, Connection, Group,
+    carries_no_fingerprint, connection_outcome, drawn_field, drawn_stale, group_fields, is_ticked,
+    secrets_set, stored_values, test_stored, tick_name, ticks_to_draw, unusable, Connection, Group,
     GroupRefusal, Outcome, PendingChange, Place, Saver, SETUP_LIBRARY_BUSY, SETUP_SYNC_BUSY,
-    STALE_FORM, TICK_NEEDED,
+    STALE_FORM, TICK_NEEDED, UNMARKED_FORM,
 };
 use crate::ui::UiService;
 use dav_server::body::Body;
@@ -544,14 +544,14 @@ fn changes_to_mark(connection: Connection, form: &Form, stored: &Settings) -> Ch
 /// (`AppState::env_moved`), by name. With `problems`, the form as it was sent and why it was
 /// refused, and the sentence above the groups says what is true of the switches as that form drew
 /// them ([`settings_defaults`]). With `stale`, the screen is drawn as the record holds it now,
-/// under [`STALE_FORM`], since the form sent was drawn before another save of one of its groups or
-/// left out a group's fingerprint.
+/// under that sentence: [`STALE_FORM`] for a form drawn before another save of one of its groups,
+/// or [`UNMARKED_FORM`] for one that left out a group's fingerprint.
 pub(super) async fn settings_screen(
     ui: &UiService,
     s: &Setup,
     status: StatusCode,
     problems: Option<&Problems<'_>>,
-    stale: bool,
+    stale: Option<&str>,
 ) -> Response<Body> {
     let stored = match stored_record(&ui.app.store).await {
         Ok(stored) => stored,
@@ -582,8 +582,8 @@ pub(super) async fn settings_screen(
             @if problems.is_some() {
                 p.problem role="alert" { (SETTINGS_REFUSED) }
             }
-            @if stale {
-                p.problem role="alert" { (STALE_FORM) }
+            @if let Some(stale) = stale {
+                p.problem role="alert" { (stale) }
             }
             form method="post" action=(SETTINGS) {
                 @for group in SETTINGS_GROUPS {
@@ -615,9 +615,10 @@ pub(super) async fn settings_screen(
 /// assigns those groups only. A value outside its limits refuses the form, and a switch that
 /// deletes which the form turns on needs its tick (`settings::unticked`), except the two that
 /// going on stands for. Either refusal saves nothing, and so does a form one of whose groups was
-/// saved since it was drawn, or that left out a group's fingerprint ([`drawn_stale`], 409). Once
-/// saved, the screen is marked sent and accepted. The setup gate holds back the upgrade pass, the
-/// removals and every fetch until the confirmation, whatever the switches say.
+/// saved since it was drawn ([`drawn_stale`]), or that left out a group's fingerprint
+/// ([`carries_no_fingerprint`]), each with 409 and a sentence of its own. Once saved, the screen
+/// is marked sent and accepted. The setup gate holds back the upgrade pass, the removals and every
+/// fetch until the confirmation, whatever the switches say.
 pub(super) async fn post_settings(ui: &UiService, mut s: Setup, form: &Form) -> Response<Body> {
     if !s.reached(SetupStep::Confirm) {
         return redirect(SETUP);
@@ -648,7 +649,7 @@ pub(super) async fn post_settings(ui: &UiService, mut s: Setup, form: &Form) -> 
             &s,
             StatusCode::BAD_REQUEST,
             Some(&refusal(errors)),
-            false,
+            None,
         )
         .await;
     };
@@ -674,6 +675,12 @@ pub(super) async fn post_settings(ui: &UiService, mut s: Setup, form: &Form) -> 
     let saved = ui
         .app
         .change_settings(move |record| {
+            if drawn
+                .iter()
+                .any(|(_, sent)| carries_no_fingerprint(sent.as_deref()))
+            {
+                return Err(GroupRefusal::Unmarked);
+            }
             if drawn
                 .iter()
                 .any(|(group, sent)| drawn_stale(*group, sent.as_deref(), record))
@@ -710,7 +717,7 @@ pub(super) async fn post_settings(ui: &UiService, mut s: Setup, form: &Form) -> 
                 &s,
                 StatusCode::BAD_REQUEST,
                 Some(&refusal(errors)),
-                false,
+                None,
             )
             .await
         }
@@ -718,7 +725,14 @@ pub(super) async fn post_settings(ui: &UiService, mut s: Setup, form: &Form) -> 
             info!(
                 "Setup's settings screen was sent as drawn before another save; nothing was saved"
             );
-            settings_screen(ui, &s, StatusCode::CONFLICT, None, true).await
+            settings_screen(ui, &s, StatusCode::CONFLICT, None, Some(STALE_FORM)).await
+        }
+        Err(SettingsNotChanged::Refused(GroupRefusal::Unmarked)) => {
+            info!(
+                "Setup's settings screen was sent with a group's fingerprint missing; nothing was \
+                 saved"
+            );
+            settings_screen(ui, &s, StatusCode::CONFLICT, None, Some(UNMARKED_FORM)).await
         }
         Err(SettingsNotChanged::Failed(e)) => {
             warn!("Setup could not save the settings: {e}");
@@ -1765,9 +1779,9 @@ mod tests {
     }
 
     /// R2 of the residual review, on setup's settings screen: a form that leaves out one group's
-    /// fingerprint is refused as a form drawn before another save is, with 409, saves nothing and
-    /// draws the screen with each group's fingerprint as the record holds it now; the screen's own
-    /// form sent again goes through.
+    /// fingerprint is refused as a form drawn before another save is, with 409 and the sentence for
+    /// a form with no fingerprint, saves nothing and draws the screen with each group's
+    /// fingerprint as the record holds it now; the screen's own form sent again goes through.
     #[tokio::test]
     async fn a_settings_screen_with_no_fingerprint_saves_nothing() {
         use crate::ui::pages::settings::fingerprint;
@@ -1787,11 +1801,26 @@ mod tests {
         let bare = bare.finish();
         assert!(!bare.contains("library_drawn"), "{bare}");
 
-        let resp = f.ui.handle(post("/ui/setup/settings", &bare)).await;
+        let (resp, logs) = crate::test_log::capture_async(
+            tracing::Level::INFO,
+            f.ui.handle(post("/ui/setup/settings", &bare)),
+        )
+        .await;
 
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         let body = body_text(resp).await;
-        assert!(body.contains(STALE_FORM), "{body}");
+        // M5 of round 1: the screen and the log say a fingerprint was missing, not that the
+        // settings changed after the screen was drawn.
+        assert!(
+            body.contains(crate::ui::pages::settings::UNMARKED_FORM),
+            "{body}"
+        );
+        assert!(!body.contains(STALE_FORM), "{body}");
+        assert!(
+            logs.contains("sent with a group's fingerprint missing"),
+            "{logs}"
+        );
+        assert!(!logs.contains("drawn before another save"), "{logs}");
         for group in SETTINGS_GROUPS {
             let name = drawn_field(group).unwrap();
             let now = fingerprint(group, &record).unwrap();

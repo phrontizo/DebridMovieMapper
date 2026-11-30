@@ -16,7 +16,7 @@ Each value is kept in the form its environment variable takes: text for the reso
 Every struct is `#[serde(default)]`, so a group or a field missing from a stored record reads as its default, and a field this build does not know is ignored: a later setting is a new field with no schema version step.
 `Settings::default()` is what an empty environment seeds, so the defaults are the parsers' defaults, with one exception: `dedup_remove_duplicates` defaults to `true` (`DEDUP_REMOVE_DUPLICATES_DEFAULT`), where the variable defaulted to `false`.
 The `Debug` of `DebridSettings`, `TmdbSettings` and `JellyfinSettings` prints the token, the TMDB key, the Jellyfin key, the addon address and the proxy address as `<redacted>` when they are set (the addon address can hold the token, and the proxy address a password), so `Settings`' `Debug` shows no secret (`the_debug_of_settings_shows_no_secret`).
-The record itself is stored as text, tokens included, so a copy of the database carries them.
+The record itself is stored as text, so a copy of the database carries every value in it, the five above included: the token, the TMDB key, the Jellyfin key, the addon address and the proxy address.
 
 ## The seed
 

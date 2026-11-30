@@ -345,7 +345,7 @@ where
                 connections_screen(ui, &s, StatusCode::OK, None).await
             }
             SETTINGS if s.reached(SetupStep::Confirm) => {
-                settings_screen(ui, &s, StatusCode::OK, None, false).await
+                settings_screen(ui, &s, StatusCode::OK, None, None).await
             }
             SETUP => show(ui, &s, now).await,
             _ => redirect(SETUP),
@@ -463,7 +463,7 @@ async fn show(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
                 }
             }
             if !s.draft.settings_done {
-                return settings_screen(ui, s, StatusCode::OK, None, false).await;
+                return settings_screen(ui, s, StatusCode::OK, None, None).await;
             }
             confirm_page(ui, s, now, None).await
         }
