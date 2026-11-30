@@ -398,10 +398,12 @@ pub struct SyncOutcome {
 /// gate `held` holds (decision 9), it stops at its next user, and the users it did not come to
 /// count as skipped.
 ///
-/// The writes go to the server the settings record names, read once at the start. The caller
-/// passes its hold of `AppState::jellyfin_gate` for reading, `held`, which lasts the whole call,
-/// so that server and `jellyfin`'s are one until the run ends. A record that cannot be read, or one
-/// that names no server, writes nothing.
+/// The writes go to the server the settings record names, read once at the start. `held` is the
+/// caller's hold of a gate for reading, which lasts the whole call, so a caller with no hold does
+/// not compile. It must be `AppState::jellyfin_gate`'s, so that server and `jellyfin`'s are one
+/// until the run ends; the type does not tell that gate from the run gate, and the one caller,
+/// the Jellyfin job, passes the Jellyfin gate's. A record that cannot be read, or one that names no
+/// server, writes nothing.
 pub async fn sync_all(
     store: &Store,
     jellyfin: &JellyfinClient,
@@ -474,7 +476,8 @@ pub async fn sync_all(
 /// ([`crate::watchlist::maintain_lists`], which does nothing until first-start setup is finished).
 /// A user whose read failed keeps their previous state, so no list changes on the strength of a
 /// failed read. A failed list write is logged and the outcome of the sync is returned all the same.
-/// `held` is the caller's hold of `AppState::jellyfin_gate` for reading, as for [`sync_all`].
+/// `held` is the caller's hold of `AppState::jellyfin_gate` for reading, as for [`sync_all`]: the
+/// type takes a hold of either gate.
 pub async fn sync_and_maintain_lists(
     store: &Store,
     jellyfin: &JellyfinClient,

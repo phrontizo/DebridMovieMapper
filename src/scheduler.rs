@@ -446,11 +446,12 @@ async fn wait_until_on(
 }
 
 /// What [`jellyfin_schedule`] logs each time it finds no Jellyfin client: at start-up, where it is
-/// the one line that says Jellyfin is off, and after a change that clears it. It names the Settings
-/// page's fields, since the environment is no longer read for them.
-const JELLYFIN_OFF: &str = "Jellyfin off: no library notifications and no watch sync until the \
-     Settings page holds a Jellyfin address, Jellyfin API key and library folder in Jellyfin that \
-     can be used";
+/// the one line that says Jellyfin is off, and after a change that clears it. It names the fields
+/// and the two places that save them, setup's connections screen until setup is finished and the
+/// Settings page after, since the environment is no longer read for them.
+const JELLYFIN_OFF: &str = "Jellyfin off: no library notifications and no watch sync until a \
+     Jellyfin address, Jellyfin API key and library folder in Jellyfin that can be used are saved \
+     on setup's connections screen or the Settings page";
 
 /// The Jellyfin job: `job` runs while `jellyfin` holds a client, and waits for a configuration
 /// change while it holds none, with no timer. A client is used as soon as one is there: at
@@ -1746,31 +1747,40 @@ mod tests {
             .unwrap();
     }
 
-    /// Decision 4 of Task 11: with no Jellyfin client, one line says that the library
-    /// notifications and the watch sync are both off and where they are set, the Settings page,
+    /// Decision 4 of Task 11, and finding 4 of its review: a start with no Jellyfin connection,
+    /// from `AppState::build` to the Jellyfin job's first wait, logs one line about Jellyfin. It
+    /// says that the library notifications and the watch sync are both off and where a connection
+    /// is set, setup's connections screen before setup is finished and the Settings page after,
     /// and names no environment variable.
     #[tokio::test]
     async fn with_no_jellyfin_client_one_line_says_what_is_off_and_where_it_is_set() {
-        let app = make_test_app();
-        assert!(app.jellyfin_client.get().is_none());
         let (_tx, rx) = watch::channel(false);
-        let (_, logs) = crate::test_log::capture_async(
-            tracing::Level::INFO,
-            tokio::time::timeout(
-                Duration::from_millis(200),
-                jellyfin_schedule(
-                    app.config.clone(),
-                    app.jellyfin_client.clone(),
-                    rx,
-                    || {},
-                    || async {},
-                ),
-            ),
-        )
+        let (_, logs) = crate::test_log::capture_async(tracing::Level::INFO, async {
+            let app = AppState::build(
+                crate::store::Store::in_memory(),
+                &crate::settings::Settings::default(),
+                crate::config::EnvOnly::from_parts(None, None, None, None, None),
+            )
+            .expect("the service starts with an empty record");
+            assert!(app.jellyfin_client.get().is_none());
+            let schedule = jellyfin_schedule(
+                app.config.clone(),
+                app.jellyfin_client.clone(),
+                rx,
+                || {},
+                || async {},
+            );
+            let _ = tokio::time::timeout(Duration::from_millis(200), schedule).await;
+        })
         .await;
         let off: Vec<&str> = logs.lines().filter(|l| l.contains("Jellyfin")).collect();
         assert_eq!(off.len(), 1, "{logs}");
-        for words in ["no library notifications", "no watch sync", "Settings page"] {
+        for words in [
+            "no library notifications",
+            "no watch sync",
+            "setup's connections screen",
+            "Settings page",
+        ] {
             assert!(off[0].contains(words), "{words}: {}", off[0]);
         }
         assert!(!logs.contains("JELLYFIN_"), "{logs}");

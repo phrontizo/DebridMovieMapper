@@ -48,7 +48,8 @@ When `has_watch_state` cannot read the table, the sync fails and writes nothing.
 Linking an existing user takes their first reading with the link instead (`users::link_jellyfin_with_reading`, `users.md`), and adding a user with a link in the UI calls `sync_user` once straight away (`ui.md`).
 A title Jellyfin no longer reports keeps its stored state.
 
-`sync_all` takes the store, the client and the caller's hold of the Jellyfin gate for reading (the `account_move::RunHold` that `AppState::jellyfin_gate.run()` gives), so a caller that does not hold the gate does not compile, and it syncs every user with a `jellyfin_user_id`.
+`sync_all` takes the store, the client and the caller's hold of a gate for reading (an `account_move::RunHold`), so a caller with no hold does not compile, and it syncs every user with a `jellyfin_user_id`.
+The hold must be the Jellyfin gate's (`AppState::jellyfin_gate.run()`); the type does not tell that gate from the run gate, and the one caller, the Jellyfin job, passes the Jellyfin gate's.
 For each user it reads the items, stores the reading as `sync_user` does, then writes to the server what is still to be written from that same reading (`jellyfin_move::write_outstanding`, `jellyfin_move.md`), so the writing sends no read of its own.
 A user whose read fails counts as failed, none of their state changes, and they get no writing; nor does a user whose reading was discarded for a link moved meanwhile.
 While a move to another server waits for the gate, it stops at its next user, and the users it does not come to count as skipped (decision 9, `a_run_stops_at_its_next_user_while_a_switch_waits`).

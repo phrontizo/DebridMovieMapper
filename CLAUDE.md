@@ -33,7 +33,7 @@ Never run `cargo test -- --ignored` across all binaries. The ignored tests call 
 
 Only `DB_PATH`, `PORT`, `RUST_LOG`, `UI_ALLOWED_HOSTS` and the two reset variables stay in the environment. The rest live in a record (`settings.rs`) that the Settings page edits and the environment seeds only into a database without one; an unreadable record stops start-up. Setup asks for the provider token and TMDB key, and the jobs needing a missing one do nothing.
 
-Optional:
+By area:
 
 - Service: `SCAN_INTERVAL_SECS`, `DB_PATH`, `PORT`, `CDN_FIRST_READ_MB`, `EPISODE_FILE_NAMES`, `RUST_LOG`
 - Jellyfin: `JELLYFIN_URL`, `JELLYFIN_API_KEY`, `JELLYFIN_RCLONE_MOUNT_PATH`

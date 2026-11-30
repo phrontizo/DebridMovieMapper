@@ -74,9 +74,12 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// A run's hold of a [`RunGate`] for reading, from [`RunGate::run`] until it is dropped. A
-/// function that must be called under the gate takes one, so a caller that does not hold the gate
-/// does not compile.
+/// A run's hold of a [`RunGate`] for reading, from [`RunGate::run`] until it is dropped.
+/// `jellyfin_sync::sync_all` and `jellyfin_sync::sync_and_maintain_lists` take one, so a caller
+/// with no hold of a gate does not compile. The type does not tell one gate from the other: their
+/// one caller, the Jellyfin job, passes its hold of `AppState::jellyfin_gate`.
+#[must_use = "the gate is released as soon as the hold is dropped; bind it to a variable that lives to the run's end"]
+#[clippy::has_significant_drop]
 pub struct RunHold<'a> {
     gate: &'a RunGate,
     _read: tokio::sync::RwLockReadGuard<'a, ()>,

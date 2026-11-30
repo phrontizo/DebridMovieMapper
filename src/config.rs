@@ -832,7 +832,9 @@ impl UpgradeConfig {
 /// disabled; any other number is clamped to a 600 s minimum ([`UPGRADE_INTERVAL_SECS`]). It is the
 /// only switch that stops the upgrade engine, which replaces and deletes torrents the user added,
 /// so an off-word must not read as a typo and leave the engine running. Anything else warns, saying
-/// the engine is on, and falls back to daily.
+/// the engine is on and where to turn it off, and falls back to daily. Only the start that seeds
+/// the settings record reads a value that can warn, and it stores the daily default, so the warning
+/// points at setup's settings step and the Settings page, which change the record from then on.
 fn parse_upgrade_interval(v: Option<String>) -> u64 {
     const DAILY: u64 = UPGRADE_INTERVAL_SECS.default;
     let Some(s) = v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
@@ -847,7 +849,8 @@ fn parse_upgrade_interval(v: Option<String>) -> u64 {
         Err(_) => {
             warn!(
                 "Invalid UPGRADE_INTERVAL_SECS value '{s}', falling back to {DAILY}: the upgrade \
-                 engine is ON (set 0 or off to disable it)"
+                 engine is ON (set the upgrade interval to 0 or off on setup's settings step or the \
+                 Settings page to turn it off)"
             );
             DAILY
         }
@@ -2302,6 +2305,15 @@ mod tests {
             logs.contains("Invalid UPGRADE_INTERVAL_SECS value 'disable'")
                 && logs.contains("the upgrade engine is ON")
                 && logs.contains("off"),
+            "{logs:?}"
+        );
+        // Only the start that seeds the settings record logs it, and that start stores the
+        // default, so the warning sends the reader to where the setting is changed from then on
+        // (finding 4 of Task 11's review), not back to the variable.
+        assert!(
+            logs.contains("setup's settings step")
+                && logs.contains("Settings page")
+                && !logs.contains("set 0 or off"),
             "{logs:?}"
         );
     }
