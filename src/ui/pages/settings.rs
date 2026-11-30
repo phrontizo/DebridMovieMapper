@@ -29,11 +29,10 @@ use crate::provider::ProviderKind;
 use crate::settings::{
     advanced_from_form, audio_language_note, audio_language_takes, debrid_change, debrid_from_form,
     episode_names_text, jellyfin_change, jellyfin_from_form, library_from_form, listing_decides,
-    provider_kind, provider_label, quality_from_form, subtitle_language_note,
-    subtitle_language_takes, tmdb_from_form, unticked, upgrades_from_form, DebridChange,
-    DebridForm, DebridSettings, DeletingSwitch, FieldError, JellyfinChange, JellyfinForm,
-    JellyfinSettings, LibraryIn, Settings, UpgradeSettings, EPISODE_NAMES_CHOICES,
-    PROVIDER_CHOICES, RESOLUTION_CHOICES,
+    provider_label, quality_from_form, subtitle_language_note, subtitle_language_takes,
+    tmdb_from_form, unticked, upgrades_from_form, DebridChange, DebridForm, DebridSettings,
+    DeletingSwitch, FieldError, JellyfinChange, JellyfinForm, JellyfinSettings, LibraryIn,
+    Settings, UpgradeSettings, EPISODE_NAMES_CHOICES, PROVIDER_CHOICES, RESOLUTION_CHOICES,
 };
 use crate::ui::html::{layout, Nav};
 use crate::ui::http::{page, read_form, redirect, Form, MAX_FORM_BYTES};
@@ -104,9 +103,9 @@ const REFUSED: &str =
     "Nothing in this group was saved. The message beside each marked field says why.";
 
 /// Beside the provider token.
-const TOKEN_HINT: &str = "Leave it empty to keep the token that is set. A token for another \
-     account, or for the other provider, moves the library there, and you are asked to confirm \
-     that first.";
+const TOKEN_HINT: &str = "Leave it empty to keep the token that is set. While the library holds \
+     a copy, a token for another account, or for the other provider, moves the library there, and \
+     you are asked to confirm that first.";
 /// Beside the release search address.
 const ADDON_HINT: &str = "A Stremio addon's address, such as \
      https://addon.example/manifest.json. With none, the default release search is used with the \
@@ -115,7 +114,8 @@ const ADDON_HINT: &str = "A Stremio addon's address, such as \
 /// Beside the release search's proxy.
 const PROXY_HINT: &str = "An http or https proxy that release searches go through, such as \
      http://user:password@host:3128. It is never shown. Leave it empty to keep the one that is \
-     set.";
+     set. A new proxy needs a release search address that is not https typed again, since the \
+     proxy would see it in full.";
 /// Beside the TMDB key.
 const TMDB_HINT: &str = "Leave it empty to keep the key that is set.";
 /// Beside Jellyfin's address.
@@ -123,8 +123,8 @@ const JELLYFIN_URL_HINT: &str = "Jellyfin's address, such as http://jellyfin:809
      and key for another Jellyfin server move the service there, and you are asked to confirm \
      that first.";
 /// Beside the Jellyfin key.
-const JELLYFIN_KEY_HINT: &str =
-    "An API key from Jellyfin's dashboard. Leave it empty to keep the key that is set.";
+const JELLYFIN_KEY_HINT: &str = "An API key from Jellyfin's dashboard. Leave it empty to keep \
+     the key that is set, unless the address changes: a new address needs the key typed again.";
 /// Beside the folder Jellyfin finds the library in.
 const JELLYFIN_MOUNT_HINT: &str =
     "The folder Jellyfin finds the library's files in, such as /media.";
@@ -149,7 +149,8 @@ pub(crate) const CHANGED: &str = "These settings, or the library, changed while 
      were being tested, so nothing was saved. Look at them again and save once more.";
 /// The notice after a confirmation that cannot be used.
 pub(crate) const CONFIRMATION_GONE: &str = "That confirmation can no longer be used: it was used \
-     already, it is more than ten minutes old, or it is another admin's. Nothing was changed.";
+     already, it is more than ten minutes old, it is another admin's, or the service does not \
+     know it, as after a restart. Nothing was changed.";
 
 /// Rules 30 to 35, in the order a move does them, for the provider whose name is `label`.
 pub(crate) fn account_move_points(label: &str) -> [String; 6] {
@@ -179,25 +180,55 @@ pub(crate) fn account_move_points(label: &str) -> [String; 6] {
     ]
 }
 
-/// What a move to another debrid account is, before rules 30 to 35 say what it does.
-pub(crate) fn account_move_lead(label: &str) -> String {
-    format!(
-        "This token belongs to another account than the one the library is in now, so saving it \
-         moves the library to the {label} account it belongs to. Nothing has been saved yet."
-    )
+/// How the service came to call a change a move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Basis {
+    /// The record names another account or server, or the other provider.
+    Known,
+    /// The record names none, and the service infers it: the new account lists half of the
+    /// library's copies or fewer, or the server the service uses now could not be told from the
+    /// new one.
+    Inferred,
 }
 
-/// What a move to another Jellyfin server is, before rules 37 to 43 say what it does.
-pub(crate) const SERVER_MOVE_LEAD: &str = "This address and key lead to another Jellyfin server \
-     than the one the service uses now, so saving them moves the service to that server. Nothing \
-     has been saved yet.";
+/// What a move to another debrid account is, before rules 30 to 35 say what it does: what the
+/// service knows, or, where it infers the move, what it found.
+pub(crate) fn account_move_lead(label: &str, basis: Basis) -> String {
+    match basis {
+        Basis::Known => format!(
+            "This token belongs to another account than the one the library is in now, so saving \
+             it moves the library to the {label} account it belongs to. Nothing has been saved yet."
+        ),
+        Basis::Inferred => format!(
+            "The service has no record of which account the library is in, and the {label} \
+             account this token belongs to holds half of the library's copies or fewer, so saving \
+             it moves the library to that account. Nothing has been saved yet."
+        ),
+    }
+}
+
+/// What a move to another Jellyfin server is, before rules 37 to 43 say what it does: what the
+/// service knows, or, where it infers the move, what it found.
+pub(crate) fn server_move_lead(basis: Basis) -> &'static str {
+    match basis {
+        Basis::Known => {
+            "This address and key lead to another Jellyfin server than the one the service uses \
+             now, so saving them moves the service to that server. Nothing has been saved yet."
+        }
+        Basis::Inferred => {
+            "The service has no record of which Jellyfin server it uses now, so it cannot tell \
+             whether this address and key lead to the same one, and saving them moves the service \
+             to the server they lead to. Nothing has been saved yet."
+        }
+    }
+}
 
 /// Rules 37 and 39 to 43, in the order a move does them. Rule 38 refuses the move before this
 /// page is drawn.
 pub(crate) const SERVER_MOVE_POINTS: [&str; 6] = [
-    "Each user is linked again. A user whose Jellyfin user name is on the new server is linked to \
-     that account at once, and a user with no match is left unlinked, for you to link on the \
-     users page. The page then lists who was linked and who was not.",
+    "Each user is linked again. A user whose Jellyfin user name is on the new server is linked at \
+     once to the new server's account of that name, and a user with no match is left unlinked, \
+     for you to link on the users page. The page then lists who was linked and who was not.",
     "For each user linked to the new server, what they have watched is written to it: a played \
      mark with its date, and the position to resume from, for every item the new server holds.",
     "A title the new server does not hold yet has nowhere to take this, because Jellyfin keeps it \
@@ -491,7 +522,7 @@ const ADVANCED: [Field; 8] = [
         kind: Kind::Number,
         hint: &[
             "How long a copy being fetched may go without progress. When the time passes, the \
-             copy is deleted and another release is fetched in its place, unless the title is \
+             copy is deleted, and another release is fetched in its place unless the title is \
              leaving the library or first-start setup is not finished.",
         ],
     },
@@ -501,7 +532,7 @@ const ADVANCED: [Field; 8] = [
         kind: Kind::Number,
         hint: &[
             "How long a copy just added may stay unresolved. When the time passes, the copy is \
-             deleted and another release is fetched in its place, unless the title is leaving the \
+             deleted, and another release is fetched in its place unless the title is leaving the \
              library or first-start setup is not finished.",
         ],
     },
@@ -593,9 +624,18 @@ impl Group {
         }
     }
 
-    /// Whether the group is a connection, which a save tests before it saves it (rule 12).
-    pub(crate) fn is_connection(self) -> bool {
-        matches!(self, Group::Debrid | Group::Tmdb | Group::Jellyfin)
+    /// What a save of the group is: a connection's, tested before it is saved (rule 12), or a save
+    /// of values.
+    fn saves(self) -> Saves {
+        match self {
+            Group::Debrid => Saves::Connection(Connection::Debrid),
+            Group::Tmdb => Saves::Connection(Connection::Tmdb),
+            Group::Jellyfin => Saves::Connection(Connection::Jellyfin),
+            Group::Quality => Saves::Values(Values::Quality),
+            Group::Library => Saves::Values(Values::Library),
+            Group::Upgrades => Saves::Values(Values::Upgrades),
+            Group::Advanced => Saves::Values(Values::Advanced),
+        }
     }
 
     fn fields(self) -> &'static [Field] {
@@ -636,6 +676,51 @@ impl Group {
                  intervals from the next wait, and the first read's size from the next file \
                  opened."
             }
+        }
+    }
+}
+
+/// What a save of a group is ([`Group::saves`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Saves {
+    Connection(Connection),
+    Values(Values),
+}
+
+/// A connection's group, whose save tests the connection first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Connection {
+    Debrid,
+    Tmdb,
+    Jellyfin,
+}
+
+impl Connection {
+    fn group(self) -> Group {
+        match self {
+            Connection::Debrid => Group::Debrid,
+            Connection::Tmdb => Group::Tmdb,
+            Connection::Jellyfin => Group::Jellyfin,
+        }
+    }
+}
+
+/// One of the four groups that are not connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Values {
+    Quality,
+    Library,
+    Upgrades,
+    Advanced,
+}
+
+impl Values {
+    fn group(self) -> Group {
+        match self {
+            Values::Quality => Group::Quality,
+            Values::Library => Group::Library,
+            Values::Upgrades => Group::Upgrades,
+            Values::Advanced => Group::Advanced,
         }
     }
 }
@@ -931,19 +1016,24 @@ fn tick_markup(switch: DeletingSwitch, value: Option<String>, error: Option<&str
     }
 }
 
-/// A move the admin has still to confirm: the values the move would save, and the id of the
-/// account or the server they reach, which the move records. Held in memory only
-/// ([`PendingMoves`]): never stored, never logged, and its `Debug` shows no secret and no id.
+/// A move the admin has still to confirm: the values the move would save, the id of the account
+/// or the server they reach, which the move records, and how the service came to call it a move.
+/// Held in memory only ([`PendingMoves`]): never stored, never logged, and its `Debug` shows no
+/// secret and no id.
 pub(crate) enum PendingChange {
-    /// A move to another debrid account: the provider group's new values, and the account's id.
+    /// A move to another debrid account of the provider `kind`: the provider group's new values,
+    /// and the account's id.
     Account {
+        kind: ProviderKind,
         debrid: DebridSettings,
         account: String,
+        basis: Basis,
     },
     /// A move to another Jellyfin server: the Jellyfin group's new values, and the server's id.
     Server {
         jellyfin: JellyfinSettings,
         server: String,
+        basis: Basis,
     },
 }
 
@@ -960,15 +1050,27 @@ impl std::fmt::Debug for PendingChange {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             // The record's own `Debug` of each group redacts its secrets.
-            PendingChange::Account { debrid, account } => f
+            PendingChange::Account {
+                kind,
+                debrid,
+                account,
+                basis,
+            } => f
                 .debug_struct("Account")
+                .field("kind", kind)
                 .field("debrid", debrid)
                 .field("account", &hidden(account))
+                .field("basis", basis)
                 .finish(),
-            PendingChange::Server { jellyfin, server } => f
+            PendingChange::Server {
+                jellyfin,
+                server,
+                basis,
+            } => f
                 .debug_struct("Server")
                 .field("jellyfin", jellyfin)
                 .field("server", &hidden(server))
+                .field("basis", basis)
                 .finish(),
         }
     }
@@ -1023,14 +1125,22 @@ impl PendingMoves {
 
     /// The change `id` names, taken out, when it is the admin `user_id`'s and was held less than
     /// the lifetime before `now`. `None` for an id that is unknown, used, expired or another
-    /// admin's; another admin's stays held for its own.
+    /// admin's; another admin's stays held for its own. Every change older than the lifetime goes
+    /// first, whoever sends the id.
     fn take(&self, id: &str, user_id: &str, now: tokio::time::Instant) -> Option<PendingChange> {
         let mut held = self.lock();
+        held.retain(|_, h| now.saturating_duration_since(h.at) < CONFIRMATION_LIFETIME);
         if held.get(id)?.user_id != user_id {
             return None;
         }
         let held = held.remove(id)?;
         (now.saturating_duration_since(held.at) < CONFIRMATION_LIFETIME).then_some(held.change)
+    }
+
+    /// How many changes are held.
+    #[cfg(test)]
+    fn held(&self) -> usize {
+        self.lock().len()
     }
 }
 
@@ -1065,10 +1175,15 @@ where
             else {
                 return not_found(Some(&ctx.user));
             };
-            match read_form(req.into_body(), MAX_FORM_BYTES).await {
-                Ok(form) if group.is_connection() => save_connection(&ctx, group, &form).await,
-                Ok(form) => save(&ctx, group, &form).await,
-                Err(e) => form_error(e, Some(&ctx.user)),
+            match (
+                read_form(req.into_body(), MAX_FORM_BYTES).await,
+                group.saves(),
+            ) {
+                (Ok(form), Saves::Connection(connection)) => {
+                    save_connection(&ctx, connection, &form).await
+                }
+                (Ok(form), Saves::Values(values)) => save(&ctx, values, &form).await,
+                (Err(e), _) => form_error(e, Some(&ctx.user)),
             }
         }
         _ => not_found(Some(&ctx.user)),
@@ -1102,25 +1217,26 @@ fn notice(query: Option<&str>) -> Option<String> {
 /// `POST /ui/settings/{group}` for a group that is not a connection: read the group from the form
 /// and put it in the record as it is stored now. The upgrades group's change also refuses a switch
 /// that deletes which it turns on, off in the stored record and on in the form, without its tick.
-async fn save(ctx: &Ctx, group: Group, form: &Form) -> Response<Body> {
+async fn save(ctx: &Ctx, values: Values, form: &Form) -> Response<Body> {
     let get = |name: &str| form.get(name).map(str::to_string);
     let app = &ctx.app;
-    let result = match group {
-        Group::Quality => {
+    let group = values.group();
+    let result = match values {
+        Values::Quality => {
             change_group(app, quality_from_form(&get), |s, quality| {
                 s.quality = quality;
                 Ok(())
             })
             .await
         }
-        Group::Library => {
+        Values::Library => {
             change_group(app, library_from_form(&get), |s, library| {
                 s.library = library;
                 Ok(())
             })
             .await
         }
-        Group::Upgrades => {
+        Values::Upgrades => {
             change_group(app, upgrades_from_form(&get), |s, upgrades| {
                 let ticked = |switch| is_ticked(form.get(tick_name(switch)));
                 let refused: Vec<FieldError> = unticked(&s.upgrades, &upgrades, &ticked)
@@ -1138,15 +1254,12 @@ async fn save(ctx: &Ctx, group: Group, form: &Form) -> Response<Body> {
             })
             .await
         }
-        Group::Advanced => {
+        Values::Advanced => {
             change_group(app, advanced_from_form(&get), |s, advanced| {
                 s.advanced = advanced;
                 Ok(())
             })
             .await
-        }
-        Group::Debrid | Group::Tmdb | Group::Jellyfin => {
-            return save_connection(ctx, group, form).await
         }
     };
     match result {
@@ -1236,55 +1349,84 @@ impl Outcome {
         }
     }
 
-    /// A connection test of `group` (with the provider `kind`, for the provider's) that failed
-    /// (decision 8 of the page): a value refused is said beside its field, or above Jellyfin's
-    /// form, whose address and key are refused together (400); a service that could not be
-    /// reached is said above the form (503). Neither sentence quotes an error, a token, a key or
-    /// an address, and each names its connection.
-    fn test_failed(group: Group, kind: Option<ProviderKind>, failure: ConnectionFailure) -> Self {
-        info!("A {} connection test failed: {failure}", group.slug());
-        let provider = kind.map_or("The provider", provider_label);
-        match (failure, group) {
-            (ConnectionFailure::Refused, Group::Debrid) => Outcome::refused(vec![FieldError {
-                field: "token",
-                message: format!(
-                    "That token cannot be used with {provider}, so nothing was saved. Check that \
-                     it was copied in full."
-                ),
-            }]),
-            (ConnectionFailure::Refused, Group::Tmdb) => Outcome::refused(vec![FieldError {
+    /// A failed test of the connection `tested` (decision 8 of the page): a value refused is said
+    /// beside its field, or above Jellyfin's form, whose address and key are refused together
+    /// (400); a service that could not be reached is said above the form (503). Neither sentence
+    /// quotes an error, a token, a key or an address, and each names its connection.
+    fn test_failed(tested: Tested, failure: ConnectionFailure) -> Self {
+        info!(
+            "A {} connection test failed: {failure}",
+            tested.connection().group().slug()
+        );
+        let alert = |status, sentence: String| Outcome::Refused {
+            status,
+            errors: Vec::new(),
+            alert: Some(sentence),
+        };
+        let unreachable = StatusCode::SERVICE_UNAVAILABLE;
+        match (failure, tested) {
+            (ConnectionFailure::Refused, Tested::Provider(kind)) => {
+                Outcome::refused(vec![FieldError {
+                    field: "token",
+                    message: format!(
+                        "That token cannot be used with {}, so nothing was saved. Check that it \
+                         was copied in full.",
+                        provider_label(kind)
+                    ),
+                }])
+            }
+            (ConnectionFailure::Refused, Tested::Tmdb) => Outcome::refused(vec![FieldError {
                 field: "tmdb_api_key",
                 message: "That key cannot be used with TMDB, so nothing was saved. Check that it \
                           was copied in full."
                     .to_string(),
             }]),
-            (ConnectionFailure::Refused, _) => Outcome::Refused {
-                status: StatusCode::BAD_REQUEST,
-                errors: Vec::new(),
-                alert: Some(
-                    "That address and key cannot be used with Jellyfin, so nothing was saved. \
-                     Check that the address starts with http:// or https:// and that the key was \
-                     copied in full."
-                        .to_string(),
+            (ConnectionFailure::Refused, Tested::Jellyfin) => alert(
+                StatusCode::BAD_REQUEST,
+                "That address and key cannot be used with Jellyfin, so nothing was saved. Check \
+                 that the address starts with http:// or https:// and that the key was copied in \
+                 full."
+                    .to_string(),
+            ),
+            (ConnectionFailure::Unreachable, Tested::Provider(kind)) => alert(
+                unreachable,
+                format!(
+                    "{} could not be reached, so the token could not be tested and nothing was \
+                     saved. Try again later.",
+                    provider_label(kind)
                 ),
-            },
-            (ConnectionFailure::Unreachable, group) => Outcome::Refused {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                errors: Vec::new(),
-                alert: Some(match group {
-                    Group::Debrid => format!(
-                        "{provider} could not be reached, so the token could not be tested and \
-                         nothing was saved. Try again later."
-                    ),
-                    Group::Tmdb => "TMDB could not be reached, so the key could not be tested \
-                                    and nothing was saved. Try again later."
-                        .to_string(),
-                    _ => "Jellyfin could not be reached at that address, so the connection could \
-                          not be tested and nothing was saved. Check the address, or try again \
-                          later."
-                        .to_string(),
-                }),
-            },
+            ),
+            (ConnectionFailure::Unreachable, Tested::Tmdb) => alert(
+                unreachable,
+                "TMDB could not be reached, so the key could not be tested and nothing was \
+                 saved. Try again later."
+                    .to_string(),
+            ),
+            (ConnectionFailure::Unreachable, Tested::Jellyfin) => alert(
+                unreachable,
+                "Jellyfin could not be reached at that address, so the connection could not be \
+                 tested and nothing was saved. Check the address, or try again later."
+                    .to_string(),
+            ),
+        }
+    }
+}
+
+/// The connection a test that failed was of: the provider's with the provider it was for, TMDB's
+/// or Jellyfin's.
+#[derive(Debug, Clone, Copy)]
+enum Tested {
+    Provider(ProviderKind),
+    Tmdb,
+    Jellyfin,
+}
+
+impl Tested {
+    fn connection(self) -> Connection {
+        match self {
+            Tested::Provider(_) => Connection::Debrid,
+            Tested::Tmdb => Connection::Tmdb,
+            Tested::Jellyfin => Connection::Jellyfin,
         }
     }
 }
@@ -1322,7 +1464,8 @@ fn settled(result: Result<(), SettingsNotChanged<Refusal>>, cleared: bool) -> Ou
 /// refuse what the form shows to be wrong against it; test the connection, with no lock held;
 /// then, under the saves lock, apply the form to the record as it is stored then, decide whether
 /// it is the same account or server or a move, and save, recording the identity in the same save.
-async fn save_connection(ctx: &Ctx, group: Group, form: &Form) -> Response<Body> {
+async fn save_connection(ctx: &Ctx, connection: Connection, form: &Form) -> Response<Body> {
+    let group = connection.group();
     let stored = match crate::settings::load(&ctx.app.store).await {
         Ok(Some(stored)) => stored,
         Ok(None) => {
@@ -1331,11 +1474,10 @@ async fn save_connection(ctx: &Ctx, group: Group, form: &Form) -> Response<Body>
         }
         Err(e) => return not_saved(ctx, group, &e),
     };
-    let outcome = match group {
-        Group::Debrid => debrid_save(ctx, form, &stored).await,
-        Group::Tmdb => tmdb_save(ctx, form, &stored).await,
-        Group::Jellyfin => jellyfin_save(ctx, form, &stored).await,
-        _ => return not_found(Some(&ctx.user)),
+    let outcome = match connection {
+        Connection::Debrid => debrid_save(ctx, form, &stored).await,
+        Connection::Tmdb => tmdb_save(ctx, form, &stored).await,
+        Connection::Jellyfin => jellyfin_save(ctx, form, &stored).await,
     };
     match outcome {
         Outcome::Saved { cleared } => {
@@ -1363,12 +1505,14 @@ async fn save_connection(ctx: &Ctx, group: Group, form: &Form) -> Response<Body>
 }
 
 /// What the test of a new provider token found: the provider and the token it tested, the id of
-/// the account the token belongs to, and what the library holds against that account.
+/// the account the token belongs to, what the library holds against that account, and whether
+/// that came from the account's listing (`listed`) or only from `Store::has_owned`.
 struct TestedToken {
     kind: ProviderKind,
     token: String,
     account: String,
     library: LibraryIn,
+    listed: bool,
 }
 
 /// The provider form's save, up to the decision under the lock ([`decide_debrid`]). Only a change
@@ -1427,11 +1571,12 @@ async fn test_token(
     token: &str,
 ) -> Result<TestedToken, Outcome> {
     let connections = &ctx.app.connections;
-    let library = if listing_decides(&stored.identity, &stored.debrid, kind) {
+    let listed = listing_decides(&stored.identity, &stored.debrid, kind);
+    let library = if listed {
         match connections.library_in(&ctx.app.store, kind, token).await {
             Ok(library) => library,
             Err(AppError::Connection(failure)) => {
-                return Err(Outcome::test_failed(Group::Debrid, Some(kind), failure))
+                return Err(Outcome::test_failed(Tested::Provider(kind), failure))
             }
             Err(e) => return Err(Outcome::Failed(e)),
         }
@@ -1447,20 +1592,22 @@ async fn test_token(
     let account = connections
         .test_debrid(kind, token)
         .await
-        .map_err(|failure| Outcome::test_failed(Group::Debrid, Some(kind), failure))?;
+        .map_err(|failure| Outcome::test_failed(Tested::Provider(kind), failure))?;
     Ok(TestedToken {
         kind,
         token: token.to_string(),
         account,
         library,
+        listed,
     })
 }
 
 /// Under the saves lock: apply the provider form to the record as it is stored now (`s`). A
 /// provider and token other than the record's must be the ones `tested` tested, or the record
-/// changed meanwhile and nothing is saved. They are then the account the record holds, saved with
-/// the account's id as the identity, or a move, which saves nothing and is handed back for the
-/// admin to confirm (rule 14).
+/// changed meanwhile and nothing is saved; so must a record that the listing decides for, where the
+/// test did not list the account. They are then the account the record holds, saved with the
+/// account's id as the identity, or a move, which saves nothing and is handed back for the admin to
+/// confirm (rule 14), inferred where the listing decided it.
 fn decide_debrid(
     s: &mut Settings,
     form: &DebridForm,
@@ -1472,12 +1619,22 @@ fn decide_debrid(
         let Some(t) = tested.filter(|t| pair == Some((t.kind, t.token.clone()))) else {
             return Err(Refusal::Changed);
         };
+        let listing_decides = listing_decides(&s.identity, &s.debrid, t.kind);
+        if listing_decides && !t.listed {
+            return Err(Refusal::Changed);
+        }
         match debrid_change(&s.identity, &s.debrid, t.kind, &t.account, t.library) {
             DebridChange::Same => s.identity.debrid_account = Some(t.account.clone()),
             DebridChange::Move => {
                 return Err(Refusal::Move(Box::new(PendingChange::Account {
+                    kind: t.kind,
                     debrid: new,
                     account: t.account.clone(),
+                    basis: if listing_decides {
+                        Basis::Inferred
+                    } else {
+                        Basis::Known
+                    },
                 })))
             }
         }
@@ -1496,7 +1653,7 @@ async fn tmdb_save(ctx: &Ctx, form: &Form, stored: &Settings) -> Outcome {
         return Outcome::Unchanged;
     }
     if let Err(failure) = ctx.app.connections.test_tmdb(&key).await {
-        return Outcome::test_failed(Group::Tmdb, None, failure);
+        return Outcome::test_failed(Tested::Tmdb, failure);
     }
     settled(
         ctx.app
@@ -1541,7 +1698,7 @@ async fn jellyfin_save(ctx: &Ctx, form: &Form, stored: &Settings) -> Outcome {
                     id,
                 })
             }
-            Err(failure) => return Outcome::test_failed(Group::Jellyfin, None, failure),
+            Err(failure) => return Outcome::test_failed(Tested::Jellyfin, failure),
         }
     }
     let mut present = None;
@@ -1557,8 +1714,9 @@ async fn jellyfin_save(ctx: &Ctx, form: &Form, stored: &Settings) -> Outcome {
             present = Some(id);
         }
     }
-    let Some(no_password) = an_admin_has_no_password(ctx).await else {
-        return Outcome::Failed(AppError::Task("the users could not be read".to_string()));
+    let no_password = match an_admin_has_no_password(&ctx.app.store).await {
+        Ok(no_password) => no_password,
+        Err(e) => return Outcome::Failed(e),
     };
     let cleared = parsed == JellyfinForm::Clear;
     settled(
@@ -1578,18 +1736,14 @@ async fn jellyfin_save(ctx: &Ctx, form: &Form, stored: &Settings) -> Outcome {
     )
 }
 
-/// Whether an admin has no local password (rule 17), read from the store. `None` when the users
-/// cannot be read, which shows as a list that lacks the admin making the request.
-async fn an_admin_has_no_password(ctx: &Ctx) -> Option<bool> {
-    let users = ctx.app.store.all_users().await;
-    if !users.iter().any(|u| u.id == ctx.user.id) {
-        return None;
-    }
-    Some(
-        users
-            .iter()
-            .any(|u| u.role == Role::Admin && u.password_hash.is_none()),
-    )
+/// Whether an admin has no local password (rule 17), read from the store
+/// (`Store::try_all_users`); a read that fails is the store's error.
+async fn an_admin_has_no_password(store: &crate::store::Store) -> Result<bool, AppError> {
+    Ok(store
+        .try_all_users()
+        .await?
+        .iter()
+        .any(|u| u.role == Role::Admin && u.password_hash.is_none()))
 }
 
 /// Under the saves lock: apply the Jellyfin form to the record as it is stored now (`s`), which
@@ -1623,13 +1777,22 @@ fn decide_jellyfin(
     if identity.jellyfin_server.is_none() && s.jellyfin == read.jellyfin {
         identity.jellyfin_server = present.map(str::to_string);
     }
-    match jellyfin_change(&identity, &s.jellyfin, server, an_admin_has_no_password) {
-        Err(sentence) => Err(Refusal::Rule(sentence)),
-        Ok(JellyfinChange::Move) => Err(Refusal::Move(Box::new(PendingChange::Server {
-            jellyfin: new,
-            server: server.unwrap_or_default().to_string(),
-        }))),
-        Ok(JellyfinChange::Same) => {
+    let change = jellyfin_change(&identity, &s.jellyfin, server, an_admin_has_no_password);
+    match (change, server) {
+        (Err(sentence), _) => Err(Refusal::Rule(sentence)),
+        (Ok(JellyfinChange::Move), Some(server)) => {
+            Err(Refusal::Move(Box::new(PendingChange::Server {
+                jellyfin: new,
+                server: server.to_string(),
+                basis: if identity.jellyfin_server.is_none() {
+                    Basis::Inferred
+                } else {
+                    Basis::Known
+                },
+            })))
+        }
+        // A clear has no server to move to, and `jellyfin_change` lets one through as `Same`.
+        (Ok(_), _) => {
             s.identity.jellyfin_server = server.map(str::to_string).or(identity.jellyfin_server);
             s.jellyfin = new;
             Ok(())
@@ -1642,23 +1805,19 @@ fn decide_jellyfin(
 /// held under, and a way back. Nothing has been saved.
 fn confirmation(ctx: &Ctx, change: PendingChange) -> Response<Body> {
     let (heading, lead, points, go, stay) = match &change {
-        PendingChange::Account { debrid, .. } => {
-            let label = debrid
-                .provider
-                .as_deref()
-                .and_then(provider_kind)
-                .map_or("new", provider_label);
+        PendingChange::Account { kind, basis, .. } => {
+            let label = provider_label(*kind);
             (
                 "Move the library to another account?",
-                account_move_lead(label),
+                account_move_lead(label, *basis),
                 account_move_points(label).to_vec(),
                 "Move the library",
                 "Keep the present account",
             )
         }
-        PendingChange::Server { .. } => (
+        PendingChange::Server { basis, .. } => (
             "Move to another Jellyfin server?",
-            SERVER_MOVE_LEAD.to_string(),
+            server_move_lead(*basis).to_string(),
             SERVER_MOVE_POINTS.map(str::to_string).to_vec(),
             "Move to this server",
             "Keep the present server",
@@ -2549,8 +2708,8 @@ mod tests {
         for field in ["stall_timeout_secs", "acquire_dead_timeout_secs"] {
             assert!(
                 block(&body, field).contains(
-                    "is deleted and another release is fetched in its place, unless the title is \
-                     leaving the library or first-start setup is not finished"
+                    "the copy is deleted, and another release is fetched in its place unless the \
+                     title is leaving the library or first-start setup is not finished"
                 ),
                 "{field}"
             );
@@ -2639,7 +2798,7 @@ mod tests {
             let sent = sent_by(&body, &action);
             let resp = f.post(&action, &sent).await;
             assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{action}: {sent}");
-            if group.is_connection() {
+            if matches!(group.saves(), Saves::Connection(_)) {
                 assert_eq!(
                     location(&resp),
                     format!("{SETTINGS}?unchanged={}", group.slug()),
@@ -3548,7 +3707,10 @@ mod tests {
             body.contains("<h1>Move the library to another account?</h1>"),
             "{body}"
         );
-        assert!(body.contains(&account_move_lead("TorBox")), "{body}");
+        assert!(
+            body.contains(&account_move_lead("TorBox", Basis::Known)),
+            "{body}"
+        );
         for point in account_move_points("TorBox") {
             assert!(
                 body.contains(&format!("<li>{point}</li>")),
@@ -3666,7 +3828,10 @@ mod tests {
                 .await;
             assert_eq!(resp.status(), StatusCode::OK, "{token}");
             let body = body_text(resp).await;
-            assert!(body.contains(&account_move_lead("Real-Debrid")), "{body}");
+            assert!(
+                body.contains(&account_move_lead("Real-Debrid", Basis::Known)),
+                "{body}"
+            );
         }
         let resp = f.post("/ui/settings/debrid", "provider=realdebrid").await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -3739,12 +3904,14 @@ mod tests {
         let moves = PendingMoves::new();
         let now = tokio::time::Instant::now();
         let change = || PendingChange::Account {
+            kind: crate::provider::ProviderKind::TorBox,
             debrid: crate::settings::DebridSettings {
                 provider: Some("torbox".into()),
                 token: Some("tok-held".into()),
                 ..Default::default()
             },
             account: "acct-held".into(),
+            basis: Basis::Known,
         };
         let id = moves.hold("alex", change(), now);
         assert!(moves.take(&id, "kim", now).is_none(), "another admin's");
@@ -3774,6 +3941,7 @@ mod tests {
                 rclone_mount_path: Some("/media".into()),
             },
             server: "srv-held".into(),
+            basis: Basis::Inferred,
         };
         let shown = format!("{server:?}");
         assert!(
@@ -3884,7 +4052,7 @@ mod tests {
             body.contains("<h1>Move to another Jellyfin server?</h1>"),
             "{body}"
         );
-        assert!(body.contains(SERVER_MOVE_LEAD), "{body}");
+        assert!(body.contains(server_move_lead(Basis::Known)), "{body}");
         for point in SERVER_MOVE_POINTS {
             assert!(
                 body.contains(&format!("<li>{point}</li>")),
@@ -3907,7 +4075,10 @@ mod tests {
         assert!(Arc::ptr_eq(&f.app.jellyfin_client.get().unwrap(), &client));
 
         let resp = f
-            .post("/ui/settings/jellyfin", &jellyfin_form(&a_again.base, ""))
+            .post(
+                "/ui/settings/jellyfin",
+                &jellyfin_form(&a_again.base, "jf-key"),
+            )
             .await;
         assert_eq!(location(&resp), "/ui/settings?saved=jellyfin");
         let stored = f.stored().await;
@@ -3956,7 +4127,10 @@ mod tests {
             assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before, "{form}");
         }
         let resp = f
-            .post("/ui/settings/jellyfin", &jellyfin_form(&a_again.base, ""))
+            .post(
+                "/ui/settings/jellyfin",
+                &jellyfin_form(&a_again.base, "jf-key"),
+            )
             .await;
         assert_eq!(location(&resp), "/ui/settings?saved=jellyfin");
         let resp = f
@@ -4042,7 +4216,10 @@ mod tests {
             .jellyfin
             .set(Some(jellyfin_client_for(&a)));
         let resp = f
-            .post("/ui/settings/jellyfin", &jellyfin_form(&a_again.base, ""))
+            .post(
+                "/ui/settings/jellyfin",
+                &jellyfin_form(&a_again.base, "jf-key"),
+            )
             .await;
         assert_eq!(location(&resp), "/ui/settings?saved=jellyfin");
         assert!(a.heads().iter().any(|h| h.starts_with("GET /System/Info ")));
@@ -4102,6 +4279,7 @@ mod tests {
             token: "tok-else".into(),
             account: "7340002".into(),
             library: LibraryIn::Empty,
+            listed: false,
         };
         for tested in [None, Some(&tested)] {
             let mut s = connected();
@@ -4164,5 +4342,236 @@ mod tests {
         assert!(section("debrid").contains(TOKEN_UNUSABLE), "{body}");
         assert!(section("debrid").contains(SEARCH_UNUSABLE), "{body}");
         assert!(!section("jellyfin").contains(JELLYFIN_UNUSABLE), "{body}");
+    }
+
+    /// Rule 16: a new Jellyfin address with the key left blank is refused beside the key before
+    /// anything is tested, so neither address gets a request and nothing is saved. The same address
+    /// with another folder still saves, keeping the key, and a new address with the key typed is
+    /// tested and decided.
+    #[tokio::test]
+    async fn a_new_jellyfin_address_with_the_key_left_blank_sends_the_key_nowhere() {
+        let a = fake_jellyfin_server("srv-a").await;
+        let elsewhere = fake_jellyfin_server("srv-a").await;
+        let f = fixture_with(&with_jellyfin(&a, Some("srv-a"))).await;
+        f.app
+            .connections
+            .jellyfin
+            .set(Some(jellyfin_client_for(&a)));
+        let before = f.store.raw_ui_setting_row(SETTINGS_KEY);
+        let resp = f
+            .post("/ui/settings/jellyfin", &jellyfin_form(&elsewhere.base, ""))
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(resp).await;
+        assert!(
+            block(&body, "jellyfin_api_key").contains(
+                "Type the key again: the key that is set would otherwise be sent to the new \
+                 address."
+            ),
+            "{body}"
+        );
+        assert!(elsewhere.heads().is_empty() && a.heads().is_empty());
+        assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
+
+        let resp = f
+            .post(
+                "/ui/settings/jellyfin",
+                &format!(
+                    "jellyfin_url={}&jellyfin_api_key=&jellyfin_rclone_mount_path=%2Fmnt",
+                    a.base
+                ),
+            )
+            .await;
+        assert_eq!(location(&resp), "/ui/settings?saved=jellyfin");
+        let stored = f.stored().await;
+        assert_eq!(stored.jellyfin.rclone_mount_path.as_deref(), Some("/mnt"));
+        assert_eq!(stored.jellyfin.api_key.as_deref(), Some("jf-key"));
+
+        let resp = f
+            .post(
+                "/ui/settings/jellyfin",
+                &jellyfin_form(&elsewhere.base, "jf-key"),
+            )
+            .await;
+        assert_eq!(location(&resp), "/ui/settings?saved=jellyfin");
+        assert!(elsewhere
+            .heads()
+            .iter()
+            .any(|h| h.starts_with("GET /System/Info ")));
+        assert_eq!(
+            f.stored().await.jellyfin.url.as_deref(),
+            Some(elsewhere.base.as_str())
+        );
+    }
+
+    /// Rule 15: a new proxy while the stored release search address is a plain http one, and the
+    /// save keeps it, is refused beside the address before anything is tested, and nothing is
+    /// saved; the page shows neither address. Typed again, it is saved.
+    #[tokio::test]
+    async fn a_new_proxy_with_a_plain_http_release_search_address_kept_is_refused() {
+        let mut stored = connected();
+        stored.debrid.scraper_addon_url = Some("http://search.lan:7000/torbox=tb".into());
+        let f = fixture_with(&stored).await;
+        let fakes = Fakes::start(&f).await;
+        let before = f.store.raw_ui_setting_row(SETTINGS_KEY);
+        let resp = f
+            .post(
+                "/ui/settings/debrid",
+                "provider=torbox&scraper_proxy_url=http://proxy.lan:3128",
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(resp).await;
+        assert!(
+            block(&body, "scraper_addon_url").contains(
+                "The address is not an https address, so a new proxy would see it in full: a new \
+                 proxy needs the address typed again, or Clear ticked."
+            ),
+            "{body}"
+        );
+        assert!(
+            !body.contains("search.lan") && !body.contains("proxy.lan"),
+            "{body}"
+        );
+        assert!(fakes.provider.heads().is_empty());
+        assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
+
+        let resp = f
+            .post(
+                "/ui/settings/debrid",
+                "provider=torbox&scraper_proxy_url=http://proxy.lan:3128\
+                 &scraper_addon_url=http://search.lan:7000/torbox=tb",
+            )
+            .await;
+        assert_eq!(location(&resp), "/ui/settings?saved=debrid");
+        assert_eq!(
+            f.stored().await.debrid.scraper_proxy_url.as_deref(),
+            Some("http://proxy.lan:3128")
+        );
+    }
+
+    /// The lead of a confirmation is true in every case that reaches it: where the service only
+    /// infers a move, it says what it found. With no account recorded and a new account that lists
+    /// half of the library's copies or fewer, and with no server recorded and a present server
+    /// that does not answer, the page says so, and not that the token or the address is for
+    /// another account or server.
+    #[tokio::test]
+    async fn a_confirmation_says_what_the_service_found_where_it_infers_a_move() {
+        let f = fixture_with(&record()).await;
+        let _fakes = Fakes::listing(&f, &["cccc"]).await;
+        own(&f.store, "aaaa").await;
+        let resp = f
+            .post("/ui/settings/debrid", "provider=torbox&token=tok-same")
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_text(resp).await;
+        assert!(
+            body.contains(&account_move_lead("TorBox", Basis::Inferred)),
+            "{body}"
+        );
+        assert!(!body.contains(&account_move_lead("TorBox", Basis::Known)));
+        assert!(
+            !body.contains("This token belongs to another account"),
+            "{body}"
+        );
+
+        let gone = serve(Vec::new(), None).await;
+        let b = fake_jellyfin_server("srv-b").await;
+        let f = fixture_with(&with_jellyfin(&gone, None)).await;
+        f.app
+            .connections
+            .jellyfin
+            .set(Some(jellyfin_client_for(&gone)));
+        let resp = f
+            .post("/ui/settings/jellyfin", &jellyfin_form(&b.base, "jf-key"))
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_text(resp).await;
+        assert!(body.contains(server_move_lead(Basis::Inferred)), "{body}");
+        assert!(!body.contains("lead to another Jellyfin server"), "{body}");
+        for lead in [
+            account_move_lead("TorBox", Basis::Inferred),
+            server_move_lead(Basis::Inferred).to_string(),
+        ] {
+            assert!(
+                !lead.chars().any(|c| c.is_ascii_digit()),
+                "no id and no count: {lead}"
+            );
+        }
+    }
+
+    /// Decision 7: a held change whose ten minutes are over is dropped by the next form either
+    /// admin sends that holds or takes one, so a token outlives its ten minutes only while nobody
+    /// sends either form.
+    #[test]
+    fn an_expired_move_is_dropped_when_any_confirmation_is_taken() {
+        let moves = PendingMoves::new();
+        let now = tokio::time::Instant::now();
+        let minute = Duration::from_secs(60);
+        let change = || PendingChange::Server {
+            jellyfin: crate::settings::JellyfinSettings::default(),
+            server: "srv".into(),
+            basis: Basis::Known,
+        };
+        moves.hold("alex", change(), now);
+        let kim = moves.hold("kim", change(), now + 5 * minute);
+        assert_eq!(moves.held(), 2);
+        assert!(moves.take("not-an-id", "kim", now + 10 * minute).is_none());
+        assert_eq!(moves.held(), 1, "Alex's expired change is gone");
+        assert!(moves.take(&kim, "kim", now + 10 * minute).is_some());
+        assert_eq!(moves.held(), 0);
+    }
+
+    /// Decision 6: the present server's id stands for the stored one only while the record's
+    /// Jellyfin values are still those it was read through. Once another save changed them, the
+    /// decision runs with no id stored, and a new server is a move the service only infers.
+    #[test]
+    fn the_present_servers_id_is_used_only_while_the_record_is_as_it_was_read() {
+        let values = |url: &str| crate::settings::JellyfinSettings {
+            url: Some(url.into()),
+            api_key: Some("jf-key".into()),
+            rclone_mount_path: Some("/media".into()),
+        };
+        let form = jellyfin_from_form(&|name: &str| match name {
+            "jellyfin_url" => Some("http://new:8096".into()),
+            "jellyfin_api_key" => Some("jf-key".into()),
+            "jellyfin_rclone_mount_path" => Some("/media".into()),
+            _ => None,
+        })
+        .unwrap();
+        let tested = TestedServer {
+            values: values("http://new:8096"),
+            id: "srv-a".into(),
+        };
+        let mut read = connected();
+        read.jellyfin = values("http://old:8096");
+
+        let mut s = read.clone();
+        assert!(decide_jellyfin(&mut s, &form, &read, Some(&tested), Some("srv-a"), false).is_ok());
+        assert_eq!(
+            s.jellyfin,
+            values("http://new:8096"),
+            "the same server: saved"
+        );
+
+        let mut s = read.clone();
+        s.jellyfin = values("http://changed:8096");
+        let before = s.clone();
+        match decide_jellyfin(&mut s, &form, &read, Some(&tested), Some("srv-a"), false) {
+            Err(Refusal::Move(change)) => {
+                assert!(
+                    matches!(
+                        *change,
+                        PendingChange::Server {
+                            basis: Basis::Inferred,
+                            ..
+                        }
+                    ),
+                    "{change:?}"
+                )
+            }
+            _ => panic!("the present id was used though the record changed"),
+        }
+        assert_eq!(s, before);
     }
 }

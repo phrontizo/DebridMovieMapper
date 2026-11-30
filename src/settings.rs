@@ -1449,6 +1449,12 @@ pub fn debrid_from_form(
     })
 }
 
+/// Whether `address` is an https address. A proxy sees no more than the host of a request to one,
+/// which goes through a tunnel, and sees the whole of any other.
+fn is_https(address: &str) -> bool {
+    reqwest::Url::parse(address.trim()).is_ok_and(|url| url.scheme() == "https")
+}
+
 /// How the address field refuses an address that cannot be used.
 const ADDRESS_FORM: &str =
     "Type an http or https address, such as https://addon.example/manifest.json, or tick Clear.";
@@ -1463,7 +1469,9 @@ impl DebridForm {
     /// needs a provider chosen. Choosing another provider than `old` names needs its token typed,
     /// since the stored token belongs to the old one; with no token anywhere and none chosen, the
     /// provider stays as it is. While an address is stored, a new token or provider needs the
-    /// address typed again or cleared, since the address can hold the old token (rule 15). The
+    /// address typed again or cleared, since the address can hold the old token (rule 15), and so
+    /// does a new proxy, other than none, while the address kept is not an https one, since the new
+    /// proxy would see it in full. The
     /// address and the proxy the record would hold, typed or kept, are checked for form by the
     /// code that builds the release search from them (`scraper::check_search_address`,
     /// `scraper::build_http_client`, rule 13), and no message repeats either.
@@ -1516,6 +1524,23 @@ impl DebridForm {
         }
         let scraper_addon_url = self.scraper_addon_url.applied_to(&old.scraper_addon_url);
         let scraper_proxy_url = self.scraper_proxy_url.applied_to(&old.scraper_proxy_url);
+        let new_proxy = scraper_proxy_url.is_some() && scraper_proxy_url != old.scraper_proxy_url;
+        let plain_address_kept = self.scraper_addon_url == SecretEdit::Keep
+            && old
+                .scraper_addon_url
+                .as_deref()
+                .is_some_and(|address| !is_https(address));
+        if new_proxy
+            && plain_address_kept
+            && !refused.iter().any(|e| e.field == "scraper_addon_url")
+        {
+            refused.push(FieldError {
+                field: "scraper_addon_url",
+                message: "The address is not an https address, so a new proxy would see it in \
+                          full: a new proxy needs the address typed again, or Clear ticked."
+                    .to_string(),
+            });
+        }
         let kept = |edit: &SecretEdit, sentence: &str, form: &str| match edit {
             SecretEdit::Keep => format!("{sentence} {form}"),
             _ => form.to_string(),
@@ -1619,7 +1644,9 @@ impl JellyfinForm {
     /// The record's Jellyfin values once this form is applied to `old`, the values stored now: none
     /// for a clear, or the values sent, the key kept while blank. Values that are the record's as
     /// they are go through, even a record holding two of the three; otherwise each missing value is
-    /// refused, since Jellyfin needs all three.
+    /// refused, since Jellyfin needs all three. An address other than the stored one, as text, with
+    /// the key left blank is refused too (rule 16): the stored key would otherwise be sent to the
+    /// new address.
     pub fn apply(&self, old: &JellyfinSettings) -> Result<JellyfinSettings, Vec<FieldError>> {
         let JellyfinForm::Set {
             url,
@@ -1637,7 +1664,7 @@ impl JellyfinForm {
         if new == *old {
             return Ok(new);
         }
-        let refused: Vec<FieldError> = [
+        let mut refused: Vec<FieldError> = [
             (
                 "jellyfin_url",
                 &new.url,
@@ -1662,6 +1689,15 @@ impl JellyfinForm {
             message: message.to_string(),
         })
         .collect();
+        let new_address = new.url.is_some() && new.url != old.url;
+        if new_address && api_key.is_none() && new.api_key.is_some() {
+            refused.push(FieldError {
+                field: "jellyfin_api_key",
+                message: "Type the key again: the key that is set would otherwise be sent to the \
+                          new address."
+                    .to_string(),
+            });
+        }
         if refused.is_empty() {
             Ok(new)
         } else {
@@ -4317,6 +4353,155 @@ mod tests {
             ),
             "This box takes on or off."
         );
+    }
+
+    /// Rule 16: an address that changes with the key left blank is refused beside the key, since
+    /// the stored key would otherwise be sent to the new address. "Changes" is as text, so a
+    /// trailing slash is a change; the same address with another folder keeps the key, and a new
+    /// address with the key typed goes through.
+    #[test]
+    fn a_new_jellyfin_address_needs_the_key_typed_again() {
+        let old = JellyfinSettings {
+            url: Some("http://jellyfin:8096".into()),
+            api_key: Some("jf-old".into()),
+            rclone_mount_path: Some("/media".into()),
+        };
+        let save = |pairs: &[(&str, &str)], old: &JellyfinSettings| {
+            jellyfin_from_form(&sends(pairs))?.apply(old)
+        };
+        let again = "Type the key again: the key that is set would otherwise be sent to the new \
+                     address.";
+        for url in ["http://other:8096", "http://jellyfin:8096/"] {
+            assert_eq!(
+                refusal(
+                    save(
+                        &[
+                            ("jellyfin_url", url),
+                            ("jellyfin_rclone_mount_path", "/media")
+                        ],
+                        &old
+                    ),
+                    "jellyfin_api_key"
+                ),
+                again,
+                "{url}"
+            );
+        }
+        assert_eq!(
+            save(
+                &[
+                    ("jellyfin_url", " http://jellyfin:8096 "),
+                    ("jellyfin_rclone_mount_path", "/mnt")
+                ],
+                &old
+            )
+            .unwrap(),
+            JellyfinSettings {
+                rclone_mount_path: Some("/mnt".into()),
+                ..old.clone()
+            },
+            "the same address keeps the key"
+        );
+        assert_eq!(
+            save(
+                &[
+                    ("jellyfin_url", "http://other:8096"),
+                    ("jellyfin_api_key", "jf-new"),
+                    ("jellyfin_rclone_mount_path", "/media")
+                ],
+                &old
+            )
+            .unwrap()
+            .api_key
+            .as_deref(),
+            Some("jf-new")
+        );
+        // A record holding a key and no address sends that key to no address it did not name.
+        let no_address = JellyfinSettings {
+            url: None,
+            ..old.clone()
+        };
+        assert_eq!(
+            refusal(
+                save(
+                    &[
+                        ("jellyfin_url", "http://other:8096"),
+                        ("jellyfin_rclone_mount_path", "/media")
+                    ],
+                    &no_address
+                ),
+                "jellyfin_api_key"
+            ),
+            again
+        );
+    }
+
+    /// Rule 15: while a release search address that is not https is stored and kept, a new proxy
+    /// needs the address typed again or cleared, because the new proxy would see it in full. A
+    /// proxy cleared, the same proxy, an https address, an address typed again or cleared, and no
+    /// address stored, each need nothing.
+    #[test]
+    fn a_new_proxy_needs_a_plain_http_release_search_address_again() {
+        let plain = "http://search.lan:7000/torbox=tok-old";
+        let asked = "The address is not an https address, so a new proxy would see it in full: \
+                     a new proxy needs the address typed again, or Clear ticked.";
+        for old in [
+            torbox(Some(plain), Some("http://old-proxy:3128")),
+            torbox(Some(plain), None),
+        ] {
+            let message = refusal(
+                provider_save(
+                    &[
+                        ("provider", "torbox"),
+                        ("scraper_proxy_url", "http://new-proxy:3128"),
+                    ],
+                    &old,
+                ),
+                "scraper_addon_url",
+            );
+            assert_eq!(message, asked, "{:?}", old.scraper_proxy_url);
+            assert!(!message.contains("search.lan") && !message.contains("new-proxy"));
+        }
+        let old = torbox(Some(plain), Some("http://old-proxy:3128"));
+        for pairs in [
+            &[("provider", "torbox"), ("scraper_proxy_url_clear", "on")][..],
+            &[
+                ("provider", "torbox"),
+                ("scraper_proxy_url", "http://old-proxy:3128"),
+            ][..],
+            &[
+                ("provider", "torbox"),
+                ("scraper_proxy_url", "http://new-proxy:3128"),
+                ("scraper_addon_url", plain),
+            ][..],
+            &[
+                ("provider", "torbox"),
+                ("scraper_proxy_url", "http://new-proxy:3128"),
+                ("scraper_addon_url_clear", "on"),
+            ][..],
+        ] {
+            assert!(provider_save(pairs, &old).is_ok(), "{pairs:?}");
+        }
+        for old in [
+            torbox(
+                Some("https://search.example/torbox=tok-old"),
+                Some("http://old-proxy:3128"),
+            ),
+            torbox(None, Some("http://old-proxy:3128")),
+        ] {
+            assert!(
+                provider_save(
+                    &[
+                        ("provider", "torbox"),
+                        ("scraper_proxy_url", "http://new-proxy:3128")
+                    ],
+                    &old
+                )
+                .is_ok(),
+                "{:?}",
+                old.scraper_addon_url
+            );
+        }
     }
 
     /// The `Debug` of what a connection form read shows no secret it holds.

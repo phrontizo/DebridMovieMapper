@@ -18,6 +18,7 @@ The record types stored as JSON rows are those here and those of `watchlist.rs`,
 A comment above the stored types here, and one in `watchlist.rs`, `users.rs` and `setup.rs`, says that a new enum variant, or a new field without `#[serde(default)]`, needs a schema version step.
 The two break different builds: an earlier build cannot read a row that holds a variant it does not know, and the build that adds a required field cannot read the rows written before it.
 The `users` table holds `UserRecord`s keyed by user id (`put_user`, `get_user`, `all_users`).
+`try_all_users` reads every user as `all_users` does, except that a transaction, table or row read that fails fails the call instead of reading as no users; the Settings page reads through it whether an admin has no local password (rule 17).
 `try_get_user` reads one as `get_user` does, but fails on a read error or a row that does not decode where `get_user` reads as no user; the UI reads a session's user with it.
 `make_ui_table_unreadable` (`UiTable::Users`, `UiTable::Meta` or `UiTable::UiSettings`) and `put_raw_session_row` are `#[cfg(test)]` helpers for the UI's tests and the settings record's.
 The `sessions` table holds `SessionRecord`s keyed by session token (`put_session`, `get_session`, `remove_session`, and `prune_sessions_before`, which deletes every session that expired before a given time in one transaction).

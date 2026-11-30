@@ -3465,6 +3465,23 @@ impl Store {
     }
 
     /// Every user, ordered by id.
+    /// Every user, as [`Store::all_users`] reads them, except that a transaction, table or row read
+    /// that fails fails the call instead of reading as no users, so a check of every admin (the
+    /// Settings page's rule 17) never takes an unread table for an empty one. A row that is read but
+    /// does not decode is skipped and logged by its key.
+    pub async fn try_all_users(&self) -> Result<Vec<UserRecord>, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let txn = db.begin_read().map_err(db_err)?;
+            decoded_rows::<UserRecord>(&txn, USERS_TABLE, "users")
+        })
+        .await;
+        Ok(Self::flatten_join_app(result)?
+            .into_iter()
+            .map(|(_, u)| u)
+            .collect())
+    }
+
     pub async fn all_users(&self) -> Vec<UserRecord> {
         let db = self.db.clone();
         let r = tokio::task::spawn_blocking(move || {
@@ -7748,7 +7765,8 @@ mod tests {
         let u = user_fixture("a1b2c3d4e5f60718", "Sam", crate::users::Role::Admin);
         st.put_user(u.clone()).await.unwrap();
         assert_eq!(st.get_user(u.id.clone()).await, Some(u.clone()));
-        assert_eq!(st.all_users().await, vec![u]);
+        assert_eq!(st.all_users().await, vec![u.clone()]);
+        assert_eq!(st.try_all_users().await.unwrap(), vec![u]);
     }
 
     #[tokio::test]

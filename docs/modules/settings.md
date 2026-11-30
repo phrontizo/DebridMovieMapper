@@ -97,6 +97,7 @@ A provider this build does not know is refused with "Choose Real-Debrid or TorBo
 A token typed needs a provider chosen, and choosing another provider than `old` names needs its token typed, since the stored token belongs to the old provider: "Type the TorBox token. The token that is set is for another provider." (`the_provider_form_chooses_a_provider_this_build_knows_and_its_token`).
 With no token anywhere and no provider chosen, the provider stays as it is.
 While an address is stored, a new token or the other provider needs the address typed again or cleared, because the address can hold the old token (rule 15): "The address can hold the old token, so a new token needs the address typed again, or Clear ticked." (`a_new_token_needs_the_release_search_address_again_or_cleared`).
+A new proxy, other than none, needs the same while the stored address is not an https one and the save keeps it, because the new proxy would see that address in full, where of an https address it sees only the host: "The address is not an https address, so a new proxy would see it in full: a new proxy needs the address typed again, or Clear ticked." (`a_new_proxy_needs_a_plain_http_release_search_address_again`).
 The address and the proxy the record would hold, typed or kept, are checked for form by the code that builds the release search from them, `scraper::check_search_address` and `scraper::build_http_client` (rule 13), and a stored one that fails is refused too, so that a save which keeps it does not fail when the release search is built.
 Neither message repeats the value: "Type an http or https address, such as https://addon.example/manifest.json, or tick Clear." and "Type an http or https proxy address, such as http://user:password@host:3128, or tick Clear. A socks proxy cannot be used.", each after "The address that is set cannot be used." or "The proxy address that is set cannot be used." for a stored one (`a_release_search_address_or_proxy_that_cannot_be_used_is_refused_without_repeating_it`).
 
@@ -104,6 +105,8 @@ Neither message repeats the value: "Type an http or https address, such as https
 `jellyfin_from_form` reads the Jellyfin form into a `JellyfinForm`: `Clear` when `jellyfin_clear` is ticked, else the address, the key and the folder, each trimmed.
 `JellyfinForm::apply(old)` gives no values for a clear, and otherwise the values sent with the key kept while blank: the page draws the address and the folder with their stored values, so a blank one is blank.
 Values that are the record's as they are go through, even a record that holds two of the three, and otherwise each missing value is refused, since Jellyfin needs all three (`the_jellyfin_form_needs_all_three_values_or_a_clear`).
+An address other than the stored one, compared as text, with the key left blank is refused beside the key (rule 16): "Type the key again: the key that is set would otherwise be sent to the new address." (`a_new_jellyfin_address_needs_the_key_typed_again`).
+The same address with another folder keeps the stored key.
 The `Debug` of `DebridForm`, `SecretEdit` and `JellyfinForm` shows no secret (`the_debug_of_a_connection_form_shows_no_secret`).
 
 ## A change of account or server
