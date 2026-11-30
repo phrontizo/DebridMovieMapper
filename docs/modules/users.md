@@ -61,7 +61,7 @@ It works in this order:
    The history keeps its real dates, except that a time at or after `now` is lowered to `now - 1`.
    A play with no date is stored with no time at all, unless the store already holds the item with the same played mark and position, which keeps its stored time.
    A play with no time counts as watched for an entry with no `counts_from`, never counts against a `counts_from`, and never counts as newly started.
-   The reading is from the server the settings record names, and the user's stored state is first reckoned against it (`TitleWatch::reckon_against`, rule 44): state read from another server has every item marked as still to be written to this one, so the updates clear none of its marks (`TitleWatch::take_report`, rule 41), and `jellyfin_sync::write_outstanding` writes them; state with no server recorded counts as in step with this one.
+   The reading is from the server the settings record names, and the user's stored state is first reckoned against it (`TitleWatch::reckon_against`, rule 44): state read from another server has every item marked as still to be written to this one, so the updates clear none of its marks (`TitleWatch::take_report`, rule 41), and `jellyfin_move::write_outstanding` writes them; state with no server recorded counts as in step with this one.
    A record that cannot be read returns `UserError::Store` and writes nothing.
 5. Every entry of the user that has no `counts_from` and is not kept forever is judged against the state the user will have once the updates are applied (`finished_by_history`).
    A movie is finished when `watchlist::movie_finished` holds with no time, whenever the play was made, and a show when `watchlist::show_probably_finished` holds with the show's title record in the store; TMDB is not asked.
@@ -85,5 +85,5 @@ A user whose stored Jellyfin user name exactly one account answers to, compared 
 Any other user who had a link, one with no user name stored included, is left unlinked for an admin to link on the users page, so two users never end up linked to one account (`a_move_links_each_user_again_by_their_jellyfin_user_name`, `a_move_never_links_two_users_to_one_account`).
 Either way the link moved or went, so the credentials version rises and the user's sessions end; a user with no link is not touched.
 It returns a `Relinked` with the names in the service of those linked and those left unlinked, each sorted without regard to case, and the user records as the move writes them.
-It reads the users and writes nothing: `jellyfin_sync::move_to_server` writes the records in its one store transaction (`Store::begin_server_move`), holding the lock every user change holds.
+It reads the users and writes nothing: `jellyfin_move::move_to_server` writes the records in its one store transaction (`Store::begin_server_move`), holding the lock every user change holds.
 A move is refused while an admin has no local password (rule 38), so no admin is left with neither a password nor a link; a user who is not an admin and has no password is left unable to sign in until linked again.

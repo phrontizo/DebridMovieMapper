@@ -67,7 +67,7 @@ The sign-in is tested only against the loopback server, so its 401 and 403 handl
 
 ## Writes
 
-The two writes are the only requests besides the notification and the sign-in that are not a GET, and only `jellyfin_sync::write_outstanding` sends them, after a move to another server or a link on a server other than the one a user's state was read from (`jellyfin_sync.md`).
+The two writes are the only requests besides the notification and the sign-in that are not a GET, and only `jellyfin_move::write_outstanding` sends them, after a move to another server or a link on a server other than the one a user's state was read from (`jellyfin_move.md`).
 Both are `POST /UserItems/{itemId}/UserData?userId=…` with the API key and a JSON body, Jellyfin 10.11's `ItemsController.UpdateItemUserData`.
 The route is in Jellyfin's `release-10.9.z` and not in `release-10.8.z`, so the writes need Jellyfin 10.9 or later (`WRITES_FROM`); an older server answers every write with a 404, and a move to one is refused (`ui.md`).
 In 10.11's source (`UserDataManager.SaveUserData` with an `UpdateUserItemDataDto`) that request sets only the fields the body holds, and an API key may send it for any user, since it counts as an administrator (`RequestHelpers.GetUserId`, `AssertCanUpdateUser`).

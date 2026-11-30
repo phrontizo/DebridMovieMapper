@@ -2230,7 +2230,7 @@ mod tests {
     }
 
     // Writes: the played mark and the resume position, which only
-    // `jellyfin_sync::write_outstanding` sends.
+    // `jellyfin_move::write_outstanding` sends.
 
     /// A Jellyfin user id, as `GET /Users` gives it.
     const USER_ID: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90";

@@ -7,7 +7,7 @@
 `reconcile_nudge` is the `watch::Sender<u64>` that runs the reconcile job and the episode monitor early; a nudge is `send_modify(|n| *n = n.wrapping_add(1))`.
 `scan_nudge` is one of the same kind that runs the scan loop's next tick and the account move's next run at once; a switch to another debrid account nudges it (`account_move.md`).
 `run_gate` is the `account_move::RunGate` every run that reads the debrid account and then writes records or deletes holds for reading, and a switch to another account takes for writing.
-`jellyfin_gate` is a second `RunGate`, for the Jellyfin server: every run that reads the server and then writes the store, or reads the store and then writes the server, holds it for reading, and a move to another server takes it for writing (`jellyfin_sync.md`).
+`jellyfin_gate` is a second `RunGate`, for the Jellyfin server: every run that reads the server and then writes the store, or reads the store and then writes the server, holds it for reading, and a move to another server takes it for writing (`jellyfin_move.md`).
 `jellyfin_events` is an `Arc<AtomicU64>` holding the unix time of the last event from Jellyfin's Webhook plugin that `jellyfin_sync::apply_event` applied, or 0 for none.
 A move to another Jellyfin server sets it back to 0, since those events were the old server's.
 The webhook route sets it, and the Jellyfin job reads it to back its full read off to hourly (`scheduler.md`).

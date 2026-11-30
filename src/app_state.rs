@@ -71,7 +71,7 @@ pub struct AppState {
     pub run_gate: Arc<crate::account_move::RunGate>,
     /// The same gate for the Jellyfin server: held for reading by every run that reads the server
     /// and then writes the store, or reads the store and then writes the server, and for writing
-    /// by a move to another server (`jellyfin_sync::move_to_server`), so no run that read one
+    /// by a move to another server (`jellyfin_move::move_to_server`), so no run that read one
     /// server writes after the switch to another.
     pub jellyfin_gate: Arc<crate::account_move::RunGate>,
     /// Unix time of the last accepted event, 0 for none: the last one from Jellyfin's Webhook

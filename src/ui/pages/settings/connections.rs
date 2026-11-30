@@ -971,7 +971,7 @@ async fn start_account_move(ctx: &Ctx, debrid: DebridSettings, account: String) 
 /// says so (503). A server that now answers another id than `server`, read up to ten minutes
 /// earlier, starts no move either (409, [`SERVER_MOVE_OTHER`]), nor does one older than
 /// `jellyfin_client::WRITES_FROM` (400, [`JELLYFIN_TOO_OLD`]); a version that cannot be read refuses
-/// nothing. The move is then `jellyfin_sync::move_to_server`. Once it is made, the session that sent
+/// nothing. The move is then `jellyfin_move::move_to_server`. Once it is made, the session that sent
 /// the confirmation keeps the admin signed in if the move moved their own link, and the page lists
 /// who was linked again and who was not, by name. Rule 38's refusal answers 400 with its sentence,
 /// a Jellyfin sync that stays busy past the bound answers 503, and a record that already names the
@@ -983,7 +983,7 @@ async fn start_server_move(
     server: String,
     session: Option<&str>,
 ) -> Response<Body> {
-    use crate::jellyfin_sync::{move_to_server, ServerMove};
+    use crate::jellyfin_move::{move_to_server, ServerMove};
     let back = || html! { " " a href=(SETTINGS) { "Back to the settings." } };
     let Ok((accounts, info)) = new_server_reading(&jellyfin).await else {
         info!(

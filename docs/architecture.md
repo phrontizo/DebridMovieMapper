@@ -57,6 +57,7 @@ Each module has a page under `docs/modules/`, named after it.
 | `auth.rs` | Passwords, sessions, sign-in |
 | `setup.rs` | First-start setup |
 | `jellyfin_sync.rs` | Jellyfin watch state, Webhook events |
+| `jellyfin_move.rs` | The move to another Jellyfin server, and writing the stored watch state to a new server |
 | `ui/` | The web UI under `/ui` |
 | `jellyfin_client.rs` | Optional Jellyfin client |
 | `store.rs` | `Store`: redb tables, schema v9 and migrations, typed accessors |
@@ -101,9 +102,9 @@ The jobs:
 - **Jellyfin watch sync** = `scheduler::jellyfin_job`, which runs `jellyfin_sync::sync_and_maintain_lists` (every `JELLYFIN_SYNC_INTERVAL_SECS`, dropping to once an hour while events from Jellyfin's Webhook plugin arrive).
   Always spawned (`scheduler::jellyfin_schedule`): it runs while the Jellyfin holder has a client, at once when a change sets one, and waits for a change while it has none.
   It stores each linked user's watch state, then applies the list rules (`watchlist::maintain_lists`).
-  After a move to another Jellyfin server, or a link on another server, it also writes from each user's reading the stored watch state still to be written to that server (`jellyfin_sync::write_outstanding`), the only requests besides its notifications and the sign-in check that the service sends Jellyfin and that are not a GET.
+  After a move to another Jellyfin server, or a link on another server, it also writes from each user's reading the stored watch state still to be written to that server (`jellyfin_move::write_outstanding`), the only requests besides its notifications and the sign-in check that the service sends Jellyfin and that are not a GET.
   An event, at `POST /ui/api/jellyfin/webhook/{secret}`, re-reads one user's item at once (`jellyfin_sync::apply_event`).
-  Implemented in `jellyfin_sync.rs`.
+  Implemented in `jellyfin_sync.rs`, and the writing in `jellyfin_move.rs`.
 - **Upgrade job** = `run_upgrade_once` (every `UPGRADE_INTERVAL_SECS`, default 86400s/daily, the first pass once the `UPGRADE_IDLE_SECS` start-up grace is over; it passes only while `UPGRADE_INTERVAL_SECS > 0`, waits for a change of the configuration while it is 0, and after a change that turns it on waits an interval before its first pass): re-scores every eligible owned title (not a `Manual` one, nor one that is leaving, which takes no budget slot, nor one whose representative record is still `Pending`; while the leaving times cannot be read the pass searches for and stages nothing; a title with no owned copy left in the provider listing is skipped with its cursor stamped and takes no budget slot, and a title with a copy being read is skipped for that pass with its cursor unchanged; see `docs/modules/upgrade.md`) (copies of unknown or unchecked quality first; `UPGRADE_BUDGET_PER_TICK` caps it) — including **unknown-quality** copies (no recorded quality, or an untagged resolution/source tier), which rank lowest and are replaced by any known-quality cached within-ceiling release that passes the probe, at or above the copy's resolution when that is tagged (a known resolution stays a floor) — stages meaningfully-better CACHED releases (trying ranked candidates in order until one is usable — in-tick fall-through, like the pack/consolidation paths), and performs a swap of the `selection` (held back while a player reads a copy it changes) + prune of the superseded torrents (for a movie, every within-ceiling owned copy of the film, `upgrade::supersede_hashes`, and an over-ceiling one too only with `ALLOW_RESOLUTION_DOWNGRADE` on; for shows: per singleton episode, and per episode served from a within-ceiling multi-episode pack); also consolidates scattered per-episode torrents into full-season cached packs (no quality regression).
   Disable by setting `UPGRADE_INTERVAL_SECS=0`.
   Implemented in `upgrade.rs`.

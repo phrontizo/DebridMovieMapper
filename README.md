@@ -571,7 +571,8 @@ A swap or prune waits while a player is reading one of the copies it changes (a 
 - `src/users.rs`: Users, roles, sessions and the Jellyfin link, with the rules that keep one admin able to sign in.
 - `src/auth.rs`: Password hashing (Argon2id), session tokens, the sign-in limit and sign-in itself.
 - `src/setup.rs`: First-start setup: the draft, the suggestion for each title in the library and the confirmation.
-- `src/jellyfin_sync.rs`: Copies each linked user's Jellyfin watch state into the store, applies events from Jellyfin's Webhook plugin, and after a move to another Jellyfin server writes the stored watch state to it.
+- `src/jellyfin_sync.rs`: Copies each linked user's Jellyfin watch state into the store and applies events from Jellyfin's Webhook plugin.
+- `src/jellyfin_move.rs`: Moves the service to another Jellyfin server, and writes the stored watch state to a new server after a move or a link there.
 - `src/ui/`: The web UI under `/ui`: the request guards, the page frame, the model the pages share and the pages (library, watchlist, title, search, users, setup and sign-in).
 - `src/rd_client.rs`: Real-Debrid implementation of `DebridProvider` (1-hour unrestrict cache).
 - `src/torbox_client.rs`: TorBox implementation of `DebridProvider` (mylist / requestdl / createtorrent / controltorrent).

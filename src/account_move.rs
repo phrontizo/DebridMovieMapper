@@ -53,7 +53,7 @@ pub const MAX_FAILED_ADDS: u32 = 3;
 /// account and then write records or send deletes hold it, and a move to another account
 /// ([`start`], [`save_over_empty_library`]) switches it. `AppState::jellyfin_gate` is the Jellyfin
 /// server's: the runs that read the server and write the store, or read the store and write the
-/// server, hold it, and a move to another server (`jellyfin_sync::move_to_server`) switches it.
+/// server, hold it, and a move to another server (`jellyfin_move::move_to_server`) switches it.
 ///
 /// The lock queues fairly: once a switch waits, a run that asks for the gate waits behind it. So no
 /// holder may ask for the gate again while it holds it, and nothing that holds it for reading may

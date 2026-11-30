@@ -18,6 +18,7 @@ pub mod error;
 pub mod fetch_pacing;
 pub mod identification;
 pub mod jellyfin_client;
+pub mod jellyfin_move;
 pub mod jellyfin_sync;
 pub mod probe;
 pub mod provider;

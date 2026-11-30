@@ -3181,7 +3181,7 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
-    /// Settle what `jellyfin_sync::write_outstanding` wrote for `user_id` to the server `server`,
+    /// Settle what `jellyfin_move::write_outstanding` wrote for `user_id` to the server `server`,
     /// in one write transaction: each `(type, tmdb id, planned, written)` item, of a row still
     /// reckoned against that server, is stored as written and is no longer unwritten while the
     /// stored item is still the planned one or already the written one (`TitleWatch::settle`).

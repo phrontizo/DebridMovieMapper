@@ -67,7 +67,7 @@ The modules, by area (`docs/architecture.md` has a table of what each holds):
 - Identification and serving: `identification.rs`, `tmdb_client.rs`, `vfs.rs`, `dav_fs.rs`, `read_activity.rs`, `repair.rs`, `reacquire.rs`
 - Acquisition and upgrades: `scraper.rs`, `release.rs`, `probe.rs`, `acquire.rs`, `selection.rs`, `upgrade.rs`, `fetch_pacing.rs`, `account_move.rs`
 - Watchlists, users and the UI: `wanted.rs`, `watchlist.rs`, `watch_state.rs`, `titles.rs`, `users.rs`, `auth.rs`, `setup.rs`, `ui/`
-- Jellyfin: `jellyfin_client.rs`, `jellyfin_sync.rs`
+- Jellyfin: `jellyfin_client.rs`, `jellyfin_sync.rs`, `jellyfin_move.rs`
 - Shared: `store.rs` (schema v9), `error.rs`, `mapper.rs`, and the test-only `test_log.rs` and `test_loopback.rs`
 
 ## Where the detail lives
