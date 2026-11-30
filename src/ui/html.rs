@@ -21,7 +21,8 @@ pub(crate) enum Nav {
 
 /// A whole page around `body`. With a signed-in `user`, the page opens with the navigation (Users,
 /// Finished titles and Settings for an admin only), the user's name and a sign-out button. Every
-/// value is escaped by `maud`.
+/// value is escaped by `maud`. The page links the stylesheet and the script of its own build, by
+/// the fingerprint of their content (`ui::app_css_href`).
 pub(crate) fn layout(title: &str, user: Option<&UserRecord>, active: Nav, body: Markup) -> Markup {
     html! {
         (DOCTYPE)
@@ -30,8 +31,8 @@ pub(crate) fn layout(title: &str, user: Option<&UserRecord>, active: Nav, body: 
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 title { (title) }
-                link rel="stylesheet" href="/ui/static/app.css";
-                script src="/ui/static/app.js" defer {}
+                link rel="stylesheet" href=(crate::ui::app_css_href());
+                script src=(crate::ui::app_js_href()) defer {}
             }
             body {
                 @if let Some(user) = user {

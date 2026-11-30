@@ -65,15 +65,55 @@ pub(crate) fn page(status: StatusCode, body: maud::Markup) -> Response<Body> {
 
 /// A static file the browser may keep for an hour.
 pub(crate) fn asset(content_type: &'static str, text: &'static str) -> Response<Body> {
+    cached_asset(content_type, text, "public, max-age=3600")
+}
+
+/// A static file that the pages link with the fingerprint of its content as `v` ([`fingerprint`]).
+/// A request whose `v` is `current` may be kept for good, since a new build's content has another
+/// fingerprint and its pages link another address. Any other request, with an older `v` or none,
+/// gets the same content with `no-cache`, so the browser checks it again each time and an old
+/// address never pins an old file.
+pub(crate) fn fingerprinted_asset(
+    content_type: &'static str,
+    text: &'static str,
+    current: &str,
+    query: Option<&str>,
+) -> Response<Body> {
+    let asked_for_current = query
+        .and_then(|q| Form::parse(q.as_bytes()).ok())
+        .is_some_and(|q| q.get("v") == Some(current));
+    let cache = if asked_for_current {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    cached_asset(content_type, text, cache)
+}
+
+fn cached_asset(
+    content_type: &'static str,
+    text: &'static str,
+    cache_control: &'static str,
+) -> Response<Body> {
     let mut resp = Response::new(Body::from(text));
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=3600"),
+        HeaderValue::from_static(cache_control),
     );
     resp.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     harden(resp.headers_mut());
     resp
+}
+
+/// A fingerprint of `text` for a static file's address: the standard library's default hash of
+/// it, as 16 hex digits. The same text gives the same fingerprint in a build, and a changed text
+/// another one.
+pub(crate) fn fingerprint(text: &str) -> String {
+    use std::hash::Hasher;
+    let mut hasher = std::hash::DefaultHasher::new();
+    hasher.write(text.as_bytes());
+    format!("{:016x}", hasher.finish())
 }
 
 /// A 303 to `location`, so a form POST is followed by a GET. Every caller passes a constant or a
@@ -368,6 +408,27 @@ fn strip_default_port<'a>(scheme: &str, host_port: &'a str) -> &'a str {
 mod tests {
     use super::*;
     use hyper::Method;
+
+    /// The same content gives the same fingerprint, and another content another one: 16 hex
+    /// digits, which go into an address as they are.
+    #[test]
+    fn a_fingerprint_follows_the_content() {
+        let css = "body { margin: 0; }";
+        // The same content built another way.
+        assert_eq!(
+            fingerprint(css),
+            fingerprint(&["body { ", "margin: 0; }"].concat())
+        );
+        for other in ["body { margin: 1px; }", "body { margin: 0; } ", ""] {
+            assert_ne!(fingerprint(css), fingerprint(other), "{other:?}");
+        }
+        assert_ne!(fingerprint(""), fingerprint(" "));
+        let f = fingerprint(css);
+        assert!(
+            f.len() == 16 && f.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{f}"
+        );
+    }
 
     // ── security: CSRF same-origin guard ──────────────────────────────────────
 

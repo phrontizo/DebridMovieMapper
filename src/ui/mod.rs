@@ -23,7 +23,7 @@ use hyper::header::{self, HeaderMap};
 use hyper::{Method, Request, Response, StatusCode};
 use maud::html;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use tracing::{debug, warn};
 
 /// The cookie that carries the session token.
@@ -33,6 +33,22 @@ const APP_CSS: &str = include_str!("static/app.css");
 const APP_JS: &str = include_str!("static/app.js");
 /// TMDB's logo, which the About page shows as TMDB's terms ask.
 const TMDB_LOGO: &str = include_str!("static/tmdb.svg");
+
+/// The fingerprints of the stylesheet and the script this build serves (`http::fingerprint`),
+/// worked out once.
+static APP_CSS_FINGERPRINT: LazyLock<String> = LazyLock::new(|| http::fingerprint(APP_CSS));
+static APP_JS_FINGERPRINT: LazyLock<String> = LazyLock::new(|| http::fingerprint(APP_JS));
+
+/// The address every page links the stylesheet at: its path, with its fingerprint as `v`, so a
+/// new build's page asks for an address no browser has kept.
+pub(crate) fn app_css_href() -> String {
+    format!("/ui/static/app.css?v={}", *APP_CSS_FINGERPRINT)
+}
+
+/// The address every page links the script at, as [`app_css_href`] links the stylesheet.
+pub(crate) fn app_js_href() -> String {
+    format!("/ui/static/app.js?v={}", *APP_JS_FINGERPRINT)
+}
 
 /// Whether a path belongs to the UI: `/ui` or anything under `/ui/`, and not a sibling such as `/uix`.
 pub fn is_ui_path(p: &str) -> bool {
@@ -163,12 +179,25 @@ impl UiService {
         }
 
         let now = crate::now_unix_secs();
+        // The stylesheet and the script answer for their path whatever the query says; the query
+        // only decides how long the browser may keep the answer.
+        let query = req.uri().query();
         match (&method, path.as_str()) {
             (&Method::GET, "/ui/static/app.css") => {
-                return http::asset("text/css; charset=utf-8", APP_CSS)
+                return http::fingerprinted_asset(
+                    "text/css; charset=utf-8",
+                    APP_CSS,
+                    &APP_CSS_FINGERPRINT,
+                    query,
+                )
             }
             (&Method::GET, "/ui/static/app.js") => {
-                return http::asset("text/javascript; charset=utf-8", APP_JS)
+                return http::fingerprinted_asset(
+                    "text/javascript; charset=utf-8",
+                    APP_JS,
+                    &APP_JS_FINGERPRINT,
+                    query,
+                )
             }
             (&Method::GET, "/ui/static/tmdb.svg") => {
                 return http::asset("image/svg+xml", TMDB_LOGO)
@@ -1287,31 +1316,167 @@ mod tests {
         assert!(logo.contains(r##"fill="url(#linear-gradient)""##));
     }
 
+    /// Asked for by its path alone, each static file is served without a session. The stylesheet
+    /// and the script are checked again each time, since the pages link them by a fingerprint;
+    /// the logo may be kept for an hour.
     #[tokio::test]
-    async fn the_static_files_are_served_without_a_session_and_cached_for_an_hour() {
+    async fn the_static_files_are_served_without_a_session() {
         let f = fixture(None).await;
-        for (path, kind, text) in [
+        for (path, kind, text, cache) in [
             (
                 "/ui/static/app.css",
                 "text/css; charset=utf-8",
                 include_str!("static/app.css"),
+                "no-cache",
             ),
             (
                 "/ui/static/app.js",
                 "text/javascript; charset=utf-8",
                 include_str!("static/app.js"),
+                "no-cache",
             ),
             (
                 "/ui/static/tmdb.svg",
                 "image/svg+xml",
                 include_str!("static/tmdb.svg"),
+                "public, max-age=3600",
             ),
         ] {
             let resp = f.ui.handle(get(path)).await;
             assert_eq!(resp.status(), StatusCode::OK, "{path}");
             assert_eq!(resp.headers()["content-type"], kind);
-            assert_eq!(resp.headers()["cache-control"], "public, max-age=3600");
+            assert_eq!(resp.headers()["cache-control"], cache, "{path}");
             assert_eq!(body_text(resp).await, text);
+        }
+    }
+
+    /// The stylesheet's and the script's addresses as `page` links them, each with the `v` it
+    /// carries: `(address, v)`, in that order.
+    fn linked_files(page: &str) -> [(String, String); 2] {
+        [("href", "/ui/static/app.css"), ("src", "/ui/static/app.js")].map(|(attribute, path)| {
+            let start = format!(r#"{attribute}="{path}?v="#);
+            let at = page
+                .find(&start)
+                .unwrap_or_else(|| panic!("no {start} in {page}"));
+            let rest = &page[at + start.len()..];
+            let v = &rest[..rest.find('"').unwrap()];
+            (format!("{path}?v={v}"), v.to_string())
+        })
+    }
+
+    /// A page links the stylesheet and the script with the fingerprint of the content served at
+    /// them as `v`, and that address answers with the content and may be kept for good.
+    #[tokio::test]
+    async fn a_page_links_the_stylesheet_and_the_script_by_a_fingerprint_of_what_is_served() {
+        let f = fixture(None).await;
+        let page = body_text(f.ui.handle(get("/ui/signin")).await).await;
+        let [css, js] = linked_files(&page);
+        for ((address, v), text) in [(css, APP_CSS), (js, APP_JS)] {
+            let resp = f.ui.handle(get(&address)).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{address}");
+            assert_eq!(
+                resp.headers()["cache-control"],
+                "public, max-age=31536000, immutable",
+                "{address}"
+            );
+            let served = body_text(resp).await;
+            assert_eq!(served, text, "{address}");
+            assert_eq!(v, http::fingerprint(&served), "{address}");
+        }
+    }
+
+    /// Every page links the files by their fingerprints, whoever it is for: the sign-in page, a
+    /// signed-in page, an error page, a refused host's page and a setup page.
+    #[tokio::test]
+    async fn every_page_links_the_files_of_its_own_build() {
+        let f = fixture(None).await;
+        let token = sign_in_sam(&f.ui).await;
+        let before = before_setup(None).await;
+        let pages = [
+            ("sign-in", f.ui.handle(get("/ui/signin")).await),
+            (
+                "library",
+                f.ui.handle(with_session(get("/ui/library"), &token)).await,
+            ),
+            (
+                "404",
+                f.ui.handle(with_session(get("/ui/nope"), &token)).await,
+            ),
+            (
+                "421",
+                f.ui.handle(with_header(get("/ui/signin"), "host", "evil.example"))
+                    .await,
+            ),
+            ("setup", before.ui.handle(get("/ui/setup")).await),
+        ];
+        for (what, resp) in pages {
+            let page = body_text(resp).await;
+            let [(_, css), (_, js)] = linked_files(&page);
+            assert_eq!(css, http::fingerprint(APP_CSS), "{what}");
+            assert_eq!(js, http::fingerprint(APP_JS), "{what}");
+            for bare in [r#""/ui/static/app.css""#, r#""/ui/static/app.js""#] {
+                assert!(!page.contains(bare), "{what}: {bare} in {page}");
+            }
+        }
+    }
+
+    /// An address with no `v`, or with one that is not the fingerprint of what is served now
+    /// (an older page's, a mangled one, or a second `v` after an older one), answers with the
+    /// current content and `no-cache`, so it never pins an old file. The current `v` is kept for
+    /// good wherever it stands in the query.
+    #[tokio::test]
+    async fn an_address_with_no_fingerprint_or_another_gets_the_current_file_checked_each_time() {
+        let f = fixture(None).await;
+        for (path, kind, text) in [
+            ("/ui/static/app.css", "text/css; charset=utf-8", APP_CSS),
+            (
+                "/ui/static/app.js",
+                "text/javascript; charset=utf-8",
+                APP_JS,
+            ),
+        ] {
+            let current = http::fingerprint(text);
+            let older = http::fingerprint("what an older build served");
+            for (address, cache) in [
+                (path.to_string(), "no-cache"),
+                (format!("{path}?v={older}"), "no-cache"),
+                (format!("{path}?v="), "no-cache"),
+                (format!("{path}?v={current}0"), "no-cache"),
+                (format!("{path}?w={current}"), "no-cache"),
+                (format!("{path}?v={older}&v={current}"), "no-cache"),
+                (
+                    format!("{path}?v={current}"),
+                    "public, max-age=31536000, immutable",
+                ),
+                (
+                    format!("{path}?x=1&v={current}"),
+                    "public, max-age=31536000, immutable",
+                ),
+            ] {
+                let resp = f.ui.handle(get(&address)).await;
+                assert_eq!(resp.status(), StatusCode::OK, "{address}");
+                assert_eq!(resp.headers()["content-type"], kind, "{address}");
+                assert_eq!(resp.headers()["cache-control"], cache, "{address}");
+                assert_eq!(body_text(resp).await, text, "{address}");
+            }
+        }
+    }
+
+    /// The addresses a page links need no session, before setup or after it, and a host that is
+    /// not allowed is still refused on them.
+    #[tokio::test]
+    async fn the_linked_files_need_no_session_and_still_pass_the_host_check() {
+        let f = fixture(None).await;
+        let page = body_text(f.ui.handle(get("/ui/signin")).await).await;
+        let before = before_setup(None).await;
+        for (address, _) in linked_files(&page) {
+            for ui in [&f.ui, &before.ui] {
+                let resp = ui.handle(get(&address)).await;
+                assert_eq!(resp.status(), StatusCode::OK, "{address}");
+                let rebound = with_header(get(&address), "host", "rebind.attacker.example");
+                let resp = ui.handle(rebound).await;
+                assert_eq!(resp.status(), StatusCode::MISDIRECTED_REQUEST, "{address}");
+            }
         }
     }
 
@@ -1349,6 +1514,14 @@ mod tests {
             get("/ui/title/m/1/availability"),
             get("/ui/static/app.css"),
             get("/ui/static/app.js"),
+            get(&format!(
+                "/ui/static/app.css?v={}",
+                http::fingerprint(APP_CSS)
+            )),
+            get(&format!(
+                "/ui/static/app.js?v={}",
+                http::fingerprint(APP_JS)
+            )),
         ];
         for req in requests {
             let what = format!("{} {}", req.method(), req.uri());
@@ -1371,8 +1544,10 @@ mod tests {
             assert_eq!(h["x-frame-options"], "DENY", "{what}");
             assert_eq!(h["x-content-type-options"], "nosniff", "{what}");
             assert_eq!(h["referrer-policy"], "same-origin", "{what}");
-            let cache = if what.contains("/ui/static/") {
-                "public, max-age=3600"
+            let cache = if what.contains("/ui/static/") && what.contains("?v=") {
+                "public, max-age=31536000, immutable"
+            } else if what.contains("/ui/static/") {
+                "no-cache"
             } else {
                 "no-store"
             };
@@ -1420,8 +1595,13 @@ mod tests {
             assert!(page.contains(link), "{link}");
         }
         assert!(page.contains("action=\"/ui/signout\""));
-        assert!(page.contains("href=\"/ui/static/app.css\""));
-        assert!(page.contains("src=\"/ui/static/app.js\""));
+        let css = format!(
+            "href=\"/ui/static/app.css?v={}\"",
+            http::fingerprint(APP_CSS)
+        );
+        let js = format!("src=\"/ui/static/app.js?v={}\"", http::fingerprint(APP_JS));
+        assert!(page.contains(&css), "{css} in {page}");
+        assert!(page.contains(&js), "{js} in {page}");
 
         // Users is for admins only, and a page without a user has no navigation.
         let page = layout(

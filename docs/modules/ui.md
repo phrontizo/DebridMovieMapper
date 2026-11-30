@@ -20,7 +20,13 @@ The check behind that answer ranks the releases (`AcquisitionEngine::rank_candid
 2. A POST that `http::is_cross_origin` flags answers 403 before any route runs, sign-in and sign-out included.
    It is flagged when `Sec-Fetch-Site` is `cross-site`, or when an `Origin` is present and its host and port differ from `Host` (the scheme's default port is evened out).
    A POST with neither header is let through.
-3. `GET /ui/static/app.css`, `GET /ui/static/app.js` and `GET /ui/static/tmdb.svg` need no session and carry `Cache-Control: public, max-age=3600`.
+3. `GET /ui/static/app.css`, `GET /ui/static/app.js` and `GET /ui/static/tmdb.svg` need no session.
+   Every page links the stylesheet and the script with a fingerprint of the content this build serves as `v`, such as `/ui/static/app.css?v=0123456789abcdef`, so a new build's page asks for an address no browser has kept.
+   The fingerprint is the standard library's default hash of the file as 16 hex digits (`http::fingerprint`), worked out once for each file.
+   The two routes answer for the path whatever the query says, with the current content.
+   A request whose `v` is the current fingerprint carries `Cache-Control: public, max-age=31536000, immutable`.
+   One with another `v`, or none, carries `Cache-Control: no-cache`, so the browser checks an address from an older page, or one typed by hand, again each time, and it never pins an old file.
+   `tmdb.svg` carries `Cache-Control: public, max-age=3600`.
 4. Every path under `/ui/api/jellyfin/webhook/` goes to the Jellyfin webhook (below), for any method, which needs no session and never leads to setup.
 5. The setup pages, `/ui/setup` and anything under `/ui/setup/` (`pages::setup::is_setup_path`), need no session while first-start setup is not finished, and redirect to `/ui/library` once it is.
    Until it is finished, every other path, sign-in and sign-out included, redirects to `/ui/setup` for any method.
