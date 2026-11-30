@@ -391,7 +391,10 @@ async fn switch(
 /// Move the library to the account of `debrid`'s token, whose id is `account` (rules 30 and 31),
 /// once the admin has confirmed it. In order: take the run gate for writing, waiting at most
 /// [`SWITCH_BOUND`] for the runs in flight ([`AppError::LibraryBusy`] when they do not end, and
-/// nothing has changed); take the saves lock; load the record as stored now and put `debrid` and
+/// nothing has changed); take the saves lock; load the record as stored now. A record whose
+/// provider group is no longer `against`, the one the move was decided against (another tab saved
+/// the release search meanwhile, say), changes nothing and gives [`Started::ChangedMeanwhile`], so
+/// the move never puts back a group the admin did not confirm. Otherwise put `debrid` and
 /// `account` in it. A record that already names this provider and account moves nothing and is
 /// saved as `AppState::change_settings` saves it. Otherwise the switch is made ([`switch`]), which
 /// makes the move's state ([`next_state`]). From then on the old account's client gets no call, and
@@ -402,13 +405,24 @@ pub async fn start(
     app: &AppState,
     debrid: DebridSettings,
     account: String,
-) -> Result<(), AppError> {
+    against: DebridSettings,
+) -> Result<Started, AppError> {
     let app = app.clone();
     in_own_task(DEBRID_ACCOUNT, async move {
-        start_in(&app, debrid, account).await
+        start_in(&app, debrid, account, against).await
     })
     .await
     .unwrap_or_else(|| Err(AppError::Task(stopped_part_way(DEBRID_ACCOUNT))))
+}
+
+/// What a confirmed [`start`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Started {
+    /// The move was made, or, for the account the record already names, the values saved.
+    Made,
+    /// The record's provider group is no longer the one the move was decided against, as when a
+    /// save of the release search came between the form and its confirmation: nothing changed.
+    ChangedMeanwhile,
 }
 
 /// What the switches of this module are, for [`in_own_task`] and [`stopped_part_way`].
@@ -448,7 +462,12 @@ pub(crate) async fn in_own_task<T: Send + 'static>(
 }
 
 /// [`start`]'s work, in its own task.
-async fn start_in(app: &AppState, debrid: DebridSettings, account: String) -> Result<(), AppError> {
+async fn start_in(
+    app: &AppState,
+    debrid: DebridSettings,
+    account: String,
+    against: DebridSettings,
+) -> Result<Started, AppError> {
     let Some(_switch) = app.run_gate.switch(SWITCH_BOUND).await else {
         info!(
             "The library stayed busy for {}s, so it was not moved to another debrid account",
@@ -458,13 +477,19 @@ async fn start_in(app: &AppState, debrid: DebridSettings, account: String) -> Re
     };
     let saves = app.connections.lock_saves().await;
     let mut record = app.stored_settings(&saves).await?;
+    if record.debrid != against {
+        info!("The provider settings changed since the move was asked for, so nothing was moved");
+        return Ok(Started::ChangedMeanwhile);
+    }
     let stays = names_account(&record, &debrid, &account);
     record.debrid = debrid;
     record.identity.debrid_account = Some(account);
     if stays {
-        return app.put_settings(&saves, record).await;
+        app.put_settings(&saves, record).await?;
+        return Ok(Started::Made);
     }
-    switch(app, &saves, record).await
+    switch(app, &saves, record).await?;
+    Ok(Started::Made)
 }
 
 /// What [`save_over_empty_library`] did.
@@ -1079,6 +1104,23 @@ mod tests {
     use crate::watchlist::EntryOrigin;
     use std::sync::Arc;
 
+    /// [`super::start`] confirmed against the provider group the record holds now, as a
+    /// confirmation sent with no save in between is. It takes the place of the glob import's
+    /// function in these tests; the test of a confirmation after another save calls the other
+    /// directly.
+    async fn start(
+        app: &AppState,
+        debrid: DebridSettings,
+        account: String,
+    ) -> Result<Started, AppError> {
+        let against = crate::settings::load(&app.store)
+            .await
+            .unwrap()
+            .map(|s| s.debrid)
+            .unwrap_or_default();
+        super::start(app, debrid, account, against).await
+    }
+
     /// The settings record of the test apps' own connections (TorBox's token `tb` and the TMDB key
     /// `k`), whose account is `acct-old`.
     fn old_record() -> Settings {
@@ -1469,6 +1511,38 @@ mod tests {
         assert_eq!(now.2, before.2, "the owned records and the move's state");
         assert!(Arc::ptr_eq(&app.config.get(), config), "the configuration");
         assert_eq!(app.connections.account_changes(), 0);
+    }
+
+    /// B-M1 of the final review: a confirmation sent after another save of the provider group
+    /// (here the release search's interval, from another tab) moves nothing and saves nothing, so
+    /// the move cannot put back the group as the form saw it up to ten minutes earlier.
+    #[tokio::test]
+    async fn a_confirmation_after_another_save_of_the_provider_group_moves_nothing() {
+        let store = Store::in_memory();
+        let app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        store
+            .put_owned("aaaa".into(), owned(MediaKind::Movie, 1, None, &[]))
+            .await
+            .unwrap();
+        let against = old_record().debrid;
+        let mut saved_meanwhile = old_record();
+        saved_meanwhile.debrid.scraper_min_interval_ms = 4_000;
+        crate::settings::save(&store, &saved_meanwhile)
+            .await
+            .unwrap();
+        let before = as_it_is(&app).await;
+        let config = app.config.get();
+
+        let started = super::start(&app, new_debrid(), "acct-new".into(), against)
+            .await
+            .unwrap();
+
+        assert_eq!(started, Started::ChangedMeanwhile);
+        unchanged(&app, &before, &config).await;
+        assert_eq!(
+            crate::settings::load(&store).await.unwrap(),
+            Some(saved_meanwhile)
+        );
     }
 
     /// Decision 2: while a run holds the gate past the bound, the move gives up and changes

@@ -1140,6 +1140,10 @@ pub struct Store {
     /// intents from those an earlier process left (see [`Store::local_staging_age`]) without
     /// comparing wall-clock seconds, which a clock step or a same-second start would get wrong.
     local_staging: LocalStaging,
+    /// How many more reads of the setup mark succeed before every later one fails, `usize::MAX`
+    /// for no end ([`Store::fail_setup_mark_reads_after`]). Shared by every clone.
+    #[cfg(test)]
+    setup_mark_reads_left: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Per lowercased hash: when this process opened its staging intent (monotonic) and the claim's
@@ -1182,6 +1186,8 @@ impl Store {
         Ok(Store {
             db: Arc::new(db),
             local_staging: LocalStaging::default(),
+            #[cfg(test)]
+            setup_mark_reads_left: Arc::new(usize::MAX.into()),
         })
     }
 
@@ -1202,6 +1208,7 @@ impl Store {
         Ok(Store {
             db,
             local_staging: LocalStaging::default(),
+            setup_mark_reads_left: Arc::new(usize::MAX.into()),
         })
     }
 
@@ -3939,6 +3946,17 @@ impl Store {
     /// reading as not finished. The UI uses it, since an unread mark taken for an unfinished setup
     /// would lead every page to setup's.
     pub async fn try_setup_finished_at(&self) -> Result<Option<u64>, AppError> {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            match self.setup_mark_reads_left.load(SeqCst) {
+                0 => return Err(AppError::Task("the setup mark could not be read".into())),
+                usize::MAX => {}
+                _ => {
+                    self.setup_mark_reads_left.fetch_sub(1, SeqCst);
+                }
+            }
+        }
         let db = self.db.clone();
         let r = tokio::task::spawn_blocking(move || -> Result<Option<u64>, redb::Error> {
             let txn = db.begin_read()?;
@@ -3947,6 +3965,14 @@ impl Store {
         })
         .await;
         Ok(Self::flatten_join(r)?.filter(|&at| at != 0))
+    }
+
+    /// Test helper: the next `reads` reads of the setup mark succeed, and every one after them
+    /// fails, as a read the database refuses does.
+    #[cfg(test)]
+    pub(crate) fn fail_setup_mark_reads_after(&self, reads: usize) {
+        self.setup_mark_reads_left
+            .store(reads, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Test helper; production sets the value in `commit_setup`.

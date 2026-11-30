@@ -184,7 +184,7 @@ Until v2 is released, `:latest` in this example is the 1.x image, which has no `
 
 Then open `http://localhost:8080/ui`. [First-start setup](#first-start-setup) asks for an admin, then for the provider (Real-Debrid or TorBox) and its token, the TMDB key and, if you want it, Jellyfin, and later for the rest of the settings.
 
-> ⚠️ Until setup is finished, anyone who can reach the port can run it and type tokens into it. The example publishes the port on `127.0.0.1` only; finish setup before you make the port reachable from anywhere else.
+> ⚠️ Until setup is finished, anyone who can reach the port can run it and type tokens and addresses into it: a Jellyfin address the service then sends requests to, and a release search address and proxy that every release search uses after setup until you change them. The example publishes the port on `127.0.0.1` only; finish setup before you make the port reachable from anywhere else.
 
 > ⚠️ The WebDAV endpoint is **unauthenticated** and proxies media fetches, so the example binds it to `127.0.0.1` (host-local only). Do not expose it to an untrusted network — if a remote consumer needs access, put it behind a reverse proxy with authentication, or restrict it to a private network.
 
@@ -246,7 +246,7 @@ compose.yml runs the `:latest` image, which until the v2 release is the 1.x line
 
 4. Access Jellyfin at `http://localhost:8096` and add `/media` as a library path. For instant library updates and Jellyfin's watch history, also create an API key in Jellyfin's dashboard (optional)
 
-5. With the v2 image (the `compose.override.yml` above; the 1.x image behind `:latest` has no web UI), open `http://localhost:8080/ui` and run first-start setup (see [First-start setup](#first-start-setup)). It asks for an admin, then for the provider and its token, the TMDB key and the Jellyfin API key, if you made one: the Jellyfin address and library folder come filled in from compose.yml. Until setup is finished, anyone who can reach the port can run it and type tokens into it; compose.yml publishes the port on `127.0.0.1` only, so finish setup before you change that. Before then, the service fetches nothing and removes nothing, apart from finishing work it already had in flight
+5. With the v2 image (the `compose.override.yml` above; the 1.x image behind `:latest` has no web UI), open `http://localhost:8080/ui` and run first-start setup (see [First-start setup](#first-start-setup)). It asks for an admin, then for the provider and its token, the TMDB key and the Jellyfin API key, if you made one: the Jellyfin address and library folder come filled in from compose.yml. Until setup is finished, anyone who can reach the port can run it and type tokens and addresses into it, among them a Jellyfin address the service sends requests to and a release search address and proxy that it keeps using after setup; compose.yml publishes the port on `127.0.0.1` only, so finish setup before you change that. Before then, the service fetches nothing and removes nothing, apart from finishing work it already had in flight
 
 ### Notes
 

@@ -6,14 +6,16 @@ It reads nothing from the old account, and after the switch the old account's cl
 
 ## Starting a move
 
-`start(app, debrid, account)` takes the provider group's new values and the id of the account the token belongs to, as the Settings page's confirmation holds them (`ui.md`), and builds the record itself, so a save of another group made while the confirmation waited is kept.
+`start(app, debrid, account, against)` takes the provider group's new values, the id of the account the token belongs to and the stored provider group the decision was made against, as the Settings page's confirmation holds them (`ui.md`), and builds the record itself, so a save of another group made while the confirmation waited is kept.
 It takes these steps in order:
 
 1. It takes the run gate for writing (`RunGate::switch`), waiting at most `SWITCH_BOUND` (45 s) for the runs in flight to end.
    The bound is under the minute a reverse proxy commonly waits for an answer, so the admin gets the page's busy answer before the proxy's own error.
    When the runs do not end in time it returns `AppError::LibraryBusy` and nothing has changed (`a_move_gives_up_after_the_bound_and_changes_nothing`).
 2. It takes the saves lock (`Connections::lock_saves`); the run gate always comes first and the saves lock second, and both are held to the end.
-3. It loads the record as it is stored now (`AppState::stored_settings`) and puts `debrid` and `account` in it.
+3. It loads the record as it is stored now (`AppState::stored_settings`).
+   A record whose provider group is no longer `against`, the group the confirmed decision was made against, changes nothing and gives `Started::ChangedMeanwhile`, so a save of the release search made between the form and its confirmation is never put back (`a_confirmation_after_another_save_of_the_provider_group_moves_nothing`).
+   Otherwise it puts `debrid` and `account` in it.
    When the record already names this provider and this account there is nothing to move, and the values are saved as `AppState::change_settings` saves them (`a_token_for_the_account_the_record_names_saves_the_values_and_moves_nothing`).
 4. It builds the new clients (`AppState::build_settings`); a client that cannot be built changes nothing.
 5. It makes the move's state (`next_state`): every owned record as an item (`plan`), and every release a move still running waits for, each release once, less those of a title that is leaving, counted afresh (rule 36, `a_second_move_starts_from_the_copies_held_then_and_the_releases_still_waiting`).

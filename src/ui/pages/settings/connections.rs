@@ -232,12 +232,14 @@ pub(crate) const SERVER_MOVE_BUSY: &str = "The Jellyfin sync was busy for 45 sec
 /// secret and no id.
 pub(crate) enum PendingChange {
     /// A move to another debrid account of the provider `kind`: the provider group's new values,
-    /// and the account's id.
+    /// the account's id, and the stored provider group the decision was made against (`against`),
+    /// which the confirmation checks the record still holds.
     Account {
         kind: ProviderKind,
         debrid: DebridSettings,
         account: String,
         basis: Basis,
+        against: DebridSettings,
     },
     /// A move to another Jellyfin server: the Jellyfin group's new values, and the server's id.
     Server {
@@ -265,12 +267,14 @@ impl std::fmt::Debug for PendingChange {
                 debrid,
                 account,
                 basis,
+                against,
             } => f
                 .debug_struct("Account")
                 .field("kind", kind)
                 .field("debrid", debrid)
                 .field("account", &hidden(account))
                 .field("basis", basis)
+                .field("against", against)
                 .finish(),
             PendingChange::Server {
                 jellyfin,
@@ -408,7 +412,7 @@ impl Outcome {
     }
 
     /// The record or the library changed while the connection was tested (409).
-    fn changed() -> Self {
+    pub(crate) fn changed() -> Self {
         Outcome::Refused {
             status: StatusCode::CONFLICT,
             errors: Vec::new(),
@@ -601,7 +605,7 @@ pub(super) async fn save_connection(
         } => {
             let refused = Refused {
                 group,
-                sent: form,
+                sent: Some(form),
                 errors: &errors,
                 alert: alert.as_deref(),
             };
@@ -851,6 +855,7 @@ fn decide_debrid(
                     } else {
                         Basis::Known
                     },
+                    against: s.debrid.clone(),
                 })))
             }
         }
@@ -1116,8 +1121,11 @@ pub(super) async fn confirm(ctx: &Ctx, form: &Form, session: Option<&str>) -> Re
     };
     match change {
         PendingChange::Account {
-            debrid, account, ..
-        } => start_account_move(ctx, debrid, account).await,
+            debrid,
+            account,
+            against,
+            ..
+        } => start_account_move(ctx, debrid, account, against).await,
         PendingChange::Server {
             jellyfin, server, ..
         } => start_server_move(ctx, jellyfin, server, session).await,
@@ -1127,16 +1135,37 @@ pub(super) async fn confirm(ctx: &Ctx, form: &Form, session: Option<&str>) -> Re
 /// Start the move to another debrid account that the admin confirmed (rules 30 to 36), with the
 /// provider group's new values `debrid` and the account's id `account` (`account_move::start`).
 /// Once it has switched, the admin is sent back to the Settings page, which shows how far the move
-/// has got. A library that stays busy past the bound answers 503 and saves nothing; any other
-/// failure answers as a save that failed does.
-async fn start_account_move(ctx: &Ctx, debrid: DebridSettings, account: String) -> Response<Body> {
-    match crate::account_move::start(&ctx.app, debrid, account).await {
-        Ok(()) => {
+/// has got. A record whose provider group is no longer `against`, the one the move was decided
+/// against, as after a save of the release search from another tab, answers 409 with [`CHANGED`]
+/// and changes nothing. A library that stays busy past the bound answers 503 and saves nothing;
+/// any other failure answers as a save that failed does.
+async fn start_account_move(
+    ctx: &Ctx,
+    debrid: DebridSettings,
+    account: String,
+    against: DebridSettings,
+) -> Response<Body> {
+    use crate::account_move::Started;
+    match crate::account_move::start(&ctx.app, debrid, account, against).await {
+        Ok(Started::Made) => {
             info!(
                 "User {} confirmed a move to another debrid account",
                 ctx.user.id
             );
             redirect(&format!("{SETTINGS}?saved={}", Group::Debrid.slug()))
+        }
+        Ok(Started::ChangedMeanwhile) => {
+            info!(
+                "User {} confirmed a move to another debrid account, and the provider settings \
+                 had changed since the form was sent; nothing was saved",
+                ctx.user.id
+            );
+            message(
+                StatusCode::CONFLICT,
+                Some(&ctx.user),
+                "Settings changed",
+                html! { (CHANGED) " " a href=(SETTINGS) { "Back to the settings." } },
+            )
         }
         Err(AppError::LibraryBusy) => message(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1452,6 +1481,41 @@ mod tests {
             quality: None,
         };
         store.put_owned(hash.to_string(), record).await.unwrap();
+    }
+
+    /// B-M1 of the final review: a confirmation of a move sent after another save of the provider
+    /// group, here the release search's interval from another tab, answers 409 with the sentence
+    /// that the settings changed meanwhile, and changes nothing: the save in between is kept, the
+    /// account is not switched and the library keeps its copy.
+    #[tokio::test]
+    async fn a_move_confirmed_after_another_save_of_the_provider_group_changes_nothing() {
+        let f = fixture_with(&connected()).await;
+        let _fakes = Fakes::start(&f).await;
+        own(&f.store, "aaaa").await;
+        let resp = f
+            .post("/ui/settings/debrid", "provider=torbox&token=tok-other")
+            .await;
+        let id = move_id(&body_text(resp).await);
+        let resp = f
+            .post(
+                "/ui/settings/debrid",
+                "provider=torbox&token=&scraper_min_interval_ms=4000",
+            )
+            .await;
+        assert_eq!(location(&resp), "/ui/settings?saved=debrid");
+        let between = f.store.raw_ui_setting_row(SETTINGS_KEY);
+
+        let resp = f.post(CONFIRM, &format!("move={id}")).await;
+
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = body_text(resp).await;
+        assert!(body.contains(CHANGED), "{body}");
+        assert_page_wording(&body);
+        assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), between);
+        assert_eq!(f.stored().await.debrid.scraper_min_interval_ms, 4_000);
+        assert_eq!(f.stored().await.debrid.token.as_deref(), Some("tb"));
+        assert_eq!(f.app.connections.account_changes(), 0);
+        assert!(f.store.has_owned().await.unwrap());
     }
 
     /// C-M4 of the final review: right after a switch every release waits in the move and the
@@ -2312,6 +2376,11 @@ mod tests {
             },
             account: "acct-held".into(),
             basis: Basis::Known,
+            against: crate::settings::DebridSettings {
+                provider: Some("torbox".into()),
+                token: Some("tok-against".into()),
+                ..Default::default()
+            },
         };
         let id = moves.hold("alex", change(), now);
         assert!(moves.take(&id, "kim", now).is_none(), "another admin's");
@@ -2331,7 +2400,9 @@ mod tests {
         assert!(moves.take(&second, "alex", now).is_some());
         let shown = format!("{:?}", change());
         assert!(
-            !shown.contains("tok-held") && !shown.contains("acct-held"),
+            !shown.contains("tok-held")
+                && !shown.contains("acct-held")
+                && !shown.contains("tok-against"),
             "{shown}"
         );
         let server = PendingChange::Server {

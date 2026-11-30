@@ -70,10 +70,14 @@ pub(crate) const READ_FAILED: &str = "The provider could not be read, so the lib
 /// How often the waiting library step asks again, in seconds.
 const READING_REFRESH_SECS: u32 = 5;
 
-/// On the users step after a change of the Jellyfin connection took the draft's links away.
+/// On the users step after a change of the Jellyfin connection took the draft's links away. The
+/// users step has no control that links a user already in the draft, so it says how each is linked
+/// again: a user by being added again, the admin through the admin step.
 pub(crate) const UNLINKED: &str = "The Jellyfin connection changed, so every link to a Jellyfin \
-     account was taken away, and a user with no password of their own was taken out of setup. \
-     Link the users again here.";
+     account was taken away, and a user with no password of their own was taken out of setup. To \
+     link a user again, remove them and add them back with their Jellyfin account, and with their \
+     password if they had one. To link the admin again, use Back to reach the admin step and send \
+     it again with their Jellyfin account and password.";
 
 /// What a confirmation answers when it cannot tell which Jellyfin server is in use: the settings
 /// could not be read, or the record names none and Jellyfin did not answer.
@@ -341,7 +345,7 @@ where
                 connections_screen(ui, &s, StatusCode::OK, None).await
             }
             SETTINGS if s.reached(SetupStep::Confirm) => {
-                settings_screen(ui, &s, StatusCode::OK, None).await
+                settings_screen(ui, &s, StatusCode::OK, None, false).await
             }
             SETUP => show(ui, &s, now).await,
             _ => redirect(SETUP),
@@ -363,9 +367,15 @@ where
     // Owned, so the connections screen's save can hand it to the task it runs in.
     let draft_lock = ui.setup_draft.clone().lock_owned().await;
     // A confirmation may have finished setup while this form waited for the lock; a draft saved
-    // now, holding a password hash, would never be read or removed.
-    if ui.app.store.setup_finished_at().await.is_some() {
-        return redirect("/ui/library");
+    // now, holding a password hash, would never be read or removed. A mark that cannot be read is
+    // not taken for an unfinished setup, as the UI's own check before the page takes none.
+    match ui.app.store.try_setup_finished_at().await {
+        Ok(Some(_)) => return redirect("/ui/library"),
+        Ok(None) => {}
+        Err(e) => {
+            warn!("A setup form could not read whether first-start setup is finished: {e}");
+            return crate::ui::store_unreadable();
+        }
     }
     let mut s = match Setup::load(ui, config).await {
         Ok(s) => s,
@@ -453,7 +463,7 @@ async fn show(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
                 }
             }
             if !s.draft.settings_done {
-                return settings_screen(ui, s, StatusCode::OK, None).await;
+                return settings_screen(ui, s, StatusCode::OK, None, false).await;
             }
             confirm_page(ui, s, now, None).await
         }
@@ -1296,14 +1306,15 @@ fn thousands(n: usize) -> String {
     out
 }
 
-/// How far the first read of the library has got, in words.
-fn reading_text(identified: usize, total: usize) -> String {
+/// How far the first read of the library has got, in words: how many of the listing's torrents
+/// were checked, identified or not.
+fn reading_text(checked: usize, total: usize) -> String {
     if total == 0 {
         return "The library is being read for the first time.".to_string();
     }
     format!(
-        "The library is being read for the first time: {} of {} identified.",
-        thousands(identified.min(total)),
+        "The library is being read for the first time: {} of {} checked.",
+        thousands(checked.min(total)),
         thousands(total)
     )
 }
@@ -1314,7 +1325,7 @@ fn reading_text(identified: usize, total: usize) -> String {
 /// `Refresh` header, which a browser follows as it does a meta refresh.
 fn library_waiting(ui: &UiService, s: &Setup) -> Response<Body> {
     let scan = &ui.app.first_scan;
-    let (identified, total) = scan.progress();
+    let (checked, total) = scan.progress();
     let mut resp = setup_page(
         StatusCode::OK,
         s,
@@ -1325,7 +1336,7 @@ fn library_waiting(ui: &UiService, s: &Setup) -> Response<Body> {
                 p.problem role="alert" { (READ_FAILED) }
                 p { a href=(CONNECTIONS) { "Check the connections." } }
             } @else {
-                p role="status" { (reading_text(identified, total)) }
+                p role="status" { (reading_text(checked, total)) }
                 p { (READING_WAIT) }
             }
             div.actions { (back_button()) }
@@ -1624,6 +1635,26 @@ mod tests {
         put_draft(&f.store, &d).await;
         f.ui.handle(post("/ui/setup/back", "")).await;
         assert_eq!(step().await, SetupStep::Trakt);
+    }
+
+    /// B-M3 of the final review: under the draft lock a setup POST checks again that setup is not
+    /// finished, since a confirmation may have finished it while the POST waited. A mark that
+    /// cannot be read then is not taken for an unfinished setup: the POST answers as the UI
+    /// answers a store it cannot read, and writes nothing.
+    #[tokio::test]
+    async fn a_setup_post_that_cannot_read_the_mark_under_the_draft_lock_writes_nothing() {
+        let f = before_setup(None).await;
+        // The UI's own check before the page reads the mark once; the check under the lock fails.
+        f.store.fail_setup_mark_reads_after(1);
+        let resp =
+            f.ui.handle(post("/ui/setup/admin", "name=Sam&password=password1"))
+                .await;
+        f.store.fail_setup_mark_reads_after(usize::MAX);
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body_text(resp)
+            .await
+            .contains("The library could not be read. Try again."));
+        assert_eq!(f.store.ui_setting(SETUP_DRAFT).await, None);
     }
 
     // Notes ruling 3
@@ -3633,7 +3664,7 @@ mod tests {
         d.step = SetupStep::Library;
         put_draft(&f.store, &d).await;
         f.app.first_scan.done.store(false, Ordering::SeqCst);
-        f.app.first_scan.identified.store(342, Ordering::SeqCst);
+        f.app.first_scan.checked.store(342, Ordering::SeqCst);
         f.app.first_scan.total.store(1210, Ordering::SeqCst);
 
         let resp = f.ui.handle(get("/ui/setup")).await;
@@ -3643,8 +3674,10 @@ mod tests {
             READING_REFRESH_SECS.to_string()
         );
         let body = body_text(resp).await;
+        // B-M8 of the final review: the count is of the torrents tried, identified or not, so the
+        // sentence says "checked".
         assert!(
-            body.contains("The library is being read for the first time: 342 of 1,210 identified."),
+            body.contains("The library is being read for the first time: 342 of 1,210 checked."),
             "{body}"
         );
         assert!(body.contains(READING_WAIT), "{body}");

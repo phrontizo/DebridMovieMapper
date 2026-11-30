@@ -13,7 +13,7 @@ A move to another Jellyfin server sets it back to 0, since those events were the
 The webhook route sets it, and the Jellyfin job reads it to back its full read off to hourly (`scheduler.md`).
 It is kept in memory, so a restart starts with none.
 `first_scan` is an `Arc<FirstScan>`: how far the first read of the library has got, which setup's library step waits for (rule 25 of the settings design, `ui.md`).
-It holds `done`, `identified`, `total` and `failed`, which the scan loop sets (`tasks.md`); `account_changed` starts it again with `FirstScan::restart`, and it is kept in memory, so a process that starts again reads the library again.
+It holds `done`, `checked` (the torrents of the listing tried so far, identified or not), `total` and `failed`, which the scan loop sets (`tasks.md`); `account_changed` starts it again with `FirstScan::restart`, and it is kept in memory, so a process that starts again reads the library again.
 `env_moved` names the moved variables the environment sets (`settings::env_set`), read once by `build`, which setup's settings screen lists as no longer needed (rule 28); it holds no value.
 
 `AppState::build(store, stored, env)` is what start-up builds once the settings record is loaded (`main.md`).

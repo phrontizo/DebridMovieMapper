@@ -17,9 +17,10 @@ use crate::store::Store;
 use crate::ui::http::{redirect, Form};
 use crate::ui::pages::message;
 use crate::ui::pages::settings::{
-    connection_outcome, group_fields, is_ticked, secrets_set, stored_values, test_stored,
-    tick_name, ticks_to_draw, unusable, Connection, Group, Outcome, PendingChange, Place, Saver,
-    SETUP_LIBRARY_BUSY, SETUP_SYNC_BUSY, TICK_NEEDED,
+    connection_outcome, drawn_field, drawn_stale, group_fields, is_ticked, secrets_set,
+    stored_values, test_stored, tick_name, ticks_to_draw, unusable, Connection, Group,
+    GroupRefusal, Outcome, PendingChange, Place, Saver, SETUP_LIBRARY_BUSY, SETUP_SYNC_BUSY,
+    STALE_FORM, TICK_NEEDED,
 };
 use crate::ui::UiService;
 use dav_server::body::Body;
@@ -48,10 +49,34 @@ pub(crate) const TMDB_NEEDED: &str = "Type a TMDB key: setup cannot go on withou
 const SETTINGS_INTRO: &str = "The service runs with these settings, each filled in from the \
      environment where a value was set there. After setup, the Settings page changes any of them.";
 
-/// Rule 27, on the settings screen.
+/// Rule 27, on the settings screen, while both switches are on.
 pub(crate) const SETTINGS_DEFAULTS: &str = "The upgrade engine and the removal of duplicates are \
      on. Going on from this screen says you have read what each of them deletes, as the sentences \
      below say.";
+
+/// Rule 27 on the settings screen, said of the two switches going on stands for that are on in
+/// `upgrades`, the record the screen shows: none when neither is on, so the sentence is true of the
+/// switches drawn below it.
+pub(crate) fn settings_defaults(
+    upgrades: &crate::settings::UpgradeSettings,
+) -> Option<&'static str> {
+    let on = |switch: DeletingSwitch| switch.is_on(upgrades);
+    match (
+        on(DeletingSwitch::UpgradeEngine),
+        on(DeletingSwitch::RemoveDuplicates),
+    ) {
+        (true, true) => Some(SETTINGS_DEFAULTS),
+        (true, false) => Some(
+            "The upgrade engine is on. Going on from this screen says you have read what it \
+             deletes, as the sentence below says.",
+        ),
+        (false, true) => Some(
+            "The removal of duplicates is on. Going on from this screen says you have read what \
+             it deletes, as the sentence below says.",
+        ),
+        (false, false) => None,
+    }
+}
 
 /// Rule 28, above the moved variables the environment sets.
 pub(crate) const NO_LONGER_NEEDED: &str = "These environment variables are set, and the service \
@@ -221,7 +246,9 @@ pub(super) async fn post_connections(
 
 /// A move [`connection_outcome`] handed back, made at once, since setup asks for no confirmation
 /// (decision 3 of Task 10), as the outcome of the save. Another debrid account's token goes
-/// through `account_move::start`, which before setup is finished brings nothing over. Another
+/// through `account_move::start`, which before setup is finished brings nothing over, and which
+/// changes nothing when the provider group is no longer the one the move was decided against
+/// (answered as a record that changed meanwhile, [`Outcome::changed`]). Another
 /// Jellyfin server goes through `jellyfin_move::move_to_server`, which takes the Jellyfin gate for
 /// writing and saves the record with the server's id; with no user in the store it links nobody
 /// and notes no watch mark, so it is given no account of the new server. Either switch that finds
@@ -234,9 +261,13 @@ async fn make_move(app: &AppState, change: PendingChange, now: u64) -> Outcome {
     };
     match change {
         PendingChange::Account {
-            debrid, account, ..
-        } => match crate::account_move::start(app, debrid, account).await {
-            Ok(()) => Outcome::Saved { cleared: false },
+            debrid,
+            account,
+            against,
+            ..
+        } => match crate::account_move::start(app, debrid, account, against).await {
+            Ok(crate::account_move::Started::Made) => Outcome::Saved { cleared: false },
+            Ok(crate::account_move::Started::ChangedMeanwhile) => Outcome::changed(),
             Err(AppError::LibraryBusy) => busy(SETUP_LIBRARY_BUSY),
             Err(e) => Outcome::Failed(e),
         },
@@ -508,12 +539,14 @@ fn changes_to_mark(connection: Connection, form: &Form, stored: &Settings) -> Ch
 /// duplicates draw no tick, since going on stands for it; the resolution downgrade draws its tick
 /// while it is off, as on the page. It ends with the moved variables the environment sets
 /// (`AppState::env_moved`), by name. With `problems`, the form as it was sent and why it was
-/// refused.
+/// refused. With `stale`, the screen is drawn as the record holds it now, under [`STALE_FORM`],
+/// since the form sent was drawn before another save of one of its groups.
 pub(super) async fn settings_screen(
     ui: &UiService,
     s: &Setup,
     status: StatusCode,
     problems: Option<&Problems<'_>>,
+    stale: bool,
 ) -> Response<Body> {
     let stored = match stored_record(&ui.app.store).await {
         Ok(stored) => stored,
@@ -538,9 +571,14 @@ pub(super) async fn settings_screen(
         html! {
             h2 { "Settings" }
             p { (SETTINGS_INTRO) }
-            p { (SETTINGS_DEFAULTS) }
+            @if let Some(defaults) = settings_defaults(&stored.upgrades) {
+                p { (defaults) }
+            }
             @if problems.is_some() {
                 p.problem role="alert" { (SETTINGS_REFUSED) }
+            }
+            @if stale {
+                p.problem role="alert" { (STALE_FORM) }
             }
             form method="post" action=(SETTINGS) {
                 @for group in SETTINGS_GROUPS {
@@ -599,13 +637,27 @@ pub(super) async fn post_settings(ui: &UiService, mut s: Setup, form: &Form) -> 
                 .flatten()
                 .flatten()
                 .collect();
-        return settings_screen(ui, &s, StatusCode::BAD_REQUEST, Some(&refusal(errors))).await;
+        return settings_screen(
+            ui,
+            &s,
+            StatusCode::BAD_REQUEST,
+            Some(&refusal(errors)),
+            false,
+        )
+        .await;
     };
     // The save runs in a task of its own (`AppState::change_settings`), so its change owns what it
     // reads of the form.
     let ticks: Vec<DeletingSwitch> = DeletingSwitch::ALL
         .into_iter()
         .filter(|switch| stands_for_tick(*switch) || is_ticked(form.get(tick_name(*switch))))
+        .collect();
+    let drawn: Vec<(Group, Option<String>)> = SETTINGS_GROUPS
+        .into_iter()
+        .map(|group| {
+            let sent = drawn_field(group).and_then(|name| form.get(name));
+            (group, sent.map(str::to_string))
+        })
         .collect();
     let (quality, library, upgrades, advanced) = (
         quality.clone(),
@@ -616,6 +668,12 @@ pub(super) async fn post_settings(ui: &UiService, mut s: Setup, form: &Form) -> 
     let saved = ui
         .app
         .change_settings(move |record| {
+            if drawn
+                .iter()
+                .any(|(group, sent)| drawn_stale(*group, sent.as_deref(), record))
+            {
+                return Err(GroupRefusal::Stale);
+            }
             let ticked = |switch| ticks.contains(&switch);
             let refused: Vec<FieldError> = unticked(&record.upgrades, &upgrades, &ticked)
                 .into_iter()
@@ -625,7 +683,7 @@ pub(super) async fn post_settings(ui: &UiService, mut s: Setup, form: &Form) -> 
                 })
                 .collect();
             if !refused.is_empty() {
-                return Err(refused);
+                return Err(GroupRefusal::Fields(refused));
             }
             record.quality = quality;
             record.library = library;
@@ -640,8 +698,21 @@ pub(super) async fn post_settings(ui: &UiService, mut s: Setup, form: &Form) -> 
             s.draft.settings_done = true;
             save(ui, &s.draft).await
         }
-        Err(SettingsNotChanged::Refused(errors)) => {
-            settings_screen(ui, &s, StatusCode::BAD_REQUEST, Some(&refusal(errors))).await
+        Err(SettingsNotChanged::Refused(GroupRefusal::Fields(errors))) => {
+            settings_screen(
+                ui,
+                &s,
+                StatusCode::BAD_REQUEST,
+                Some(&refusal(errors)),
+                false,
+            )
+            .await
+        }
+        Err(SettingsNotChanged::Refused(GroupRefusal::Stale)) => {
+            info!(
+                "Setup's settings screen was sent as drawn before another save; nothing was saved"
+            );
+            settings_screen(ui, &s, StatusCode::CONFLICT, None, true).await
         }
         Err(SettingsNotChanged::Failed(e)) => {
             warn!("Setup could not save the settings: {e}");
@@ -1651,10 +1722,49 @@ mod tests {
         assert!(body_text(resp).await.contains(SETTINGS_DEFAULTS));
     }
 
+    /// B-M7 of the final review, on setup's settings screen, through the Settings page's functions:
+    /// a form drawn before another save of one of its groups is refused with 409, saves nothing and
+    /// draws the screen as the record holds it now under the sentence that says so; a form drawn
+    /// after the other save goes through.
+    #[tokio::test]
+    async fn a_settings_screen_drawn_before_another_save_saves_nothing() {
+        let record = seeded();
+        let f = before_setup(None).await;
+        crate::settings::save(&f.store, &record).await.unwrap();
+        let mut d = draft(vec![admin()]);
+        d.settings_done = false;
+        put_draft(&f.store, &d).await;
+        let stale = settings_form(&record, &[("removal_delay_secs", "60")]);
+        assert!(stale.contains("library_drawn="), "{stale}");
+        let mut other = record.clone();
+        other.library.removal_delay_secs = 120;
+        crate::settings::save(&f.store, &other).await.unwrap();
+
+        let resp = f.ui.handle(post("/ui/setup/settings", &stale)).await;
+
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = body_text(resp).await;
+        assert!(body.contains(STALE_FORM), "{body}");
+        assert!(
+            field_block(&body, "removal_delay_secs").contains(r#"value="120""#),
+            "{body}"
+        );
+        assert_eq!(record_of(&f.store).await, other);
+        assert!(!stored_draft(&f.store).await.settings_done);
+
+        let fresh = settings_form(&other, &[("removal_delay_secs", "60")]);
+        let resp = f.ui.handle(post("/ui/setup/settings", &fresh)).await;
+        assert_eq!(location(&resp), "/ui/setup");
+        assert_eq!(record_of(&f.store).await.library.removal_delay_secs, 60);
+    }
+
     /// Rule 27 and decision 5 of Task 10: going on from the settings screen stands for the ticks of
     /// the upgrade engine and the removal of duplicates, whatever the record held before; the
     /// resolution downgrade needs its tick, as on the Settings page. The four groups are saved to
-    /// the record in one save, and a value out of its limits saves nothing.
+    /// the record in one save, and a value out of its limits saves nothing. B-M2 of the final
+    /// review: the sentence above the groups says only what is true of the switches drawn below
+    /// it, so a record with both off draws none, one with one on names that one, and one with both
+    /// on names both.
     #[tokio::test]
     async fn going_on_from_the_settings_screen_stands_for_the_ticks_of_the_two_defaults_that_are_on(
     ) {
@@ -1666,6 +1776,24 @@ mod tests {
         let mut d = draft(vec![admin()]);
         d.settings_done = false;
         put_draft(&f.store, &d).await;
+        let screen = || async { body_text(f.ui.handle(get("/ui/setup/settings")).await).await };
+        let body = screen().await;
+        assert!(!body.contains("Going on from this screen says"), "{body}");
+        let mut one_on = record.clone();
+        one_on.upgrades.dedup_remove_duplicates = true;
+        crate::settings::save(&f.store, &one_on).await.unwrap();
+        assert!(screen().await.contains(
+            "The removal of duplicates is on. Going on from this screen says you have read what \
+             it deletes, as the sentence below says."
+        ));
+        let mut engine_on = record.clone();
+        engine_on.upgrades.upgrade_interval_secs = 86_400;
+        crate::settings::save(&f.store, &engine_on).await.unwrap();
+        assert!(screen().await.contains(
+            "The upgrade engine is on. Going on from this screen says you have read what it \
+             deletes, as the sentence below says."
+        ));
+        crate::settings::save(&f.store, &record).await.unwrap();
 
         let refused = |field: &'static str, sentence: &'static str| {
             move |body: &str| {
@@ -1725,6 +1853,7 @@ mod tests {
         assert_eq!(stored.debrid, record.debrid, "no connection is touched");
         assert!(stored_draft(&f.store).await.settings_done);
         assert_eq!(f.app.config.get().watchlist.removal_delay_secs, 4567);
+        assert!(screen().await.contains(SETTINGS_DEFAULTS), "both on now");
     }
 
     /// Rule 28: the settings screen ends with the moved variables the environment sets, by name,

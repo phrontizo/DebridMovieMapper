@@ -310,7 +310,8 @@ The steps are (rule 24 of the settings design):
    Going on with nothing typed tests the stored token and key once, and going on needs a provider and a TMDB key the service can use.
    The screen says that anyone who can reach it can enter these until setup is finished (rule 26).
    With no user stored there is no confirmation: a token for another account, or another Jellyfin server, is saved at once.
-   Another account starts the first read of the library again and drops the choices made for the old library; another Jellyfin server, or a clear, takes every link to a Jellyfin account away, so the users are linked again.
+   Another account starts the first read of the library again and drops the choices made for the old library; another Jellyfin server, or a clear, takes every link to a Jellyfin account away.
+   The users step then says how each is linked again: a user is removed and added back with their Jellyfin account, and the admin is sent again from the admin step, reached through Back.
 3. The other users, each with a password, a Jellyfin link or both.
 4. The lists a Trakt setup stored, shown only when the database holds any.
    Each stored name goes to a user or is skipped, and its titles become that user's entries.
@@ -320,12 +321,13 @@ The steps are (rule 24 of the settings design):
 6. The finished titles (see "Finished titles" under the rules): the titles of step 5 that every user the table puts them with has finished, and nobody else is partway through, each ticked to go on no list.
    It is shown only when it has a title to offer, and the confirmation cannot be reached before it is sent.
 7. The settings: the quality, library, upgrade and clean-up, and advanced values, in one form with one save.
-   The upgrade engine and the removal of duplicates are on, and going on stands for the tick that says the admin has read what each deletes (rule 27); the resolution downgrade needs its tick when it is turned on.
+   Going on stands for the tick that says the admin has read what the upgrade engine and the removal of duplicates delete (rule 27), and the screen says so of each of the two that is on, and nothing when neither is; the resolution downgrade needs its tick when it is turned on.
    The screen ends with the moved environment variables that are set, by name, and says they are no longer needed (rule 28).
    Until the confirmation the setup gate holds back the upgrade pass, dedup's removals and every fetch, whatever these switches say.
    The selection repoint, which reads the resolution downgrade switch, is not behind the gate; it deletes nothing.
 8. The confirmation: how many titles go on a list, how many leave and on what date, and how many movies and episodes the service will start fetching.
-   Nothing is written until this step is confirmed, and it is written in one transaction (`Store::commit_setup`).
+   The users, their lists and their watch state are written only when this step is confirmed, in one transaction (`Store::commit_setup`).
+   Steps 2 and 7 write the settings record as their screens are sent, and a token for another account forgets the old account's records then.
 
 Until the connections are accepted every step after the admin's shows the connections screen, and the confirmation cannot be reached before the settings are accepted either.
 A token for another account saved during setup changes which account the library is, and deletes nothing in either account.

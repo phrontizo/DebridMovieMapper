@@ -62,7 +62,7 @@ So a tick decides without reading the store, and a build that fails leaves the n
 
 Until the first read of the library is done, a tick keeps `AppState::first_scan` (`app_state.md`), which setup's library step waits for (rule 25 of the settings design).
 A listing that fails sets `failed`, and the next listing that works clears it.
-Once the listing is in, `total` is the number of `downloaded` torrents the tick shows from it, and `identified` the number of those already identified, which each identification the tick tries then raises.
+Once the listing is in, `total` is the number of `downloaded` torrents the tick shows from it, and `checked` the number of those already identified, which each identification the tick tries then raises, whether TMDB names the torrent or not.
 The first tick that listed the account, tried to identify everything the listing holds and ran the account mirror sets `done` (`the_first_read_is_done_once_a_tick_has_listed_identified_and_mirrored`), so an empty account is done on its first tick (`an_empty_account_finishes_the_first_read_on_the_first_tick`).
 A tick that ends before the mirror, a failed listing and a suspect wholesale-empty one set nothing done (`a_failed_or_suspect_listing_does_not_finish_the_first_read`).
 The tick holds the run gate while it sets `done`, so a switch to another account, which starts the read again (`AppState::account_changed`), always comes after it.

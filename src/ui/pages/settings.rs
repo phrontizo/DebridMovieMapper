@@ -688,6 +688,52 @@ fn tick_label(switch: DeletingSwitch) -> &'static str {
     }
 }
 
+/// The value groups, whose forms carry the fingerprint of the group as it was drawn.
+pub(crate) const VALUE_GROUPS: [Group; 4] = [
+    Group::Quality,
+    Group::Library,
+    Group::Upgrades,
+    Group::Advanced,
+];
+
+/// The hidden field of a value group's form that holds the group's fingerprint as the form was
+/// drawn ([`fingerprint`]); `None` for a connection's group.
+pub(crate) fn drawn_field(group: Group) -> Option<&'static str> {
+    match group {
+        Group::Quality => Some("quality_drawn"),
+        Group::Library => Some("library_drawn"),
+        Group::Upgrades => Some("upgrades_drawn"),
+        Group::Advanced => Some("advanced_drawn"),
+        Group::Debrid | Group::Tmdb | Group::Jellyfin => None,
+    }
+}
+
+/// The fingerprint of value group `group` in the record `s`: a hash of the group's stored form,
+/// as 16 hex digits, which a form carries in its [`drawn_field`] so a save can tell whether the
+/// group changed after the form was drawn. No value group holds a secret. `None` for a
+/// connection's group.
+pub(crate) fn fingerprint(group: Group, s: &Settings) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let text = match group {
+        Group::Quality => serde_json::to_string(&s.quality),
+        Group::Library => serde_json::to_string(&s.library),
+        Group::Upgrades => serde_json::to_string(&s.upgrades),
+        Group::Advanced => serde_json::to_string(&s.advanced),
+        Group::Debrid | Group::Tmdb | Group::Jellyfin => return None,
+    }
+    .ok()?;
+    let mut hasher = std::hash::DefaultHasher::new();
+    text.hash(&mut hasher);
+    Some(format!("{:016x}", hasher.finish()))
+}
+
+/// Whether a form of value group `group` that carried the fingerprint `drawn` was drawn from
+/// another state of the group than the record `s` holds now, asked under the saves lock. A form
+/// that carries none, as one built by hand or drawn by a build before this one, is not checked.
+pub(crate) fn drawn_stale(group: Group, drawn: Option<&str>, s: &Settings) -> bool {
+    drawn.is_some_and(|drawn| Some(drawn) != fingerprint(group, s).as_deref())
+}
+
 /// Whether a checkbox's value is a ticked box.
 pub(crate) fn is_ticked(value: Option<&str>) -> bool {
     value.and_then(bool_word) == Some(true)
@@ -755,6 +801,11 @@ pub(crate) fn stored_values(s: &Settings) -> HashMap<&'static str, String> {
             values.insert(name, "on".to_string());
         }
     }
+    for group in VALUE_GROUPS {
+        if let (Some(name), Some(drawn)) = (drawn_field(group), fingerprint(group, s)) {
+            values.insert(name, drawn);
+        }
+    }
     values
 }
 
@@ -786,7 +837,9 @@ pub(crate) fn secrets_set(s: &Settings) -> impl Fn(&str) -> bool + '_ {
 /// value, whatever `values` gives, and says instead whether `set` reports one stored. A field with
 /// a message is marked `aria-invalid`, and its `aria-describedby` names its sentences, its note
 /// and its message. After each switch in `ticks` that this group holds comes its tick, which says
-/// the admin has read what the switch deletes. Every value is escaped by `maud`.
+/// the admin has read what the switch deletes. A value group ends with a hidden field that holds
+/// the value `values` gives for its [`drawn_field`], the group's fingerprint as it was drawn. Every
+/// value is escaped by `maud`.
 pub(crate) fn group_fields(
     group: Group,
     values: &dyn Fn(&str) -> Option<String>,
@@ -819,6 +872,9 @@ pub(crate) fn group_fields(
             @for switch in ticks.iter().filter(|switch| switch.field() == field.name) {
                 (tick_markup(*switch, values(tick_name(*switch)), error(tick_name(*switch))))
             }
+        }
+        @if let Some(name) = drawn_field(group) {
+            input type="hidden" name=(name) value=(values(name).unwrap_or_default());
         }
     }
 }
@@ -1033,20 +1089,26 @@ fn notice(query: Option<&str>) -> Option<String> {
 /// `POST /ui/settings/{group}` for a group that is not a connection: read the group from the form
 /// and put it in the record as it is stored now. The upgrades group's change also refuses a switch
 /// that deletes which it turns on, off in the stored record and on in the form, without its tick.
+/// A form drawn before another save of its group ([`drawn_stale`]) saves nothing: the page answers
+/// 409 with [`STALE_FORM`] above the group as it is now, so a save never puts back what another
+/// changed.
 async fn save(ctx: &Ctx, values: Values, form: &Form) -> Response<Body> {
     let get = |name: &str| form.get(name).map(str::to_string);
     let app = &ctx.app;
     let group = values.group();
+    let drawn = drawn_field(group)
+        .and_then(|name| form.get(name))
+        .map(str::to_string);
     let result = match values {
         Values::Quality => {
-            change_group(app, quality_from_form(&get), |s, quality| {
+            change_group(app, group, drawn, quality_from_form(&get), |s, quality| {
                 s.quality = quality;
                 Ok(())
             })
             .await
         }
         Values::Library => {
-            change_group(app, library_from_form(&get), |s, library| {
+            change_group(app, group, drawn, library_from_form(&get), |s, library| {
                 s.library = library;
                 Ok(())
             })
@@ -1058,28 +1120,40 @@ async fn save(ctx: &Ctx, values: Values, form: &Form) -> Response<Body> {
                 .into_iter()
                 .filter(|switch| is_ticked(form.get(tick_name(*switch))))
                 .collect();
-            change_group(app, upgrades_from_form(&get), move |s, upgrades| {
-                let ticked = |switch| ticks.contains(&switch);
-                let refused: Vec<FieldError> = unticked(&s.upgrades, &upgrades, &ticked)
-                    .into_iter()
-                    .map(|switch| FieldError {
-                        field: tick_name(switch),
-                        message: TICK_NEEDED.to_string(),
-                    })
-                    .collect();
-                if !refused.is_empty() {
-                    return Err(refused);
-                }
-                s.upgrades = upgrades;
-                Ok(())
-            })
+            change_group(
+                app,
+                group,
+                drawn,
+                upgrades_from_form(&get),
+                move |s, upgrades| {
+                    let ticked = |switch| ticks.contains(&switch);
+                    let refused: Vec<FieldError> = unticked(&s.upgrades, &upgrades, &ticked)
+                        .into_iter()
+                        .map(|switch| FieldError {
+                            field: tick_name(switch),
+                            message: TICK_NEEDED.to_string(),
+                        })
+                        .collect();
+                    if !refused.is_empty() {
+                        return Err(refused);
+                    }
+                    s.upgrades = upgrades;
+                    Ok(())
+                },
+            )
             .await
         }
         Values::Advanced => {
-            change_group(app, advanced_from_form(&get), |s, advanced| {
-                s.advanced = advanced;
-                Ok(())
-            })
+            change_group(
+                app,
+                group,
+                drawn,
+                advanced_from_form(&get),
+                |s, advanced| {
+                    s.advanced = advanced;
+                    Ok(())
+                },
+            )
             .await
         }
     };
@@ -1088,17 +1162,45 @@ async fn save(ctx: &Ctx, values: Values, form: &Form) -> Response<Body> {
             info!("User {} saved the {} settings", ctx.user.id, group.slug());
             redirect(&format!("{SETTINGS}?saved={}", group.slug()))
         }
-        Err(SettingsNotChanged::Refused(errors)) => {
+        Err(SettingsNotChanged::Refused(GroupRefusal::Fields(errors))) => {
             let refused = Refused {
                 group,
-                sent: form,
+                sent: Some(form),
                 errors: &errors,
                 alert: None,
             };
             show(ctx, StatusCode::BAD_REQUEST, None, Some(refused)).await
         }
+        Err(SettingsNotChanged::Refused(GroupRefusal::Stale)) => {
+            info!(
+                "User {} sent a {} form drawn before another save of it; nothing was saved",
+                ctx.user.id,
+                group.slug()
+            );
+            let refused = Refused {
+                group,
+                sent: None,
+                errors: &[],
+                alert: Some(STALE_FORM),
+            };
+            show(ctx, StatusCode::CONFLICT, None, Some(refused)).await
+        }
         Err(SettingsNotChanged::Failed(e)) => not_saved(ctx, group, &e),
     }
+}
+
+/// Above a value group's form that was drawn before another save of the group (B-M7 of the final
+/// review), drawn again as the group is now.
+pub(crate) const STALE_FORM: &str = "These settings were changed after this form was drawn, \
+     from another tab or by another admin, so nothing was saved. They are shown as they are now: \
+     look at them again and save once more.";
+
+/// Why a value group's save saved nothing.
+pub(crate) enum GroupRefusal {
+    /// Values the form refused, each beside its field (400).
+    Fields(Vec<FieldError>),
+    /// The form was drawn before another save of its group ([`drawn_stale`], 409).
+    Stale,
 }
 
 /// The answer when a save could not read or write the record, or build a client: nothing was
@@ -1117,32 +1219,46 @@ fn not_saved(ctx: &Ctx, group: Group, e: &AppError) -> Response<Body> {
     )
 }
 
-/// Put a group a form function read (`parsed`) into the record as it is stored now, through
-/// `change`, which assigns it and may refuse (`AppState::change_settings`). A form the function
-/// refused saves nothing.
+/// Put value group `group`, as a form function read it (`parsed`), into the record as it is
+/// stored now, through `change`, which assigns it and may refuse (`AppState::change_settings`).
+/// Under the saves lock the group's fingerprint is worked out again from the record, and a form
+/// whose `drawn` fingerprint differs from it was drawn before another save of the group, so it
+/// saves nothing ([`GroupRefusal::Stale`]). A form the function refused saves nothing either.
 async fn change_group<T: Send + 'static>(
     app: &crate::app_state::AppState,
+    group: Group,
+    drawn: Option<String>,
     parsed: Result<T, Vec<FieldError>>,
     change: impl FnOnce(&mut Settings, T) -> Result<(), Vec<FieldError>> + Send + 'static,
-) -> Result<(), SettingsNotChanged<Vec<FieldError>>> {
+) -> Result<(), SettingsNotChanged<GroupRefusal>> {
     match parsed {
-        Ok(group) => app.change_settings(move |s| change(s, group)).await,
-        Err(errors) => Err(SettingsNotChanged::Refused(errors)),
+        Ok(values) => {
+            app.change_settings(move |s| {
+                if drawn_stale(group, drawn.as_deref(), s) {
+                    return Err(GroupRefusal::Stale);
+                }
+                change(s, values).map_err(GroupRefusal::Fields)
+            })
+            .await
+        }
+        Err(errors) => Err(SettingsNotChanged::Refused(GroupRefusal::Fields(errors))),
     }
 }
 
-/// A form that was refused: its group, what it sent, why, and the sentence above its fields when
-/// it is not [`REFUSED`].
+/// A form that was refused: its group, what it sent (`None` to draw the group as it is stored now,
+/// as for a form drawn before another save of it), why, and the sentence above its fields when it
+/// is not [`REFUSED`].
 struct Refused<'a> {
     group: Group,
-    sent: &'a Form,
+    sent: Option<&'a Form>,
     errors: &'a [FieldError],
     alert: Option<&'a str>,
 }
 
 /// The page: the stored record's groups, each a form, or, for `refused`, that group with the
-/// values its form sent, its secrets left out, and the messages beside them. `notice` says what
-/// the last save did. A switch that deletes is drawn with its tick as [`ticks_to_draw`] says.
+/// values its form sent, its secrets left out, and the messages beside them, or as it is stored
+/// when the refusal sent none. `notice` says what the last save did. A switch that deletes is
+/// drawn with its tick as [`ticks_to_draw`] says.
 async fn show(
     ctx: &Ctx,
     status: StatusCode,
@@ -1199,11 +1315,11 @@ async fn show(
                                 p.problem role="alert" { (r.alert.unwrap_or(REFUSED)) }
                             }
                             form method="post" action=(format!("{SETTINGS}/{}", group.slug())) {
-                                @match this {
-                                    Some(r) => {
+                                @match this.and_then(|r| r.sent.map(|sent| (r, sent))) {
+                                    Some((r, sent)) => {
                                         (group_fields(
                                             group,
-                                            &|name| r.sent.get(name).map(str::to_string),
+                                            &|name| sent.get(name).map(str::to_string),
                                             r.errors,
                                             &ticks,
                                             &set,
@@ -2327,6 +2443,61 @@ mod tests {
             draw(Group::Upgrades, Place::Setup),
             draw(Group::Upgrades, Place::Page)
         );
+    }
+
+    /// `form`, a sent form, with the field `name` set to `value`.
+    fn with_value(form: &str, name: &str, value: &str) -> String {
+        let mut sent = form_urlencoded::Serializer::new(String::new());
+        for (n, v) in form_urlencoded::parse(form.as_bytes()) {
+            sent.append_pair(&n, if n == name { value } else { &v });
+        }
+        sent.finish()
+    }
+
+    /// B-M7 of the final review: each value group's form carries the fingerprint of the group as
+    /// it was drawn. A library form and a quality form drawn before another save of their group
+    /// (from another tab) are refused with 409 and save nothing, and the page draws the group as it
+    /// is now under the sentence that says so. A form drawn after the other save goes through, and
+    /// a save of one group leaves another group's form good.
+    #[tokio::test]
+    async fn a_form_drawn_before_another_save_of_its_group_saves_nothing() {
+        let f = fixture().await;
+        let (_, page) = f.get("/ui/settings").await;
+        for (group, field, stale_value, other_value) in [
+            ("library", "removal_delay_secs", "60", "120"),
+            ("quality", "max_resolution", "720p", "2160p"),
+        ] {
+            let action = format!("/ui/settings/{group}");
+            let saved = format!("/ui/settings?saved={group}");
+            let drawn = sent_by(&page, &action);
+            assert!(drawn.contains(&format!("{group}_drawn=")), "{drawn}");
+            let (_, fresh) = f.get("/ui/settings").await;
+            let other = with_value(&sent_by(&fresh, &action), field, other_value);
+            assert_eq!(location(&f.post(&action, &other).await), saved);
+            let between = f.store.raw_ui_setting_row(SETTINGS_KEY);
+            let config = f.app.config.get();
+
+            let resp = f
+                .post(&action, &with_value(&drawn, field, stale_value))
+                .await;
+
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "{group}");
+            let body = body_text(resp).await;
+            assert!(body.contains(STALE_FORM), "{body}");
+            assert!(
+                sent_by(&body, &action).contains(&format!("{field}={other_value}")),
+                "the group as it is now: {body}"
+            );
+            assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), between, "{group}");
+            assert!(Arc::ptr_eq(&f.app.config.get(), &config), "{group}");
+
+            let after = with_value(&sent_by(&body, &action), field, stale_value);
+            assert_eq!(location(&f.post(&action, &after).await), saved);
+            assert!(
+                stored_values(&f.stored().await)[field] == stale_value,
+                "{group}: the form drawn after the other save went through"
+            );
+        }
     }
 
     /// A2-I1 of the final review: a group form's POST that the browser drops while the record's

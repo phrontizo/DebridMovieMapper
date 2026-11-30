@@ -35,8 +35,10 @@ pub struct FirstScan {
     /// Set by the first tick that listed the account, tried to identify everything the listing
     /// holds and ran the account mirror.
     pub done: AtomicBool,
-    /// How many of the torrents the library shows from the listing are identified so far.
-    pub identified: AtomicUsize,
+    /// How many of the torrents the library shows from the listing have been checked so far: the
+    /// ones identified before the read, and each the read has tried to identify since, whether
+    /// TMDB named it or not.
+    pub checked: AtomicUsize,
     /// How many torrents the library shows from the listing.
     pub total: AtomicUsize,
     /// Set when the last tick's listing failed, and cleared by the next listing that works.
@@ -54,10 +56,10 @@ impl FirstScan {
         self.failed.load(Ordering::SeqCst)
     }
 
-    /// `(identified, total)`.
+    /// `(checked, total)`.
     pub fn progress(&self) -> (usize, usize) {
         (
-            self.identified.load(Ordering::SeqCst),
+            self.checked.load(Ordering::SeqCst),
             self.total.load(Ordering::SeqCst),
         )
     }
@@ -65,7 +67,7 @@ impl FirstScan {
     /// Start the first read again: not done, nothing counted and nothing failed.
     pub fn restart(&self) {
         self.done.store(false, Ordering::SeqCst);
-        self.identified.store(0, Ordering::SeqCst);
+        self.checked.store(0, Ordering::SeqCst);
         self.total.store(0, Ordering::SeqCst);
         self.failed.store(false, Ordering::SeqCst);
     }
@@ -811,7 +813,7 @@ mod tests {
         let app = AppState::build(Store::in_memory(), &stored, env()).unwrap();
         let scan = &app.first_scan;
         scan.done.store(true, Ordering::SeqCst);
-        scan.identified.store(5, Ordering::SeqCst);
+        scan.checked.store(5, Ordering::SeqCst);
         scan.total.store(9, Ordering::SeqCst);
         scan.failed.store(true, Ordering::SeqCst);
 

@@ -1072,13 +1072,14 @@ async fn scan_tick(
     }
 
     // Until the first read is done, how far it has got: every `downloaded` torrent the listing
-    // shows, of which all but those still to identify are identified already.
+    // shows, of which all but those still to identify are checked already. Each identification
+    // tried counts as checked, whether TMDB named it or not.
     let first_read = !app.first_scan.is_done();
     if first_read {
         let shown = current_data.len() + to_identify.len() - retry_slots.len();
         app.first_scan.total.store(shown, Ordering::SeqCst);
         app.first_scan
-            .identified
+            .checked
             .store(shown - to_identify.len(), Ordering::SeqCst);
     }
 
@@ -1144,7 +1145,7 @@ async fn scan_tick(
             }
             processed_new += 1;
             if first_read {
-                app.first_scan.identified.fetch_add(1, Ordering::SeqCst);
+                app.first_scan.checked.fetch_add(1, Ordering::SeqCst);
             }
             match result {
                 Ok((id, info, metadata, tmdb_failed)) => {
@@ -14707,8 +14708,8 @@ mod scan_tick_tests {
             if id == self.on {
                 let scan = self.scan.lock().unwrap().clone();
                 if let Some(scan) = scan {
-                    let (identified, total) = scan.progress();
-                    *self.seen.lock().unwrap() = Some((identified, total, scan.is_done()));
+                    let (checked, total) = scan.progress();
+                    *self.seen.lock().unwrap() = Some((checked, total, scan.is_done()));
                 }
             }
             self.inner.get_torrent_info(id).await
@@ -14738,8 +14739,8 @@ mod scan_tick_tests {
 
     /// Rule 25 and decision 4 of Task 10: the first tick that lists the account, tries to identify
     /// everything the listing holds and runs the account mirror finishes the first read. While it
-    /// identifies, `identified` counts the torrents identified so far, the ones already identified
-    /// first, against the listing's total; at the end every one counts, and the mirror has run.
+    /// identifies, `checked` counts the torrents checked so far, the ones already identified first,
+    /// against the listing's total; at the end every one counts, and the mirror has run.
     #[tokio::test]
     async fn the_first_read_is_done_once_a_tick_has_listed_identified_and_mirrored() {
         let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
