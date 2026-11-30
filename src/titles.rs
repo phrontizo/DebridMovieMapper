@@ -8,16 +8,17 @@ use tracing::debug;
 /// A cached record younger than this is served without asking TMDB again.
 pub const TITLE_MAX_AGE_SECS: u64 = 7 * 86_400;
 
-/// What a record fetched by this build holds. A record below it was written before the next
-/// episode and the trailer were fetched, so a title's own page fetches it again
+/// What a record fetched by this build holds. Version 1 added the next episode and the trailer,
+/// and version 2 the aired episode count. A record below it was written before the details a
+/// title's own page shows were all fetched, so that page fetches it again
 /// ([`ensure_title_for_page`]).
-pub const TITLE_DETAILS_VERSION: u8 = 1;
+pub const TITLE_DETAILS_VERSION: u8 = 2;
 
 /// TMDB details of one title, cached by `Store`. A movie and a show share this shape.
 ///
-/// The last three fields were added after the first rows were written. Each is
-/// `#[serde(default)]`, so an older row reads with none of them and needs no schema step (the rule
-/// on stored types is in `store.rs`).
+/// The fields marked `#[serde(default)]` were added after the first rows were written, so an older
+/// row reads with none of them and needs no schema step (the rule on stored types is in
+/// `store.rs`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TitleRecord {
     pub title: String,
@@ -28,6 +29,10 @@ pub struct TitleRecord {
     pub imdb_id: Option<String>,
     /// Regular episodes TMDB lists for a show; `None` for a movie.
     pub episode_count: Option<u32>,
+    /// Of those, the ones that have aired (`tmdb_client::TitleCard::aired_episode_count`). `None`
+    /// for a movie, for a show TMDB gave no count for, and in a row written before the field.
+    #[serde(default)]
+    pub aired_episode_count: Option<u32>,
     pub fetched_at: u64,
     /// A show's next episode as TMDB listed it at `fetched_at`. `None` for a movie and for a show
     /// TMDB lists none for.
@@ -92,6 +97,7 @@ async fn fetch_record(
             .imdb_id
             .or_else(|| stored.and_then(|s| s.imdb_id.clone())),
         episode_count: card.episode_count,
+        aired_episode_count: card.aired_episode_count,
         fetched_at: now,
         next_episode: card.next_episode,
         trailer_key: card.trailer_key,
@@ -115,9 +121,9 @@ pub async fn ensure_title(
     ensure(store, tmdb, media_type, tmdb_id, now, young).await
 }
 
-/// [`ensure_title`] for a title's own page, which shows the next episode and the trailer. It also
-/// fetches again a record written before those were fetched, and one whose next episode has aired
-/// since (`current_for_page`). The list rules and the other pages use [`ensure_title`], so neither
+/// [`ensure_title`] for a title's own page, which shows the next episode, the trailer and the
+/// watched count out of the aired episodes. It also fetches again a record written before those
+/// were fetched, and one whose next episode has aired since (`current_for_page`). The list rules and the other pages use [`ensure_title`], so neither
 /// costs them a request.
 pub async fn ensure_title_for_page(
     store: &Store,
@@ -620,6 +626,64 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((rec.title.as_str(), server.hits("/tv/9")), ("Show", 1));
+        ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 120).await;
+        assert_eq!(server.hits("/tv/9"), 1);
+    }
+
+    /// A row the build before the aired count wrote (details version 1) reads with no aired count.
+    /// The list rules go on using it, and a title's own page fetches it again, once, and stores
+    /// the count TMDB's answer gives: here season 1 of 8 aired and season 2 of 6 still to come.
+    #[tokio::test]
+    async fn a_row_from_before_the_aired_count_reads_without_one_and_the_page_fetches_it_again() {
+        let row = format!(
+            r#"{{"title":"Old","year":"2024","status":"Returning","overview":"","poster_path":null,
+                "imdb_id":null,"episode_count":14,"fetched_at":{},
+                "next_episode":{{"season":2,"episode":1,"air_date":"2027-01-13"}},
+                "trailer_key":null,"details_version":1}}"#,
+            nov(28)
+        );
+        let old: TitleRecord = serde_json::from_str(&row).unwrap();
+        assert_eq!(
+            (
+                old.aired_episode_count,
+                old.episode_count,
+                old.details_version
+            ),
+            (None, Some(14), 1)
+        );
+        assert!(old.details_version < TITLE_DETAILS_VERSION);
+        let server = spawn(vec![(
+            SHOW,
+            Reply::json(
+                r#"{"name":"Show","status":"Returning Series",
+                "seasons":[{"season_number":1,"episode_count":8},{"season_number":2,"episode_count":6}],
+                "last_episode_to_air":{"season_number":1,"episode_number":8,"air_date":"2024-03-28"},
+                "next_episode_to_air":{"season_number":2,"episode_number":1,"air_date":"2027-01-13"}}"#,
+            ),
+        )])
+        .await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let store = Store::in_memory();
+        store.put_title(MediaType::Show, 9, old).await.unwrap();
+
+        let rec = ensure_title(&store, &tmdb, MediaType::Show, 9, nov(28) + 60)
+            .await
+            .unwrap();
+        assert_eq!((rec.aired_episode_count, server.hits("/tv/9")), (None, 0));
+        let rec = ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 60)
+            .await
+            .unwrap();
+        assert_eq!(server.hits("/tv/9"), 1);
+        assert_eq!(
+            (
+                rec.title.as_str(),
+                rec.aired_episode_count,
+                rec.episode_count,
+                rec.details_version
+            ),
+            ("Show", Some(8), Some(14), TITLE_DETAILS_VERSION)
+        );
+        assert_eq!(store.get_title(MediaType::Show, 9).await, Some(rec));
         ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 120).await;
         assert_eq!(server.hits("/tv/9"), 1);
     }

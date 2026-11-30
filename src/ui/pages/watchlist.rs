@@ -568,8 +568,9 @@ pub(crate) fn origin_text(entry: &ListEntry, whose: Whose) -> String {
 }
 
 /// How far the user has got with a title. A movie is "Watched", "Partway through" or "Not
-/// started". A show counts the regular episodes watched to the end, out of the title record's
-/// episode count when it has one; specials are not counted.
+/// started". A show counts the regular episodes watched to the end, out of those the title record
+/// says have aired, or out of its episode count when it has no aired count; a count of zero is no
+/// count, and specials are not counted.
 pub(crate) fn progress_text(
     media_type: MediaType,
     watch: Option<&TitleWatch>,
@@ -589,7 +590,8 @@ pub(crate) fn progress_text(
         .to_string(),
         MediaType::Show => {
             let n = watched.iter().filter(|e| is_regular_episode(e)).count();
-            match title.and_then(|t| t.episode_count).filter(|c| *c > 0) {
+            let out_of = title.and_then(|t| t.aired_episode_count.or(t.episode_count));
+            match out_of.filter(|c| *c > 0) {
                 _ if n == 0 => "Not started".to_string(),
                 Some(count) => format!("{n} of {count} watched"),
                 None => format!("{n} watched"),
@@ -1894,6 +1896,47 @@ mod tests {
                 MediaType::Show,
                 Some(&watch_of(&[(1, 1)])),
                 Some(&title_with_episodes(0))
+            ),
+            "1 watched"
+        );
+    }
+
+    /// A show's watched count is out of the regular episodes that have aired when its record has
+    /// that count, and out of every episode TMDB lists when it has not.
+    #[test]
+    fn a_shows_progress_is_out_of_the_episodes_that_have_aired() {
+        let season_1: Vec<(u32, u32)> = (1..=8).map(|e| (1, e)).collect();
+        let watched = watch_of(&season_1);
+        let aired = |n: Option<u32>| TitleRecord {
+            aired_episode_count: n,
+            ..title_with_episodes(14)
+        };
+        assert_eq!(
+            progress_text(MediaType::Show, Some(&watched), Some(&aired(Some(8)))),
+            "8 of 8 watched"
+        );
+        assert_eq!(
+            progress_text(MediaType::Show, Some(&watched), Some(&aired(None))),
+            "8 of 14 watched"
+        );
+        assert_eq!(
+            progress_text(
+                MediaType::Show,
+                Some(&watch_of(&[(1, 1), (1, 2), (1, 3)])),
+                Some(&aired(Some(8)))
+            ),
+            "3 of 8 watched"
+        );
+        // Nothing aired and nothing watched reads as before; a count of zero is no count.
+        assert_eq!(
+            progress_text(MediaType::Show, None, Some(&aired(Some(0)))),
+            "Not started"
+        );
+        assert_eq!(
+            progress_text(
+                MediaType::Show,
+                Some(&watch_of(&[(1, 1)])),
+                Some(&aired(Some(0)))
             ),
             "1 watched"
         );

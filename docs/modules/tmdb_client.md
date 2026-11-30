@@ -15,8 +15,13 @@ For a show the card carries the next episode, from `next_episode_to_air`, when t
 It carries the YouTube id of a trailer from the appended videos: the first YouTube trailer TMDB marks official, else the first YouTube trailer, in TMDB's order.
 A key that is not made of a YouTube id's characters, or is longer than 20, is passed over (`is_youtube_key`), because the key goes into a link.
 A movie's year comes from `release_date` and a show's from `first_air_date`.
-A movie has no status and no episode count.
+A movie has no status, no episode count and no aired count.
 A show's `episode_count` is the sum of `seasons[].episode_count` over seasons numbered above 0, and `None` when the response lists no seasons.
+Its `aired_episode_count` is how many of those have aired, from the same response: `parse_last_aired` reads `last_episode_to_air` once, and `aired_episode_count` counts from it.
+Every episode of the seasons above 0 before the last episode's season has aired, and so have that season's episodes up to the last one's number.
+A show numbered straight through gives a later season's episodes numbers above that season's count, and then the episode number is the count.
+The count is never more than `episode_count`, and a show with no last episode has aired none.
+A last episode with no season or episode number, or one in season 0, which says nothing of the regular episodes, gives no aired count, and so does a response that lists no seasons (`parse_title_card_counts_the_regular_episodes_that_have_aired`).
 `poster(size, file)` fetches an image from the image host (`image_base`, default `https://image.tmdb.org/t/p`) with a plain GET.
 It does not use the API's pacing or retry budget, and any non-2xx status is an error.
 It returns an error without a request when `size` or `file` is empty or contains `/`, `\`, `..`, `?`, `#` or `%`.

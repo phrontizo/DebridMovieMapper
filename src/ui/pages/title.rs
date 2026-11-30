@@ -741,10 +741,20 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    /// TMDB on loopback. It knows the details of movie 1 and show 2, and has no IMDB id for movie
-    /// 3; anything else answers 404.
+    /// TMDB on loopback. It knows the details of movie 1 and show 2, the title card of show 108545
+    /// (season 1 of 8 aired, season 2 of 6 still to come), and has no IMDB id for movie 3;
+    /// anything else answers 404.
     async fn fake_tmdb() -> Server {
         spawn(vec![
+            (
+                "/tv/108545?api_key=k&append_to_response=external_ids%2Cvideos",
+                Reply::json(
+                    r#"{"name":"Charlie","first_air_date":"2024-03-07","status":"Returning Series",
+                        "seasons":[{"season_number":1,"episode_count":8},{"season_number":2,"episode_count":6}],
+                        "last_episode_to_air":{"season_number":1,"episode_number":8,"air_date":"2024-03-28"},
+                        "next_episode_to_air":{"season_number":2,"episode_number":1,"air_date":"2027-01-13"}}"#,
+                ),
+            ),
             (
                 "/movie/1?api_key=k",
                 Reply::json(
@@ -1995,6 +2005,56 @@ mod tests {
         let (_, body) = r.page("/ui/title/m/2").await;
         assert!(body.contains(heading), "{body}");
         assert!(body.contains(r#"<p class="kind">Movie</p>"#), "{body}");
+    }
+
+    /// A show TMDB lists 14 regular episodes of, 8 of them aired, as the owner reported. A viewer
+    /// who has watched those 8 reads "8 of 8 watched" once the page has fetched again the record
+    /// the build before the aired count stored.
+    #[tokio::test]
+    async fn a_shows_page_counts_the_watched_episodes_out_of_those_that_have_aired() {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        let show = (MediaType::Show, 108545);
+        let stored_before = TitleRecord {
+            title: "Charlie".into(),
+            status: Some(ShowStatus::Returning),
+            episode_count: Some(14),
+            fetched_at: crate::now_unix_secs(),
+            details_version: crate::titles::TITLE_DETAILS_VERSION - 1,
+            ..Default::default()
+        };
+        r.store
+            .put_title(MediaType::Show, 108545, stored_before)
+            .await
+            .unwrap();
+        listed(&r.store, &r.sam, show.clone(), EntryOrigin::Ui, 10).await;
+        let season_1 = (1..=8)
+            .map(|episode| WatchUpdate {
+                media_type: MediaType::Show,
+                tmdb_id: 108545,
+                item: ItemWatch {
+                    season: 1,
+                    episode,
+                    played: true,
+                    position_secs: 0,
+                    last_played_at: Some(1_000),
+                },
+            })
+            .collect();
+        r.store
+            .merge_watch(r.sam.id.clone(), season_1)
+            .await
+            .unwrap();
+
+        let (status, body) = r.page("/ui/title/s/108545").await;
+
+        assert_eq!(status, StatusCode::OK);
+        let d10 = short_date(10);
+        assert_eq!(
+            why_lines(&body),
+            vec![format!(
+                "You: on your list since {d10}. Added in the UI, {d10}. 8 of 8 watched."
+            )]
+        );
     }
 
     /// A show's next episode stands under its kind while its day has not passed, and a movie

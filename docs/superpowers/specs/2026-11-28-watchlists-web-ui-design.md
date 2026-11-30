@@ -79,6 +79,8 @@ Future work outside the five stages:
 - Ratings for a title, from TMDB and from Rotten Tomatoes, which the owner asked for on 30 November 2026.
   The service already reads TMDB's vote average and vote count with its search results (`src/tmdb_client.rs`), where they help to score a match (`src/identification.rs`), and no page shows them.
   TMDB does not carry Rotten Tomatoes' figures, so the design has to settle where those come from, and where a rating is shown.
+- A show's seasons and the episodes of each, with their air dates, those still to come included, which the owner asked for on 30 November 2026.
+  A title's page shows only the next episode's date today (`next_episode_text` in `src/ui/pages/title.rs`).
 
 ## Goals for stage 1
 

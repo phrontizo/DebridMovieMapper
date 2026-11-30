@@ -663,7 +663,10 @@ Beforehand the page marks such an entry with "Finished. It stays because it is k
 The page shows the signed-in user's entries in the shared title list, in the library's order, with the view switch and the number of titles.
 Each card adds the user's progress (`progress_text`) and how the entry got there (`origin_text`).
 Progress is "Watched", "Partway through" or "Not started" for a movie.
-For a show it is "12 of 32 watched" when the title record has an episode count, "12 watched" when it has none, and "Not started" when no regular episode is watched; specials are not counted.
+For a show it is "12 of 32 watched", out of the regular episodes the title record says have aired (`aired_episode_count`), so a season TMDB lists that has not aired yet is not counted.
+A record with no aired count counts out of its episode count, every regular episode TMDB lists.
+It is "12 watched" when the record has neither count, or a count of zero, and "Not started" when no regular episode is watched; specials are not counted.
+The watchlist page reads the stored record without fetching it, so a record fetched before the aired count counts out of every listed episode until it is fetched again: when the title's page is opened, or by the daily refresh once the record is a week old.
 How the entry got there is "Added in the UI, 2 Nov", "Added when you started watching, 26 Nov", "Imported from Trakt", "Added at setup" or "Added to the library directly, 27 Nov".
 "Added in the UI" names nobody, because an admin can add an entry to another user's list and the entry does not record who added it.
 `origin_text` takes whose entry it is (`Whose`): for another user's entry, a title's page says "Added when they started watching, 26 Nov", and every other sentence is the same.
