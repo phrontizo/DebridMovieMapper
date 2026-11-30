@@ -2,8 +2,8 @@
 //! the library, and the one write that finishes setup.
 //!
 //! Until the admin confirms, setup writes the draft ([`SETUP_DRAFT`]), the settings record from its
-//! connections and settings screens (`ui::pages::setup`), and, when its pages take a watch reading,
-//! the title records of the watched shows in the library (the scan loop's
+//! connections and settings screens (`ui::pages::setup::connections`), and, when its pages take a
+//! watch reading, the title records of the watched shows in the library (the scan loop's
 //! `titles::refresh_titles`), which judge whether a show is finished; it writes nothing else. The
 //! confirmation computes everything else from the library as it is at that moment and writes it in
 //! one transaction ([`Store::commit_setup`]). A title starts leaving only when its row comes to no

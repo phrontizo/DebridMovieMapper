@@ -156,6 +156,7 @@ The screen's "Back" goes to the library step, as the settings screen's and the c
 
 ### The connections screen
 
+The connections screen and the settings screen (below) are drawn and saved in `pages/setup/connections.rs`, with their tests; the routes and the other screens stay in `pages/setup.rs`.
 The connections screen draws the provider and release search, TMDB and Jellyfin groups of the Settings page (below) in one form, each with `group_fields` and `Place::Setup`, under the heading "Connections".
 It says what the connections are for, and `SETUP_OPEN`: "Until setup is finished, anyone who can reach this page can enter or change these connections."
 A secret field is drawn empty and says "Set" or "Not set", and a stored connection no client could be built from carries the page's note above its group (`unusable`).

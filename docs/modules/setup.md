@@ -1,7 +1,7 @@
 # `setup.rs`
 
 First-start setup: the draft the setup pages keep, the suggestion for each title already in the library, the watch reading the suggestions come from, and the confirmation that finishes setup.
-The pages are in `ui/pages/setup.rs` (see `ui.md`).
+The pages are in `ui/pages/setup.rs`, and the connections and settings screens in `ui/pages/setup/connections.rs` (see `ui.md`).
 
 Until setup is finished the service fetches nothing, and removes nothing but what `observe` and the staging sweep finish of work already begun (`tasks.md`), and only `confirm` sets `setup_finished_at`.
 If the admin changes nothing, every title in the library goes on the lists suggested for it, and the titles the finished titles screen then offers go on no list, because that screen shows them ticked.
