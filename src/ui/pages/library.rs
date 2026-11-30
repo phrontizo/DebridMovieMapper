@@ -239,7 +239,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         .and_then(|q| Form::parse(q.as_bytes()).ok())
         .and_then(|form| form.get("show").map(str::to_string));
     let filter = Filter::from_value(value.as_deref());
-    let library = match load_library(&ctx.app).await {
+    let library = match load_library(&ctx.app, &ctx.config).await {
         Ok(library) => library,
         Err(e) => {
             warn!("The library page could not read the library: {e}");

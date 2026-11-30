@@ -216,9 +216,13 @@ pub(crate) struct Library {
     lists: ListSnapshot,
 }
 
-/// Read the library. Fails when the lists cannot be read, so a title is never shown as on no list
-/// because of a failed read.
-pub(crate) async fn load_library(app: &AppState) -> Result<Library, AppError> {
+/// Read the library, with the removal delay of `config`, the request's reading of the
+/// configuration, behind each leaving date. Fails when the lists cannot be read, so a title is
+/// never shown as on no list because of a failed read.
+pub(crate) async fn load_library(
+    app: &AppState,
+    config: &crate::config::Config,
+) -> Result<Library, AppError> {
     let store = &app.store;
     let lists = store.list_snapshot().await?;
     let owned = store.all_owned().await;
@@ -354,7 +358,7 @@ pub(crate) async fn load_library(app: &AppState) -> Result<Library, AppError> {
         titles,
         unmatched,
         names: users.into_iter().map(|u| (u.id, u.name)).collect(),
-        removal_delay_secs: app.config.get().watchlist.removal_delay_secs,
+        removal_delay_secs: config.watchlist.removal_delay_secs,
         lists,
     })
 }
@@ -762,7 +766,7 @@ mod tests {
             .await
             .unwrap();
 
-        let library = load_library(&l.app).await.unwrap();
+        let library = load_library(&l.app, &l.app.config.get()).await.unwrap();
         let cards = library.cards(&sam);
         assert_eq!(cards.len(), 5);
         let names: Vec<&str> = cards.iter().map(|c| c.title.as_str()).collect();
@@ -815,7 +819,10 @@ mod tests {
         hold(&l.store, MediaType::Movie, 4).await;
         list(&l.store, &sam, MediaType::Movie, 4, true).await;
 
-        let cards = load_library(&l.app).await.unwrap().cards(&sam);
+        let cards = load_library(&l.app, &l.app.config.get())
+            .await
+            .unwrap()
+            .cards(&sam);
         assert_eq!(by_id(&cards, 1).status, CardStatus::Fetching);
         assert_eq!(by_id(&cards, 2).status, CardStatus::NotFoundYet);
         assert_eq!(by_id(&cards, 3).status, CardStatus::NotFoundYet);
@@ -881,7 +888,10 @@ mod tests {
             .await
             .unwrap();
 
-        let cards = load_library(&l.app).await.unwrap().cards(&sam);
+        let cards = load_library(&l.app, &l.app.config.get())
+            .await
+            .unwrap()
+            .cards(&sam);
         let leaving = by_id(&cards, 1);
         assert_eq!(
             leaving.status,
@@ -931,7 +941,10 @@ mod tests {
             .await
             .unwrap();
 
-        let cards = load_library(&l.app).await.unwrap().cards(&sam);
+        let cards = load_library(&l.app, &l.app.config.get())
+            .await
+            .unwrap()
+            .cards(&sam);
         let show = cards
             .iter()
             .find(|c| c.title_ref == Some((MediaType::Show, 3)))
@@ -953,7 +966,7 @@ mod tests {
         hold(&l.store, MediaType::Movie, 1).await;
         list(&l.store, &jo, MediaType::Movie, 1, false).await;
         list(&l.store, &sam, MediaType::Movie, 1, false).await;
-        let library = load_library(&l.app).await.unwrap();
+        let library = load_library(&l.app, &l.app.config.get()).await.unwrap();
         let mine = library.card((MediaType::Movie, 1), &sam).unwrap();
         assert_eq!(mine.lister_names, ["Sam", "Jo"]);
         assert_eq!(mine.reason, "On your list and Jo's");
@@ -969,6 +982,6 @@ mod tests {
         let l = lib().await;
         hold(&l.store, MediaType::Movie, 1).await;
         l.store.put_undecodable_list_row(ListTable::Entries);
-        assert!(load_library(&l.app).await.is_err());
+        assert!(load_library(&l.app, &l.app.config.get()).await.is_err());
     }
 }

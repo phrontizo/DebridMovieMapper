@@ -248,7 +248,7 @@ fn unreadable(ctx: &Ctx, e: &AppError) -> Response<Body> {
 /// `GET /ui/finished`: every title the rule offers, ticked, with the button that takes them off the
 /// lists. `notice` says what the last POST did.
 async fn show(ctx: &Ctx, notice: Option<String>) -> Response<Body> {
-    let library = match load_library(&ctx.app).await {
+    let library = match load_library(&ctx.app, &ctx.config).await {
         Ok(library) => library,
         Err(e) => return unreadable(ctx, &e),
     };
@@ -275,7 +275,7 @@ async fn show(ctx: &Ctx, notice: Option<String>) -> Response<Body> {
     rows.sort_by_cached_key(|r| table_order(&r.name, &r.year, &r.title.0, r.title.1));
     let leaves_on = ctx
         .now
-        .saturating_add(ctx.app.config.get().watchlist.removal_delay_secs);
+        .saturating_add(ctx.config.watchlist.removal_delay_secs);
     page(
         StatusCode::OK,
         layout(
@@ -373,7 +373,7 @@ fn notice(ctx: &Ctx, query: Option<&str>) -> Option<String> {
     let skipped: usize = query.get("skipped")?.parse().ok()?;
     let on = ctx
         .now
-        .saturating_add(ctx.app.config.get().watchlist.removal_delay_secs);
+        .saturating_add(ctx.config.watchlist.removal_delay_secs);
     Some(taken_notice(taken, skipped, on))
 }
 

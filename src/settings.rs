@@ -9,9 +9,14 @@
 //! read stops the start rather than being seeded over.
 
 use crate::config::{
-    parse_cdn_first_read_bytes, parse_cdn_first_read_mb, parse_episode_file_names,
-    parse_scan_interval, AcquisitionConfig, AudioReq, Config, EnvOnly, JellyfinConfig,
-    MaxResolution, SubReq, UpgradeConfig, WatchlistConfig,
+    bool_word, episode_names_word, lang_code, parse_cdn_first_read_bytes, parse_cdn_first_read_mb,
+    parse_episode_file_names, parse_scan_interval, AcquisitionConfig, AudioReq, Config, EnvOnly,
+    JellyfinConfig, Limits, MaxResolution, NotALanguage, SubReq, UpgradeConfig, WatchlistConfig,
+    ACQUIRE_DEAD_TIMEOUT_SECS, AUDIO_ORIGINAL, CDN_FIRST_READ_MB, EPISODE_CHECK_INTERVAL_SECS,
+    EPISODE_FILE_NAMES_WORDS, FETCH_BUDGET_PER_RUN, JELLYFIN_SYNC_INTERVAL_SECS,
+    MAX_ACQUIRE_ATTEMPTS, MAX_RESOLUTION_WORDS, REMOVAL_DELAY_SECS, SCAN_INTERVAL_SECS,
+    STALL_TIMEOUT_SECS, SUBTITLE_NONE_WORDS, UPGRADE_BUDGET_PER_TICK, UPGRADE_IDLE_SECS,
+    UPGRADE_INTERVAL_SECS, UPGRADE_OFF_WORDS, WATCHLIST_SYNC_INTERVAL_SECS,
 };
 use crate::error::AppError;
 use crate::provider::{choose_provider, ProviderKind};
@@ -327,21 +332,12 @@ fn text(value: impl ToString) -> Option<String> {
     Some(value.to_string())
 }
 
-/// The text `MAX_RESOLUTION` takes for a ceiling.
-fn resolution_text(resolution: MaxResolution) -> &'static str {
-    match resolution {
-        MaxResolution::P720 => "720p",
-        MaxResolution::P1080 => "1080p",
-        MaxResolution::P2160 => "2160p",
-    }
-}
-
 /// The text `AUDIO_LANGUAGE` takes for a requirement. `AnyOf` is never parsed from the variable
 /// (only resolved per title), so it cannot reach the record.
 fn audio_text(audio: &AudioReq) -> String {
     match audio {
         AudioReq::Lang(code) => code.clone(),
-        AudioReq::Original | AudioReq::AnyOf(_) => "original".to_string(),
+        AudioReq::Original | AudioReq::AnyOf(_) => AUDIO_ORIGINAL.to_string(),
     }
 }
 
@@ -349,16 +345,13 @@ fn audio_text(audio: &AudioReq) -> String {
 fn subtitle_text(subtitle: &SubReq) -> String {
     match subtitle {
         SubReq::Lang(code) => code.clone(),
-        SubReq::None => "none".to_string(),
+        SubReq::None => SUBTITLE_NONE_WORDS[0].to_string(),
     }
 }
 
 /// The text `EPISODE_FILE_NAMES` takes for a naming.
 pub(crate) fn episode_names_text(names: EpisodeNames) -> &'static str {
-    match names {
-        EpisodeNames::Canonical => "canonical",
-        EpisodeNames::Original => "original",
-    }
+    EPISODE_FILE_NAMES_WORDS[names as usize].1
 }
 
 impl Default for Settings {
@@ -524,7 +517,7 @@ impl Settings {
                 rclone_mount_path: non_blank(lookup("JELLYFIN_RCLONE_MOUNT_PATH").as_deref()),
             },
             quality: QualitySettings {
-                max_resolution: resolution_text(prefs.max_resolution).to_string(),
+                max_resolution: prefs.max_resolution.word().to_string(),
                 audio_language: audio_text(&prefs.audio),
                 subtitle_language: subtitle_text(&prefs.subtitle),
                 prefer_hevc: prefs.prefer_hevc,
@@ -810,6 +803,404 @@ pub fn warn_env_differing(s: &Settings, lookup: &dyn Fn(&str) -> Option<String>)
          when the database has no settings.",
         differing.join(", ")
     );
+}
+
+// ── the Settings page's forms ────────────────────────────────────────────────
+
+// Each function below reads one group from a form, through `get`, which gives a field's value or
+// `None` when the form does not send it. A field takes what its environment variable took, with the
+// same limits and words (rule 7), from the constants its parser uses (`config::Limits` and the
+// `*_WORDS` tables), and refuses whatever that parser would have clamped or replaced. A blank text
+// or number field takes the default, and an absent checkbox is off, as a browser sends nothing for
+// an unticked box. What is stored is the record's form of the value: trimmed, in the case the seed
+// stores, so `Settings::to_config` reads it as it is. A refusal's message gives the accepted range
+// or words and never repeats what was typed.
+
+/// The values `max_resolution` holds, as the record stores them: the first word of each ceiling
+/// in `config::MAX_RESOLUTION_WORDS`, for the page's choice.
+pub const RESOLUTION_CHOICES: [&str; 3] = [
+    MAX_RESOLUTION_WORDS[0].1[0],
+    MAX_RESOLUTION_WORDS[1].1[0],
+    MAX_RESOLUTION_WORDS[2].1[0],
+];
+
+/// The values `episode_file_names` holds (`config::EPISODE_FILE_NAMES_WORDS`), for the page's
+/// choice.
+pub const EPISODE_NAMES_CHOICES: [&str; 2] =
+    [EPISODE_FILE_NAMES_WORDS[0].1, EPISODE_FILE_NAMES_WORDS[1].1];
+
+/// A value a Settings page form refused, and why. `field` is the form field's name, which is the
+/// record field's name, and `message` the sentence the page shows beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldError {
+    pub field: &'static str,
+    pub message: String,
+}
+
+/// What a number field counts, for its refusal.
+#[derive(Clone, Copy)]
+enum Unit {
+    Seconds,
+    Megabytes,
+    Count,
+}
+
+impl Unit {
+    fn noun(self) -> &'static str {
+        match self {
+            Unit::Seconds => " of seconds",
+            Unit::Megabytes => " of MB",
+            Unit::Count => "",
+        }
+    }
+}
+
+/// "10 or more", or "from 2 to 16".
+fn range_text<T: std::fmt::Display>(min: T, max: Option<T>) -> String {
+    match max {
+        Some(max) => format!("from {min} to {max}"),
+        None => format!("{min} or more"),
+    }
+}
+
+/// "a, b or c".
+fn either(words: &[&str]) -> String {
+    match words.split_last() {
+        Some((last, [])) => last.to_string(),
+        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+        None => String::new(),
+    }
+}
+
+/// The words a language field takes besides a code, for its refusals.
+const LANGUAGE_CODE_EXAMPLE: &str = "a language code such as en or eng";
+
+/// Why a language field refused a value, with `keywords`, the words it takes besides a code.
+fn language_refusal(why: NotALanguage, keywords: &str) -> String {
+    let take = format!("Type {keywords}, or {LANGUAGE_CODE_EXAMPLE}.");
+    match why {
+        NotALanguage::NotACode => take,
+        NotALanguage::NoTrack => format!(
+            "No track is tagged with that code, so every release would fail its check. {take}"
+        ),
+    }
+}
+
+/// One form's fields, read one at a time, with each refusal kept.
+struct FormFields<'a> {
+    get: &'a dyn Fn(&str) -> Option<String>,
+    refused: Vec<FieldError>,
+}
+
+impl<'a> FormFields<'a> {
+    fn new(get: &'a dyn Fn(&str) -> Option<String>) -> Self {
+        Self {
+            get,
+            refused: Vec::new(),
+        }
+    }
+
+    /// The field's value, trimmed, or `None` when the form does not send it or it is blank.
+    fn text(&self, field: &str) -> Option<String> {
+        non_blank((self.get)(field).as_deref())
+    }
+
+    fn refuse(&mut self, field: &'static str, message: String) {
+        self.refused.push(FieldError { field, message });
+    }
+
+    /// A whole number within `limits`, or their default when blank.
+    fn number<T>(&mut self, field: &'static str, limits: Limits<T>, unit: Unit) -> T
+    where
+        T: std::str::FromStr + Ord + Copy + std::fmt::Display,
+    {
+        let Some(text) = self.text(field) else {
+            return limits.default;
+        };
+        match text.parse::<T>() {
+            Ok(n) if n >= limits.min && limits.max.is_none_or(|max| n <= max) => n,
+            _ => {
+                let range = range_text(limits.min, limits.max);
+                self.refuse(
+                    field,
+                    format!("Type a whole number{}, {range}.", unit.noun()),
+                );
+                limits.default
+            }
+        }
+    }
+
+    /// A checkbox: off when the form does not send it, else one of the boolean words.
+    fn switch(&mut self, field: &'static str) -> bool {
+        let Some(value) = (self.get)(field) else {
+            return false;
+        };
+        bool_word(&value).unwrap_or_else(|| {
+            self.refuse(field, "This box takes on or off.".to_string());
+            false
+        })
+    }
+
+    fn finish<T>(self, group: T) -> Result<T, Vec<FieldError>> {
+        if self.refused.is_empty() {
+            Ok(group)
+        } else {
+            Err(self.refused)
+        }
+    }
+}
+
+/// The quality group a form holds: `max_resolution` (one of `config::MAX_RESOLUTION_WORDS`, stored
+/// as `720p`, `1080p` or `2160p`), `audio_language` (`original` or a language code),
+/// `subtitle_language` (`none`, `off` or a language code, `off` stored as `none`), and the
+/// checkboxes `prefer_hevc` and `prefer_hdr`. A language code is taken as `config::lang_code`
+/// takes it, lowercased; a subtitle code that means no language is refused, as `SubReq::parse`
+/// refuses it.
+pub fn quality_from_form(
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<QualitySettings, Vec<FieldError>> {
+    let mut f = FormFields::new(get);
+    let default = QualitySettings::default();
+    let max_resolution = match f.text("max_resolution") {
+        None => default.max_resolution,
+        Some(typed) => match MaxResolution::try_parse(&typed) {
+            Some(resolution) => resolution.word().to_string(),
+            None => {
+                let words: Vec<&str> = MAX_RESOLUTION_WORDS
+                    .iter()
+                    .flat_map(|(_, words)| words.iter().copied())
+                    .collect();
+                f.refuse("max_resolution", format!("Choose {}.", either(&words)));
+                default.max_resolution
+            }
+        },
+    };
+    let audio_language = match f.text("audio_language") {
+        None => default.audio_language,
+        Some(typed) if typed.eq_ignore_ascii_case(AUDIO_ORIGINAL) => AUDIO_ORIGINAL.to_string(),
+        Some(typed) => match lang_code(&typed) {
+            Ok(code) => code.code().to_string(),
+            Err(why) => {
+                f.refuse("audio_language", language_refusal(why, AUDIO_ORIGINAL));
+                default.audio_language
+            }
+        },
+    };
+    let subtitle_keywords = format!("{} for no subtitle check", either(&SUBTITLE_NONE_WORDS));
+    let subtitle_language = match f.text("subtitle_language") {
+        None => default.subtitle_language,
+        Some(typed)
+            if SUBTITLE_NONE_WORDS
+                .iter()
+                .any(|w| typed.eq_ignore_ascii_case(w)) =>
+        {
+            SUBTITLE_NONE_WORDS[0].to_string()
+        }
+        Some(typed) => match lang_code(&typed) {
+            Ok(code) if crate::probe::is_no_language(code.code()) => {
+                f.refuse(
+                    "subtitle_language",
+                    format!(
+                        "That code means no language, and no subtitle is tagged with it, so \
+                         every release would fail its check. Type {subtitle_keywords}, or \
+                         {LANGUAGE_CODE_EXAMPLE}."
+                    ),
+                );
+                default.subtitle_language
+            }
+            Ok(code) => code.code().to_string(),
+            Err(why) => {
+                f.refuse(
+                    "subtitle_language",
+                    language_refusal(why, &subtitle_keywords),
+                );
+                default.subtitle_language
+            }
+        },
+    };
+    let prefer_hevc = f.switch("prefer_hevc");
+    let prefer_hdr = f.switch("prefer_hdr");
+    f.finish(QualitySettings {
+        max_resolution,
+        audio_language,
+        subtitle_language,
+        prefer_hevc,
+        prefer_hdr,
+    })
+}
+
+/// The library group a form holds: `removal_delay_secs` and `fetch_budget_per_run`
+/// (`config::REMOVAL_DELAY_SECS`, `config::FETCH_BUDGET_PER_RUN`), and `episode_file_names`, one of
+/// `config::EPISODE_FILE_NAMES_WORDS`.
+pub fn library_from_form(
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<LibrarySettings, Vec<FieldError>> {
+    let mut f = FormFields::new(get);
+    let removal_delay_secs = f.number("removal_delay_secs", REMOVAL_DELAY_SECS, Unit::Seconds);
+    let fetch_budget_per_run =
+        f.number("fetch_budget_per_run", FETCH_BUDGET_PER_RUN, Unit::Count) as u64;
+    let default_names = EPISODE_FILE_NAMES_WORDS[0].1;
+    let episode_file_names = match f.text("episode_file_names") {
+        None => default_names,
+        Some(typed) => match episode_names_word(&typed) {
+            Some(names) => episode_names_text(names),
+            None => {
+                let words: Vec<&str> = EPISODE_FILE_NAMES_WORDS.iter().map(|(_, w)| *w).collect();
+                f.refuse("episode_file_names", format!("Choose {}.", either(&words)));
+                default_names
+            }
+        },
+    };
+    f.finish(LibrarySettings {
+        removal_delay_secs,
+        fetch_budget_per_run,
+        episode_file_names: episode_file_names.to_string(),
+    })
+}
+
+/// The upgrades group a form holds: `upgrade_interval_secs` (0 or one of
+/// `config::UPGRADE_OFF_WORDS` for the engine off, else `config::UPGRADE_INTERVAL_SECS`),
+/// `upgrade_budget_per_tick` (blank for no cap, else within `config::UPGRADE_BUDGET_PER_TICK`),
+/// `upgrade_idle_secs` (`config::UPGRADE_IDLE_SECS`), and the checkboxes `dedup_remove_duplicates`
+/// and `allow_resolution_downgrade`. Whether a switch that deletes may be turned on is asked of the
+/// stored record ([`switches_turned_on`]), not here.
+pub fn upgrades_from_form(
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<UpgradeSettings, Vec<FieldError>> {
+    let mut f = FormFields::new(get);
+    let interval = UPGRADE_INTERVAL_SECS;
+    let upgrade_interval_secs = match f.text("upgrade_interval_secs") {
+        None => interval.default,
+        Some(typed)
+            if UPGRADE_OFF_WORDS
+                .iter()
+                .any(|w| typed.eq_ignore_ascii_case(w)) =>
+        {
+            0
+        }
+        Some(typed) => match typed.parse::<u64>() {
+            Ok(n) if n == 0 || n >= interval.min => n,
+            _ => {
+                let off = either(&[&["0"], &UPGRADE_OFF_WORDS[..]].concat());
+                let range = range_text(interval.min, interval.max);
+                f.refuse(
+                    "upgrade_interval_secs",
+                    format!(
+                        "Type {off} to turn the upgrade engine off, or a whole number of \
+                         seconds, {range}."
+                    ),
+                );
+                interval.default
+            }
+        },
+    };
+    let budget = UPGRADE_BUDGET_PER_TICK;
+    let upgrade_budget_per_tick = match f.text("upgrade_budget_per_tick") {
+        None => None,
+        Some(typed) => match typed.parse::<u64>().ok().filter(|n| budget.contains(n)) {
+            Some(n) => u32::try_from(n).ok(),
+            None => {
+                let range = range_text(budget.start(), Some(budget.end()));
+                f.refuse(
+                    "upgrade_budget_per_tick",
+                    format!("Leave it blank for no limit, or type a whole number, {range}."),
+                );
+                None
+            }
+        },
+    };
+    let upgrade_idle_secs = f.number("upgrade_idle_secs", UPGRADE_IDLE_SECS, Unit::Seconds);
+    let dedup_remove_duplicates = f.switch("dedup_remove_duplicates");
+    let allow_resolution_downgrade = f.switch("allow_resolution_downgrade");
+    f.finish(UpgradeSettings {
+        upgrade_interval_secs,
+        upgrade_budget_per_tick,
+        upgrade_idle_secs,
+        dedup_remove_duplicates,
+        allow_resolution_downgrade,
+    })
+}
+
+/// The advanced group a form holds: the four intervals, the two acquisition timeouts,
+/// `max_acquire_attempts` and `cdn_first_read_mb`, each within its `config::Limits`.
+pub fn advanced_from_form(
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<AdvancedSettings, Vec<FieldError>> {
+    let mut f = FormFields::new(get);
+    let advanced = AdvancedSettings {
+        scan_interval_secs: f.number("scan_interval_secs", SCAN_INTERVAL_SECS, Unit::Seconds),
+        watchlist_sync_interval_secs: f.number(
+            "watchlist_sync_interval_secs",
+            WATCHLIST_SYNC_INTERVAL_SECS,
+            Unit::Seconds,
+        ),
+        episode_check_interval_secs: f.number(
+            "episode_check_interval_secs",
+            EPISODE_CHECK_INTERVAL_SECS,
+            Unit::Seconds,
+        ),
+        jellyfin_sync_interval_secs: f.number(
+            "jellyfin_sync_interval_secs",
+            JELLYFIN_SYNC_INTERVAL_SECS,
+            Unit::Seconds,
+        ),
+        stall_timeout_secs: f.number("stall_timeout_secs", STALL_TIMEOUT_SECS, Unit::Seconds),
+        acquire_dead_timeout_secs: f.number(
+            "acquire_dead_timeout_secs",
+            ACQUIRE_DEAD_TIMEOUT_SECS,
+            Unit::Seconds,
+        ),
+        max_acquire_attempts: f.number("max_acquire_attempts", MAX_ACQUIRE_ATTEMPTS, Unit::Count),
+        cdn_first_read_mb: f.number("cdn_first_read_mb", CDN_FIRST_READ_MB, Unit::Megabytes),
+    };
+    f.finish(advanced)
+}
+
+/// The three switches that delete (rule 9). A save that turns one on needs the admin's tick that
+/// they have read what it deletes; one that leaves it on, or turns it off, needs none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeletingSwitch {
+    /// The upgrade engine, on while `upgrade_interval_secs` is not 0.
+    UpgradeEngine,
+    /// `dedup_remove_duplicates`.
+    RemoveDuplicates,
+    /// `allow_resolution_downgrade`.
+    ResolutionDowngrade,
+}
+
+impl DeletingSwitch {
+    pub const ALL: [DeletingSwitch; 3] = [
+        DeletingSwitch::UpgradeEngine,
+        DeletingSwitch::RemoveDuplicates,
+        DeletingSwitch::ResolutionDowngrade,
+    ];
+
+    /// The upgrades field that turns the switch on: for the upgrade engine, its interval.
+    pub fn field(self) -> &'static str {
+        match self {
+            DeletingSwitch::UpgradeEngine => "upgrade_interval_secs",
+            DeletingSwitch::RemoveDuplicates => "dedup_remove_duplicates",
+            DeletingSwitch::ResolutionDowngrade => "allow_resolution_downgrade",
+        }
+    }
+
+    /// Whether the switch is on in `upgrades`.
+    pub fn is_on(self, upgrades: &UpgradeSettings) -> bool {
+        match self {
+            DeletingSwitch::UpgradeEngine => upgrades.upgrade_interval_secs != 0,
+            DeletingSwitch::RemoveDuplicates => upgrades.dedup_remove_duplicates,
+            DeletingSwitch::ResolutionDowngrade => upgrades.allow_resolution_downgrade,
+        }
+    }
+}
+
+/// The switches that delete which `new` turns on: off in `old`, the stored values, and on in
+/// `new`, in the order of [`DeletingSwitch::ALL`].
+pub fn switches_turned_on(old: &UpgradeSettings, new: &UpgradeSettings) -> Vec<DeletingSwitch> {
+    DeletingSwitch::ALL
+        .into_iter()
+        .filter(|switch| !switch.is_on(old) && switch.is_on(new))
+        .collect()
 }
 
 #[cfg(test)]
@@ -2252,6 +2643,677 @@ mod tests {
                 !JELLYFIN_CHANGE_REFUSED.to_ascii_lowercase().contains(word),
                 "{word}"
             );
+        }
+    }
+
+    // ── the Settings page's forms ────────────────────────────────────────────
+
+    /// A form function: the form's fields in, its group or its refusals out.
+    type FormFunction<S> = dyn Fn(&dyn Fn(&str) -> Option<String>) -> Result<S, Vec<FieldError>>;
+
+    /// A form that sends only `field`, set to `value`, or nothing at all with `None`.
+    fn one(field: &'static str, value: Option<&str>) -> impl Fn(&str) -> Option<String> {
+        let value = value.map(str::to_string);
+        move |name| if name == field { value.clone() } else { None }
+    }
+
+    /// The one refusal a form function gave for `field`.
+    fn refusal<T: std::fmt::Debug>(result: Result<T, Vec<FieldError>>, field: &str) -> String {
+        let errors = result.expect_err("the form is refused");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].field, field, "{errors:?}");
+        errors[0].message.clone()
+    }
+
+    /// A number field takes its variable's values and refuses the rest: the smallest and the
+    /// largest it takes, one beyond each, a blank (the default), surrounding spaces, and values
+    /// that are not whole numbers, each refused with `message`.
+    fn number_field<S: std::fmt::Debug>(
+        field: &'static str,
+        read: &FormFunction<S>,
+        value: &dyn Fn(&S) -> u64,
+        default: u64,
+        smallest: u64,
+        largest: u64,
+        message: &str,
+    ) {
+        let stores = |typed: Option<&str>| {
+            let got =
+                read(&one(field, typed)).unwrap_or_else(|e| panic!("{field} {typed:?}: {e:?}"));
+            value(&got)
+        };
+        assert_eq!(stores(None), default, "{field} not sent");
+        assert_eq!(stores(Some("")), default, "{field} blank");
+        assert_eq!(stores(Some("   ")), default, "{field} spaces");
+        assert_eq!(stores(Some(&smallest.to_string())), smallest, "{field}");
+        assert_eq!(stores(Some(&format!(" {smallest} "))), smallest, "{field}");
+        assert_eq!(stores(Some(&largest.to_string())), largest, "{field}");
+        let mut refused = vec![
+            (u128::from(largest) + 1).to_string(),
+            "abc".to_string(),
+            "1.5".to_string(),
+            "-1".to_string(),
+            "10m".to_string(),
+        ];
+        if smallest > 0 {
+            refused.push((smallest - 1).to_string());
+        }
+        for typed in refused {
+            assert_eq!(
+                refusal(read(&one(field, Some(&typed))), field),
+                message,
+                "{field} {typed:?}"
+            );
+        }
+    }
+
+    /// A checkbox is off when the form does not send it, which is what a browser does for an
+    /// unticked box, and otherwise takes the words a boolean variable took.
+    fn switch_field<S: std::fmt::Debug>(
+        field: &'static str,
+        read: &FormFunction<S>,
+        value: &dyn Fn(&S) -> bool,
+    ) {
+        let stores = |typed: Option<&str>| value(&read(&one(field, typed)).unwrap());
+        assert!(!stores(None), "{field}: an unticked box is not sent");
+        for on in ["on", "ON", " 1 ", "yes", "true"] {
+            assert!(stores(Some(on)), "{field} {on:?}");
+        }
+        for off in ["off", "0", "No", "false"] {
+            assert!(!stores(Some(off)), "{field} {off:?}");
+        }
+        for typed in ["", "maybe", "2"] {
+            assert_eq!(
+                refusal(read(&one(field, Some(typed))), field),
+                "This box takes on or off.",
+                "{field} {typed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_quality_form_takes_what_its_variables_took_and_refuses_the_rest() {
+        let read = |get: &dyn Fn(&str) -> Option<String>| quality_from_form(get);
+        let stores =
+            |field: &'static str, typed: Option<&str>| quality_from_form(&one(field, typed));
+
+        let resolution = |typed| stores("max_resolution", typed).unwrap().max_resolution;
+        for (typed, kept) in [
+            (None, "1080p"),
+            (Some(""), "1080p"),
+            (Some("720"), "720p"),
+            (Some("720P"), "720p"),
+            (Some("1080"), "1080p"),
+            (Some(" 1080p "), "1080p"),
+            (Some("2160"), "2160p"),
+            (Some("2160p"), "2160p"),
+            (Some(" 4K "), "2160p"),
+            (Some("uhd"), "2160p"),
+        ] {
+            assert_eq!(resolution(typed), kept, "{typed:?}");
+        }
+        for typed in ["8k", "banana", "1440p", "4"] {
+            assert_eq!(
+                refusal(stores("max_resolution", Some(typed)), "max_resolution"),
+                "Choose 720p, 720, 1080p, 1080, 2160p, 2160, 4k or uhd.",
+                "{typed}"
+            );
+        }
+
+        let audio = |typed| stores("audio_language", typed).unwrap().audio_language;
+        for (typed, kept) in [
+            (None, "original"),
+            (Some("  "), "original"),
+            (Some("ORIGINAL"), "original"),
+            (Some(" Original "), "original"),
+            (Some("EN"), "en"),
+            (Some("eng"), "eng"),
+            (Some("zxx"), "zxx"),
+            // Kept as the variable kept them, each with its warning at start-up.
+            (Some("haw"), "haw"),
+            (Some("no"), "no"),
+        ] {
+            assert_eq!(audio(typed), kept, "{typed:?}");
+        }
+        for typed in ["english", "xy", "off", "any", "pt-BR", "e1", "none"] {
+            assert_eq!(
+                refusal(stores("audio_language", Some(typed)), "audio_language"),
+                "Type original, or a language code such as en or eng.",
+                "{typed}"
+            );
+        }
+        for typed in ["und", "MUL"] {
+            assert_eq!(
+                refusal(stores("audio_language", Some(typed)), "audio_language"),
+                "No track is tagged with that code, so every release would fail its check. \
+                 Type original, or a language code such as en or eng.",
+                "{typed}"
+            );
+        }
+
+        let subtitle = |typed| {
+            stores("subtitle_language", typed)
+                .unwrap()
+                .subtitle_language
+        };
+        for (typed, kept) in [
+            (None, "none"),
+            (Some(""), "none"),
+            (Some("NONE"), "none"),
+            (Some(" off "), "none"),
+            (Some("En"), "en"),
+            (Some("fra"), "fra"),
+        ] {
+            assert_eq!(subtitle(typed), kept, "{typed:?}");
+        }
+        for typed in ["french", "xy", "any", "original"] {
+            assert_eq!(
+                refusal(
+                    stores("subtitle_language", Some(typed)),
+                    "subtitle_language"
+                ),
+                "Type none or off for no subtitle check, or a language code such as en or eng.",
+                "{typed}"
+            );
+        }
+        assert_eq!(
+            refusal(
+                stores("subtitle_language", Some("und")),
+                "subtitle_language"
+            ),
+            "No track is tagged with that code, so every release would fail its check. Type \
+             none or off for no subtitle check, or a language code such as en or eng."
+        );
+        for typed in ["xx", "ZXX"] {
+            assert_eq!(
+                refusal(
+                    stores("subtitle_language", Some(typed)),
+                    "subtitle_language"
+                ),
+                "That code means no language, and no subtitle is tagged with it, so every \
+                 release would fail its check. Type none or off for no subtitle check, or a \
+                 language code such as en or eng.",
+                "{typed}"
+            );
+        }
+
+        switch_field("prefer_hevc", &read, &|q: &QualitySettings| q.prefer_hevc);
+        switch_field("prefer_hdr", &read, &|q: &QualitySettings| q.prefer_hdr);
+    }
+
+    #[test]
+    fn the_library_form_takes_what_its_variables_took_and_refuses_the_rest() {
+        let read = |get: &dyn Fn(&str) -> Option<String>| library_from_form(get);
+        number_field(
+            "removal_delay_secs",
+            &read,
+            &|l: &LibrarySettings| l.removal_delay_secs,
+            604_800,
+            0,
+            u64::MAX,
+            "Type a whole number of seconds, 0 or more.",
+        );
+        number_field(
+            "fetch_budget_per_run",
+            &read,
+            &|l: &LibrarySettings| l.fetch_budget_per_run,
+            60,
+            1,
+            usize::MAX as u64,
+            "Type a whole number, 1 or more.",
+        );
+        let names = |typed| {
+            library_from_form(&one("episode_file_names", typed))
+                .unwrap()
+                .episode_file_names
+        };
+        for (typed, kept) in [
+            (None, "canonical"),
+            (Some(" "), "canonical"),
+            (Some("CANONICAL"), "canonical"),
+            (Some(" Original "), "original"),
+        ] {
+            assert_eq!(names(typed), kept, "{typed:?}");
+        }
+        assert_eq!(
+            refusal(
+                library_from_form(&one("episode_file_names", Some("scene"))),
+                "episode_file_names"
+            ),
+            "Choose canonical or original."
+        );
+    }
+
+    #[test]
+    fn the_upgrades_form_takes_what_its_variables_took_and_refuses_the_rest() {
+        let read = |get: &dyn Fn(&str) -> Option<String>| upgrades_from_form(get);
+        let interval = |typed| {
+            upgrades_from_form(&one("upgrade_interval_secs", typed))
+                .unwrap()
+                .upgrade_interval_secs
+        };
+        for (typed, kept) in [
+            (None, 86_400),
+            (Some("  "), 86_400),
+            (Some("0"), 0),
+            (Some(" 0 "), 0),
+            (Some("off"), 0),
+            (Some("OFF"), 0),
+            (Some(" No "), 0),
+            (Some("false"), 0),
+            (Some("600"), 600),
+            (Some(" 3600 "), 3600),
+            (Some("18446744073709551615"), u64::MAX),
+        ] {
+            assert_eq!(interval(typed), kept, "{typed:?}");
+        }
+        for typed in [
+            "599",
+            "1",
+            "abc",
+            "-1",
+            "1.5",
+            "on",
+            "disable",
+            "18446744073709551616",
+        ] {
+            assert_eq!(
+                refusal(
+                    upgrades_from_form(&one("upgrade_interval_secs", Some(typed))),
+                    "upgrade_interval_secs"
+                ),
+                "Type 0, false, no or off to turn the upgrade engine off, or a whole number of \
+                 seconds, 600 or more.",
+                "{typed}"
+            );
+        }
+
+        let budget = |typed| {
+            upgrades_from_form(&one("upgrade_budget_per_tick", typed))
+                .unwrap()
+                .upgrade_budget_per_tick
+        };
+        for (typed, kept) in [
+            (None, None),
+            (Some(""), None),
+            (Some("  "), None),
+            (Some("1"), Some(1)),
+            (Some(" 40 "), Some(40)),
+            (Some("4294967295"), Some(u32::MAX)),
+        ] {
+            assert_eq!(budget(typed), kept, "{typed:?}");
+        }
+        for typed in ["0", "4294967296", "abc", "-1", "1.5"] {
+            assert_eq!(
+                refusal(
+                    upgrades_from_form(&one("upgrade_budget_per_tick", Some(typed))),
+                    "upgrade_budget_per_tick"
+                ),
+                "Leave it blank for no limit, or type a whole number, from 1 to 4294967295.",
+                "{typed}"
+            );
+        }
+
+        number_field(
+            "upgrade_idle_secs",
+            &read,
+            &|u: &UpgradeSettings| u.upgrade_idle_secs,
+            300,
+            30,
+            u64::MAX,
+            "Type a whole number of seconds, 30 or more.",
+        );
+        switch_field("dedup_remove_duplicates", &read, &|u: &UpgradeSettings| {
+            u.dedup_remove_duplicates
+        });
+        switch_field(
+            "allow_resolution_downgrade",
+            &read,
+            &|u: &UpgradeSettings| u.allow_resolution_downgrade,
+        );
+    }
+
+    #[test]
+    fn the_advanced_form_takes_what_its_variables_took_and_refuses_the_rest() {
+        let read = |get: &dyn Fn(&str) -> Option<String>| advanced_from_form(get);
+        type A = AdvancedSettings;
+        // (field, its value in the group, its default, the smallest value it takes)
+        type Seconds = (&'static str, fn(&A) -> u64, u64, u64);
+        let seconds: [Seconds; 6] = [
+            ("scan_interval_secs", |a| a.scan_interval_secs, 60, 10),
+            (
+                "watchlist_sync_interval_secs",
+                |a| a.watchlist_sync_interval_secs,
+                900,
+                60,
+            ),
+            (
+                "episode_check_interval_secs",
+                |a| a.episode_check_interval_secs,
+                3600,
+                300,
+            ),
+            (
+                "jellyfin_sync_interval_secs",
+                |a| a.jellyfin_sync_interval_secs,
+                300,
+                60,
+            ),
+            ("stall_timeout_secs", |a| a.stall_timeout_secs, 1800, 60),
+            (
+                "acquire_dead_timeout_secs",
+                |a| a.acquire_dead_timeout_secs,
+                600,
+                120,
+            ),
+        ];
+        for (field, value, default, smallest) in seconds {
+            number_field(
+                field,
+                &read,
+                &value,
+                default,
+                smallest,
+                u64::MAX,
+                &format!("Type a whole number of seconds, {smallest} or more."),
+            );
+        }
+        number_field(
+            "max_acquire_attempts",
+            &read,
+            &|a: &A| u64::from(a.max_acquire_attempts),
+            5,
+            1,
+            u64::from(u32::MAX),
+            "Type a whole number, 1 or more.",
+        );
+        number_field(
+            "cdn_first_read_mb",
+            &read,
+            &|a: &A| a.cdn_first_read_mb,
+            8,
+            2,
+            16,
+            "Type a whole number of MB, from 2 to 16.",
+        );
+        // The brief's examples.
+        assert!(refusal(
+            read(&one("scan_interval_secs", Some("9"))),
+            "scan_interval_secs"
+        )
+        .contains("10"));
+        assert!(read(&one("cdn_first_read_mb", Some("17"))).is_err());
+    }
+
+    /// A form with several values out of their limits is refused with one message for each, and
+    /// no message repeats what was typed.
+    #[test]
+    fn a_form_is_refused_with_every_field_it_got_wrong_and_never_repeats_what_was_typed() {
+        let typed = "123456789-SECRET-ish";
+        let sent = [
+            ("scan_interval_secs", typed),
+            ("cdn_first_read_mb", "17"),
+            ("stall_timeout_secs", "120"),
+        ];
+        let errors = advanced_from_form(&env(&sent)).unwrap_err();
+        let fields: Vec<&str> = errors.iter().map(|e| e.field).collect();
+        assert_eq!(fields, vec!["scan_interval_secs", "cdn_first_read_mb"]);
+        let sent = [("audio_language", typed), ("subtitle_language", typed)];
+        let errors = quality_from_form(&env(&sent)).unwrap_err();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        for e in &errors {
+            assert!(
+                !e.message.contains(typed) && !e.message.contains("SECRET"),
+                "{e:?}"
+            );
+        }
+    }
+
+    /// Every value a form function stores is in the form its variable takes, so the running
+    /// configuration reads it as it is: nothing is corrected, logged as a correction, or clamped.
+    #[test]
+    fn every_value_a_form_stores_reads_back_through_to_config_unchanged() {
+        let env_only = env_only(&[]);
+        let read_back = |s: &Settings| {
+            let mut config = None;
+            let logs = crate::test_log::capture(tracing::Level::WARN, || {
+                config = Some(s.to_config(&env_only));
+            });
+            assert!(
+                !logs.contains("falling back") && !logs.contains("Invalid"),
+                "{logs}"
+            );
+            config.unwrap()
+        };
+        for typed in ["720", "4k", "1080P", "2160p"] {
+            let q = quality_from_form(&one("max_resolution", Some(typed))).unwrap();
+            let c = read_back(&Settings {
+                quality: q.clone(),
+                ..Settings::default()
+            });
+            assert_eq!(c.acquisition.prefs.max_resolution.word(), q.max_resolution);
+        }
+        for typed in ["ORIGINAL", "En", "eng", "zxx", "haw", "no"] {
+            let q = quality_from_form(&one("audio_language", Some(typed))).unwrap();
+            let c = read_back(&Settings {
+                quality: q.clone(),
+                ..Settings::default()
+            });
+            assert_eq!(audio_text(&c.acquisition.prefs.audio), q.audio_language);
+        }
+        for typed in ["OFF", "None", "En", "fra"] {
+            let q = quality_from_form(&one("subtitle_language", Some(typed))).unwrap();
+            let c = read_back(&Settings {
+                quality: q.clone(),
+                ..Settings::default()
+            });
+            assert_eq!(
+                subtitle_text(&c.acquisition.prefs.subtitle),
+                q.subtitle_language
+            );
+        }
+        for (hevc, hdr) in [(None, Some("on")), (Some("yes"), None)] {
+            let q = quality_from_form(&env(&[
+                ("prefer_hevc", hevc.unwrap_or("off")),
+                ("prefer_hdr", hdr.unwrap_or("off")),
+            ]))
+            .unwrap();
+            let c = read_back(&Settings {
+                quality: q.clone(),
+                ..Settings::default()
+            });
+            assert_eq!(
+                (
+                    c.acquisition.prefs.prefer_hevc,
+                    c.acquisition.prefs.prefer_hdr
+                ),
+                (q.prefer_hevc, q.prefer_hdr)
+            );
+        }
+
+        for form in [
+            env(&[("removal_delay_secs", "0"), ("fetch_budget_per_run", "1")]),
+            env(&[
+                ("removal_delay_secs", "18446744073709551615"),
+                ("fetch_budget_per_run", "18446744073709551615"),
+                ("episode_file_names", "ORIGINAL"),
+            ]),
+        ] {
+            let l = library_from_form(&form).unwrap();
+            let c = read_back(&Settings {
+                library: l.clone(),
+                ..Settings::default()
+            });
+            assert_eq!(c.watchlist.removal_delay_secs, l.removal_delay_secs);
+            assert_eq!(
+                c.watchlist.fetch_budget_per_run as u64,
+                l.fetch_budget_per_run
+            );
+            assert_eq!(
+                episode_names_text(c.episode_file_names),
+                l.episode_file_names
+            );
+        }
+
+        for form in [
+            env(&[
+                ("upgrade_interval_secs", "off"),
+                ("upgrade_budget_per_tick", "1"),
+                ("upgrade_idle_secs", "30"),
+                ("dedup_remove_duplicates", "on"),
+            ]),
+            env(&[
+                ("upgrade_interval_secs", "600"),
+                ("upgrade_budget_per_tick", "4294967295"),
+                ("upgrade_idle_secs", "18446744073709551615"),
+                ("allow_resolution_downgrade", "on"),
+            ]),
+            env(&[]),
+        ] {
+            let u = upgrades_from_form(&form).unwrap();
+            let c = read_back(&Settings {
+                upgrades: u.clone(),
+                ..Settings::default()
+            });
+            assert_eq!(c.upgrade.interval_secs, u.upgrade_interval_secs);
+            assert_eq!(c.upgrade.budget_per_tick, u.upgrade_budget_per_tick);
+            assert_eq!(c.upgrade.idle_secs, u.upgrade_idle_secs);
+            assert_eq!(c.dedup_remove_duplicates, u.dedup_remove_duplicates);
+            assert_eq!(c.allow_resolution_downgrade, u.allow_resolution_downgrade);
+        }
+
+        for form in [
+            env(&[
+                ("scan_interval_secs", "10"),
+                ("watchlist_sync_interval_secs", "60"),
+                ("episode_check_interval_secs", "300"),
+                ("jellyfin_sync_interval_secs", "60"),
+                ("stall_timeout_secs", "60"),
+                ("acquire_dead_timeout_secs", "120"),
+                ("max_acquire_attempts", "1"),
+                ("cdn_first_read_mb", "2"),
+            ]),
+            env(&[
+                ("scan_interval_secs", "18446744073709551615"),
+                ("watchlist_sync_interval_secs", "18446744073709551615"),
+                ("episode_check_interval_secs", "18446744073709551615"),
+                ("jellyfin_sync_interval_secs", "18446744073709551615"),
+                ("stall_timeout_secs", "18446744073709551615"),
+                ("acquire_dead_timeout_secs", "18446744073709551615"),
+                ("max_acquire_attempts", "4294967295"),
+                ("cdn_first_read_mb", "16"),
+            ]),
+        ] {
+            let a = advanced_from_form(&form).unwrap();
+            let c = read_back(&Settings {
+                advanced: a.clone(),
+                ..Settings::default()
+            });
+            assert_eq!(c.scan_interval_secs, a.scan_interval_secs);
+            assert_eq!(
+                c.watchlist.sync_interval_secs,
+                a.watchlist_sync_interval_secs
+            );
+            assert_eq!(
+                c.watchlist.episode_check_interval_secs,
+                a.episode_check_interval_secs
+            );
+            assert_eq!(
+                c.watchlist.jellyfin_sync_interval_secs,
+                a.jellyfin_sync_interval_secs
+            );
+            assert_eq!(c.acquisition.stall_timeout_secs, a.stall_timeout_secs);
+            assert_eq!(
+                c.acquisition.acquire_dead_timeout_secs,
+                a.acquire_dead_timeout_secs
+            );
+            assert_eq!(c.acquisition.max_acquire_attempts, a.max_acquire_attempts);
+            assert_eq!(c.cdn_first_read_bytes, a.cdn_first_read_mb * 1024 * 1024);
+        }
+    }
+
+    /// A form that sends nothing gives each group's defaults, but for a checkbox, which is off.
+    #[test]
+    fn a_form_that_sends_nothing_gives_the_defaults_and_every_box_off() {
+        let none = |_: &str| None;
+        assert_eq!(
+            quality_from_form(&none).unwrap(),
+            QualitySettings {
+                prefer_hevc: false,
+                ..QualitySettings::default()
+            }
+        );
+        assert_eq!(
+            library_from_form(&none).unwrap(),
+            LibrarySettings::default()
+        );
+        assert_eq!(
+            upgrades_from_form(&none).unwrap(),
+            UpgradeSettings {
+                dedup_remove_duplicates: false,
+                ..UpgradeSettings::default()
+            }
+        );
+        assert_eq!(
+            advanced_from_form(&none).unwrap(),
+            AdvancedSettings::default()
+        );
+    }
+
+    /// Rule 9: a save turns a switch that deletes on only when it is off in the stored record and
+    /// on in the new values. The upgrade engine is on while its interval is not 0.
+    #[test]
+    fn a_switch_that_deletes_is_turned_on_only_from_off() {
+        use DeletingSwitch::{RemoveDuplicates, ResolutionDowngrade, UpgradeEngine};
+        let all_off = UpgradeSettings {
+            upgrade_interval_secs: 0,
+            dedup_remove_duplicates: false,
+            allow_resolution_downgrade: false,
+            ..UpgradeSettings::default()
+        };
+        let all_on = UpgradeSettings {
+            upgrade_interval_secs: 600,
+            dedup_remove_duplicates: true,
+            allow_resolution_downgrade: true,
+            ..UpgradeSettings::default()
+        };
+        assert_eq!(
+            switches_turned_on(&all_off, &all_on),
+            vec![UpgradeEngine, RemoveDuplicates, ResolutionDowngrade]
+        );
+        assert!(switches_turned_on(&all_on, &all_on).is_empty(), "left on");
+        assert!(
+            switches_turned_on(&all_on, &all_off).is_empty(),
+            "turned off"
+        );
+        assert!(
+            switches_turned_on(&all_off, &all_off).is_empty(),
+            "left off"
+        );
+        // Another interval with the engine on already is no turn-on.
+        let daily = UpgradeSettings {
+            upgrade_interval_secs: 86_400,
+            ..all_on.clone()
+        };
+        assert!(switches_turned_on(&all_on, &daily).is_empty());
+        for (switch, field) in [
+            (UpgradeEngine, "upgrade_interval_secs"),
+            (RemoveDuplicates, "dedup_remove_duplicates"),
+            (ResolutionDowngrade, "allow_resolution_downgrade"),
+        ] {
+            assert_eq!(switch.field(), field);
+            let one_on = |on: &UpgradeSettings| {
+                let mut u = all_off.clone();
+                match switch {
+                    UpgradeEngine => u.upgrade_interval_secs = on.upgrade_interval_secs,
+                    RemoveDuplicates => u.dedup_remove_duplicates = true,
+                    ResolutionDowngrade => u.allow_resolution_downgrade = true,
+                }
+                u
+            };
+            let u = one_on(&all_on);
+            assert!(switch.is_on(&u) && !switch.is_on(&all_off), "{switch:?}");
+            assert_eq!(switches_turned_on(&all_off, &u), vec![switch]);
         }
     }
 }

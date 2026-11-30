@@ -15,12 +15,13 @@ pub(crate) enum Nav {
     Search,
     Users,
     Finished,
+    Settings,
     None,
 }
 
-/// A whole page around `body`. With a signed-in `user`, the page opens with the navigation (Users
-/// and Finished titles for an admin only), the user's name and a sign-out button. Every value is
-/// escaped by `maud`.
+/// A whole page around `body`. With a signed-in `user`, the page opens with the navigation (Users,
+/// Finished titles and Settings for an admin only), the user's name and a sign-out button. Every
+/// value is escaped by `maud`.
 pub(crate) fn layout(title: &str, user: Option<&UserRecord>, active: Nav, body: Markup) -> Markup {
     html! {
         (DOCTYPE)
@@ -42,6 +43,7 @@ pub(crate) fn layout(title: &str, user: Option<&UserRecord>, active: Nav, body: 
                             @if user.role == Role::Admin {
                                 (nav_link("/ui/users", "Users", active == Nav::Users))
                                 (nav_link("/ui/finished", "Finished titles", active == Nav::Finished))
+                                (nav_link("/ui/settings", "Settings", active == Nav::Settings))
                             }
                         }
                         div.who {

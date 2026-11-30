@@ -341,7 +341,7 @@ struct LeftLine {
 /// their progress and how it got there, then the titles that left their list in the last seven
 /// days.
 pub(crate) async fn handle(ctx: Ctx) -> Response<Body> {
-    let library = match load_library(&ctx.app).await {
+    let library = match load_library(&ctx.app, &ctx.config).await {
         Ok(library) => library,
         Err(e) => {
             warn!("The watchlist page could not read the library: {e}");

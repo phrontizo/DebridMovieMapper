@@ -4,9 +4,10 @@ The web UI, served under `/ui` on the WebDAV listener.
 `main.rs` sends every path that `is_ui_path` accepts (`/ui`, or anything under `/ui/`) to one `UiService`; the WebDAV tree at `/` is unchanged.
 `mod.rs` holds `UiService`, `http.rs` the browser guards and the response, form and cookie helpers, `html.rs` the frame every page shares, and `pages/` the pages.
 `static/app.css`, `static/app.js` and `static/tmdb.svg` (TMDB's logo, for the About page) are compiled in with `include_str!`.
-The pages read the configuration they show, such as the removal delay behind a leaving date, through `AppState::config` on each request, so a change shows on the next page served.
+Each request reads the configuration once, as it comes in (`ConfigHandle::get` on `AppState::config`), and the `Host` check, the setup pages and every signed-in page use that one reading, which a signed-in page finds in `Ctx::config`.
+The values a page shows, such as the removal delay behind a leaving date, therefore come from one reading even when a save lands while the page is drawn, and a change shows on the next page served.
 The one exception is a title page's answer of what could be fetched, which is kept for up to ten minutes (`KEEP_ANSWER`) under the quality prefs it was worked out with.
-The check behind that answer reads the configuration once, when it starts, and ranks the releases (`AcquisitionEngine::rank_candidates_under`) and labels the best one under that snapshot (`a_check_ranks_and_labels_under_the_configuration_it_started_with`).
+The check behind that answer ranks the releases (`AcquisitionEngine::rank_candidates_under`) and labels the best one under the reading of the request that ran it (`a_check_ranks_and_labels_under_the_configuration_the_request_came_in_with`).
 
 ## How a request is handled
 
@@ -27,7 +28,7 @@ The check behind that answer reads the configuration once, when it starts, and r
 6. `GET /ui/signin`, `POST /ui/signin` and `POST /ui/signout` need no session.
 7. Every other route needs a session.
    Without one, a GET is redirected to `/ui/signin?next=<path and query>`, and any other method answers 401.
-8. `GET /ui` redirects to `/ui/library`, `GET /ui/library` and `GET /ui/posters/...` go to the library page and the poster route (below), `/ui/users` and every path under it go to the users page, `/ui/finished` goes to the finished titles page, and `GET /ui/about` goes to the About page.
+8. `GET /ui` redirects to `/ui/library`, `GET /ui/library` and `GET /ui/posters/...` go to the library page and the poster route (below), `/ui/users` and every path under it go to the users page, `/ui/finished` goes to the finished titles page, `/ui/settings` and every path under it go to the Settings page, and `GET /ui/about` goes to the About page.
    `GET /ui/watchlist` goes to the watchlist page, and `POST /ui/list/add`, `/ui/list/remove` and `/ui/list/keep` go to the list routes (below).
    `GET /ui/title/{m|s}/{id}` and `GET /ui/title/{m|s}/{id}/availability` go to a title's page (below).
    Any other path answers 404, with the navigation for the signed-in user.
@@ -272,6 +273,72 @@ The log line of a POST gives the counts only.
 
 First-start setup shows the same table as its finished titles screen (see "First-start setup" above).
 
+## Settings
+
+`pages/settings.rs` serves the admin's Settings page, which edits four groups of the settings record: quality, the library, upgrades and clean-up, and the advanced values (`settings.md`).
+Every route answers 403 ("Admins only") to a signed-in user who is not an admin, judged from the user record read for the request, as the users page does, and without a session a GET is redirected to sign-in and a POST answers 401.
+
+| Route | What it does |
+|---|---|
+| `GET /ui/settings` | The four groups, each a form with its own Save, showing the stored record. |
+| `POST /ui/settings/quality` | Saves the highest resolution, the audio and subtitle languages, and the two preferences. |
+| `POST /ui/settings/library` | Saves the removal delay, the searches per run and the episode file names. |
+| `POST /ui/settings/upgrades` | Saves the upgrade interval, the titles per pass, the idle time and the two removal switches. |
+| `POST /ui/settings/advanced` | Saves the four intervals, the two fetch timeouts, the releases tried per fetch and the size of the first read. |
+
+Any other path under `/ui/settings` answers 404.
+The page shows the stored record, read once per request (`settings::load`), since the record holds each value as it was typed.
+When the record cannot be read, or the database holds none, the page answers 503 with "The settings could not be read. Try again."
+Each field that is typed or chosen shows its default beside its label, taken from `Settings::default()`, apart from the titles per upgrade pass, whose label says that a blank is no limit.
+The highest resolution and the episode file names are choices among the values the record stores (`settings::RESOLUTION_CHOICES`, `settings::EPISODE_NAMES_CHOICES`); a stored value outside them, which only a hand-edited record holds, is offered too and stays chosen.
+A number is a text field with `inputmode="numeric"`, the upgrade interval a plain text field, since it also takes `off`, and each switch a checkbox sent as `on`.
+
+A save reads its group with the group's form function (`settings::quality_from_form` and the three beside it), so a field takes what its environment variable took and refuses what that variable's parser would have clamped or replaced (rule 7).
+A blank field takes its default, and a checkbox the form does not send is off.
+The save then goes through `AppState::change_settings` (`app_state.md`), which loads the record as it is stored at that moment and assigns this group only, so two admins who save different groups keep each other's changes, and so does a save that follows a scan tick's identity write.
+A save that goes through redirects to `/ui/settings?saved=<group>`, and the page then says the group is saved and when its values apply (rules 19 and 21):
+
+| Group | The notice |
+|---|---|
+| quality | "The quality settings are saved. They apply from the next run of each job." |
+| library | "The library settings are saved. They apply from the next run of each job, and new episode file names once nothing in the library has been read for the idle time." |
+| upgrades | "The upgrade and clean-up settings are saved. They apply from the next run of each job, and the interval from the next wait." |
+| advanced | "The advanced settings are saved. They apply from the next run of each job, the intervals from the next wait, and the first read's size from the next file opened." |
+
+Any other `saved` value says nothing.
+A save that goes through is logged at info with the user's id and the group, and no value.
+
+A refused save answers 400 and draws the page again, and nothing is saved: the record, the clients and the running configuration stay as they were.
+Above the refused group's fields, "Nothing in this group was saved. The message beside each marked field says why." is shown with `role="alert"`.
+The group shows the values its form sent, and each message sits under its field in a `p.problem` whose id is `<field>-error`.
+That field carries `aria-invalid="true"` and an `aria-describedby` that names the message, and its sentence (`<field>-hint`) when it has one.
+The other three groups show the stored values.
+When the record cannot be read at the save, the database holds none, or the store refuses the write, the page answers 500 with "The settings could not be saved, and nothing was changed. Try again.", and the error goes to the log at warn.
+
+Three switches delete (rule 9): the upgrade engine, which is on while the upgrade interval is not 0, removing duplicates, and replacing copies above the highest resolution.
+Each carries a sentence that says what it deletes:
+
+- Beside the upgrade interval: "Every interval, the upgrade engine looks for better releases of the titles in the library. When it finds one, it puts it in place and deletes the copy it replaces, and a copy added to the library directly can be replaced too. It also gathers a show's single episodes into a whole season and deletes the single episodes. It changes a copy only once that copy has not been read for the idle time below."
+- Beside "Remove duplicates": "When the library holds a title more than once, this deletes the extra copies: it keeps the best copy of a film, and for a show the copies that between them hold every episode. A copy added to the library directly can be deleted too. Off, the copies it would delete are only listed in the log."
+- Beside "Replace copies above the highest resolution": "When a copy in the library is above the highest resolution, the upgrade engine replaces it with one within the limit and deletes it. A copy with nothing to replace it is kept. Off, a copy above the limit stays as it is."
+
+While a switch is off in the stored record, a tick follows it: "I have read what the upgrade engine deletes.", "I have read what removing duplicates deletes." or "I have read what replacing copies above the highest resolution deletes."
+A save that turns a switch on, off in the stored record and on in the form, is refused without that switch's tick, with "Tick the box to say you have read what this deletes." beside the tick.
+The upgrades save asks this inside the function `change_settings` applies (`settings::switches_turned_on`), so whether the switch was off is asked of the record the save changes.
+A save that leaves a switch on, or turns it off, needs no tick.
+
+The fields that can bring a removal forward carry a sentence and no tick (rule 10):
+
+- The highest resolution: "A change can bring a deletion forward. When you raise it, the upgrade engine can replace copies with ones of a higher resolution. When you lower it while copies above the highest resolution are replaced (under upgrades and clean-up), the copies above the new limit are replaced. A copy that is replaced is deleted."
+- Each language: "A change can bring a deletion forward: each copy still being checked is checked against the new language, and one that fails is deleted."
+- The removal delay: "A title on no list leaves the library this long after its last entry came off. Shortening it brings forward the removal of every title already leaving."
+
+The episode file names carry rule 11's sentence: "Changing it renames every episode file, and a media server then reads the library again. The files are renamed once nothing in the library has been read for the idle time under upgrades and clean-up."
+
+`group_fields(group, values, errors, ticks)` draws one group's fields with no form and no Save around them, so that setup can put them in a form of its own.
+The values come through a lookup by field name, which `stored_values` gives for a record, the messages from `errors`, and a tick only for each switch in `ticks`.
+`.settings` in `app.css` draws each group as a box, indents a tick under its switch, and outlines a refused control in the problem colour.
+
 ## Jellyfin webhook
 
 `POST /ui/api/jellyfin/webhook/{secret}` takes events from Jellyfin's Webhook plugin (`UiService::webhook`).
@@ -449,7 +516,7 @@ The sentences are "Available now, up to 4K Remux" (the quality label of the best
 When the best candidate's label is "Unknown quality", the first sentence is "Available now" alone, still with "First episode: " for a show.
 
 `title::availability` asks what the fetch engine would try first.
-It builds the request with `tasks::build_acquire_request`, passing the title record's IMDB id as the hint and season 1 episode 1 for a show, and calls `AcquisitionEngine::rank_candidates`.
+It builds the request with `tasks::build_acquire_request`, passing the title record's IMDB id as the hint and season 1 episode 1 for a show, and calls `AcquisitionEngine::rank_candidates_under` with the request's reading of the configuration.
 No IMDB id anywhere is `NoImdbId`, an empty ranking is `Nothing`, and a TMDB or scraper failure is `Unknown`.
 Every check is a scrape through the limiter the fetch engine shares, and any signed-in user can open any title's page, so `AvailabilityChecks` limits them.
 It is held once in the `UiService`, as the poster cache is, and handed to the pages in `Ctx`.
@@ -506,11 +573,11 @@ A body that cannot be read, is not UTF-8, or holds a field that is not UTF-8 onc
 ## Page frame
 
 `html::layout(title, user, active, body)` renders a whole page: the stylesheet and the deferred script, the navigation, `body` in `<main>`, and a footer that links to the About page.
-With a signed-in user the navigation lists Library, My watchlist and Search, plus Users and Finished titles for an admin, then the user's name and a Sign out button.
+With a signed-in user the navigation lists Library, My watchlist and Search, plus Users, Finished titles and Settings for an admin, then the user's name and a Sign out button.
 The entry for `active` is marked `aria-current="page"`.
 A page without a user, such as sign-in, has no navigation.
 `maud` escapes every value, and no page passes anything from a request, a user name or a title through `PreEscaped`.
-A signed-in page is handed a `Ctx`: the `AppState`, the user, the request's time, the scheme and host the browser used (`origin`), the poster cache and the availability checks.
+A signed-in page is handed a `Ctx`: the `AppState`, the request's reading of the configuration (`config`), the user, the request's time, the scheme and host the browser used (`origin`), the poster cache and the availability checks.
 
 `app.css` gives the navigation bar, a centred sign-in card and readable defaults, and follows the browser's light or dark preference through `prefers-color-scheme`.
 `app.js` also switches the title list between its views, loads what is available on a title's page, and stops a form being sent twice, so a double click on "Sign in" counts as one attempt, and lets a page restored from the back-forward cache send it again.

@@ -14,6 +14,7 @@ use super::{
     chosen_link, finished, form_error, jellyfin_field, jellyfin_users, message, user_error_message,
 };
 use crate::auth::{hash_password_limited, random_hex, MIN_PASSWORD_CHARS};
+use crate::config::Config;
 use crate::error::AppError;
 use crate::setup::{
     self, DraftUser, Known, LibraryRow, RowChoice, SetupDraft, SetupStep, SetupSummary, SetupWatch,
@@ -31,6 +32,7 @@ use dav_server::body::Body;
 use hyper::{Method, Request, Response, StatusCode};
 use maud::{html, Markup};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::warn;
 
@@ -140,19 +142,22 @@ async fn load_draft(store: &Store) -> SetupDraft {
 }
 
 /// What a setup request works from: the draft, and the stored Trakt names `(slug, user name)` and
-/// Trakt rows from one read of what setup plans from (`Store::setup_snapshot`).
+/// Trakt rows from one read of what setup plans from (`Store::setup_snapshot`), and the
+/// configuration as it was when the request came in.
 struct Setup {
     draft: SetupDraft,
     trakt: Vec<(String, String)>,
     wanted: Vec<WantedRecord>,
     /// The TMDB ids of the shows in the library.
     library_shows: BTreeSet<u64>,
+    /// The request's one reading of the configuration (`ui::Ctx::config` for a signed-in page).
+    config: Arc<Config>,
 }
 
 impl Setup {
     /// Fails when the read fails: the steps and the Trakt step's lists depend on what it holds,
     /// and an empty read would hide the Trakt step.
-    async fn load(ui: &UiService) -> Result<Self, AppError> {
+    async fn load(ui: &UiService, config: Arc<Config>) -> Result<Self, AppError> {
         let snapshot = ui.app.store.setup_snapshot().await?;
         let library_shows = crate::tasks::group_owned(&snapshot.owned)
             .into_keys()
@@ -164,6 +169,7 @@ impl Setup {
             trakt: snapshot.trakt_names,
             wanted: snapshot.wanted,
             library_shows,
+            config,
         })
     }
 
@@ -246,8 +252,14 @@ async fn save(ui: &UiService, draft: &SetupDraft) -> Response<Body> {
 
 // ── requests ─────────────────────────────────────────────────────────────────
 
-/// Answer a request for a setup page.
-pub(crate) async fn handle<B>(ui: &UiService, req: Request<B>, now: u64) -> Response<Body>
+/// Answer a request for a setup page. `config` is the request's one reading of the
+/// configuration, which every value the pages show comes from.
+pub(crate) async fn handle<B>(
+    ui: &UiService,
+    req: Request<B>,
+    now: u64,
+    config: Arc<Config>,
+) -> Response<Body>
 where
     B: hyper::body::Body,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -257,7 +269,7 @@ where
         if path != SETUP {
             return redirect(SETUP);
         }
-        return match Setup::load(ui).await {
+        return match Setup::load(ui, config).await {
             Ok(s) => show(ui, &s, now).await,
             Err(e) => library_unreadable(&e),
         };
@@ -281,7 +293,7 @@ where
     if ui.app.store.setup_finished_at().await.is_some() {
         return redirect("/ui/library");
     }
-    let mut s = match Setup::load(ui).await {
+    let mut s = match Setup::load(ui, config).await {
         Ok(s) => s,
         Err(e) => return library_unreadable(&e),
     };
@@ -1059,7 +1071,7 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
         Ok(rows) => rows,
         Err(e) => return library_unreadable(&e),
     };
-    let delay = ui.app.config.get().watchlist.removal_delay_secs;
+    let delay = s.config.watchlist.removal_delay_secs;
     let leaving = rows.iter().filter(|r| r.choice.lists.is_empty()).count();
     let heading = match rows.len() {
         0 => "Nothing is in the library yet".to_string(),
@@ -1166,7 +1178,7 @@ async fn finished_page(ui: &UiService, s: &Setup, now: u64) -> Option<Response<B
                 .collect(),
         })
         .collect();
-    let delay = ui.app.config.get().watchlist.removal_delay_secs;
+    let delay = s.config.watchlist.removal_delay_secs;
     Some(setup_page(
         StatusCode::OK,
         s,
@@ -1204,7 +1216,7 @@ async fn confirm_page(
         Ok(watch) => watch,
         Err(_) => return unreadable(s, Screen::Confirm),
     };
-    let delay = ui.app.config.get().watchlist.removal_delay_secs;
+    let delay = s.config.watchlist.removal_delay_secs;
     let summary = match setup::summarise(&ui.app.store, &s.draft, &watch, now, delay).await {
         Ok(summary) => summary,
         Err(e) => return library_unreadable(&e),

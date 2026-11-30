@@ -77,8 +77,8 @@ The engine holds the same handle, and its `acquire`, `observe` and `rank_candida
 A save never starts an upgrade pass: the end of the start-up grace is fixed when the upgrade job starts, and after a change that turns the engine on, the first pass comes one interval later, or when the start-up grace ends if that is later.
 The daily prune tick of the scan loop is timed by the clock, so a change of the scan interval does not move it either.
 Each schedule reads its interval before each wait, and a change of the configuration wakes a waiting job: when its interval now reads differently it waits the new one out from that moment, without running early, and otherwise it goes on waiting as it was.
-The WebDAV file system reads `CDN_FIRST_READ_MB` from the handle each time it opens a file, and the web UI reads the handle on each request.
-`AppState::apply_settings` is the one way the configuration changes at run time, together with the connections (`docs/modules/app_state.md`); nothing in the running service calls it yet.
+The WebDAV file system reads `CDN_FIRST_READ_MB` from the handle each time it opens a file, and the web UI reads the handle once per request and draws the whole page from that reading.
+`AppState::apply_settings` and `AppState::change_settings` are the ways the configuration changes at run time, together with the connections (`docs/modules/app_state.md`); the Settings page saves through `change_settings`, which changes the record as it is stored when the save runs.
 
 The jobs:
 
@@ -135,7 +135,7 @@ Every UI route is guarded by the `Host` allowlist, the same-origin check on POST
 Until first-start setup is finished, every route but the static files and the Jellyfin webhook (which answers 404 until then) leads to setup.
 After that, every route but sign-in, the static files and the Jellyfin webhook needs a session.
 When the service cannot read whether setup is finished, or a session's user, the route answers 500 and signs nobody out.
-The pages are the library, the watchlist, a title's page, search and, for an admin, users.
+The pages are the library, the watchlist, a title's page, search and, for an admin, users, the finished titles and the settings.
 The UI changes the database only through `Store` and the `users`, `watchlist` and `setup` modules.
 No page sets a watched mark or a resume position.
 Watch state comes from Jellyfin, through the sync, the webhook's events, the reading a link takes and the reading setup takes for the users it links (which `setup::confirm` writes), and from the played marks setup imports from a Trakt setup.

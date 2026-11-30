@@ -56,6 +56,31 @@ It takes the database path, the port and the allowed hosts from `EnvOnly`, and n
 The password reset that function put in the old `Config` is compared with `EnvOnly`'s, which holds it now.
 The only field that differs is `dedup_remove_duplicates`, `true` for an environment that leaves the variable unset.
 
+## The Settings page's forms
+
+`quality_from_form`, `library_from_form`, `upgrades_from_form` and `advanced_from_form` each read one group from a form of the Settings page (`ui.md`) through `get`, which gives a field's value, or `None` when the form does not send it.
+Each returns the group, or every `FieldError` the form holds: the form field's name, which is the record field's name, and the sentence the page shows beside it.
+They know nothing of HTTP or markup.
+
+A field takes what its environment variable took, with the same limits and words (rule 7), from the constants that variable's parser uses (`config.md`).
+A number must lie within its `config::Limits`, `max_resolution` must be one of `config::MAX_RESOLUTION_WORDS`, a language must be `original` (audio), `none` or `off` (subtitles), or a code `config::lang_code` takes, and `episode_file_names` one of `config::EPISODE_FILE_NAMES_WORDS`.
+The upgrade interval takes 0, an off-word (`config::UPGRADE_OFF_WORDS`) or at least 600, and the upgrade budget takes a blank, for no cap, or a number within `config::UPGRADE_BUDGET_PER_TICK`.
+A value the parser would have clamped or replaced is refused, and so is a value that is not a whole number where a number is wanted, or one too large for the field's type.
+A subtitle code that means no language (`xx`, `zxx`) is refused, as `SubReq::parse` refuses it, while the audio takes it.
+A 3-letter code the probe does not know, and `no` or `na`, are taken as the variable took them, and `to_config` warns about them as it always has.
+A blank text or number field takes the default.
+A checkbox the form does not send is off, since a browser sends nothing for an unticked box, and one it sends must hold one of the boolean words (`config::bool_word`); any other value is refused with "This box takes on or off.".
+
+What is stored is the record's form of each value: trimmed, `720`, `4k` and `uhd` as `720p` or `2160p`, a language code lowercased, `original`, `none` and the episode file names in lower case, `off` for the subtitles as `none`, and an off-word for the upgrade interval as 0.
+`to_config` therefore reads every stored value as it is, with nothing clamped or corrected (`every_value_a_form_stores_reads_back_through_to_config_unchanged`).
+A refusal's message gives the accepted range or words and never repeats what was typed, for example "Type a whole number of seconds, 10 or more.", "Type a whole number of MB, from 2 to 16.", "Choose 720p, 720, 1080p, 1080, 2160p, 2160, 4k or uhd.", "Type original, or a language code such as en or eng.", "Type 0, false, no or off to turn the upgrade engine off, or a whole number of seconds, 600 or more." and "Leave it blank for no limit, or type a whole number, from 1 to 4294967295."
+`the_quality_form_takes_what_its_variables_took_and_refuses_the_rest` and the three tests beside it pin, for every field of the four groups, the smallest and the largest value taken, one beyond each, a blank, surrounding spaces and values that are not whole numbers.
+`RESOLUTION_CHOICES` and `EPISODE_NAMES_CHOICES` are the values the record stores for the two fields the page draws as choices.
+
+`DeletingSwitch` names the three switches that delete (rule 9): `UpgradeEngine`, which is on while `upgrade_interval_secs` is not 0, `RemoveDuplicates` and `ResolutionDowngrade`.
+`DeletingSwitch::field` gives the upgrades field that turns each on, and `DeletingSwitch::is_on` says whether it is on in a group.
+`switches_turned_on(old, new)` lists the switches that are off in `old`, the stored values, and on in `new`; a switch left on, or turned off, is not listed (`a_switch_that_deletes_is_turned_on_only_from_off`).
+
 ## A change of account or server
 
 Two pure functions say whether a new connection is the one the record holds or a move to another, for the Settings page to call once the connection test has given the new id (`connections.md`).

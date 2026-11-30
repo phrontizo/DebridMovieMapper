@@ -58,6 +58,10 @@ pub struct UiService {
 /// A signed-in request, handed to every page.
 pub(crate) struct Ctx {
     pub app: AppState,
+    /// The configuration as it was when the request came in, taken once
+    /// (`ConfigHandle::get`): a page reads every value it shows from this snapshot, so a save
+    /// that lands while it is drawn cannot give one page two values of a setting.
+    pub config: Arc<crate::config::Config>,
     pub user: UserRecord,
     /// The request's time, in seconds since the Unix epoch.
     pub now: u64,
@@ -107,14 +111,16 @@ impl UiService {
     {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
+        // The request's one reading of the configuration, which every check and page below uses.
+        let config = self.app.config.get();
 
         // DNS rebinding: a page on an attacker's domain whose name now resolves to this server is
         // same-origin as far as the browser knows, so only its Host gives it away. A request with
         // no Host header isn't from a browser.
         if let Some(host) = req.headers().get(header::HOST) {
-            let allowed = host.to_str().is_ok_and(|h| {
-                host_is_allowed(h, &self.app.config.get().watchlist.ui_allowed_hosts)
-            });
+            let allowed = host
+                .to_str()
+                .is_ok_and(|h| host_is_allowed(h, &config.watchlist.ui_allowed_hosts));
             if !allowed {
                 warn!(
                     "Rejecting {method} {} for Host {host:?}: not a local-network name \
@@ -181,7 +187,7 @@ impl UiService {
             if setup_finished {
                 return redirect("/ui/library");
             }
-            return pages::setup::handle(self, req, now).await;
+            return pages::setup::handle(self, req, now, config).await;
         }
         if !setup_finished {
             return redirect("/ui/setup");
@@ -226,6 +232,7 @@ impl UiService {
         pages::signed_in(
             Ctx {
                 app: self.app.clone(),
+                config,
                 user,
                 now,
                 origin: http::request_origin(req.headers()),

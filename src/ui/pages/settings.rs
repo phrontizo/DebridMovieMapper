@@ -1,0 +1,1505 @@
+//! The admin's Settings page: the groups of the settings record that are not connections, each a
+//! form with its own Save (rule 6 of the settings design): quality, the library, upgrades and
+//! clean-up, and the advanced values.
+//!
+//! Every route needs a session whose user is an admin, judged from the user record read for the
+//! request, and answers 403 to anyone else, as the users page does. The page shows the stored
+//! record, read once per request. A save reads its group with the group's form function
+//! (`settings::quality_from_form` and its neighbours), which refuses a value outside its
+//! variable's limits (rule 7), then changes the record as it is stored when the save runs
+//! (`AppState::change_settings`), assigning that group only. A save that turns on a switch that
+//! deletes needs that switch's tick, which is asked of the stored record under the same lock
+//! (rule 9). A save that goes through redirects with a notice in the query; one that is refused
+//! answers 400 and draws the page again, with each message beside its field and the form's values
+//! as they were sent, and changes nothing.
+
+use super::{form_error, message, not_found};
+use crate::app_state::SettingsNotChanged;
+use crate::config::bool_word;
+use crate::settings::{
+    advanced_from_form, library_from_form, quality_from_form, switches_turned_on,
+    upgrades_from_form, DeletingSwitch, FieldError, Settings, EPISODE_NAMES_CHOICES,
+    RESOLUTION_CHOICES,
+};
+use crate::ui::html::{layout, Nav};
+use crate::ui::http::{page, read_form, redirect, Form, MAX_FORM_BYTES};
+use crate::ui::Ctx;
+use crate::users::Role;
+use dav_server::body::Body;
+use hyper::{Method, Request, Response, StatusCode};
+use maud::{html, Markup};
+use std::collections::HashMap;
+use tracing::{info, warn};
+
+/// The page.
+const SETTINGS: &str = "/ui/settings";
+
+/// Rule 10, beside the resolution limit.
+pub(crate) const RESOLUTION_SENTENCE: &str = "A change can bring a deletion forward. When you \
+     raise it, the upgrade engine can replace copies with ones of a higher resolution. When you \
+     lower it while copies above the highest resolution are replaced (under upgrades and \
+     clean-up), the copies above the new limit are replaced. A copy that is replaced is deleted.";
+/// Rule 10, beside each language.
+pub(crate) const LANGUAGE_SENTENCE: &str = "A change can bring a deletion forward: each copy \
+     still being checked is checked against the new language, and one that fails is deleted.";
+/// Rule 10, beside the removal delay.
+pub(crate) const REMOVAL_DELAY_SENTENCE: &str = "A title on no list leaves the library this long \
+     after its last entry came off. Shortening it brings forward the removal of every title \
+     already leaving.";
+/// Rule 11, beside the episode file names.
+pub(crate) const EPISODE_NAMES_SENTENCE: &str = "Changing it renames every episode file, and a \
+     media server then reads the library again. The files are renamed once nothing in the library \
+     has been read for the idle time under upgrades and clean-up.";
+/// Rule 9, beside the upgrade interval, which turns the upgrade engine on.
+pub(crate) const UPGRADE_ENGINE_SENTENCE: &str = "Every interval, the upgrade engine looks for \
+     better releases of the titles in the library. When it finds one, it puts it in place and \
+     deletes the copy it replaces, and a copy added to the library directly can be replaced too. \
+     It also gathers a show's single episodes into a whole season and deletes the single \
+     episodes. It changes a copy only once that copy has not been read for the idle time below.";
+/// Rule 9, beside the removal of duplicates.
+pub(crate) const DEDUP_SENTENCE: &str = "When the library holds a title more than once, this \
+     deletes the extra copies: it keeps the best copy of a film, and for a show the copies that \
+     between them hold every episode. A copy added to the library directly can be deleted too. \
+     Off, the copies it would delete are only listed in the log.";
+/// Rule 9, beside the replacing of copies above the resolution limit.
+pub(crate) const DOWNGRADE_SENTENCE: &str = "When a copy in the library is above the highest \
+     resolution, the upgrade engine replaces it with one within the limit and deletes it. A copy \
+     with nothing to replace it is kept. Off, a copy above the limit stays as it is.";
+
+/// What a save that turns on a switch that deletes, without its tick, says beside the tick.
+pub(crate) const TICK_NEEDED: &str = "Tick the box to say you have read what this deletes.";
+
+/// What a refused form says above its fields.
+const REFUSED: &str =
+    "Nothing in this group was saved. The message beside each marked field says why.";
+
+/// Whether a path belongs to this page: `/ui/settings` or anything under `/ui/settings/`.
+pub(crate) fn is_settings_path(path: &str) -> bool {
+    path == SETTINGS || path.starts_with("/ui/settings/")
+}
+
+/// How a field is drawn.
+#[derive(Clone, Copy)]
+enum Kind {
+    /// A whole number, typed.
+    Number,
+    /// Words, typed.
+    Text,
+    /// One of the values listed, as the record stores them.
+    Choice(&'static [&'static str]),
+    /// A checkbox, sent as `on` when ticked.
+    Switch,
+}
+
+/// One field of a group.
+struct Field {
+    /// The form field's name, which is the record field's name.
+    name: &'static str,
+    label: &'static str,
+    kind: Kind,
+    /// The sentences under the field: what it does and, for rules 9 to 11, what a change can
+    /// delete, bring forward or rename.
+    hint: &'static [&'static str],
+}
+
+const QUALITY: [Field; 5] = [
+    Field {
+        name: "max_resolution",
+        label: "Highest resolution",
+        kind: Kind::Choice(&RESOLUTION_CHOICES),
+        hint: &[RESOLUTION_SENTENCE],
+    },
+    Field {
+        name: "audio_language",
+        label: "Audio language",
+        kind: Kind::Text,
+        hint: &[
+            "Type original for the title's own languages, or a language code such as en or eng.",
+            LANGUAGE_SENTENCE,
+        ],
+    },
+    Field {
+        name: "subtitle_language",
+        label: "Subtitle language",
+        kind: Kind::Text,
+        hint: &[
+            "Type none for no subtitle check, or a language code such as en or eng.",
+            LANGUAGE_SENTENCE,
+        ],
+    },
+    Field {
+        name: "prefer_hevc",
+        label: "Prefer HEVC (H.265)",
+        kind: Kind::Switch,
+        hint: &[],
+    },
+    Field {
+        name: "prefer_hdr",
+        label: "Prefer HDR",
+        kind: Kind::Switch,
+        hint: &[],
+    },
+];
+
+const LIBRARY: [Field; 3] = [
+    Field {
+        name: "removal_delay_secs",
+        label: "Removal delay, in seconds",
+        kind: Kind::Number,
+        hint: &[REMOVAL_DELAY_SENTENCE],
+    },
+    Field {
+        name: "fetch_budget_per_run",
+        label: "Searches per run",
+        kind: Kind::Number,
+        hint: &["The most searches one run of the watchlist or the episode check starts."],
+    },
+    Field {
+        name: "episode_file_names",
+        label: "Episode file names",
+        kind: Kind::Choice(&EPISODE_NAMES_CHOICES),
+        hint: &[
+            "canonical names each episode file from the episode it holds, such as \
+             Show (2010) - S01E02.mkv, and original keeps the file's own name.",
+            EPISODE_NAMES_SENTENCE,
+        ],
+    },
+];
+
+const UPGRADES: [Field; 5] = [
+    Field {
+        name: "upgrade_interval_secs",
+        label: "Upgrade interval, in seconds; 0 or off turns the upgrade engine off",
+        kind: Kind::Text,
+        hint: &[UPGRADE_ENGINE_SENTENCE],
+    },
+    Field {
+        name: "upgrade_budget_per_tick",
+        label: "Titles per upgrade pass (blank for no limit)",
+        kind: Kind::Number,
+        hint: &["The most titles one pass of the upgrade engine looks at."],
+    },
+    Field {
+        name: "upgrade_idle_secs",
+        label: "Idle time, in seconds",
+        kind: Kind::Number,
+        hint: &[
+            "Removing duplicates, removing a title nobody lists and renaming episode files wait \
+             until nothing in the library has been read for this long, and the upgrade engine \
+             waits until the copies it changes have not been read for this long.",
+        ],
+    },
+    Field {
+        name: "dedup_remove_duplicates",
+        label: "Remove duplicates",
+        kind: Kind::Switch,
+        hint: &[DEDUP_SENTENCE],
+    },
+    Field {
+        name: "allow_resolution_downgrade",
+        label: "Replace copies above the highest resolution",
+        kind: Kind::Switch,
+        hint: &[DOWNGRADE_SENTENCE],
+    },
+];
+
+const ADVANCED: [Field; 8] = [
+    Field {
+        name: "scan_interval_secs",
+        label: "Library scan interval, in seconds",
+        kind: Kind::Number,
+        hint: &["How often the library is read and its new titles identified."],
+    },
+    Field {
+        name: "watchlist_sync_interval_secs",
+        label: "Watchlist interval, in seconds",
+        kind: Kind::Number,
+        hint: &[
+            "How often the lists are applied: listed films are fetched, and titles nobody lists \
+             are removed once their delay is over.",
+        ],
+    },
+    Field {
+        name: "episode_check_interval_secs",
+        label: "Episode check interval, in seconds",
+        kind: Kind::Number,
+        hint: &["How often the aired episodes of listed shows are fetched."],
+    },
+    Field {
+        name: "jellyfin_sync_interval_secs",
+        label: "Jellyfin sync interval, in seconds",
+        kind: Kind::Number,
+        hint: &["How often what each user has watched is read from Jellyfin."],
+    },
+    Field {
+        name: "stall_timeout_secs",
+        label: "Stall timeout, in seconds",
+        kind: Kind::Number,
+        hint: &[
+            "How long a copy being fetched may go without progress before another release is \
+             fetched in its place.",
+        ],
+    },
+    Field {
+        name: "acquire_dead_timeout_secs",
+        label: "Dead fetch timeout, in seconds",
+        kind: Kind::Number,
+        hint: &[
+            "How long a copy just added may stay unresolved before another release is fetched \
+             in its place.",
+        ],
+    },
+    Field {
+        name: "max_acquire_attempts",
+        label: "Releases tried per fetch",
+        kind: Kind::Number,
+        hint: &["How many of the best releases one fetch tries to add."],
+    },
+    Field {
+        name: "cdn_first_read_mb",
+        label: "First read, in MB",
+        kind: Kind::Number,
+        hint: &["How much of a file the first read fetches when a player opens it."],
+    },
+];
+
+/// One of the groups this page edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Group {
+    Quality,
+    Library,
+    Upgrades,
+    Advanced,
+}
+
+impl Group {
+    pub(crate) const ALL: [Group; 4] = [
+        Group::Quality,
+        Group::Library,
+        Group::Upgrades,
+        Group::Advanced,
+    ];
+
+    /// The last part of the group's save route, `/ui/settings/{slug}`, and of its notice's query.
+    fn slug(self) -> &'static str {
+        match self {
+            Group::Quality => "quality",
+            Group::Library => "library",
+            Group::Upgrades => "upgrades",
+            Group::Advanced => "advanced",
+        }
+    }
+
+    fn from_slug(slug: &str) -> Option<Group> {
+        Group::ALL.into_iter().find(|group| group.slug() == slug)
+    }
+
+    fn heading(self) -> &'static str {
+        match self {
+            Group::Quality => "Quality",
+            Group::Library => "Library",
+            Group::Upgrades => "Upgrades and clean-up",
+            Group::Advanced => "Advanced",
+        }
+    }
+
+    fn fields(self) -> &'static [Field] {
+        match self {
+            Group::Quality => &QUALITY,
+            Group::Library => &LIBRARY,
+            Group::Upgrades => &UPGRADES,
+            Group::Advanced => &ADVANCED,
+        }
+    }
+
+    /// What the page says once the group is saved: when its values apply (rule 19, and rule 21
+    /// for the episode file names).
+    fn saved(self) -> &'static str {
+        match self {
+            Group::Quality => {
+                "The quality settings are saved. They apply from the next run of each job."
+            }
+            Group::Library => {
+                "The library settings are saved. They apply from the next run of each job, and \
+                 new episode file names once nothing in the library has been read for the idle \
+                 time."
+            }
+            Group::Upgrades => {
+                "The upgrade and clean-up settings are saved. They apply from the next run of \
+                 each job, and the interval from the next wait."
+            }
+            Group::Advanced => {
+                "The advanced settings are saved. They apply from the next run of each job, the \
+                 intervals from the next wait, and the first read's size from the next file \
+                 opened."
+            }
+        }
+    }
+}
+
+/// The name of the tick that says the admin has read what `switch` deletes.
+pub(crate) fn tick_name(switch: DeletingSwitch) -> &'static str {
+    match switch {
+        DeletingSwitch::UpgradeEngine => "upgrade_engine_read",
+        DeletingSwitch::RemoveDuplicates => "dedup_remove_duplicates_read",
+        DeletingSwitch::ResolutionDowngrade => "allow_resolution_downgrade_read",
+    }
+}
+
+/// The tick's label.
+fn tick_label(switch: DeletingSwitch) -> &'static str {
+    match switch {
+        DeletingSwitch::UpgradeEngine => "I have read what the upgrade engine deletes.",
+        DeletingSwitch::RemoveDuplicates => "I have read what removing duplicates deletes.",
+        DeletingSwitch::ResolutionDowngrade => {
+            "I have read what replacing copies above the highest resolution deletes."
+        }
+    }
+}
+
+/// Whether a checkbox's value is a ticked box.
+fn is_ticked(value: Option<&str>) -> bool {
+    value.and_then(bool_word) == Some(true)
+}
+
+/// The values the fields of the four groups show for the record `s`, by field name, as the form
+/// sends them: each in the record's text, a box that is on as `on`, and none for a box that is
+/// off or a budget with no limit.
+pub(crate) fn stored_values(s: &Settings) -> HashMap<&'static str, String> {
+    let (q, l, u, a) = (&s.quality, &s.library, &s.upgrades, &s.advanced);
+    let mut values = HashMap::from([
+        ("max_resolution", q.max_resolution.clone()),
+        ("audio_language", q.audio_language.clone()),
+        ("subtitle_language", q.subtitle_language.clone()),
+        ("removal_delay_secs", l.removal_delay_secs.to_string()),
+        ("fetch_budget_per_run", l.fetch_budget_per_run.to_string()),
+        ("episode_file_names", l.episode_file_names.clone()),
+        ("upgrade_interval_secs", u.upgrade_interval_secs.to_string()),
+        ("upgrade_idle_secs", u.upgrade_idle_secs.to_string()),
+        ("scan_interval_secs", a.scan_interval_secs.to_string()),
+        (
+            "watchlist_sync_interval_secs",
+            a.watchlist_sync_interval_secs.to_string(),
+        ),
+        (
+            "episode_check_interval_secs",
+            a.episode_check_interval_secs.to_string(),
+        ),
+        (
+            "jellyfin_sync_interval_secs",
+            a.jellyfin_sync_interval_secs.to_string(),
+        ),
+        ("stall_timeout_secs", a.stall_timeout_secs.to_string()),
+        (
+            "acquire_dead_timeout_secs",
+            a.acquire_dead_timeout_secs.to_string(),
+        ),
+        ("max_acquire_attempts", a.max_acquire_attempts.to_string()),
+        ("cdn_first_read_mb", a.cdn_first_read_mb.to_string()),
+    ]);
+    if let Some(budget) = u.upgrade_budget_per_tick {
+        values.insert("upgrade_budget_per_tick", budget.to_string());
+    }
+    for (name, on) in [
+        ("prefer_hevc", q.prefer_hevc),
+        ("prefer_hdr", q.prefer_hdr),
+        ("dedup_remove_duplicates", u.dedup_remove_duplicates),
+        ("allow_resolution_downgrade", u.allow_resolution_downgrade),
+    ] {
+        if on {
+            values.insert(name, "on".to_string());
+        }
+    }
+    values
+}
+
+/// One group's fields, with no form and no Save around them, so that a page can put them in a
+/// form of its own: each field with its label and default, the value `values` gives for it, its
+/// sentences, and the message `errors` holds for it, beside it. A field with a message is marked
+/// `aria-invalid`, and its `aria-describedby` names its sentences and its message. After each
+/// switch in `ticks` that this group holds comes its tick, which says the admin has read what the
+/// switch deletes. Every value is escaped by `maud`.
+pub(crate) fn group_fields(
+    group: Group,
+    values: &dyn Fn(&str) -> Option<String>,
+    errors: &[FieldError],
+    ticks: &[DeletingSwitch],
+) -> Markup {
+    let defaults = stored_values(&Settings::default());
+    let error = |name: &str| {
+        errors
+            .iter()
+            .find(|e| e.field == name)
+            .map(|e| e.message.as_str())
+    };
+    html! {
+        @for field in group.fields() {
+            (field_markup(field, values(field.name), defaults.get(field.name), error(field.name)))
+            @for switch in ticks.iter().filter(|switch| switch.field() == field.name) {
+                (tick_markup(*switch, values(tick_name(*switch)), error(tick_name(*switch))))
+            }
+        }
+    }
+}
+
+/// The ids a control's `aria-describedby` names: its sentences and its message, when it has them.
+fn described_by(hint: Option<&str>, error: Option<&str>) -> Option<String> {
+    let ids: Vec<&str> = hint.into_iter().chain(error).collect();
+    (!ids.is_empty()).then(|| ids.join(" "))
+}
+
+fn field_markup(
+    field: &Field,
+    value: Option<String>,
+    default: Option<&String>,
+    error: Option<&str>,
+) -> Markup {
+    let name = field.name;
+    let hint_id = (!field.hint.is_empty()).then(|| format!("{name}-hint"));
+    let error_id = error.map(|_| format!("{name}-error"));
+    let described = described_by(hint_id.as_deref(), error_id.as_deref());
+    let invalid = error.map(|_| "true");
+    let value = value.unwrap_or_default();
+    let label = html! {
+        label for=(name) {
+            (field.label)
+            @if let Some(default) = default.filter(|d| !d.is_empty()) {
+                " " span.dim { "(default " (default) ")" }
+            }
+        }
+    };
+    html! {
+        div.field {
+            @match field.kind {
+                Kind::Switch => {
+                    label.check {
+                        input type="checkbox" id=(name) name=(name) value="on"
+                            checked[is_ticked(Some(&value))]
+                            aria-describedby=[described] aria-invalid=[invalid];
+                        " " (field.label)
+                    }
+                }
+                Kind::Choice(choices) => {
+                    (label)
+                    select id=(name) name=(name) aria-describedby=[described]
+                        aria-invalid=[invalid] {
+                        // A value the choices lack (a hand-edited record, or a form not sent from
+                        // this page) stays chosen, so a save sends it back rather than another.
+                        @if !value.is_empty() && !choices.contains(&value.as_str()) {
+                            option value=(value) selected { (value) }
+                        }
+                        @for choice in choices {
+                            option value=(choice) selected[*choice == value] { (choice) }
+                        }
+                    }
+                }
+                Kind::Number | Kind::Text => {
+                    (label)
+                    input type="text" id=(name) name=(name) value=(value)
+                        inputmode=[matches!(field.kind, Kind::Number).then_some("numeric")]
+                        aria-describedby=[described] aria-invalid=[invalid];
+                }
+            }
+            @if let Some(hint_id) = &hint_id {
+                p.hint id=(hint_id) { (field.hint.join(" ")) }
+            }
+            @if let (Some(error), Some(error_id)) = (error, &error_id) {
+                p.problem id=(error_id) { (error) }
+            }
+        }
+    }
+}
+
+fn tick_markup(switch: DeletingSwitch, value: Option<String>, error: Option<&str>) -> Markup {
+    let name = tick_name(switch);
+    let error_id = error.map(|_| format!("{name}-error"));
+    html! {
+        div.field.tick {
+            label.check {
+                input type="checkbox" id=(name) name=(name) value="on"
+                    checked[is_ticked(value.as_deref())]
+                    aria-describedby=[error_id.as_deref()] aria-invalid=[error.map(|_| "true")];
+                " " (tick_label(switch))
+            }
+            @if let (Some(error), Some(error_id)) = (error, &error_id) {
+                p.problem id=(error_id) { (error) }
+            }
+        }
+    }
+}
+
+/// Answer a request for this page.
+pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body>
+where
+    B: hyper::body::Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    if ctx.user.role != Role::Admin {
+        return message(
+            StatusCode::FORBIDDEN,
+            Some(&ctx.user),
+            "Admins only",
+            html! { "Only an admin can change the settings. " a href="/ui/library" { "Go to the library." } },
+        );
+    }
+    let path = req.uri().path().to_string();
+    match req.method().clone() {
+        Method::GET if path == SETTINGS => {
+            let notice = saved_notice(req.uri().query());
+            show(&ctx, StatusCode::OK, notice, None).await
+        }
+        Method::POST => {
+            let Some(group) = path
+                .strip_prefix("/ui/settings/")
+                .and_then(Group::from_slug)
+            else {
+                return not_found(Some(&ctx.user));
+            };
+            match read_form(req.into_body(), MAX_FORM_BYTES).await {
+                Ok(form) => save(&ctx, group, &form).await,
+                Err(e) => form_error(e, Some(&ctx.user)),
+            }
+        }
+        _ => not_found(Some(&ctx.user)),
+    }
+}
+
+/// What the page says after a save, from the query its redirect carried (`saved=<group>`).
+/// Anything else says nothing.
+fn saved_notice(query: Option<&str>) -> Option<&'static str> {
+    let query = Form::parse(query?.as_bytes()).ok()?;
+    Group::from_slug(query.get("saved")?).map(Group::saved)
+}
+
+/// `POST /ui/settings/{group}`: read the group from the form and put it in the record as it is
+/// stored now. The upgrades group's change also refuses a switch that deletes which it turns on,
+/// off in the stored record and on in the form, without its tick.
+async fn save(ctx: &Ctx, group: Group, form: &Form) -> Response<Body> {
+    let get = |name: &str| form.get(name).map(str::to_string);
+    let app = &ctx.app;
+    let result = match group {
+        Group::Quality => match quality_from_form(&get) {
+            Ok(quality) => {
+                app.change_settings(|s| {
+                    s.quality = quality;
+                    Ok(())
+                })
+                .await
+            }
+            Err(errors) => Err(SettingsNotChanged::Refused(errors)),
+        },
+        Group::Library => match library_from_form(&get) {
+            Ok(library) => {
+                app.change_settings(|s| {
+                    s.library = library;
+                    Ok(())
+                })
+                .await
+            }
+            Err(errors) => Err(SettingsNotChanged::Refused(errors)),
+        },
+        Group::Upgrades => match upgrades_from_form(&get) {
+            Ok(upgrades) => {
+                app.change_settings(|s| {
+                    let unticked: Vec<FieldError> = switches_turned_on(&s.upgrades, &upgrades)
+                        .into_iter()
+                        .filter(|switch| !is_ticked(form.get(tick_name(*switch))))
+                        .map(|switch| FieldError {
+                            field: tick_name(switch),
+                            message: TICK_NEEDED.to_string(),
+                        })
+                        .collect();
+                    if !unticked.is_empty() {
+                        return Err(unticked);
+                    }
+                    s.upgrades = upgrades;
+                    Ok(())
+                })
+                .await
+            }
+            Err(errors) => Err(SettingsNotChanged::Refused(errors)),
+        },
+        Group::Advanced => match advanced_from_form(&get) {
+            Ok(advanced) => {
+                app.change_settings(|s| {
+                    s.advanced = advanced;
+                    Ok(())
+                })
+                .await
+            }
+            Err(errors) => Err(SettingsNotChanged::Refused(errors)),
+        },
+    };
+    match result {
+        Ok(()) => {
+            info!("User {} saved the {} settings", ctx.user.id, group.slug());
+            redirect(&format!("{SETTINGS}?saved={}", group.slug()))
+        }
+        Err(SettingsNotChanged::Refused(errors)) => {
+            let refused = Refused {
+                group,
+                sent: form,
+                errors: &errors,
+            };
+            show(ctx, StatusCode::BAD_REQUEST, None, Some(refused)).await
+        }
+        Err(SettingsNotChanged::Failed(e)) => {
+            warn!("The {} settings could not be saved: {e}", group.slug());
+            message(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some(&ctx.user),
+                "Settings not saved",
+                html! {
+                    "The settings could not be saved, and nothing was changed. Try again. "
+                    a href=(SETTINGS) { "Back to the settings." }
+                },
+            )
+        }
+    }
+}
+
+/// A form that was refused: its group, what it sent, and why.
+struct Refused<'a> {
+    group: Group,
+    sent: &'a Form,
+    errors: &'a [FieldError],
+}
+
+/// The page: the stored record's four groups, each a form, or, for `refused`, that group with the
+/// values its form sent and the messages beside them. `notice` says what the last save did. Each
+/// switch that deletes which the stored record has off is drawn with its tick.
+async fn show(
+    ctx: &Ctx,
+    status: StatusCode,
+    notice: Option<&str>,
+    refused: Option<Refused<'_>>,
+) -> Response<Body> {
+    let stored = match crate::settings::load(&ctx.app.store).await {
+        Ok(Some(stored)) => stored,
+        Ok(None) => {
+            warn!("The Settings page found no settings record in the database");
+            return unreadable(ctx);
+        }
+        Err(e) => {
+            warn!("The Settings page could not read the settings: {e}");
+            return unreadable(ctx);
+        }
+    };
+    let shown = stored_values(&stored);
+    let from_record = |name: &str| shown.get(name).cloned();
+    let ticks: Vec<DeletingSwitch> = DeletingSwitch::ALL
+        .into_iter()
+        .filter(|switch| !switch.is_on(&stored.upgrades))
+        .collect();
+    page(
+        status,
+        layout(
+            "Settings",
+            Some(&ctx.user),
+            Nav::Settings,
+            html! {
+                div.settings {
+                    h1 { "Settings" }
+                    @if let Some(notice) = notice {
+                        p.notice role="status" { (notice) }
+                    }
+                    @for group in Group::ALL {
+                        @let heading = format!("{}-heading", group.slug());
+                        @let this = refused.as_ref().filter(|r| r.group == group);
+                        section aria-labelledby=(heading) {
+                            h2 id=(heading) { (group.heading()) }
+                            @if this.is_some() {
+                                p.problem role="alert" { (REFUSED) }
+                            }
+                            form method="post" action=(format!("{SETTINGS}/{}", group.slug())) {
+                                @match this {
+                                    Some(r) => {
+                                        (group_fields(
+                                            group,
+                                            &|name| r.sent.get(name).map(str::to_string),
+                                            r.errors,
+                                            &ticks,
+                                        ))
+                                    }
+                                    None => (group_fields(group, &from_record, &[], &ticks)),
+                                }
+                                button type="submit" {
+                                    "Save " (group.heading().to_lowercase())
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        ),
+    )
+}
+
+/// The answer when the settings record cannot be read. Nothing has been written.
+fn unreadable(ctx: &Ctx) -> Response<Body> {
+    message(
+        StatusCode::SERVICE_UNAVAILABLE,
+        Some(&ctx.user),
+        "Settings unavailable",
+        html! { "The settings could not be read. Try again. " a href="/ui/library" { "Go to the library." } },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_state::AppState;
+    use crate::config::MaxResolution;
+    use crate::settings::SETTINGS_KEY;
+    use crate::store::Store;
+    use crate::ui::test_support::*;
+    use crate::ui::UiService;
+    use crate::users::{Role, UserRecord};
+    use crate::vfs::EpisodeNames;
+    use hyper::StatusCode;
+    use std::sync::Arc;
+
+    /// The record the fixture stores: the test app's own connections (TorBox's token `tb` and the
+    /// TMDB key `k`), so a save builds no new client, and every other value at its default.
+    fn record() -> Settings {
+        let mut s = Settings::default();
+        s.debrid.provider = Some("torbox".into());
+        s.debrid.token = Some("tb".into());
+        s.tmdb.api_key = Some("k".into());
+        s
+    }
+
+    /// A UI after setup over `stored`, with one user, Alex: an admin signed in with `token`.
+    struct Fixture {
+        ui: UiService,
+        store: Store,
+        app: AppState,
+        alex: UserRecord,
+        token: String,
+    }
+
+    async fn fixture_with(stored: &Settings) -> Fixture {
+        let f = before_setup(None).await;
+        crate::tasks::test_support::finish_setup(&f.store).await;
+        crate::settings::save(&f.store, stored).await.unwrap();
+        let alex = person(&f.store, "Alex", Role::Admin).await;
+        let token = session(&f.store, &alex).await;
+        Fixture {
+            ui: f.ui,
+            store: f.store,
+            app: f.app,
+            alex,
+            token,
+        }
+    }
+
+    async fn fixture() -> Fixture {
+        fixture_with(&record()).await
+    }
+
+    impl Fixture {
+        async fn get(&self, path: &str) -> (StatusCode, String) {
+            let resp = self.ui.handle(signed(get(path), &self.token)).await;
+            (resp.status(), body_text(resp).await)
+        }
+
+        async fn post(&self, path: &str, form: &str) -> hyper::Response<Body> {
+            self.ui.handle(signed(post(path, form), &self.token)).await
+        }
+
+        async fn stored(&self) -> Settings {
+            crate::settings::load(&self.store).await.unwrap().unwrap()
+        }
+    }
+
+    /// The tag of the form control named `name`, from its `<` to its `>`.
+    fn control<'a>(body: &'a str, name: &str) -> &'a str {
+        let at = body
+            .find(&format!(r#"name="{name}""#))
+            .unwrap_or_else(|| panic!("no control {name}: {body}"));
+        let start = body[..at].rfind('<').unwrap();
+        let end = at + body[at..].find('>').unwrap();
+        &body[start..=end]
+    }
+
+    /// The options of the choice named `name`.
+    fn options<'a>(body: &'a str, name: &str) -> &'a str {
+        let tag = control(body, name);
+        let start = body.find(tag).unwrap();
+        let end = start + body[start..].find("</select>").unwrap();
+        &body[start..end]
+    }
+
+    /// The block of the field named `name`: its label, control, sentence and message.
+    fn block<'a>(body: &'a str, name: &str) -> &'a str {
+        let tag = control(body, name);
+        let at = body.find(tag).unwrap();
+        let start = body[..at].rfind(r#"<div class="field"#).unwrap();
+        let end = at + body[at..].find("</div>").unwrap();
+        &body[start..end]
+    }
+
+    /// A whole upgrades form: the interval, the budget and idle time at their defaults, the two
+    /// boxes, and the ticks named.
+    fn upgrades_form(interval: &str, dedup: bool, downgrade: bool, ticks: &[&str]) -> String {
+        let mut form = format!(
+            "upgrade_interval_secs={interval}&upgrade_budget_per_tick=&upgrade_idle_secs=300"
+        );
+        if dedup {
+            form.push_str("&dedup_remove_duplicates=on");
+        }
+        if downgrade {
+            form.push_str("&allow_resolution_downgrade=on");
+        }
+        for tick in ticks {
+            form.push_str(&format!("&{tick}=on"));
+        }
+        form
+    }
+
+    #[tokio::test]
+    async fn a_signed_out_request_goes_to_sign_in_and_a_user_who_is_not_an_admin_is_refused() {
+        let f = fixture().await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        let jo_token = session(&f.store, &jo).await;
+        let before = f.store.raw_ui_setting_row(SETTINGS_KEY);
+        let config = f.app.config.get();
+        let posts = [
+            ("/ui/settings/quality", "max_resolution=720p"),
+            ("/ui/settings/library", "removal_delay_secs=0"),
+            ("/ui/settings/upgrades", "upgrade_interval_secs=0"),
+            ("/ui/settings/advanced", "scan_interval_secs=10"),
+        ];
+        let resp = f.ui.handle(signed(get("/ui/settings"), &jo_token)).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(body_text(resp).await.contains("Admins only"));
+        for (path, form) in posts {
+            let resp = f.ui.handle(signed(post(path, form), &jo_token)).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path}");
+        }
+        // Without a session, a GET goes to sign-in and a POST answers 401, as on every page.
+        let resp = f.ui.handle(get("/ui/settings")).await;
+        assert_eq!(location(&resp), "/ui/signin?next=%2Fui%2Fsettings");
+        for (path, form) in posts {
+            let resp = f.ui.handle(post(path, form)).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
+        assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
+        assert!(Arc::ptr_eq(&f.app.config.get(), &config));
+        // The role is read from the user record for each request, so an admin who is demoted
+        // loses the page at once.
+        let kim = person(&f.store, "Kim", Role::Admin).await;
+        let kim_token = session(&f.store, &kim).await;
+        let resp = f.ui.handle(signed(get("/ui/settings"), &kim_token)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        crate::users::set_role(&f.store, &kim.id, Role::User)
+            .await
+            .unwrap();
+        let resp = f.ui.handle(signed(get("/ui/settings"), &kim_token)).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_ne!(kim.id, f.alex.id);
+    }
+
+    #[tokio::test]
+    async fn the_page_shows_each_groups_stored_values() {
+        let mut stored = record();
+        stored.quality.max_resolution = "720p".into();
+        stored.quality.audio_language = "fra".into();
+        stored.quality.subtitle_language = "en".into();
+        stored.quality.prefer_hevc = false;
+        stored.quality.prefer_hdr = true;
+        stored.library.removal_delay_secs = 4567;
+        stored.library.fetch_budget_per_run = 11;
+        stored.library.episode_file_names = "original".into();
+        stored.upgrades.upgrade_interval_secs = 0;
+        stored.upgrades.upgrade_budget_per_tick = Some(77);
+        stored.upgrades.upgrade_idle_secs = 45;
+        stored.upgrades.dedup_remove_duplicates = false;
+        stored.upgrades.allow_resolution_downgrade = true;
+        stored.advanced.scan_interval_secs = 123;
+        stored.advanced.watchlist_sync_interval_secs = 601;
+        stored.advanced.episode_check_interval_secs = 3601;
+        stored.advanced.jellyfin_sync_interval_secs = 61;
+        stored.advanced.stall_timeout_secs = 1801;
+        stored.advanced.acquire_dead_timeout_secs = 601;
+        stored.advanced.max_acquire_attempts = 4;
+        stored.advanced.cdn_first_read_mb = 12;
+        let f = fixture_with(&stored).await;
+
+        let (status, body) = f.get("/ui/settings").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<h1>Settings</h1>"), "{body}");
+        for heading in ["Quality", "Library", "Upgrades and clean-up", "Advanced"] {
+            assert!(body.contains(&format!(">{heading}</h2>")), "{heading}");
+        }
+        for (path, save) in [
+            ("/ui/settings/quality", "Save quality"),
+            ("/ui/settings/library", "Save library"),
+            ("/ui/settings/upgrades", "Save upgrades and clean-up"),
+            ("/ui/settings/advanced", "Save advanced"),
+        ] {
+            assert!(
+                body.contains(&format!(r#"<form method="post" action="{path}""#)),
+                "{path}"
+            );
+            assert!(body.contains(&format!(">{save}</button>")), "{save}");
+        }
+        assert!(options(&body, "max_resolution").contains(r#"<option value="720p" selected>"#));
+        assert!(!options(&body, "max_resolution").contains(r#"value="1080p" selected"#));
+        assert!(
+            options(&body, "episode_file_names").contains(r#"<option value="original" selected>"#)
+        );
+        for (name, value) in [
+            ("audio_language", "fra"),
+            ("subtitle_language", "en"),
+            ("removal_delay_secs", "4567"),
+            ("fetch_budget_per_run", "11"),
+            ("upgrade_interval_secs", "0"),
+            ("upgrade_budget_per_tick", "77"),
+            ("upgrade_idle_secs", "45"),
+            ("scan_interval_secs", "123"),
+            ("watchlist_sync_interval_secs", "601"),
+            ("episode_check_interval_secs", "3601"),
+            ("jellyfin_sync_interval_secs", "61"),
+            ("stall_timeout_secs", "1801"),
+            ("acquire_dead_timeout_secs", "601"),
+            ("max_acquire_attempts", "4"),
+            ("cdn_first_read_mb", "12"),
+        ] {
+            let tag = control(&body, name);
+            assert!(
+                tag.contains(&format!(r#"value="{value}""#)),
+                "{name}: {tag}"
+            );
+            assert!(!tag.contains("aria-invalid"), "{name}: {tag}");
+        }
+        for (name, on) in [
+            ("prefer_hevc", false),
+            ("prefer_hdr", true),
+            ("dedup_remove_duplicates", false),
+            ("allow_resolution_downgrade", true),
+        ] {
+            let tag = control(&body, name);
+            assert!(tag.contains(r#"type="checkbox""#), "{name}: {tag}");
+            assert_eq!(tag.contains("checked"), on, "{name}: {tag}");
+        }
+        // Each field says its default beside its label.
+        assert!(block(&body, "removal_delay_secs").contains("default 604800"));
+        assert!(block(&body, "scan_interval_secs").contains("default 60"));
+        assert!(block(&body, "max_resolution").contains("default 1080p"));
+        // A budget with no limit shows an empty field.
+        let f = fixture().await;
+        let (_, body) = f.get("/ui/settings").await;
+        assert!(control(&body, "upgrade_budget_per_tick").contains(r#"value="""#));
+    }
+
+    #[tokio::test]
+    async fn a_valid_save_changes_the_record_and_the_running_configuration_and_says_so() {
+        let f = fixture().await;
+        let changed = f.app.config.changed();
+        let before = f.stored().await;
+
+        let resp = f
+            .post(
+                "/ui/settings/quality",
+                "max_resolution=2160p&audio_language=ENG&subtitle_language=en&prefer_hdr=on",
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), "/ui/settings?saved=quality");
+        let stored = f.stored().await;
+        assert_eq!(
+            stored.quality,
+            crate::settings::QualitySettings {
+                max_resolution: "2160p".into(),
+                audio_language: "eng".into(),
+                subtitle_language: "en".into(),
+                prefer_hevc: false,
+                prefer_hdr: true,
+            }
+        );
+        assert_eq!(
+            Settings {
+                quality: before.quality.clone(),
+                ..stored.clone()
+            },
+            before,
+            "only the quality group changed"
+        );
+        let config = f.app.config.get();
+        assert_eq!(
+            config.acquisition.prefs.max_resolution,
+            MaxResolution::P2160
+        );
+        assert!(config.acquisition.prefs.prefer_hdr && !config.acquisition.prefs.prefer_hevc);
+        assert!(changed.has_changed().unwrap(), "the jobs are woken");
+        let (status, body) = f.get(location(&resp)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains(
+                r#"<p class="notice" role="status">The quality settings are saved. They apply from the next run of each job.</p>"#
+            ),
+            "{body}"
+        );
+
+        let resp = f
+            .post(
+                "/ui/settings/library",
+                "removal_delay_secs=3600&fetch_budget_per_run=10&episode_file_names=original",
+            )
+            .await;
+        assert_eq!(location(&resp), "/ui/settings?saved=library");
+        let stored = f.stored().await;
+        assert_eq!(stored.library.removal_delay_secs, 3600);
+        assert_eq!(stored.library.fetch_budget_per_run, 10);
+        assert_eq!(stored.library.episode_file_names, "original");
+        assert_eq!(
+            stored.quality.max_resolution, "2160p",
+            "the quality save is kept"
+        );
+        let config = f.app.config.get();
+        assert_eq!(config.watchlist.removal_delay_secs, 3600);
+        assert_eq!(config.episode_file_names, EpisodeNames::Original);
+        let (_, body) = f.get("/ui/settings?saved=library").await;
+        assert!(body.contains(
+            "The library settings are saved. They apply from the next run of each job, and new \
+             episode file names once nothing in the library has been read for the idle time."
+        ));
+
+        let resp = f
+            .post(
+                "/ui/settings/upgrades",
+                "upgrade_interval_secs=3600&upgrade_budget_per_tick=40&upgrade_idle_secs=600\
+                 &dedup_remove_duplicates=on",
+            )
+            .await;
+        assert_eq!(location(&resp), "/ui/settings?saved=upgrades");
+        let stored = f.stored().await;
+        assert_eq!(stored.upgrades.upgrade_interval_secs, 3600);
+        assert_eq!(stored.upgrades.upgrade_budget_per_tick, Some(40));
+        assert_eq!(stored.upgrades.upgrade_idle_secs, 600);
+        assert!(stored.upgrades.dedup_remove_duplicates);
+        assert!(!stored.upgrades.allow_resolution_downgrade);
+        let config = f.app.config.get();
+        assert_eq!(config.upgrade.interval_secs, 3600);
+        assert_eq!(config.upgrade.budget_per_tick, Some(40));
+        let (_, body) = f.get("/ui/settings?saved=upgrades").await;
+        assert!(body.contains(
+            "The upgrade and clean-up settings are saved. They apply from the next run of each \
+             job, and the interval from the next wait."
+        ));
+
+        let resp = f
+            .post(
+                "/ui/settings/advanced",
+                "scan_interval_secs=120&watchlist_sync_interval_secs=600\
+                 &episode_check_interval_secs=7200&jellyfin_sync_interval_secs=120\
+                 &stall_timeout_secs=900&acquire_dead_timeout_secs=300&max_acquire_attempts=3\
+                 &cdn_first_read_mb=12",
+            )
+            .await;
+        assert_eq!(location(&resp), "/ui/settings?saved=advanced");
+        let stored = f.stored().await;
+        assert_eq!(
+            stored.advanced,
+            crate::settings::AdvancedSettings {
+                scan_interval_secs: 120,
+                watchlist_sync_interval_secs: 600,
+                episode_check_interval_secs: 7200,
+                jellyfin_sync_interval_secs: 120,
+                stall_timeout_secs: 900,
+                acquire_dead_timeout_secs: 300,
+                max_acquire_attempts: 3,
+                cdn_first_read_mb: 12,
+            }
+        );
+        let config = f.app.config.get();
+        assert_eq!(config.scan_interval_secs, 120);
+        assert_eq!(config.cdn_first_read_bytes, 12 * 1024 * 1024);
+        let (_, body) = f.get("/ui/settings?saved=advanced").await;
+        assert!(body.contains(
+            "The advanced settings are saved. They apply from the next run of each job, the \
+             intervals from the next wait, and the first read's size from the next file opened."
+        ));
+        // The connections the record held are untouched, and so is the provider client.
+        assert_eq!(stored.debrid, record().debrid);
+        assert_eq!(stored.tmdb, record().tmdb);
+
+        // The page shows next time what was stored.
+        let (_, body) = f.get("/ui/settings").await;
+        assert!(control(&body, "audio_language").contains(r#"value="eng""#));
+        assert!(control(&body, "scan_interval_secs").contains(r#"value="120""#));
+        // A query that names no group says nothing.
+        let (_, body) = f.get("/ui/settings?saved=debrid").await;
+        assert!(!body.contains(r#"class="notice""#), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_value_answers_400_beside_its_field_keeps_the_typed_values_and_changes_nothing(
+    ) {
+        let f = fixture().await;
+        let before = f.store.raw_ui_setting_row(SETTINGS_KEY);
+        let config = f.app.config.get();
+        let changed = f.app.config.changed();
+
+        let resp = f
+            .post(
+                "/ui/settings/advanced",
+                "scan_interval_secs=9&watchlist_sync_interval_secs=1234\
+                 &episode_check_interval_secs=7200&jellyfin_sync_interval_secs=120\
+                 &stall_timeout_secs=900&acquire_dead_timeout_secs=300&max_acquire_attempts=3\
+                 &cdn_first_read_mb=17",
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(resp).await;
+        for (name, message) in [
+            (
+                "scan_interval_secs",
+                "Type a whole number of seconds, 10 or more.",
+            ),
+            (
+                "cdn_first_read_mb",
+                "Type a whole number of MB, from 2 to 16.",
+            ),
+        ] {
+            let field = block(&body, name);
+            assert!(
+                field.contains(&format!(
+                    r#"<p class="problem" id="{name}-error">{message}</p>"#
+                )),
+                "{field}"
+            );
+            let tag = control(&body, name);
+            assert!(tag.contains(r#"aria-invalid="true""#), "{tag}");
+            assert!(tag.contains(&format!("{name}-error")), "{tag}");
+        }
+        assert!(control(&body, "scan_interval_secs").contains(r#"value="9""#));
+        assert!(control(&body, "cdn_first_read_mb").contains(r#"value="17""#));
+        let kept = control(&body, "watchlist_sync_interval_secs");
+        assert!(kept.contains(r#"value="1234""#), "{kept}");
+        assert!(!kept.contains("aria-invalid"), "{kept}");
+        assert!(body.contains(r#"role="alert""#), "{body}");
+        // The other groups show what is stored.
+        assert!(control(&body, "removal_delay_secs").contains(r#"value="604800""#));
+        assert!(options(&body, "max_resolution").contains(r#"<option value="1080p" selected>"#));
+        // Nothing changed.
+        assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
+        assert!(Arc::ptr_eq(&f.app.config.get(), &config));
+        assert!(!changed.has_changed().unwrap());
+
+        // A refused quality form keeps its boxes as they were sent, and its other values.
+        let resp = f
+            .post(
+                "/ui/settings/quality",
+                "max_resolution=720p&audio_language=english&subtitle_language=en&prefer_hdr=on",
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(resp).await;
+        assert!(block(&body, "audio_language")
+            .contains("Type original, or a language code such as en or eng."));
+        assert!(control(&body, "prefer_hdr").contains("checked"));
+        assert!(!control(&body, "prefer_hevc").contains("checked"));
+        assert!(options(&body, "max_resolution").contains(r#"<option value="720p" selected>"#));
+        assert!(control(&body, "subtitle_language").contains(r#"value="en""#));
+        assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
+    }
+
+    /// Rule 9: a save that turns a switch that deletes on is refused without its tick, with the
+    /// message beside the tick and nothing saved, and saved with it. The tick is drawn only
+    /// while the switch is off in the stored record.
+    #[tokio::test]
+    async fn turning_on_a_switch_that_deletes_needs_its_tick() {
+        let mut off = record();
+        off.upgrades.upgrade_interval_secs = 0;
+        off.upgrades.dedup_remove_duplicates = false;
+        off.upgrades.allow_resolution_downgrade = false;
+        for (switch, form, ticked) in [
+            (
+                DeletingSwitch::UpgradeEngine,
+                upgrades_form("86400", false, false, &[]),
+                upgrades_form("86400", false, false, &["upgrade_engine_read"]),
+            ),
+            (
+                DeletingSwitch::RemoveDuplicates,
+                upgrades_form("0", true, false, &[]),
+                upgrades_form("0", true, false, &["dedup_remove_duplicates_read"]),
+            ),
+            (
+                DeletingSwitch::ResolutionDowngrade,
+                upgrades_form("0", false, true, &[]),
+                upgrades_form("0", false, true, &["allow_resolution_downgrade_read"]),
+            ),
+        ] {
+            let f = fixture_with(&off).await;
+            let tick = tick_name(switch);
+            let (_, body) = f.get("/ui/settings").await;
+            assert!(
+                control(&body, tick).contains(r#"type="checkbox""#),
+                "{tick}"
+            );
+            let before = f.store.raw_ui_setting_row(SETTINGS_KEY);
+            let config = f.app.config.get();
+
+            let resp = f.post("/ui/settings/upgrades", &form).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{switch:?}");
+            let body = body_text(resp).await;
+            assert!(
+                block(&body, tick).contains(&format!(
+                    r#"<p class="problem" id="{tick}-error">{TICK_NEEDED}</p>"#
+                )),
+                "{switch:?}: {body}"
+            );
+            assert!(control(&body, tick).contains(r#"aria-invalid="true""#));
+            assert!(
+                control(&body, switch.field()).contains(match switch {
+                    DeletingSwitch::UpgradeEngine => r#"value="86400""#,
+                    _ => "checked",
+                }),
+                "{switch:?}: the typed value is kept"
+            );
+            assert_eq!(
+                f.store.raw_ui_setting_row(SETTINGS_KEY),
+                before,
+                "{switch:?}"
+            );
+            assert!(Arc::ptr_eq(&f.app.config.get(), &config), "{switch:?}");
+
+            let resp = f.post("/ui/settings/upgrades", &ticked).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{switch:?}");
+            assert!(switch.is_on(&f.stored().await.upgrades), "{switch:?}");
+            let config = f.app.config.get();
+            let running = match switch {
+                DeletingSwitch::UpgradeEngine => config.upgrade.enabled(),
+                DeletingSwitch::RemoveDuplicates => config.dedup_remove_duplicates,
+                DeletingSwitch::ResolutionDowngrade => config.allow_resolution_downgrade,
+            };
+            assert!(running, "{switch:?} is on in the running configuration");
+            let (_, body) = f.get("/ui/settings").await;
+            assert!(!body.contains(tick), "{switch:?}: no tick once it is on");
+        }
+    }
+
+    /// Rule 9: a save that leaves a switch that deletes on, or turns it off, needs no tick.
+    #[tokio::test]
+    async fn leaving_a_switch_that_deletes_on_or_turning_it_off_needs_no_tick() {
+        let mut on = record();
+        on.upgrades.upgrade_interval_secs = 86_400;
+        on.upgrades.dedup_remove_duplicates = true;
+        on.upgrades.allow_resolution_downgrade = true;
+        let f = fixture_with(&on).await;
+        let resp = f
+            .post(
+                "/ui/settings/upgrades",
+                &upgrades_form("3600", true, true, &[]),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(f.stored().await.upgrades.upgrade_interval_secs, 3600);
+        let resp = f
+            .post(
+                "/ui/settings/upgrades",
+                &upgrades_form("off", false, false, &[]),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let stored = f.stored().await.upgrades;
+        for switch in DeletingSwitch::ALL {
+            assert!(!switch.is_on(&stored), "{switch:?}");
+        }
+        assert!(!f.app.config.get().upgrade.enabled());
+    }
+
+    /// The sentences of rules 9, 10 and 11 are on the page, each beside its field.
+    #[tokio::test]
+    async fn the_page_says_what_the_switches_delete_and_what_a_change_brings_forward() {
+        let f = fixture().await;
+        let (_, body) = f.get("/ui/settings").await;
+        for (field, sentence) in [
+            ("max_resolution", RESOLUTION_SENTENCE),
+            ("audio_language", LANGUAGE_SENTENCE),
+            ("subtitle_language", LANGUAGE_SENTENCE),
+            ("removal_delay_secs", REMOVAL_DELAY_SENTENCE),
+            ("episode_file_names", EPISODE_NAMES_SENTENCE),
+            ("upgrade_interval_secs", UPGRADE_ENGINE_SENTENCE),
+            ("dedup_remove_duplicates", DEDUP_SENTENCE),
+            ("allow_resolution_downgrade", DOWNGRADE_SENTENCE),
+        ] {
+            let field_block = block(&body, field);
+            assert!(field_block.contains(sentence), "{field}: {field_block}");
+            assert!(
+                control(&body, field).contains(&format!("{field}-hint")),
+                "{field}: the sentence describes the field"
+            );
+        }
+        let lower = body.to_ascii_lowercase();
+        for word in ["torrent", "debrid", "cached"] {
+            assert!(!lower.contains(word), "{word}");
+        }
+    }
+
+    /// Every value the page shows is escaped: a typed one drawn again after a refusal, and a
+    /// stored one, as a hand-edited record could hold.
+    #[tokio::test]
+    async fn every_value_the_page_shows_is_escaped() {
+        let mut stored = record();
+        stored.quality.subtitle_language = r#""><b>stored</b>"#.into();
+        let f = fixture_with(&stored).await;
+        let (_, body) = f.get("/ui/settings").await;
+        assert!(!body.contains("<b>stored"), "{body}");
+        assert!(
+            body.contains("&quot;&gt;&lt;b&gt;stored&lt;/b&gt;"),
+            "{body}"
+        );
+
+        let resp = f
+            .post(
+                "/ui/settings/quality",
+                "audio_language=%3Cscript%3Ex%3C%2Fscript%3E&max_resolution=1080p",
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(resp).await;
+        assert!(!body.contains("<script>x"), "{body}");
+        assert!(
+            control(&body, "audio_language").contains("&lt;script&gt;x&lt;/script&gt;"),
+            "{body}"
+        );
+    }
+
+    /// The navigation lists Settings after Finished titles for an admin, and not for a user.
+    #[tokio::test]
+    async fn the_navigation_shows_settings_to_an_admin_after_finished_titles() {
+        let f = fixture().await;
+        let (_, body) = f.get("/ui/settings").await;
+        let finished = body.find(r#"href="/ui/finished""#).unwrap();
+        let settings = body
+            .find(r#"<a class="current" href="/ui/settings" aria-current="page">Settings</a>"#)
+            .unwrap_or_else(|| panic!("{body}"));
+        assert!(finished < settings);
+        let (_, body) = f.get("/ui/library").await;
+        assert!(
+            body.contains(r#"<a href="/ui/settings">Settings</a>"#),
+            "{body}"
+        );
+        let jo = person(&f.store, "Jo", Role::User).await;
+        let jo_token = session(&f.store, &jo).await;
+        let resp = f.ui.handle(signed(get("/ui/library"), &jo_token)).await;
+        assert!(!body_text(resp).await.contains("/ui/settings"));
+    }
+
+    /// `group_fields` draws one group's fields, with no form and no button around them, so setup
+    /// can put them in a form of its own; it draws only the ticks it is given.
+    #[test]
+    fn group_fields_draws_one_groups_fields_with_no_form_and_no_save() {
+        let stored = stored_values(&record());
+        let values = |name: &str| stored.get(name).cloned();
+        for (group, fields) in [
+            (
+                Group::Quality,
+                &[
+                    "max_resolution",
+                    "audio_language",
+                    "subtitle_language",
+                    "prefer_hevc",
+                    "prefer_hdr",
+                ][..],
+            ),
+            (
+                Group::Library,
+                &[
+                    "removal_delay_secs",
+                    "fetch_budget_per_run",
+                    "episode_file_names",
+                ][..],
+            ),
+            (
+                Group::Upgrades,
+                &[
+                    "upgrade_interval_secs",
+                    "upgrade_budget_per_tick",
+                    "upgrade_idle_secs",
+                    "dedup_remove_duplicates",
+                    "allow_resolution_downgrade",
+                ][..],
+            ),
+            (
+                Group::Advanced,
+                &[
+                    "scan_interval_secs",
+                    "watchlist_sync_interval_secs",
+                    "episode_check_interval_secs",
+                    "jellyfin_sync_interval_secs",
+                    "stall_timeout_secs",
+                    "acquire_dead_timeout_secs",
+                    "max_acquire_attempts",
+                    "cdn_first_read_mb",
+                ][..],
+            ),
+        ] {
+            let out = group_fields(group, &values, &[], &[]).into_string();
+            assert!(!out.contains("<form") && !out.contains("<button"), "{out}");
+            for field in fields {
+                assert!(
+                    out.contains(&format!(r#"name="{field}""#)),
+                    "{group:?} {field}"
+                );
+            }
+            assert!(!out.contains("_read\""), "{group:?}: no tick unless asked");
+        }
+        let out = group_fields(
+            Group::Upgrades,
+            &values,
+            &[],
+            &[DeletingSwitch::RemoveDuplicates],
+        )
+        .into_string();
+        assert!(
+            out.contains(r#"name="dedup_remove_duplicates_read""#),
+            "{out}"
+        );
+        assert!(!out.contains("upgrade_engine_read"), "{out}");
+    }
+
+    /// While the record cannot be read the page says so, and a save changes nothing. A path the
+    /// page does not have answers 404.
+    #[tokio::test]
+    async fn a_record_that_cannot_be_read_shows_no_settings_and_saves_nothing() {
+        let f = fixture().await;
+        f.store
+            .put_raw_ui_setting_row(SETTINGS_KEY, b"not a record, from a later build");
+        let (status, body) = f.get("/ui/settings").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            body.contains("The settings could not be read. Try again."),
+            "{body}"
+        );
+        let config = f.app.config.get();
+        let resp = f.post("/ui/settings/library", "removal_delay_secs=1").await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body_text(resp)
+            .await
+            .contains("The settings could not be saved, and nothing was changed. Try again."));
+        assert_eq!(
+            f.store.raw_ui_setting_row(SETTINGS_KEY).as_deref(),
+            Some(&b"not a record, from a later build"[..])
+        );
+        assert!(Arc::ptr_eq(&f.app.config.get(), &config));
+
+        let f = fixture().await;
+        for (method_get, path) in [
+            (true, "/ui/settings/quality"),
+            (false, "/ui/settings"),
+            (false, "/ui/settings/debrid"),
+            (true, "/ui/settings/other"),
+        ] {
+            let status = if method_get {
+                f.get(path).await.0
+            } else {
+                f.post(path, "").await.status()
+            };
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+}

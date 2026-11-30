@@ -409,6 +409,76 @@ form.row input[type="password"] {
   min-width: 8rem;
 }
 
+/* The settings page: a box for each group, holding its own form and Save. */
+
+.settings h1 {
+  margin: 0 0 0.75rem;
+  font-size: 1.4rem;
+}
+
+.settings section {
+  max-width: 44rem;
+  margin: 0 0 1.5rem;
+  padding: 0.75rem 1rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.settings h2 {
+  margin: 0 0 0.6rem;
+  font-size: 1.15rem;
+}
+
+.settings form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+
+.settings form button[type="submit"] {
+  align-self: flex-start;
+}
+
+.settings .field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.settings .field label {
+  font-size: 0.9rem;
+}
+
+.settings .field input[type="text"],
+.settings .field select {
+  max-width: 20rem;
+}
+
+.settings .field .hint,
+.settings .field .problem {
+  margin: 0;
+}
+
+.settings label.check {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+}
+
+.settings label.check input {
+  margin-top: 0.3rem;
+}
+
+/* The tick that says the admin has read what the switch above it deletes. */
+.settings .tick {
+  margin-left: 1.5rem;
+}
+
+.settings [aria-invalid="true"] {
+  border-color: var(--problem);
+  outline: 1px solid var(--problem);
+}
+
 /* The library page and the shared title list. */
 
 :root {

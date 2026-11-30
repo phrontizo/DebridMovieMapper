@@ -348,7 +348,7 @@ Set `UI_ALLOWED_HOSTS` to its host name, have it forward the browser's `Host` he
 
 ### The library and your watchlist
 
-The navigation has Library, My watchlist, Search and, for an admin, Users and Finished titles.
+The navigation has Library, My watchlist, Search and, for an admin, Users, Finished titles and Settings.
 
 - Library lists every title the library holds and every listed title, with filters for movies, shows, "On my list" and "Leaving".
   Each card shows a poster, a status, the reason, the quality of the best copy and the initials of the users who list it.

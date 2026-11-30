@@ -7,6 +7,7 @@
 
 use super::{message, not_found};
 use crate::app_state::AppState;
+use crate::config::Config;
 use crate::release::{quality_rank, QualitySummary};
 use crate::scraper::MediaKind;
 use crate::store::{ListSnapshot, OwnedRecord, OwnedStatus};
@@ -164,9 +165,10 @@ async fn in_library(app: &AppState, title: &(MediaType, u64)) -> bool {
 /// What could be fetched for a title, or `None` when the library holds it: such a title is never
 /// checked. An answer kept from a recent check is given again. Otherwise the check waits up to the
 /// `checks`' wait for any other check to finish, and answers `Unknown` without scraping when that
-/// runs out.
+/// runs out. A check ranks and labels under `config`, the request's reading of the configuration.
 pub(crate) async fn availability(
     app: &AppState,
+    config: &Config,
     checks: &AvailabilityChecks,
     media_type: MediaType,
     tmdb_id: u64,
@@ -197,17 +199,16 @@ pub(crate) async fn availability(
     if let Some(answer) = checks.kept(&title) {
         return Some(answer);
     }
-    let answer = check(app, &title).await;
+    let answer = check(app, config, &title).await;
     checks.keep(title, answer.clone());
     Some(answer)
 }
 
 /// Ask the scraper what the fetch engine would try for `title`: a movie, or a show's first
 /// episode. The request is built as the fetch engine builds it, from the IMDB id the title record
-/// holds, else TMDB's. The check reads the configuration once, when it starts, and ranks and labels
-/// under that snapshot.
-async fn check(app: &AppState, title: &(MediaType, u64)) -> Availability {
-    let config = app.config.get();
+/// holds, else TMDB's. The check ranks and labels under `config`, the request's reading of the
+/// configuration, so a save that lands while it runs changes neither.
+async fn check(app: &AppState, config: &Config, title: &(MediaType, u64)) -> Availability {
     let (media_type, tmdb_id) = title.clone();
     let (kind, season, episode) = match media_type {
         MediaType::Movie => (MediaKind::Movie, None, None),
@@ -227,7 +228,7 @@ async fn check(app: &AppState, title: &(MediaType, u64)) -> Availability {
             return Availability::Unknown;
         }
     };
-    match app.engine.rank_candidates_under(&config, &req).await {
+    match app.engine.rank_candidates_under(config, &req).await {
         Ok(ranked) => match ranked.first() {
             Some(best) => Availability::Available {
                 best: QualitySummary::of(best, &config.acquisition.prefs).label(),
@@ -309,7 +310,7 @@ fn answer_markup(media_type: &MediaType, answer: &Availability) -> Markup {
 
 /// Answer the fragment route. A title the library holds is never checked, and answers 404.
 async fn fragment(ctx: &Ctx, title: (MediaType, u64)) -> Response<Body> {
-    match availability(&ctx.app, &ctx.checks, title.0.clone(), title.1).await {
+    match availability(&ctx.app, &ctx.config, &ctx.checks, title.0.clone(), title.1).await {
         Some(answer) => page(StatusCode::OK, answer_markup(&title.0, &answer)),
         None => not_found(Some(&ctx.user)),
     }
@@ -507,7 +508,7 @@ fn holds_lines(owned: &[(String, OwnedRecord)], title: &(MediaType, u64)) -> Opt
 /// fragment route, with a link to check for a browser without the script.
 async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body> {
     let path = title_path(&title);
-    let library = match load_library(&ctx.app).await {
+    let library = match load_library(&ctx.app, &ctx.config).await {
         Ok(library) => library,
         Err(e) => {
             warn!("A title's page could not read the library: {e}");
@@ -534,7 +535,9 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
     }
     let holds = holds_lines(&store.all_owned().await, &title);
     let answer = match (&holds, check) {
-        (None, true) => availability(&ctx.app, &ctx.checks, title.0.clone(), title.1).await,
+        (None, true) => {
+            availability(&ctx.app, &ctx.config, &ctx.checks, title.0.clone(), title.1).await
+        }
         _ => None,
     };
     let users: HashMap<String, UserRecord> = store
@@ -885,11 +888,12 @@ mod tests {
 
     // ── what is available ────────────────────────────────────────────────────
 
-    /// A check of what could be fetched reads the configuration once, when it starts, and ranks
-    /// and labels under that snapshot. The ceiling is 2160p; a save that lowers it to 1080p lands
-    /// while the check asks TMDB for the title, and the page still names the 4K release.
+    /// A check of what could be fetched ranks and labels under the request's one reading of the
+    /// configuration, taken when the request came in. The ceiling is 2160p; a save that lowers it
+    /// to 1080p lands while the check asks TMDB for the title, and the answer still names the 4K
+    /// release.
     #[tokio::test]
-    async fn a_check_ranks_and_labels_under_the_configuration_it_started_with() {
+    async fn a_check_ranks_and_labels_under_the_configuration_the_request_came_in_with() {
         let scraper = Arc::new(MockScraper {
             candidates: vec![
                 remux_2160(),
@@ -919,25 +923,27 @@ mod tests {
         let mut app = r.app.clone();
         app.tmdb_client =
             Arc::new(TmdbClient::with_base_url("k".into(), tmdb.base.clone()).unwrap());
+        let ui = UiService::new(app);
 
-        let answer = availability(
-            &app,
-            &AvailabilityChecks::new(CHECK_WAIT),
-            MediaType::Movie,
-            1,
-        )
-        .await;
+        let resp = ui
+            .handle(signed(get("/ui/title/m/1/availability"), &r.token))
+            .await;
 
+        assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
             r.app.config.get().acquisition.prefs.max_resolution,
             MaxResolution::P1080,
             "the save landed during the check"
         );
         assert_eq!(
-            answer,
-            Some(Availability::Available {
-                best: "4K Remux".into()
-            })
+            body_text(resp).await,
+            answer_markup(
+                &MediaType::Movie,
+                &Availability::Available {
+                    best: "4K Remux".into()
+                }
+            )
+            .into_string()
         );
     }
 
@@ -951,7 +957,7 @@ mod tests {
         let r = rig(scraper.clone()).await;
         known(&r.store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
         let checks = AvailabilityChecks::new(CHECK_WAIT);
-        let first = availability(&r.app, &checks, MediaType::Movie, 1).await;
+        let first = availability(&r.app, &r.app.config.get(), &checks, MediaType::Movie, 1).await;
         assert_eq!(
             first,
             Some(Availability::Available {
@@ -959,13 +965,13 @@ mod tests {
             })
         );
         assert_eq!(
-            availability(&r.app, &checks, MediaType::Movie, 1).await,
+            availability(&r.app, &r.app.config.get(), &checks, MediaType::Movie, 1).await,
             first
         );
         assert_eq!(scraper.call_count(), 1);
         // Another title is a check of its own.
         known(&r.store, MediaType::Show, 2, "Bravo", Some("tt0000002")).await;
-        availability(&r.app, &checks, MediaType::Show, 2).await;
+        availability(&r.app, &r.app.config.get(), &checks, MediaType::Show, 2).await;
         assert_eq!(scraper.asked(), vec!["tt0000001", "tt0000002"]);
     }
 
@@ -982,7 +988,7 @@ mod tests {
         let checks = Arc::new(AvailabilityChecks::new(wait));
         let first = tokio::spawn({
             let (app, checks) = (r.app.clone(), checks.clone());
-            async move { availability(&app, &checks, MediaType::Movie, 1).await }
+            async move { availability(&app, &app.config.get(), &checks, MediaType::Movie, 1).await }
         });
         tokio::time::timeout(Duration::from_secs(5), scraper.started.notified())
             .await
@@ -992,7 +998,7 @@ mod tests {
         // A check that scraped after the wait would block on the held scraper.
         let second = tokio::time::timeout(
             Duration::from_secs(5),
-            availability(&r.app, &checks, MediaType::Show, 2),
+            availability(&r.app, &r.app.config.get(), &checks, MediaType::Show, 2),
         )
         .await
         .expect("the check that waited answers without scraping");
@@ -1030,7 +1036,7 @@ mod tests {
         known(&r.store, MediaType::Movie, 6, "Foxtrot", Some("tt0000006")).await;
         let checks = AvailabilityChecks::new(CHECK_WAIT);
         assert_eq!(
-            availability(&r.app, &checks, MediaType::Movie, 6).await,
+            availability(&r.app, &r.app.config.get(), &checks, MediaType::Movie, 6).await,
             Some(Availability::Unknown)
         );
         assert_eq!(scraper.call_count(), 0);
@@ -1431,7 +1437,7 @@ mod tests {
         }
         let checks = AvailabilityChecks::new(CHECK_WAIT);
         assert_eq!(
-            availability(&r.app, &checks, MediaType::Movie, 1).await,
+            availability(&r.app, &r.app.config.get(), &checks, MediaType::Movie, 1).await,
             None
         );
         assert_eq!(scraper.call_count(), 0);

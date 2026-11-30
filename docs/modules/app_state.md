@@ -1,7 +1,7 @@
 # `app_state.rs`
 
 `AppState` — `Clone` bundle of shared handles (provider, tmdb, vfs, store, repair, config, connections, env, jellyfin, http, scraper, engine, read_activity, reconcile_nudge, jellyfin_events) carried by the scheduler's jobs.
-`config` is a `config::ConfigHandle`: each job reads it once at the start of a run (`ConfigHandle::get`), and the web UI on each request, so every clone of the `AppState` sees a change from its next read (`config.md`).
+`config` is a `config::ConfigHandle`: each job reads it once at the start of a run (`ConfigHandle::get`), and the web UI once per request (`ui.md`), so every clone of the `AppState` sees a change from its next read (`config.md`).
 `connections` holds the four connections (`connections.md`), and `provider`, `tmdb_client`, `scraper` and `jellyfin_client` are its holders: `provider` is the `SwitchProvider` and `scraper` the `SwitchScraper`, under the types they always had, `tmdb_client` is its one TMDB client, and `jellyfin_client` is the `JellyfinHolder`, whose `get` gives the client at that moment.
 `env` is the `EnvOnly` the state was built with, holding no password reset.
 `reconcile_nudge` is the `watch::Sender<u64>` that runs the reconcile job and the episode monitor early; a nudge is `send_modify(|n| *n = n.wrapping_add(1))`.
@@ -25,6 +25,15 @@ If a client cannot be built or the record cannot be saved, it returns the error 
 A save that goes through replaces only the clients whose values changed, the new token reaching the release search too (`apply_settings_replaces_what_changed_saves_the_record_and_sets_the_configuration`).
 Saves are taken one at a time: each holds `Connections::saves` from its build to its configuration set.
 A request in flight finishes on the client it started with, and a job's run in progress keeps the configuration it started with.
+
+`change_settings(change)` changes the record as it is stored when the save runs, for a caller that changes only part of it, as each form of the Settings page does (`ui.md`).
+Under `Connections::saves` it loads the stored record afresh, hands it to `change`, and then does what `apply_settings` does; the two share that part (`put_settings`, which takes the guard of the lock its caller holds).
+A save of one group therefore keeps what another save stored before it, even one its caller never read, and keeps an identity `record_identity` wrote (`change_settings_keeps_what_another_save_stored_meanwhile`, `change_settings_keeps_the_identity_record_identity_wrote`).
+`change` may refuse with a value of its own type, and then nothing is saved and `SettingsNotChanged::Refused` carries the refusal back.
+A record that cannot be read, a database with none, a client that cannot be built and a write the store refuses are `SettingsNotChanged::Failed`.
+Either way the record, the clients and the running configuration stay as they were, and no job is woken (`a_change_that_refuses_leaves_the_record_the_clients_and_the_configuration_as_they_were`).
+`change` runs under the lock, so a question it asks of the record, such as whether a switch was off, is answered by the record it changes.
+It is a plain function and cannot await a read of its own.
 
 `record_identity(account, server)` fills in the identity the settings record lacks from what a scan tick read (`tasks.md`): each id comes with the client it was read from.
 It takes `Connections::saves` only when the lock is free: while a save holds it, it records nothing and the next tick tries again, so a tick never waits on a save (`record_identity_records_nothing_while_a_save_holds_the_lock`).

@@ -167,7 +167,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         .and_then(|q| Form::parse(q.as_bytes()).ok())
         .and_then(|form| form.get("q").map(str::to_string));
     let query = query_of(raw.as_deref());
-    let mut library = match load_library(&ctx.app).await {
+    let mut library = match load_library(&ctx.app, &ctx.config).await {
         Ok(library) => library,
         Err(e) => return library_unreadable(&ctx, &e),
     };
@@ -185,7 +185,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
     let hits = merged(movies, shows);
     if store_stubs(&ctx.app.store, &hits).await {
         // The library names a title it knows from the records, so read it again.
-        library = match load_library(&ctx.app).await {
+        library = match load_library(&ctx.app, &ctx.config).await {
             Ok(library) => library,
             Err(e) => return library_unreadable(&ctx, &e),
         };

@@ -4,6 +4,7 @@ pub(crate) mod about;
 pub(crate) mod finished;
 pub(crate) mod library;
 pub(crate) mod search;
+pub(crate) mod settings;
 pub(crate) mod setup;
 pub(crate) mod signin;
 pub(crate) mod title;
@@ -32,6 +33,9 @@ where
     }
     if finished::is_finished_path(&path) {
         return finished::handle(ctx, req).await;
+    }
+    if settings::is_settings_path(&path) {
+        return settings::handle(ctx, req).await;
     }
     if library::is_poster_path(&path) && req.method() == Method::GET {
         return library::poster(ctx, &path).await;

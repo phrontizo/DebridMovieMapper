@@ -13,6 +13,15 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{debug, info};
 
+/// Why [`AppState::change_settings`] saved nothing.
+#[derive(Debug)]
+pub enum SettingsNotChanged<R> {
+    /// The change refused the record as it was stored.
+    Refused(R),
+    /// The record could not be read or saved, or a client could not be built from it.
+    Failed(AppError),
+}
+
 /// Shared application state, constructed once at startup and cloned (cheaply —
 /// every field is an `Arc`/handle) into the background tasks spawned by the
 /// scheduler. Future phases (web UI) hang their handles off this struct.
@@ -161,7 +170,46 @@ impl AppState {
     /// set. A request in flight finishes on the client it started with (rule 20), and a job's run
     /// in progress keeps the configuration it started with.
     pub async fn apply_settings(&self, new: Settings) -> Result<(), AppError> {
-        let _one_at_a_time = self.connections.saves.lock().await;
+        let saves = self.connections.saves.lock().await;
+        self.put_settings(&saves, new).await
+    }
+
+    /// Change the settings record as it is stored now, and run on the result. Under the saves
+    /// lock (`Connections::saves`), it loads the stored record afresh and hands it to `change`,
+    /// which changes what it means to change, so a save of one group keeps whatever another save,
+    /// or `record_identity`, stored before it. Then it does what [`Self::apply_settings`] does.
+    /// When `change` refuses, nothing is saved and the refusal is returned as `Refused`; a record
+    /// that cannot be read, a database with none, a client that cannot be built and a save the
+    /// store refuses are `Failed`. Either way the clients, the configuration and the stored
+    /// record are as they were. `change` runs under the lock, so a question it asks of the record
+    /// (such as whether a switch was off) is answered by the record it changes.
+    pub async fn change_settings<R>(
+        &self,
+        change: impl FnOnce(&mut Settings) -> Result<(), R>,
+    ) -> Result<(), SettingsNotChanged<R>> {
+        let saves = self.connections.saves.lock().await;
+        let stored = crate::settings::load(&self.store)
+            .await
+            .map_err(SettingsNotChanged::Failed)?;
+        let Some(mut record) = stored else {
+            return Err(SettingsNotChanged::Failed(AppError::SettingsRecord(
+                "The database holds no settings record, so nothing was changed.".to_string(),
+            )));
+        };
+        change(&mut record).map_err(SettingsNotChanged::Refused)?;
+        self.put_settings(&saves, record)
+            .await
+            .map_err(SettingsNotChanged::Failed)
+    }
+
+    /// The part of a save that follows the record: build every client whose values changed, save
+    /// the record, put the new clients in place and set the configuration, in that order. `_saves`
+    /// is the saves lock the caller holds from before its build to after its configuration set.
+    async fn put_settings(
+        &self,
+        _saves: &tokio::sync::MutexGuard<'_, ()>,
+        new: Settings,
+    ) -> Result<(), AppError> {
         let config = new.to_config(&self.env);
         let replacement = self.connections.build(&config)?;
         crate::settings::save(&self.store, &new).await?;
@@ -363,6 +411,120 @@ mod tests {
         assert_eq!(config.watchlist.removal_delay_secs, 1);
         assert!(changed.has_changed().unwrap(), "the jobs are woken");
         assert_eq!(crate::settings::load(&store).await.unwrap(), Some(new));
+    }
+
+    /// `change_settings` changes the record as it is stored when the change runs, so a save of
+    /// one group keeps what another save stored meanwhile, even one its caller never read.
+    #[tokio::test]
+    async fn change_settings_keeps_what_another_save_stored_meanwhile() {
+        let store = Store::in_memory();
+        let old = settings("tok1", Some("http://jellyfin-a:8096"));
+        crate::settings::save(&store, &old).await.unwrap();
+        let app = AppState::build(store.clone(), &old, env()).unwrap();
+        let before = clients(&app);
+
+        app.change_settings(|s| {
+            s.library.removal_delay_secs = 1;
+            Ok::<(), ()>(())
+        })
+        .await
+        .unwrap();
+        // Another save lands, by a path this caller never sees.
+        let mut other = crate::settings::load(&store).await.unwrap().unwrap();
+        other.quality.prefer_hdr = true;
+        crate::settings::save(&store, &other).await.unwrap();
+        app.change_settings(|s| {
+            s.advanced.scan_interval_secs = 120;
+            Ok::<(), ()>(())
+        })
+        .await
+        .unwrap();
+
+        let stored = crate::settings::load(&store).await.unwrap().unwrap();
+        assert_eq!(stored.library.removal_delay_secs, 1);
+        assert!(stored.quality.prefer_hdr, "the other save is kept");
+        assert_eq!(stored.advanced.scan_interval_secs, 120);
+        let config = app.config.get();
+        assert_eq!(config.watchlist.removal_delay_secs, 1);
+        assert!(config.acquisition.prefs.prefer_hdr);
+        assert_eq!(config.scan_interval_secs, 120);
+        let after = clients(&app);
+        assert!(Arc::ptr_eq(&after.0, &before.0), "the same provider client");
+        assert!(Arc::ptr_eq(&after.2, &before.2), "the same Jellyfin client");
+    }
+
+    /// A save made after a scan tick recorded the identity keeps it.
+    #[tokio::test]
+    async fn change_settings_keeps_the_identity_record_identity_wrote() {
+        let store = Store::in_memory();
+        let old = settings("tok1", Some("http://jellyfin-a:8096"));
+        crate::settings::save(&store, &old).await.unwrap();
+        let app = AppState::build(store.clone(), &old, env()).unwrap();
+        let (provider, _, jellyfin) = clients(&app);
+        app.record_identity(
+            Some((provider, "acct-9".into())),
+            Some((jellyfin, "srv-9".into())),
+        )
+        .await
+        .unwrap();
+
+        app.change_settings(|s| {
+            s.upgrades.upgrade_idle_secs = 60;
+            Ok::<(), ()>(())
+        })
+        .await
+        .unwrap();
+
+        let stored = crate::settings::load(&store).await.unwrap().unwrap();
+        assert_eq!(stored.upgrades.upgrade_idle_secs, 60);
+        assert_eq!(stored.identity.debrid_account.as_deref(), Some("acct-9"));
+        assert_eq!(stored.identity.jellyfin_server.as_deref(), Some("srv-9"));
+    }
+
+    /// A change that refuses the stored record saves nothing: the record, the clients and the
+    /// running configuration are as they were, and no job is woken. The change is handed the
+    /// record as stored. A database with no record changes nothing either.
+    #[tokio::test]
+    async fn a_change_that_refuses_leaves_the_record_the_clients_and_the_configuration_as_they_were(
+    ) {
+        let store = Store::in_memory();
+        let old = settings("tok1", Some("http://jellyfin-a:8096"));
+        crate::settings::save(&store, &old).await.unwrap();
+        let app = AppState::build(store.clone(), &old, env()).unwrap();
+        let before = clients(&app);
+        let config = app.config.get();
+        let changed = app.config.changed();
+
+        let refused = app
+            .change_settings(|s| {
+                assert_eq!(*s, old, "the change is handed the stored record");
+                s.debrid.token = Some("tok2".into());
+                s.library.removal_delay_secs = 1;
+                Err("not ticked")
+            })
+            .await;
+
+        assert!(matches!(
+            refused,
+            Err(SettingsNotChanged::Refused("not ticked"))
+        ));
+        as_it_was(&app, &before, &config, &changed);
+        assert_eq!(
+            crate::settings::load(&store).await.unwrap(),
+            Some(old.clone())
+        );
+
+        let bare = AppState::build(Store::in_memory(), &old, env()).unwrap();
+        let config = bare.config.get();
+        let failed = bare
+            .change_settings(|s| {
+                s.library.removal_delay_secs = 1;
+                Ok::<(), ()>(())
+            })
+            .await;
+        assert!(matches!(failed, Err(SettingsNotChanged::Failed(_))));
+        assert_eq!(crate::settings::load(&bare.store).await.unwrap(), None);
+        assert!(Arc::ptr_eq(&bare.config.get(), &config));
     }
 
     /// A stored token no provider client can be built from (one with a line break, which no

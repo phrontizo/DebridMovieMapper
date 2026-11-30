@@ -375,7 +375,7 @@ async fn upgrade_schedule<F, Fut, A, AFut>(
         }
         if !on() {
             at_start = false;
-            info!("Upgrade engine disabled (UPGRADE_INTERVAL_SECS=0)");
+            info!("Upgrade engine disabled in the settings");
             if !wait_until_on(&on, &mut changed, &mut shutdown).await {
                 return;
             }

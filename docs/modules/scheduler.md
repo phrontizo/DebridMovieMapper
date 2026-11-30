@@ -26,7 +26,7 @@ The run carries that snapshot to every fetch it starts (`ReconcileRun::config`, 
 A nudge that arrives while a job runs starts its next run as soon as the current one ends, and any number of such nudges make one run.
 A tick of any of these schedules is cancelled when shutdown fires mid-tick, and a panicking tick is logged and the schedule goes on (`run_tick`).
 The upgrade job runs `upgrade::run_upgrade_once` only while the configuration has the engine on (`UPGRADE_INTERVAL_SECS` not 0).
-While the engine is off it logs "Upgrade engine disabled (UPGRADE_INTERVAL_SECS=0)" and waits for the configuration to change, with no timer (`wait_until_on`).
+While the engine is off it logs "Upgrade engine disabled in the settings" and waits for the configuration to change, with no timer (`wait_until_on`).
 The job fixes the end of the start-up grace once, as an instant, when it starts: now plus `upgrade_first_run_delay` (what is left of the read-activity start-up grace, `ReadActivity::startup_grace_remaining`, under the idle window the configuration holds then), and no later save moves it.
 At process start, with the engine on, the first pass comes at that instant and no later (`the_first_pass_at_start_up_waits_the_rest_of_the_grace_and_no_longer`), and a save during that wait does not move it, even one that lowers `UPGRADE_IDLE_SECS` below the process's age (`a_save_during_the_start_up_wait_does_not_start_the_first_pass`).
 A save never starts a pass: after a change that turns the engine on, the first pass comes one `UPGRADE_INTERVAL_SECS` after that change, or at the end of the grace if that is later.

@@ -5,19 +5,98 @@ use tracing::warn;
 /// Default WebDAV listen port. Single source for `resolve_port` AND the `from_parts` fall-back warn
 /// so the applied value and the logged value can never drift.
 pub const DEFAULT_PORT: u16 = 8080;
-/// Defaults + floors for the acquisition/scan numeric knobs, passed to [`parse_num`], which uses the
-/// default both as the applied value and in its "falling back to N" warning.
-const DEFAULT_SCAN_INTERVAL_SECS: u64 = 60;
-const MIN_SCAN_INTERVAL_SECS: u64 = 10;
-const DEFAULT_STALL_TIMEOUT_SECS: u64 = 1800;
-const MIN_STALL_TIMEOUT_SECS: u64 = 60;
-const DEFAULT_MAX_ACQUIRE_ATTEMPTS: u32 = 5;
-const MIN_MAX_ACQUIRE_ATTEMPTS: u32 = 1;
-const DEFAULT_ACQUIRE_DEAD_TIMEOUT_SECS: u64 = 600;
-const MIN_ACQUIRE_DEAD_TIMEOUT_SECS: u64 = 120;
-const DEFAULT_SCRAPER_MIN_INTERVAL_MS: u64 = 1_000;
-const MIN_SCRAPER_MIN_INTERVAL_MS: u64 = 100;
-const MAX_SCRAPER_MIN_INTERVAL_MS: u64 = 60_000;
+
+/// A numeric setting's default and limits. Its parser ([`parse_num`]) gives the default for a
+/// blank value and clamps to the limits, and the Settings page's form refuses a value outside them
+/// (`settings::advanced_from_form` and its neighbours), so each limit is written once, here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Limits<T> {
+    pub default: T,
+    pub min: T,
+    /// `None`: no upper limit but the type's.
+    pub max: Option<T>,
+}
+
+/// `SCAN_INTERVAL_SECS`. The floor keeps a tiny interval from hammering the provider API.
+pub(crate) const SCAN_INTERVAL_SECS: Limits<u64> = Limits {
+    default: 60,
+    min: 10,
+    max: None,
+};
+/// `STALL_TIMEOUT_SECS`. 0 would declare every Pending torrent stalled at once.
+pub(crate) const STALL_TIMEOUT_SECS: Limits<u64> = Limits {
+    default: 1800,
+    min: 60,
+    max: None,
+};
+/// `MAX_ACQUIRE_ATTEMPTS`. 0 would make the engine never retry.
+pub(crate) const MAX_ACQUIRE_ATTEMPTS: Limits<u32> = Limits {
+    default: 5,
+    min: 1,
+    max: None,
+};
+/// `ACQUIRE_DEAD_TIMEOUT_SECS`.
+pub(crate) const ACQUIRE_DEAD_TIMEOUT_SECS: Limits<u64> = Limits {
+    default: 600,
+    min: 120,
+    max: None,
+};
+/// `SCRAPER_MIN_INTERVAL_MS`: the limiter needs a non-zero interval to back off from, and over a
+/// minute per scrape would stall acquisition.
+pub(crate) const SCRAPER_MIN_INTERVAL_MS: Limits<u64> = Limits {
+    default: 1_000,
+    min: 100,
+    max: Some(60_000),
+};
+/// `WATCHLIST_SYNC_INTERVAL_SECS`.
+pub(crate) const WATCHLIST_SYNC_INTERVAL_SECS: Limits<u64> = Limits {
+    default: 900,
+    min: 60,
+    max: None,
+};
+/// `EPISODE_CHECK_INTERVAL_SECS`.
+pub(crate) const EPISODE_CHECK_INTERVAL_SECS: Limits<u64> = Limits {
+    default: 3600,
+    min: 300,
+    max: None,
+};
+/// `REMOVAL_DELAY_SECS`: a week by default; 0 removes at once.
+pub(crate) const REMOVAL_DELAY_SECS: Limits<u64> = Limits {
+    default: 604_800,
+    min: 0,
+    max: None,
+};
+/// `FETCH_BUDGET_PER_RUN`.
+pub(crate) const FETCH_BUDGET_PER_RUN: Limits<usize> = Limits {
+    default: 60,
+    min: 1,
+    max: None,
+};
+/// `JELLYFIN_SYNC_INTERVAL_SECS`.
+pub(crate) const JELLYFIN_SYNC_INTERVAL_SECS: Limits<u64> = Limits {
+    default: 300,
+    min: 60,
+    max: None,
+};
+/// `UPGRADE_IDLE_SECS`.
+pub(crate) const UPGRADE_IDLE_SECS: Limits<u64> = Limits {
+    default: 300,
+    min: 30,
+    max: None,
+};
+/// `UPGRADE_INTERVAL_SECS` when it is not 0 or an off-word ([`UPGRADE_OFF_WORDS`]): daily by
+/// default, and at least ten minutes ([`parse_upgrade_interval`]).
+pub(crate) const UPGRADE_INTERVAL_SECS: Limits<u64> = Limits {
+    default: 86_400,
+    min: 600,
+    max: None,
+};
+/// The words `UPGRADE_INTERVAL_SECS` takes for 0, the upgrade engine off: the off-words
+/// [`AcquisitionConfig::parse_bool`] takes, but `0`, which is a number here.
+pub(crate) const UPGRADE_OFF_WORDS: [&str; 3] = ["false", "no", "off"];
+/// What `UPGRADE_BUDGET_PER_TICK` takes when it is set: the titles one pass visits at most
+/// ([`parse_upgrade_budget`]). Unset is no cap.
+pub(crate) const UPGRADE_BUDGET_PER_TICK: std::ops::RangeInclusive<u64> = 1..=u32::MAX as u64;
 
 /// Resolve the WebDAV listen port from a raw `PORT` value, identically for the server
 /// (`Config::from_parts`) and the `--healthcheck` probe (`main`) so the probe can never target a
@@ -70,14 +149,15 @@ pub fn load_dotenv() -> Result<(), String> {
     dotenv_failure(&dotenvy::dotenv()).map_or(Ok(()), Err)
 }
 
-/// Parse a numeric env knob. Unset or blank → `default`; a value that doesn't parse as `T` warns
-/// (`Invalid NAME value '…', falling back to N`) and falls back to `default`; the result, the
-/// default included, is then clamped to `[min, max]` (`max: None` = no upper bound), so lowering a
-/// default below its floor can't skip the clamp.
-fn parse_num<T>(raw: Option<String>, name: &str, default: T, min: T, max: Option<T>) -> T
+/// Parse a numeric env knob. Unset or blank → `limits.default`; a value that doesn't parse as `T`
+/// warns (`Invalid NAME value '…', falling back to N`) and falls back to the default; the result,
+/// the default included, is then clamped to `[min, max]` (`max: None` = no upper bound), so
+/// lowering a default below its floor can't skip the clamp.
+fn parse_num<T>(raw: Option<String>, name: &str, limits: Limits<T>) -> T
 where
     T: std::str::FromStr + Ord + Copy + std::fmt::Display,
 {
+    let Limits { default, min, max } = limits;
     let v = match raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
         Some(s) => s.parse::<T>().unwrap_or_else(|_| {
             warn!("Invalid {name} value '{s}', falling back to {default}");
@@ -97,6 +177,14 @@ pub enum MaxResolution {
     P2160,
 }
 
+/// The words `MAX_RESOLUTION` takes for each ceiling, compared without regard to case, in the
+/// order of the variants. The first word of each is the one the settings record stores.
+pub(crate) const MAX_RESOLUTION_WORDS: [(MaxResolution, &[&str]); 3] = [
+    (MaxResolution::P720, &["720p", "720"]),
+    (MaxResolution::P1080, &["1080p", "1080"]),
+    (MaxResolution::P2160, &["2160p", "2160", "4k", "uhd"]),
+];
+
 impl MaxResolution {
     pub fn height(self) -> u16 {
         match self {
@@ -105,15 +193,20 @@ impl MaxResolution {
             MaxResolution::P2160 => 2160,
         }
     }
-    /// Parse a resolution ceiling: `720`/`1080`/`2160` (each also accepted with a `p` suffix), or
-    /// the `2160` synonyms `4k`/`uhd`; case-insensitive. `None` if unrecognised.
+    /// Parse a resolution ceiling: one of [`MAX_RESOLUTION_WORDS`] (`720`/`1080`/`2160`, each also
+    /// accepted with a `p` suffix, or the `2160` synonyms `4k`/`uhd`), trimmed and
+    /// case-insensitive. `None` if unrecognised.
     pub fn try_parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "720" | "720p" => Some(MaxResolution::P720),
-            "1080" | "1080p" => Some(MaxResolution::P1080),
-            "2160" | "2160p" | "4k" | "uhd" => Some(MaxResolution::P2160),
-            _ => None,
-        }
+        let word = s.trim().to_ascii_lowercase();
+        MAX_RESOLUTION_WORDS
+            .iter()
+            .find(|(_, words)| words.contains(&word.as_str()))
+            .map(|(resolution, _)| *resolution)
+    }
+
+    /// The word the settings record stores for this ceiling: `720p`, `1080p` or `2160p`.
+    pub(crate) fn word(self) -> &'static str {
+        MAX_RESOLUTION_WORDS[self as usize].1[0]
     }
     /// Parse a resolution ceiling (see `try_parse` for the accepted forms); anything else →
     /// default 1080p. Test-only convenience; production uses `try_parse` directly (it logs a
@@ -154,65 +247,148 @@ const NO_TRACK_CODES: [&str; 2] = ["und", "mul"];
 const MISREADABLE_CODES: [(&str, &str, &str); 2] =
     [("no", "Norwegian", "nor"), ("na", "Nauruan", "nau")];
 
-/// Read a trimmed, non-keyword `AUDIO_LANGUAGE` / `SUBTITLE_LANGUAGE` value (`name`) as a language
-/// code, lowercased, or `None` when it is no language code; the caller then falls back to its
-/// default, the keyword `fallback`, which the warnings name along with what it does
-/// (`fallback_means`). The probe compares this code with every track's language, so a value that
-/// names no language matches no track: every release is rejected and its hash blacklisted for 30
-/// days. Hence:
+/// What [`lang_code`] makes of a trimmed `AUDIO_LANGUAGE` / `SUBTITLE_LANGUAGE` value that is not
+/// one of the variable's keywords.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LangCode {
+    /// A code `probe::is_known_language_code` knows, lowercased.
+    Known(String),
+    /// `no` or `na`, kept as its language though it reads like "no requirement"
+    /// ([`MISREADABLE_CODES`]): the language's name and the 3-letter code that keeps it.
+    Misreadable {
+        code: String,
+        language: &'static str,
+        three: &'static str,
+    },
+    /// Three letters the probe does not know, kept as written, lowercased.
+    Unknown(String),
+}
+
+impl LangCode {
+    /// The code, lowercased.
+    pub(crate) fn code(&self) -> &str {
+        match self {
+            LangCode::Known(code) | LangCode::Unknown(code) => code,
+            LangCode::Misreadable { code, .. } => code,
+        }
+    }
+}
+
+/// Why [`lang_code`] refused a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotALanguage {
+    /// No language code: the wrong length, not letters, a 2-letter code ISO 639-1 lacks, or one of
+    /// [`NOT_LANGUAGE_CODES`].
+    NotACode,
+    /// One of [`NO_TRACK_CODES`], which no track carries.
+    NoTrack,
+}
+
+/// Read a trimmed, non-keyword `AUDIO_LANGUAGE` / `SUBTITLE_LANGUAGE` value as a language code,
+/// logging nothing: the rules [`parse_lang_code`] warns by, which the Settings page's form applies
+/// too (`settings::quality_from_form`). The probe compares the code with every track's language,
+/// so a value that names no language matches no track: every release is rejected and its hash
+/// blacklisted for 30 days. Hence:
 /// - 2 letters: kept only if `probe::is_known_language_code` knows it. Its ISO 639-1 table is
-///   complete, so anything else (`xy`) is a typo and is rejected with a warning. `no` is kept as
-///   Norwegian and `na` as Nauruan, each with a warning ([`MISREADABLE_CODES`]), since they read
-///   like "no requirement" and "N/A".
-/// - 3 letters: kept. A code the probe doesn't know is warned about, since that is what a misspelt
+///   complete, so anything else (`xy`) is a typo. `no` is kept as Norwegian and `na` as Nauruan
+///   ([`MISREADABLE_CODES`]), though they read like "no requirement" and "N/A".
+/// - 3 letters: kept. A code the probe doesn't know is `Unknown`, since that is what a misspelt
 ///   code (`egn`) looks like, but rare valid ISO 639-2 codes (`haw`) aren't in its tables either.
-///   The words in [`NOT_LANGUAGE_CODES`] and the codes in [`NO_TRACK_CODES`] are rejected.
-/// - anything else (a full name like `english`, a locale like `pt-BR`): rejected with a warning.
-fn parse_lang_code(name: &str, v: &str, fallback: &str, fallback_means: &str) -> Option<String> {
+///   The words in [`NOT_LANGUAGE_CODES`] and the codes in [`NO_TRACK_CODES`] are refused.
+/// - anything else (a full name like `english`, a locale like `pt-BR`): refused.
+pub(crate) fn lang_code(v: &str) -> Result<LangCode, NotALanguage> {
     let code = v.to_ascii_lowercase();
     let letters = matches!(code.len(), 2 | 3) && code.bytes().all(|b| b.is_ascii_alphabetic());
     let known = crate::probe::is_known_language_code(&code);
     if !letters || (code.len() == 2 && !known) || NOT_LANGUAGE_CODES.contains(&code.as_str()) {
-        warn!(
-            "Invalid {name} '{v}' (expected an ISO 639 language code such as 'en' or 'eng', or \
-             '{fallback}'); falling back to '{fallback}' ({fallback_means})"
-        );
-        return None;
+        return Err(NotALanguage::NotACode);
     }
     if NO_TRACK_CODES.contains(&code.as_str()) {
-        warn!(
-            "Invalid {name} '{v}': no track is tagged with it (an 'und' track reads as untagged, \
-             and a multi-audio release tags each track with its own language), so every release \
-             would be rejected; falling back to '{fallback}' ({fallback_means})"
-        );
-        return None;
+        return Err(NotALanguage::NoTrack);
     }
     if let Some((_, language, three)) = MISREADABLE_CODES.iter().find(|(two, ..)| *two == code) {
-        warn!(
-            "{name} '{v}' is {language}, so a release with no {language} track is rejected. Use \
-             '{fallback}' for {fallback_means}; to keep {language} without this warning, write \
-             '{three}'"
-        );
-    } else if !known {
-        warn!(
-            "{name} '{v}' is not a language code this build knows; using it as written. If it is \
-             misspelt, no track matches it and every release is rejected and blacklisted for 30 \
-             days"
-        );
+        return Ok(LangCode::Misreadable {
+            code,
+            language,
+            three,
+        });
     }
-    Some(code)
+    Ok(if known {
+        LangCode::Known(code)
+    } else {
+        LangCode::Unknown(code)
+    })
 }
 
+/// Read a trimmed, non-keyword `AUDIO_LANGUAGE` / `SUBTITLE_LANGUAGE` value (`name`) as a language
+/// code, lowercased, by [`lang_code`]'s rules, or `None` when it is no language code; the caller
+/// then falls back to its default, the keyword `fallback`, which the warnings name along with what
+/// it does (`fallback_means`). A refused value is warned about, and so are `no`/`na` and a 3-letter
+/// code the probe doesn't know, which are kept.
+fn parse_lang_code(name: &str, v: &str, fallback: &str, fallback_means: &str) -> Option<String> {
+    match lang_code(v) {
+        Err(NotALanguage::NotACode) => {
+            warn!(
+                "Invalid {name} '{v}' (expected an ISO 639 language code such as 'en' or 'eng', \
+                 or '{fallback}'); falling back to '{fallback}' ({fallback_means})"
+            );
+            None
+        }
+        Err(NotALanguage::NoTrack) => {
+            warn!(
+                "Invalid {name} '{v}': no track is tagged with it (an 'und' track reads as \
+                 untagged, and a multi-audio release tags each track with its own language), so \
+                 every release would be rejected; falling back to '{fallback}' ({fallback_means})"
+            );
+            None
+        }
+        Ok(LangCode::Misreadable {
+            code,
+            language,
+            three,
+        }) => {
+            warn!(
+                "{name} '{v}' is {language}, so a release with no {language} track is rejected. \
+                 Use '{fallback}' for {fallback_means}; to keep {language} without this warning, \
+                 write '{three}'"
+            );
+            Some(code)
+        }
+        Ok(LangCode::Unknown(code)) => {
+            warn!(
+                "{name} '{v}' is not a language code this build knows; using it as written. If \
+                 it is misspelt, no track matches it and every release is rejected and \
+                 blacklisted for 30 days"
+            );
+            Some(code)
+        }
+        Ok(LangCode::Known(code)) => Some(code),
+    }
+}
+
+/// The word `AUDIO_LANGUAGE` takes, without regard to case, for the title's own languages
+/// ([`AudioReq::Original`]). The settings record stores it as written here.
+pub(crate) const AUDIO_ORIGINAL: &str = "original";
+
+/// The words `SUBTITLE_LANGUAGE` takes, without regard to case, for no subtitle check
+/// ([`SubReq::None`]). The settings record stores the first.
+pub(crate) const SUBTITLE_NONE_WORDS: [&str; 2] = ["none", "off"];
+
 impl AudioReq {
-    /// `None`/empty/"original" → Original; a language code → that language, lowercased
+    /// `None`/empty/[`AUDIO_ORIGINAL`] → Original; a language code → that language, lowercased
     /// ([`parse_lang_code`], which warns about an unknown 3-letter code and about `no`/`na`); any
     /// other non-empty value is invalid (warned) and falls back to Original.
     pub fn parse(s: Option<String>) -> Self {
         match s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
             None => AudioReq::Original,
-            Some(v) if v.eq_ignore_ascii_case("original") => AudioReq::Original,
-            Some(v) => parse_lang_code("AUDIO_LANGUAGE", &v, "original", "the title's languages")
-                .map_or(AudioReq::Original, AudioReq::Lang),
+            Some(v) if v.eq_ignore_ascii_case(AUDIO_ORIGINAL) => AudioReq::Original,
+            Some(v) => parse_lang_code(
+                "AUDIO_LANGUAGE",
+                &v,
+                AUDIO_ORIGINAL,
+                "the title's languages",
+            )
+            .map_or(AudioReq::Original, AudioReq::Lang),
         }
     }
 }
@@ -225,20 +401,24 @@ pub enum SubReq {
 }
 
 impl SubReq {
-    /// `None`/empty/"none"/"off" → None (skip); a language code → that language, lowercased
-    /// ([`parse_lang_code`], which warns about an unknown 3-letter code and about `no`/`na`); any
-    /// other non-empty value is invalid (warned) and falls back to None (skip the check). So is a
-    /// no-language code (`xx`/`zxx`, `probe::is_no_language`): `AUDIO_LANGUAGE` reads it as "no
-    /// audio check", but no subtitle track is tagged with it and the probe's subtitle check has no
-    /// such exemption, so taken as written it would reject every release.
+    /// `None`/empty/[`SUBTITLE_NONE_WORDS`] → None (skip); a language code → that language,
+    /// lowercased ([`parse_lang_code`], which warns about an unknown 3-letter code and about
+    /// `no`/`na`); any other non-empty value is invalid (warned) and falls back to None (skip the
+    /// check). So is a no-language code (`xx`/`zxx`, `probe::is_no_language`): `AUDIO_LANGUAGE`
+    /// reads it as "no audio check", but no subtitle track is tagged with it and the probe's
+    /// subtitle check has no such exemption, so taken as written it would reject every release.
     pub fn parse(s: Option<String>) -> Self {
         match s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
             None => SubReq::None,
-            Some(v) if v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("off") => {
+            Some(v)
+                if SUBTITLE_NONE_WORDS
+                    .iter()
+                    .any(|w| v.eq_ignore_ascii_case(w)) =>
+            {
                 SubReq::None
             }
             Some(v) => {
-                let (fallback, fallback_means) = ("none", "no subtitle check");
+                let (fallback, fallback_means) = (SUBTITLE_NONE_WORDS[0], "no subtitle check");
                 match parse_lang_code("SUBTITLE_LANGUAGE", &v, fallback, fallback_means) {
                     Some(code) if crate::probe::is_no_language(&code) => {
                         warn!(
@@ -429,22 +609,22 @@ impl WatchlistConfig {
         hosts: Option<String>,
     ) -> Self {
         Self {
-            sync_interval_secs: parse_num(sync, "WATCHLIST_SYNC_INTERVAL_SECS", 900, 60, None),
+            sync_interval_secs: parse_num(
+                sync,
+                "WATCHLIST_SYNC_INTERVAL_SECS",
+                WATCHLIST_SYNC_INTERVAL_SECS,
+            ),
             episode_check_interval_secs: parse_num(
                 episode,
                 "EPISODE_CHECK_INTERVAL_SECS",
-                3600,
-                300,
-                None,
+                EPISODE_CHECK_INTERVAL_SECS,
             ),
-            removal_delay_secs: parse_num(delay, "REMOVAL_DELAY_SECS", 604_800, 0, None),
-            fetch_budget_per_run: parse_num(budget, "FETCH_BUDGET_PER_RUN", 60, 1, None),
+            removal_delay_secs: parse_num(delay, "REMOVAL_DELAY_SECS", REMOVAL_DELAY_SECS),
+            fetch_budget_per_run: parse_num(budget, "FETCH_BUDGET_PER_RUN", FETCH_BUDGET_PER_RUN),
             jellyfin_sync_interval_secs: parse_num(
                 jellyfin,
                 "JELLYFIN_SYNC_INTERVAL_SECS",
-                300,
-                60,
-                None,
+                JELLYFIN_SYNC_INTERVAL_SECS,
             ),
             ui_allowed_hosts: parse_allowed_hosts(hosts),
         }
@@ -500,6 +680,21 @@ impl Default for AcquisitionConfig {
     }
 }
 
+/// The words a boolean setting takes for on and for off, compared without regard to case.
+pub(crate) const BOOL_WORDS: [(bool, [&str; 4]); 2] = [
+    (true, ["true", "1", "yes", "on"]),
+    (false, ["false", "0", "no", "off"]),
+];
+
+/// A trimmed value as one of [`BOOL_WORDS`], or `None` when it is none of them.
+pub(crate) fn bool_word(value: &str) -> Option<bool> {
+    let value = value.trim();
+    BOOL_WORDS
+        .iter()
+        .find(|(_, words)| words.iter().any(|w| value.eq_ignore_ascii_case(w)))
+        .map(|(on, _)| *on)
+}
+
 impl AcquisitionConfig {
     /// The single boolean-env parser for the whole crate (the settings seed's two removal switches
     /// and the `PREFER_*` knobs delegate here). Accepts `true`/`1`/`yes`/`on` and `false`/`0`/`no`/`off`
@@ -510,14 +705,10 @@ impl AcquisitionConfig {
         let Some(raw) = s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
             return default;
         };
-        match raw.to_ascii_lowercase().as_str() {
-            "true" | "1" | "yes" | "on" => true,
-            "false" | "0" | "no" | "off" => false,
-            _ => {
-                warn!("Invalid {name} value '{raw}', falling back to {default}");
-                default
-            }
-        }
+        bool_word(&raw).unwrap_or_else(|| {
+            warn!("Invalid {name} value '{raw}', falling back to {default}");
+            default
+        })
     }
 
     /// Pure construction from raw values, each in the form its environment variable takes. The
@@ -561,48 +752,33 @@ impl AcquisitionConfig {
             stall_timeout_secs: parse_num(
                 stall_timeout_secs,
                 "STALL_TIMEOUT_SECS",
-                DEFAULT_STALL_TIMEOUT_SECS,
-                MIN_STALL_TIMEOUT_SECS,
-                None,
+                STALL_TIMEOUT_SECS,
             ),
             max_acquire_attempts: parse_num(
                 max_acquire_attempts,
                 "MAX_ACQUIRE_ATTEMPTS",
-                DEFAULT_MAX_ACQUIRE_ATTEMPTS,
-                MIN_MAX_ACQUIRE_ATTEMPTS,
-                None,
+                MAX_ACQUIRE_ATTEMPTS,
             ),
             scraper_addon_url: None,
             scraper_proxy_url: None,
-            acquire_dead_timeout_secs: DEFAULT_ACQUIRE_DEAD_TIMEOUT_SECS,
-            scraper_min_interval_ms: DEFAULT_SCRAPER_MIN_INTERVAL_MS,
+            acquire_dead_timeout_secs: ACQUIRE_DEAD_TIMEOUT_SECS.default,
+            scraper_min_interval_ms: SCRAPER_MIN_INTERVAL_MS.default,
         }
     }
 
     /// Parse `SCRAPER_MIN_INTERVAL_MS`: unset/blank → 1000, an unparseable value warns + falls back to
-    /// 1000, and any value is clamped to 100–60000 (the limiter needs a non-zero interval to back off
-    /// from, and over a minute per scrape would stall acquisition). Pure for unit-testability.
+    /// 1000, and any value is clamped to 100–60000 ([`SCRAPER_MIN_INTERVAL_MS`]). Pure for
+    /// unit-testability.
     pub(crate) fn parse_scraper_min_interval(raw: Option<String>) -> u64 {
-        parse_num(
-            raw,
-            "SCRAPER_MIN_INTERVAL_MS",
-            DEFAULT_SCRAPER_MIN_INTERVAL_MS,
-            MIN_SCRAPER_MIN_INTERVAL_MS,
-            Some(MAX_SCRAPER_MIN_INTERVAL_MS),
-        )
+        parse_num(raw, "SCRAPER_MIN_INTERVAL_MS", SCRAPER_MIN_INTERVAL_MS)
     }
 
     /// Parse `ACQUIRE_DEAD_TIMEOUT_SECS`: unset/blank → 600, an unparseable value warns + falls back
     /// to 600 (matching the other interval knobs — a typo like `10m` must be visible, not silently
-    /// treated as unset), and any value is clamped up to the 120s floor. Pure for unit-testability.
+    /// treated as unset), and any value is clamped up to the 120s floor
+    /// ([`ACQUIRE_DEAD_TIMEOUT_SECS`]). Pure for unit-testability.
     pub(crate) fn parse_dead_timeout(raw: Option<String>) -> u64 {
-        parse_num(
-            raw,
-            "ACQUIRE_DEAD_TIMEOUT_SECS",
-            DEFAULT_ACQUIRE_DEAD_TIMEOUT_SECS,
-            MIN_ACQUIRE_DEAD_TIMEOUT_SECS,
-            None,
-        )
+        parse_num(raw, "ACQUIRE_DEAD_TIMEOUT_SECS", ACQUIRE_DEAD_TIMEOUT_SECS)
     }
 }
 
@@ -639,30 +815,28 @@ impl UpgradeConfig {
         UpgradeConfig {
             interval_secs: parse_upgrade_interval(interval_secs),
             budget_per_tick: parse_upgrade_budget(budget_per_tick),
-            idle_secs: parse_num(idle_secs, "UPGRADE_IDLE_SECS", 300, 30, None),
+            idle_secs: parse_num(idle_secs, "UPGRADE_IDLE_SECS", UPGRADE_IDLE_SECS),
         }
     }
 }
 
-/// `UPGRADE_INTERVAL_SECS`: unset or blank = daily (86_400); `0`, or one of the off-words
-/// [`AcquisitionConfig::parse_bool`] takes (`false`/`no`/`off`, case-insensitive) = disabled; any
-/// other number is clamped to a 600 s minimum. It is the only switch that stops the upgrade engine,
-/// which replaces and deletes torrents the user added, so an off-word must not read as a typo and
-/// leave the engine running. Anything else warns, saying the engine is on, and falls back to daily.
+/// `UPGRADE_INTERVAL_SECS`: unset or blank = daily (86_400); `0`, or one of [`UPGRADE_OFF_WORDS`]
+/// (the off-words [`AcquisitionConfig::parse_bool`] takes, `false`/`no`/`off`, case-insensitive) =
+/// disabled; any other number is clamped to a 600 s minimum ([`UPGRADE_INTERVAL_SECS`]). It is the
+/// only switch that stops the upgrade engine, which replaces and deletes torrents the user added,
+/// so an off-word must not read as a typo and leave the engine running. Anything else warns, saying
+/// the engine is on, and falls back to daily.
 fn parse_upgrade_interval(v: Option<String>) -> u64 {
-    const DAILY: u64 = 86_400;
+    const DAILY: u64 = UPGRADE_INTERVAL_SECS.default;
     let Some(s) = v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
         return DAILY;
     };
-    if ["false", "no", "off"]
-        .iter()
-        .any(|w| s.eq_ignore_ascii_case(w))
-    {
+    if UPGRADE_OFF_WORDS.iter().any(|w| s.eq_ignore_ascii_case(w)) {
         return 0;
     }
     match s.parse::<u64>() {
         Ok(0) => 0,
-        Ok(n) => n.max(600),
+        Ok(n) => n.max(UPGRADE_INTERVAL_SECS.min),
         Err(_) => {
             warn!(
                 "Invalid UPGRADE_INTERVAL_SECS value '{s}', falling back to {DAILY}: the upgrade \
@@ -674,12 +848,14 @@ fn parse_upgrade_interval(v: Option<String>) -> u64 {
 }
 
 /// `UPGRADE_BUDGET_PER_TICK`: unset or blank = no budget (every pass visits the whole library); a
-/// number caps the titles visited per pass (minimum 1); anything else warns and falls back to no
-/// budget.
+/// number caps the titles visited per pass, clamped to [`UPGRADE_BUDGET_PER_TICK`] (minimum 1);
+/// anything else warns and falls back to no budget.
 fn parse_upgrade_budget(v: Option<String>) -> Option<u32> {
     let s = v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())?;
+    let range = UPGRADE_BUDGET_PER_TICK;
     match s.parse::<u64>() {
-        Ok(n) => Some(n.clamp(1, u32::MAX as u64) as u32),
+        // The range ends at `u32::MAX`, so the clamped value fits.
+        Ok(n) => u32::try_from(n.clamp(*range.start(), *range.end())).ok(),
         Err(_) => {
             warn!(
                 "Invalid UPGRADE_BUDGET_PER_TICK value '{}', falling back to no budget (the whole library each pass)",
@@ -925,22 +1101,38 @@ fn parse_password_reset(user: Option<String>, password: Option<String>) -> Optio
     }
 }
 
-/// Parse `EPISODE_FILE_NAMES`: `canonical` (also unset or blank) or `original`, case-insensitive.
-/// Anything else falls back to canonical with a warning.
+/// The words `EPISODE_FILE_NAMES` takes, compared without regard to case, in the order of the
+/// variants; the settings record stores each as written here. Unset or blank is the first.
+pub(crate) const EPISODE_FILE_NAMES_WORDS: [(crate::vfs::EpisodeNames, &str); 2] = [
+    (crate::vfs::EpisodeNames::Canonical, "canonical"),
+    (crate::vfs::EpisodeNames::Original, "original"),
+];
+
+/// A trimmed value as one of [`EPISODE_FILE_NAMES_WORDS`], or `None` when it is none of them.
+pub(crate) fn episode_names_word(value: &str) -> Option<crate::vfs::EpisodeNames> {
+    let value = value.trim();
+    EPISODE_FILE_NAMES_WORDS
+        .iter()
+        .find(|(_, word)| value.eq_ignore_ascii_case(word))
+        .map(|(names, _)| *names)
+}
+
+/// Parse `EPISODE_FILE_NAMES`: `canonical` (also unset or blank) or `original`, case-insensitive
+/// ([`EPISODE_FILE_NAMES_WORDS`]). Anything else falls back to canonical with a warning.
 pub(crate) fn parse_episode_file_names(raw: Option<String>) -> crate::vfs::EpisodeNames {
-    use crate::vfs::EpisodeNames;
     let value = raw.unwrap_or_default();
-    match value.trim().to_ascii_lowercase().as_str() {
-        "" | "canonical" => EpisodeNames::Canonical,
-        "original" => EpisodeNames::Original,
-        other => {
-            warn!(
-                "Invalid EPISODE_FILE_NAMES value '{other}' (expected canonical or original), \
-                 falling back to canonical"
-            );
-            EpisodeNames::Canonical
-        }
+    let (default, default_word) = EPISODE_FILE_NAMES_WORDS[0];
+    if value.trim().is_empty() {
+        return default;
     }
+    episode_names_word(&value).unwrap_or_else(|| {
+        let other = value.trim().to_ascii_lowercase();
+        warn!(
+            "Invalid EPISODE_FILE_NAMES value '{other}' (expected canonical or original), \
+             falling back to {default_word}"
+        );
+        default
+    })
 }
 
 /// Default first-read window in MB (used when `CDN_FIRST_READ_MB` is unset/invalid).
@@ -949,6 +1141,12 @@ const CDN_FIRST_READ_MB_DEFAULT: u64 = 8;
 /// mirror `dav_fs::BUFFER_SIZE` / `MAX_FETCH_SIZE`.
 const CDN_FIRST_READ_MB_MIN: u64 = 2;
 const CDN_FIRST_READ_MB_MAX: u64 = 16;
+/// `CDN_FIRST_READ_MB`, in whole MB.
+pub(crate) const CDN_FIRST_READ_MB: Limits<u64> = Limits {
+    default: CDN_FIRST_READ_MB_DEFAULT,
+    min: CDN_FIRST_READ_MB_MIN,
+    max: Some(CDN_FIRST_READ_MB_MAX),
+};
 
 // Compile-time invariants: the knob's lower bound must equal the normal read-ahead window so a
 // configured value can never undercut it, the default must sit within [min, max], and the upper
@@ -964,13 +1162,7 @@ const _: () = assert!(
 /// Parse `CDN_FIRST_READ_MB` as whole MB, clamped to [2, 16]. Unset/blank/invalid → the 8 MB
 /// default. The settings record keeps this value.
 pub(crate) fn parse_cdn_first_read_mb(raw: Option<String>) -> u64 {
-    parse_num(
-        raw,
-        "CDN_FIRST_READ_MB",
-        CDN_FIRST_READ_MB_DEFAULT,
-        CDN_FIRST_READ_MB_MIN,
-        Some(CDN_FIRST_READ_MB_MAX),
-    )
+    parse_num(raw, "CDN_FIRST_READ_MB", CDN_FIRST_READ_MB)
 }
 
 /// Parse `CDN_FIRST_READ_MB` (whole MB) into a byte count, clamped to [2, 16] MB
@@ -980,16 +1172,9 @@ pub(crate) fn parse_cdn_first_read_bytes(raw: Option<String>) -> u64 {
     parse_cdn_first_read_mb(raw) * 1024 * 1024
 }
 
-/// Parse `SCAN_INTERVAL_SECS`: default 60, minimum 10. The floor keeps a tiny interval from
-/// hammering the provider API.
+/// Parse `SCAN_INTERVAL_SECS`: default 60, minimum 10 ([`SCAN_INTERVAL_SECS`]).
 pub(crate) fn parse_scan_interval(raw: Option<String>) -> u64 {
-    parse_num(
-        raw,
-        "SCAN_INTERVAL_SECS",
-        DEFAULT_SCAN_INTERVAL_SECS,
-        MIN_SCAN_INTERVAL_SECS,
-        None,
-    )
+    parse_num(raw, "SCAN_INTERVAL_SECS", SCAN_INTERVAL_SECS)
 }
 
 /// [`Config::from_parts`]'s error for no TMDB key.
@@ -1072,6 +1257,35 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+
+    /// `MaxResolution::word` and `settings::episode_names_text` look a variant's word up by its
+    /// place, so each table is in the order of its variants, and each stored word reads back as
+    /// its variant.
+    #[test]
+    fn the_word_tables_are_in_the_order_of_their_variants() {
+        for (at, (resolution, words)) in MAX_RESOLUTION_WORDS.iter().enumerate() {
+            assert_eq!(*resolution as usize, at);
+            assert_eq!(resolution.word(), words[0]);
+            assert_eq!(
+                MaxResolution::try_parse(resolution.word()),
+                Some(*resolution)
+            );
+        }
+        for (at, (names, word)) in EPISODE_FILE_NAMES_WORDS.iter().enumerate() {
+            assert_eq!(*names as usize, at);
+            assert_eq!(episode_names_word(word), Some(*names));
+        }
+        assert_eq!(
+            EPISODE_FILE_NAMES_WORDS[0].0,
+            crate::vfs::EpisodeNames::default()
+        );
+        for (on, words) in BOOL_WORDS {
+            for word in words {
+                assert_eq!(bool_word(&word.to_ascii_uppercase()), Some(on), "{word}");
+            }
+        }
+        assert_eq!(bool_word("maybe"), None);
+    }
 
     #[test]
     fn watchlist_config_defaults() {
