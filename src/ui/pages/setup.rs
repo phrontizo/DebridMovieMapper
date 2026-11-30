@@ -107,7 +107,9 @@ async fn watch_reading(ui: &UiService, s: &Setup, now: u64) -> Result<SetupWatch
             // through the scan loop's refresh: a fresh record costs no request, and a TMDB
             // failure ends the pass after one title's retries.
             let shows = setup::watched_shows(&s.library_shows, &watch);
-            crate::titles::refresh_titles(&ui.app.store, &ui.app.tmdb_client, &shows, now).await;
+            // Setup holds no run gate, so nothing cuts the refresh short.
+            let tmdb = &ui.app.tmdb_client;
+            crate::titles::refresh_titles(&ui.app.store, tmdb, &shows, now, || false).await;
             *held = Some(HeldWatch {
                 read_at: tokio::time::Instant::now(),
                 linked: linked_users(draft),

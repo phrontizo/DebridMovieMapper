@@ -27,7 +27,7 @@ use debridmoviemapper::provider::{torrent_info_retrying_not_found, DebridProvide
 use debridmoviemapper::read_activity::ReadActivity;
 use debridmoviemapper::scraper::{MediaKind, Scraper, TorrentioScraper};
 use debridmoviemapper::store::{OwnedRecord, OwnedStatus, SetupCommit, Store};
-use debridmoviemapper::tasks::{reconcile_wanted, ReconcileRun};
+use debridmoviemapper::tasks::{reconcile_wanted, WatchlistRun};
 use debridmoviemapper::tmdb_client::TmdbClient;
 use debridmoviemapper::users::{Role, UserRecord};
 use debridmoviemapper::vfs::{DebridVfs, MediaType, VfsNode};
@@ -412,6 +412,16 @@ async fn run_move(kind: ProviderKind, provider_token: String, label: &str) {
         debridmoviemapper::config::EnvOnly::from_parts(None, None, None, None, None),
     )
     .expect("the service's state builds");
+    // The holder's one client, wrapped where the holder holds it: the wrapper records the id of
+    // every add the run makes, so the cleanup deletes by id whatever a listing shows (TorBox's can
+    // lag an add), and it refuses a delete of anything the run did not add.
+    let client = app
+        .connections
+        .provider
+        .get()
+        .expect("the holder holds the provider's client");
+    let recorder = Arc::new(common::OwnAddsOnlyProvider::new(client.clone()));
+    app.connections.provider.set(Some(recorder.clone()));
     let provider = app.provider.clone();
     let scraper = scraper_for(kind, &provider_token);
 
@@ -454,6 +464,7 @@ async fn run_move(kind: ProviderKind, provider_token: String, label: &str) {
         },
         provenance: debridmoviemapper::store::Provenance::watchlist("a1a1a1a1a1a1a1a1"),
         provides: Vec::new(),
+        ..MoveItem::default()
     };
     save_state(
         &store,
@@ -469,12 +480,18 @@ async fn run_move(kind: ProviderKind, provider_token: String, label: &str) {
         .with_test_writer()
         .try_init();
     // A Sintel copy an earlier run left would count as already in the account, and nothing would
-    // be added.
-    common::preclean_sintel_candidates(&provider, scraper.as_ref()).await;
+    // be added. The wrapper would refuse its delete, so the clean goes to the client itself.
+    common::preclean_sintel_candidates(&client, scraper.as_ref()).await;
 
     let added = AddedIds::default();
     let body = async {
         assert_eq!(run_once(&app).await, 1, "[{label}] one release handled");
+        assert_eq!(
+            recorder.added().len(),
+            1,
+            "[{label}] the run added one torrent"
+        );
+        assert!(recorder.refused().is_empty(), "[{label}] nothing refused");
         let rec = store
             .get_owned(SINTEL_HASH.to_string())
             .await
@@ -506,12 +523,14 @@ async fn run_move(kind: ProviderKind, provider_token: String, label: &str) {
         eprintln!("[{label}] a move's run brought Sintel into the account ✓");
     };
     let cleanup = async {
-        common::delete_ids_then_sweep(
-            &provider,
-            &common::added_ids(&added),
-            &[SINTEL_HASH.to_string()],
-        )
-        .await;
+        // Every id the run's adds returned, and any other a listing showed for Sintel's hash.
+        let mut ids = recorder.added();
+        for id in common::added_ids(&added) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        common::delete_added_then_sweep(&client, &ids, &[SINTEL_HASH.to_string()]).await;
         remove_temp_store(&dbp);
     };
     with_cleanup(body, cleanup).await;
@@ -595,7 +614,7 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
     let config = with_delay(0);
     let a_day = with_delay(86_400);
     let gate = debridmoviemapper::account_move::RunGate::default();
-    let run = || ReconcileRun {
+    let run = || WatchlistRun {
         now: debridmoviemapper::now_unix_secs(),
         config: &config,
         gate: &gate,
@@ -778,7 +797,7 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
             &store,
             &read_activity,
             Duration::ZERO,
-            ReconcileRun {
+            WatchlistRun {
                 config: &a_day,
                 ..run()
             },

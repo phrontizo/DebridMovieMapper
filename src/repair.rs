@@ -111,6 +111,10 @@ pub struct RepairManager {
     /// redirects ends at (followed at most `MAX_REDIRECT_HOPS` hops), and that copy isn't a
     /// replacement still waiting for the scan loop.
     repaired_locators: Arc<RwLock<HashMap<String, HashMap<String, crate::provider::FileLocator>>>>,
+    /// The run gate an instant repair holds while it adds and deletes
+    /// (`account_move::RunGate`): its own until [`RepairManager::with_run_gate`] gives it the
+    /// service's.
+    run_gate: Arc<crate::account_move::RunGate>,
 }
 
 /// How many repairs in a row [`RepairManager::redirect`] follows. Each Real-Debrid re-add is a new
@@ -248,7 +252,15 @@ impl RepairManager {
             provider,
             repair_replacements: Arc::new(RwLock::new(HashMap::new())),
             repaired_locators: Arc::new(RwLock::new(HashMap::new())),
+            run_gate: Arc::new(crate::account_move::RunGate::default()),
         }
+    }
+
+    /// Hold `run_gate` (the service's, `AppState::run_gate`) while an instant repair adds and
+    /// deletes, so a repair never adds to or deletes from one account across a switch to another.
+    pub fn with_run_gate(mut self, run_gate: Arc<crate::account_move::RunGate>) -> Self {
+        self.run_gate = run_gate;
+        self
     }
 
     /// The locator that now serves `locator`'s file when an instant repair replaced its torrent
@@ -684,11 +696,13 @@ impl RepairManager {
         // guard does on a dropped read, so repeated timeouts during an outage can't climb to
         // `MAX_REPAIR_ATTEMPTS` and trap the torrent `Failed`/hidden. The cooldown restarts too, so
         // the next read waits a full `REPAIR_COOLDOWN_SECS` before trying again
-        // (`note_abandoned_repair`).
-        let result = match tokio::time::timeout(
-            INSTANT_REPAIR_TIMEOUT,
-            self.instant_repair_inner(locator, torrent_id, &added),
-        )
+        // (`note_abandoned_repair`). The repair re-adds by hash and can delete, so it holds the run
+        // gate to its end, and its wait for the gate (while a switch to another debrid account
+        // holds it) counts against the same bound.
+        let result = match tokio::time::timeout(INSTANT_REPAIR_TIMEOUT, async {
+            let _run = self.run_gate.run().await;
+            self.instant_repair_inner(locator, torrent_id, &added).await
+        })
         .await
         {
             Ok(result) => {
@@ -1174,6 +1188,54 @@ mod tests {
     /// here sent `complete_repair`'s DELETE to api.real-debrid.com).
     fn make_test_manager() -> RepairManager {
         RepairManager::new(Arc::new(crate::provider::MockProvider::default()))
+    }
+
+    /// Minor M6 of the account move's review: an instant repair waits for the run gate inside its
+    /// own 30 s bound. While a switch to another debrid account holds the gate, the repair adds
+    /// nothing, and the read that started it has its answer (a deferral) 30 s after it asked, not
+    /// 30 s after the switch let go.
+    #[tokio::test(start_paused = true)]
+    async fn an_instant_repair_waits_for_the_gate_inside_its_bound() {
+        use crate::provider::FileLocator;
+        use crate::rd_client::{AddMagnetResponse, TorrentInfo};
+        let mock = crate::provider::MockProvider {
+            add_magnet: Some(AddMagnetResponse {
+                id: "new_tid".to_string(),
+                uri: String::new(),
+            }),
+            torrent_info: Some(TorrentInfo {
+                id: "new_tid".to_string(),
+                hash: "H".to_string(),
+                status: "downloaded".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let added = mock.added.clone();
+        let gate = Arc::new(crate::account_move::RunGate::default());
+        let manager = RepairManager::new(Arc::new(mock)).with_run_gate(gate.clone());
+        let switch = gate
+            .switch(Duration::from_secs(1))
+            .await
+            .expect("no run holds the gate");
+        let old = FileLocator {
+            hash: "H".to_string(),
+            torrent_id: "old_tid".to_string(),
+            file_id: 1,
+            file_path: "/Movie.mkv".to_string(),
+            link: None,
+        };
+
+        let asked = tokio::time::Instant::now();
+        let answer = manager.try_instant_repair(&old).await;
+        assert!(
+            matches!(answer, Err(RepairFailure::Deferred(_))),
+            "{:?}",
+            answer.err()
+        );
+        assert_eq!(asked.elapsed(), INSTANT_REPAIR_TIMEOUT);
+        assert!(added.lock().unwrap().is_empty(), "nothing is re-added");
+        drop(switch);
     }
 
     #[tokio::test]

@@ -50,7 +50,7 @@
 
 use crate::app_state::AppState;
 use crate::jellyfin_sync::{full_read_due, sync_and_maintain_lists};
-use crate::tasks::{monitor_episodes, reconcile_wanted, run_scan_loop, ReconcileRun};
+use crate::tasks::{monitor_episodes, reconcile_wanted, run_scan_loop, WatchlistRun};
 use crate::titles;
 use crate::upgrade::run_upgrade_once;
 use crate::vfs::MediaType;
@@ -560,7 +560,7 @@ pub(crate) async fn reconcile_job(app: &AppState, namer: &TitleNamer, now: u64) 
         &app.store,
         &app.read_activity,
         Duration::from_secs(config.upgrade.idle_secs),
-        ReconcileRun {
+        WatchlistRun {
             now,
             config: &config,
             gate: &app.run_gate,
@@ -769,7 +769,7 @@ async fn episode_job(app: &AppState, assumed: &crate::tasks::AssumedCoverage) {
         &app.tmdb_client,
         &app.store,
         assumed,
-        ReconcileRun {
+        WatchlistRun {
             now: crate::now_unix_secs(),
             config: &config,
             gate: &app.run_gate,
@@ -2694,8 +2694,8 @@ mod tests {
 
         assert_eq!(tmdb.hits("/tv/9"), 0, "{:?}", tmdb.requests());
         // The daily pass's refresh, over the same title, still fetches it.
-        crate::titles::refresh_titles(&app.store, &app.tmdb_client, &[(MediaType::Show, 9)], now)
-            .await;
+        let show = [(MediaType::Show, 9)];
+        crate::titles::refresh_titles(&app.store, &app.tmdb_client, &show, now, || false).await;
         assert_eq!(tmdb.hits("/tv/9"), 1, "{:?}", tmdb.requests());
     }
 

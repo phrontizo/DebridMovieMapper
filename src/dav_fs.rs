@@ -71,9 +71,6 @@ pub struct DebridFileSystem {
     repair_manager: Arc<RepairManager>,
     http_client: reqwest::Client,
     read_activity: Arc<crate::read_activity::ReadActivity>,
-    /// The run gate an instant repair holds while it runs (`account_move::RunGate`): its own until
-    /// [`Self::with_run_gate`] gives it the service's.
-    run_gate: Arc<crate::account_move::RunGate>,
     /// The running configuration, read at each open for the size of the FIRST read-ahead fetch on
     /// the opened media file (`CDN_FIRST_READ_MB`; later reads use `BUFFER_SIZE`). With none
     /// (`with_config` not called) the first fetch is `BUFFER_SIZE`, no enlargement.
@@ -94,16 +91,8 @@ impl DebridFileSystem {
             repair_manager,
             http_client,
             read_activity,
-            run_gate: Arc::new(crate::account_move::RunGate::default()),
             config: None,
         }
-    }
-
-    /// Hold `run_gate` (the service's, `AppState::run_gate`) while an instant repair runs, so a repair
-    /// never adds to or deletes from one account across a switch to another.
-    pub fn with_run_gate(mut self, run_gate: Arc<crate::account_move::RunGate>) -> Self {
-        self.run_gate = run_gate;
-        self
     }
 
     /// Read the first-read-ahead window from `config` (`Config::cdn_first_read_bytes`) each time a
@@ -240,7 +229,6 @@ impl DavFileSystem for DebridFileSystem {
                         buffer: Bytes::new(),
                         buffer_start: 0,
                         read_activity: self.read_activity.clone(),
-                        run_gate: self.run_gate.clone(),
                         modified_time,
                         confirmed_read: false,
                         first_read_bytes: self.first_read_bytes(),
@@ -375,8 +363,6 @@ struct ProxiedMediaFile {
     buffer: Bytes,
     buffer_start: u64,
     read_activity: Arc<crate::read_activity::ReadActivity>,
-    /// Held for reading while an instant repair runs.
-    run_gate: Arc<crate::account_move::RunGate>,
     /// Real per-torrent mtime (from the VFS `timestamps`), captured at open so the opened-file
     /// metadata matches what `read_dir`/`metadata` report for the same path.
     modified_time: SystemTime,
@@ -458,14 +444,11 @@ impl ProxiedMediaFile {
     /// read then fails: `try_instant_repair` returns the recorded copy instead of repairing the
     /// deleted torrent again.
     async fn attempt_instant_repair(&mut self) -> Result<String, FsError> {
-        // A repair re-adds by hash and can delete, so it holds the run gate to its end: it waits
-        // while a switch to another debrid account holds it, and never straddles one. The resolve
-        // of the repaired copy below writes nothing, and goes on without it.
-        let repaired = {
-            let _run = self.run_gate.run().await;
-            self.repair_manager.try_instant_repair(&self.locator).await
-        };
-        match repaired {
+        // A repair re-adds by hash and can delete, so it holds the run gate to its end, waiting for
+        // it within its own bound while a switch to another debrid account holds it
+        // (`RepairManager::with_run_gate`). The resolve of the repaired copy below writes nothing,
+        // and goes on without it.
+        match self.repair_manager.try_instant_repair(&self.locator).await {
             Ok(new_locator) => {
                 tracing::info!(
                     "Instant repair succeeded for {} — new torrent {}",
@@ -1349,7 +1332,6 @@ mod provider_abstraction_tests {
             buffer: bytes::Bytes::new(),
             buffer_start: 0,
             read_activity: Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
-            run_gate: Arc::new(crate::account_move::RunGate::default()),
             modified_time: SystemTime::UNIX_EPOCH,
             confirmed_read: false,
             first_read_bytes: BUFFER_SIZE as u64,
@@ -1928,8 +1910,9 @@ mod provider_abstraction_tests {
         };
         let added = mock.added.clone();
         let gate = Arc::new(crate::account_move::RunGate::default());
-        let mut f = proxied(Arc::new(mock), broken_movie_locator(), 1000);
-        f.run_gate = gate.clone();
+        let provider: Arc<dyn DebridProvider> = Arc::new(mock);
+        let mut f = proxied(provider.clone(), broken_movie_locator(), 1000);
+        f.repair_manager = Arc::new(RepairManager::new(provider).with_run_gate(gate.clone()));
         let switch = gate
             .switch(std::time::Duration::from_secs(1))
             .await

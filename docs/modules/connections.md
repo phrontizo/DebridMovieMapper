@@ -6,6 +6,7 @@ Each sits in a holder whose client can be replaced while the service runs, and e
 ## The holders
 
 `SwitchProvider` implements `DebridProvider` by handing each call to the client it holds when the call starts, and `SwitchScraper` implements `Scraper` the same way.
+`SwitchProvider::set` is public so a live test can wrap the holder's own client, for instance to record what it adds (`development.md`).
 `JellyfinHolder` is `Clone`, its clones share one holder, and `get()` gives the Jellyfin client it holds now, if any.
 Each keeps its client in a `std::sync::RwLock<Option<Arc<..>>>`: a call clones the `Arc` out and drops the guard before it awaits, so the lock is never held across an `.await`.
 A call in flight therefore finishes on the client it started with, and the next call goes to the client set most recently (`a_call_in_flight_finishes_on_the_client_it_started_with`, `a_call_goes_to_the_client_set_most_recently`).
@@ -61,7 +62,7 @@ That is how the running service changes its connections; `Connections::apply`, t
 A switch to another debrid account takes the saves lock too, after the run gate (`account_move.md`).
 `count_account_change` counts a change of the account the provider token belongs to, raised at that switch, and `account_changes` reads the count, which the scan loop compares at the start of each tick (`tasks.md`).
 The jobs learn of a change from the configuration's next `ConfigHandle::set`, which `apply_settings` makes once the new clients are in place.
-The engine and `RepairManager` keep their in-memory state by torrent id when the provider changes.
+The engine and `RepairManager` keep their in-memory state by torrent id when the provider's values change within one account, and forget it at a change of account (`AppState::account_changed`, `account_move.md`).
 
 `ready()` is true while a provider client and a TMDB key are both set: what the library scan, the watchlist jobs and the upgrade pass need.
 `ready_to_run()` is the check those jobs make at the start of each run, and each does nothing when it is false (rule 23): `tasks::scan_tick`, `scheduler::reconcile_job`, the episode monitor's `scheduler::episode_job` and `upgrade::run_upgrade_once`.

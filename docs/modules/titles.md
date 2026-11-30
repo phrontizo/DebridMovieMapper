@@ -19,7 +19,8 @@ A permanent failure (`tmdb_client::error_is_permanent`, a 4xx other than 401, 40
 Any other failure ends the pass.
 A failed fetch goes through the client's retries, so an outage costs one title's retry budget per pass instead of one per title.
 `refresh_titles` returns the number of records refreshed.
-The scan loop's daily maintenance calls it for every owned and every listed title.
+It asks its `stop` before each fetch and ends the pass when it holds (`refresh_titles_stops_at_its_next_title_when_told_to`).
+The scan loop's daily maintenance calls it for every owned and every listed title, with a `stop` that holds while a switch to another debrid account waits (`tasks.md`); first-start setup and the naming pass hold no run gate and pass one that never holds.
 `name_unnamed_titles` goes through the same loop, but fetches only the titles whose record is missing or has an empty name, and leaves a named record alone however old it is.
 It returns how many records it fetched and the titles it passed over: those TMDB refused permanently, and those TMDB answered without a name.
 The reconcile job's naming pass calls it for the listed titles (`scheduler::TitleNamer`).

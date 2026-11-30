@@ -128,12 +128,13 @@ impl AppState {
             store.clone(),
             config.clone(),
         ));
+        let run_gate = Arc::new(crate::account_move::RunGate::default());
         Ok(AppState {
             provider: provider.clone(),
             tmdb_client: connections.tmdb.clone(),
             vfs: Arc::new(RwLock::new(DebridVfs::new())),
             store,
-            repair_manager: Arc::new(RepairManager::new(provider)),
+            repair_manager: Arc::new(RepairManager::new(provider).with_run_gate(run_gate.clone())),
             config,
             jellyfin_client: connections.jellyfin.clone(),
             connections,
@@ -144,7 +145,7 @@ impl AppState {
             read_activity: Arc::new(crate::read_activity::ReadActivity::new()),
             reconcile_nudge: tokio::sync::watch::channel(0).0,
             scan_nudge: tokio::sync::watch::channel(0).0,
-            run_gate: Arc::new(crate::account_move::RunGate::default()),
+            run_gate,
             jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
@@ -160,8 +161,7 @@ impl AppState {
             self.http_client.clone(),
             self.read_activity.clone(),
         )
-        .with_config(self.config.clone())
-        .with_run_gate(self.run_gate.clone());
+        .with_config(self.config.clone());
         dav_server::DavHandler::builder()
             .filesystem(Box::new(fs))
             .locksystem(dav_server::fakels::FakeLs::new())

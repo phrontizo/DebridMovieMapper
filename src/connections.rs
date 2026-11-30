@@ -97,8 +97,9 @@ impl SwitchProvider {
         self.client.get()
     }
 
-    /// Hand the next calls to `client`, or to none.
-    pub(crate) fn set(&self, client: Option<Arc<dyn DebridProvider>>) {
+    /// Hand the next calls to `client`, or to none. Public for the live tests, which wrap the
+    /// holder's own client to record what it adds.
+    pub fn set(&self, client: Option<Arc<dyn DebridProvider>>) {
         self.client.set(client);
     }
 

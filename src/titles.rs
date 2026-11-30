@@ -156,19 +156,20 @@ async fn ensure(
 
 /// Refresh every title whose record is absent or at least TITLE_MAX_AGE_SECS old. A permanent
 /// failure (a 4xx such as a 404) skips that title; the first transient one ends the pass, so a TMDB
-/// outage costs one title's retry budget, not one per title. Returns how
-/// many records were refreshed.
+/// outage costs one title's retry budget, not one per title. `stop` is asked before each fetch and
+/// ends the pass when it holds (the scan loop's daily maintenance stops so for a waiting switch to
+/// another debrid account). Returns how many records were refreshed.
 pub async fn refresh_titles(
     store: &Store,
     tmdb: &TmdbClient,
     titles: &[(MediaType, u64)],
     now: u64,
+    stop: impl Fn() -> bool,
 ) -> usize {
-    fetch_where(store, tmdb, titles, now, |rec| {
-        rec.is_some_and(|r| young(r, now))
-    })
-    .await
-    .fetched
+    let skip = |rec: Option<&TitleRecord>| rec.is_some_and(|r| young(r, now));
+    fetch_where(store, tmdb, titles, now, skip, stop)
+        .await
+        .fetched
 }
 
 /// What [`name_unnamed_titles`] did.
@@ -191,27 +192,31 @@ pub async fn name_unnamed_titles(
     titles: &[(MediaType, u64)],
     now: u64,
 ) -> Naming {
-    fetch_where(store, tmdb, titles, now, |rec| {
-        rec.is_some_and(|r| !r.title.trim().is_empty())
-    })
-    .await
+    // The naming pass holds no run gate, so nothing cuts it short.
+    let skip = |rec: Option<&TitleRecord>| rec.is_some_and(|r| !r.title.trim().is_empty());
+    fetch_where(store, tmdb, titles, now, skip, || false).await
 }
 
 /// Fetch the record of each of `titles` for which `skip` does not hold of its stored record (`None`
 /// when it has none). A permanent failure skips that title, and the first transient one ends the
-/// pass, so a TMDB outage costs one title's retry budget, not one per title.
+/// pass, so a TMDB outage costs one title's retry budget, not one per title. `stop` is asked before
+/// each fetch and ends the pass when it holds.
 async fn fetch_where(
     store: &Store,
     tmdb: &TmdbClient,
     titles: &[(MediaType, u64)],
     now: u64,
     skip: impl Fn(Option<&TitleRecord>) -> bool,
+    stop: impl Fn() -> bool,
 ) -> Naming {
     let mut naming = Naming::default();
     for (media_type, tmdb_id) in titles {
         let stored = store.get_title(media_type.clone(), *tmdb_id).await;
         if skip(stored.as_ref()) {
             continue;
+        }
+        if stop() {
+            break;
         }
         match fetch_record(
             store,
@@ -348,13 +353,44 @@ mod tests {
         let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
         let store = Store::in_memory();
         let titles = [(MediaType::Movie, 1), (MediaType::Movie, 2)];
-        assert_eq!(refresh_titles(&store, &tmdb, &titles, 100).await, 2);
-        assert_eq!(refresh_titles(&store, &tmdb, &titles, 200).await, 0);
-        assert_eq!(server.requests().len(), 2);
         assert_eq!(
-            refresh_titles(&store, &tmdb, &titles, 100 + TITLE_MAX_AGE_SECS).await,
+            refresh_titles(&store, &tmdb, &titles, 100, || false).await,
             2
         );
+        assert_eq!(
+            refresh_titles(&store, &tmdb, &titles, 200, || false).await,
+            0
+        );
+        assert_eq!(server.requests().len(), 2);
+        assert_eq!(
+            refresh_titles(&store, &tmdb, &titles, 100 + TITLE_MAX_AGE_SECS, || false).await,
+            2
+        );
+    }
+
+    /// Finding 6 of the account move's review: the refresh checks `stop` before each title, so a
+    /// waiting switch ends it at its next title. Here `stop` holds once the first title has been
+    /// asked for: the second is not fetched.
+    #[tokio::test]
+    async fn refresh_titles_stops_at_its_next_title_when_told_to() {
+        let server = spawn(vec![
+            (
+                "/movie/1?api_key=k&append_to_response=external_ids%2Cvideos",
+                Reply::json(r#"{"title":"One"}"#),
+            ),
+            (
+                "/movie/2?api_key=k&append_to_response=external_ids%2Cvideos",
+                Reply::json(r#"{"title":"Two"}"#),
+            ),
+        ])
+        .await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let store = Store::in_memory();
+        let titles = [(MediaType::Movie, 1), (MediaType::Movie, 2)];
+        let stop = || !server.requests().is_empty();
+        assert_eq!(refresh_titles(&store, &tmdb, &titles, 100, stop).await, 1);
+        assert_eq!(server.requests().len(), 1);
+        assert!(store.get_title(MediaType::Movie, 2).await.is_none());
     }
 
     /// `name_unnamed_titles` fetches a title with no record or a record with no name, leaves a
@@ -440,7 +476,10 @@ mod tests {
         store.put_title(MediaType::Movie, 7, started).await.unwrap();
         let titles = [(MediaType::Movie, 7)];
         let now = 1_800_000_000;
-        assert_eq!(refresh_titles(&store, &tmdb, &titles, now).await, 1);
+        assert_eq!(
+            refresh_titles(&store, &tmdb, &titles, now, || false).await,
+            1
+        );
         let rec = store.get_title(MediaType::Movie, 7).await.unwrap();
         assert_eq!(
             (rec.title.as_str(), rec.imdb_id.as_deref(), rec.fetched_at),
@@ -473,7 +512,10 @@ mod tests {
         let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
         let store = Store::in_memory();
         let titles: Vec<_> = (1..=5).map(|id| (MediaType::Movie, id)).collect();
-        assert_eq!(refresh_titles(&store, &tmdb, &titles, 100).await, 4);
+        assert_eq!(
+            refresh_titles(&store, &tmdb, &titles, 100, || false).await,
+            4
+        );
         assert_eq!(server.requests().len(), 5);
         assert!(store.get_title(MediaType::Movie, 1).await.is_none());
         assert!(store.get_title(MediaType::Movie, 5).await.is_some());
@@ -500,7 +542,10 @@ mod tests {
         let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
         let store = Store::in_memory();
         let titles: Vec<_> = (1..=5).map(|id| (MediaType::Movie, id)).collect();
-        assert_eq!(refresh_titles(&store, &tmdb, &titles, 100).await, 0);
+        assert_eq!(
+            refresh_titles(&store, &tmdb, &titles, 100, || false).await,
+            0
+        );
         assert_eq!(server.requests().len(), 1);
     }
 

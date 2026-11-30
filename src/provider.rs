@@ -339,6 +339,9 @@ pub struct MockProvider {
     pub fail_add_magnet_hashes: std::collections::HashSet<String>,
     /// Every add fails with [`provider_busy_error`] (TorBox queued it).
     pub add_magnet_busy: bool,
+    /// Infohashes whose `add_magnet` answers an error with this HTTP status, so a test can tell a
+    /// refusal (a 4xx) from trouble of the provider's own (a 5xx, a 408).
+    pub add_magnet_status: std::collections::HashMap<String, u16>,
     /// Per-torrent-id resolved URL. When a locator's `torrent_id` is present here, `resolve_url`
     /// returns that URL instead of the flat `resolved_url` — letting a test resolve the ORIGINAL and
     /// the REPAIRED torrent to different CDN endpoints (e.g. the original 5xxs, the repaired serves).
@@ -390,6 +393,10 @@ impl DebridProvider for MockProvider {
         self.added.lock().unwrap().push(hash.clone());
         if self.add_magnet_busy {
             return Err(provider_busy_error(b"queued"));
+        }
+        if let Some(&status) = self.add_magnet_status.get(&hash) {
+            let status = reqwest::StatusCode::from_u16(status).expect("a status code");
+            return Err(synthetic_status_error(status, b"add refused"));
         }
         if self.fail_add_magnet_hashes.contains(&hash) {
             // Drive an immediate URL-parse failure to produce a reqwest::Error without any I/O,

@@ -15,5 +15,6 @@ A connection error while sending the request OR reading the body (a mid-body res
 The file system reads that window from the configuration (`with_config`, a `ConfigHandle`) each time it opens a file, clamped to [`BUFFER_SIZE`, `MAX_FETCH_SIZE`], so a change applies to the files opened after it and a file already open keeps the window it was opened with (`a_file_opened_after_a_change_uses_the_new_first_read_size`).
 Without `with_config` the window is `BUFFER_SIZE`.
 
-An instant repair a read starts holds the run gate (`with_run_gate`, the service's `AppState::run_gate`) for reading while `RepairManager::try_instant_repair` runs, since it re-adds by hash and can delete: it waits while a switch to another debrid account holds the gate, and never straddles one (`an_instant_repair_waits_for_a_switch_to_another_account`, `account_move.md`).
+An instant repair a read starts holds the run gate for reading, since it re-adds by hash and can delete: `RepairManager::try_instant_repair` takes the gate itself, inside its 30 s bound (`repair.md`), so it waits while a switch to another debrid account holds the gate, never straddles one, and still answers the read within the bound (`an_instant_repair_waits_for_a_switch_to_another_account`, `account_move.md`).
+The resolve of the repaired copy that follows writes nothing, and runs without the gate.
 The resolve of the repaired copy that follows writes nothing and goes on without the gate, and a read itself never takes it.

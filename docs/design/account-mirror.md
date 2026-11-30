@@ -31,6 +31,7 @@ A mirror copy can also be removed by the duplicate-dedup pass, where it competes
 
 A move forgets every owned record, mirror and engine alike, with its authoritative identification and selection slots, together with the stored identifications, the open staging intents and the removal marks, in one transaction (`Store::begin_account_move`, `docs/modules/account_move.md`); nothing in the old account is deleted.
 The scans of the new account then mirror whatever it already holds as copies added to the library directly, with empty provenance (rule 34).
-A release the move asks the new account for is recorded `Pending` with the provenance and the episodes its old record had, so a mirror copy brought over is still a mirror record once `observe` settles it.
+A release the move asks the new account for is recorded `Pending` with the provenance, the episodes and the quality its old record had, so a mirror copy brought over is still a mirror record once `observe` settles it.
+A copy whose title was on no list and had no leaving time when the move started is asked for too, and starts no leaving time, so the list maintenance gives the title to the designated user as it would have before the move (`docs/modules/account_move.md`).
 `observe` checks it as any fetched copy (rule 32), which a mirror copy never was, and a release it rejects is deleted in the new account and given up.
 A mirror season pack whose request named no episode is asked for by the first episode it supplied, and one whose episodes were unknown is given up, since `observe` could not check it.

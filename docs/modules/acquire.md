@@ -3,6 +3,8 @@
 `AcquisitionEngine` — **optimistic `acquire`** (SP3): scrape → rank → add the best non-blacklisted candidate → best-effort `select_files` for an already-cached add → record `Pending` → return immediately (no synchronous validation/probe; the verdict is deferred to `observe`).
 The engine holds the `ConfigHandle` (`AcquisitionEngine::new` takes it), not the values.
 `acquire_under`, `observe_under` and `rank_candidates_under` take the configuration from the caller, and a run passes its own snapshot: the scan tick to `observe_under`, the reconcile run and the episode monitor's run to `acquire_under`, and a title page's check to `rank_candidates_under` (`tasks.md`, `ui.md`).
+`observe_under` also takes `stop`, which it asks before each copy: when it holds, the pass ends there and the copies it did not reach stay as they were for the next tick, since each copy is settled on its own (`observe_stops_before_its_next_copy_when_told_to`).
+The scan tick stops it so while a switch to another debrid account waits (`account_move.md`); `observe` never stops.
 `acquire`, `observe` and `rank_candidates` are the same calls for a caller that is not inside a run: each reads the handle once, when it starts, and keeps that snapshot to its end, so a change applies from the next call (`the_engine_ranks_with_the_preferences_set_after_it_was_built`).
 The configuration gives the quality prefs, `MAX_ACQUIRE_ATTEMPTS`, `STALL_TIMEOUT_SECS` and `ACQUIRE_DEAD_TIMEOUT_SECS`, and the re-acquire `observe` starts for a copy it rejects runs under `observe`'s configuration.
 A save that lands in the middle of an `acquire` does not change that call's preferences (`a_run_keeps_the_configuration_it_started_with`).
@@ -22,6 +24,7 @@ An add the provider reports busy (`provider::is_provider_busy`: TorBox queued it
 A failed add closes it, and it is closed once the Pending and authoritative records are written; a rollback whose delete fails keeps it, so the staging sweep deletes the torrent.
 An acquire cut off mid-add therefore leaves nothing for the mirror to adopt.
 That path, from the claim to the `Pending` record and the best-effort selection, is `add_release`, which `acquire` takes for its candidate and `account_move::run_once` for a release it asks a new account for (`account_move.md`); its caller reads a provider listing first, and `add_release` answers how it ended (`Added`).
+A failed add (`Added::Failed`) says whether the provider was busy or throttled and carries the status the provider answered, so the move can tell a refusal from a failure that may pass; `acquire` reads only the first, as before.
 `forget_account` drops the stall and lookup-failure timers and the probe back-off and title-check strikes, at a switch to another debrid account (`AppState::account_changed`, `forgetting_the_account_drops_every_timer_and_strike`).
 After adding a new hash, `acquire` drops (`reap_lapsed_superseded`, store-only, with its authoritative id and selection slots, through `Store::forget_owned`) any non-manual owned record of the exact same slot whose torrent has left the listing: a same-tmdb movie, or a singleton of the requested episode.
 Packs, present copies and `Manual` records are kept.
@@ -29,7 +32,8 @@ It skips a candidate owned under another title (warn: possible misidentification
 `fail_and_reacquire` therefore reaps a dead account-mirror show record without re-acquiring, leaving that to `monitor_episodes`.
 A dead multi-episode pack is re-acquired only for the one episode its record names (the episode an acquired pack was added for, a consolidated pack's S{n}E01 sentinel, or the episode a pack-correction replacement inherited from the old pack).
 The rest of the season comes back only through `monitor_episodes`, so only while a user's list wants the show.
-Every mirror show record names no episode (`record_mirror_owned` writes `season: None, episode: None`), single-episode torrents included, and `monitor_episodes` runs only for shows a user's list wants.
+A mirror show record names no episode as the mirror writes it (`record_mirror_owned` writes `season: None, episode: None`), single-episode torrents included, and `monitor_episodes` runs only for shows a user's list wants.
+A show record a move to another debrid account brought over names the first episode its copy supplies (`account_move.md`), so a pack brought over that later dies is fetched again for that one episode, as an acquired pack is.
 Otherwise the dead torrent is deleted with no replacement, and its 30-day blacklist entry also stops the mirror from adopting a manual re-add of the same hash until it expires.
 `fail_and_reacquire` also fetches no replacement for a title that is leaving (one with a leaving time, on no list until its removal); the copy it rejects is still deleted, blacklisted and forgotten as before.
 It reads that one title's leaving time by its key (`Store::try_leaving_since`), so a row of another title that cannot be read changes nothing for it.

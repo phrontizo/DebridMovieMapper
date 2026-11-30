@@ -25,8 +25,9 @@ use tracing::{debug, info, warn};
 pub const MOVE_KEY: &str = "account_move";
 
 /// How long a switch to another account waits for the runs in flight to end
-/// ([`RunGate::switch`]).
-pub const SWITCH_BOUND: Duration = Duration::from_secs(60);
+/// ([`RunGate::switch`]). Under the minute a reverse proxy commonly waits for an answer, so the
+/// admin gets the page's busy answer before the proxy's own error.
+pub const SWITCH_BOUND: Duration = Duration::from_secs(45);
 
 /// How many waiting releases one run of [`run_once`] asks the new account for at most. Each costs
 /// one add, one lookup and one selection, and the run lists the account once. With [`RUN_EVERY`] a move
@@ -37,6 +38,10 @@ pub const RELEASES_PER_RUN: usize = 10;
 
 /// How often the scheduler runs [`run_once`]. A switch to another account runs it at once too.
 pub const RUN_EVERY: Duration = Duration::from_secs(15 * 60);
+
+/// How many adds of one release may fail with no refusal from the provider (a 5xx, a 408, no answer
+/// at all) before the release is given up, so a move always ends.
+pub const MAX_FAILED_ADDS: u32 = 3;
 
 /// The run gate: a read-write lock that every run which reads the debrid account and then writes
 /// records or sends deletes holds for reading from its start to its end, and that a switch to
@@ -84,7 +89,9 @@ impl RunGate {
 }
 
 /// A release the move asks the new account for: the copy's release (its hash), the request it was
-/// fetched for, why the library holds it, and the episodes it supplies.
+/// fetched for, why the library holds it, the episodes it supplies and its quality, all as its old
+/// record held them; whether its title was on no list when the move noted it; and how many of its
+/// adds have failed with no refusal from the provider.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct MoveItem {
@@ -92,6 +99,9 @@ pub struct MoveItem {
     pub request: AcquireRequest,
     pub provenance: Provenance,
     pub provides: Vec<(u32, u32)>,
+    pub quality: Option<crate::release::QualitySummary>,
+    pub on_no_list: bool,
+    pub failed_adds: u32,
 }
 
 impl Default for MoveItem {
@@ -117,6 +127,9 @@ impl Default for MoveItem {
             },
             provenance: Provenance { entries: vec![] },
             provides: Vec::new(),
+            quality: None,
+            on_no_list: false,
+            failed_adds: 0,
         }
     }
 }
@@ -159,20 +172,29 @@ pub fn plan(owned: &[(String, OwnedRecord)], leaving: &HashSet<(MediaType, u64)>
                 request,
                 provenance: rec.provenance.clone(),
                 provides: rec.provides.clone(),
+                quality: rec.quality.clone(),
+                ..MoveItem::default()
             }
         })
         .collect()
 }
 
-/// The stored move, or `None` when there is none. A state that cannot be read, or does not decode,
-/// is the error.
+/// The stored move, or `None` when there is none. A row that is read but does not decode counts as
+/// no move, with an error logged that names no value, so it stops neither the watchlist jobs nor the
+/// page; the next move writes over it. A read that fails is the error.
 pub async fn load_state(store: &Store) -> Result<Option<MoveState>, AppError> {
-    let Some(text) = store.try_ui_setting(MOVE_KEY).await? else {
+    let Some(row) = store.try_ui_setting_row(MOVE_KEY).await? else {
         return Ok(None);
     };
-    serde_json::from_str(&text)
-        .map(Some)
-        .map_err(|_| AppError::Task("the stored state of the account move does not decode".into()))
+    let decoded = serde_json::from_slice::<String>(&row)
+        .ok()
+        .and_then(|text| serde_json::from_str::<MoveState>(&text).ok());
+    if decoded.is_none() {
+        tracing::error!(
+            "The stored state of the account move does not decode; it counts as no move"
+        );
+    }
+    Ok(decoded)
 }
 
 /// Store `state` as the move's state.
@@ -199,21 +221,31 @@ fn names_account(record: &Settings, debrid: &DebridSettings, account: &str) -> b
 }
 
 /// What a move starts from (rules 30 and 36): every copy the library holds and every release a move
-/// still running waits for, each once, less those of a leaving title, counted afresh. Before
-/// first-start setup is finished it notes nothing: no list exists yet, and setup's library step
-/// reads the new account. A read that fails is the error.
+/// still running waits for, each once, less those of a leaving title, counted afresh. Each item the
+/// library's copies give records whether its title is on no list now (`MoveItem::on_no_list`); a
+/// release carried over keeps what it recorded when it was first noted. Before first-start setup is
+/// finished it notes nothing: no list exists yet, and setup's library step reads the new account. A
+/// read that fails is the error.
 async fn next_state(store: &Store) -> Result<MoveState, AppError> {
     if store.try_setup_finished_at().await?.is_none() {
         return Ok(MoveState::default());
     }
     let owned = store.try_all_owned().await?;
-    let leaving: HashSet<(MediaType, u64)> = store
-        .try_all_leaving()
-        .await?
+    let lists = store.list_snapshot().await?;
+    let leaving: HashSet<(MediaType, u64)> = lists
+        .leaving
         .into_iter()
         .map(|(media_type, tmdb_id, _)| (media_type, tmdb_id))
         .collect();
+    let listed: HashSet<(MediaType, u64)> = lists
+        .entries
+        .into_iter()
+        .map(|e| (e.media_type, e.tmdb_id))
+        .collect();
     let mut waiting = plan(&owned, &leaving);
+    for item in &mut waiting {
+        item.on_no_list = !listed.contains(&title_of(&item.request));
+    }
     if let Some(running) = load_state(store).await? {
         let mut noted: HashSet<String> = waiting.iter().map(|i| i.hash.clone()).collect();
         waiting.extend(running.waiting.into_iter().filter(|item| {
@@ -263,12 +295,48 @@ async fn switch(
 /// saved as `AppState::change_settings` saves it. Otherwise the switch is made ([`switch`]), which
 /// makes the move's state ([`next_state`]). From then on the old account's client gets no call, and
 /// nothing in that account is deleted. The token was tested when the form was sent, so no request
-/// is made here.
+/// is made here. It all runs in a task of its own ([`in_own_task`]), so a caller that goes away
+/// leaves the switch either not made or made in whole.
 pub async fn start(
     app: &AppState,
     debrid: DebridSettings,
     account: String,
 ) -> Result<(), AppError> {
+    let app = app.clone();
+    in_own_task(async move { start_in(&app, debrid, account).await })
+        .await
+        .unwrap_or_else(|| Err(AppError::Task(SWITCH_STOPPED.to_string())))
+}
+
+/// What a switch whose task panicked answers, as a save that failed.
+const SWITCH_STOPPED: &str = "the switch to another debrid account stopped part-way";
+
+/// Run `work` in a task of its own and wait for its answer. The task goes on to its end when its
+/// caller is dropped, so a switch is not cut short by the request that asked for it: a switch still
+/// waiting for the gate goes on, since the admin asked for it, and is made or given up within
+/// [`SWITCH_BOUND`]; one already writing finishes the swap and the rest. `None` when the task
+/// panicked, which is logged at error.
+async fn in_own_task<T: Send + 'static>(
+    work: impl std::future::Future<Output = T> + Send + 'static,
+) -> Option<T> {
+    match tokio::spawn(work).await {
+        Ok(answer) => Some(answer),
+        Err(e) => {
+            tracing::error!(
+                "The switch to another debrid account stopped part-way ({})",
+                if e.is_panic() {
+                    "it panicked"
+                } else {
+                    "it was cancelled"
+                }
+            );
+            None
+        }
+    }
+}
+
+/// [`start`]'s work, in its own task.
+async fn start_in(app: &AppState, debrid: DebridSettings, account: String) -> Result<(), AppError> {
     let Some(_switch) = app.run_gate.switch(SWITCH_BOUND).await else {
         info!(
             "The library stayed busy for {}s, so it was not moved to another debrid account",
@@ -307,8 +375,24 @@ pub enum EmptyLibrarySave<R> {
 /// `change` to the record as stored now. When the record then names another provider or account
 /// than it did, the save is a switch ([`switch`]) with the move's state made as [`start`] makes it,
 /// so the old account's records are forgotten in the same transaction and the releases a move still
-/// running waits for are carried over; otherwise it is saved as any other value.
-pub async fn save_over_empty_library<R>(
+/// running waits for are carried over; otherwise it is saved as any other value. It runs in a task
+/// of its own, as [`start`] does.
+pub async fn save_over_empty_library<R: Send + 'static>(
+    app: &AppState,
+    change: impl FnOnce(&mut Settings) -> Result<(), R> + Send + 'static,
+) -> EmptyLibrarySave<R> {
+    let app = app.clone();
+    in_own_task(async move { save_in(&app, change).await })
+        .await
+        .unwrap_or_else(|| {
+            EmptyLibrarySave::NotSaved(crate::app_state::SettingsNotChanged::Failed(
+                AppError::Task(SWITCH_STOPPED.to_string()),
+            ))
+        })
+}
+
+/// [`save_over_empty_library`]'s work, in its own task.
+async fn save_in<R>(
     app: &AppState,
     change: impl FnOnce(&mut Settings) -> Result<(), R>,
 ) -> EmptyLibrarySave<R> {
@@ -372,50 +456,46 @@ enum Handled {
     Asked,
     /// The new account was asked for it and refused it: given up, for good.
     Refused,
+    /// The new account was asked for it and the add failed with no refusal (a 5xx, a 408, no
+    /// answer): it waits, unless that has happened [`MAX_FAILED_ADDS`] times.
+    AddFailed,
     /// Nothing this run: its copy waits for its check, or the add could not start.
     NotYet,
     /// The provider is busy: nothing more is asked for this run.
     Busy,
 }
 
-/// Rules 32 to 34 for one waiting `item`, against what the library holds (`owned`, by lowercased
-/// hash), the titles on a list (`listed`) and the new account's listing (`present`). A release
-/// whose copy is `Verified` is brought over, and one still `Pending` waits for its check. With no
-/// copy: a release that names nothing, or a show request naming no episode, cannot be checked and
-/// is given up; so is one whose title is on no list now, and one on its title's blacklist (its
-/// check rejected it, and `observe` deleted it). One the new account already holds is brought
-/// over with no add, for the account mirror to adopt (rule 34). Any other is added through the path
-/// a fetched copy takes (`AcquisitionEngine::add_release`) and recorded `Pending`, with its request,
-/// provenance and episodes; one the account refuses is given up. With `may_ask` false, one that
-/// would be asked for waits for the next run.
-async fn handle(
-    app: &AppState,
-    item: &MoveItem,
-    owned: &HashMap<String, OwnedRecord>,
-    listed: &HashSet<(MediaType, u64)>,
-    present: &HashSet<String>,
-    may_ask: bool,
-) -> Handled {
+/// What a run reads before it handles a release: what the library holds, by lowercased hash; the
+/// titles on a list and those leaving; and the new account's listing, as lowercased hashes.
+struct RunReads {
+    owned: HashMap<String, OwnedRecord>,
+    listed: HashSet<(MediaType, u64)>,
+    leaving: HashSet<(MediaType, u64)>,
+    present: HashSet<String>,
+}
+
+/// Rules 32 to 34 for one waiting `item`, against what the run read (`reads`). A release whose copy
+/// is `Verified` is brought over, and one still `Pending` waits for its check. With no copy: a
+/// release that names nothing is given up, and so is one on its title's blacklist (a check rejected
+/// it, before the move or as `observe` checked it in the new account). One the new account already
+/// holds is brought over with no add, for the account mirror to adopt (rule 34). A show request
+/// naming no episode cannot be checked and is given up. A release whose title is on no list now is
+/// given up when its title was listed when the move noted it, or has a leaving time now (rule 30 at
+/// the time of the run); one whose title was on no list then and has no leaving time is asked for.
+/// Any other is added through the path a fetched copy takes (`AcquisitionEngine::add_release`) and
+/// recorded `Pending`, with its request, provenance, episodes and quality. An add the provider
+/// refuses (a 4xx other than 408 and 429) gives the release up; one that fails otherwise is
+/// [`Handled::AddFailed`]. With `may_ask` false, one that would be asked for waits for the next run.
+async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool) -> Handled {
     let hash = item.hash.to_ascii_lowercase();
-    if let Some(rec) = owned.get(&hash) {
+    if let Some(rec) = reads.owned.get(&hash) {
         return match rec.status {
             OwnedStatus::Verified => Handled::BroughtOver,
             OwnedStatus::Pending => Handled::NotYet,
         };
     }
     let title = title_of(&item.request);
-    if hash.is_empty() || crate::acquire::requests_no_episode(&item.request) {
-        debug!(
-            "move: a release of tmdb {} cannot be checked; given up",
-            title.1
-        );
-        return Handled::GivenUp;
-    }
-    if !listed.contains(&title) {
-        debug!(
-            "move: tmdb {} is on no list now; {hash} is given up",
-            title.1
-        );
+    if hash.is_empty() {
         return Handled::GivenUp;
     }
     let rejected = app
@@ -423,15 +503,29 @@ async fn handle(
         .blacklisted_hashes_for(item.request.kind, item.request.tmdb_id)
         .await;
     if rejected.contains(&hash) {
-        debug!("move: tmdb {} — {hash} failed its check; given up", title.1);
+        debug!("move: tmdb {}: {hash} failed a check; given up", title.1);
         return Handled::GivenUp;
     }
-    if present.contains(&hash) {
+    if reads.present.contains(&hash) {
         debug!(
-            "move: tmdb {} — {hash} is in the new account already",
+            "move: tmdb {}: {hash} is in the new account already",
             title.1
         );
         return Handled::BroughtOver;
+    }
+    if crate::acquire::requests_no_episode(&item.request) {
+        debug!(
+            "move: a release of tmdb {} cannot be checked; given up",
+            title.1
+        );
+        return Handled::GivenUp;
+    }
+    if !reads.listed.contains(&title) && (!item.on_no_list || reads.leaving.contains(&title)) {
+        debug!(
+            "move: tmdb {} has left every list; {hash} is given up",
+            title.1
+        );
+        return Handled::GivenUp;
     }
     if !may_ask {
         return Handled::NotYet;
@@ -443,33 +537,41 @@ async fn handle(
             &item.provenance,
             &hash,
             item.provides.clone(),
-            None,
+            item.quality.clone(),
             true,
         )
         .await;
     match added {
         Added::Pending => {
-            // As after any fetch: a title whose last entry left while the add ran starts leaving.
-            if let Err(e) = app
-                .store
-                .set_leaving_if_unlisted(vec![title.clone()], crate::now_unix_secs())
-                .await
-            {
-                warn!(
-                    "move: starting the leaving time of tmdb {} failed: {e}",
-                    title.1
-                );
+            // As after any fetch, a title whose last entry left while the add ran starts leaving.
+            // A title that was on no list when the move noted it starts none, so the list
+            // maintenance gives it to the designated user.
+            if !item.on_no_list {
+                if let Err(e) = app
+                    .store
+                    .set_leaving_if_unlisted(vec![title.clone()], crate::now_unix_secs())
+                    .await
+                {
+                    warn!(
+                        "move: starting the leaving time of tmdb {} failed: {e}",
+                        title.1
+                    );
+                }
             }
             Handled::Asked
         }
-        Added::Refused { busy: true } => Handled::Busy,
-        Added::Refused { busy: false } => {
+        Added::Failed { busy: true, .. } => Handled::Busy,
+        Added::Failed { status, .. }
+            if crate::error::ConnectionFailure::of_status(status)
+                == crate::error::ConnectionFailure::Refused =>
+        {
             info!(
                 "move: the new account refused {hash} (tmdb {}); given up",
                 title.1
             );
             Handled::Refused
         }
+        Added::Failed { .. } => Handled::AddFailed,
         Added::NotClaimed | Added::OwnedMeanwhile(_) | Added::NotRecorded => Handled::NotYet,
     }
 }
@@ -494,6 +596,10 @@ pub async fn run_once(app: &AppState) -> usize {
             return 0;
         }
     };
+    // As every job that needs the provider: nothing while no provider or no TMDB key is set.
+    if !app.connections.ready_to_run() {
+        return 0;
+    }
     let owned: HashMap<String, OwnedRecord> = match app.store.try_all_owned().await {
         Ok(owned) => owned
             .into_iter()
@@ -504,12 +610,19 @@ pub async fn run_once(app: &AppState) -> usize {
             return 0;
         }
     };
-    let listed: HashSet<(MediaType, u64)> = match app.store.list_snapshot().await {
-        Ok(lists) => lists
-            .entries
-            .into_iter()
-            .map(|e| (e.media_type, e.tmdb_id))
-            .collect(),
+    let (listed, leaving) = match app.store.list_snapshot().await {
+        Ok(lists) => (
+            lists
+                .entries
+                .into_iter()
+                .map(|e| (e.media_type, e.tmdb_id))
+                .collect::<HashSet<_>>(),
+            lists
+                .leaving
+                .into_iter()
+                .map(|(media_type, tmdb_id, _)| (media_type, tmdb_id))
+                .collect::<HashSet<_>>(),
+        ),
         Err(e) => {
             warn!("move: the lists could not be read ({e}); trying again at the next run");
             return 0;
@@ -526,20 +639,25 @@ pub async fn run_once(app: &AppState) -> usize {
         warn!("move: the new account's listing is empty while the library is not; trying again at the next run");
         return 0;
     }
-    let present: HashSet<String> = torrents
-        .iter()
-        .map(|t| t.hash.to_ascii_lowercase())
-        .collect();
+    let reads = RunReads {
+        owned,
+        listed,
+        leaving,
+        present: torrents
+            .iter()
+            .map(|t| t.hash.to_ascii_lowercase())
+            .collect(),
+    };
     let (mut handled, mut asked) = (0, 0);
     let mut kept = Vec::with_capacity(state.waiting.len());
     let mut items = std::mem::take(&mut state.waiting).into_iter();
-    for item in items.by_ref() {
+    for mut item in items.by_ref() {
         if app.run_gate.switch_waiting() {
             kept.push(item);
             break;
         }
         let may_ask = asked < RELEASES_PER_RUN;
-        match handle(app, &item, &owned, &listed, &present, may_ask).await {
+        match handle(app, &item, &reads, may_ask).await {
             Handled::BroughtOver => {
                 state.brought_over += 1;
                 handled += 1;
@@ -557,6 +675,20 @@ pub async fn run_once(app: &AppState) -> usize {
                 handled += 1;
                 asked += 1;
                 kept.push(item);
+            }
+            Handled::AddFailed => {
+                handled += 1;
+                asked += 1;
+                item.failed_adds += 1;
+                if item.failed_adds >= MAX_FAILED_ADDS {
+                    info!(
+                        "move: the add of {} failed {MAX_FAILED_ADDS} times; given up",
+                        item.hash
+                    );
+                    state.given_up += 1;
+                } else {
+                    kept.push(item);
+                }
             }
             Handled::NotYet => kept.push(item),
             Handled::Busy => {
@@ -630,8 +762,17 @@ mod tests {
     fn every_copy_becomes_an_item_except_those_of_a_leaving_title() {
         let mut mirror_pack = owned(MediaKind::Series, 7, None, &[(2, 1), (1, 2), (1, 1)]);
         mirror_pack.provenance = Provenance { entries: vec![] };
+        let quality = crate::release::QualitySummary {
+            resolution: 2160,
+            unverified: true,
+            ..Default::default()
+        };
+        let first = OwnedRecord {
+            quality: Some(quality.clone()),
+            ..owned(MediaKind::Movie, 1, None, &[])
+        };
         let owned_records = vec![
-            ("AAAA".to_string(), owned(MediaKind::Movie, 1, None, &[])),
+            ("AAAA".to_string(), first),
             ("bbbb".to_string(), owned(MediaKind::Movie, 1, None, &[])),
             ("cccc".to_string(), owned(MediaKind::Movie, 2, None, &[])),
             (
@@ -655,6 +796,8 @@ mod tests {
             }]
         );
         assert!(items[0].provides.is_empty());
+        assert_eq!(items[0].quality, Some(quality), "the old record's quality");
+        assert_eq!(items[1].quality, None);
         let episode = &items[2];
         assert_eq!(episode.request.kind, MediaKind::Series);
         assert_eq!(
@@ -1178,6 +1321,83 @@ mod tests {
         drop(run);
     }
 
+    /// Asserts that `app` has made the whole switch to `acct-new`: the record names it, the holder
+    /// holds the new account's client and not `old`, the old copy is forgotten, and the account
+    /// counts as changed once.
+    async fn switched_whole(app: &AppState, store: &Store, old: &Arc<dyn DebridProvider>) {
+        let stored = crate::settings::load(store).await.unwrap().unwrap();
+        assert_eq!(stored.identity.debrid_account.as_deref(), Some("acct-new"));
+        assert_eq!(stored.debrid, new_debrid());
+        let held = app.connections.provider.get().unwrap();
+        assert!(!Arc::ptr_eq(&held, old), "the holder holds the new client");
+        assert_eq!(held.name(), "torbox");
+        assert!(!store.has_owned().await.unwrap());
+        assert_eq!(app.connections.account_changes(), 1);
+    }
+
+    /// Finding 1 of the review: the switch runs in a task of its own, so a caller that goes away
+    /// while it waits for the gate (an admin's request the browser or a proxy dropped) does not cut
+    /// it short. It goes on, and once the runs in flight end it is made in whole: the store and the
+    /// holder's client name the same account.
+    #[tokio::test]
+    async fn a_caller_dropped_while_its_switch_waits_leaves_the_switch_whole() {
+        let store = Store::in_memory();
+        let old: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
+        let app = app_on(store.clone(), old.clone(), None).await;
+        store
+            .put_owned("aaaa".into(), owned(MediaKind::Movie, 1, None, &[]))
+            .await
+            .unwrap();
+        let run = app.run_gate.run().await;
+        let caller = {
+            let app = app.clone();
+            tokio::spawn(async move { start(&app, new_debrid(), "acct-new".into()).await })
+        };
+        until("the switch waits for the gate", || {
+            app.run_gate.switch_waiting()
+        })
+        .await;
+        caller.abort();
+        let _ = caller.await;
+        drop(run);
+        until("the switch is made", || {
+            app.connections.account_changes() == 1
+        })
+        .await;
+        switched_whole(&app, &store, &old).await;
+    }
+
+    /// Finding 1 of the review: a caller dropped while the store commits the switch's transaction
+    /// leaves no half-made switch: the switch goes on in its own task once the commit ends, and
+    /// the store and the holder's client name the same account.
+    #[tokio::test]
+    async fn a_caller_dropped_while_the_transaction_commits_leaves_the_switch_whole() {
+        let (store, switch) = crate::store::fail_writes::fail_after_arm_store();
+        let old: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
+        let app = app_on(store.clone(), old.clone(), None).await;
+        store
+            .put_owned("aaaa".into(), owned(MediaKind::Movie, 1, None, &[]))
+            .await
+            .unwrap();
+        switch.hold_commits();
+        let caller = {
+            let app = app.clone();
+            tokio::spawn(async move { start(&app, new_debrid(), "acct-new".into()).await })
+        };
+        until("the switch's transaction is committing", || {
+            switch.commit_held()
+        })
+        .await;
+        caller.abort();
+        let _ = caller.await;
+        switch.release_commits();
+        until("the switch is made", || {
+            app.connections.account_changes() == 1
+        })
+        .await;
+        switched_whole(&app, &store, &old).await;
+    }
+
     /// Decision 1: a client that cannot be built, or a transaction the store refuses, changes
     /// nothing: the clients, the configuration, the record, the copies and the move's state are as
     /// they were.
@@ -1238,10 +1458,12 @@ mod tests {
             .set_leaving_if_unlisted(vec![(MediaType::Movie, 4)], 5)
             .await
             .unwrap();
-        store
-            .put_owned("aaaa".into(), owned(MediaKind::Movie, 1, None, &[]))
-            .await
-            .unwrap();
+        for (hash, id) in [("aaaa", 1), ("bbbb", 6)] {
+            store
+                .put_owned(hash.into(), owned(MediaKind::Movie, id, None, &[]))
+                .await
+                .unwrap();
+        }
         let item = |hash: &str, id| MoveItem {
             hash: hash.into(),
             request: owned(MediaKind::Movie, id, None, &[]).request,
@@ -1250,7 +1472,14 @@ mod tests {
         save_state(
             &store,
             &MoveState {
-                waiting: vec![item("aaaa", 1), item("cccc", 3), item("dddd", 4)],
+                waiting: vec![
+                    item("aaaa", 1),
+                    MoveItem {
+                        on_no_list: true,
+                        ..item("cccc", 3)
+                    },
+                    item("dddd", 4),
+                ],
                 brought_over: 7,
                 given_up: 2,
             },
@@ -1261,8 +1490,16 @@ mod tests {
         start(&app, new_debrid(), "acct-new".into()).await.unwrap();
 
         let state = load_state(&store).await.unwrap().unwrap();
-        let noted: Vec<&str> = state.waiting.iter().map(|i| i.hash.as_str()).collect();
-        assert_eq!(noted, ["aaaa", "cccc"]);
+        let noted: Vec<(&str, bool)> = state
+            .waiting
+            .iter()
+            .map(|i| (i.hash.as_str(), i.on_no_list))
+            .collect();
+        assert_eq!(
+            noted,
+            [("aaaa", false), ("bbbb", true), ("cccc", true)],
+            "a copy of a title on no list is noted so; a release carried over keeps its mark"
+        );
         assert_eq!((state.brought_over, state.given_up), (0, 0));
     }
 
@@ -1663,6 +1900,7 @@ mod tests {
             request: rec.request,
             provenance: rec.provenance,
             provides: rec.provides,
+            ..MoveItem::default()
         }
     }
 
@@ -1676,6 +1914,34 @@ mod tests {
             .into_iter()
             .map(|i| i.hash)
             .collect()
+    }
+
+    /// Minor M3 of the review: the listing is read before the lists. A release the new account
+    /// already holds counts as brought over though its title is on no list now, since the account
+    /// mirror adopts it; nothing is added.
+    #[tokio::test]
+    async fn a_release_already_in_the_new_account_counts_as_brought_over_off_every_list() {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        let account = supplying(&[], &["held"]);
+        let added = account.added.clone();
+        on_new_account(&mut app, account);
+        save_state(
+            &store,
+            &MoveState {
+                waiting: vec![film_item("held", 3)],
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(run_once(&app).await, 1);
+
+        assert!(added.lock().unwrap().is_empty(), "nothing is added");
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert_eq!((state.brought_over, state.given_up), (1, 0));
+        assert!(state.waiting.is_empty());
     }
 
     /// Rules 32 to 34. A release the new account supplies is added and recorded `Pending`, as a
@@ -1710,7 +1976,7 @@ mod tests {
             },
         ];
         account.torrent_info_by_id.insert("pack".into(), pack);
-        account.fail_add_magnet_hashes.insert("refused".into());
+        account.add_magnet_status.insert("refused".into(), 400);
         let (added, deleted) = (account.added.clone(), account.deleted.clone());
         on_new_account(&mut app, account);
         let pack_record = owned(MediaKind::Series, 5, None, &[(1, 1), (1, 2)]);
@@ -1720,11 +1986,19 @@ mod tests {
         )
         .remove(0);
         pack_item.provenance = Provenance { entries: vec![] };
+        let film_quality = crate::release::QualitySummary {
+            resolution: 1080,
+            source_tier: 3,
+            ..Default::default()
+        };
         save_state(
             &store,
             &MoveState {
                 waiting: vec![
-                    film_item("film", 1),
+                    MoveItem {
+                        quality: Some(film_quality.clone()),
+                        ..film_item("film", 1)
+                    },
                     film_item("refused", 2),
                     film_item("held", 3),
                     film_item("corrupt", 4),
@@ -1751,6 +2025,11 @@ mod tests {
         assert_eq!(film.request.tmdb_id, 1);
         assert_eq!(film.provenance, Provenance::watchlist("alex"));
         assert_eq!(
+            film.quality,
+            Some(film_quality.clone()),
+            "the quality its old record held"
+        );
+        assert_eq!(
             store.authoritative_meta("film".into()).await.unwrap().title,
             "Title 1"
         );
@@ -1768,9 +2047,31 @@ mod tests {
             .map(|h| listing_entry(h))
             .collect();
         app.engine.observe(&listing).await;
-        assert_eq!(
-            store.get_owned("film".into()).await.unwrap().status,
-            crate::store::OwnedStatus::Verified
+        let film = store.get_owned("film".into()).await.unwrap();
+        assert_eq!(film.status, crate::store::OwnedStatus::Verified);
+        let checked = film.quality.expect("the quality is kept");
+        assert_eq!(checked.resolution, film_quality.resolution);
+        assert!(
+            checked.unverified,
+            "the check could read no track, and says so"
+        );
+        // Rule 34: the account mirror adopts the release the new account already held.
+        crate::tasks::record_mirror_owned(
+            &store,
+            &app.tmdb_client,
+            &app.config.get().acquisition.prefs,
+            &[(
+                film_info("held"),
+                owned(MediaKind::Movie, 3, None, &[]).request.metadata,
+            )],
+            crate::now_unix_secs(),
+        )
+        .await;
+        let held = store.get_owned("held".into()).await.expect("adopted");
+        assert_eq!(held.status, crate::store::OwnedStatus::Verified);
+        assert!(
+            held.provenance.entries.is_empty(),
+            "as a copy added directly"
         );
         assert!(store.get_owned("corrupt".into()).await.is_none());
         assert_eq!(*deleted.lock().unwrap(), ["corrupt"]);
@@ -1879,6 +2180,257 @@ mod tests {
         assert!(store.all_staging_intents().await.is_empty());
     }
 
+    /// Only an answer that refuses the release, a 4xx other than 408 and 429, gives it up at once
+    /// (rule 33). An add that fails otherwise (a 5xx, a 408, no answer at all) counts as asked for,
+    /// since it cost a request, and leaves the release waiting; its third such failure gives it up,
+    /// so a move always ends.
+    #[tokio::test]
+    async fn only_a_refusal_gives_a_release_up_at_once_and_three_failed_adds_give_it_up() {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        for id in 1..=4 {
+            listed(&store, MediaKind::Movie, id).await;
+        }
+        let mut account = supplying(&[], &[]);
+        account.add_magnet_status.insert("refused".into(), 404);
+        account.add_magnet_status.insert("down".into(), 503);
+        account.add_magnet_status.insert("slow".into(), 408);
+        account.fail_add_magnet_hashes.insert("lost".into());
+        let added = account.added.clone();
+        on_new_account(&mut app, account);
+        save_state(
+            &store,
+            &MoveState {
+                waiting: vec![
+                    film_item("refused", 1),
+                    film_item("down", 2),
+                    film_item("slow", 3),
+                    film_item("lost", 4),
+                ],
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(run_once(&app).await, 4, "each add cost a request");
+        assert_eq!(waiting(&store).await, ["down", "slow", "lost"]);
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert_eq!(state.given_up, 1, "the refusal");
+        assert!(state.waiting.iter().all(|i| i.failed_adds == 1));
+        for _ in 1..MAX_FAILED_ADDS {
+            assert_eq!(run_once(&app).await, 3);
+        }
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert!(state.waiting.is_empty(), "{:?}", state.waiting);
+        assert_eq!(state.given_up, 4);
+        assert_eq!(
+            added.lock().unwrap().len(),
+            1 + 3 * MAX_FAILED_ADDS as usize
+        );
+        assert!(store.all_staging_intents().await.is_empty());
+    }
+
+    /// A provider that answers as `inner`, and takes the film `tmdb_id` off Alex's list while the
+    /// add of `hash` runs.
+    struct LeavesDuringAdd {
+        inner: MockProvider,
+        store: Store,
+        hash: &'static str,
+        tmdb_id: u64,
+    }
+
+    impl std::fmt::Debug for LeavesDuringAdd {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("LeavesDuringAdd")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DebridProvider for LeavesDuringAdd {
+        fn name(&self) -> &'static str {
+            "new"
+        }
+        async fn get_torrents(&self) -> Result<Vec<Torrent>, reqwest::Error> {
+            self.inner.get_torrents().await
+        }
+        async fn get_torrent_info(&self, id: &str) -> Result<TorrentInfo, reqwest::Error> {
+            self.inner.get_torrent_info(id).await
+        }
+        async fn add_magnet(
+            &self,
+            magnet: &str,
+        ) -> Result<crate::rd_client::AddMagnetResponse, reqwest::Error> {
+            if magnet.ends_with(self.hash) {
+                unlist(&self.store, self.tmdb_id).await;
+            }
+            self.inner.add_magnet(magnet).await
+        }
+        async fn select_files(&self, id: &str, files: &str) -> Result<(), reqwest::Error> {
+            self.inner.select_files(id, files).await
+        }
+        async fn delete_torrent(&self, id: &str) -> Result<(), reqwest::Error> {
+            self.inner.delete_torrent(id).await
+        }
+        async fn resolve_url(
+            &self,
+            loc: &crate::provider::FileLocator,
+        ) -> Result<String, AppError> {
+            self.inner.resolve_url(loc).await
+        }
+        async fn invalidate(&self, loc: &crate::provider::FileLocator) {
+            self.inner.invalidate(loc).await
+        }
+        async fn account_id(&self) -> Result<String, AppError> {
+            self.inner.account_id().await
+        }
+    }
+
+    /// Take the film `tmdb_id` off Alex's list, which starts it leaving.
+    async fn unlist(store: &Store, tmdb_id: u64) {
+        store
+            .apply_list_changes(
+                vec![crate::watchlist::ListChange::Remove {
+                    user_id: "alex".into(),
+                    media_type: MediaType::Movie,
+                    tmdb_id,
+                    reason: crate::watchlist::LeftReason::Removed,
+                }],
+                crate::now_unix_secs(),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Rules 30 and 32 at the time of a run. A title on no list and with no leaving time when the
+    /// move started is asked for, and starts no leaving time once its copy is recorded, so the list
+    /// maintenance gives it to the designated user. A title whose last entry left after the move
+    /// started is given up unasked, unless the new account already holds its release, which the
+    /// mirror adopts. A title whose last entry leaves while its add runs starts leaving, as after
+    /// any fetch.
+    #[tokio::test]
+    async fn a_title_on_no_list_is_asked_for_only_when_it_was_on_none_when_the_move_started() {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        for id in [2, 3, 4] {
+            listed(&store, MediaKind::Movie, id).await;
+        }
+        for (hash, id) in [("unlisted", 1), ("left", 2), ("held", 3), ("leaves", 4)] {
+            store
+                .put_owned(hash.into(), owned(MediaKind::Movie, id, None, &[]))
+                .await
+                .unwrap();
+        }
+        start(&app, new_debrid(), "acct-new".into()).await.unwrap();
+        let state = load_state(&store).await.unwrap().unwrap();
+        let on_no_list: Vec<bool> = state.waiting.iter().map(|i| i.on_no_list).collect();
+        assert_eq!(
+            on_no_list,
+            [false, false, false, true],
+            "held, leaves, left and unlisted, in key order"
+        );
+        unlist(&store, 2).await;
+        unlist(&store, 3).await;
+        let account = supplying(&["unlisted", "left", "leaves"], &["held"]);
+        let added = account.added.clone();
+        app.connections.provider.set(Some(Arc::new(LeavesDuringAdd {
+            inner: account,
+            store: store.clone(),
+            hash: "leaves",
+            tmdb_id: 4,
+        })));
+        app.engine = Arc::new(crate::acquire::AcquisitionEngine::new(
+            app.provider.clone(),
+            app.scraper.clone(),
+            Arc::new(Matches),
+            Arc::new(Probe),
+            store.clone(),
+            app.config.clone(),
+        ));
+
+        assert_eq!(run_once(&app).await, 4);
+
+        let mut asked = added.lock().unwrap().clone();
+        asked.sort();
+        assert_eq!(asked, ["leaves", "unlisted"]);
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert_eq!((state.brought_over, state.given_up), (1, 1));
+        let mut waits: Vec<String> = state.waiting.iter().map(|i| i.hash.clone()).collect();
+        waits.sort();
+        assert_eq!(waits, ["leaves", "unlisted"]);
+        assert_eq!(
+            store.try_leaving_since(MediaType::Movie, 1).await.unwrap(),
+            None,
+            "left for the list maintenance to give to the designated user"
+        );
+        assert!(
+            store
+                .try_leaving_since(MediaType::Movie, 4)
+                .await
+                .unwrap()
+                .is_some(),
+            "its last entry left while the add ran"
+        );
+    }
+
+    /// A stored move that reads but does not decode counts as no move: the watchlist jobs fetch as
+    /// if none ran, nothing is dismissed, and each read logs one error that names no value.
+    #[tokio::test]
+    async fn a_move_state_that_does_not_decode_counts_as_no_move() {
+        for row in [
+            &b"\"{\\\"waiting\\\":\\\"s3cr3t\\\"}\""[..],
+            &b"s3cr3t garbage"[..],
+        ] {
+            let store = Store::in_memory();
+            let app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+            store.put_raw_ui_setting_row(MOVE_KEY, row);
+            let (read, logs) = crate::test_log::capture_async(tracing::Level::TRACE, async {
+                load_state(&store).await
+            })
+            .await;
+            assert!(read.unwrap().is_none());
+            assert_eq!(logs.matches("ERROR").count(), 1, "{logs}");
+            assert!(logs.contains("does not decode"), "{logs}");
+            assert!(!logs.contains("s3cr3t"), "{logs}");
+            assert!(waiting_titles(&store).await.unwrap().is_empty());
+            assert!(!dismiss_finished(&app).await.unwrap());
+        }
+    }
+
+    /// The move's job checks that the service is ready as the other jobs do: with no provider set
+    /// a run asks nothing and warns of nothing of its own, and with no move waiting it does not
+    /// even ask whether the service is ready.
+    #[tokio::test]
+    async fn a_run_asks_nothing_while_the_service_is_not_ready() {
+        let store = Store::in_memory();
+        let app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        app.connections.provider.set(None);
+        let checks = app.connections.ready_checks();
+        let (handled, logs) =
+            crate::test_log::capture_async(tracing::Level::WARN, run_once(&app)).await;
+        assert_eq!(handled, 0);
+        assert_eq!(app.connections.ready_checks(), checks, "no move waits");
+        assert!(logs.is_empty(), "{logs}");
+
+        listed(&store, MediaKind::Movie, 1).await;
+        save_state(
+            &store,
+            &MoveState {
+                waiting: vec![film_item("aaaa", 1)],
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (handled, logs) =
+            crate::test_log::capture_async(tracing::Level::WARN, run_once(&app)).await;
+        assert_eq!(handled, 0);
+        assert_eq!(app.connections.ready_checks(), checks + 1);
+        assert_eq!(app.connections.provider.refused_calls(), 0, "nothing asked");
+        assert!(!logs.contains("move:"), "{logs}");
+        assert_eq!(waiting(&store).await, ["aaaa"]);
+    }
+
     /// Decision 7: after a move the reconcile run fetches a listed title whose release was given
     /// up, as any listed title the library lacks (rule 33), and does not fetch one whose release
     /// still waits.
@@ -1946,7 +2498,7 @@ mod tests {
             &store,
             &Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
             Duration::from_secs(60),
-            crate::tasks::ReconcileRun {
+            crate::tasks::WatchlistRun {
                 now: crate::now_unix_secs(),
                 config: &config,
                 gate: &RunGate::default(),

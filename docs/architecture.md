@@ -108,7 +108,7 @@ The jobs:
   Implemented in `upgrade.rs`.
 - **Account move** = `account_move::run_once` (every 15 minutes, or at once on `AppState::scan_nudge`, which a switch to another debrid account sends): while a move waits for releases, it asks the new account for at most ten of them per run and settles those whose check has ended (`docs/modules/account_move.md`).
 
-The scan tick, the reconcile run, the episode monitor's run, the upgrade pass, the account move's run and an instant repair a WebDAV read starts each hold `AppState::run_gate` for reading from start to end, and a switch to another debrid account takes it for writing, so no run lists one account and acts after the switch to another; while a switch waits, the runs stop at their next title or stage.
+The scan tick, the reconcile run, the episode monitor's run, the upgrade pass, the account move's run and an instant repair a WebDAV read starts each hold `AppState::run_gate` for reading from start to end, and a switch to another debrid account takes it for writing, so no run lists one account and acts after the switch to another; while a switch waits, the runs stop at their next title, episode, candidate, copy or stage, and an instant repair waits for the gate within its own 30 s bound.
 
 Every job always runs: the upgrade job passes only while `UPGRADE_INTERVAL_SECS` is not 0, and the Jellyfin watch sync reads only while a Jellyfin client is set.
 The scan tick, the reconcile run, the episode monitor's run and the upgrade pass each ask `Connections::ready_to_run` first, and do nothing while no provider or no TMDB key is set.

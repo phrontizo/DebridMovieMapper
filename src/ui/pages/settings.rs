@@ -1417,7 +1417,15 @@ mod tests {
         let f = fixture().await;
         let jo = person(&f.store, "Jo", Role::User).await;
         let jo_token = session(&f.store, &jo).await;
+        // A finished move nobody has dismissed: only an admin may dismiss it.
+        use crate::account_move::{save_state, MOVE_KEY};
+        let finished = MoveState {
+            brought_over: 4,
+            ..MoveState::default()
+        };
+        save_state(&f.store, &finished).await.unwrap();
         let before = f.store.raw_ui_setting_row(SETTINGS_KEY);
+        let move_before = f.store.raw_ui_setting_row(MOVE_KEY);
         let config = f.app.config.get();
         let posts = [
             ("/ui/settings/quality", "max_resolution=720p"),
@@ -1428,6 +1436,7 @@ mod tests {
             ("/ui/settings/tmdb", "tmdb_api_key=key-jo"),
             ("/ui/settings/jellyfin", "jellyfin_clear=on"),
             ("/ui/settings/confirm", "move=0123"),
+            (MOVE_SEEN, ""),
         ];
         let resp = f.ui.handle(signed(get("/ui/settings"), &jo_token)).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -1444,6 +1453,11 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path}");
         }
         assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
+        assert_eq!(
+            f.store.raw_ui_setting_row(MOVE_KEY),
+            move_before,
+            "the finished move is not dismissed"
+        );
         assert!(Arc::ptr_eq(&f.app.config.get(), &config));
         // The role is read from the user record for each request, so an admin who is demoted
         // loses the page at once.

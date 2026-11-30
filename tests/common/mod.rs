@@ -584,6 +584,53 @@ pub async fn delete_ids_then_sweep(
     }
 }
 
+/// [`delete_ids_then_sweep`] for `ids` this run is known to have added (an
+/// [`OwnAddsOnlyProvider`]'s [`added`](OwnAddsOnlyProvider::added)), which are deleted by id
+/// whatever a listing shows. An id none of whose deletes succeeded is not confirmed gone, though a
+/// listing that lags the add leaves it out, so the usual warning names it too.
+pub async fn delete_added_then_sweep(
+    provider: &Arc<dyn DebridProvider>,
+    ids: &[String],
+    hashes: &[String],
+) {
+    let gone = std::sync::Mutex::new(Vec::<String>::new());
+    let outcome = delete_ids_then_sweep_with(
+        || async {
+            provider.get_torrents().await.map(|torrents| {
+                torrents
+                    .into_iter()
+                    .map(|t| (t.id, t.hash))
+                    .collect::<Vec<_>>()
+            })
+        },
+        |id: String| {
+            let gone = &gone;
+            async move {
+                let ok = provider.delete_torrent(&id).await.is_ok();
+                if ok {
+                    gone.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+                }
+                ok
+            }
+        },
+        ids,
+        hashes,
+        SWEEP_LISTINGS,
+        SWEEP_EVERY,
+    )
+    .await;
+    let gone = gone.into_inner().unwrap_or_else(|e| e.into_inner());
+    let unconfirmed: Vec<&String> = ids.iter().filter(|id| !gone.contains(id)).collect();
+    if let Err(why) = outcome {
+        eprintln!("WARNING: live-test cleanup may have left a torrent behind: {why}");
+    } else if !unconfirmed.is_empty() {
+        eprintln!(
+            "WARNING: live-test cleanup may have left a torrent behind: no delete of the added \
+             id(s) {unconfirmed:?} succeeded"
+        );
+    }
+}
+
 /// Best effort: delete every torrent whose hash is one of `hashes` (see [`delete_ids_then_sweep`]).
 pub async fn delete_by_hashes(provider: &Arc<dyn DebridProvider>, hashes: &[String]) {
     delete_ids_then_sweep(provider, &[], hashes).await;

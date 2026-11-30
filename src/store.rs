@@ -3635,6 +3635,24 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
+    /// The `ui_settings` row of `key` as it is stored, undecoded, or `None` when there is none, for a
+    /// caller that tells a row that does not decode from one that cannot be read
+    /// (`account_move::load_state`). A read that fails is the error.
+    pub(crate) async fn try_ui_setting_row(
+        &self,
+        key: &'static str,
+    ) -> Result<Option<Vec<u8>>, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+            let txn = db.begin_read().map_err(db_err)?;
+            let table = txn.open_table(UI_SETTINGS_TABLE).map_err(db_err)?;
+            let row = table.get(key).map_err(db_err)?;
+            Ok(row.map(|raw| raw.value().to_vec()))
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
     /// Test helper: write `bytes` as the `owned_hashes` row of `key`, as they are.
     #[cfg(test)]
     pub(crate) fn put_raw_owned_row(&self, key: &str, bytes: &[u8]) {
@@ -4644,6 +4662,7 @@ pub(crate) mod fail_writes {
             self.inner.set_len(len)
         }
         fn sync_data(&self) -> Result<(), std::io::Error> {
+            self.switch.wait_while_held();
             self.switch.syncs.fetch_add(1, Ordering::SeqCst);
             self.inner.sync_data()
         }
@@ -4655,14 +4674,43 @@ pub(crate) mod fail_writes {
         }
     }
 
-    /// Arms an [`ArmableFailBackend`]: writes fail once `syncs` reaches `fail_from`.
+    /// Arms an [`ArmableFailBackend`]: writes fail once `syncs` reaches `fail_from`. While commits
+    /// are held ([`Self::hold_commits`]), a commit stops at its first sync until they are released.
     #[derive(Debug, Clone)]
     pub(crate) struct WriteFailSwitch {
         syncs: Arc<AtomicUsize>,
         fail_from: Arc<AtomicUsize>,
         memory: SharedMemory,
+        /// Whether commits are held, and how many are stopped at a sync now.
+        held: Arc<(std::sync::Mutex<(bool, usize)>, std::sync::Condvar)>,
     }
     impl WriteFailSwitch {
+        /// From now on, stop every commit at its first sync until [`Self::release_commits`].
+        pub(crate) fn hold_commits(&self) {
+            self.held.0.lock().unwrap().0 = true;
+        }
+        /// Let the held commits and every later one go on.
+        pub(crate) fn release_commits(&self) {
+            self.held.0.lock().unwrap().0 = false;
+            self.held.1.notify_all();
+        }
+        /// Whether a commit is stopped at a sync now.
+        pub(crate) fn commit_held(&self) -> bool {
+            self.held.0.lock().unwrap().1 > 0
+        }
+        /// A sync's wait while commits are held (on the blocking thread the commit runs on).
+        fn wait_while_held(&self) {
+            let (lock, released) = &*self.held;
+            let mut held = lock.lock().unwrap();
+            if !held.0 {
+                return;
+            }
+            held.1 += 1;
+            while held.0 {
+                held = released.wait(held).unwrap();
+            }
+            held.1 -= 1;
+        }
         /// A store on a fresh database over the bytes committed so far (the armed one may refuse
         /// reads after its failed write). Disarm first.
         pub(crate) fn reopen(&self) -> Store {
@@ -4693,6 +4741,7 @@ pub(crate) mod fail_writes {
             syncs: Arc::new(AtomicUsize::new(0)),
             fail_from: Arc::new(AtomicUsize::new(usize::MAX)),
             memory: SharedMemory::default(),
+            held: Arc::default(),
         };
         let backend = ArmableFailBackend {
             inner: switch.memory.clone(),

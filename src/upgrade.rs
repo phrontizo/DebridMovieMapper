@@ -24,7 +24,8 @@ use tracing::{debug, info, warn};
 /// the budget rotates onward. A `Busy` provider (TorBox queued a staging add at the account's
 /// active-download limit, its client deleted the queued entry, or a 429 outlasted the client's
 /// retries) is a deferral that ends the whole pass: any other candidate's add, of this title or
-/// another, would fare no better.
+/// another, would fare no better. A switch to another debrid account waiting for the run gate ends
+/// the pass the same way ([`move_waits`]).
 #[derive(Debug)]
 enum UpgradeSkip {
     Deferred(String),
@@ -422,6 +423,13 @@ where
             }
             // The provider queued (and the client deleted) a staging add: every later title's add
             // would be queued too, so end the pass, this title's cursor unstamped like a deferral.
+            // A waiting switch stops the pass the same way, at the site that saw it.
+            Err(UpgradeSkip::Busy(_)) if move_waits(app) => {
+                info!(
+                    "upgrade: {MOVE_WAITS}; ending the pass at tmdb {tmdb_id} (cursor unchanged)"
+                );
+                break;
+            }
             Err(UpgradeSkip::Busy(reason)) => {
                 warn!(
                     "upgrade: the provider is busy ({}); ending the pass at tmdb {} (cursor unchanged)",
@@ -2434,6 +2442,17 @@ struct StagedTorrent {
     largest_video: Option<String>,
 }
 
+/// Why a site of the pass stops once a switch to another debrid account waits for the run gate.
+const MOVE_WAITS: &str = "a move to another debrid account is waiting";
+
+/// Whether a switch to another debrid account waits for the run gate (decision 2 of the account
+/// move). Each site that loops over candidates, episodes, packs or seasons asks before its next one,
+/// and then stops the pass as a busy provider does ([`UpgradeSkip::Busy`]), the title's cursor
+/// unstamped: what it had in hand is settled and recorded, and the rest waits for the next pass.
+fn move_waits(app: &AppState) -> bool {
+    app.run_gate.switch_waiting()
+}
+
 /// Add `hash`, select its video files (`selection`), and poll for the cached verdict. The staging
 /// head every upgrade staging site shares: the movie's [`stage_and_verify`],
 /// [`stage_episode_candidate`], [`correct_over_ceiling_packs`] and consolidation, which differ only
@@ -2442,7 +2461,8 @@ struct StagedTorrent {
 /// selection, so gating on it before selecting would reject every candidate on RD (the `observe`
 /// ordering; the file list is populated before the selection). Only a `downloaded` torrent is
 /// staged: an upgrade is never downloaded speculatively. A failed add or lookup is `Deferred`, a
-/// busy provider `Busy`, and a candidate already in the account ([`add_staging_candidate`]), one
+/// busy provider `Busy` (and so is a waiting switch, [`move_waits`], with nothing added), and a
+/// candidate already in the account ([`add_staging_candidate`]), one
 /// with no video file under `LargestVideo` and one that isn't cached are `NoChange`. On any failure
 /// the staged torrent is deleted so nothing leaks.
 async fn stage_and_await_cached(
@@ -2450,6 +2470,9 @@ async fn stage_and_await_cached(
     hash: &str,
     selection: FileSelection,
 ) -> Result<StagedTorrent, UpgradeSkip> {
+    if move_waits(app) {
+        return Err(UpgradeSkip::Busy(MOVE_WAITS.into()));
+    }
     let added = add_staging_candidate(app, hash).await?;
     let info = match staged_torrent_info(app.provider.as_ref(), &added.id).await {
         Ok(i) => i,
@@ -3031,6 +3054,10 @@ async fn correct_over_ceiling_packs(
         .iter()
         .filter(|(_, r)| r.provides.len() > 1 && r.status == OwnedStatus::Verified)
     {
+        // One search per pack: a waiting switch stops the pass before the next one.
+        if move_waits(app) {
+            return PackCorrection::Busy;
+        }
         let Some(pack_q) = rec.quality.clone() else {
             // No recorded quality (its file name is unknown even after the tick-start backfill) →
             // not known to be over the ceiling: unknown-lowest, handled by phase (a2), not here.
@@ -3294,6 +3321,14 @@ async fn upgrade_show_episodes_and_packs(
         .iter()
         .filter(|(_, r)| r.provides.len() == 1 && r.status == OwnedStatus::Verified)
     {
+        // One search per episode: a waiting switch stops the show work before the next one.
+        if move_waits(app) {
+            return ShowEpisodePass {
+                busy: true,
+                adopted: tick.adopted,
+                ..Default::default()
+            };
+        }
         // No recorded quality → unknown, the lowest: any known cached candidate improves on it.
         let q = rec.quality.clone().unwrap_or_else(QualitySummary::unknown);
         let (season, episode) = rec.provides[0];
@@ -3467,6 +3502,13 @@ async fn upgrade_show_episodes_and_packs(
             .collect();
         served.sort_unstable();
         for (i, &(season, episode)) in served.iter().enumerate() {
+            if move_waits(app) {
+                return ShowEpisodePass {
+                    busy: true,
+                    adopted: tick.adopted,
+                    ..Default::default()
+                };
+            }
             let req = crate::store::AcquireRequest {
                 imdb_id: imdb_id.clone(),
                 season: Some(season),
@@ -3849,6 +3891,11 @@ async fn consolidate_show_seasons(
         .blacklisted_hashes_for(MediaKind::Series, tmdb_id)
         .await;
     for season in seasons {
+        // One search per season: a waiting switch stops the pass before the next one. A season
+        // consolidated already is recorded and stays.
+        if move_waits(app) {
+            return Err(UpgradeSkip::Busy(MOVE_WAITS.into()));
+        }
         let season_aired = crate::tasks::season_aired(aired, season);
         if season_aired.is_empty() {
             continue;
@@ -11914,6 +11961,140 @@ mod tests {
         );
         assert!(h.deleted.lock().unwrap().is_empty());
         assert!(h.app.store.get_owned(h.pack_hash.clone()).await.is_some());
+    }
+
+    /// Make a switch to another debrid account wait for `app`'s run gate, as one does while a run
+    /// holds it. Dropping the guard lets the switch through, and the handle then answers `true`.
+    async fn a_move_waits(
+        app: &AppState,
+    ) -> (
+        tokio::sync::RwLockReadGuard<'_, ()>,
+        tokio::task::JoinHandle<bool>,
+    ) {
+        let run = app.run_gate.run().await;
+        let switching = {
+            let gate = app.run_gate.clone();
+            tokio::spawn(async move { gate.switch(Duration::from_secs(60)).await.is_some() })
+        };
+        while !app.run_gate.switch_waiting() {
+            tokio::task::yield_now().await;
+        }
+        (run, switching)
+    }
+
+    /// Finding 6 of the account move's review: every upgrade staging site adds through
+    /// `stage_and_await_cached`, which adds nothing once a switch waits and answers as a busy
+    /// provider does, so the pass ends with the title's cursor unstamped. The site checks before
+    /// each candidate's add, so the candidate before it has been settled and recorded.
+    #[tokio::test]
+    async fn a_staging_site_adds_nothing_once_a_move_is_waiting() {
+        let h = show_harness_pack_2160_with_1080_candidate().await;
+        let (run, switching) = a_move_waits(&h.app).await;
+        let staged = stage_and_await_cached(&h.app, "hpack1080", FileSelection::AllVideos).await;
+        assert!(
+            matches!(staged, Err(UpgradeSkip::Busy(_))),
+            "{:?}",
+            staged.err()
+        );
+        assert!(h.added.lock().unwrap().is_empty(), "nothing is added");
+        drop(run);
+        assert!(switching.await.unwrap());
+    }
+
+    /// Finding 6 of the account move's review: a show visit searches once per episode it may
+    /// upgrade, so it checks for a waiting switch before each episode's search, and stops the show
+    /// work as a busy provider does.
+    #[tokio::test]
+    async fn a_show_visit_searches_no_further_episode_once_a_move_is_waiting() {
+        let h = show_harness_singleton_720_ep().await;
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![ep_1080_web_candidate()],
+            ..Default::default()
+        });
+        h.app.connections.scraper.set(Some(scraper.clone()));
+        let (run, switching) = a_move_waits(&h.app).await;
+        let pass = upgrade_show_episodes_and_packs(
+            &UpgradePass::new(&h.app),
+            h.tmdb,
+            &h.group_hashes,
+            Duration::from_secs(0),
+        )
+        .await;
+        assert!(pass.busy, "the show work stops as for a busy provider");
+        assert!(scraper.asked().is_empty(), "no episode is searched");
+        assert!(h.added.lock().unwrap().is_empty());
+        drop(run);
+        assert!(switching.await.unwrap());
+    }
+
+    /// Finding 6 of the account move's review: the over-ceiling pack correction searches once per
+    /// pack, so it checks for a waiting switch before each pack's search.
+    #[tokio::test]
+    async fn a_pack_correction_searches_no_further_pack_once_a_move_is_waiting() {
+        let mut h = show_harness_pack_2160_with_1080_candidate().await;
+        h.set_allow_downgrade(true);
+        let scraper = Arc::new(MockScraper::default());
+        h.app.connections.scraper.set(Some(scraper.clone()));
+        let owned = vec![(
+            h.pack_hash.clone(),
+            h.app.store.get_owned(h.pack_hash.clone()).await.unwrap(),
+        )];
+        let (run, switching) = a_move_waits(&h.app).await;
+        let ended = correct_over_ceiling_packs(
+            &UpgradePass::new(&h.app),
+            h.tmdb,
+            &owned,
+            &h.group_hashes,
+            "tt9",
+            Duration::from_secs(0),
+            &mut Vec::new(),
+        )
+        .await;
+        assert_eq!(ended, PackCorrection::Busy);
+        assert!(scraper.asked().is_empty(), "no pack is searched");
+        drop(run);
+        assert!(switching.await.unwrap());
+    }
+
+    /// Finding 6 of the account move's review: consolidation searches once per scattered season,
+    /// so it checks for a waiting switch before each season's search.
+    #[tokio::test]
+    async fn consolidation_searches_no_further_season_once_a_move_is_waiting() {
+        let store = mem_store().await;
+        seed_two_scattered_episodes(&store).await;
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![season_pack_candidate()],
+            ..Default::default()
+        });
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: show_listing(),
+            add_magnet: Some(AddMagnetResponse {
+                id: "tpack".into(),
+                uri: String::new(),
+            }),
+            torrent_info: Some(pack_info()),
+            resolved_url: Some("https://cdn/p1".into()),
+            added: added.clone(),
+            ..Default::default()
+        });
+        let app = app_with(scraper.clone(), provider, store.clone());
+        let (run, switching) = a_move_waits(&app).await;
+        let res = consolidate_show_seasons(
+            &UpgradePass::new(&app),
+            SHOW_TMDB,
+            &group_two(),
+            &owned_two(),
+            &[(1, 1), (1, 2)],
+            &[],
+            Duration::from_secs(300),
+        )
+        .await;
+        assert!(matches!(res, Err(UpgradeSkip::Busy(_))), "{res:?}");
+        assert!(scraper.asked().is_empty(), "no season is searched");
+        assert!(added.lock().unwrap().is_empty());
+        drop(run);
+        assert!(switching.await.unwrap());
     }
 
     #[tokio::test]

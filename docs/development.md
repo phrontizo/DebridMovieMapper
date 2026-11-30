@@ -151,7 +151,7 @@ Do not commit if any test fails.
   Each finishes setup with one admin in a new, empty temporary store, puts Sintel on the admin's list, and runs `tasks::reconcile_wanted`, which adds one Sintel release to the account.
   It drives `observe` until that copy is `Verified` and takes the entry off the list.
   A run with a removal delay of 86,400 s then has to keep the copy: it stays owned and listed, and nothing is deleted.
-  A last run with a removal delay of 0 (`ReconcileRun.removal_delay_secs`) deletes the copy.
+  A last run with a removal delay of 0 (the `REMOVAL_DELAY_SECS` of `WatchlistRun::config`) deletes the copy.
   A removing run deletes every listed torrent of each copy the store owns of a removed title, so the test never mirrors the account into its store and runs no scan tick, account mirror, dedup, upgrade or selection pass.
   Right before the removing run, a guard asserts that the store holds exactly one owned record (Sintel's, with the hash the first run fetched) and that the copy is listed under ids this run's adds returned.
   If the guard fails, the test panics before the removing run, and the cleanup deletes only Sintel's copies.
@@ -164,7 +164,9 @@ Do not commit if any test fails.
   It then waits up to 30 s for the listing to drop the copy (`common::poll_until_gone`), checks that the store no longer owns it, and asserts that the wrapper refused and adopted nothing.
   `lifecycle_move_brings_sintel_over_real_debrid` / `lifecycle_move_brings_sintel_over_torbox` (sharing `run_move`) test one run of a move to another debrid account (`account_move::run_once`) against each live provider, as though the account in `.env` were the move's new one.
   Each builds the service's `AppState` over a new, empty temporary store from a settings record holding the provider's token, which makes the one provider client the test uses, puts Sintel on a list, and stores a move's state with Sintel's release (`SINTEL_HASH`) waiting.
-  After the pre-clean, the run must handle that one release: Sintel is listed in the account and recorded as a copy still being checked (`Pending`), with no staging intent left open and the release still waiting for its check.
+  The holder (`connections.provider`) then holds that client wrapped in `common::OwnAddsOnlyProvider`, still the one client, which records the id of every add the run makes and refuses to delete anything the run did not add; the pre-clean and the cleanup go to the client itself.
+  After the pre-clean, the run must handle that one release: it adds one torrent, Sintel is listed in the account and recorded as a copy still being checked (`Pending`), with no staging intent left open and the release still waiting for its check.
+  The cleanup deletes every id the wrapper recorded, whatever a listing shows, then sweeps by Sintel's hash (`common::delete_added_then_sweep`); when it cannot confirm Sintel gone, including a recorded id none of whose deletes succeeded, it prints the usual `WARNING: live-test cleanup may have left a torrent behind` line.
   The test never starts a move, so it changes no record of the account's other copies, adds nothing but Sintel and deletes nothing but Sintel in its cleanup.
   The reconcile job removes no title while a copy of it in the provider listing has no persisted identification, since that copy might hold several films, and only a scan tick writes one.
   So the test writes, with `Store::put_matches`, the identification a tick would write for its own copy and for no other torrent.

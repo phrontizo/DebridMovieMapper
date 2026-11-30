@@ -143,13 +143,13 @@ pub(crate) const SERVER_MOVE_POINTS: [&str; 6] = [
 
 /// Above the provider's form when a save of another account's token over an empty library found
 /// the library busy for longer than `account_move::SWITCH_BOUND` (decision 8 of the account move).
-pub(crate) const LIBRARY_BUSY: &str = "The library was busy for a minute, so nothing was saved. \
+pub(crate) const LIBRARY_BUSY: &str = "The library was busy for 45 seconds, so nothing was saved. \
      Save once more.";
 /// What confirming a move to another debrid account answers when the library stayed busy for
 /// longer than `account_move::SWITCH_BOUND`. The confirmation is used up, so the admin sends the
 /// form again.
-pub(crate) const MOVE_BUSY: &str = "The library was busy for a minute, so it was not moved and \
-     nothing was saved. Save the provider form again to be asked once more.";
+pub(crate) const MOVE_BUSY: &str = "The library was busy for 45 seconds, so it was not moved \
+     and nothing was saved. Save the provider form again to be asked once more.";
 /// What confirming a move to another Jellyfin server answers while that move is not built.
 pub(crate) const SERVER_MOVE_UNAVAILABLE: &str = "Moving to another Jellyfin server is not \
      available yet, so nothing was saved: the service keeps the Jellyfin connection that is set.";
@@ -535,8 +535,10 @@ async fn debrid_save(ctx: &Ctx, form: &Form, stored: &Settings) -> Outcome {
         .filter(|t| t.library == LibraryIn::Empty && changes_account(stored, t))
     {
         use crate::account_move::{save_over_empty_library, EmptyLibrarySave};
-        return match save_over_empty_library(&ctx.app, |s| decide_debrid(s, &parsed, Some(t))).await
-        {
+        // The save runs in a task of its own, so its change owns what it reads.
+        let (form, tested) = (parsed.clone(), t.clone());
+        let change = move |s: &mut Settings| decide_debrid(s, &form, Some(&tested));
+        return match save_over_empty_library(&ctx.app, change).await {
             EmptyLibrarySave::Saved => Outcome::Saved { cleared: false },
             EmptyLibrarySave::Busy => Outcome::busy(),
             EmptyLibrarySave::NotSaved(not) => settled(Err(not), false),
@@ -1746,6 +1748,40 @@ mod tests {
         assert!(f.store.has_owned().await.unwrap());
         let resp = f.post(CONFIRM, &format!("move={id}")).await;
         assert_eq!(location(&resp), "/ui/settings?confirmation=gone");
+    }
+
+    /// Minor M8 of the account move's review: a save of another account's token over an empty
+    /// library that finds the library busy for longer than the bound answers 503 with the busy
+    /// sentence above the provider's form, and saves nothing. The clock is paused once the save
+    /// waits for the gate, after its test of the token.
+    #[tokio::test]
+    async fn a_save_over_an_empty_library_that_finds_it_busy_saves_nothing() {
+        let f = fixture_with(&connected()).await;
+        let _fakes = Fakes::start(&f).await;
+        let before = f.store.raw_ui_setting_row(SETTINGS_KEY);
+        let provider = f.app.connections.provider.get().unwrap();
+
+        let run = f.app.run_gate.run().await;
+        let post = f.post("/ui/settings/debrid", "provider=torbox&token=tok-other");
+        let pause = async {
+            while !f.app.run_gate.switch_waiting() {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::pause();
+        };
+        let (resp, ()) = tokio::join!(post, pause);
+        drop(run);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_text(resp).await;
+        assert!(body.contains(LIBRARY_BUSY), "{body}");
+        assert!(!body.contains("tok-other"), "{body}");
+        assert_page_wording(&body);
+        assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
+        assert_eq!(f.app.connections.account_changes(), 0);
+        assert!(Arc::ptr_eq(
+            &f.app.connections.provider.get().unwrap(),
+            &provider
+        ));
     }
 
     /// Decision 7: a change waiting for its confirmation is held in memory, bound to the admin who

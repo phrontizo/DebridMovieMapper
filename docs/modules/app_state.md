@@ -19,7 +19,8 @@ A record with no provider token or no TMDB key builds as any other (rule 23): th
 A stored connection no client can be built from counts as missing: its holder is left empty with a warning that names it and never its value, and the state builds (`a_stored_token_no_client_can_be_built_from_does_not_stop_the_start`, `a_stored_release_search_that_cannot_be_built_does_not_stop_the_start`).
 `the_service_starts_with_an_empty_record` builds the state from the record an empty environment seeds, runs the scheduler, and checks that the WebDAV root lists empty `Movies/` and `Shows/`, that `/ui` leads to setup, and that the scan loop, the reconcile job and the episode monitor looked and asked neither the provider, TMDB nor the release search anything.
 Only the TMDB or the CDN client failing to build, which no stored value can cause, is an error.
-`dav_handler()` gives the WebDAV handler over the state: a `dav_fs::DebridFileSystem` over the provider holder, the VFS, the repair manager, the CDN client and the read tracker, which reads `CDN_FIRST_READ_MB` from the configuration at each open and holds the run gate while an instant repair runs, with the 2 MB read buffer.
+`dav_handler()` gives the WebDAV handler over the state: a `dav_fs::DebridFileSystem` over the provider holder, the VFS, the repair manager, the CDN client and the read tracker, which reads `CDN_FIRST_READ_MB` from the configuration at each open, with the 2 MB read buffer.
+The repair manager is built with the state's run gate (`RepairManager::with_run_gate`), which an instant repair holds while it runs.
 
 `apply_settings(new)` saves `new` as the settings record and runs on it.
 It builds the new `Config` from `new` and `env`, builds every client whose values changed (`Connections::build`), saves the record (`settings::save`), puts the new clients in place (`Connections::swap`) and sets the configuration, in that order, so a job the change wakes finds the new clients there.

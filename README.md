@@ -368,7 +368,8 @@ The navigation has Library, My watchlist, Search and, for an admin, Users, Finis
 - Settings, for an admin, edits the settings the service keeps in its database, each group with its own Save.
   A token for another debrid account, or for the other provider, moves the library there once you confirm it.
   The service then forgets the copies in the present account and deletes nothing there, and asks the new account for the same releases, about 40 an hour.
-  A release the new account cannot supply is given up, and a title still on a list is searched for again; the page says how many were brought over, how many given up and how many still wait.
+  A release the new account cannot supply (it refuses the add, fails it three times, or the copy fails its check) is given up, and a title still on a list is searched for again; the page says how many were brought over, how many given up and how many still wait.
+  When the library stays busy for 45 seconds, nothing is moved or saved and the page asks you to save again.
 - About, linked from the foot of every page, gives the version and the credits: TMDB's logo and notice, the other services the UI relies on, and where the licences of the built-in libraries are.
 
 A title shows one status: on a list, kept forever, leaving on a date, fetching, not found yet, collection or unmatched.

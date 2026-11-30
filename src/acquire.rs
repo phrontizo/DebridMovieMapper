@@ -56,8 +56,12 @@ pub(crate) enum Added {
     /// The hash was recorded as owned since the caller looked (this record), so nothing was added.
     OwnedMeanwhile(Box<OwnedRecord>),
     /// The add failed, so nothing was added; `busy` when the provider is busy (TorBox queued the
-    /// add at the account's active-download limit, or a 429 outlasted the client's retries).
-    Refused { busy: bool },
+    /// add at the account's active-download limit, or a 429 outlasted the client's retries), and
+    /// `status` the provider's answer when it gave one.
+    Failed {
+        busy: bool,
+        status: Option<reqwest::StatusCode>,
+    },
     /// Added, but its record could not be written: the add was deleted again, or left for the
     /// staging sweep when that delete failed.
     NotRecorded,
@@ -848,8 +852,8 @@ impl AcquisitionEngine {
                     continue;
                 }
                 // The next candidate's add, or another title's, would fare no better: stop.
-                Added::Refused { busy: true } => return AcquireOutcome::ProviderBusy,
-                Added::Refused { busy: false } => {
+                Added::Failed { busy: true, .. } => return AcquireOutcome::ProviderBusy,
+                Added::Failed { busy: false, .. } => {
                     attempts += 1;
                     continue;
                 }
@@ -947,10 +951,16 @@ impl AcquisitionEngine {
                         "acquire: tmdb {} — the provider is busy ({}); not adding more, retrying later",
                         req.tmdb_id, e
                     );
-                    return Added::Refused { busy: true };
+                    return Added::Failed {
+                        busy: true,
+                        status: e.status(),
+                    };
                 }
                 warn!("add_magnet failed for {}: {}", hash, e);
-                return Added::Refused { busy: false };
+                return Added::Failed {
+                    busy: false,
+                    status: e.status(),
+                };
             }
         };
         if let Err(e) = self
@@ -1269,15 +1279,17 @@ impl AcquisitionEngine {
         torrents: &[crate::rd_client::Torrent],
     ) -> std::collections::HashSet<String> {
         let config = self.config.get();
-        self.observe_under(&config, torrents).await
+        self.observe_under(&config, torrents, || false).await
     }
 
     /// [`Self::observe`] under `config`, the configuration of the caller's scan tick, which its
-    /// re-acquires use too.
+    /// re-acquires use too. `stop` is asked before each copy and ends the pass when it holds; the
+    /// copies it did not reach are left as they were.
     pub(crate) async fn observe_under(
         &self,
         config: &crate::config::Config,
         torrents: &[crate::rd_client::Torrent],
+        stop: impl Fn() -> bool,
     ) -> std::collections::HashSet<String> {
         let dead_timeout = dead_timeout(config);
         let stall_timeout = Duration::from_secs(config.acquisition.stall_timeout_secs);
@@ -1327,6 +1339,12 @@ impl AcquisitionEngine {
         // Set once a title check this tick finds TMDB unreachable (see the validation step).
         let mut tmdb_down = false;
         for (hash, rec) in &owned {
+            // Each copy is settled on its own, so the pass can end before any of them: one it does
+            // not reach is left as it was, for the next tick.
+            if stop() {
+                debug!("observe: told to stop; the copies left wait for the next tick");
+                break;
+            }
             let Some(t) = by_hash.get(hash.as_str()).copied() else {
                 // Not in the listing. A Pending torrent that never registered/resolved is dead
                 // once it has been waiting longer than the dead-timeout — but only trust "absent"
@@ -4930,6 +4948,90 @@ mod tests {
         assert_eq!(
             st.get_owned("h1".into()).await.expect("kept").status,
             OwnedStatus::Verified
+        );
+    }
+
+    /// Finding 6 of the account move's review: `observe` asks `stop` before each copy and ends its
+    /// pass when it holds (the scan tick stops it so for a waiting switch to another debrid
+    /// account). A copy it did not reach is left as it was, for the next tick to settle. Here
+    /// `stop` holds from its second asking: of two `Pending` copies, one is checked and recorded
+    /// `Verified`, and the other is not looked up; the next pass settles it.
+    #[tokio::test]
+    async fn observe_stops_before_its_next_copy_when_told_to() {
+        let st = store();
+        for h in ["h1", "h2"] {
+            st.put_owned(
+                h.into(),
+                OwnedRecord {
+                    request: req(),
+                    provenance: Provenance::manual(),
+                    added_at: now_secs(),
+                    status: OwnedStatus::Pending,
+                    provides: vec![],
+                    quality: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let info = |h: &str| TI {
+            id: format!("tid_{h}"),
+            hash: h.into(),
+            status: "downloaded".into(),
+            files: vec![TorrentFile {
+                id: 0,
+                path: "Movie.2023.1080p.x265.mkv".into(),
+                bytes: 10,
+                selected: 1,
+            }],
+            links: vec!["https://cdn/file".into()],
+            ..Default::default()
+        };
+        let provider = Arc::new(MockProvider {
+            torrent_info_by_id: HashMap::from([
+                ("tid_h1".to_string(), info("h1")),
+                ("tid_h2".to_string(), info("h2")),
+            ]),
+            resolved_url: Some("https://cdn/file".into()),
+            ..Default::default()
+        });
+        let eng = engine(
+            provider,
+            Arc::new(MockScraper::default()),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![Track {
+                kind: crate::probe::TrackKind::Audio,
+                language: Some("eng".into()),
+            }]))),
+            st.clone(),
+        );
+        let listing = [
+            torrent("tid_h1", "h1", "downloaded", 100.0),
+            torrent("tid_h2", "h2", "downloaded", 100.0),
+        ];
+        let statuses = || async {
+            let mut statuses = Vec::new();
+            for h in ["h1", "h2"] {
+                statuses.push(st.get_owned(h.into()).await.unwrap().status);
+            }
+            statuses.sort_by_key(|s| *s == OwnedStatus::Pending);
+            statuses
+        };
+
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let stop = || asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1;
+        let config = eng.config.get();
+        eng.observe_under(&config, &listing, stop).await;
+        assert_eq!(
+            statuses().await,
+            [OwnedStatus::Verified, OwnedStatus::Pending],
+            "one copy is settled, the other left as it was"
+        );
+
+        eng.observe(&listing).await;
+        assert_eq!(
+            statuses().await,
+            [OwnedStatus::Verified, OwnedStatus::Verified]
         );
     }
 

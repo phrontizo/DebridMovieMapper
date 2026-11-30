@@ -829,7 +829,9 @@ async fn scan_tick(
     engine.set_fetching_enabled(setup_finished);
     // The hashes whose listed torrents `observe` deleted (a rejected or dead release), dropped from
     // the listing below so this tick never shows, mirrors or dedups them.
-    let observed_deleted = engine.observe_under(&config, &torrents).await;
+    // A waiting switch ends `observe` before its next copy, the rest left for the next tick.
+    let stop = || app.run_gate.switch_waiting();
+    let observed_deleted = engine.observe_under(&config, &torrents, stop).await;
     if switch_waits(&app.run_gate, "scan") {
         repair_manager
             .restore_repair_replacements(repair_replacements)
@@ -1209,9 +1211,31 @@ async fn scan_tick(
         state.maintenance_due = false;
         state.reap_candidates =
             Some(absent_mirror_hashes(store, &present, torrents.is_empty()).await);
+        // The backfill and the refresh ask TMDB once per title, so a waiting switch ends each at
+        // its next title. A maintenance cut short stays due: the next trusted listing runs it
+        // again, rather than the next day.
+        let cut_short = std::sync::atomic::AtomicBool::new(false);
+        let stop = || {
+            let waits = app.run_gate.switch_waiting();
+            if waits {
+                cut_short.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            waits
+        };
+        let still_due = |state: &mut ScanState| {
+            let cut = cut_short.load(std::sync::atomic::Ordering::Relaxed);
+            if cut {
+                info!("scan: a move to another debrid account is waiting; the daily maintenance stops here and runs again at the next tick");
+                state.maintenance_due = true;
+            }
+            cut
+        };
         // A mirror record written while TMDB was failing has an empty IMDB id that
         // nothing else ever fills (the mirror skips a hash it already owns).
-        backfill_missing_imdb_ids(store, tmdb_client, &present).await;
+        backfill_missing_imdb_ids(store, tmdb_client, &present, stop).await;
+        if still_due(state) {
+            return TickEnd::Skipped;
+        }
         // Title details and posters for the UI, for every owned and listed title.
         let mut titles: Vec<(MediaType, u64)> = store
             .all_owned()
@@ -1229,9 +1253,12 @@ async fn scan_tick(
         let mut seen = std::collections::HashSet::new();
         titles.retain(|t| seen.insert(t.clone()));
         let now = crate::now_unix_secs();
-        let refreshed = crate::titles::refresh_titles(store, tmdb_client, &titles, now).await;
+        let refreshed = crate::titles::refresh_titles(store, tmdb_client, &titles, now, stop).await;
         if refreshed > 0 {
             info!("Refreshed {refreshed} title record(s) from TMDB");
+        }
+        if still_due(state) {
+            return TickEnd::Skipped;
         }
         // Searches and title pages store a record for any title asked about; one nothing names
         // any more is dropped, so the table does not only grow.
@@ -1801,13 +1828,15 @@ async fn reap_absent_mirror_owned(
 /// (an id, "no IMDB id", or a 4xx such as an unknown TMDB id) is reused for the title's other records,
 /// and only an id is written ([`Store::set_imdb_id_if_empty`] — atomic, never overwrites). A
 /// TRANSIENT failure (a TMDB outage) ends the pass, so an outage costs one retry budget a day rather
-/// than one per record; everything left is retried on the next daily tick. A `Pending` record is
-/// `observe`'s, and an absent hash has nothing to upgrade or re-acquire from. Returns how many records
-/// were filled.
+/// than one per record; everything left is retried on the next daily tick. `stop` is asked before
+/// each title's lookup and ends the pass when it holds (a switch to another debrid account waits
+/// for the scan tick). A `Pending` record is `observe`'s, and an absent hash has nothing to upgrade
+/// or re-acquire from. Returns how many records were filled.
 pub(crate) async fn backfill_missing_imdb_ids(
     store: &Store,
     tmdb: &TmdbClient,
     present: &std::collections::HashSet<String>,
+    stop: impl Fn() -> bool,
 ) -> usize {
     let candidates: Vec<(String, MediaType, u64)> = store
         .all_owned()
@@ -1827,6 +1856,10 @@ pub(crate) async fn backfill_missing_imdb_ids(
         let imdb = match answers.get(&key) {
             Some(answer) => answer.clone(),
             None => {
+                // Before each title's lookup: what is left waits for the next pass.
+                if stop() {
+                    break;
+                }
                 let answer = match tmdb.external_imdb_id(tmdb_id, media_type).await {
                     Ok(answer) => answer,
                     Err(e) if crate::tmdb_client::error_is_permanent(&e) => {
@@ -3392,7 +3425,7 @@ async fn execute_acquire(
 /// What one run of either watchlist job, `reconcile_wanted` or `monitor_episodes`, is given besides
 /// the shared handles.
 #[derive(Debug, Clone, Copy)]
-pub struct ReconcileRun<'a> {
+pub struct WatchlistRun<'a> {
     /// The time of the run (unix secs).
     pub now: u64,
     /// The configuration the run took when it started, its one source of settings: the removal
@@ -3468,7 +3501,7 @@ pub async fn reconcile_wanted(
     store: &Store,
     read_activity: &Arc<crate::read_activity::ReadActivity>,
     idle_window: Duration,
-    run: ReconcileRun<'_>,
+    run: WatchlistRun<'_>,
 ) {
     if store.setup_finished_at().await.is_none() {
         debug!("reconcile: first-start setup is not finished; nothing is fetched or removed");
@@ -4058,11 +4091,11 @@ pub async fn monitor_episodes(
     tmdb: &TmdbClient,
     store: &Store,
     assumed: &AssumedCoverage,
-    run: ReconcileRun<'_>,
+    run: WatchlistRun<'_>,
 ) {
     use crate::wanted::Action;
     use std::collections::HashSet;
-    let ReconcileRun { now, config, gate } = run;
+    let WatchlistRun { now, config, gate } = run;
 
     if store.setup_finished_at().await.is_none() {
         debug!("monitor_episodes: first-start setup is not finished; nothing is fetched");
@@ -4147,7 +4180,7 @@ pub async fn monitor_episodes(
     let mut busy = BusyProvider::default();
     let mut started = 0usize;
     let mut taken_off = 0usize;
-    for (tmdb_id, _) in shows {
+    'shows: for (tmdb_id, _) in shows {
         if switch_waits(gate, "monitor_episodes") {
             break;
         }
@@ -4217,6 +4250,11 @@ pub async fn monitor_episodes(
             else {
                 continue;
             };
+            // A show can miss many episodes, each a search, a listing and adds: a waiting switch
+            // stops the run before the next one, with the fetches made so far settled.
+            if switch_waits(gate, "monitor_episodes") {
+                break 'shows;
+            }
             if busy.skip() {
                 continue;
             }
@@ -5916,7 +5954,10 @@ mod tests {
                 .map(String::from)
                 .collect();
 
-        assert_eq!(backfill_missing_imdb_ids(&store, &tmdb, &present).await, 2);
+        assert_eq!(
+            backfill_missing_imdb_ids(&store, &tmdb, &present, || false).await,
+            2
+        );
 
         assert_eq!(
             server.hits("/movie/603/external_ids"),
@@ -5981,7 +6022,10 @@ mod tests {
             .map(String::from)
             .collect();
 
-        assert_eq!(backfill_missing_imdb_ids(&store, &tmdb, &present).await, 0);
+        assert_eq!(
+            backfill_missing_imdb_ids(&store, &tmdb, &present, || false).await,
+            0
+        );
         assert_eq!(
             server.hits("/movie/603/external_ids"),
             0,
@@ -5990,6 +6034,56 @@ mod tests {
         assert_eq!(
             store
                 .get_owned("blater".into())
+                .await
+                .unwrap()
+                .request
+                .imdb_id,
+            ""
+        );
+    }
+
+    /// Finding 6 of the account move's review: the backfill checks `stop` before each title's
+    /// lookup, so a waiting switch ends it at its next title. Here `stop` holds once the first
+    /// lookup has been asked: the second title is not looked up and keeps its empty id.
+    #[tokio::test]
+    async fn backfill_missing_imdb_ids_stops_at_its_next_title_when_told_to() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let server = spawn(vec![
+            (
+                "/movie/603/external_ids?api_key=k",
+                Reply::json(r#"{"imdb_id":"tt0133093"}"#),
+            ),
+            (
+                "/movie/604/external_ids?api_key=k",
+                Reply::json(r#"{"imdb_id":"tt0234215"}"#),
+            ),
+        ])
+        .await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let store = mirror_test_store();
+        for (hash, tmdb_id) in [("afirst", 603), ("bsecond", 604)] {
+            store
+                .put_owned(
+                    hash.into(),
+                    imdb_backfill_record(tmdb_id, "", OwnedStatus::Verified),
+                )
+                .await
+                .unwrap();
+        }
+        let present: std::collections::HashSet<String> = ["afirst", "bsecond"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        let stop = || !server.requests().is_empty();
+        assert_eq!(
+            backfill_missing_imdb_ids(&store, &tmdb, &present, &stop).await,
+            1
+        );
+        assert_eq!(server.requests().len(), 1, "one title looked up");
+        assert_eq!(
+            store
+                .get_owned("bsecond".into())
                 .await
                 .unwrap()
                 .request
@@ -9929,7 +10023,7 @@ mod reconcile_wanted_tests {
             &store,
             &idle,
             Duration::from_secs(300),
-            ReconcileRun {
+            WatchlistRun {
                 now: 10_000_000,
                 config: &super::test_support::config_with_delay(0),
                 gate: &crate::account_move::RunGate::default(),
@@ -9987,7 +10081,7 @@ mod reconcile_wanted_tests {
                 &store,
                 &idle,
                 Duration::from_secs(300),
-                ReconcileRun {
+                WatchlistRun {
                     now,
                     config: &config,
                     gate: &gate,
@@ -10104,7 +10198,7 @@ mod reconcile_wanted_tests {
         )
         .await;
         let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
-        let run = ReconcileRun {
+        let run = WatchlistRun {
             now: 1_000 + 604_800,
             config: &super::test_support::default_config(),
             gate: &crate::account_move::RunGate::default(),
@@ -10189,7 +10283,7 @@ mod reconcile_wanted_tests {
             &store,
             &idle,
             Duration::from_secs(300),
-            ReconcileRun {
+            WatchlistRun {
                 now: 1_000 + 604_800,
                 config: &super::test_support::default_config(),
                 gate: &crate::account_move::RunGate::default(),
@@ -10278,7 +10372,7 @@ mod reconcile_wanted_tests {
             &store,
             &idle,
             Duration::from_secs(300),
-            ReconcileRun {
+            WatchlistRun {
                 now: 100,
                 config: &super::test_support::config_with_delay(0),
                 gate: &crate::account_move::RunGate::default(),
@@ -10351,7 +10445,7 @@ mod reconcile_wanted_tests {
                 store,
                 &self.idle,
                 Duration::from_secs(300),
-                ReconcileRun {
+                WatchlistRun {
                     now,
                     config: &super::test_support::config_with_budget(fetch_budget),
                     gate: &crate::account_move::RunGate::default(),
@@ -10622,7 +10716,7 @@ mod reconcile_wanted_tests {
                 &store,
                 &idle,
                 Duration::from_secs(300),
-                ReconcileRun {
+                WatchlistRun {
                     now: 1000,
                     config: &super::test_support::default_config(),
                     gate: &crate::account_move::RunGate::default(),
@@ -10702,7 +10796,7 @@ mod reconcile_wanted_tests {
             &store,
             &idle,
             Duration::from_secs(300),
-            ReconcileRun {
+            WatchlistRun {
                 now: 1000,
                 config: &config,
                 gate: &crate::account_move::RunGate::default(),
@@ -10731,7 +10825,7 @@ mod reconcile_wanted_tests {
         store: &Store,
     ) {
         let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
-        let run = ReconcileRun {
+        let run = WatchlistRun {
             now: 10_000_000,
             config: &super::test_support::default_config(),
             gate: &crate::account_move::RunGate::default(),
@@ -10753,7 +10847,7 @@ mod reconcile_wanted_tests {
             tmdb,
             store,
             &assumed,
-            ReconcileRun {
+            WatchlistRun {
                 now: run.now,
                 config: &super::test_support::default_config(),
                 gate: &crate::account_move::RunGate::default(),
@@ -10892,7 +10986,7 @@ mod reconcile_wanted_tests {
 
         super::test_support::finish_setup(&store).await;
         let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
-        let run = ReconcileRun {
+        let run = WatchlistRun {
             now: 10_000_000,
             config: &super::test_support::default_config(),
             gate: &crate::account_move::RunGate::default(),
@@ -10917,7 +11011,7 @@ mod reconcile_wanted_tests {
             &tmdb,
             &store,
             &assumed,
-            ReconcileRun {
+            WatchlistRun {
                 now: run.now,
                 config: &super::test_support::default_config(),
                 gate: &crate::account_move::RunGate::default(),
@@ -11377,7 +11471,7 @@ mod monitor_episodes_tests {
             &tmdb,
             &store,
             &AssumedCoverage::default(),
-            ReconcileRun {
+            WatchlistRun {
                 now: 100,
                 config: &super::test_support::default_config(),
                 gate: &crate::account_move::RunGate::default(),
@@ -11427,7 +11521,7 @@ mod monitor_episodes_tests {
             &tmdb,
             &store,
             &AssumedCoverage::default(),
-            ReconcileRun {
+            WatchlistRun {
                 now: 100,
                 config: &super::test_support::default_config(),
                 gate: &crate::account_move::RunGate::default(),
@@ -11518,7 +11612,7 @@ mod monitor_episodes_tests {
                 &tmdb,
                 &store,
                 &assumed,
-                ReconcileRun {
+                WatchlistRun {
                     now: 100,
                     config: &config,
                     gate: &gate,
@@ -11612,7 +11706,7 @@ mod monitor_episodes_tests {
             &tmdb,
             &store,
             &AssumedCoverage::default(),
-            ReconcileRun {
+            WatchlistRun {
                 now: 100,
                 config: &super::test_support::default_config(),
                 gate: &crate::account_move::RunGate::default(),
@@ -11623,6 +11717,134 @@ mod monitor_episodes_tests {
             added.lock().unwrap().len(),
             1,
             "one add met the busy provider; no other episode is tried"
+        );
+    }
+
+    /// A scraper that answers as `inner`, its first search signalling `entered` as it starts and
+    /// then waiting for `release`.
+    struct HoldsFirstSearch {
+        inner: crate::scraper::MockScraper,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        searched: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::scraper::Scraper for HoldsFirstSearch {
+        async fn find(
+            &self,
+            imdb_id: &str,
+            kind: MediaKind,
+            season: Option<u32>,
+            episode: Option<u32>,
+        ) -> Result<Vec<crate::release::RawCandidate>, crate::error::AppError> {
+            if !self
+                .searched
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.find(imdb_id, kind, season, episode).await
+        }
+    }
+
+    /// Finding 6 of the account move's review: the episode monitor checks for a waiting switch
+    /// before each episode's fetch, not only at each show. A switch that starts waiting while the
+    /// first of a show's three missing episodes is searched for stops the run there: the other two
+    /// are not searched.
+    #[tokio::test]
+    async fn monitor_episodes_stops_before_its_next_episode_when_a_move_is_waiting() {
+        use crate::provider::MockProvider;
+        use crate::test_loopback::routes::{spawn, Reply};
+        let server = spawn(vec![
+            (
+                "/tv/72?api_key=k",
+                Reply::json(r#"{"name":"Seventy-Two","seasons":[{"season_number":1}]}"#),
+            ),
+            (
+                "/tv/72/season/1?api_key=k",
+                Reply::json(
+                    r#"{"episodes":[{"episode_number":1,"air_date":"2020-01-01"},{"episode_number":2,"air_date":"2020-01-08"},{"episode_number":3,"air_date":"2020-01-15"}]}"#,
+                ),
+            ),
+        ])
+        .await;
+        let tmdb =
+            Arc::new(TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap());
+        let store = Store::in_memory();
+        super::test_support::list(
+            &store,
+            "alice",
+            MediaType::Show,
+            72,
+            crate::watchlist::EntryOrigin::Ui,
+            1,
+        )
+        .await;
+        store
+            .put_title(
+                MediaType::Show,
+                72,
+                super::test_support::title_with_imdb("tt0000072"),
+            )
+            .await
+            .unwrap();
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
+        let (entered, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let scraper = Arc::new(HoldsFirstSearch {
+            inner: crate::scraper::MockScraper::default(),
+            entered: entered.clone(),
+            release: release.clone(),
+            searched: std::sync::atomic::AtomicBool::new(false),
+        });
+        let engine = super::test_support::test_engine(
+            provider.clone(),
+            store.clone(),
+            scraper.clone(),
+            None,
+            tmdb.clone(),
+        )
+        .await;
+        let config = super::test_support::default_config();
+        let gate = Arc::new(crate::account_move::RunGate::default());
+        let assumed = AssumedCoverage::default();
+        let run = gate.run().await;
+        let monitor = monitor_episodes(
+            &engine,
+            &provider,
+            &tmdb,
+            &store,
+            &assumed,
+            WatchlistRun {
+                now: 100,
+                config: &config,
+                gate: &gate,
+            },
+        );
+        let mut waiting = None;
+        let switching = async {
+            entered.notified().await;
+            let switch_gate = gate.clone();
+            waiting = Some(tokio::spawn(async move {
+                switch_gate.switch(Duration::from_secs(60)).await.is_some()
+            }));
+            while !gate.switch_waiting() {
+                tokio::task::yield_now().await;
+            }
+            release.notify_one();
+        };
+        tokio::join!(monitor, switching);
+        drop(run);
+        let waiting = waiting.expect("the switch was started");
+        assert!(waiting.await.unwrap(), "the switch takes the gate");
+        assert_eq!(
+            scraper.inner.asked().len(),
+            1,
+            "only the first episode is searched for"
         );
     }
 
@@ -11689,7 +11911,7 @@ mod monitor_episodes_tests {
                 &self.tmdb,
                 store,
                 &AssumedCoverage::default(),
-                ReconcileRun {
+                WatchlistRun {
                     now,
                     config: &super::test_support::config_with_budget(fetch_budget),
                     gate: &crate::account_move::RunGate::default(),
@@ -11761,7 +11983,7 @@ mod monitor_episodes_tests {
             &tmdb,
             &store,
             &AssumedCoverage::default(),
-            ReconcileRun {
+            WatchlistRun {
                 now: NOW,
                 config: &config,
                 gate: &crate::account_move::RunGate::default(),
@@ -12456,7 +12678,7 @@ mod monitor_episodes_tests {
             &tmdb,
             store,
             &AssumedCoverage::default(),
-            ReconcileRun {
+            WatchlistRun {
                 now,
                 config: &super::test_support::default_config(),
                 gate: &crate::account_move::RunGate::default(),
@@ -13311,6 +13533,132 @@ mod scan_tick_tests {
         assert!(
             store.get_owned("hpend".into()).await.is_none(),
             "the next tick started with 120 s"
+        );
+    }
+
+    /// A TMDB stand-in: `/movie/{id}/external_ids` answers `tt{id}`, holding its first answer until
+    /// `release` (it signals `entered` once it has read that request); any other request gets a
+    /// 404. Each connection is served in a task of its own. Returns its base URL and the request
+    /// targets it read.
+    async fn tmdb_holding_first_imdb_lookup(
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        use crate::test_loopback::{read_request, write_reply, Reply};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let targets = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = targets.clone();
+        let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (log, held) = (log.clone(), held.clone());
+                let (entered, release) = (entered.clone(), release.clone());
+                tokio::spawn(async move {
+                    let req = read_request(&mut sock).await;
+                    let target = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                    log.lock().unwrap().push(target.clone());
+                    let path = target.split('?').next().unwrap_or("");
+                    let id = path
+                        .strip_prefix("/movie/")
+                        .and_then(|rest| rest.strip_suffix("/external_ids"));
+                    let reply = match id {
+                        Some(id) => {
+                            if !held.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                                entered.notify_one();
+                                release.notified().await;
+                            }
+                            Reply::json(200, format!(r#"{{"imdb_id":"tt{id}"}}"#))
+                        }
+                        None => Reply::json(404, "{}"),
+                    };
+                    write_reply(&mut sock, &reply).await;
+                });
+            }
+        });
+        (base, targets)
+    }
+
+    /// Finding 6 of the account move's review: the daily maintenance checks for a waiting switch
+    /// before each title of the IMDB backfill and of the title refresh. A switch that starts waiting
+    /// during the first lookup ends the tick there, and the maintenance a waiting switch cut short
+    /// does not count as that day's run: it runs again at the next trusted listing, not a day later.
+    #[tokio::test]
+    async fn a_maintenance_a_waiting_move_cuts_short_runs_again_at_the_next_tick() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        for (hash, tmdb_id) in [("hfirst", 603), ("hsecond", 604)] {
+            let mut rec = movie_record(tmdb_id, OwnedStatus::Verified, 1080);
+            rec.request.imdb_id = String::new();
+            store.put_owned(hash.into(), rec).await.unwrap();
+        }
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: vec![listed("tfirst", "hfirst"), listed("tsecond", "hsecond")],
+            ..Default::default()
+        });
+        let mut app =
+            super::test_support::test_app(store.clone(), provider.clone(), None, false).await;
+        let (entered, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let (base, targets) =
+            tmdb_holding_first_imdb_lookup(entered.clone(), release.clone()).await;
+        app.tmdb_client = Arc::new(TmdbClient::with_base_url("k".into(), base).unwrap());
+        let mut state = ScanState::new(HashMap::new());
+
+        let run = app.run_gate.run().await;
+        let mut waiting = None;
+        let switching = async {
+            entered.notified().await;
+            let gate = app.run_gate.clone();
+            waiting = Some(tokio::spawn(async move {
+                gate.switch(Duration::from_secs(60)).await.is_some()
+            }));
+            while !app.run_gate.switch_waiting() {
+                tokio::task::yield_now().await;
+            }
+            release.notify_one();
+        };
+        let (end, ()) = tokio::join!(scan_tick(&app, &mut state, &mut shutdown), switching);
+        drop(run);
+        let waiting = waiting.expect("the switch was started");
+        assert!(waiting.await.unwrap(), "the switch takes the gate");
+        assert!(matches!(end, TickEnd::Skipped), "the tick ended at the cut");
+        let lookups = |targets: &Mutex<Vec<String>>| {
+            targets
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|t| t.contains("/external_ids"))
+                .count()
+        };
+        assert_eq!(lookups(&targets), 1, "the second title is not looked up");
+        assert!(
+            !targets
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| t.contains("append_to_response")),
+            "no title is refreshed"
+        );
+        assert!(
+            state.maintenance_due,
+            "the cut-short maintenance is still due"
+        );
+
+        // The next tick runs it again, to its end.
+        scan_tick(&app, &mut state, &mut shutdown).await;
+        assert!(!state.maintenance_due);
+        assert_eq!(lookups(&targets), 2);
+        assert_eq!(
+            store
+                .get_owned("hsecond".into())
+                .await
+                .unwrap()
+                .request
+                .imdb_id,
+            "tt604"
         );
     }
 
@@ -15921,7 +16269,7 @@ mod scan_tick_tests {
         )
         .await;
         let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
-        let run = ReconcileRun {
+        let run = WatchlistRun {
             now: crate::now_unix_secs(),
             config: &super::test_support::default_config(),
             gate: &crate::account_move::RunGate::default(),
