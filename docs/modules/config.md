@@ -26,13 +26,14 @@ An unrecognised non-blank value is `warn!`ed (`Invalid <NAME> value ..., falling
 `AudioReq::parse` / `SubReq::parse` check each value with `parse_lang_code` (`probe::is_known_language_code`; see `AUDIO_LANGUAGE`).
 
 Each limit, and each list of the words a parser takes, is a constant here, which both the parsers and the Settings page's form functions read (`settings.md`), so the page refuses exactly what a parser would clamp or replace.
-The page builds its refusals and the sentences of its two language fields from these constants too; a few log messages, and the upgrade interval's label on the page, still name a word as an example.
+The page builds its refusals, the sentences of its two language fields and the sentence of what each episode naming does from these constants too; a few log messages, and the upgrade interval's label on the page, still name a word as an example.
 Each numeric setting's default and bounds are a `Limits` constant named after its variable (`SCAN_INTERVAL_SECS`, `REMOVAL_DELAY_SECS`, `CDN_FIRST_READ_MB` and the others), which `parse_num` takes.
 `UPGRADE_INTERVAL_SECS` holds the interval's default and its 600 s floor beside `UPGRADE_OFF_WORDS`, which are the off-words of `BOOL_WORDS` but `0`, and `UPGRADE_BUDGET_PER_TICK` is the range a set budget is clamped to.
 The words are `MAX_RESOLUTION_WORDS` (in the order of the variants, the first of each being the word the record stores, which `MaxResolution::word` gives), `EPISODE_FILE_NAMES_WORDS` (read by `episode_names_word`), `BOOL_WORDS` (read by `bool_word`, which `parse_bool` calls), `AUDIO_ORIGINAL` and `SUBTITLE_NONE_WORDS`, with `AUDIO_ORIGINAL_MEANS` and `SUBTITLE_NONE_MEANS` saying what the keywords do.
 `lang_code` holds the rules a language code is read by, and logs nothing: it answers a `LangCode` (known, `no` or `na`, or an unknown 3-letter code) or a `NotALanguage` (no code, or `und`/`mul`).
 `parse_lang_code` warns by its answer, and the form functions refuse by it.
 `LangCode::advice` is the warning's advice for `no`, `na` and an unknown 3-letter code, which follows "NAME 'value' is" in the warning and which the Settings page shows beside the field, so the advice is written once.
+It speaks of no warning, since an admin reading the page may have seen none: `no` gets "Norwegian, so a release with no Norwegian track is rejected. Use 'original' for the title's languages, or 'nor' to mean Norwegian".
 `RESET_PASSWORD_USER` (an admin's name) and `RESET_PASSWORD` (their new password) are read together by `parse_password_reset` into `EnvOnly::password_reset`, a way back from a lost admin password that `main` applies at start-up (`main.md`, `users.md`).
 `EnvOnly::take_password_reset` returns the reset and the other values without it, and `main` passes on only that `EnvOnly`, which `AppState::build` keeps as `AppState::env` after taking any reset out of it again, so nothing that outlives start-up holds the password (`taking_the_password_reset_leaves_none_behind`).
 `Config` has no field for the reset.

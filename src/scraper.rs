@@ -51,6 +51,25 @@ pub fn build_http_client(proxy_url: Option<&str>) -> Result<reqwest::Client, App
         .map_err(|e| AppError::Config(format!("Failed to build scraper HTTP client: {}", e)))
 }
 
+/// Check a release search address for form, as [`build_http_client`] checks a proxy's: it must be
+/// an http(s) address with a host. A real check would cost a search (rule 13 of the settings
+/// design). The error omits the address, which can hold the provider token.
+pub fn check_search_address(url: &str) -> Result<(), AppError> {
+    let parsed = reqwest::Url::parse(url.trim()).ok();
+    let usable = parsed.is_some_and(|u| {
+        matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty())
+    });
+    if usable {
+        Ok(())
+    } else {
+        Err(AppError::Config(
+            "SCRAPER_ADDON_URL must be an http(s) address like \
+             https://addon.example/manifest.json"
+                .to_string(),
+        ))
+    }
+}
+
 /// Abstraction over a Stremio-addon scraper. `TorrentioScraper` is the default impl.
 #[async_trait]
 pub trait Scraper: Send + Sync {

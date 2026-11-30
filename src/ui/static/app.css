@@ -450,6 +450,7 @@ form.row input[type="password"] {
 }
 
 .settings .field input[type="text"],
+.settings .field input[type="password"],
 .settings .field select {
   max-width: 20rem;
 }
@@ -459,11 +460,36 @@ form.row input[type="password"] {
   margin: 0;
 }
 
-/* A note beside a value the service takes, with the warning it logs about it. */
-.settings .field .caution {
+/* Whether a secret is set, beside its label; the secret itself is never shown. */
+.settings .field .state {
+  margin-left: 0.25rem;
+  padding: 0 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 0.8rem;
+}
+
+/* A note beside a value the service takes, with the warning it logs about it, and above a
+   connection that is set but cannot be used. */
+.settings .field .caution,
+.settings section > .caution {
   margin: 0;
   color: var(--warn);
   font-size: 0.85rem;
+}
+
+.settings section > .caution {
+  margin-bottom: 0.6rem;
+}
+
+/* What a move to another account or server does, on the page that asks to confirm it. */
+.settings ul.move-points {
+  max-width: 44rem;
+  padding-left: 1.25rem;
+}
+
+.settings ul.move-points li {
+  margin-bottom: 0.4rem;
 }
 
 .settings label.check {

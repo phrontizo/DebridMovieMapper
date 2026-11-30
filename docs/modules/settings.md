@@ -74,7 +74,7 @@ A checkbox the form does not send is off, since a browser sends nothing for an u
 What is stored is the record's form of each value: trimmed, `720`, `4k` and `uhd` as `720p` or `2160p`, a language code lowercased, `original`, `none` and the episode file names in lower case, `off` for the subtitles as `none`, and an off-word for the upgrade interval as 0.
 `to_config` therefore reads every stored value as it is, with nothing clamped or corrected (`every_value_a_form_stores_reads_back_through_to_config_unchanged`).
 A refusal's message gives the accepted range or words and never repeats what was typed, for example "Type a whole number of seconds, 10 or more.", "Type a whole number of MB, from 2 to 16.", "Choose 720p, 720, 1080p, 1080, 2160p, 2160, 4k or uhd.", "Type original for the title's languages, or a language code such as en or eng.", "Type 0, false, no or off to turn the upgrade engine off, or a whole number of seconds, 600 or more." and "Leave it blank for no limit, or type a whole number, from 1 to 4294967295."
-A whole number too large for the field's type is refused with the type's largest value as the upper limit, as "That number is too large. Type a whole number, from 1 to 4294967295." for `max_acquire_attempts`.
+A whole number too large for the field's type is refused with "That number is too large." and the field's upper limit: its own where it has one, as "That number is too large. Type a whole number of MB, from 2 to 16." for `cdn_first_read_mb`, and otherwise the type's largest value, as "That number is too large. Type a whole number, from 1 to 4294967295." for `max_acquire_attempts`.
 `audio_language_takes` and `subtitle_language_takes` give the sentence of what each language field takes, built from `config::AUDIO_ORIGINAL`, `config::SUBTITLE_NONE_WORDS` and the phrases saying what they do; the page shows it beside the field, and a refusal of a language repeats it.
 `audio_language_note` and `subtitle_language_note` give the note the page shows beside a language field while it holds a code the start-up warning would be about: `no`, `na` or a 3-letter code the probe does not know.
 The note is "`code` is" followed by the warning's own advice (`config::LangCode::advice`), such as "haw is not a language code this build knows; using it as written. ...", and a keyword, a code taken silently or a value the field refuses has none (`a_language_code_the_service_warns_about_carries_the_warnings_advice`).
@@ -86,10 +86,29 @@ The note is "`code` is" followed by the warning's own advice (`config::LangCode:
 `switches_turned_on(old, new)` lists the switches that are off in `old`, the stored values, and on in `new`; a switch left on, or turned off, is not listed (`a_switch_that_deletes_is_turned_on_only_from_off`).
 `unticked(old, new, ticked)` is rule 9's tick: the switches `new` turns on whose tick `ticked` says was not given, for each of which a save is refused (`a_switch_turned_on_without_its_tick_is_unticked`).
 
+## The connection forms
+
+The provider, TMDB and Jellyfin forms keep their secrets out of the page (rule 8), so a blank secret field keeps the stored value, and the release search address and its proxy each have a clear box.
+What is read here is applied to the record's values under the saves lock, so each form has a function that reads it and a function that applies it.
+
+`debrid_from_form` reads the provider form into a `DebridForm`: `provider` (one of `PROVIDER_CHOICES`, the record's spelling with the name the page shows, or none chosen), `token` (`None` while blank), the address and the proxy as a `SecretEdit` each (`Keep` while blank, `Clear` when the box `scraper_addon_url_clear` or `scraper_proxy_url_clear` is ticked, whatever is typed beside it, or `Set`), and `scraper_min_interval_ms` within `config::SCRAPER_MIN_INTERVAL_MS`, refused with "Type a whole number of milliseconds, from 100 to 60000.".
+A provider this build does not know is refused with "Choose Real-Debrid or TorBox.".
+`DebridForm::apply(old)` gives the record's debrid values once the form is applied to `old`, the values stored then, or every refusal it meets against them.
+A token typed needs a provider chosen, and choosing another provider than `old` names needs its token typed, since the stored token belongs to the old provider: "Type the TorBox token. The token that is set is for another provider." (`the_provider_form_chooses_a_provider_this_build_knows_and_its_token`).
+With no token anywhere and no provider chosen, the provider stays as it is.
+While an address is stored, a new token or the other provider needs the address typed again or cleared, because the address can hold the old token (rule 15): "The address can hold the old token, so a new token needs the address typed again, or Clear ticked." (`a_new_token_needs_the_release_search_address_again_or_cleared`).
+The address and the proxy the record would hold, typed or kept, are checked for form by the code that builds the release search from them, `scraper::check_search_address` and `scraper::build_http_client` (rule 13), and a stored one that fails is refused too, so that a save which keeps it does not fail when the release search is built.
+Neither message repeats the value: "Type an http or https address, such as https://addon.example/manifest.json, or tick Clear." and "Type an http or https proxy address, such as http://user:password@host:3128, or tick Clear. A socks proxy cannot be used.", each after "The address that is set cannot be used." or "The proxy address that is set cannot be used." for a stored one (`a_release_search_address_or_proxy_that_cannot_be_used_is_refused_without_repeating_it`).
+
+`tmdb_from_form` gives the typed key, trimmed, or `None` for a blank field, which keeps the stored key; the key has no clear.
+`jellyfin_from_form` reads the Jellyfin form into a `JellyfinForm`: `Clear` when `jellyfin_clear` is ticked, else the address, the key and the folder, each trimmed.
+`JellyfinForm::apply(old)` gives no values for a clear, and otherwise the values sent with the key kept while blank: the page draws the address and the folder with their stored values, so a blank one is blank.
+Values that are the record's as they are go through, even a record that holds two of the three, and otherwise each missing value is refused, since Jellyfin needs all three (`the_jellyfin_form_needs_all_three_values_or_a_clear`).
+The `Debug` of `DebridForm`, `SecretEdit` and `JellyfinForm` shows no secret (`the_debug_of_a_connection_form_shows_no_secret`).
+
 ## A change of account or server
 
-Two pure functions say whether a new connection is the one the record holds or a move to another, for the Settings page to call once the connection test has given the new id (`connections.md`).
-No page calls them yet.
+Two pure functions say whether a new connection is the one the record holds or a move to another, which the Settings page calls under the saves lock once the connection test has given the new id (`connections.md`, `ui.md`).
 
 `debrid_change(stored, old, new_provider, new_account, library)` is rule 14, and answers `DebridChange::Same` or `DebridChange::Move`.
 `new_provider` is a `ProviderKind`, so the record's spelling (`"realdebrid"`) and a client's name (`"real-debrid"`) cannot be confused.
@@ -98,7 +117,8 @@ Otherwise, when `old` names the other provider, it is a `Move`, because the othe
 When `old` names the new provider or none, a stored account id decides: the same id is `Same`, another is a `Move` (`a_token_for_another_account_or_provider_is_a_move_while_the_library_holds_a_copy`).
 A record names no provider when the database's first start under this version found no token, and its admin may then type the token of the account the library is already in; a provider name this build does not know reads as none, as `to_config` reads it.
 With no account stored, the new token's listing decides: `HeldByNewAccount` is `Same` and `NotHeldByNewAccount` a `Move` (`with_no_stored_account_the_new_accounts_listing_decides`).
-`connections::library_in` works `library` out.
+`listing_decides(stored, old, new_provider)` says when that is: with no account stored, and a record that names the new provider, none, or a name this build does not know.
+Only then does the page list the new token's account (`Connections::library_in`); otherwise `Store::has_owned` tells an empty library from one that holds a copy, and `debrid_change` reads no more than that (`the_listing_is_consulted_exactly_where_debrid_change_reads_it`).
 Whatever it answers, the caller records `new_account` as the identity once the change is saved.
 
 `jellyfin_change(stored, old, new_server, an_admin_has_no_password)` is rules 16 and 17, and answers `JellyfinChange::Same`, `JellyfinChange::Move` or the refusal.
@@ -106,7 +126,7 @@ A new address or key for the stored server is `Same`, the ids compared as `jelly
 With no server stored, a first connection (`old` holds none, as `to_config` reads it) is `Same`, since there is nothing to move from.
 A server that replaces a connection whose server was never recorded is a `Move`.
 That connection has not answered since this version first started, so it is most likely a dead server being replaced, and calling the replacement the same server would keep links to accounts of the old server and let the new one's unplayed reports clear the stored marks.
-A caller should first try to read and record the present server's id through the client it holds, so that this answer is given only when that server does not answer.
+A caller should first try to read and record the present server's id through the client it holds, so that this answer is given only when that server does not answer, as the Settings page does (`Connections::present_server_id`).
 Clearing Jellyfin (`new_server` `None`) is `Same`, since there is no server to move to (`another_jellyfin_server_is_a_move_and_the_same_one_is_not`).
 While an admin has no local password, clearing and every `Move` are refused with `JELLYFIN_CHANGE_REFUSED`, the sentence the page shows, because that admin signs in through Jellyfin and might not be linked again on another server.
 A new address or key for the stored server, and a first connection, are still allowed then (`clearing_or_moving_jellyfin_is_refused_while_an_admin_has_no_password`).

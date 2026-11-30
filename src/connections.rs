@@ -9,9 +9,9 @@
 //! says what is not set and holds no secret.
 //!
 //! It also holds the tests the Settings page runs on a connection before it is saved
-//! ([`test_debrid`], [`test_tmdb`], [`test_jellyfin`], each within [`TEST_BOUND`]) and the listing
-//! comparison a change of debrid account needs ([`library_in`], within [`LIBRARY_IN_BOUND`]), each
-//! with a client of its own.
+//! ([`Connections::test_debrid`], [`Connections::test_tmdb`], [`test_jellyfin`], each within
+//! [`TEST_BOUND`]) and the listing comparison a change of debrid account needs
+//! ([`Connections::library_in`], within [`LIBRARY_IN_BOUND`]), each with a client of its own.
 
 use crate::config::{Config, JellyfinConfig};
 use crate::error::{AppError, ConnectionFailure};
@@ -330,13 +330,14 @@ pub(crate) struct Replacement {
 }
 
 impl Replacement {
-    /// The clients `config` needs that differ from those `built` describes, built.
-    fn new(built: &Inputs, config: &Config) -> Result<Self, AppError> {
+    /// The clients `config` needs that differ from those `built` describes, built, the provider
+    /// client sending its requests where `at` says.
+    fn new(built: &Inputs, config: &Config, at: &Endpoints) -> Result<Self, AppError> {
         let inputs = Inputs::of(config);
         let provider = if inputs.provider == built.provider {
             Change::Keep
         } else {
-            Change::Put(provider_client(&inputs.provider)?)
+            Change::Put(provider_client(&inputs.provider, at)?)
         };
         let search = if inputs.search == built.search {
             Change::Keep
@@ -358,28 +359,91 @@ impl Replacement {
     }
 }
 
-/// The provider client for `provider`, or none.
+/// Where the clients this module builds for the provider and for TMDB's key test send their
+/// requests: the provider's and TMDB's own addresses. A test points them at loopback servers
+/// instead (`Connections::send_to`), so that no test of the Settings page reaches a real
+/// provider or TMDB; outside the tests it holds nothing.
+#[derive(Clone, Default)]
+pub(crate) struct Endpoints {
+    /// The base address a test's provider clients send to, in place of the provider's.
+    #[cfg(test)]
+    debrid: Option<String>,
+    /// The base address a test's TMDB key check sends to, in place of TMDB's.
+    #[cfg(test)]
+    tmdb: Option<String>,
+}
+
+impl Endpoints {
+    /// Every client sent to `base`, a loopback server.
+    #[cfg(test)]
+    fn at(base: &str) -> Self {
+        Self {
+            debrid: Some(base.to_string()),
+            tmdb: Some(base.to_string()),
+        }
+    }
+
+    /// The provider client for `kind` and `token`. A token no HTTP header can carry is the error,
+    /// whose reason does not quote it.
+    fn provider(
+        &self,
+        kind: ProviderKind,
+        token: &str,
+    ) -> Result<Arc<dyn DebridProvider>, AppError> {
+        let client: Arc<dyn DebridProvider> = match kind {
+            ProviderKind::RealDebrid => {
+                let client = RealDebridClient::new(token.to_string())?;
+                #[cfg(test)]
+                let client = match &self.debrid {
+                    Some(base) => client.with_base_url(base.clone()),
+                    None => client,
+                };
+                Arc::new(client)
+            }
+            ProviderKind::TorBox => {
+                let client = TorBoxClient::new(token.to_string())?;
+                #[cfg(test)]
+                let client = match &self.debrid {
+                    Some(base) => client.with_base_url(base.clone()),
+                    None => client,
+                };
+                Arc::new(client)
+            }
+        };
+        Ok(client)
+    }
+
+    /// A TMDB client of its own with `key`, for the key's test.
+    fn tmdb(&self, key: &str) -> Result<TmdbClient, AppError> {
+        #[cfg(test)]
+        if let Some(base) = &self.tmdb {
+            return TmdbClient::with_base_url(key.to_string(), base.clone());
+        }
+        TmdbClient::new(key.to_string())
+    }
+}
+
+/// The provider client for `provider`, or none, sending its requests where `at` says.
 fn provider_client(
     provider: &Option<(ProviderKind, String)>,
+    at: &Endpoints,
 ) -> Result<Option<Arc<dyn DebridProvider>>, AppError> {
     let Some((kind, token)) = provider else {
         return Ok(None);
     };
-    let client: Arc<dyn DebridProvider> = match kind {
-        ProviderKind::RealDebrid => Arc::new(RealDebridClient::new(token.clone())?),
-        ProviderKind::TorBox => Arc::new(TorBoxClient::new(token.clone())?),
-    };
-    Ok(Some(client))
+    at.provider(*kind, token).map(Some)
 }
 
 /// The release search `search` describes, or none.
 /// Its own HTTP client, so a proxy applies to the release search's traffic only, never to the CDN
-/// reads, TMDB or the provider. A proxy address that is not http(s) is the error
-/// (`scraper::build_http_client`, whose message omits the address).
+/// reads, TMDB or the provider. An address or a proxy address that is not http(s) is the error
+/// (`scraper::check_search_address`, `scraper::build_http_client`, whose messages omit the
+/// address).
 fn search_client(search: &Option<SearchInputs>) -> Result<Option<Arc<dyn Scraper>>, AppError> {
     let Some(search) = search else {
         return Ok(None);
     };
+    crate::scraper::check_search_address(&search.base_url)?;
     let http = crate::scraper::build_http_client(search.proxy.as_deref())?;
     let client = TorrentioScraper::from_base_url(search.base_url.clone(), http)
         .with_min_interval(Duration::from_millis(search.min_interval_ms));
@@ -403,12 +467,14 @@ fn jellyfin_client(
     .map_err(AppError::Config)
 }
 
-/// How long a connection test ([`test_debrid`], [`test_tmdb`], [`test_jellyfin`]) takes at
-/// most, whatever the other side does: an admin waits for it on the Settings page. A test still
-/// running then has failed as `ConnectionFailure::Unreachable`.
+/// How long a connection test ([`Connections::test_debrid`], [`Connections::test_tmdb`],
+/// [`test_jellyfin`], [`Connections::present_server_id`]) takes at most, whatever the other side
+/// does: an admin waits for it on the Settings page. A test still running then has failed as
+/// `ConnectionFailure::Unreachable`.
 pub const TEST_BOUND: Duration = Duration::from_secs(15);
 
-/// How long [`library_in`]'s listing of the new token's account takes at most, the same way. It
+/// How long [`Connections::library_in`]'s listing of the new token's account takes at most, the
+/// same way. It
 /// is longer than [`TEST_BOUND`] because Real-Debrid lists 100 copies a page, its pages 250 ms
 /// apart, so an account of a few thousand copies can take longer than 15 s to list.
 pub const LIBRARY_IN_BOUND: Duration = Duration::from_secs(60);
@@ -426,97 +492,70 @@ async fn within_bound<T>(
     }
 }
 
-/// `value`, or a refusal when it is blank: every connection test refuses a blank token, key or
-/// address without a request.
+/// `value` trimmed, as a save stores it, or a refusal when it is blank: every connection test
+/// refuses a blank token, key or address without a request, and tests the value a save keeps.
 fn not_blank(value: &str) -> Result<&str, ConnectionFailure> {
-    if value.trim().is_empty() {
+    let value = value.trim();
+    if value.is_empty() {
         Err(ConnectionFailure::Refused)
     } else {
         Ok(value)
     }
 }
 
-/// A provider client of its own for a connection test, so the test never waits on the rate
-/// limiter or the retry budget of the client the jobs use. A blank token, or one no client can be
-/// built from, is refused.
+/// A provider client of its own for a connection test, sending where `at` says, so the test never
+/// waits on the rate limiter or the retry budget of the client the jobs use. A blank token, or one
+/// no client can be built from, is refused.
 fn test_client(
     kind: ProviderKind,
     token: &str,
+    at: &Endpoints,
 ) -> Result<Arc<dyn DebridProvider>, ConnectionFailure> {
-    match provider_client(&Some((kind, not_blank(token)?.to_string()))) {
-        Ok(Some(client)) => Ok(client),
-        _ => Err(ConnectionFailure::Refused),
-    }
-}
-
-/// [`test_client`], sending its requests to `base` (a loopback server).
-#[cfg(test)]
-fn test_client_at(
-    kind: ProviderKind,
-    token: &str,
-    base: &str,
-) -> Result<Arc<dyn DebridProvider>, ConnectionFailure> {
-    let token = not_blank(token)?;
-    let refused = |_| ConnectionFailure::Refused;
-    let client: Arc<dyn DebridProvider> = match kind {
-        ProviderKind::RealDebrid => Arc::new(
-            RealDebridClient::new(token.to_string())
-                .map_err(refused)?
-                .with_base_url(base.to_string()),
-        ),
-        ProviderKind::TorBox => Arc::new(
-            TorBoxClient::new(token.to_string())
-                .map_err(refused)?
-                .with_base_url(base.to_string()),
-        ),
-    };
-    Ok(client)
+    at.provider(kind, not_blank(token)?)
+        .map_err(|_| ConnectionFailure::Refused)
 }
 
 /// Rule 12 for the provider token: read the account it belongs to, with a client of its own
 /// ([`test_client`]), within [`TEST_BOUND`]. The account's id, which the caller keeps as the
 /// record's identity and never shows; or why the token cannot be used, which holds nothing of
 /// the token or the account.
-pub async fn test_debrid(kind: ProviderKind, token: &str) -> Result<String, ConnectionFailure> {
-    within_bound(TEST_BOUND, test_client(kind, token)?.account_id()).await
+async fn debrid_test(
+    kind: ProviderKind,
+    token: &str,
+    at: &Endpoints,
+) -> Result<String, ConnectionFailure> {
+    within_bound(TEST_BOUND, test_client(kind, token, at)?.account_id()).await
 }
 
-/// [`test_debrid`] against `base`.
+/// [`Connections::test_debrid`] against `base`, a loopback server.
 #[cfg(test)]
 pub(crate) async fn test_debrid_at(
     kind: ProviderKind,
     token: &str,
     base: &str,
 ) -> Result<String, ConnectionFailure> {
-    within_bound(TEST_BOUND, test_client_at(kind, token, base)?.account_id()).await
+    debrid_test(kind, token, &Endpoints::at(base)).await
 }
 
 /// Rule 12 for the TMDB key: a request that needs a valid key and changes nothing
 /// (`TmdbClient::check_key`), with a client of its own, within [`TEST_BOUND`]. The client's
 /// retry loop can send it again after a 429 or a 5xx, up to ten times, inside that bound. A blank
-/// key is refused without a request.
-pub async fn test_tmdb(key: &str) -> Result<(), ConnectionFailure> {
-    check_tmdb(TmdbClient::new(not_blank(key)?.to_string())).await
-}
-
-/// [`test_tmdb`] against `base`.
-#[cfg(test)]
-pub(crate) async fn test_tmdb_at(key: &str, base: &str) -> Result<(), ConnectionFailure> {
-    check_tmdb(TmdbClient::with_base_url(
-        not_blank(key)?.to_string(),
-        base.to_string(),
-    ))
-    .await
-}
-
-/// The key check of [`test_tmdb`] on `client`. A client that cannot be built (no HTTP client) is
-/// the service's trouble, not the key's.
-async fn check_tmdb(client: Result<TmdbClient, AppError>) -> Result<(), ConnectionFailure> {
-    let client = client.map_err(|_| ConnectionFailure::Unreachable)?;
+/// key is refused without a request. A client that cannot be built (no HTTP client) is the
+/// service's trouble, not the key's.
+async fn tmdb_test(key: &str, at: &Endpoints) -> Result<(), ConnectionFailure> {
+    let client = at
+        .tmdb(not_blank(key)?)
+        .map_err(|_| ConnectionFailure::Unreachable)?;
     within_bound(TEST_BOUND, async {
         client.check_key().await.map_err(AppError::Http)
     })
     .await
+}
+
+/// [`Connections::test_tmdb`] against `base`, a loopback server.
+#[cfg(test)]
+pub(crate) async fn test_tmdb_at(key: &str, base: &str) -> Result<(), ConnectionFailure> {
+    tmdb_test(key, &Endpoints::at(base)).await
 }
 
 /// Rule 12 for Jellyfin: read its users, then the server's id (`JellyfinClient::server_id`), with
@@ -526,7 +565,7 @@ async fn check_tmdb(client: Result<TmdbClient, AppError>) -> Result<(), Connecti
 /// the base address, so the tests point it at a loopback server.
 pub async fn test_jellyfin(url: &str, key: &str, mount: &str) -> Result<String, ConnectionFailure> {
     let (url, key) = (not_blank(url)?, not_blank(key)?);
-    let client = JellyfinClient::new(url.to_string(), key.to_string(), mount.to_string())
+    let client = JellyfinClient::new(url.to_string(), key.to_string(), mount.trim().to_string())
         .map_err(|_| ConnectionFailure::Refused)?;
     within_bound(TEST_BOUND, async {
         client.users().await?;
@@ -574,18 +613,19 @@ pub(crate) fn library_in_listing(
 /// scan loop distrusts one too) and a new account is empty as well. A store read that fails is the
 /// store's error, and a listing that fails is an `AppError::Connection` that says whether the
 /// token was refused or the provider could not be reached.
-pub async fn library_in(
+async fn library_in_with(
     store: &Store,
     kind: ProviderKind,
     token: &str,
+    at: &Endpoints,
 ) -> Result<LibraryIn, AppError> {
     if !store.has_owned().await? {
         return Ok(LibraryIn::Empty);
     }
-    listed_against(store, test_client(kind, token)?).await
+    listed_against(store, test_client(kind, token, at)?).await
 }
 
-/// [`library_in`] against `base`.
+/// [`Connections::library_in`] against `base`, a loopback server.
 #[cfg(test)]
 pub(crate) async fn library_in_at(
     store: &Store,
@@ -593,10 +633,7 @@ pub(crate) async fn library_in_at(
     token: &str,
     base: &str,
 ) -> Result<LibraryIn, AppError> {
-    if !store.has_owned().await? {
-        return Ok(LibraryIn::Empty);
-    }
-    listed_against(store, test_client_at(kind, token, base)?).await
+    library_in_with(store, kind, token, &Endpoints::at(base)).await
 }
 
 /// [`library_in_listing`] of the owned records against what `client`'s account lists, within
@@ -639,6 +676,10 @@ pub struct Connections {
     /// How many times a job asked [`Connections::ready_to_run`].
     #[cfg(test)]
     ready_checks: std::sync::atomic::AtomicUsize,
+    /// Where a test sends what these connections build for the provider and TMDB
+    /// ([`Connections::send_to`]).
+    #[cfg(test)]
+    endpoints: std::sync::Mutex<Endpoints>,
 }
 
 impl Connections {
@@ -653,7 +694,7 @@ impl Connections {
     /// client's own construction can fail, and no stored value can make it.
     pub fn new(config: &Config) -> Result<Self, AppError> {
         let inputs = Inputs::of(config);
-        let provider = provider_client(&inputs.provider).unwrap_or_else(|e| {
+        let provider = provider_client(&inputs.provider, &Endpoints::default()).unwrap_or_else(|e| {
             warn!(
                 "The stored debrid provider token cannot be used ({e}), so no provider is set until \
                  it is changed"
@@ -712,11 +753,91 @@ impl Connections {
             saves: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             ready_checks: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            endpoints: std::sync::Mutex::new(Endpoints::default()),
         }
     }
 
     fn lock_built(&self) -> std::sync::MutexGuard<'_, Inputs> {
         self.built.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Where what these connections build for the provider and TMDB sends its requests.
+    #[cfg(not(test))]
+    fn endpoints(&self) -> Endpoints {
+        Endpoints::default()
+    }
+
+    /// Where what these connections build for the provider and TMDB sends its requests.
+    #[cfg(test)]
+    fn endpoints(&self) -> Endpoints {
+        self.endpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// From now on, send the provider clients these connections build, and the tests of a token,
+    /// of its account's listing and of a TMDB key, to the loopback servers at `debrid` and `tmdb`
+    /// in place of the provider's and TMDB's own addresses.
+    #[cfg(test)]
+    pub(crate) fn send_to(&self, debrid: Option<&str>, tmdb: Option<&str>) {
+        *self
+            .endpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Endpoints {
+            debrid: debrid.map(str::to_string),
+            tmdb: tmdb.map(str::to_string),
+        };
+    }
+
+    /// Rule 12 for the provider token: read the account the token of `kind` belongs to, with a
+    /// client of its own, within [`TEST_BOUND`]. The account's id, which the caller keeps as the
+    /// record's identity and never shows; or why the token cannot be used, which holds nothing of
+    /// the token or the account. The token is tested trimmed, as a save stores it, and a blank one
+    /// is refused without a request.
+    pub async fn test_debrid(
+        &self,
+        kind: ProviderKind,
+        token: &str,
+    ) -> Result<String, ConnectionFailure> {
+        debrid_test(kind, token, &self.endpoints()).await
+    }
+
+    /// Rule 12 for the TMDB key: a request that needs a valid key and changes nothing
+    /// (`TmdbClient::check_key`), with a client of its own, within [`TEST_BOUND`]. The client's
+    /// retry loop can send it again after a 429 or a 5xx, up to ten times, inside that bound. The
+    /// key is tested trimmed, and a blank one is refused without a request.
+    pub async fn test_tmdb(&self, key: &str) -> Result<(), ConnectionFailure> {
+        tmdb_test(key, &self.endpoints()).await
+    }
+
+    /// Rule 14's pre-flight ruling, for `settings::debrid_change`: what the library holds against
+    /// the account of `kind`'s `token` (`library_in_listing`). With no owned record it is
+    /// `Empty` at once, with no request; otherwise the account is listed with a client of its own,
+    /// within [`LIBRARY_IN_BOUND`], an empty listing listed once more before it is believed. A store
+    /// read that fails is the store's error, and a listing that fails is an `AppError::Connection`
+    /// that says whether the token was refused or the provider could not be reached.
+    pub async fn library_in(
+        &self,
+        store: &Store,
+        kind: ProviderKind,
+        token: &str,
+    ) -> Result<LibraryIn, AppError> {
+        library_in_with(store, kind, token, &self.endpoints()).await
+    }
+
+    /// The Jellyfin client the holder holds and the id of the server it reaches, read once within
+    /// [`TEST_BOUND`] (`JellyfinClient::server_id`), for a Jellyfin save whose record holds no
+    /// server id yet. `None` with no client, or when the server does not answer in time. The id is
+    /// never logged or shown.
+    pub async fn present_server_id(&self) -> Option<(Arc<JellyfinClient>, String)> {
+        let client = self.jellyfin.get()?;
+        let id = tokio::time::timeout(TEST_BOUND, client.server_id())
+            .await
+            .ok()?
+            .ok()?;
+        Some((client, id))
     }
 
     /// [`Self::build`] then [`Self::swap`], for the tests, under one hold of the record of what
@@ -725,7 +846,7 @@ impl Connections {
     #[cfg(test)]
     pub(crate) fn apply(&self, config: &Config) -> Result<(), AppError> {
         let mut built = self.lock_built();
-        let replacement = Replacement::new(&built, config)?;
+        let replacement = Replacement::new(&built, config, &self.endpoints())?;
         self.put_in_place(replacement, &mut built);
         Ok(())
     }
@@ -742,7 +863,7 @@ impl Connections {
     /// the record between this and [`Self::swap`], holding [`Self::saves`] across both, so no
     /// other save comes between them.
     pub(crate) fn build(&self, config: &Config) -> Result<Replacement, AppError> {
-        Replacement::new(&self.lock_built(), config)
+        Replacement::new(&self.lock_built(), config, &self.endpoints())
     }
 
     /// Put `replacement`'s clients in place. A call in flight finishes on the client it started
@@ -1102,6 +1223,38 @@ mod tests {
         let again = clients(&c);
         assert!(same(&again.0, &before.0) && same(&again.1, &before.1));
         assert!(same(&again.2, &before.2));
+    }
+
+    /// Rule 13: the release search address is checked for form by the code that builds the
+    /// release search, as the proxy is. An address that is not http(s) builds none: at start the
+    /// holder is left empty with a warning, and an apply is refused. Neither says the address.
+    #[tokio::test]
+    async fn a_release_search_address_that_is_not_http_builds_no_release_search() {
+        for bad in [
+            "addon.example/torbox=tok-55aa/manifest.json",
+            "ftp://addon.example/torbox=tok-55aa",
+            "https://",
+        ] {
+            let mut stored = config("tok1", None);
+            stored.acquisition.scraper_addon_url = Some(bad.to_string());
+            let (c, logs) = crate::test_log::capture_async(tracing::Level::WARN, async {
+                Connections::new(&stored).unwrap()
+            })
+            .await;
+            assert!(c.scraper.get().is_none(), "{bad}");
+            assert!(c.provider.get().is_some(), "{bad}: the provider is kept");
+            assert!(logs.contains("release search"), "{bad}: {logs}");
+            assert!(!logs.contains("tok-55aa"), "{bad}: {logs}");
+
+            let good = Connections::new(&config("tok1", None)).unwrap();
+            let before = good.scraper.get();
+            let e = good.apply(&stored).unwrap_err();
+            assert!(!e.to_string().contains("tok-55aa"), "{bad}: {e}");
+            assert!(same(&good.scraper.get(), &before), "{bad}");
+        }
+        let mut fine = config("tok1", None);
+        fine.acquisition.scraper_addon_url = Some("HTTP://192.168.1.5:7000/manifest.json".into());
+        assert!(Connections::new(&fine).unwrap().scraper.get().is_some());
     }
 
     /// Rule 15's reason: with no address set, the release search's address holds the provider
@@ -1773,6 +1926,98 @@ mod tests {
             );
         }
         assert!(server.heads().is_empty(), "{:?}", server.heads());
+    }
+
+    /// A value pasted with spaces or a line break around it is tested as it is saved, trimmed: the
+    /// token, the TMDB key and Jellyfin's address and key each pass their test, and each request
+    /// carries the trimmed value.
+    #[tokio::test]
+    async fn a_value_is_tested_trimmed_as_a_save_stores_it() {
+        for kind in [ProviderKind::RealDebrid, ProviderKind::TorBox] {
+            let ok = serve_fn(move |_| Reply::json(200, account_answer(kind, 77))).await;
+            assert_eq!(
+                test_debrid_at(kind, &format!(" {TOKEN}\r\n"), &ok.base).await,
+                Ok("77".to_string()),
+                "{kind:?}"
+            );
+            let head = &ok.heads()[0];
+            assert!(
+                head.contains(&format!("Bearer {TOKEN}\r\n")),
+                "{kind:?}: {head}"
+            );
+        }
+
+        use crate::test_loopback::routes;
+        let tmdb = routes::spawn(vec![(
+            "/authentication?api_key=good-key",
+            routes::Reply::json(r#"{"success":true,"status_code":1}"#),
+        )])
+        .await;
+        assert_eq!(test_tmdb_at(" good-key\n", &tmdb.base_url).await, Ok(()));
+
+        let jellyfin = serve_fn(jellyfin_answer).await;
+        assert_eq!(
+            test_jellyfin(&format!(" {} ", jellyfin.base), " jf-key\n", " /media ").await,
+            Ok("0123456789abcdef0123456789abcdef".to_string())
+        );
+        assert!(
+            jellyfin.heads()[0].contains("Token=\"jf-key\""),
+            "{:?}",
+            jellyfin.heads()
+        );
+    }
+
+    /// Connections a test points at loopback servers send there everything they build for the
+    /// provider and TMDB: a token's test, the listing of its account, the TMDB key's test, and the
+    /// provider client a save puts in place. Nothing reaches a real host.
+    #[tokio::test]
+    async fn connections_sent_to_a_loopback_build_and_test_there() {
+        let provider = serve_fn(|req| {
+            if req.starts_with("GET /user/me ") {
+                Reply::json(200, account_answer(ProviderKind::TorBox, 4242))
+            } else if req.contains("offset=0") {
+                Reply::json(200, TWO_TORRENTS)
+            } else {
+                Reply::json(200, NO_TORRENTS)
+            }
+        })
+        .await;
+        use crate::test_loopback::routes;
+        let tmdb = routes::spawn(vec![(
+            "/authentication?api_key=new-key",
+            routes::Reply::json(r#"{"success":true,"status_code":1}"#),
+        )])
+        .await;
+        let c = Connections::new(&config("tok1", None)).unwrap();
+        c.send_to(Some(&provider.base), Some(&tmdb.base_url));
+
+        assert_eq!(
+            c.test_debrid(ProviderKind::TorBox, "tok2").await,
+            Ok("4242".to_string())
+        );
+        assert_eq!(c.test_tmdb("new-key").await, Ok(()));
+        let store = three_copies().await;
+        assert_eq!(
+            c.library_in(&store, ProviderKind::TorBox, "tok2")
+                .await
+                .unwrap(),
+            LibraryIn::HeldByNewAccount
+        );
+        c.apply(&config("tok2", None)).unwrap();
+        let listed = c.provider.get_torrents().await.unwrap();
+        assert_eq!(listed.len(), 2);
+        let heads = provider.heads();
+        assert!(
+            heads.iter().all(|h| h.contains("Bearer tok2\r\n")),
+            "{heads:?}"
+        );
+        let reads = |path: &str| heads.iter().filter(|h| h.contains(path)).count();
+        assert_eq!(reads("GET /user/me "), 1, "{heads:?}");
+        assert!(
+            reads("/torrents/mylist") >= 2,
+            "the test's listing and the saved client's: {heads:?}"
+        );
+        assert_eq!(tmdb.hits("/authentication"), 1);
     }
 
     /// A test app's connections hold the clients it is given, so the jobs find them ready.

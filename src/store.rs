@@ -2145,7 +2145,7 @@ impl Store {
     }
 
     /// The hash of every owned record that decodes, and how many rows of `owned_hashes` do not,
-    /// read in one transaction, for `connections::library_in`, which counts a row that does not
+    /// read in one transaction, for `Connections::library_in`, which counts a row that does not
     /// decode as a copy the new account does not hold. A read that fails fails the call. A row that
     /// does not decode is logged by its key, as `try_all_owned` logs it.
     pub async fn try_owned_hashes(&self) -> Result<(Vec<String>, usize), AppError> {

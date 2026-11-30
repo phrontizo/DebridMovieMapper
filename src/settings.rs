@@ -15,9 +15,9 @@ use crate::config::{
     ACQUIRE_DEAD_TIMEOUT_SECS, AUDIO_ORIGINAL, AUDIO_ORIGINAL_MEANS, CDN_FIRST_READ_MB,
     EPISODE_CHECK_INTERVAL_SECS, EPISODE_FILE_NAMES_WORDS, FETCH_BUDGET_PER_RUN,
     JELLYFIN_SYNC_INTERVAL_SECS, MAX_ACQUIRE_ATTEMPTS, MAX_RESOLUTION_WORDS, REMOVAL_DELAY_SECS,
-    SCAN_INTERVAL_SECS, STALL_TIMEOUT_SECS, SUBTITLE_NONE_MEANS, SUBTITLE_NONE_WORDS,
-    UPGRADE_BUDGET_PER_TICK, UPGRADE_IDLE_SECS, UPGRADE_INTERVAL_SECS, UPGRADE_OFF_WORDS,
-    WATCHLIST_SYNC_INTERVAL_SECS,
+    SCAN_INTERVAL_SECS, SCRAPER_MIN_INTERVAL_MS, STALL_TIMEOUT_SECS, SUBTITLE_NONE_MEANS,
+    SUBTITLE_NONE_WORDS, UPGRADE_BUDGET_PER_TICK, UPGRADE_IDLE_SECS, UPGRADE_INTERVAL_SECS,
+    UPGRADE_OFF_WORDS, WATCHLIST_SYNC_INTERVAL_SECS,
 };
 use crate::error::AppError;
 use crate::provider::{choose_provider, ProviderKind};
@@ -181,7 +181,7 @@ impl std::fmt::Debug for Identity {
 }
 
 /// What the library holds against a new token's account, for [`debrid_change`]
-/// (`connections::library_in` works it out by listing that account).
+/// (`Connections::library_in` works it out by listing that account).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LibraryIn {
     /// The library holds no copy.
@@ -254,6 +254,24 @@ pub fn debrid_change(
     }
 }
 
+/// Whether [`debrid_change`] reads the new token's listing for a token of `new_provider`, the
+/// record's identity being `stored` and its debrid values `old`: with no account stored, when `old`
+/// names `new_provider` or none (a name this build does not know reads as none). Only then does the
+/// caller list the new token's account (`Connections::library_in`); otherwise `Store::has_owned`
+/// tells an empty library from one that holds a copy, and `debrid_change` reads no more of it.
+pub fn listing_decides(
+    stored: &Identity,
+    old: &DebridSettings,
+    new_provider: ProviderKind,
+) -> bool {
+    stored.debrid_account.is_none()
+        && old
+            .provider
+            .as_deref()
+            .and_then(provider_kind)
+            .is_none_or(|kind| kind == new_provider)
+}
+
 /// Rules 16 and 17: whether a Jellyfin connection to the server `new_server` (its
 /// `JellyfinClient::server_id`), or `None` for clearing Jellyfin, is the server the record holds,
 /// the record's identity being `stored` and its Jellyfin values `old`.
@@ -305,14 +323,16 @@ const DEDUP_REMOVE_DUPLICATES_DEFAULT: bool = true;
 const REALDEBRID: &str = "realdebrid";
 const TORBOX: &str = "torbox";
 
-fn provider_name(kind: ProviderKind) -> &'static str {
+/// The record's spelling of `kind` (`DebridSettings::provider`).
+pub(crate) fn provider_name(kind: ProviderKind) -> &'static str {
     match kind {
         ProviderKind::RealDebrid => REALDEBRID,
         ProviderKind::TorBox => TORBOX,
     }
 }
 
-fn provider_kind(name: &str) -> Option<ProviderKind> {
+/// The provider the record's spelling `name` names, or `None` for a name this build does not know.
+pub(crate) fn provider_kind(name: &str) -> Option<ProviderKind> {
     match name {
         REALDEBRID => Some(ProviderKind::RealDebrid),
         TORBOX => Some(ProviderKind::TorBox),
@@ -430,7 +450,7 @@ impl std::fmt::Debug for JellyfinSettings {
 impl DebridSettings {
     /// The provider and its token, when the record names a provider this build knows and holds a
     /// token for it.
-    fn connection(&self) -> Option<(ProviderKind, String)> {
+    pub(crate) fn connection(&self) -> Option<(ProviderKind, String)> {
         let kind = provider_kind(self.provider.as_deref()?)?;
         Some((kind, non_blank(self.token.as_deref())?))
     }
@@ -438,7 +458,7 @@ impl DebridSettings {
 
 impl JellyfinSettings {
     /// The Jellyfin connection, when all three values are set.
-    fn connection(&self) -> Option<JellyfinConfig> {
+    pub(crate) fn connection(&self) -> Option<JellyfinConfig> {
         Some(JellyfinConfig {
             url: non_blank(self.url.as_deref())?,
             api_key: non_blank(self.api_key.as_deref())?,
@@ -842,6 +862,7 @@ pub struct FieldError {
 #[derive(Clone, Copy)]
 enum Unit {
     Seconds,
+    Milliseconds,
     Megabytes,
     Count,
 }
@@ -850,6 +871,7 @@ impl Unit {
     fn noun(self) -> &'static str {
         match self {
             Unit::Seconds => " of seconds",
+            Unit::Milliseconds => " of milliseconds",
             Unit::Megabytes => " of MB",
             Unit::Count => "",
         }
@@ -1303,6 +1325,349 @@ pub fn unticked(
         .into_iter()
         .filter(|switch| !ticked(*switch))
         .collect()
+}
+
+// ── the connection forms ─────────────────────────────────────────────────────
+
+// The provider, TMDB and Jellyfin forms of the Settings page. A secret (the token, the TMDB key,
+// the Jellyfin key, the release search address and its proxy) is never drawn back into its field
+// (rule 8), so a blank secret field keeps the stored value, and an optional one has a clear box of
+// its own. The functions here read a form and apply it to the record's values; testing a
+// connection, and deciding whether it is a move, is the page's (`connections.rs`).
+
+/// The provider choices the page offers: the record's spelling, and the name the page shows.
+pub const PROVIDER_CHOICES: [(&str, &str); 2] = [(REALDEBRID, "Real-Debrid"), (TORBOX, "TorBox")];
+
+/// The name the page shows for `kind`.
+pub fn provider_label(kind: ProviderKind) -> &'static str {
+    let name = provider_name(kind);
+    PROVIDER_CHOICES
+        .iter()
+        .find(|(choice, _)| *choice == name)
+        .map_or(name, |(_, label)| label)
+}
+
+/// What a form does to an optional secret the record holds: keep it (a blank field), clear it
+/// (its clear box ticked) or set the value typed. Its `Debug` never shows the value.
+#[derive(Clone, PartialEq, Eq)]
+pub enum SecretEdit {
+    Keep,
+    Clear,
+    Set(String),
+}
+
+impl std::fmt::Debug for SecretEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SecretEdit::Keep => f.write_str("Keep"),
+            SecretEdit::Clear => f.write_str("Clear"),
+            SecretEdit::Set(_) => f.write_str("Set(<redacted>)"),
+        }
+    }
+}
+
+impl SecretEdit {
+    /// The value `old` becomes.
+    fn applied_to(&self, old: &Option<String>) -> Option<String> {
+        match self {
+            SecretEdit::Keep => old.clone(),
+            SecretEdit::Clear => None,
+            SecretEdit::Set(value) => Some(value.clone()),
+        }
+    }
+}
+
+/// The provider group a form holds, before it is applied to the record ([`DebridForm::apply`]):
+/// `provider` (one of [`PROVIDER_CHOICES`], or none chosen), the typed `token` (`None` for a blank
+/// field), the release search address and its proxy (each with its clear box,
+/// `scraper_addon_url_clear` and `scraper_proxy_url_clear`), and `scraper_min_interval_ms`
+/// (`config::SCRAPER_MIN_INTERVAL_MS`). Its `Debug` shows no secret.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DebridForm {
+    pub provider: Option<ProviderKind>,
+    pub token: Option<String>,
+    pub scraper_addon_url: SecretEdit,
+    pub scraper_proxy_url: SecretEdit,
+    pub scraper_min_interval_ms: u64,
+}
+
+impl std::fmt::Debug for DebridForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DebridForm")
+            .field("provider", &self.provider)
+            .field("token", &redacted(&self.token))
+            .field("scraper_addon_url", &self.scraper_addon_url)
+            .field("scraper_proxy_url", &self.scraper_proxy_url)
+            .field("scraper_min_interval_ms", &self.scraper_min_interval_ms)
+            .finish()
+    }
+}
+
+/// What the provider field refuses with.
+const CHOOSE_PROVIDER: &str = "Choose Real-Debrid or TorBox.";
+
+/// An optional secret the form sends as the field `field` and the clear box `clear`: a ticked box
+/// clears it whatever is typed, a blank field keeps it, and anything else, trimmed, is set.
+fn secret_edit(f: &mut FormFields<'_>, field: &str, clear: &'static str) -> SecretEdit {
+    if f.switch(clear) {
+        SecretEdit::Clear
+    } else {
+        f.text(field).map_or(SecretEdit::Keep, SecretEdit::Set)
+    }
+}
+
+/// The provider group a form holds ([`DebridForm`]). A provider this build does not know is
+/// refused, and so is an interval outside `config::SCRAPER_MIN_INTERVAL_MS`.
+pub fn debrid_from_form(
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<DebridForm, Vec<FieldError>> {
+    let mut f = FormFields::new(get);
+    let provider = match f.text("provider") {
+        None => None,
+        Some(typed) => match provider_kind(&typed) {
+            Some(kind) => Some(kind),
+            None => {
+                f.refuse("provider", CHOOSE_PROVIDER.to_string());
+                None
+            }
+        },
+    };
+    let token = f.text("token");
+    let scraper_addon_url = secret_edit(&mut f, "scraper_addon_url", "scraper_addon_url_clear");
+    let scraper_proxy_url = secret_edit(&mut f, "scraper_proxy_url", "scraper_proxy_url_clear");
+    let scraper_min_interval_ms = f.number(
+        "scraper_min_interval_ms",
+        SCRAPER_MIN_INTERVAL_MS,
+        Unit::Milliseconds,
+    );
+    f.finish(DebridForm {
+        provider,
+        token,
+        scraper_addon_url,
+        scraper_proxy_url,
+        scraper_min_interval_ms,
+    })
+}
+
+/// How the address field refuses an address that cannot be used.
+const ADDRESS_FORM: &str =
+    "Type an http or https address, such as https://addon.example/manifest.json, or tick Clear.";
+
+/// How the proxy field refuses a proxy address that cannot be used.
+const PROXY_FORM: &str = "Type an http or https proxy address, such as \
+     http://user:password@host:3128, or tick Clear. A socks proxy cannot be used.";
+
+impl DebridForm {
+    /// The record's debrid values once this form is applied to `old`, the values stored now, or
+    /// every refusal the form meets against them. The token is kept while blank, and a token typed
+    /// needs a provider chosen. Choosing another provider than `old` names needs its token typed,
+    /// since the stored token belongs to the old one; with no token anywhere and none chosen, the
+    /// provider stays as it is. While an address is stored, a new token or provider needs the
+    /// address typed again or cleared, since the address can hold the old token (rule 15). The
+    /// address and the proxy the record would hold, typed or kept, are checked for form by the
+    /// code that builds the release search from them (`scraper::check_search_address`,
+    /// `scraper::build_http_client`, rule 13), and no message repeats either.
+    pub fn apply(&self, old: &DebridSettings) -> Result<DebridSettings, Vec<FieldError>> {
+        let mut refused = Vec::new();
+        let old_kind = old.provider.as_deref().and_then(provider_kind);
+        let old_token = non_blank(old.token.as_deref());
+        let (provider, token) = match (&self.token, self.provider) {
+            (Some(_), None) => {
+                refused.push(FieldError {
+                    field: "provider",
+                    message: CHOOSE_PROVIDER.to_string(),
+                });
+                (old.provider.clone(), old.token.clone())
+            }
+            (Some(token), Some(kind)) => {
+                (Some(provider_name(kind).to_string()), Some(token.clone()))
+            }
+            (None, None) => (old.provider.clone(), old.token.clone()),
+            (None, Some(kind)) if old_kind == Some(kind) => {
+                (old.provider.clone(), old.token.clone())
+            }
+            (None, Some(kind)) => {
+                let label = provider_label(kind);
+                let message = if old_token.is_some() {
+                    format!(
+                        "Type the {label} token. The token that is set is for another provider."
+                    )
+                } else {
+                    format!("Type the {label} token.")
+                };
+                refused.push(FieldError {
+                    field: "token",
+                    message,
+                });
+                (old.provider.clone(), old.token.clone())
+            }
+        };
+        let new_token = provider != old.provider || non_blank(token.as_deref()) != old_token;
+        if new_token
+            && old.scraper_addon_url.is_some()
+            && self.scraper_addon_url == SecretEdit::Keep
+        {
+            refused.push(FieldError {
+                field: "scraper_addon_url",
+                message: "The address can hold the old token, so a new token needs the address \
+                          typed again, or Clear ticked."
+                    .to_string(),
+            });
+        }
+        let scraper_addon_url = self.scraper_addon_url.applied_to(&old.scraper_addon_url);
+        let scraper_proxy_url = self.scraper_proxy_url.applied_to(&old.scraper_proxy_url);
+        let kept = |edit: &SecretEdit, sentence: &str, form: &str| match edit {
+            SecretEdit::Keep => format!("{sentence} {form}"),
+            _ => form.to_string(),
+        };
+        let addon_refused = refused.iter().any(|e| e.field == "scraper_addon_url");
+        if let Some(address) = &scraper_addon_url {
+            if !addon_refused && crate::scraper::check_search_address(address).is_err() {
+                refused.push(FieldError {
+                    field: "scraper_addon_url",
+                    message: kept(
+                        &self.scraper_addon_url,
+                        "The address that is set cannot be used.",
+                        ADDRESS_FORM,
+                    ),
+                });
+            }
+        }
+        if let Some(proxy) = &scraper_proxy_url {
+            if crate::scraper::build_http_client(Some(proxy)).is_err() {
+                refused.push(FieldError {
+                    field: "scraper_proxy_url",
+                    message: kept(
+                        &self.scraper_proxy_url,
+                        "The proxy address that is set cannot be used.",
+                        PROXY_FORM,
+                    ),
+                });
+            }
+        }
+        if !refused.is_empty() {
+            return Err(refused);
+        }
+        Ok(DebridSettings {
+            provider,
+            token,
+            scraper_addon_url,
+            scraper_proxy_url,
+            scraper_min_interval_ms: self.scraper_min_interval_ms,
+        })
+    }
+}
+
+/// The TMDB key a form holds (`tmdb_api_key`), trimmed, or `None` for a blank field, which keeps
+/// the stored key. The key has no clear: the service needs one.
+pub fn tmdb_from_form(get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    non_blank(get("tmdb_api_key").as_deref())
+}
+
+/// The Jellyfin group a form holds: a clear (`jellyfin_clear` ticked), or the address
+/// (`jellyfin_url`), the key (`jellyfin_api_key`, `None` for a blank field, which keeps the stored
+/// one) and the folder Jellyfin finds the library in (`jellyfin_rclone_mount_path`), each trimmed.
+/// The address and the folder are drawn with their stored values, so a blank one is blank. Its
+/// `Debug` shows no key.
+#[derive(Clone, PartialEq, Eq)]
+pub enum JellyfinForm {
+    Clear,
+    Set {
+        url: Option<String>,
+        api_key: Option<String>,
+        rclone_mount_path: Option<String>,
+    },
+}
+
+impl std::fmt::Debug for JellyfinForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            JellyfinForm::Clear => f.write_str("Clear"),
+            JellyfinForm::Set {
+                url,
+                api_key,
+                rclone_mount_path,
+            } => f
+                .debug_struct("Set")
+                .field("url", url)
+                .field("api_key", &redacted(api_key))
+                .field("rclone_mount_path", rclone_mount_path)
+                .finish(),
+        }
+    }
+}
+
+/// The Jellyfin group a form holds ([`JellyfinForm`]).
+pub fn jellyfin_from_form(
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<JellyfinForm, Vec<FieldError>> {
+    let mut f = FormFields::new(get);
+    let clear = f.switch("jellyfin_clear");
+    let form = if clear {
+        JellyfinForm::Clear
+    } else {
+        JellyfinForm::Set {
+            url: f.text("jellyfin_url"),
+            api_key: f.text("jellyfin_api_key"),
+            rclone_mount_path: f.text("jellyfin_rclone_mount_path"),
+        }
+    };
+    f.finish(form)
+}
+
+impl JellyfinForm {
+    /// The record's Jellyfin values once this form is applied to `old`, the values stored now: none
+    /// for a clear, or the values sent, the key kept while blank. Values that are the record's as
+    /// they are go through, even a record holding two of the three; otherwise each missing value is
+    /// refused, since Jellyfin needs all three.
+    pub fn apply(&self, old: &JellyfinSettings) -> Result<JellyfinSettings, Vec<FieldError>> {
+        let JellyfinForm::Set {
+            url,
+            api_key,
+            rclone_mount_path,
+        } = self
+        else {
+            return Ok(JellyfinSettings::default());
+        };
+        let new = JellyfinSettings {
+            url: url.clone(),
+            api_key: api_key.clone().or_else(|| old.api_key.clone()),
+            rclone_mount_path: rclone_mount_path.clone(),
+        };
+        if new == *old {
+            return Ok(new);
+        }
+        let refused: Vec<FieldError> = [
+            (
+                "jellyfin_url",
+                &new.url,
+                "Type Jellyfin's address, such as http://jellyfin:8096. To stop using Jellyfin, \
+                 tick Clear instead.",
+            ),
+            (
+                "jellyfin_api_key",
+                &new.api_key,
+                "Type an API key from Jellyfin's dashboard.",
+            ),
+            (
+                "jellyfin_rclone_mount_path",
+                &new.rclone_mount_path,
+                "Type the folder Jellyfin finds the library in, such as /media.",
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, value, _)| non_blank(value.as_deref()).is_none())
+        .map(|(field, _, message)| FieldError {
+            field,
+            message: message.to_string(),
+        })
+        .collect();
+        if refused.is_empty() {
+            Ok(new)
+        } else {
+            Err(refused)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2552,7 +2917,12 @@ mod tests {
         use LibraryIn::{Empty, HeldByNewAccount, NotHeldByNewAccount};
         use ProviderKind::{RealDebrid, TorBox};
         let stored = account(Some("1001"));
-        for record in [debrid(Some("torbox")), debrid(None)] {
+        // A provider name this build does not know reads as none.
+        for record in [
+            debrid(Some("torbox")),
+            debrid(None),
+            debrid(Some("premiumize")),
+        ] {
             let named = format!("{:?}", record.provider);
             for listing in [HeldByNewAccount, NotHeldByNewAccount] {
                 assert_eq!(
@@ -2575,7 +2945,11 @@ mod tests {
                 "the same id at the other provider is another account"
             );
         }
-        for record in [debrid(Some("torbox")), debrid(None)] {
+        for record in [
+            debrid(Some("torbox")),
+            debrid(None),
+            debrid(Some("premiumize")),
+        ] {
             for (provider, id) in [(TorBox, "2002"), (RealDebrid, "1001"), (TorBox, "1001")] {
                 assert_eq!(
                     debrid_change(&stored, &record, provider, id, Empty),
@@ -2595,7 +2969,11 @@ mod tests {
         use LibraryIn::{Empty, HeldByNewAccount, NotHeldByNewAccount};
         use ProviderKind::{RealDebrid, TorBox};
         let none = account(None);
-        for record in [debrid(Some("torbox")), debrid(None)] {
+        for record in [
+            debrid(Some("torbox")),
+            debrid(None),
+            debrid(Some("premiumize")),
+        ] {
             let named = format!("{:?}", record.provider);
             assert_eq!(
                 debrid_change(&none, &record, TorBox, "3003", HeldByNewAccount),
@@ -2618,6 +2996,47 @@ mod tests {
             debrid_change(&none, &tb, RealDebrid, "3003", HeldByNewAccount),
             Move
         );
+    }
+
+    /// Decision 5 of the page: `listing_decides` says the new token's listing is consulted exactly
+    /// where `debrid_change` reads it, over `debrid_change`'s own tables: with no stored account,
+    /// for a record that names the new provider, none, or a name this build does not know. Where
+    /// it says no, the answer is the same whether the listing holds the library or not.
+    #[test]
+    fn the_listing_is_consulted_exactly_where_debrid_change_reads_it() {
+        use LibraryIn::{HeldByNewAccount, NotHeldByNewAccount};
+        use ProviderKind::{RealDebrid, TorBox};
+        for stored in [account(Some("1001")), account(None)] {
+            for record in [
+                debrid(Some("torbox")),
+                debrid(Some("realdebrid")),
+                debrid(None),
+                debrid(Some("premiumize")),
+            ] {
+                for new in [TorBox, RealDebrid] {
+                    for id in ["1001", "2002"] {
+                        let held = debrid_change(&stored, &record, new, id, HeldByNewAccount);
+                        let not = debrid_change(&stored, &record, new, id, NotHeldByNewAccount);
+                        assert_eq!(
+                            listing_decides(&stored, &record, new),
+                            held != not,
+                            "{stored:?} {:?} {new:?} {id}",
+                            record.provider
+                        );
+                    }
+                }
+            }
+        }
+        let none = account(None);
+        assert!(listing_decides(&none, &debrid(Some("torbox")), TorBox));
+        assert!(listing_decides(&none, &debrid(None), RealDebrid));
+        assert!(listing_decides(&none, &debrid(Some("premiumize")), TorBox));
+        assert!(!listing_decides(&none, &debrid(Some("torbox")), RealDebrid));
+        assert!(!listing_decides(
+            &account(Some("1001")),
+            &debrid(Some("torbox")),
+            TorBox
+        ));
     }
 
     /// An identity naming the server `server` and no account.
@@ -3489,17 +3908,21 @@ mod tests {
             audio_language_note(" NO ").as_deref(),
             Some(
                 "no is Norwegian, so a release with no Norwegian track is rejected. Use \
-                 'original' for the title's languages; to keep Norwegian without this warning, \
-                 write 'nor'."
+                 'original' for the title's languages, or 'nor' to mean Norwegian."
             )
         );
         assert_eq!(
             subtitle_language_note("na").as_deref(),
             Some(
                 "na is Nauruan, so a release with no Nauruan track is rejected. Use 'none' for no \
-                 subtitle check; to keep Nauruan without this warning, write 'nau'."
+                 subtitle check, or 'nau' to mean Nauruan."
             )
         );
+        // The advice reads right in the log and on the page alike: it speaks of no warning,
+        // which an admin reading the page may never have seen.
+        for note in [audio_language_note("no"), subtitle_language_note("na")] {
+            assert!(!note.unwrap().contains("warning"));
+        }
         for quiet in [
             "en", "eng", "original", "ORIGINAL", "", " ", "english", "und",
         ] {
@@ -3526,5 +3949,401 @@ mod tests {
                 "{logs}"
             );
         }
+    }
+
+    // ── the connection forms ─────────────────────────────────────────────────
+
+    /// A form that sends each of `pairs`, and nothing else.
+    fn sends<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            pairs
+                .iter()
+                .find(|(field, _)| *field == name)
+                .map(|(_, value)| value.to_string())
+        }
+    }
+
+    /// The record's debrid values: TorBox with the token `tok-old`, and the release search
+    /// address and proxy given.
+    fn torbox(addon: Option<&str>, proxy: Option<&str>) -> DebridSettings {
+        DebridSettings {
+            provider: Some("torbox".into()),
+            token: Some("tok-old".into()),
+            scraper_addon_url: addon.map(str::to_string),
+            scraper_proxy_url: proxy.map(str::to_string),
+            scraper_min_interval_ms: 1_000,
+        }
+    }
+
+    /// The provider form as `pairs` send it, applied to `old`.
+    fn provider_save(
+        pairs: &[(&str, &str)],
+        old: &DebridSettings,
+    ) -> Result<DebridSettings, Vec<FieldError>> {
+        debrid_from_form(&sends(pairs))?.apply(old)
+    }
+
+    /// Rule 8: a blank token, address or proxy keeps the stored one, and a ticked clear box
+    /// removes an address or a proxy. A typed value is stored trimmed.
+    #[test]
+    fn the_provider_form_keeps_a_blank_secret_and_clears_an_optional_one() {
+        let old = torbox(
+            Some("https://addon.example/torbox=tok-old"),
+            Some("http://u:pw@proxy:3128"),
+        );
+        let kept = provider_save(&[("provider", "torbox"), ("token", "  ")], &old).unwrap();
+        assert_eq!(kept, old, "a blank token, address and proxy keep all three");
+        assert_eq!(
+            provider_save(&[("provider", "torbox")], &old).unwrap(),
+            old,
+            "fields not sent keep their values too"
+        );
+        let cleared = provider_save(
+            &[
+                ("provider", "torbox"),
+                ("scraper_addon_url_clear", "on"),
+                ("scraper_proxy_url_clear", "on"),
+            ],
+            &old,
+        )
+        .unwrap();
+        assert_eq!(cleared.scraper_addon_url, None);
+        assert_eq!(cleared.scraper_proxy_url, None);
+        assert_eq!(cleared.token, old.token, "the token has no clear");
+        let typed = provider_save(
+            &[
+                ("provider", "torbox"),
+                ("token", " tok-new\n"),
+                (
+                    "scraper_addon_url",
+                    " https://addon.example/x/manifest.json ",
+                ),
+                ("scraper_proxy_url", " http://proxy:8080 "),
+                ("scraper_min_interval_ms", "2500"),
+            ],
+            &old,
+        )
+        .unwrap();
+        assert_eq!(
+            typed,
+            DebridSettings {
+                provider: Some("torbox".into()),
+                token: Some("tok-new".into()),
+                scraper_addon_url: Some("https://addon.example/x/manifest.json".into()),
+                scraper_proxy_url: Some("http://proxy:8080".into()),
+                scraper_min_interval_ms: 2_500,
+            }
+        );
+        // A clear box wins over an address typed beside it.
+        let both = provider_save(
+            &[
+                ("provider", "torbox"),
+                ("scraper_proxy_url", "http://other:1"),
+                ("scraper_proxy_url_clear", "on"),
+            ],
+            &old,
+        )
+        .unwrap();
+        assert_eq!(both.scraper_proxy_url, None);
+    }
+
+    /// The provider is one of the two this build knows; a token needs one chosen, and choosing
+    /// the other provider needs its token, since the stored token belongs to the old one (decision
+    /// 4). With no token anywhere, a form that chooses nothing keeps the record as it is.
+    #[test]
+    fn the_provider_form_chooses_a_provider_this_build_knows_and_its_token() {
+        let old = torbox(None, None);
+        for typed in ["premiumize", "real-debrid", "TorBox!"] {
+            assert_eq!(
+                refusal(debrid_from_form(&sends(&[("provider", typed)])), "provider"),
+                "Choose Real-Debrid or TorBox.",
+                "{typed}"
+            );
+        }
+        let rd = provider_save(&[("provider", "realdebrid"), ("token", "rd-tok")], &old).unwrap();
+        assert_eq!(rd.provider.as_deref(), Some("realdebrid"));
+        assert_eq!(rd.token.as_deref(), Some("rd-tok"));
+        assert_eq!(
+            refusal(provider_save(&[("provider", "realdebrid")], &old), "token"),
+            "Type the Real-Debrid token. The token that is set is for another provider."
+        );
+        let none = DebridSettings::default();
+        assert_eq!(
+            refusal(provider_save(&[("provider", "torbox")], &none), "token"),
+            "Type the TorBox token."
+        );
+        assert_eq!(
+            refusal(provider_save(&[("token", "tok")], &none), "provider"),
+            "Choose Real-Debrid or TorBox."
+        );
+        assert_eq!(
+            provider_save(
+                &[("provider", ""), ("scraper_min_interval_ms", "1000")],
+                &none
+            )
+            .unwrap(),
+            none,
+            "nothing chosen and no token: nothing changes"
+        );
+        // A record naming a provider this build does not know needs a provider and a token.
+        let unknown = DebridSettings {
+            provider: Some("premiumize".into()),
+            ..torbox(None, None)
+        };
+        assert_eq!(
+            refusal(provider_save(&[("provider", "torbox")], &unknown), "token"),
+            "Type the TorBox token. The token that is set is for another provider."
+        );
+    }
+
+    /// Rule 15: while a release search address is set, a new token, or the other provider, needs
+    /// the address typed again or cleared, because the address can hold the old token. A save
+    /// that keeps the token needs neither, and with no address set nothing is asked.
+    #[test]
+    fn a_new_token_needs_the_release_search_address_again_or_cleared() {
+        let old = torbox(Some("https://addon.example/torbox=tok-old"), None);
+        let asked = "The address can hold the old token, so a new token needs the address typed \
+                     again, or Clear ticked.";
+        for pairs in [
+            &[("provider", "torbox"), ("token", "tok-new")][..],
+            &[("provider", "realdebrid"), ("token", "rd-tok")][..],
+        ] {
+            assert_eq!(
+                refusal(provider_save(pairs, &old), "scraper_addon_url"),
+                asked,
+                "{pairs:?}"
+            );
+        }
+        let again = provider_save(
+            &[
+                ("provider", "torbox"),
+                ("token", "tok-new"),
+                ("scraper_addon_url", "https://addon.example/torbox=tok-new"),
+            ],
+            &old,
+        )
+        .unwrap();
+        assert_eq!(
+            again.scraper_addon_url.as_deref(),
+            Some("https://addon.example/torbox=tok-new")
+        );
+        let cleared = provider_save(
+            &[
+                ("provider", "torbox"),
+                ("token", "tok-new"),
+                ("scraper_addon_url_clear", "on"),
+            ],
+            &old,
+        )
+        .unwrap();
+        assert_eq!(cleared.scraper_addon_url, None);
+        // The same token typed again is no new token.
+        assert!(provider_save(&[("provider", "torbox"), ("token", "tok-old")], &old).is_ok());
+        assert!(provider_save(
+            &[("provider", "torbox"), ("token", "tok-new")],
+            &torbox(None, Some("http://proxy:1"))
+        )
+        .is_ok());
+    }
+
+    /// Rule 13: an address or a proxy is checked for form only, by the code that builds the
+    /// release search from it, whether it is typed or kept, and the message never repeats it.
+    #[test]
+    fn a_release_search_address_or_proxy_that_cannot_be_used_is_refused_without_repeating_it() {
+        let old = torbox(None, None);
+        for typed in [
+            "addon.example/torbox=tok-9f/manifest.json",
+            "ftp://tok-9f.example",
+        ] {
+            let message = refusal(
+                provider_save(
+                    &[("provider", "torbox"), ("scraper_addon_url", typed)],
+                    &old,
+                ),
+                "scraper_addon_url",
+            );
+            assert_eq!(
+                message,
+                "Type an http or https address, such as https://addon.example/manifest.json, or \
+                 tick Clear."
+            );
+        }
+        for typed in ["socks5://u:pa55@proxy:1080", "proxy:3128"] {
+            let message = refusal(
+                provider_save(
+                    &[("provider", "torbox"), ("scraper_proxy_url", typed)],
+                    &old,
+                ),
+                "scraper_proxy_url",
+            );
+            assert_eq!(
+                message,
+                "Type an http or https proxy address, such as http://user:password@host:3128, or \
+                 tick Clear. A socks proxy cannot be used.",
+                "{typed}"
+            );
+            assert!(!message.contains("pa55"));
+        }
+        // A stored value that cannot be used is refused too, so that a save which keeps it does
+        // not fail when the release search is built; clearing it goes through.
+        let bad = torbox(Some("addon.example"), Some("socks5://proxy:1"));
+        let errors = provider_save(&[("provider", "torbox")], &bad).unwrap_err();
+        let fields: Vec<&str> = errors.iter().map(|e| e.field).collect();
+        assert_eq!(fields, ["scraper_addon_url", "scraper_proxy_url"]);
+        assert!(errors[0]
+            .message
+            .starts_with("The address that is set cannot be used."));
+        assert!(errors[1]
+            .message
+            .starts_with("The proxy address that is set cannot be used."));
+        let fixed = provider_save(
+            &[
+                ("provider", "torbox"),
+                ("scraper_addon_url_clear", "on"),
+                ("scraper_proxy_url_clear", "on"),
+            ],
+            &bad,
+        )
+        .unwrap();
+        assert_eq!(fixed, torbox(None, None));
+    }
+
+    /// The minimum interval takes what `SCRAPER_MIN_INTERVAL_MS` took, and each clear box takes
+    /// what a checkbox takes.
+    #[test]
+    fn the_provider_forms_interval_and_clear_boxes_take_what_their_variables_took() {
+        let read = |get: &dyn Fn(&str) -> Option<String>| debrid_from_form(get);
+        number_field(
+            "scraper_min_interval_ms",
+            &read,
+            &|f: &DebridForm| f.scraper_min_interval_ms,
+            (1_000, 100, 60_000),
+            "Type a whole number of milliseconds, from 100 to 60000.",
+            None,
+        );
+        switch_field("scraper_addon_url_clear", &read, &|f: &DebridForm| {
+            f.scraper_addon_url == SecretEdit::Clear
+        });
+        switch_field("scraper_proxy_url_clear", &read, &|f: &DebridForm| {
+            f.scraper_proxy_url == SecretEdit::Clear
+        });
+    }
+
+    /// The TMDB form: a typed key, trimmed, or none for a blank field, which keeps the stored one.
+    #[test]
+    fn the_tmdb_form_gives_the_typed_key_or_keeps_the_stored_one() {
+        assert_eq!(
+            tmdb_from_form(&sends(&[("tmdb_api_key", " key-1\n")])).as_deref(),
+            Some("key-1")
+        );
+        assert_eq!(tmdb_from_form(&sends(&[("tmdb_api_key", "  ")])), None);
+        assert_eq!(tmdb_from_form(&sends(&[])), None);
+    }
+
+    /// The Jellyfin form: the address and the mount path are shown, so what is sent is what is
+    /// stored, and the key is a secret, kept while blank. A connection needs all three, a clear
+    /// removes all three, and a form that changes nothing is the record as it is, even one that
+    /// holds two of the three.
+    #[test]
+    fn the_jellyfin_form_needs_all_three_values_or_a_clear() {
+        let old = JellyfinSettings {
+            url: Some("http://jellyfin:8096".into()),
+            api_key: Some("jf-old".into()),
+            rclone_mount_path: Some("/media".into()),
+        };
+        let save = |pairs: &[(&str, &str)], old: &JellyfinSettings| {
+            jellyfin_from_form(&sends(pairs))?.apply(old)
+        };
+        let shown = [
+            ("jellyfin_url", "http://jellyfin:8096"),
+            ("jellyfin_rclone_mount_path", "/media"),
+        ];
+        assert_eq!(save(&shown, &old).unwrap(), old, "the key is kept");
+        let typed = save(
+            &[
+                ("jellyfin_url", " http://other:8096 "),
+                ("jellyfin_api_key", " jf-new "),
+                ("jellyfin_rclone_mount_path", "/mnt/library"),
+            ],
+            &old,
+        )
+        .unwrap();
+        assert_eq!(
+            typed,
+            JellyfinSettings {
+                url: Some("http://other:8096".into()),
+                api_key: Some("jf-new".into()),
+                rclone_mount_path: Some("/mnt/library".into()),
+            }
+        );
+        assert_eq!(
+            save(&[("jellyfin_clear", "on"), shown[0]], &old).unwrap(),
+            JellyfinSettings::default(),
+            "a clear wins over the values sent beside it"
+        );
+        assert_eq!(
+            refusal(
+                save(&[("jellyfin_rclone_mount_path", "/media")], &old),
+                "jellyfin_url"
+            ),
+            "Type Jellyfin's address, such as http://jellyfin:8096. To stop using Jellyfin, \
+             tick Clear instead."
+        );
+        assert_eq!(
+            refusal(save(&[shown[0]], &old), "jellyfin_rclone_mount_path"),
+            "Type the folder Jellyfin finds the library in, such as /media."
+        );
+        // A compose install's record holds the address and the mount path and no key.
+        let two = JellyfinSettings {
+            api_key: None,
+            ..old.clone()
+        };
+        assert_eq!(save(&shown, &two).unwrap(), two, "nothing changed");
+        assert_eq!(
+            refusal(
+                save(&[shown[0], ("jellyfin_rclone_mount_path", "/mnt")], &two),
+                "jellyfin_api_key"
+            ),
+            "Type an API key from Jellyfin's dashboard."
+        );
+        assert_eq!(
+            save(&[], &JellyfinSettings::default()).unwrap(),
+            JellyfinSettings::default()
+        );
+        assert_eq!(
+            refusal(
+                jellyfin_from_form(&sends(&[("jellyfin_clear", "maybe")])),
+                "jellyfin_clear"
+            ),
+            "This box takes on or off."
+        );
+    }
+
+    /// The `Debug` of what a connection form read shows no secret it holds.
+    #[test]
+    fn the_debug_of_a_connection_form_shows_no_secret() {
+        let debrid = debrid_from_form(&sends(&[
+            ("provider", "torbox"),
+            ("token", "tok-secret-1"),
+            (
+                "scraper_addon_url",
+                "https://addon.example/torbox=tok-secret-1",
+            ),
+            ("scraper_proxy_url", "http://u:pa55@proxy:1"),
+        ]))
+        .unwrap();
+        let jellyfin = jellyfin_from_form(&sends(&[
+            ("jellyfin_url", "http://jellyfin:8096"),
+            ("jellyfin_api_key", "jf-secret-2"),
+        ]))
+        .unwrap();
+        let shown = format!(
+            "{debrid:?} {jellyfin:?} {:?}",
+            SecretEdit::Set("pa55".into())
+        );
+        for secret in ["tok-secret-1", "pa55", "jf-secret-2"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+        assert!(shown.contains("<redacted>"), "{shown}");
     }
 }

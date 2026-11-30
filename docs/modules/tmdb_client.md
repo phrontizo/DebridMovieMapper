@@ -8,7 +8,7 @@ A request reads the key once, as it starts, so every attempt of its retry budget
 With no key, every request that needs one fails at once without a request, with a 401 whose reason is "no TMDB key is set": `error_is_permanent` counts it as transient, and a search gives `SearchOutcome::Unavailable` and counts as failed for `track_search_failures`, so nothing caches "no such title" (`a_request_with_no_key_fails_without_a_request`).
 `poster` sends no key and is unaffected.
 `check_key` is `GET /authentication`, the request TMDB documents for testing a key, which changes nothing: a 2xx is `Ok`, and a rejected key is the error's 401, which is not retried (`check_key_asks_the_authentication_endpoint_with_the_key`).
-It is what `connections::test_tmdb` sends.
+It is what `Connections::test_tmdb` sends.
 `track_search_failures` reports whether a search inside a future failed; `is_well_formed_imdb_id` (`pub(crate)`) also guards the scraper; `error_is_permanent` = a 4xx other than 401, 403 and 429 (a rejected key fails every request until it is fixed, so it counts as transient: the upgrade language backfill defers, `backfill_missing_imdb_ids` stops, and the mirror's IMDB lookup trips its breaker)
 `title_card` makes one request, `/movie/{id}` or `/tv/{id}` with `append_to_response=external_ids,videos`, and `parse_title_card` turns the answer into a `TitleCard`.
 For a show the card carries the next episode, from `next_episode_to_air`, when that has a season, an episode and a real date.

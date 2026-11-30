@@ -285,7 +285,7 @@ impl LangCode {
                 language, three, ..
             } => Some(format!(
                 "{language}, so a release with no {language} track is rejected. Use '{fallback}' \
-                 for {fallback_means}; to keep {language} without this warning, write '{three}'"
+                 for {fallback_means}, or '{three}' to mean {language}"
             )),
             LangCode::Unknown(_) => Some(
                 "not a language code this build knows; using it as written. If it is misspelt, \

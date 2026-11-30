@@ -275,45 +275,55 @@ First-start setup shows the same table as its finished titles screen (see "First
 
 ## Settings
 
-`pages/settings.rs` serves the admin's Settings page, which edits four groups of the settings record: quality, the library, upgrades and clean-up, and the advanced values (`settings.md`).
+`pages/settings.rs` serves the admin's Settings page, which edits every group of the settings record (`settings.md`): first the three connections, the provider with its token and the release search, the TMDB key and Jellyfin, then quality, the library, upgrades and clean-up, and the advanced values.
 Every route answers 403 ("Admins only") to a signed-in user who is not an admin, judged from the user record read for the request, as the users page does, and without a session a GET is redirected to sign-in and a POST answers 401.
 
 | Route | What it does |
 |---|---|
-| `GET /ui/settings` | The four groups, each a form with its own Save, showing the stored record. |
+| `GET /ui/settings` | The seven groups, each a form with its own Save, showing the stored record and no secret. |
+| `POST /ui/settings/debrid` | Tests and saves the provider, its token, the release search address and its proxy, and the time between release searches. |
+| `POST /ui/settings/tmdb` | Tests and saves the TMDB key. |
+| `POST /ui/settings/jellyfin` | Tests and saves Jellyfin's address, key and library folder, or clears the connection. |
 | `POST /ui/settings/quality` | Saves the highest resolution, the audio and subtitle languages, and the two preferences. |
 | `POST /ui/settings/library` | Saves the removal delay, the searches per run and the episode file names. |
 | `POST /ui/settings/upgrades` | Saves the upgrade interval, the titles per pass, the idle time and the two removal switches. |
 | `POST /ui/settings/advanced` | Saves the four intervals, the two fetch timeouts, the releases tried per fetch and the size of the first read. |
+| `POST /ui/settings/confirm` | Confirms a move to another account or server that a connection's save asked about. |
 
 Any other path under `/ui/settings` answers 404.
 The page shows the stored record, read once per request (`settings::load`), since the record holds each value as it was typed.
 When the record cannot be read, or the database holds none, the page answers 503 with "The settings could not be read. Try again."
 Each field that is typed or chosen shows its default beside its label, taken from `Settings::default()`, apart from the titles per upgrade pass, whose label says that a blank is no limit.
 The highest resolution and the episode file names are choices among the values the record stores (`settings::RESOLUTION_CHOICES`, `settings::EPISODE_NAMES_CHOICES`); a stored value outside them, which only a hand-edited record holds, is offered too and stays chosen.
-A number is a text field with `inputmode="numeric"`, the upgrade interval a plain text field, since it also takes `off`, and each switch a checkbox sent as `on`.
+The provider is a choice of Real-Debrid and TorBox (`settings::PROVIDER_CHOICES`), with "Choose a provider" chosen while the record names none.
+A number is a text field with `inputmode="numeric"`, the upgrade interval a plain text field, since it also takes `off`, each switch and each clear box a checkbox sent as `on`, and each secret a password field.
 
-A save reads its group with the group's form function (`settings::quality_from_form` and the three beside it), so a field takes what its environment variable took and refuses what that variable's parser would have clamped or replaced (rule 7).
+A save of one of the four groups that are not connections reads its group with the group's form function (`settings::quality_from_form` and the three beside it), so a field takes what its environment variable took and refuses what that variable's parser would have clamped or replaced (rule 7).
 A blank field takes its default, and a checkbox the form does not send is off.
 The save then goes through `AppState::change_settings` (`app_state.md`), which loads the record as it is stored at that moment and assigns this group only, so two admins who save different groups keep each other's changes, and so does a save that follows a scan tick's identity write.
-A save that goes through redirects to `/ui/settings?saved=<group>`, and the page then says the group is saved and when its values apply (rules 19 and 21):
+A save that goes through redirects to `/ui/settings?saved=<group>`, and the page then says the group is saved and when its values apply (rules 19 to 21):
 
 | Group | The notice |
 |---|---|
+| debrid | "The provider and release search settings are saved and in use from now." |
+| tmdb | "The TMDB key is saved and in use from now." |
+| jellyfin | "The Jellyfin settings are saved and in use from now." |
 | quality | "The quality settings are saved. They apply from the next run of each job." |
 | library | "The library settings are saved. They apply from the next run of each job, and new episode file names once nothing in the library has been read for the idle time." |
 | upgrades | "The upgrade and clean-up settings are saved. They apply from the next run of each job, and the interval from the next wait." |
 | advanced | "The advanced settings are saved. They apply from the next run of each job, the intervals from the next wait, and the first read's size from the next file opened." |
 
-Any other `saved` value says nothing.
+A connection's form that changes nothing saves and tests nothing, and redirects to `/ui/settings?unchanged=<group>`, which says "Nothing in the TMDB settings was changed, so nothing was saved." with the group's name.
+Clearing Jellyfin redirects to `/ui/settings?cleared=jellyfin`, which says "The Jellyfin connection is cleared, and the service no longer uses Jellyfin."
+Any other query says nothing.
 A save that goes through is logged at info with the user's id and the group, and no value.
 
 A refused save answers 400 and draws the page again, and nothing is saved: the record, the clients and the running configuration stay as they were.
-Above the refused group's fields, "Nothing in this group was saved. The message beside each marked field says why." is shown with `role="alert"`.
-The group shows the values its form sent, and each message sits under its field in a `p.problem` whose id is `<field>-error`.
+Above the refused group's fields, "Nothing in this group was saved. The message beside each marked field says why." is shown with `role="alert"`, or a connection's own sentence (below).
+The group shows the values its form sent, apart from its secrets, whose fields are drawn empty, and each message sits under its field in a `p.problem` whose id is `<field>-error`.
 That field carries `aria-invalid="true"` and an `aria-describedby` that names the message, and its sentence (`<field>-hint`) when it has one.
-The other three groups show the stored values.
-When the record cannot be read at the save, the database holds none, or the store refuses the write, the page answers 500 with "The settings could not be saved, and nothing was changed. Try again.", and the error goes to the log at warn.
+The other groups show the stored values.
+When the record cannot be read at the save, the database holds none, the store refuses the write, a client cannot be built, or, for a Jellyfin save, the users cannot be read, the page answers 500 with "The settings could not be saved, and nothing was changed. Try again.", and the error goes to the log at warn.
 
 Three switches delete (rule 9): the upgrade engine, which is on while the upgrade interval is not 0, removing duplicates, and replacing copies above the highest resolution.
 Each carries a sentence that says what it deletes:
@@ -333,18 +343,77 @@ The fields that can bring a removal forward carry a sentence and no tick (rule 1
 - The highest resolution: "A change can bring a deletion forward. When you raise it, the upgrade engine can replace copies with ones of a higher resolution. When you lower it while copies above the highest resolution are replaced (under upgrades and clean-up), the copies above the new limit are replaced. A copy that is replaced is deleted."
 - The audio language: "A change can bring a deletion forward. Removing duplicates chooses which copy to keep by the audio language, and the upgrade engine which release to adopt, so a copy already in the library can be deleted. Each copy still being checked is also checked against the new language, and one that fails is deleted."
 - The subtitle language: "A change can bring a deletion forward. Each copy still being checked is checked against the new language, and one that fails is deleted. The upgrade engine adopts only a release that passes this check, so after a change it can adopt a release the old language held back, and it deletes the copy that release replaces."
+- The removal delay: "A title on no list leaves the library this long after its last entry came off. Shortening it brings forward the removal of every title already leaving."
 
 Before those sentences, each language field says what it takes, in the words the form function refuses with (`settings::audio_language_takes`, `settings::subtitle_language_takes`): "Type original for the title's languages, or a language code such as en or eng." and "Type none or off for no subtitle check, or a language code such as en or eng."
 While a language field holds a code the start-up warning would be about (`no`, `na`, or three letters the probe does not know), whether stored or typed, a note beside it in `p.caution` gives the warning's advice (`settings::audio_language_note`), and the field's `aria-describedby` names it; the value is still taken.
-The stall and dead-fetch timeouts say that when the time passes the copy is deleted and another release is fetched in its place.
-- The removal delay: "A title on no list leaves the library this long after its last entry came off. Shortening it brings forward the removal of every title already leaving."
 
 The episode file names carry rule 11's sentence: "Changing it renames every episode file, and a media server then reads the library again. The files are renamed once nothing in the library has been read for the idle time under upgrades and clean-up."
+Before it, the field says what each naming does, in the words the record stores (`config::EPISODE_FILE_NAMES_WORDS`): "canonical names each episode file from the episode it holds, such as Show (2010) - S01E02.mkv, and original keeps the file's own name."
 
-`group_fields(group, values, errors, ticks)` draws one group's fields with no form and no Save around them, so that setup can put them in a form of its own.
-The values come through a lookup by field name, which `stored_values` gives for a record, the messages from `errors`, and a tick only for each switch in `ticks`.
-`.settings` in `app.css` draws each group as a box, indents a tick under its switch, shows a note in the warning colour, and outlines a refused control in the problem colour.
-`sending_each_form_back_as_the_page_drew_it_changes_nothing` reads each form's controls out of the page, sends them back, and finds the stored record unchanged, so the page, the record and the form functions name every field alike.
+The stall and dead-fetch timeouts say that when the time passes the copy is deleted and another release is fetched in its place, unless the title is leaving the library or first-start setup is not finished (`acquire.md`).
+
+`group_fields(group, values, errors, ticks, set)` draws one group's fields with no form and no Save around them, so that setup can put them in a form of its own.
+The values come through a lookup by field name, which `stored_values` gives for a record, the messages from `errors`, a tick only for each switch in `ticks`, and whether each secret is stored from `set`, which `secrets_set` gives for a record.
+A secret's field shows no value whatever `values` gives, so neither a stored nor a typed secret reaches the page.
+`.settings` in `app.css` draws each group as a box, indents a tick under its switch, frames whether a secret is set, shows a note in the warning colour beside a field or above a group, outlines a refused control in the problem colour, and spaces the list on a confirmation page.
+`sending_each_form_back_as_the_page_drew_it_changes_nothing` reads each form's controls out of the page, sends them back, and finds the stored record unchanged, so the page, the record and the form functions name every field alike; each connection's form then says nothing changed and tests nothing.
+
+### The connections
+
+The provider token, the TMDB key, the Jellyfin key, the release search address and its proxy are never shown, on any response (rule 8).
+Each is a password field drawn empty, also after a refused save, with "Set" or "Not set" beside its label (`secret_is_set`), and a blank field keeps the stored value.
+The release search address, its proxy and the Jellyfin connection as a whole each have a clear box; the token and the TMDB key have none.
+Jellyfin's address and library folder are shown, since rule 8 does not list them.
+While the record holds a token, a release search or a Jellyfin connection and its holder holds no client, which is what a start leaves when a stored value builds none (`connections.md`), a sentence above the group says so: "The token that is set cannot be used, so nothing in the library can be read or fetched until one that works is saved.", "The release search that is set cannot be used, so no release can be found until its address or proxy is changed." or "The Jellyfin connection that is set cannot be used. Type its address and key again, or clear it." (`a_stored_connection_that_cannot_be_used_says_so`).
+`no_response_or_log_line_holds_a_stored_or_a_typed_secret` looks for every stored and typed secret, and every account and server id, in the plain page, in the pages after a valid save, a refused one and a move to confirm, and in what was logged at any level meanwhile.
+
+A connection's save (`save_connection`) takes these steps in order, and only the last holds the saves lock:
+
+1. It reads the form and the stored record, and refuses what the form shows to be wrong against the record, with no request (`settings::DebridForm::apply`, `settings::JellyfinForm::apply`).
+   A form that changes nothing ends here, saying so.
+2. It tests the connection, with no lock held (rule 12), so the lock is never held across a test of 15 seconds or a listing of 60, and other saves and a scan tick's identity write go on meanwhile.
+3. Through `AppState::change_settings`, it applies the form again to the record as it is stored then, decides whether the new values are the account or the server the record holds or a move, and saves, recording the account's or the server's id in the same save.
+   Under the lock, values other than the record's must be the ones the test tested, or another save changed the record meanwhile, and nothing is saved.
+
+The provider's form tests the token only when the provider or the token changes, so that a provider that is down does not stop an admin from correcting the release search (`a_blank_secret_keeps_the_stored_one_and_a_clear_removes_an_optional_one`).
+Its test first finds what the library holds against the new account: the account's listing where `settings::listing_decides` says it decides, and `Store::has_owned` otherwise (`connections.md`); it then reads the account the token belongs to.
+When the library held no copy, `has_owned` is asked again just before the save, and a copy that arrived meanwhile answers 409, since the save could otherwise move the library with no confirmation (`a_change_made_while_a_connection_was_tested_saves_nothing`).
+Under the lock `settings::debrid_change` decides: a token for the same account is saved as any other value, with the account's id recorded (`a_token_for_the_same_account_is_saved_as_any_other_value`), and a token for another account, or for the other provider, while the library holds a copy is a move (`a_token_for_another_account_asks_to_confirm_a_move_while_the_library_holds_a_copy`, `the_provider_can_be_chosen_at_any_time_and_the_other_one_is_a_move`).
+The TMDB form tests a key when one is typed that is not the stored key.
+The Jellyfin form tests the connection when any of its three values changes.
+Before it decides, with no server id in the record and a connection set, it reads the present server's id once through the client the holder holds (`Connections::present_server_id`), records it (`AppState::record_identity`), and decides with it, so the same server at a new address is saved; a server that does not answer leaves none, and a new server is then a move (`with_no_server_stored_the_present_server_is_read_first`).
+Whether an admin has no local password is read from the store just before the save and passed in, since the function the save applies cannot await; a list of users that lacks the admin making the request is a read that failed, and answers 500.
+Under the lock `settings::jellyfin_change` decides: the same server is saved with its id recorded, another server is a move (`another_jellyfin_server_asks_to_confirm_a_move_that_is_not_available_yet`), and clearing, or a move, while an admin has no local password is refused (rule 17, `clearing_or_moving_jellyfin_while_an_admin_has_no_password_is_refused`).
+A clear removes the three values and keeps the server's id, so a server set later is still told from this one.
+A save that leaves Jellyfin's values as they are never meets rule 17's refusal.
+
+A failed test, a rule and a record changed meanwhile each answer with one sentence, which names its connection and quotes no error, token, key or address (`a_connection_that_fails_its_test_saves_nothing_and_says_why`, `a_service_that_cannot_be_reached_saves_nothing_and_says_so`, `a_provider_that_does_not_answer_saves_nothing_within_the_tests_bound`):
+
+| What happened | Status | Where | What the page says |
+|---|---|---|---|
+| The provider refused the token | 400 | under the token | "That token cannot be used with TorBox, so nothing was saved. Check that it was copied in full." |
+| The provider could not be reached, for the account or its listing | 503 | above the form | "TorBox could not be reached, so the token could not be tested and nothing was saved. Try again later." |
+| TMDB refused the key | 400 | under the key | "That key cannot be used with TMDB, so nothing was saved. Check that it was copied in full." |
+| TMDB could not be reached | 503 | above the form | "TMDB could not be reached, so the key could not be tested and nothing was saved. Try again later." |
+| Jellyfin refused the address or the key | 400 | above the form | "That address and key cannot be used with Jellyfin, so nothing was saved. Check that the address starts with http:// or https:// and that the key was copied in full." |
+| Jellyfin could not be reached | 503 | above the form | "Jellyfin could not be reached at that address, so the connection could not be tested and nothing was saved. Check the address, or try again later." |
+| Rule 17 | 400 | above the form | `settings::JELLYFIN_CHANGE_REFUSED` |
+| The record or the library changed while the test ran | 409 | above the form | "These settings, or the library, changed while the new values were being tested, so nothing was saved. Look at them again and save once more." |
+
+The provider's sentences name Real-Debrid or TorBox, whichever the form chose.
+A saved connection is in use at once: the next call through `AppState::provider` goes to the new client, the Jellyfin holder holds the new server's client, and TMDB has the new key (rule 20, `a_saved_connection_is_in_use_at_once`).
+
+A move saves nothing.
+The page answers 200 with a page that asks the admin to confirm it: "Move the library to another account?" or "Move to another Jellyfin server?", a sentence saying what the move is, then "When you confirm:" and what it does, rules 30 to 35 for an account and rules 37 and 39 to 43 for a server (rule 38 refuses the move before this page is drawn).
+Its form sends only an id, `move`, and the page holds neither the token nor the key, nor an account or a server id.
+`PendingMoves`, on the UI service, holds the change under that id in memory: a random 64-hex-character id (`auth::new_token`), bound to the admin who made it, usable once, gone after ten minutes or a restart, never stored or logged, with a `Debug` that shows no secret and no id (`a_move_waits_for_its_admins_confirmation_once_and_for_ten_minutes`).
+An admin holds one at a time: a new move replaces the one they held.
+`POST /ui/settings/confirm` takes the change the id names; one that is unknown, used, expired or another admin's redirects to `/ui/settings?confirmation=gone`, which says "That confirmation can no longer be used: it was used already, it is more than ten minutes old, or it is another admin's. Nothing was changed.", and another admin's stays held for its own.
+Neither move is built yet: `start_account_move` and `start_server_move` answer 501, "Moving the library to another account is not available yet, so nothing was saved: the library stays in the account it is in, with the token that is set." or "Moving to another Jellyfin server is not available yet, so nothing was saved: the service keeps the Jellyfin connection that is set.", and save nothing (`confirming_a_move_answers_that_it_is_not_available_and_saves_nothing`).
+Those two functions are where the moves will start.
+
+The page's tests reach no real host: they send the provider's and TMDB's requests to loopback servers through `Connections::send_to` (`connections.md`), and type the addresses of fake Jellyfin servers.
 
 ## Jellyfin webhook
 
@@ -591,3 +660,4 @@ A signed-in page is handed a `Ctx`: the `AppState`, the request's reading of the
 Every page works without the script.
 
 Pages say "the library", and never "account", "torrent", "debrid" or "cached".
+The Settings page may name the provider (Real-Debrid, TorBox), its token and its account, since those are what the admin types; the users page speaks of Jellyfin accounts in the same way.

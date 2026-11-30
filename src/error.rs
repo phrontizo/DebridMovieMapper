@@ -39,7 +39,8 @@ pub enum AppError {
         status: reqwest::StatusCode,
     },
 
-    /// A connection test could not read what it needed from the service (`connections::library_in`).
+    /// A connection test could not read what it needed from the service
+    /// (`Connections::library_in`).
     #[error("{0}")]
     Connection(#[from] ConnectionFailure),
 
@@ -50,9 +51,10 @@ pub enum AppError {
     SettingsRecord(String),
 }
 
-/// Why a connection test failed (`connections::test_debrid`, `test_tmdb`, `test_jellyfin` and
-/// `library_in`), as the Settings page tells the admin. It holds nothing the service answered,
-/// so it can carry no token, key, address or account detail.
+/// Why a connection test failed (`Connections::test_debrid`, `Connections::test_tmdb`,
+/// `connections::test_jellyfin` and `Connections::library_in`), as the Settings page tells the
+/// admin. It holds nothing the service answered, so it can carry no token, key, address or account
+/// detail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ConnectionFailure {
     /// The service answered and turned the request down: a status from 400 to 499 other than 408
@@ -130,9 +132,10 @@ mod tests {
     }
 
     /// A connection test tells the admin "refused" for an answer that turns the value down, and
-    /// "could not be reached" for anything else: no answer, throttling, the service's own trouble.
+    /// "could not be reached" for anything else: no answer, a request that took too long (408),
+    /// throttling (429), the service's own trouble.
     #[test]
-    fn a_client_error_other_than_429_is_a_refusal_and_everything_else_is_unreachable() {
+    fn a_client_error_other_than_408_and_429_is_a_refusal_and_everything_else_is_unreachable() {
         use reqwest::StatusCode;
         for refused in [400, 401, 403, 404, 422] {
             let status = StatusCode::from_u16(refused).unwrap();
