@@ -622,7 +622,8 @@ enum Handled {
     /// being asked for.
     NotYet,
     /// It needs an add and none was made this run: the run's asking had ended (its limit, or two
-    /// refusals with no add taken), or the add could not start (another staging holds its intent).
+    /// refusals since its last add taken), or the add could not start (another staging holds its
+    /// intent).
     NotAsked,
     /// The provider is busy: nothing more is asked for this run.
     Busy,
@@ -809,13 +810,16 @@ fn count_refused(refused: &mut Vec<RefusedHere>, state: &mut MoveState) {
 /// counting against its limit. An add in the same run that the account takes, or refuses for its
 /// own release, before the refusal or after it, shows that the account takes adds, so the refusal
 /// was about the release: it counts one failed add ([`count_refused`]), at once when that add came
-/// first. Two releases set aside with no such add end the asking: the rest of the list is walked
-/// with no add, to learn whether another release needs one. A run with no such add counts the
-/// refusals only when it walked the whole list and no other release needs an add (one past the
-/// limit or the end of the asking, one whose add could not start, or one whose add failed with no
-/// refusal and did not give it up); a run cut short by a busy provider or a waiting switch counts
-/// nothing. Every release a 401 or a 403 refused in the run, and still waiting, then moves behind
-/// the rest of the list in the order it was refused, so the next run starts with the others.
+/// first. Two adds refused with a 401 or a 403 since the run's last such add, or since its start
+/// when it has none, end the asking: the rest of the list is walked with no add, to learn whether
+/// another release needs one. So a lapse in the middle of a run counts against two releases at
+/// most, and two refused for their own sake, one after the other, leave the releases behind them
+/// to the next run. A run with no such add counts the refusals only when it walked the whole list
+/// and no other release needs an add (one past the limit or the end of the asking, one whose add
+/// could not start, or one whose add failed with no refusal and did not give it up); a run cut
+/// short by a busy provider or a waiting switch counts nothing. Every release a 401 or a 403
+/// refused in the run, and still waiting, then moves behind the rest of the list in the order it
+/// was refused, so the next run starts with the others.
 ///
 /// It first reads the move's state, the owned records, the lists and the new account's listing;
 /// when one cannot be read, or the listing is a suspect empty one, it handles nothing and the next
@@ -891,6 +895,9 @@ pub async fn run_once(app: &AppState) -> usize {
     // Whether an add in this run was taken, or refused for its own release: the account takes
     // adds, so a 401 or a 403 in this run was about its release.
     let mut adds_taken = false;
+    // How many adds were refused with a 401 or a 403 since the run's last add taken (or refused
+    // for its own release), or since its start when it took none. Two end the asking.
+    let mut refused_since_taken = 0;
     // Whether the run stopped before it walked the whole list, and whether another release still
     // needs an add: either leaves a refusal with nothing to compare it with uncounted.
     let (mut cut_short, mut another_needs_an_add) = (false, false);
@@ -901,9 +908,8 @@ pub async fn run_once(app: &AppState) -> usize {
             cut_short = true;
             break;
         }
-        // Two releases refused with no add taken end the asking; the walk goes on.
-        let asking_ended = !adds_taken && refused.len() >= 2;
-        let may_ask = asked < RELEASES_PER_RUN && !asking_ended;
+        // Two adds refused since the last one taken end the asking; the walk goes on.
+        let may_ask = asked < RELEASES_PER_RUN && refused_since_taken < 2;
         match handle(app, &item, &reads, may_ask).await {
             Handled::BroughtOver => {
                 state.brought_over += 1;
@@ -918,6 +924,7 @@ pub async fn run_once(app: &AppState) -> usize {
                 handled += 1;
                 asked += 1;
                 adds_taken = true;
+                refused_since_taken = 0;
                 count_refused(&mut refused, &mut state);
             }
             Handled::Asked => {
@@ -925,6 +932,7 @@ pub async fn run_once(app: &AppState) -> usize {
                 asked += 1;
                 kept.push(item);
                 adds_taken = true;
+                refused_since_taken = 0;
                 count_refused(&mut refused, &mut state);
             }
             Handled::AddFailed => {
@@ -956,6 +964,7 @@ pub async fn run_once(app: &AppState) -> usize {
             Handled::AuthRefused(status) => {
                 handled += 1;
                 asked += 1;
+                refused_since_taken += 1;
                 refused.push(RefusedHere {
                     item,
                     status,
@@ -963,11 +972,17 @@ pub async fn run_once(app: &AppState) -> usize {
                 });
                 if adds_taken {
                     count_refused(&mut refused, &mut state);
-                } else if refused.len() == 2 {
+                }
+                if refused_since_taken == 2 {
+                    let took = if adds_taken {
+                        "since the last one it took"
+                    } else {
+                        "and took none"
+                    };
                     warn!(
-                        "move: the new account refused two adds in this run and took none \
-                         ({status}), which points to the token or the account; no more adds are \
-                         sent this run"
+                        "move: the new account refused two adds in this run {took} ({status}), \
+                         which points to the token or the account; no more adds are sent this \
+                         run"
                     );
                 }
             }
@@ -3220,8 +3235,8 @@ mod tests {
     }
 
     /// Point 2, proof before the refusal: after an add the account took in the same run, a 401 or
-    /// a 403 counts at once and is not set aside, so two of them do not end the asking, and the
-    /// release after them is asked for.
+    /// a 403 counts at once. Two of them since that add end the asking (round 2), so the release
+    /// after them is not asked for in this run, and both refused releases move behind it.
     #[tokio::test]
     async fn a_refusal_after_an_add_taken_in_the_same_run_counts_at_once() {
         let (store, app, added) = moving(
@@ -3233,9 +3248,101 @@ mod tests {
 
         run_once(&app).await;
 
-        assert_eq!(*added.lock().unwrap(), ["a", "x", "y", "z"]);
+        assert_eq!(*added.lock().unwrap(), ["a", "x", "y"]);
         assert_eq!(waiting(&store).await, ["a", "z", "x", "y"]);
         assert_eq!(failed_adds(&store).await, [0, 0, 1, 1]);
+    }
+
+    /// Round 2: an account that takes two adds and then refuses every one, with eight more
+    /// releases waiting, gets exactly two more adds in the run. Those two releases count one
+    /// failed add each, and the other six are not asked for and count nothing, so a release among
+    /// them that already had two failed adds is still waiting.
+    #[tokio::test]
+    async fn a_lapse_in_the_middle_of_a_run_counts_against_two_releases_at_most() {
+        for status in [401, 403] {
+            let refused: Vec<String> = (1..=8).map(|i| format!("r{i}")).collect();
+            let statuses: Vec<(&str, u16)> = refused.iter().map(|h| (h.as_str(), status)).collect();
+            let mut items: Vec<(&str, u64)> = vec![("a", 1), ("b", 2)];
+            items.extend(refused.iter().zip(3u64..).map(|(h, id)| (h.as_str(), id)));
+            let (store, app, added) = moving(&["a", "b"], &statuses, &items).await;
+            // r5 has two failed adds already, from two earlier server errors.
+            let mut state = load_state(&store).await.unwrap().unwrap();
+            assert_eq!(state.waiting[6].hash, "r5");
+            state.waiting[6].failed_adds = MAX_FAILED_ADDS - 1;
+            save_state(&store, &state).await.unwrap();
+
+            let (_, logs) =
+                crate::test_log::capture_async(tracing::Level::INFO, run_once(&app)).await;
+
+            assert_eq!(
+                *added.lock().unwrap(),
+                ["a", "b", "r1", "r2"],
+                "{status}: two more adds"
+            );
+            let warned: Vec<&str> = logs
+                .lines()
+                .filter(|l| l.contains("refused two adds in this run since the last one it took"))
+                .collect();
+            assert_eq!(warned.len(), 1, "{status}: {logs}");
+            assert!(warned[0].contains("WARN"), "{status}: {}", warned[0]);
+            assert_eq!(
+                waiting(&store).await,
+                ["a", "b", "r3", "r4", "r5", "r6", "r7", "r8", "r1", "r2"],
+                "{status}"
+            );
+            assert_eq!(
+                failed_adds(&store).await,
+                [0, 0, 0, 0, 2, 0, 0, 0, 1, 1],
+                "{status}: r5 is still waiting with its two"
+            );
+            let state = load_state(&store).await.unwrap().unwrap();
+            assert_eq!(state.given_up, 0, "{status}");
+        }
+    }
+
+    /// Round 2: an add taken between two refusals starts their count again, so `[x, a, y, b, z,
+    /// c]`, with x, y and z refused and a, b and c taken, is all asked for in one run, and x, y
+    /// and z count one failed add each.
+    #[tokio::test]
+    async fn an_add_taken_between_refusals_starts_their_count_again() {
+        let (store, app, added) = moving(
+            &["a", "b", "c"],
+            &[("x", 403), ("y", 403), ("z", 403)],
+            &[("x", 1), ("a", 2), ("y", 3), ("b", 4), ("z", 5), ("c", 6)],
+        )
+        .await;
+
+        run_once(&app).await;
+
+        assert_eq!(*added.lock().unwrap(), ["x", "a", "y", "b", "z", "c"]);
+        assert_eq!(waiting(&store).await, ["a", "b", "c", "x", "y", "z"]);
+        assert_eq!(failed_adds(&store).await, [0, 0, 0, 1, 1, 1]);
+    }
+
+    /// Round 2's cost: two releases refused for their own sake behind an add taken both count,
+    /// and end the asking for the run, so the releases after them are asked for in the next run,
+    /// before the two refused ones come round again.
+    #[tokio::test]
+    async fn two_refusals_after_an_add_taken_end_the_asking_and_the_next_run_asks_for_the_rest() {
+        let (store, app, added) = moving(
+            &["a", "b", "c"],
+            &[("x", 403), ("y", 403)],
+            &[("a", 1), ("x", 2), ("y", 3), ("b", 4), ("c", 5)],
+        )
+        .await;
+
+        run_once(&app).await;
+        assert_eq!(*added.lock().unwrap(), ["a", "x", "y"]);
+        assert_eq!(waiting(&store).await, ["a", "b", "c", "x", "y"]);
+        assert_eq!(failed_adds(&store).await, [0, 0, 0, 1, 1]);
+
+        run_once(&app).await;
+        assert_eq!(
+            *added.lock().unwrap(),
+            ["a", "x", "y", "b", "c", "x", "y"],
+            "the releases after them first"
+        );
+        assert_eq!(failed_adds(&store).await, [0, 0, 0, 2, 2]);
     }
 
     /// Point 4, cut short: a run that a busy provider ends, or a switch that waits, with a release

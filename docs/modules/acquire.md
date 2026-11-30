@@ -25,6 +25,7 @@ A failed add closes it, and it is closed once the Pending and authoritative reco
 An acquire cut off mid-add therefore leaves nothing for the mirror to adopt.
 That path, from the claim to the `Pending` record and the best-effort selection, is `add_release`, which `acquire` takes for its candidate and `account_move::run_once` for a release it asks a new account for (`account_move.md`); its caller reads a provider listing first, and `add_release` answers how it ended (`Added`).
 A failed add (`Added::Failed`) says whether the provider was busy or throttled and carries the status the provider answered, so the move can tell a refusal from a failure that may pass; `acquire` reads only the first, as before.
+`add_release` logs every failed add at warn, refused or not: one the provider reports busy or throttled with the title's TMDB id and the error, and any other with the release's hash and the error.
 `forget_account` drops the stall and lookup-failure timers and the probe back-off and title-check strikes, at a switch to another debrid account (`AppState::account_changed`, `forgetting_the_account_drops_every_timer_and_strike`).
 After adding a new hash, `acquire` drops (`reap_lapsed_superseded`, store-only, with its authoritative id and selection slots, through `Store::forget_owned`) any non-manual owned record of the exact same slot whose torrent has left the listing: a same-tmdb movie, or a singleton of the requested episode.
 Packs, present copies and `Manual` records are kept.

@@ -134,16 +134,23 @@ A 401 or a 403 can be about the token or the account (a subscription that lapsed
 The run therefore sets the release aside and goes on; the refused add counts against the run's limit, as any add does.
 An add in the same run that the account takes, or refuses for its own release, shows that the account takes adds, whether it came before the refusal or after it, so the refusal was about the release and counts one failed add, at once when that add came first (`a_refusal_after_an_add_taken_in_the_same_run_counts_at_once`, `a_refusal_then_an_add_taken_counts_a_failed_add_and_the_run_goes_on`, `a_refusal_then_a_refusal_of_the_next_release_counts_a_failed_add`).
 An add the account takes but whose record the store does not write counts as an add taken, and against the run's limit, since it cost a request (`an_add_taken_whose_record_is_not_written_counts_as_asked_for`).
-Two releases set aside with no add taken end the asking for the run, so an account that refuses adds gets two of them a run, and one warning says so; the rest of the list is still walked with no add, to learn whether another release needs one (`two_refusals_with_no_add_taken_end_the_asking_and_count_nothing`).
+Two adds refused with a 401 or a 403 since the run's last add taken, or since its start when it took none, end the asking for the run, and one warning says so; the rest of the list is still walked with no add, to learn whether another release needs one (`two_refusals_with_no_add_taken_end_the_asking_and_count_nothing`, `a_lapse_in_the_middle_of_a_run_counts_against_two_releases_at_most`, `an_add_taken_between_refusals_starts_their_count_again`).
+What a refusal counts does not depend on this: after an add taken it counts at once, and with none it waits for the end of the run.
 A run with no add taken counts one failed add against each release set aside only when it walked the whole list and no other release needs an add, since nothing is left to compare them with (`the_last_release_refused_with_a_403_is_given_up_after_three_runs`, `an_account_that_refuses_every_add_gives_up_the_last_two_after_three_runs`).
 Otherwise it counts nothing: when another release needs an add (one past the run's limit or the end of its asking, one whose add could not start, or one whose add failed with no refusal and was not given up by that failure), or when a busy provider or a waiting switch cut the run short (`a_refusal_then_an_add_that_fails_leaves_it_undecided`, `a_refusal_counts_when_the_add_that_failed_after_it_gave_its_release_up`, `a_refusal_at_the_runs_limit_counts_nothing_and_the_next_run_asks_for_the_others_first`, `a_run_cut_short_counts_nothing_and_the_refused_release_moves_behind`).
 Every release a 401 or a 403 refused in the run, and still waiting at its end, then moves behind the rest of the list, in the order it was refused, whatever was decided about it, so the next run starts with the others.
 
 What the rule gives:
 
-- An account that refuses every add loses no release while three or more releases still need an add (`an_account_that_refuses_every_add_gives_up_none_of_five_and_turns_the_list`). With one or two left, three runs give them up.
-- A release the account refuses for its own sake keeps no other release from being asked for beyond one run, and is given up after three runs in which the account took another add, or as one of the last two (`two_releases_refused_for_their_own_sake_hold_no_move_up`, `two_refused_releases_at_the_head_let_the_others_be_asked_for_next_run`, `a_release_refused_with_a_403_in_three_runs_is_given_up_and_the_move_goes_on`).
-- A move ends, except in one case: three or more releases are left and every add is refused. Then it waits, as it must for an account whose subscription lapsed.
+- An account that refuses every add loses no release while three or more releases still need an add (`an_account_that_refuses_every_add_gives_up_none_of_five_and_turns_the_list`).
+  With one or two left, three runs give them up.
+- A lapse in the middle of a run counts a failed add against two releases at most (`a_lapse_in_the_middle_of_a_run_counts_against_two_releases_at_most`).
+- An account that refuses adds receives at most two more add requests in a run after the last one it took, and at most two in a run in which it took none.
+- A release the account refuses for its own sake is given up after three runs in which the account took another add, or as one of the last two (`two_releases_refused_for_their_own_sake_hold_no_move_up`, `a_release_refused_with_a_403_in_three_runs_is_given_up_and_the_move_goes_on`).
+- The cost: two releases refused for their own sake, one after the other, end the asking for that run, so the releases behind them are asked for one run later (`two_refusals_after_an_add_taken_end_the_asking_and_the_next_run_asks_for_the_rest`, `two_refused_releases_at_the_head_let_the_others_be_asked_for_next_run`).
+  Several such releases met one after another hold the releases behind them up one run for every two, once, since they then move behind the rest.
+- A move ends, except in one case: three or more releases are left and every add is refused.
+  Then it waits, as it must for an account whose subscription lapsed.
 
 A release is given up once and leaves the state; its title, if still on a list, is then fetched by the list rules as any listed title the library lacks.
 While a release waits, the reconcile run does not fetch its title and the episode monitor does not fetch its show (`waiting_titles`, `tasks.md`, `the_reconcile_run_fetches_a_given_up_title_and_not_a_waiting_one`).
@@ -165,7 +172,7 @@ The module logs counts, release hashes and TMDB ids, never a token, an address o
 A switch logs at info how many releases wait, and each run that handled something how many were brought over, given up and still wait.
 `AcquisitionEngine::add_release` already logs at warn every add that fails, refused or not (`acquire.md`).
 Besides that, a 401 or a 403 logs a line at debug here, and one counted against its release a line at info with the release's hash, the status and its count of failed adds out of `MAX_FAILED_ADDS`, adding "given up" at the last.
-The second release set aside with no add taken logs one warning that the new account refused two adds in this run and took none, which points to the token or the account, and that no more adds are sent this run.
+When a second add is refused since the run's last add taken, one warning says that the new account refused two adds in this run since the last one it took ("and took none" when the run took none), that this points to the token or the account, and that no more adds are sent this run.
 
 ## Tests
 
