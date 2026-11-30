@@ -712,7 +712,7 @@ impl DebridVfs {
 
     /// [`DebridVfs::build_with`] serving each file under its own name ([`EpisodeNames::Original`]):
     /// the tests and the live test binaries' builder. The scan loop builds with the configured
-    /// `EPISODE_FILE_NAMES`.
+    /// `EPISODE_FILE_NAMES` once a change of it has been applied (`tasks::tick_episode_names`).
     pub fn build(torrents: Vec<(TorrentInfo, MediaMetadata)>, selection: &SelectionMap) -> Self {
         Self::build_with(torrents, selection, EpisodeNames::Original)
     }

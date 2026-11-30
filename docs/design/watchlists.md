@@ -275,7 +275,7 @@ Two things still delete, because they only finish work the engine had already be
 The scan, identification, the account mirror, the selection pass, the VFS, WebDAV and repair on read run as normal.
 While setup waits, the scan loop warns at start-up and once a day that it is not finished.
 A 1.x install that is upgraded and left alone holds nothing in flight, so it loses nothing, though some of what it serves changes.
-`EPISODE_FILE_NAMES` did not exist in 1.x and defaults to `canonical`, so the first scan renames every episode file and the media server sees new files (`Store::served_episode_names`, `tasks::prepopulate_vfs`); `EPISODE_FILE_NAMES=original` set before the upgrade keeps the old names.
+`EPISODE_FILE_NAMES` did not exist in 1.x and defaults to `canonical`, so the first scan that finds the library idle renames every episode file and the media server sees new files (`Store::served_episode_names`, `tasks::prepopulate_vfs`, `tasks::tick_episode_names`); `EPISODE_FILE_NAMES=original` set before the upgrade keeps the old names.
 1.x also deleted a second entry for the same torrent at once, and this version keeps it until setup is finished.
 `docs/architecture.md` lists the jobs the gate stops.
 

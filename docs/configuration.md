@@ -49,7 +49,10 @@ The first start writes the record whatever it lacks, so after a start that lacke
   Switching renames the library's episode files: every media server sees them as new files, and Kodi, which keys watched state by path, loses its watched marks unless it syncs them (for example through a Kodi add-on that syncs watched state).
   Parsed by `config::parse_episode_file_names` (anything else falls back to `canonical` with a warning).
   Because the default is `canonical`, upgrading a deployment from a version without it renames its episode files once; set `EPISODE_FILE_NAMES=original` before upgrading to keep the old names.
-  The database records the naming the VFS last served (`Store::served_episode_names`, a `meta` key; none recorded reads as original names), and a restart pre-populates the VFS in it (`tasks::prepopulate_vfs`), so the first scan after a change diffs every renamed folder and tells Jellyfin, then records the new naming.
+  The database records the naming the VFS last served (`Store::served_episode_names`, a `meta` key; none recorded reads as original names), and a restart pre-populates the VFS in it (`tasks::prepopulate_vfs`).
+  A change of naming is applied by the first scan that finds the library idle (`ReadActivity::all_idle` under `UPGRADE_IDLE_SECS`, its start-up grace included), so a file being played keeps its name (`tasks::tick_episode_names`).
+  That scan diffs every renamed folder and tells Jellyfin, then records the new naming.
+  A tree that holds no file has nothing to rename and takes the configured naming at once.
 - `RUST_LOG` (default: `info`) — log verbosity via a `tracing-subscriber` `EnvFilter` directive (the `env-filter` feature is enabled).
   Unset → `info` (unchanged behaviour); a malformed directive falls back to `info` rather than crashing startup.
   Scope it to this crate to avoid dependency noise, e.g. `RUST_LOG=debridmoviemapper=debug`, or target one module: `RUST_LOG=debridmoviemapper::acquire=debug,info`.
@@ -147,6 +150,7 @@ A value below a minimum is raised to it without a warning, and an unparseable va
   The upgrade engine checks only the torrents a step changes (`ReadActivity::torrents_idle`): a swap or prune waits while a player has read, within the window, a torrent it deletes or takes an episode away from (`upgrade::copies_serving`: every owned copy of the affected episodes, or of the film, plus what their selection slots point at), and a title with a copy being read is skipped for that pass (cursor unchanged) while the pass moves on to the next title.
   It used to check the whole library, so on 2026-11-12 Jellyfin probing the file a swap had just added (about 75 s after the swap's notification) stopped the rest of the daily pass.
   Dedup removals, `execute_remove`, the scan loop's same-hash duplicate deletion and `selection::repoint_to_better_copies` still check the whole library (`all_idle`).
+  A change of `EPISODE_FILE_NAMES` waits on the same check (`tasks::tick_episode_names`).
 
   **Start-up grace:** read activity is in-memory only, so right after a (re)start there is no read history — for the first `UPGRADE_IDLE_SECS` after the process starts the library counts as **not idle**, so every idle-gated deletion defers instead of firing on the first tick (a redeploy once deleted 81 torrents 34 s after start-up).
   The upgrade job therefore waits out the grace before its first pass (`scheduler::upgrade_schedule` with `upgrade_first_run_delay`), rather than running a start-up pass that would defer every title and leave the next one a full `UPGRADE_INTERVAL_SECS` away (a service restarted at least daily would otherwise never upgrade).
