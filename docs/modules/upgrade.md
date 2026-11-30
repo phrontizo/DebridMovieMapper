@@ -10,6 +10,7 @@ A title is leaving while it has a leaving time (on no list, waiting out `REMOVAL
 The pass reads the leaving times with `Store::try_all_leaving`, after the quality backfill and the provider listing, and when they cannot be read it ends there: it searches for nothing, stages nothing and leaves every cursor as it was, since any title might be leaving.
 Until first-start setup is finished (`Store::setup_finished_at`), `run_upgrade_once` returns at once, before the quality backfill and before it lists the provider, because a swap deletes the copies it replaces.
 It takes one provider listing per pass, after the quality backfill and before it builds the queue, and on a failed or suspect one (`tasks::listing_is_suspect`) it ends there: it searches for nothing, stages nothing and leaves every cursor as it was.
+From after the setup check to its end the pass holds the run gate (`AppState::run_gate`) for reading, so no switch to another debrid account comes between its listing and its swaps and prunes; while a switch waits for the gate, the pass ends at its next title, logged at info, and the titles it did not reach keep their cursors (`an_upgrade_pass_stops_at_its_next_title_when_a_move_is_waiting`, `account_move.md`).
 Only owned copies in that listing, or `Pending` ones, count as a title's.
 A title with none is stamped (no scrape or TMDB call) and left out of the queue, so it takes no `UPGRADE_BUDGET_PER_TICK` slot and isn't counted in the `visiting N of M` log line.
 Only a title's present copies can make it one needing attention (`needs_attention`).

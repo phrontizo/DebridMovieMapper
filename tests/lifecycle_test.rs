@@ -357,6 +357,166 @@ async fn run_acquire(kind: ProviderKind, provider_token: String, label: &str) {
     with_cleanup(body, cleanup).await;
 }
 
+/// [`run_move`] on the `kind` provider, or a skip line for `test` when its token is unset.
+async fn move_on(kind: ProviderKind, test: &str) {
+    let _live = LIVE_ACCOUNT.lock().await;
+    let Some(token) = common::provider_token(kind, test) else {
+        return;
+    };
+    run_move(kind, token, common::label(kind)).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn lifecycle_move_brings_sintel_over_real_debrid() {
+    move_on(
+        ProviderKind::RealDebrid,
+        "lifecycle_move_brings_sintel_over_real_debrid",
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn lifecycle_move_brings_sintel_over_torbox() {
+    move_on(
+        ProviderKind::TorBox,
+        "lifecycle_move_brings_sintel_over_torbox",
+    )
+    .await;
+}
+
+/// One run of a move to another account (`account_move::run_once`) on one provider, as the account
+/// in `.env` were the new one: a scratch store with Sintel on a list and its release waiting in a
+/// move's state, and the service's state built over it, which holds the one provider client the
+/// test makes. The run should add the release, record it as a copy still being checked and count
+/// one release handled. It never starts a move, so nothing of the account but this release is
+/// touched, and the cleanup deletes only Sintel.
+async fn run_move(kind: ProviderKind, provider_token: String, label: &str) {
+    use debridmoviemapper::account_move::{load_state, run_once, save_state, MoveItem, MoveState};
+    let tmdb = common::tmdb_client();
+    let (store, dbp) = open_temp_store("move", label);
+    let mut settings = debridmoviemapper::settings::Settings::default();
+    settings.debrid.provider = Some(
+        match kind {
+            ProviderKind::RealDebrid => "realdebrid",
+            ProviderKind::TorBox => "torbox",
+        }
+        .to_string(),
+    );
+    settings.debrid.token = Some(provider_token.clone());
+    settings.tmdb.api_key = common::token("TMDB_API_KEY");
+    let app = debridmoviemapper::app_state::AppState::build(
+        store.clone(),
+        &settings,
+        debridmoviemapper::config::EnvOnly::from_parts(None, None, None, None, None),
+    )
+    .expect("the service's state builds");
+    let provider = app.provider.clone();
+    let scraper = scraper_for(kind, &provider_token);
+
+    let imdb = common::SINTEL_IMDB;
+    let tmdb_id = match tmdb.find_by_imdb(imdb).await {
+        Ok(Some((id, MediaType::Movie))) => id,
+        other => panic!("[{label}] TMDB did not find Sintel's film for {imdb}: {other:?}"),
+    };
+    let now = debridmoviemapper::now_unix_secs();
+    store
+        .apply_list_changes(
+            vec![ListChange::Add(new_entry(
+                "a1a1a1a1a1a1a1a1",
+                MediaType::Movie,
+                tmdb_id,
+                EntryOrigin::Ui,
+                now,
+                false,
+            ))],
+            now,
+        )
+        .await
+        .expect("apply_list_changes (add)");
+    let item = MoveItem {
+        hash: SINTEL_HASH.to_string(),
+        request: debridmoviemapper::store::AcquireRequest {
+            imdb_id: imdb.to_string(),
+            tmdb_id,
+            kind: MediaKind::Movie,
+            season: None,
+            episode: None,
+            original_language: Some("en".into()),
+            spoken_languages: Some(vec!["en".into()]),
+            metadata: debridmoviemapper::vfs::MediaMetadata {
+                title: "Sintel".into(),
+                year: Some("2010".into()),
+                media_type: MediaType::Movie,
+                external_id: Some(format!("tmdb:{tmdb_id}")),
+            },
+        },
+        provenance: debridmoviemapper::store::Provenance::watchlist("a1a1a1a1a1a1a1a1"),
+        provides: Vec::new(),
+    };
+    save_state(
+        &store,
+        &MoveState {
+            waiting: vec![item],
+            ..MoveState::default()
+        },
+    )
+    .await
+    .expect("save_state");
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_test_writer()
+        .try_init();
+    // A Sintel copy an earlier run left would count as already in the account, and nothing would
+    // be added.
+    common::preclean_sintel_candidates(&provider, scraper.as_ref()).await;
+
+    let added = AddedIds::default();
+    let body = async {
+        assert_eq!(run_once(&app).await, 1, "[{label}] one release handled");
+        let rec = store
+            .get_owned(SINTEL_HASH.to_string())
+            .await
+            .unwrap_or_else(|| panic!("[{label}] the brought-over release is recorded"));
+        assert_eq!(
+            rec.status,
+            OwnedStatus::Pending,
+            "[{label}] still being checked"
+        );
+        assert_eq!(rec.request.tmdb_id, tmdb_id);
+        assert!(store.all_staging_intents().await.is_empty());
+        let state = load_state(&store).await.expect("load_state").unwrap();
+        assert_eq!(state.waiting.len(), 1, "[{label}] it waits for its check");
+        if let Err(why) = common::poll_until_listed(
+            || async {
+                let ids = find_ids_by_hash(&provider, SINTEL_HASH).await?;
+                for id in &ids {
+                    common::record_added_id(&added, id);
+                }
+                Ok::<_, reqwest::Error>(ids)
+            },
+            16,
+            Duration::from_secs(2),
+        )
+        .await
+        {
+            panic!("[{label}] Sintel should be in the account: {why}");
+        }
+        eprintln!("[{label}] a move's run brought Sintel into the account ✓");
+    };
+    let cleanup = async {
+        common::delete_ids_then_sweep(
+            &provider,
+            &common::added_ids(&added),
+            &[SINTEL_HASH.to_string()],
+        )
+        .await;
+        remove_temp_store(&dbp);
+    };
+    with_cleanup(body, cleanup).await;
+}
+
 /// [`run_watchlist`] on the `kind` provider, or a skip line for `test` when its token is unset.
 async fn watchlist_on(kind: ProviderKind, test: &str) {
     let _live = LIVE_ACCOUNT.lock().await;
@@ -434,9 +594,11 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
     };
     let config = with_delay(0);
     let a_day = with_delay(86_400);
+    let gate = debridmoviemapper::account_move::RunGate::default();
     let run = || ReconcileRun {
         now: debridmoviemapper::now_unix_secs(),
         config: &config,
+        gate: &gate,
     };
 
     let imdb = common::SINTEL_IMDB;

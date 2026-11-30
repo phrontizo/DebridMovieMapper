@@ -185,11 +185,13 @@ fn empty_listing_is_suspect(
 }
 
 /// Sleep until the next scan tick: `SCAN_INTERVAL_SECS`, read from `config` as the wait starts. A
-/// change on `changed` that gives a new interval waits that out from the change
-/// (`scheduler::wait_interval`). `false` when shutdown was requested meanwhile.
+/// change on `changed` that gives a new interval waits that out from the change, and a change of
+/// `nudge` (`AppState::scan_nudge`) ends the wait at once (`scheduler::wait_interval`). `false` when
+/// shutdown was requested meanwhile.
 async fn sleep_until_next_scan(
     config: &crate::config::ConfigHandle,
     changed: &mut tokio::sync::watch::Receiver<u64>,
+    nudge: &mut tokio::sync::watch::Receiver<u64>,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
 ) -> bool {
     info!(
@@ -197,36 +199,55 @@ async fn sleep_until_next_scan(
         config.get().scan_interval_secs
     );
     let interval = || Duration::from_secs(config.get().scan_interval_secs);
-    if crate::scheduler::wait_interval(interval, changed, shutdown).await {
+    if crate::scheduler::wait_interval(interval, changed, nudge, shutdown).await {
         return true;
     }
     info!("Scan task: shutdown requested, exiting");
     false
 }
 
+/// The scan loop: a [`scan_tick`] at once, then one each `SCAN_INTERVAL_SECS` or at a nudge. Each
+/// tick holds the run gate (`AppState::run_gate`) from its start to its end, so no switch to another
+/// debrid account comes between its listing and what it writes or deletes. A tick that finds the
+/// account changed since the last one (`Connections::account_changes`) first starts from an empty
+/// scan state, as a fresh process would ([`start_scan_state`]), so nothing it remembers by an old
+/// id survives.
 pub async fn run_scan_loop(app: AppState, mut shutdown: tokio::sync::watch::Receiver<bool>) {
     let mut state = start_scan_state(&app).await;
     info!("Scan task: running initial scan immediately");
     let mut changed = app.config.changed();
+    let mut nudge = app.scan_nudge.subscribe();
     loop {
         if *shutdown.borrow() {
             info!("Scan task: shutdown requested, exiting");
             return;
         }
-        if let TickEnd::Shutdown = scan_tick(&app, &mut state, &mut shutdown).await {
+        // This tick covers every nudge so far; one that comes while it runs is seen afterwards.
+        nudge.mark_unchanged();
+        let run = app.run_gate.run().await;
+        if state.account_changes != app.connections.account_changes() {
+            info!("Scan task: the debrid account changed; this scan starts afresh");
+            state = start_scan_state(&app).await;
+        }
+        let end = scan_tick(&app, &mut state, &mut shutdown).await;
+        drop(run);
+        if let TickEnd::Shutdown = end {
             return;
         }
-        if !sleep_until_next_scan(&app.config, &mut changed, &mut shutdown).await {
+        if !sleep_until_next_scan(&app.config, &mut changed, &mut nudge, &mut shutdown).await {
             return;
         }
     }
 }
 
-/// The scan loop's state at start-up: the persisted identifications, with the VFS pre-populated
-/// from them ([`prepopulate_vfs`]) in the episode naming the previous process served, which the
-/// state keeps as the naming served (`ScanState::served_names`). With nothing persisted the tree
-/// is left empty and no naming is served yet.
+/// The scan loop's state at start-up, or after a change of account: the persisted identifications,
+/// with the VFS pre-populated from them ([`prepopulate_vfs`]) in the episode naming the previous
+/// process served, which the state keeps as the naming served (`ScanState::served_names`). With
+/// nothing persisted the tree is left as it is and no naming is served yet. The count of account
+/// changes is read before the identifications, so a change that lands meanwhile is found at the
+/// next tick.
 async fn start_scan_state(app: &AppState) -> ScanState {
+    let account_changes = app.connections.account_changes();
     let persisted: HashMap<String, (crate::rd_client::TorrentInfo, MediaMetadata)> =
         app.store.load_all_matches().await;
     let mut served_names = None;
@@ -246,6 +267,7 @@ async fn start_scan_state(app: &AppState) -> ScanState {
     }
     ScanState {
         served_names,
+        account_changes,
         ..ScanState::new(persisted)
     }
 }
@@ -294,6 +316,9 @@ struct ScanState {
     /// A change of episode naming is waiting for the library to be idle and has been logged, so a
     /// tick that still waits logs nothing more.
     names_change_waiting: bool,
+    /// `Connections::account_changes` when this state was made: a tick that reads another starts
+    /// from a fresh state (`run_scan_loop`).
+    account_changes: u64,
 }
 
 impl ScanState {
@@ -309,6 +334,7 @@ impl ScanState {
             info_refresh: HashMap::new(),
             served_names: None,
             names_change_waiting: false,
+            account_changes: 0,
         }
     }
 }
@@ -515,7 +541,8 @@ enum TickEnd {
     /// identification (the progress so far was saved).
     Shutdown,
     /// The service was not ready (no provider or no TMDB key: nothing ran), the listing failed
-    /// (nothing after it ran), or it was a suspect wholesale-empty one (only `observe` ran).
+    /// (nothing after it ran), it was a suspect wholesale-empty one (only `observe` ran), or a
+    /// switch to another debrid account waited for the tick (it ended at its next stage).
     Skipped,
     /// The library was refreshed from this tick's listing: what the VFS was built from.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -785,6 +812,14 @@ async fn scan_tick(
     if torrents.is_empty() {
         warn!("No torrents found in {} account.", provider.name());
     }
+    // From here on a switch to another debrid account that waits for this tick ends it at its next
+    // stage: what is left is the old account's, which the switch forgets.
+    if switch_waits(&app.run_gate, "scan") {
+        repair_manager
+            .restore_repair_replacements(repair_replacements)
+            .await;
+        return TickEnd::Skipped;
+    }
 
     // Until first-start setup is finished nothing is fetched and nothing is removed from the
     // library: the engine starts no fetch (so `observe` reaps no dead torrent and replaces nothing
@@ -795,6 +830,12 @@ async fn scan_tick(
     // The hashes whose listed torrents `observe` deleted (a rejected or dead release), dropped from
     // the listing below so this tick never shows, mirrors or dedups them.
     let observed_deleted = engine.observe_under(&config, &torrents).await;
+    if switch_waits(&app.run_gate, "scan") {
+        repair_manager
+            .restore_repair_replacements(repair_replacements)
+            .await;
+        return TickEnd::Skipped;
+    }
 
     if empty_listing_is_suspect(
         torrents.is_empty(),
@@ -1022,6 +1063,10 @@ async fn scan_tick(
                 return TickEnd::Shutdown;
             }
         } {
+            if switch_waits(&app.run_gate, "scan") {
+                flush_db_writes(store, &mut pending_db_writes).await;
+                return TickEnd::Skipped;
+            }
             processed_new += 1;
             match result {
                 Ok((id, info, metadata, tmdb_failed)) => {
@@ -1070,6 +1115,9 @@ async fn scan_tick(
         }
     } else {
         update_tick_vfs(app, state, &config, &mut names, &current_data).await;
+    }
+    if switch_waits(&app.run_gate, "scan") {
+        return TickEnd::Skipped;
     }
 
     // Account-mirror: record every identified present torrent the engine doesn't already
@@ -1147,6 +1195,9 @@ async fn scan_tick(
         .iter()
         .map(|t| t.hash.to_ascii_lowercase())
         .collect();
+    if switch_waits(&app.run_gate, "scan") {
+        return TickEnd::Skipped;
+    }
     if let Some(confirmed) = state.reap_candidates.take() {
         let reaped =
             reap_absent_mirror_owned(store, &present, torrents.is_empty(), &confirmed).await;
@@ -1326,6 +1377,27 @@ async fn prepopulate_vfs(
     .map(|_| names)
 }
 
+/// Replace the served tree with an empty one through the build and swap a scan tick makes
+/// ([`update_vfs`]), so Jellyfin is told which files went. A switch to another debrid account
+/// (`account_move`) does it, so a read between the switch and the next scan finds no file of the
+/// old account. The naming recorded as served is left as it is.
+pub(crate) async fn empty_vfs(app: &AppState) {
+    let names = app
+        .store
+        .served_episode_names()
+        .await
+        .unwrap_or(app.config.get().episode_file_names);
+    update_vfs(
+        &app.vfs,
+        &[],
+        &app.repair_manager,
+        app.jellyfin_client.get(),
+        &app.store,
+        names,
+    )
+    .await;
+}
+
 /// Build the VFS from `current_data` (less the torrents a repair hides) and swap it in, recording
 /// the episode naming it serves, and, when it changed, tell `jellyfin` (the client the caller took
 /// from the holder, if any) which files did. Returns the changes, or `None` when the build failed
@@ -1388,7 +1460,7 @@ async fn update_vfs(
 // ── account mirror, dedup and the watchlist lifecycle ───────────────────────
 
 /// Map the scraper's `MediaKind` to the VFS `MediaType` (explicit Movie↔Movie / Series↔Show).
-fn media_type_of(kind: MediaKind) -> MediaType {
+pub(crate) fn media_type_of(kind: MediaKind) -> MediaType {
     match kind {
         MediaKind::Movie => MediaType::Movie,
         MediaKind::Series => MediaType::Show,
@@ -3317,7 +3389,8 @@ async fn execute_acquire(
     }
 }
 
-/// What one run of `reconcile_wanted` is given besides the shared handles.
+/// What one run of either watchlist job, `reconcile_wanted` or `monitor_episodes`, is given besides
+/// the shared handles.
 #[derive(Debug, Clone, Copy)]
 pub struct ReconcileRun<'a> {
     /// The time of the run (unix secs).
@@ -3327,6 +3400,9 @@ pub struct ReconcileRun<'a> {
     /// budget (`FETCH_BUDGET_PER_RUN`, how many searches the run may start), and everything every
     /// fetch it starts runs under (`AcquisitionEngine::acquire_under`).
     pub config: &'a crate::config::Config,
+    /// The run gate the caller holds for the run: while a switch to another debrid account waits
+    /// for it (`RunGate::switch_waiting`), the run stops at its next title.
+    pub gate: &'a crate::account_move::RunGate,
 }
 
 /// The fetch-miss slot of one fetch: the episode's when it names one, else the movie's.
@@ -3464,6 +3540,9 @@ pub async fn reconcile_wanted(
         .into_iter()
         .partition(|o| matches!(o, ReconcileOp::Remove { .. }));
     for op in removals {
+        if switch_waits(run.gate, "reconcile") {
+            return;
+        }
         let ReconcileOp::Remove {
             media_type,
             tmdb_id,
@@ -3518,6 +3597,19 @@ pub async fn reconcile_wanted(
         ReconcileOp::Acquire { ui_added_at, .. } => *ui_added_at,
         ReconcileOp::Remove { .. } => None,
     });
+    // A title whose release a move to another account still asks the new account for is not
+    // fetched; one whose release was given up is, like any listed title the library lacks.
+    let moving = match crate::account_move::waiting_titles(store).await {
+        Ok(moving) => moving,
+        Err(e) => {
+            warn!("reconcile: the state of the account move could not be read ({e}); fetching nothing this run");
+            return;
+        }
+    };
+    acquires.retain(|o| {
+        !matches!(o, ReconcileOp::Acquire { tmdb_id, kind, .. }
+            if moving.contains(&(media_type_of(*kind), *tmdb_id)))
+    });
     let fetch_budget = run.config.watchlist.fetch_budget_per_run;
     let mut pacer = crate::fetch_pacing::FetchPacer::load(store, fetch_budget, run.now).await;
     // Once an add finds the provider busy (TorBox at its active-download limit queues every add,
@@ -3538,6 +3630,9 @@ pub async fn reconcile_wanted(
         else {
             continue;
         };
+        if switch_waits(run.gate, "reconcile") {
+            break;
+        }
         if busy.skip() {
             continue;
         }
@@ -3571,6 +3666,16 @@ pub async fn reconcile_wanted(
         started,
         pacer.deferred()
     );
+}
+
+/// Whether a switch to another debrid account waits for the run gate `gate` (decision 2 of the
+/// account move): the run of `job` then stops at its next title, and says so at info.
+fn switch_waits(gate: &crate::account_move::RunGate, job: &str) -> bool {
+    let waits = gate.switch_waiting();
+    if waits {
+        info!("{job}: a move to another debrid account is waiting; stopping this run here");
+    }
+    waits
 }
 
 /// Whether an acquire of this run found the provider busy ([`AcquireOutcome::ProviderBusy`]), and
@@ -3938,28 +4043,40 @@ async fn take_finished_listers_off(
 /// Shows go in [`crate::fetch_pacing::ui_first`] order of the earliest UI entry among their
 /// listers, and each show's episodes in aired order. A [`crate::fetch_pacing::FetchPacer`] admits
 /// at most `FETCH_BUDGET_PER_RUN` searches, none whose last search found nothing too recently, and
-/// every fetch runs under `config`, the configuration the run took when it started. When a
+/// every fetch runs under `run.config`, the configuration the run took when it started. When a
 /// show's fetch cannot be built (no IMDB id, or TMDB failed), the rest of its episodes wait for the
 /// next run, since each would fail the same way. A fetch that records a copy of a show on no list
 /// starts it leaving ([`start_leaving_if_unlisted_after_fetch`]). Until first-start setup is
 /// finished it returns at once. Once it finds setup finished it turns the engine's fetching on
-/// ([`AcquisitionEngine::set_fetching_enabled`]), since the scan tick may not have yet.
+/// ([`AcquisitionEngine::set_fetching_enabled`]), since the scan tick may not have yet. A show whose
+/// release a move to another debrid account still asks the new account for is not fetched
+/// (`account_move::waiting_titles`; a state that cannot be read ends the run), and while a switch
+/// to another account waits for `run.gate` the run stops at its next show.
 pub async fn monitor_episodes(
     engine: &AcquisitionEngine,
     provider: &Arc<dyn DebridProvider>,
     tmdb: &TmdbClient,
     store: &Store,
     assumed: &AssumedCoverage,
-    now: u64,
-    config: &crate::config::Config,
+    run: ReconcileRun<'_>,
 ) {
     use crate::wanted::Action;
     use std::collections::HashSet;
+    let ReconcileRun { now, config, gate } = run;
 
     if store.setup_finished_at().await.is_none() {
         debug!("monitor_episodes: first-start setup is not finished; nothing is fetched");
         return;
     }
+    // A show whose release a move to another account still asks the new account for is not
+    // fetched (decision 7 of the account move).
+    let moving = match crate::account_move::waiting_titles(store).await {
+        Ok(moving) => moving,
+        Err(e) => {
+            warn!("monitor_episodes: the state of the account move could not be read ({e}); skipping this run");
+            return;
+        }
+    };
     // Setup is finished, so the engine may fetch, even before a scan tick has seen it.
     engine.set_fetching_enabled(true);
     let today = chrono::Utc::now().date_naive();
@@ -4031,6 +4148,9 @@ pub async fn monitor_episodes(
     let mut started = 0usize;
     let mut taken_off = 0usize;
     for (tmdb_id, _) in shows {
+        if switch_waits(gate, "monitor_episodes") {
+            break;
+        }
         let Some(mut listers) = listers_by.remove(&(MediaType::Show, tmdb_id)) else {
             continue;
         };
@@ -4056,6 +4176,10 @@ pub async fn monitor_episodes(
             if listers.is_empty() {
                 continue;
             }
+        }
+        if moving.contains(&(MediaType::Show, tmdb_id)) {
+            debug!("monitor_episodes: tmdb {tmdb_id} waits for the account move; not fetching it");
+            continue;
         }
         let actions = plan_episode_actions(
             tmdb_id,
@@ -4328,6 +4452,8 @@ pub(crate) mod test_support {
             engine,
             read_activity: Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
             reconcile_nudge: tokio::sync::watch::channel(0).0,
+            scan_nudge: tokio::sync::watch::channel(0).0,
+            run_gate: Arc::new(crate::account_move::RunGate::default()),
             jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
@@ -9806,6 +9932,7 @@ mod reconcile_wanted_tests {
             ReconcileRun {
                 now: 10_000_000,
                 config: &super::test_support::config_with_delay(0),
+                gate: &crate::account_move::RunGate::default(),
             },
         )
         .await;
@@ -9851,6 +9978,7 @@ mod reconcile_wanted_tests {
         .await;
         let idle = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
         let config = super::test_support::default_config();
+        let gate = crate::account_move::RunGate::default();
         let run = |now: u64| {
             reconcile_wanted(
                 &engine,
@@ -9862,6 +9990,7 @@ mod reconcile_wanted_tests {
                 ReconcileRun {
                     now,
                     config: &config,
+                    gate: &gate,
                 },
             )
         };
@@ -9978,6 +10107,7 @@ mod reconcile_wanted_tests {
         let run = ReconcileRun {
             now: 1_000 + 604_800,
             config: &super::test_support::default_config(),
+            gate: &crate::account_move::RunGate::default(),
         };
         assert_eq!(
             plan_reconcile_ops(
@@ -10062,6 +10192,7 @@ mod reconcile_wanted_tests {
             ReconcileRun {
                 now: 1_000 + 604_800,
                 config: &super::test_support::default_config(),
+                gate: &crate::account_move::RunGate::default(),
             },
         )
         .await;
@@ -10150,6 +10281,7 @@ mod reconcile_wanted_tests {
             ReconcileRun {
                 now: 100,
                 config: &super::test_support::config_with_delay(0),
+                gate: &crate::account_move::RunGate::default(),
             },
         )
         .await;
@@ -10222,6 +10354,7 @@ mod reconcile_wanted_tests {
                 ReconcileRun {
                     now,
                     config: &super::test_support::config_with_budget(fetch_budget),
+                    gate: &crate::account_move::RunGate::default(),
                 },
             )
             .await
@@ -10492,6 +10625,7 @@ mod reconcile_wanted_tests {
                 ReconcileRun {
                     now: 1000,
                     config: &super::test_support::default_config(),
+                    gate: &crate::account_move::RunGate::default(),
                 },
             )
             .await;
@@ -10571,6 +10705,7 @@ mod reconcile_wanted_tests {
             ReconcileRun {
                 now: 1000,
                 config: &config,
+                gate: &crate::account_move::RunGate::default(),
             },
         )
         .await;
@@ -10599,6 +10734,7 @@ mod reconcile_wanted_tests {
         let run = ReconcileRun {
             now: 10_000_000,
             config: &super::test_support::default_config(),
+            gate: &crate::account_move::RunGate::default(),
         };
         reconcile_wanted(
             engine,
@@ -10617,8 +10753,11 @@ mod reconcile_wanted_tests {
             tmdb,
             store,
             &assumed,
-            run.now,
-            &super::test_support::default_config(),
+            ReconcileRun {
+                now: run.now,
+                config: &super::test_support::default_config(),
+                gate: &crate::account_move::RunGate::default(),
+            },
         )
         .await;
     }
@@ -10756,6 +10895,7 @@ mod reconcile_wanted_tests {
         let run = ReconcileRun {
             now: 10_000_000,
             config: &super::test_support::default_config(),
+            gate: &crate::account_move::RunGate::default(),
         };
         reconcile_wanted(
             &engine,
@@ -10777,8 +10917,11 @@ mod reconcile_wanted_tests {
             &tmdb,
             &store,
             &assumed,
-            run.now,
-            &super::test_support::default_config(),
+            ReconcileRun {
+                now: run.now,
+                config: &super::test_support::default_config(),
+                gate: &crate::account_move::RunGate::default(),
+            },
         )
         .await;
         assert_eq!(
@@ -11234,8 +11377,11 @@ mod monitor_episodes_tests {
             &tmdb,
             &store,
             &AssumedCoverage::default(),
-            100,
-            &super::test_support::default_config(),
+            ReconcileRun {
+                now: 100,
+                config: &super::test_support::default_config(),
+                gate: &crate::account_move::RunGate::default(),
+            },
         )
         .await;
 
@@ -11281,8 +11427,11 @@ mod monitor_episodes_tests {
             &tmdb,
             &store,
             &AssumedCoverage::default(),
-            100,
-            &super::test_support::default_config(),
+            ReconcileRun {
+                now: 100,
+                config: &super::test_support::default_config(),
+                gate: &crate::account_move::RunGate::default(),
+            },
         )
         .await;
         assert!(server.requests().is_empty(), "{:?}", server.requests());
@@ -11361,7 +11510,21 @@ mod monitor_episodes_tests {
         .await;
         let assumed = AssumedCoverage::default();
         let config = super::test_support::default_config();
-        let run = || monitor_episodes(&engine, &provider, &tmdb, &store, &assumed, 100, &config);
+        let gate = crate::account_move::RunGate::default();
+        let run = || {
+            monitor_episodes(
+                &engine,
+                &provider,
+                &tmdb,
+                &store,
+                &assumed,
+                ReconcileRun {
+                    now: 100,
+                    config: &config,
+                    gate: &gate,
+                },
+            )
+        };
 
         run().await;
         let first = listings.load(Ordering::SeqCst);
@@ -11449,8 +11612,11 @@ mod monitor_episodes_tests {
             &tmdb,
             &store,
             &AssumedCoverage::default(),
-            100,
-            &super::test_support::default_config(),
+            ReconcileRun {
+                now: 100,
+                config: &super::test_support::default_config(),
+                gate: &crate::account_move::RunGate::default(),
+            },
         )
         .await;
         assert_eq!(
@@ -11523,8 +11689,11 @@ mod monitor_episodes_tests {
                 &self.tmdb,
                 store,
                 &AssumedCoverage::default(),
-                now,
-                &super::test_support::config_with_budget(fetch_budget),
+                ReconcileRun {
+                    now,
+                    config: &super::test_support::config_with_budget(fetch_budget),
+                    gate: &crate::account_move::RunGate::default(),
+                },
             )
             .await
         }
@@ -11592,8 +11761,11 @@ mod monitor_episodes_tests {
             &tmdb,
             &store,
             &AssumedCoverage::default(),
-            NOW,
-            &config,
+            ReconcileRun {
+                now: NOW,
+                config: &config,
+                gate: &crate::account_move::RunGate::default(),
+            },
         )
         .await;
 
@@ -12284,8 +12456,11 @@ mod monitor_episodes_tests {
             &tmdb,
             store,
             &AssumedCoverage::default(),
-            now,
-            &super::test_support::default_config(),
+            ReconcileRun {
+                now,
+                config: &super::test_support::default_config(),
+                gate: &crate::account_move::RunGate::default(),
+            },
         )
         .await;
     }
@@ -15445,11 +15620,12 @@ mod scan_tick_tests {
         .unwrap();
         let handle = crate::config::ConfigHandle::new(config.clone());
         let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let (_nudge, mut nudged) = tokio::sync::watch::channel(0u64);
         let mut changed = handle.changed();
         let waiting = {
             let handle = handle.clone();
             tokio::spawn(async move {
-                sleep_until_next_scan(&handle, &mut changed, &mut shutdown).await
+                sleep_until_next_scan(&handle, &mut changed, &mut nudged, &mut shutdown).await
             })
         };
         tokio::time::advance(Duration::from_secs(600)).await;
@@ -15486,11 +15662,44 @@ mod scan_tick_tests {
                 app.config.set(config);
             }
         };
+        let mut nudged = app.scan_nudge.subscribe();
         let (woke, ()) = tokio::join!(
-            sleep_until_next_scan(&app.config, changed, shutdown),
+            sleep_until_next_scan(&app.config, changed, &mut nudged, shutdown),
             change
         );
         assert!(woke, "the wait ended by its interval");
+    }
+
+    /// Decision 6 of the account move: a nudge (`AppState::scan_nudge`) ends the wait between
+    /// ticks at once, whatever the interval.
+    #[tokio::test(start_paused = true)]
+    async fn a_nudge_ends_the_wait_between_scan_ticks_at_once() {
+        let app = super::test_support::test_app(
+            Store::in_memory(),
+            Arc::new(crate::provider::MockProvider::default()),
+            None,
+            false,
+        )
+        .await;
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let mut changed = app.config.changed();
+        let mut nudged = app.scan_nudge.subscribe();
+        let waiting = {
+            let config = app.config.clone();
+            tokio::spawn(async move {
+                sleep_until_next_scan(&config, &mut changed, &mut nudged, &mut shutdown).await
+            })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        app.scan_nudge.send_modify(|n| *n = n.wrapping_add(1));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), waiting)
+                .await
+                .expect("the nudge ended the wait")
+                .unwrap(),
+            "it ended by the nudge, not by shutdown"
+        );
     }
 
     /// The daily prune tick is the first tick a day or more after the last one, by the clock, so a
@@ -15715,6 +15924,7 @@ mod scan_tick_tests {
         let run = ReconcileRun {
             now: crate::now_unix_secs(),
             config: &super::test_support::default_config(),
+            gate: &crate::account_move::RunGate::default(),
         };
         reconcile_wanted(
             &engine,

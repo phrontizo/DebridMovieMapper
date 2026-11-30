@@ -153,6 +153,9 @@ where
         debug!("upgrade: first-start setup is not finished; skipping the pass");
         return;
     }
+    // Held to the pass's end, so no switch to another debrid account comes between its listing and
+    // its swaps and prunes; while one waits, the pass stops at its next title.
+    let _run = app.run_gate.run().await;
     let budget = app.config.upgrade.budget_per_tick.map(|b| b as usize);
     let idle_window = Duration::from_secs(app.config.upgrade.idle_secs);
 
@@ -340,6 +343,10 @@ where
 
     let mut backfill = LanguageBackfill::new(fetch_details);
     for (_, title) in batch {
+        if app.run_gate.switch_waiting() {
+            info!("upgrade: a move to another debrid account is waiting; ending the pass here");
+            break;
+        }
         let PassTitle {
             tmdb_id,
             media_type,
@@ -4547,6 +4554,8 @@ mod tests {
             engine,
             read_activity: Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
             reconcile_nudge: tokio::sync::watch::channel(0).0,
+            scan_nudge: tokio::sync::watch::channel(0).0,
+            run_gate: Arc::new(crate::account_move::RunGate::default()),
             jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
@@ -7129,6 +7138,89 @@ mod tests {
         assert_eq!(
             store.get_upgrade_checked(&MediaType::Movie, 27205).await,
             1_000
+        );
+    }
+
+    /// A scraper that answers as `inner`, its first search signalling `entered` as it starts and
+    /// then waiting for `release`.
+    struct HeldScraper {
+        inner: MockScraper,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        searched: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Scraper for HeldScraper {
+        async fn find(
+            &self,
+            imdb_id: &str,
+            kind: MediaKind,
+            season: Option<u32>,
+            episode: Option<u32>,
+        ) -> Result<Vec<crate::release::RawCandidate>, crate::error::AppError> {
+            if !self
+                .searched
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.find(imdb_id, kind, season, episode).await
+        }
+    }
+
+    /// Decision 2 of the account move: the upgrade pass holds the run gate, and once a switch to
+    /// another account waits for it, the pass ends at its next title, so the switch waits only for
+    /// the title in hand. The other title is not searched, and its copy and cursor are as they were.
+    #[tokio::test]
+    async fn an_upgrade_pass_stops_at_its_next_title_when_a_move_is_waiting() {
+        let (store, app, _, _) = two_upgradable_films(None).await;
+        list_movie(&store, 27205).await;
+        list_movie(&store, 500).await;
+        let (entered, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let scraper = Arc::new(HeldScraper {
+            inner: MockScraper {
+                candidates: vec![remux_candidate()],
+                ..Default::default()
+            },
+            entered: entered.clone(),
+            release: release.clone(),
+            searched: std::sync::atomic::AtomicBool::new(false),
+        });
+        app.connections.scraper.set(Some(scraper.clone()));
+        let pass = {
+            let app = app.clone();
+            tokio::spawn(async move { run_upgrade_once(&app).await })
+        };
+        entered.notified().await;
+        let switching = {
+            let gate = app.run_gate.clone();
+            tokio::spawn(async move { gate.switch(Duration::from_secs(60)).await.is_some() })
+        };
+        while !app.run_gate.switch_waiting() {
+            tokio::task::yield_now().await;
+        }
+        assert!(!switching.is_finished(), "the switch waits for the pass");
+        release.notify_one();
+        pass.await.unwrap();
+        assert!(
+            switching.await.unwrap(),
+            "the switch takes the gate once the pass ends"
+        );
+
+        assert_eq!(
+            scraper.inner.asked(),
+            vec!["tt1".to_string()],
+            "the second title is not searched"
+        );
+        assert!(store.get_owned("h500".into()).await.is_some());
+        assert_eq!(
+            store.get_upgrade_checked(&MediaType::Movie, 500).await,
+            2_000
         );
     }
 

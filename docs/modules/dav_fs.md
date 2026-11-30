@@ -14,3 +14,6 @@ A connection error while sending the request OR reading the body (a mid-body res
 **First-read window:** the first fetch while the read-ahead buffer is empty — the FIRST fetch per opened file, and again after an instant-repair buffer reset — uses the larger `CDN_FIRST_READ_MB` window to front-load the header/early index; later (warm-buffer) fetches use the 2 MB `BUFFER_SIZE`.
 The file system reads that window from the configuration (`with_config`, a `ConfigHandle`) each time it opens a file, clamped to [`BUFFER_SIZE`, `MAX_FETCH_SIZE`], so a change applies to the files opened after it and a file already open keeps the window it was opened with (`a_file_opened_after_a_change_uses_the_new_first_read_size`).
 Without `with_config` the window is `BUFFER_SIZE`.
+
+An instant repair a read starts holds the run gate (`with_run_gate`, the service's `AppState::run_gate`) for reading while `RepairManager::try_instant_repair` runs, since it re-adds by hash and can delete: it waits while a switch to another debrid account holds the gate, and never straddles one (`an_instant_repair_waits_for_a_switch_to_another_account`, `account_move.md`).
+The resolve of the repaired copy that follows writes nothing and goes on without the gate, and a read itself never takes it.

@@ -1,10 +1,12 @@
 # `app_state.rs`
 
-`AppState` — `Clone` bundle of shared handles (provider, tmdb, vfs, store, repair, config, connections, env, jellyfin, http, scraper, engine, read_activity, reconcile_nudge, jellyfin_events) carried by the scheduler's jobs.
+`AppState` — `Clone` bundle of shared handles (provider, tmdb, vfs, store, repair, config, connections, env, jellyfin, http, scraper, engine, read_activity, reconcile_nudge, scan_nudge, run_gate, jellyfin_events) carried by the scheduler's jobs.
 `config` is a `config::ConfigHandle`: each job reads it once at the start of a run (`ConfigHandle::get`), and the web UI once per request (`ui.md`), so every clone of the `AppState` sees a change from its next read (`config.md`).
 `connections` holds the four connections (`connections.md`), and `provider`, `tmdb_client`, `scraper` and `jellyfin_client` are its holders: `provider` is the `SwitchProvider` and `scraper` the `SwitchScraper`, under the types they always had, `tmdb_client` is its one TMDB client, and `jellyfin_client` is the `JellyfinHolder`, whose `get` gives the client at that moment.
 `env` is the `EnvOnly` the state was built with, holding no password reset.
 `reconcile_nudge` is the `watch::Sender<u64>` that runs the reconcile job and the episode monitor early; a nudge is `send_modify(|n| *n = n.wrapping_add(1))`.
+`scan_nudge` is one of the same kind that runs the scan loop's next tick and the account move's next run at once; a switch to another debrid account nudges it (`account_move.md`).
+`run_gate` is the `account_move::RunGate` every run that reads the debrid account and then writes records or deletes holds for reading, and a switch to another account takes for writing.
 `jellyfin_events` is an `Arc<AtomicU64>` holding the unix time of the last event from Jellyfin's Webhook plugin that `jellyfin_sync::apply_event` applied, or 0 for none.
 The webhook route sets it, and the Jellyfin job reads it to back its full read off to hourly (`scheduler.md`).
 It is kept in memory, so a restart starts with none.
@@ -17,7 +19,7 @@ A record with no provider token or no TMDB key builds as any other (rule 23): th
 A stored connection no client can be built from counts as missing: its holder is left empty with a warning that names it and never its value, and the state builds (`a_stored_token_no_client_can_be_built_from_does_not_stop_the_start`, `a_stored_release_search_that_cannot_be_built_does_not_stop_the_start`).
 `the_service_starts_with_an_empty_record` builds the state from the record an empty environment seeds, runs the scheduler, and checks that the WebDAV root lists empty `Movies/` and `Shows/`, that `/ui` leads to setup, and that the scan loop, the reconcile job and the episode monitor looked and asked neither the provider, TMDB nor the release search anything.
 Only the TMDB or the CDN client failing to build, which no stored value can cause, is an error.
-`dav_handler()` gives the WebDAV handler over the state: a `dav_fs::DebridFileSystem` over the provider holder, the VFS, the repair manager, the CDN client and the read tracker, which reads `CDN_FIRST_READ_MB` from the configuration at each open, with the 2 MB read buffer.
+`dav_handler()` gives the WebDAV handler over the state: a `dav_fs::DebridFileSystem` over the provider holder, the VFS, the repair manager, the CDN client and the read tracker, which reads `CDN_FIRST_READ_MB` from the configuration at each open and holds the run gate while an instant repair runs, with the 2 MB read buffer.
 
 `apply_settings(new)` saves `new` as the settings record and runs on it.
 It builds the new `Config` from `new` and `env`, builds every client whose values changed (`Connections::build`), saves the record (`settings::save`), puts the new clients in place (`Connections::swap`) and sets the configuration, in that order, so a job the change wakes finds the new clients there.
@@ -27,7 +29,9 @@ Saves are taken one at a time: each holds `Connections::saves` from its build to
 A request in flight finishes on the client it started with, and a job's run in progress keeps the configuration it started with.
 
 `change_settings(change)` changes the record as it is stored when the save runs, for a caller that changes only part of it, as each form of the Settings page does (`ui.md`).
-Under `Connections::saves` it loads the stored record afresh, hands it to `change`, and then does what `apply_settings` does; the two share that part (`put_settings`, which takes the guard of the lock its caller holds).
+Under `Connections::saves` it loads the stored record afresh (`stored_settings`), hands it to `change`, and then does what `apply_settings` does; the two share that part (`put_settings`, which takes the guard of the lock its caller holds).
+`put_settings` is two halves around the record's write: `build_settings` builds the configuration and the clients whose values changed and changes nothing, and `put_built` puts the clients in place and sets the configuration.
+A switch to another debrid account shares them, with `Store::begin_account_move` as the write between (`account_move.md`).
 A save of one group therefore keeps what another save stored before it, even one its caller never read, and keeps an identity `record_identity` wrote (`change_settings_keeps_what_another_save_stored_meanwhile`, `change_settings_keeps_the_identity_record_identity_wrote`).
 `change` may refuse with a value of its own type, and then nothing is saved and `SettingsNotChanged::Refused` carries the refusal back.
 A record that cannot be read, a database with none, a client that cannot be built and a write the store refuses are `SettingsNotChanged::Failed`.
@@ -42,3 +46,6 @@ It writes an id only while the holder still holds the client the id came from, c
 A stored id is never replaced here, whatever the read gave.
 It saves the record when it filled anything, swaps no client and sets no configuration, so it wakes no job, and a database with no record gets none (`record_identity_fills_in_only_what_the_record_lacks`).
 Its log line says what it recorded and never an id.
+
+`account_changed()` is what a switch to another debrid account runs once the new clients are in place, a move and another account's token saved over an empty library alike (`account_move.md`).
+It counts the change (`Connections::count_account_change`), so the scan loop's next tick starts from a fresh scan state, and forgets what the engine and the repair manager keep by the old account's ids (`AcquisitionEngine::forget_account`, `RepairManager::forget_account`).

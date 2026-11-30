@@ -1,0 +1,1959 @@
+//! Moving the library to another debrid account (rules 30 to 36 of the settings design).
+//!
+//! [`start`] notes every copy the library holds ([`plan`]), then forgets the old account's copies
+//! and switches to the new account in one step: one store transaction
+//! (`Store::begin_account_move`), then the new clients put in place. The old account is never
+//! touched again. [`run_once`] then asks the new account for the noted releases, a few at a time
+//! ([`RELEASES_PER_RUN`], every [`RUN_EVERY`]), through the path a fetched copy takes. The noted
+//! releases wait in a [`MoveState`] stored under [`MOVE_KEY`], so a move goes on after a restart.
+//!
+//! The [`RunGate`] keeps a run that read one account from writing records or sending deletes after
+//! the switch to another.
+
+use crate::acquire::Added;
+use crate::app_state::AppState;
+use crate::error::AppError;
+use crate::settings::{DebridSettings, Settings};
+use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Provenance, Store};
+use crate::vfs::MediaType;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tracing::{debug, info, warn};
+
+/// The `ui_settings` key the move's state is stored under, as one JSON value.
+pub const MOVE_KEY: &str = "account_move";
+
+/// How long a switch to another account waits for the runs in flight to end
+/// ([`RunGate::switch`]).
+pub const SWITCH_BOUND: Duration = Duration::from_secs(60);
+
+/// How many waiting releases one run of [`run_once`] asks the new account for at most. Each costs
+/// one add, one lookup and one selection, and the run lists the account once. With [`RUN_EVERY`] a move
+/// asks for at most 40 releases an hour: two thirds of TorBox's `createtorrent` limit of about 60 a
+/// window (`docs/design/providers.md`), leaving the rest to the watchlist jobs' own fetches, and
+/// far below Real-Debrid's 250 requests a minute.
+pub const RELEASES_PER_RUN: usize = 10;
+
+/// How often the scheduler runs [`run_once`]. A switch to another account runs it at once too.
+pub const RUN_EVERY: Duration = Duration::from_secs(15 * 60);
+
+/// The run gate: a read-write lock that every run which reads the debrid account and then writes
+/// records or sends deletes holds for reading from its start to its end, and that a switch to
+/// another account takes for writing. No run therefore lists one account and acts after the switch
+/// to another. While a switch waits, [`Self::switch_waiting`] is true, and the runs that loop over
+/// titles stop at their next one, so the wait is short.
+///
+/// The lock queues fairly: once a switch waits, a run that asks for the gate waits behind it. So no
+/// holder may ask for the gate again while it holds it, and nothing that holds it for reading may
+/// wait for `Connections::saves`, which a switch holds while it holds the gate.
+#[derive(Debug, Default)]
+pub struct RunGate {
+    runs: tokio::sync::RwLock<()>,
+    /// How many switches wait for the gate.
+    switches_waiting: AtomicUsize,
+}
+
+/// Counts a switch as waiting for as long as it lives, also when its future is dropped mid-wait.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl RunGate {
+    /// Hold the gate for a run, from its start to its end.
+    pub async fn run(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.runs.read().await
+    }
+
+    /// Whether a switch waits for the runs in flight to end.
+    pub fn switch_waiting(&self) -> bool {
+        self.switches_waiting.load(Ordering::SeqCst) > 0
+    }
+
+    /// Wait at most `bound` for every run in flight to end, and hold off new ones: the guard, or
+    /// `None` when the runs did not end in time.
+    pub async fn switch(&self, bound: Duration) -> Option<tokio::sync::RwLockWriteGuard<'_, ()>> {
+        self.switches_waiting.fetch_add(1, Ordering::SeqCst);
+        let _waiting = Waiting(&self.switches_waiting);
+        tokio::time::timeout(bound, self.runs.write()).await.ok()
+    }
+}
+
+/// A release the move asks the new account for: the copy's release (its hash), the request it was
+/// fetched for, why the library holds it, and the episodes it supplies.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct MoveItem {
+    pub hash: String,
+    pub request: AcquireRequest,
+    pub provenance: Provenance,
+    pub provides: Vec<(u32, u32)>,
+}
+
+impl Default for MoveItem {
+    /// An item that names no release, which [`run_once`] gives up without asking the account: what
+    /// a stored item missing its fields reads as.
+    fn default() -> Self {
+        MoveItem {
+            hash: String::new(),
+            request: AcquireRequest {
+                imdb_id: String::new(),
+                tmdb_id: 0,
+                kind: crate::scraper::MediaKind::Movie,
+                season: None,
+                episode: None,
+                original_language: None,
+                spoken_languages: None,
+                metadata: crate::vfs::MediaMetadata {
+                    title: String::new(),
+                    year: None,
+                    media_type: MediaType::Movie,
+                    external_id: None,
+                },
+            },
+            provenance: Provenance { entries: vec![] },
+            provides: Vec::new(),
+        }
+    }
+}
+
+/// How far a move has got: the releases that still wait, and how many were brought over and how
+/// many given up. A state with nothing waiting and nothing counted is no move.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct MoveState {
+    pub waiting: Vec<MoveItem>,
+    pub brought_over: u32,
+    pub given_up: u32,
+}
+
+/// The title a request names.
+fn title_of(req: &AcquireRequest) -> (MediaType, u64) {
+    (crate::tasks::media_type_of(req.kind), req.tmdb_id)
+}
+
+/// Rule 30: every copy in `owned` as an item with its release (the hash, lowercased), its request,
+/// its provenance and the episodes it supplies, in `owned`'s order, except a copy whose title is
+/// `leaving`. A show request that names no episode (an account-mirror season pack's record) names
+/// the first episode the copy supplies instead, since `observe` checks a show's copy by the file of
+/// its requested episode; one that supplies none it knows of keeps its request, and [`run_once`]
+/// gives it up.
+pub fn plan(owned: &[(String, OwnedRecord)], leaving: &HashSet<(MediaType, u64)>) -> Vec<MoveItem> {
+    owned
+        .iter()
+        .filter(|(_, rec)| !leaving.contains(&title_of(&rec.request)))
+        .map(|(hash, rec)| {
+            let mut request = rec.request.clone();
+            if crate::acquire::requests_no_episode(&request) {
+                if let Some(&(season, episode)) = rec.provides.iter().min() {
+                    request.season = Some(season);
+                    request.episode = Some(episode);
+                }
+            }
+            MoveItem {
+                hash: hash.to_ascii_lowercase(),
+                request,
+                provenance: rec.provenance.clone(),
+                provides: rec.provides.clone(),
+            }
+        })
+        .collect()
+}
+
+/// The stored move, or `None` when there is none. A state that cannot be read, or does not decode,
+/// is the error.
+pub async fn load_state(store: &Store) -> Result<Option<MoveState>, AppError> {
+    let Some(text) = store.try_ui_setting(MOVE_KEY).await? else {
+        return Ok(None);
+    };
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|_| AppError::Task("the stored state of the account move does not decode".into()))
+}
+
+/// Store `state` as the move's state.
+pub async fn save_state(store: &Store, state: &MoveState) -> Result<(), AppError> {
+    let text = serde_json::to_string(state)
+        .map_err(|_| AppError::Task("the state of the account move does not encode".into()))?;
+    store.set_ui_setting(MOVE_KEY, text).await
+}
+
+/// The titles whose release still waits for the new account, which the reconcile run and the
+/// episode monitor do not fetch (decision 7). A state that cannot be read is the error.
+pub async fn waiting_titles(store: &Store) -> Result<HashSet<(MediaType, u64)>, AppError> {
+    Ok(load_state(store)
+        .await?
+        .map(|state| state.waiting.iter().map(|i| title_of(&i.request)).collect())
+        .unwrap_or_default())
+}
+
+/// Whether `record` already names the provider of `debrid` and the account `account`: then a token
+/// change moves nothing.
+fn names_account(record: &Settings, debrid: &DebridSettings, account: &str) -> bool {
+    record.debrid.provider == debrid.provider
+        && record.identity.debrid_account.as_deref() == Some(account)
+}
+
+/// What a move starts from (rules 30 and 36): every copy the library holds and every release a move
+/// still running waits for, each once, less those of a leaving title, counted afresh. Before
+/// first-start setup is finished it notes nothing: no list exists yet, and setup's library step
+/// reads the new account. A read that fails is the error.
+async fn next_state(store: &Store) -> Result<MoveState, AppError> {
+    if store.try_setup_finished_at().await?.is_none() {
+        return Ok(MoveState::default());
+    }
+    let owned = store.try_all_owned().await?;
+    let leaving: HashSet<(MediaType, u64)> = store
+        .try_all_leaving()
+        .await?
+        .into_iter()
+        .map(|(media_type, tmdb_id, _)| (media_type, tmdb_id))
+        .collect();
+    let mut waiting = plan(&owned, &leaving);
+    if let Some(running) = load_state(store).await? {
+        let mut noted: HashSet<String> = waiting.iter().map(|i| i.hash.clone()).collect();
+        waiting.extend(running.waiting.into_iter().filter(|item| {
+            noted.insert(item.hash.to_ascii_lowercase())
+                && !leaving.contains(&title_of(&item.request))
+        }));
+    }
+    Ok(MoveState {
+        waiting,
+        brought_over: 0,
+        given_up: 0,
+    })
+}
+
+/// The switch to the account `record` names, under the run gate's write side and the saves lock
+/// (`saves`): build the clients `record` needs, make the move's state ([`next_state`]), then in one
+/// store transaction store the state, forget the old account's records and save `record`
+/// (`Store::begin_account_move`). A failure in any of the three changes nothing.
+/// Then the new clients go in place and the configuration is set, the account counts as changed
+/// (`AppState::account_changed`), the served tree is emptied (`tasks::empty_vfs`, whose
+/// notification of Jellyfin goes from a task of its own) and the scan loop and the move's job are
+/// woken. No request is sent before either lock is let go.
+async fn switch(
+    app: &AppState,
+    saves: &tokio::sync::MutexGuard<'_, ()>,
+    record: Settings,
+) -> Result<(), AppError> {
+    let built = app.build_settings(saves, &record)?;
+    let state = next_state(&app.store).await?;
+    let noted = state.waiting.len();
+    app.store.begin_account_move(state, &record).await?;
+    app.put_built(saves, built);
+    app.account_changed().await;
+    crate::tasks::empty_vfs(app).await;
+    app.scan_nudge.send_modify(|n| *n = n.wrapping_add(1));
+    info!(
+        "The library moved to another debrid account; {noted} release(s) wait to be brought over"
+    );
+    Ok(())
+}
+
+/// Move the library to the account of `debrid`'s token, whose id is `account` (rules 30 and 31),
+/// once the admin has confirmed it. In order: take the run gate for writing, waiting at most
+/// [`SWITCH_BOUND`] for the runs in flight ([`AppError::LibraryBusy`] when they do not end, and
+/// nothing has changed); take the saves lock; load the record as stored now and put `debrid` and
+/// `account` in it. A record that already names this provider and account moves nothing and is
+/// saved as `AppState::change_settings` saves it. Otherwise the switch is made ([`switch`]), which
+/// makes the move's state ([`next_state`]). From then on the old account's client gets no call, and
+/// nothing in that account is deleted. The token was tested when the form was sent, so no request
+/// is made here.
+pub async fn start(
+    app: &AppState,
+    debrid: DebridSettings,
+    account: String,
+) -> Result<(), AppError> {
+    let Some(_switch) = app.run_gate.switch(SWITCH_BOUND).await else {
+        info!(
+            "The library stayed busy for {}s, so it was not moved to another debrid account",
+            SWITCH_BOUND.as_secs()
+        );
+        return Err(AppError::LibraryBusy);
+    };
+    let saves = app.connections.saves.lock().await;
+    let mut record = app.stored_settings(&saves).await?;
+    let stays = names_account(&record, &debrid, &account);
+    record.debrid = debrid;
+    record.identity.debrid_account = Some(account);
+    if stays {
+        return app.put_settings(&saves, record).await;
+    }
+    switch(app, &saves, record).await
+}
+
+/// What [`save_over_empty_library`] did.
+pub enum EmptyLibrarySave<R> {
+    /// Saved; when the record names another account now, switched to it as a move does.
+    Saved,
+    /// The library holds a copy now, so the change is a move for the admin to confirm, and nothing
+    /// was saved.
+    HoldsCopy,
+    /// The runs in flight did not end within [`SWITCH_BOUND`], so nothing was saved.
+    Busy,
+    /// `change` refused, or the record could not be read or written, or a client built: nothing
+    /// was saved.
+    NotSaved(crate::app_state::SettingsNotChanged<R>),
+}
+
+/// Decision 2: the save of a token for another account while the library holds no copy, which
+/// changes the account too and so is guarded as a move is. It takes the run gate for writing
+/// (at most [`SWITCH_BOUND`]), asks `Store::has_owned` under it, then under the saves lock applies
+/// `change` to the record as stored now. When the record then names another provider or account
+/// than it did, the save is a switch ([`switch`]) with the move's state made as [`start`] makes it,
+/// so the old account's records are forgotten in the same transaction and the releases a move still
+/// running waits for are carried over; otherwise it is saved as any other value.
+pub async fn save_over_empty_library<R>(
+    app: &AppState,
+    change: impl FnOnce(&mut Settings) -> Result<(), R>,
+) -> EmptyLibrarySave<R> {
+    use crate::app_state::SettingsNotChanged::{Failed, Refused};
+    let Some(_switch) = app.run_gate.switch(SWITCH_BOUND).await else {
+        return EmptyLibrarySave::Busy;
+    };
+    match app.store.has_owned().await {
+        Ok(false) => {}
+        Ok(true) => return EmptyLibrarySave::HoldsCopy,
+        Err(e) => return EmptyLibrarySave::NotSaved(Failed(e)),
+    }
+    let saves = app.connections.saves.lock().await;
+    let mut record = match app.stored_settings(&saves).await {
+        Ok(record) => record,
+        Err(e) => return EmptyLibrarySave::NotSaved(Failed(e)),
+    };
+    let account = |s: &Settings| (s.debrid.provider.clone(), s.identity.debrid_account.clone());
+    let before = account(&record);
+    if let Err(refusal) = change(&mut record) {
+        return EmptyLibrarySave::NotSaved(Refused(refusal));
+    }
+    let saved = if account(&record) == before {
+        app.put_settings(&saves, record).await
+    } else {
+        switch(app, &saves, record).await
+    };
+    match saved {
+        Ok(()) => EmptyLibrarySave::Saved,
+        Err(e) => EmptyLibrarySave::NotSaved(Failed(e)),
+    }
+}
+
+/// Whether `state` is a move to show on the Settings page: one with releases waiting, or a finished
+/// one that brought something over or gave something up and has not been dismissed.
+pub fn is_shown(state: &MoveState) -> bool {
+    !state.waiting.is_empty() || state.brought_over > 0 || state.given_up > 0
+}
+
+/// Dismiss a finished move's line on the Settings page: under the saves lock, which a switch holds
+/// while it writes a new move, a stored move with nothing waiting is replaced by one that shows
+/// nothing. A move still running is left as it is. Returns whether a move was dismissed.
+pub async fn dismiss_finished(app: &AppState) -> Result<bool, AppError> {
+    let _saves = app.connections.saves.lock().await;
+    match load_state(&app.store).await? {
+        Some(state) if state.waiting.is_empty() && is_shown(&state) => {
+            save_state(&app.store, &MoveState::default()).await?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// What [`run_once`] did with one waiting release.
+enum Handled {
+    /// It is in the library: brought over.
+    BroughtOver,
+    /// It is given up, for good.
+    GivenUp,
+    /// The new account was asked for it, and its copy waits for `observe`'s check.
+    Asked,
+    /// The new account was asked for it and refused it: given up, for good.
+    Refused,
+    /// Nothing this run: its copy waits for its check, or the add could not start.
+    NotYet,
+    /// The provider is busy: nothing more is asked for this run.
+    Busy,
+}
+
+/// Rules 32 to 34 for one waiting `item`, against what the library holds (`owned`, by lowercased
+/// hash), the titles on a list (`listed`) and the new account's listing (`present`). A release
+/// whose copy is `Verified` is brought over, and one still `Pending` waits for its check. With no
+/// copy: a release that names nothing, or a show request naming no episode, cannot be checked and
+/// is given up; so is one whose title is on no list now, and one on its title's blacklist (its
+/// check rejected it, and `observe` deleted it). One the new account already holds is brought
+/// over with no add, for the account mirror to adopt (rule 34). Any other is added through the path
+/// a fetched copy takes (`AcquisitionEngine::add_release`) and recorded `Pending`, with its request,
+/// provenance and episodes; one the account refuses is given up. With `may_ask` false, one that
+/// would be asked for waits for the next run.
+async fn handle(
+    app: &AppState,
+    item: &MoveItem,
+    owned: &HashMap<String, OwnedRecord>,
+    listed: &HashSet<(MediaType, u64)>,
+    present: &HashSet<String>,
+    may_ask: bool,
+) -> Handled {
+    let hash = item.hash.to_ascii_lowercase();
+    if let Some(rec) = owned.get(&hash) {
+        return match rec.status {
+            OwnedStatus::Verified => Handled::BroughtOver,
+            OwnedStatus::Pending => Handled::NotYet,
+        };
+    }
+    let title = title_of(&item.request);
+    if hash.is_empty() || crate::acquire::requests_no_episode(&item.request) {
+        debug!(
+            "move: a release of tmdb {} cannot be checked; given up",
+            title.1
+        );
+        return Handled::GivenUp;
+    }
+    if !listed.contains(&title) {
+        debug!(
+            "move: tmdb {} is on no list now; {hash} is given up",
+            title.1
+        );
+        return Handled::GivenUp;
+    }
+    let rejected = app
+        .store
+        .blacklisted_hashes_for(item.request.kind, item.request.tmdb_id)
+        .await;
+    if rejected.contains(&hash) {
+        debug!("move: tmdb {} — {hash} failed its check; given up", title.1);
+        return Handled::GivenUp;
+    }
+    if present.contains(&hash) {
+        debug!(
+            "move: tmdb {} — {hash} is in the new account already",
+            title.1
+        );
+        return Handled::BroughtOver;
+    }
+    if !may_ask {
+        return Handled::NotYet;
+    }
+    let added = app
+        .engine
+        .add_release(
+            &item.request,
+            &item.provenance,
+            &hash,
+            item.provides.clone(),
+            None,
+            true,
+        )
+        .await;
+    match added {
+        Added::Pending => {
+            // As after any fetch: a title whose last entry left while the add ran starts leaving.
+            if let Err(e) = app
+                .store
+                .set_leaving_if_unlisted(vec![title.clone()], crate::now_unix_secs())
+                .await
+            {
+                warn!(
+                    "move: starting the leaving time of tmdb {} failed: {e}",
+                    title.1
+                );
+            }
+            Handled::Asked
+        }
+        Added::Refused { busy: true } => Handled::Busy,
+        Added::Refused { busy: false } => {
+            info!(
+                "move: the new account refused {hash} (tmdb {}); given up",
+                title.1
+            );
+            Handled::Refused
+        }
+        Added::NotClaimed | Added::OwnedMeanwhile(_) | Added::NotRecorded => Handled::NotYet,
+    }
+}
+
+/// One run of the move (rules 32 to 34): go through the waiting releases in the order they were
+/// noted ([`handle`]), settling each whose outcome the store or the listing shows, which costs no
+/// request, and asking the new account for at most [`RELEASES_PER_RUN`] of the rest. Returns how
+/// many it handled: brought over, given up or asked for. A release whose copy waits for its check is
+/// handled once it is settled. The run holds the run gate for reading, and stops at its next release
+/// while a switch waits or once the provider is busy. It first reads the move's state, the owned
+/// records, the lists and the new account's listing; when one cannot be read, or the listing is a
+/// suspect empty one, it handles nothing and the next run tries again. The state is written back
+/// only when the run handled something; a write that fails leaves the next run to find the same
+/// outcomes again in the store, except that a release the account refused is asked for once more.
+pub async fn run_once(app: &AppState) -> usize {
+    let _run = app.run_gate.run().await;
+    let mut state = match load_state(&app.store).await {
+        Ok(Some(state)) if !state.waiting.is_empty() => state,
+        Ok(_) => return 0,
+        Err(e) => {
+            warn!("move: the state of the account move could not be read ({e}); trying again at the next run");
+            return 0;
+        }
+    };
+    let owned: HashMap<String, OwnedRecord> = match app.store.try_all_owned().await {
+        Ok(owned) => owned
+            .into_iter()
+            .map(|(hash, rec)| (hash.to_ascii_lowercase(), rec))
+            .collect(),
+        Err(e) => {
+            warn!("move: the owned records could not be read ({e}); trying again at the next run");
+            return 0;
+        }
+    };
+    let listed: HashSet<(MediaType, u64)> = match app.store.list_snapshot().await {
+        Ok(lists) => lists
+            .entries
+            .into_iter()
+            .map(|e| (e.media_type, e.tmdb_id))
+            .collect(),
+        Err(e) => {
+            warn!("move: the lists could not be read ({e}); trying again at the next run");
+            return 0;
+        }
+    };
+    let torrents = match app.provider.get_torrents().await {
+        Ok(torrents) => torrents,
+        Err(e) => {
+            warn!("move: the new account could not be listed ({e}); trying again at the next run");
+            return 0;
+        }
+    };
+    if crate::tasks::listing_is_suspect(&app.store, &torrents).await {
+        warn!("move: the new account's listing is empty while the library is not; trying again at the next run");
+        return 0;
+    }
+    let present: HashSet<String> = torrents
+        .iter()
+        .map(|t| t.hash.to_ascii_lowercase())
+        .collect();
+    let (mut handled, mut asked) = (0, 0);
+    let mut kept = Vec::with_capacity(state.waiting.len());
+    let mut items = std::mem::take(&mut state.waiting).into_iter();
+    for item in items.by_ref() {
+        if app.run_gate.switch_waiting() {
+            kept.push(item);
+            break;
+        }
+        let may_ask = asked < RELEASES_PER_RUN;
+        match handle(app, &item, &owned, &listed, &present, may_ask).await {
+            Handled::BroughtOver => {
+                state.brought_over += 1;
+                handled += 1;
+            }
+            Handled::GivenUp => {
+                state.given_up += 1;
+                handled += 1;
+            }
+            Handled::Refused => {
+                state.given_up += 1;
+                handled += 1;
+                asked += 1;
+            }
+            Handled::Asked => {
+                handled += 1;
+                asked += 1;
+                kept.push(item);
+            }
+            Handled::NotYet => kept.push(item),
+            Handled::Busy => {
+                info!("move: the new account is busy; the rest waits for the next run");
+                kept.push(item);
+                break;
+            }
+        }
+    }
+    kept.extend(items);
+    state.waiting = kept;
+    if handled > 0 {
+        if let Err(e) = save_state(&app.store, &state).await {
+            warn!("move: the state of the account move could not be saved ({e})");
+        }
+        info!(
+            "move: {} brought over, {} given up, {} still waiting",
+            state.brought_over,
+            state.given_up,
+            state.waiting.len()
+        );
+    }
+    handled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scraper::MediaKind;
+    use crate::store::{OwnedStatus, ProvenanceEntry};
+
+    /// An owned record of the `kind` title `tmdb_id`, for the request's `episode` (season 1) when
+    /// given, supplying `provides`, `Verified`, listed by Alex.
+    pub(super) fn owned(
+        kind: MediaKind,
+        tmdb_id: u64,
+        episode: Option<u32>,
+        provides: &[(u32, u32)],
+    ) -> OwnedRecord {
+        let media_type = crate::tasks::media_type_of(kind);
+        OwnedRecord {
+            request: AcquireRequest {
+                imdb_id: format!("tt{tmdb_id:07}"),
+                tmdb_id,
+                kind,
+                season: episode.map(|_| 1),
+                episode,
+                original_language: Some("en".into()),
+                spoken_languages: Some(vec!["en".into()]),
+                metadata: crate::vfs::MediaMetadata {
+                    title: format!("Title {tmdb_id}"),
+                    year: Some("2001".into()),
+                    media_type,
+                    external_id: Some(format!("tmdb:{tmdb_id}")),
+                },
+            },
+            provenance: Provenance::watchlist("alex"),
+            added_at: 5,
+            status: OwnedStatus::Verified,
+            provides: provides.to_vec(),
+            quality: None,
+        }
+    }
+
+    /// Rule 30: each copy becomes an item with its release, its title and the episodes it supplies;
+    /// two copies of one title are both kept; a copy of a title that is leaving is left out, and a
+    /// film and a show sharing an id are told apart. A season pack recorded with no episode in its
+    /// request (an account-mirror copy) is asked for by its first episode, so `observe` can check
+    /// it.
+    #[test]
+    fn every_copy_becomes_an_item_except_those_of_a_leaving_title() {
+        let mut mirror_pack = owned(MediaKind::Series, 7, None, &[(2, 1), (1, 2), (1, 1)]);
+        mirror_pack.provenance = Provenance { entries: vec![] };
+        let owned_records = vec![
+            ("AAAA".to_string(), owned(MediaKind::Movie, 1, None, &[])),
+            ("bbbb".to_string(), owned(MediaKind::Movie, 1, None, &[])),
+            ("cccc".to_string(), owned(MediaKind::Movie, 2, None, &[])),
+            (
+                "dddd".to_string(),
+                owned(MediaKind::Series, 2, Some(3), &[(1, 3)]),
+            ),
+            ("eeee".to_string(), mirror_pack),
+        ];
+        let leaving: HashSet<(MediaType, u64)> = [(MediaType::Movie, 2)].into();
+
+        let items = plan(&owned_records, &leaving);
+
+        let hashes: Vec<&str> = items.iter().map(|i| i.hash.as_str()).collect();
+        assert_eq!(hashes, ["aaaa", "bbbb", "dddd", "eeee"]);
+        assert_eq!(items[0].request.tmdb_id, 1);
+        assert_eq!(items[0].request.kind, MediaKind::Movie);
+        assert_eq!(
+            items[0].provenance.entries,
+            [ProvenanceEntry::Watchlist {
+                user: "alex".into()
+            }]
+        );
+        assert!(items[0].provides.is_empty());
+        let episode = &items[2];
+        assert_eq!(episode.request.kind, MediaKind::Series);
+        assert_eq!(
+            (episode.request.season, episode.request.episode),
+            (Some(1), Some(3))
+        );
+        assert_eq!(episode.provides, [(1, 3)]);
+        let pack = &items[3];
+        assert_eq!(
+            (pack.request.season, pack.request.episode),
+            (Some(1), Some(1))
+        );
+        assert_eq!(pack.provides, [(2, 1), (1, 2), (1, 1)]);
+        assert!(pack.provenance.entries.is_empty());
+    }
+
+    /// A switch waits for the runs in flight, holds off a run that starts while it waits, and gives
+    /// up after its bound with nothing held. The waiting flag is set only while it waits, also when
+    /// its future is dropped mid-wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_switch_waits_for_the_runs_in_flight_and_gives_up_after_its_bound() {
+        let gate = std::sync::Arc::new(RunGate::default());
+        assert!(!gate.switch_waiting());
+        let run = gate.run().await;
+        let switching = {
+            let gate = gate.clone();
+            tokio::spawn(async move { gate.switch(Duration::from_secs(5)).await.is_some() })
+        };
+        tokio::task::yield_now().await;
+        assert!(gate.switch_waiting(), "a switch waits");
+        let late = {
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                let _run = gate.run().await;
+            })
+        };
+        tokio::task::yield_now().await;
+        assert!(
+            !late.is_finished(),
+            "a run that starts now waits behind the switch"
+        );
+        drop(run);
+        assert!(switching.await.unwrap(), "the switch takes the gate");
+        late.await.unwrap();
+        assert!(!gate.switch_waiting());
+
+        let run = gate.run().await;
+        assert!(gate.switch(Duration::from_secs(60)).await.is_none());
+        assert!(
+            !gate.switch_waiting(),
+            "a switch that gave up waits no more"
+        );
+        let dropped = {
+            let gate = gate.clone();
+            tokio::spawn(async move { gate.switch(Duration::from_secs(600)).await.is_some() })
+        };
+        tokio::task::yield_now().await;
+        assert!(gate.switch_waiting());
+        dropped.abort();
+        let _ = dropped.await;
+        assert!(!gate.switch_waiting(), "a dropped switch waits no more");
+        drop(run);
+    }
+
+    /// A stored state with fields missing reads with their defaults, and an item that names
+    /// nothing reads as one with no release.
+    #[tokio::test]
+    async fn a_stored_state_reads_back_and_one_missing_fields_reads_with_defaults() {
+        let store = Store::in_memory();
+        assert!(load_state(&store).await.unwrap().is_none());
+        let state = MoveState {
+            waiting: vec![MoveItem {
+                hash: "aaaa".into(),
+                ..MoveItem::default()
+            }],
+            brought_over: 2,
+            given_up: 1,
+        };
+        save_state(&store, &state).await.unwrap();
+        let back = load_state(&store).await.unwrap().unwrap();
+        assert_eq!(back.waiting.len(), 1);
+        assert_eq!(back.waiting[0].hash, "aaaa");
+        assert_eq!((back.brought_over, back.given_up), (2, 1));
+
+        store
+            .set_ui_setting(MOVE_KEY, r#"{"waiting":[{}],"given_up":4}"#.into())
+            .await
+            .unwrap();
+        let back = load_state(&store).await.unwrap().unwrap();
+        assert_eq!(back.waiting[0].hash, "");
+        assert_eq!((back.brought_over, back.given_up), (0, 4));
+    }
+
+    // ── start ────────────────────────────────────────────────────────────────
+
+    use crate::acquire::{Prober, TitleCheck, TitleValidator};
+    use crate::probe::{ProbeError, Track};
+    use crate::provider::{DebridProvider, MockProvider};
+    use crate::rd_client::{Torrent, TorrentFile, TorrentInfo};
+    use crate::settings::Settings;
+    use crate::tasks::test_support::list;
+    use crate::test_loopback::{serve_fn, Loopback, Reply};
+    use crate::watchlist::EntryOrigin;
+    use std::sync::Arc;
+
+    /// The settings record of the test apps' own connections (TorBox's token `tb` and the TMDB key
+    /// `k`), whose account is `acct-old`.
+    fn old_record() -> Settings {
+        let mut s = Settings::default();
+        s.debrid.provider = Some("torbox".into());
+        s.debrid.token = Some("tb".into());
+        s.tmdb.api_key = Some("k".into());
+        s.identity.debrid_account = Some("acct-old".into());
+        s
+    }
+
+    /// The new account's debrid values: TorBox's token `tok-new`.
+    fn new_debrid() -> DebridSettings {
+        DebridSettings {
+            provider: Some("torbox".into()),
+            token: Some("tok-new".into()),
+            ..Default::default()
+        }
+    }
+
+    /// An app after setup over `store`, on the old account's `provider`, with [`old_record`]
+    /// stored, whose clients built from now on send to `account` (a loopback server).
+    async fn app_on(
+        store: Store,
+        provider: Arc<dyn DebridProvider>,
+        account: Option<&Loopback>,
+    ) -> AppState {
+        let app = crate::tasks::test_support::test_app(store, provider, None, false).await;
+        crate::settings::save(&app.store, &old_record())
+            .await
+            .unwrap();
+        app.connections
+            .send_to(account.map(|a| a.base.as_str()), None);
+        app
+    }
+
+    /// A fake TorBox account for the new token, at a loopback server: its listing holds `listed`
+    /// (torrent id and hash), each a downloaded film with one video file, which `mylist?id=` gives
+    /// too. Every other request answers 404.
+    async fn new_account(listed: &'static [(u64, &'static str)]) -> Loopback {
+        let item = |(id, hash): &(u64, &str)| {
+            format!(
+                r#"{{"id":{id},"hash":"{hash}","name":"Film.{id}","download_finished":true,"files":[{{"id":0,"name":"Film.{id}/Film.{id}.mkv","size":900000000}}]}}"#
+            )
+        };
+        serve_fn(move |req| {
+            let not_found = || {
+                Reply::json(
+                    404,
+                    r#"{"success":false,"error":"NOT_FOUND","detail":"","data":null}"#,
+                )
+            };
+            let target = req.split(' ').nth(1).unwrap_or_default();
+            if let Some(rest) = target.strip_prefix("/torrents/mylist?id=") {
+                let id: u64 = rest
+                    .split('&')
+                    .next()
+                    .unwrap_or_default()
+                    .parse()
+                    .unwrap_or(0);
+                return match listed.iter().find(|(i, _)| *i == id) {
+                    Some(t) => {
+                        Reply::json(200, format!(r#"{{"success":true,"data":{}}}"#, item(t)))
+                    }
+                    None => not_found(),
+                };
+            }
+            if target.starts_with("/torrents/mylist") {
+                let items: Vec<String> = if target.contains("offset=0") {
+                    listed.iter().map(item).collect()
+                } else {
+                    Vec::new()
+                };
+                return Reply::json(
+                    200,
+                    format!(r#"{{"success":true,"data":[{}]}}"#, items.join(",")),
+                );
+            }
+            not_found()
+        })
+        .await
+    }
+
+    /// The old account's provider: `inner`, counting every call made to it. With `hold`, its
+    /// listing number `held_listing` (0 for the first) signals the first `Notify` as it starts, then
+    /// waits for the second.
+    #[derive(Debug, Default)]
+    struct OldAccount {
+        inner: MockProvider,
+        calls: AtomicUsize,
+        hold: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        held_listing: usize,
+        listings: AtomicUsize,
+    }
+
+    impl OldAccount {
+        fn count(&self) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DebridProvider for OldAccount {
+        fn name(&self) -> &'static str {
+            "old"
+        }
+        async fn get_torrents(&self) -> Result<Vec<Torrent>, reqwest::Error> {
+            self.count();
+            let listing = self.listings.fetch_add(1, Ordering::SeqCst);
+            if let Some((entered, release)) = &self.hold {
+                if listing == self.held_listing {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            }
+            self.inner.get_torrents().await
+        }
+        async fn get_torrent_info(&self, id: &str) -> Result<TorrentInfo, reqwest::Error> {
+            self.count();
+            self.inner.get_torrent_info(id).await
+        }
+        async fn add_magnet(
+            &self,
+            magnet: &str,
+        ) -> Result<crate::rd_client::AddMagnetResponse, reqwest::Error> {
+            self.count();
+            self.inner.add_magnet(magnet).await
+        }
+        async fn select_files(&self, id: &str, files: &str) -> Result<(), reqwest::Error> {
+            self.count();
+            self.inner.select_files(id, files).await
+        }
+        async fn delete_torrent(&self, id: &str) -> Result<(), reqwest::Error> {
+            self.count();
+            self.inner.delete_torrent(id).await
+        }
+        async fn resolve_url(
+            &self,
+            loc: &crate::provider::FileLocator,
+        ) -> Result<String, AppError> {
+            self.count();
+            self.inner.resolve_url(loc).await
+        }
+        async fn invalidate(&self, loc: &crate::provider::FileLocator) {
+            self.count();
+            self.inner.invalidate(loc).await
+        }
+        async fn account_id(&self) -> Result<String, AppError> {
+            self.count();
+            self.inner.account_id().await
+        }
+    }
+
+    /// Put `tmdb_id` (a movie, or a show for `kind` Series) on Alex's list.
+    async fn listed(store: &Store, kind: MediaKind, tmdb_id: u64) {
+        list(
+            store,
+            "alex",
+            crate::tasks::media_type_of(kind),
+            tmdb_id,
+            EntryOrigin::Ui,
+            1,
+        )
+        .await;
+    }
+
+    /// Whether the served tree holds any file.
+    fn holds_a_file(node: &crate::vfs::VfsNode) -> bool {
+        match node {
+            crate::vfs::VfsNode::Directory { children } => children.values().any(holds_a_file),
+            _ => true,
+        }
+    }
+
+    /// The film `hash` downloaded, with one video file, as the provider describes it.
+    fn film_info(hash: &str) -> TorrentInfo {
+        TorrentInfo {
+            id: hash.into(),
+            filename: format!("Film.{hash}.2001.1080p"),
+            hash: hash.into(),
+            status: "downloaded".into(),
+            files: vec![TorrentFile {
+                id: 1,
+                path: format!("/Film.{hash}.2001.1080p.mkv"),
+                bytes: 900_000_000,
+                selected: 1,
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// The listing entry of the downloaded torrent `hash`, whose id is its hash.
+    fn listing_entry(hash: &str) -> Torrent {
+        Torrent {
+            id: hash.into(),
+            filename: format!("Film.{hash}"),
+            hash: hash.into(),
+            progress: 100.0,
+            status: "downloaded".into(),
+            ..Default::default()
+        }
+    }
+
+    /// Rules 30 and 31: a move notes every copy but those of a leaving title, forgets the old
+    /// account's copies and switches to the new account in one step. The record holds the new
+    /// account's values and id, with every other group as it was; the provider holder holds the new
+    /// account's client; the configuration is the new one; the served tree is empty; the account
+    /// counts as changed and the scan loop is woken. The next provider listing is not suspect,
+    /// though every copy the library knew is gone from it. The users' lists are untouched.
+    #[tokio::test]
+    async fn a_move_notes_the_copies_forgets_them_and_switches_to_the_new_account() {
+        let store = Store::in_memory();
+        let account = new_account(&[]).await;
+        let old: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
+        let app = app_on(store.clone(), old.clone(), Some(&account)).await;
+        let mut record = old_record();
+        record.quality.prefer_hdr = true;
+        crate::settings::save(&store, &record).await.unwrap();
+        listed(&store, MediaKind::Movie, 1).await;
+        store
+            .put_owned("AAAA".into(), owned(MediaKind::Movie, 1, None, &[]))
+            .await
+            .unwrap();
+        store
+            .put_owned("bbbb".into(), owned(MediaKind::Movie, 2, None, &[]))
+            .await
+            .unwrap();
+        store
+            .set_leaving_if_unlisted(vec![(MediaType::Movie, 2)], 5)
+            .await
+            .unwrap();
+        store
+            .put_matches(vec![(
+                "t1".into(),
+                film_info("aaaa"),
+                owned(MediaKind::Movie, 1, None, &[]).request.metadata,
+            )])
+            .await
+            .unwrap();
+        *app.vfs.write().await = crate::vfs::DebridVfs::build(
+            vec![(
+                film_info("aaaa"),
+                owned(MediaKind::Movie, 1, None, &[]).request.metadata,
+            )],
+            &crate::vfs::SelectionMap::new(),
+        );
+        assert!(holds_a_file(&app.vfs.read().await.root));
+        let scan_woken = app.scan_nudge.subscribe();
+        let changes = app.connections.account_changes();
+
+        start(&app, new_debrid(), "acct-new".into()).await.unwrap();
+
+        assert!(
+            !store.has_owned().await.unwrap(),
+            "the old copies are forgotten"
+        );
+        let state = load_state(&store).await.unwrap().unwrap();
+        let noted: Vec<&str> = state.waiting.iter().map(|i| i.hash.as_str()).collect();
+        assert_eq!(noted, ["aaaa"], "the leaving title's copy is not noted");
+        assert_eq!((state.brought_over, state.given_up), (0, 0));
+        let stored = crate::settings::load(&store).await.unwrap().unwrap();
+        assert_eq!(stored.debrid, new_debrid());
+        assert_eq!(stored.identity.debrid_account.as_deref(), Some("acct-new"));
+        assert!(
+            stored.quality.prefer_hdr,
+            "the other groups are as they were"
+        );
+        let held = app.connections.provider.get().unwrap();
+        assert!(
+            !Arc::ptr_eq(&held, &old),
+            "the new account's client is in place"
+        );
+        assert_eq!(held.name(), "torbox");
+        assert_eq!(
+            app.config.get().provider,
+            Some((crate::provider::ProviderKind::TorBox, "tok-new".into()))
+        );
+        assert!(
+            !holds_a_file(&app.vfs.read().await.root),
+            "the tree is empty"
+        );
+        assert_eq!(app.connections.account_changes(), changes + 1);
+        assert!(scan_woken.has_changed().unwrap(), "the scan loop is woken");
+        assert!(!crate::tasks::listing_is_suspect(&store, &[]).await);
+        assert_eq!(
+            store.all_list_entries().await.len(),
+            1,
+            "the lists are kept"
+        );
+        assert!(
+            account.heads().is_empty(),
+            "nothing is sent while the move switches"
+        );
+    }
+
+    /// Decision 1: a token for the account the record already names moves nothing: the values are
+    /// saved as any other, and the library, the scan state and the move's state are as they were.
+    #[tokio::test]
+    async fn a_token_for_the_account_the_record_names_saves_the_values_and_moves_nothing() {
+        let store = Store::in_memory();
+        let account = new_account(&[]).await;
+        let app = app_on(
+            store.clone(),
+            Arc::new(MockProvider::default()),
+            Some(&account),
+        )
+        .await;
+        store
+            .put_owned("aaaa".into(), owned(MediaKind::Movie, 1, None, &[]))
+            .await
+            .unwrap();
+        let changes = app.connections.account_changes();
+
+        start(&app, new_debrid(), "acct-old".into()).await.unwrap();
+
+        assert!(store.get_owned("aaaa".into()).await.is_some());
+        assert!(load_state(&store).await.unwrap().is_none());
+        let stored = crate::settings::load(&store).await.unwrap().unwrap();
+        assert_eq!(stored.debrid.token.as_deref(), Some("tok-new"));
+        assert_eq!(app.connections.account_changes(), changes);
+    }
+
+    /// Decision 1: before setup is finished a move brings nothing over, since no list exists yet,
+    /// and the old account's records are forgotten all the same.
+    #[tokio::test]
+    async fn before_setup_a_move_notes_nothing_and_forgets_the_old_account() {
+        let store = Store::in_memory();
+        let app = crate::tasks::test_support::app_before_setup(
+            store.clone(),
+            Arc::new(MockProvider::default()),
+            None,
+            false,
+        )
+        .await;
+        crate::settings::save(&store, &old_record()).await.unwrap();
+        store
+            .put_owned("aaaa".into(), owned(MediaKind::Movie, 1, None, &[]))
+            .await
+            .unwrap();
+
+        start(&app, new_debrid(), "acct-new".into()).await.unwrap();
+
+        assert!(!store.has_owned().await.unwrap());
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert!(state.waiting.is_empty());
+        assert_eq!(
+            crate::settings::load(&store)
+                .await
+                .unwrap()
+                .unwrap()
+                .identity
+                .debrid_account
+                .as_deref(),
+            Some("acct-new")
+        );
+    }
+
+    /// What the running service and its store hold, for a check that a move changed nothing.
+    async fn as_it_is(app: &AppState) -> (Arc<dyn DebridProvider>, String, String) {
+        (
+            app.connections.provider.get().unwrap(),
+            format!(
+                "{:?}",
+                app.store.raw_ui_setting_row(crate::settings::SETTINGS_KEY)
+            ),
+            format!(
+                "{:?} {:?}",
+                app.store.all_owned().await,
+                app.store.raw_ui_setting_row(MOVE_KEY)
+            ),
+        )
+    }
+
+    /// Asserts `app` still runs as `before` says, its configuration is `config`, and no account
+    /// change was counted.
+    async fn unchanged(
+        app: &AppState,
+        before: &(Arc<dyn DebridProvider>, String, String),
+        config: &Arc<crate::config::Config>,
+    ) {
+        let now = as_it_is(app).await;
+        assert!(Arc::ptr_eq(&now.0, &before.0), "the provider client");
+        assert_eq!(now.1, before.1, "the settings record");
+        assert_eq!(now.2, before.2, "the owned records and the move's state");
+        assert!(Arc::ptr_eq(&app.config.get(), config), "the configuration");
+        assert_eq!(app.connections.account_changes(), 0);
+    }
+
+    /// Decision 2: while a run holds the gate past the bound, the move gives up and changes
+    /// nothing, and the library counts as busy.
+    #[tokio::test(start_paused = true)]
+    async fn a_move_gives_up_after_the_bound_and_changes_nothing() {
+        let store = Store::in_memory();
+        let app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        store
+            .put_owned("aaaa".into(), owned(MediaKind::Movie, 1, None, &[]))
+            .await
+            .unwrap();
+        let before = as_it_is(&app).await;
+        let config = app.config.get();
+        let run = app.run_gate.run().await;
+
+        let started = tokio::time::Instant::now();
+        let e = start(&app, new_debrid(), "acct-new".into())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(e, AppError::LibraryBusy), "{e}");
+        assert!(started.elapsed() >= SWITCH_BOUND);
+        assert!(!app.run_gate.switch_waiting());
+        unchanged(&app, &before, &config).await;
+        drop(run);
+    }
+
+    /// Decision 1: a client that cannot be built, or a transaction the store refuses, changes
+    /// nothing: the clients, the configuration, the record, the copies and the move's state are as
+    /// they were.
+    #[tokio::test]
+    async fn a_move_that_cannot_build_or_save_changes_nothing() {
+        let store = Store::in_memory();
+        let app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        store
+            .put_owned("aaaa".into(), owned(MediaKind::Movie, 1, None, &[]))
+            .await
+            .unwrap();
+        let before = as_it_is(&app).await;
+        let config = app.config.get();
+        let mut unusable = new_debrid();
+        unusable.scraper_proxy_url = Some("socks5://user:pa55word@proxy:1080".into());
+        let e = start(&app, unusable, "acct-new".into()).await.unwrap_err();
+        assert!(!e.to_string().contains("pa55word"), "{e}");
+        unchanged(&app, &before, &config).await;
+
+        let (store, switch) = crate::store::fail_writes::fail_after_arm_store();
+        let app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        store
+            .put_owned("aaaa".into(), owned(MediaKind::Movie, 1, None, &[]))
+            .await
+            .unwrap();
+        let provider = app.connections.provider.get().unwrap();
+        let config = app.config.get();
+        let per_commit = crate::store::fail_writes::syncs_per_commit(&store, &switch).await;
+        switch.arm_after(0, per_commit);
+        assert!(start(&app, new_debrid(), "acct-new".into()).await.is_err());
+        switch.disarm();
+        assert!(Arc::ptr_eq(
+            &app.connections.provider.get().unwrap(),
+            &provider
+        ));
+        assert!(Arc::ptr_eq(&app.config.get(), &config));
+        assert_eq!(app.connections.account_changes(), 0);
+        let reopened = switch.reopen();
+        assert!(reopened.get_owned("aaaa".into()).await.is_some());
+        assert!(load_state(&reopened).await.unwrap().is_none());
+        assert_eq!(
+            crate::settings::load(&reopened).await.unwrap(),
+            Some(old_record())
+        );
+    }
+
+    /// Rule 36: a second move made while one runs starts again from the copies the library holds
+    /// then and the releases still waiting, each once, leaving out those of a leaving title, and
+    /// counts afresh.
+    #[tokio::test]
+    async fn a_second_move_starts_from_the_copies_held_then_and_the_releases_still_waiting() {
+        let store = Store::in_memory();
+        let app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        for id in [1, 3] {
+            listed(&store, MediaKind::Movie, id).await;
+        }
+        store
+            .set_leaving_if_unlisted(vec![(MediaType::Movie, 4)], 5)
+            .await
+            .unwrap();
+        store
+            .put_owned("aaaa".into(), owned(MediaKind::Movie, 1, None, &[]))
+            .await
+            .unwrap();
+        let item = |hash: &str, id| MoveItem {
+            hash: hash.into(),
+            request: owned(MediaKind::Movie, id, None, &[]).request,
+            ..MoveItem::default()
+        };
+        save_state(
+            &store,
+            &MoveState {
+                waiting: vec![item("aaaa", 1), item("cccc", 3), item("dddd", 4)],
+                brought_over: 7,
+                given_up: 2,
+            },
+        )
+        .await
+        .unwrap();
+
+        start(&app, new_debrid(), "acct-new".into()).await.unwrap();
+
+        let state = load_state(&store).await.unwrap().unwrap();
+        let noted: Vec<&str> = state.waiting.iter().map(|i| i.hash.as_str()).collect();
+        assert_eq!(noted, ["aaaa", "cccc"]);
+        assert_eq!((state.brought_over, state.given_up), (0, 0));
+    }
+
+    /// The requests `account` has had that start with `head` (such as `POST /torrents/controltorrent`).
+    fn requests(account: &Loopback, head: &str) -> usize {
+        account
+            .heads()
+            .iter()
+            .filter(|h| h.starts_with(head))
+            .count()
+    }
+
+    /// Wait up to ten seconds until `done` holds.
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what} within ten seconds"));
+    }
+
+    /// Decision 2: a scan tick in flight when a move starts holds the run gate, so the move waits
+    /// for it; the tick sees the move waiting and ends at its next stage, before the switch. It sends
+    /// nothing to either account and records nothing after it: the same-hash duplicate the old
+    /// listing shows is deleted in neither account, and nothing it listed is identified or owned.
+    /// The tick after the switch lists the new account.
+    #[tokio::test]
+    async fn a_scan_tick_in_flight_ends_before_the_switch_and_acts_on_nothing_after_it() {
+        let store = Store::in_memory();
+        let account = new_account(&[]).await;
+        let (entered, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let duplicate = |id: &str| Torrent {
+            id: id.into(),
+            ..listing_entry("aaaa")
+        };
+        let old = Arc::new(OldAccount {
+            inner: MockProvider {
+                torrents: vec![duplicate("t1"), duplicate("t2")],
+                torrent_info: Some(film_info("aaaa")),
+                ..MockProvider::default()
+            },
+            hold: Some((entered.clone(), release.clone())),
+            ..OldAccount::default()
+        });
+        let app = app_on(store.clone(), old.clone(), Some(&account)).await;
+        listed(&store, MediaKind::Movie, 1).await;
+        store
+            .put_owned("aaaa".into(), owned(MediaKind::Movie, 1, None, &[]))
+            .await
+            .unwrap();
+        store
+            .put_authoritative(
+                "aaaa".into(),
+                owned(MediaKind::Movie, 1, None, &[]).request.metadata,
+            )
+            .await
+            .unwrap();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let scan = tokio::spawn(crate::tasks::run_scan_loop(app.clone(), shutdown));
+        entered.notified().await;
+
+        let moving = {
+            let app = app.clone();
+            tokio::spawn(async move { start(&app, new_debrid(), "acct-new".into()).await })
+        };
+        until("the move waits for the tick", || {
+            app.run_gate.switch_waiting()
+        })
+        .await;
+        assert!(
+            !moving.is_finished(),
+            "the switch waits for the tick in flight"
+        );
+        release.notify_one();
+        moving.await.unwrap().unwrap();
+        until("the tick after the switch lists the new account", || {
+            requests(&account, "GET /torrents/mylist?bypass_cache") > 0
+        })
+        .await;
+        stop.send(true).unwrap();
+        scan.await.unwrap();
+
+        assert!(
+            old.inner.deleted.lock().unwrap().is_empty(),
+            "nothing deleted in the old account"
+        );
+        assert_eq!(requests(&account, "POST /torrents/controltorrent"), 0);
+        assert!(
+            store.load_all_matches().await.is_empty(),
+            "nothing identified after the switch"
+        );
+        assert!(!store.has_owned().await.unwrap());
+        assert_eq!(
+            old.calls(),
+            1,
+            "the tick listed the old account once, before the switch"
+        );
+    }
+
+    /// Decision 2: another account's token saved over an empty library changes the account as a
+    /// move does. A scan tick in flight then ends before the switch; the tick after it starts from
+    /// an empty scan state, so a torrent of the new account that has the id of one the old account
+    /// listed is asked about afresh, not taken for the old one. The old account's leftovers are
+    /// forgotten and the releases a move still running waits for are carried over.
+    #[tokio::test]
+    async fn a_token_saved_over_an_empty_library_switches_as_a_move_does() {
+        let store = Store::in_memory();
+        let account = new_account(&[(7, "bbbb")]).await;
+        let (entered, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let old = Arc::new(OldAccount {
+            inner: MockProvider {
+                torrents: vec![Torrent {
+                    id: "7".into(),
+                    ..listing_entry("aaaa")
+                }],
+                torrent_info: Some(film_info("aaaa")),
+                ..MockProvider::default()
+            },
+            hold: Some((entered.clone(), release.clone())),
+            held_listing: 1,
+            ..OldAccount::default()
+        });
+        let app = app_on(store.clone(), old.clone(), Some(&account)).await;
+        listed(&store, MediaKind::Movie, 3).await;
+        save_state(
+            &store,
+            &MoveState {
+                waiting: vec![film_item("cccc", 3)],
+                brought_over: 4,
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(store.claim_staging_intent("dddd".into(), 1).await.unwrap());
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let scan = tokio::spawn(crate::tasks::run_scan_loop(app.clone(), shutdown));
+        until("the first tick lists the old account", || old.calls() >= 2).await;
+        app.scan_nudge.send_modify(|n| *n = n.wrapping_add(1));
+        entered.notified().await;
+
+        let saving = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                save_over_empty_library(&app, |s| {
+                    s.debrid = new_debrid();
+                    s.identity.debrid_account = Some("acct-new".into());
+                    Ok::<(), ()>(())
+                })
+                .await
+            })
+        };
+        until("the save waits for the tick", || {
+            app.run_gate.switch_waiting()
+        })
+        .await;
+        assert!(!saving.is_finished());
+        release.notify_one();
+        assert!(matches!(saving.await.unwrap(), EmptyLibrarySave::Saved));
+        until(
+            "the tick after it asks the new account about torrent 7",
+            || requests(&account, "GET /torrents/mylist?id=7") > 0,
+        )
+        .await;
+        stop.send(true).unwrap();
+        scan.await.unwrap();
+
+        let stored = crate::settings::load(&store).await.unwrap().unwrap();
+        assert_eq!(stored.debrid, new_debrid());
+        assert_eq!(stored.identity.debrid_account.as_deref(), Some("acct-new"));
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert_eq!(
+            waiting(&store).await,
+            ["cccc"],
+            "the release still waiting is carried over"
+        );
+        assert_eq!(state.brought_over, 0);
+        assert!(
+            store.all_staging_intents().await.is_empty(),
+            "the leftovers are forgotten"
+        );
+        assert_eq!(app.connections.account_changes(), 1);
+        assert!(old.inner.deleted.lock().unwrap().is_empty());
+    }
+
+    /// Decision 2: a copy found under the gate turns the save into a move to confirm, saving
+    /// nothing; a library that stays busy past the bound saves nothing; and a token for the account
+    /// the record already names is saved as any other value, switching nothing.
+    #[tokio::test]
+    async fn a_save_over_an_empty_library_is_a_move_when_a_copy_arrived_and_waits_at_most_the_bound(
+    ) {
+        let store = Store::in_memory();
+        let app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        let record = store.raw_ui_setting_row(crate::settings::SETTINGS_KEY);
+        store
+            .put_owned("aaaa".into(), owned(MediaKind::Movie, 1, None, &[]))
+            .await
+            .unwrap();
+        let other_account = |s: &mut Settings| {
+            s.debrid = new_debrid();
+            s.identity.debrid_account = Some("acct-new".into());
+            Ok::<(), ()>(())
+        };
+        assert!(matches!(
+            save_over_empty_library(&app, other_account).await,
+            EmptyLibrarySave::HoldsCopy
+        ));
+        assert_eq!(
+            store.raw_ui_setting_row(crate::settings::SETTINGS_KEY),
+            record
+        );
+        store.remove_owned("aaaa".into()).await.unwrap();
+
+        let same_account = |s: &mut Settings| {
+            s.debrid.token = Some("tb2".into());
+            Ok::<(), ()>(())
+        };
+        assert!(matches!(
+            save_over_empty_library(&app, same_account).await,
+            EmptyLibrarySave::Saved
+        ));
+        assert_eq!(
+            app.connections.account_changes(),
+            0,
+            "the same account: no switch"
+        );
+        assert!(load_state(&store).await.unwrap().is_none());
+
+        tokio::time::pause();
+        let run = app.run_gate.run().await;
+        let record = store.raw_ui_setting_row(crate::settings::SETTINGS_KEY);
+        assert!(matches!(
+            save_over_empty_library(&app, other_account).await,
+            EmptyLibrarySave::Busy
+        ));
+        assert_eq!(
+            store.raw_ui_setting_row(crate::settings::SETTINGS_KEY),
+            record
+        );
+        drop(run);
+    }
+
+    /// Decision 8: a finished move's line stays until an admin dismisses it, and a move still
+    /// running is not dismissed.
+    #[tokio::test]
+    async fn only_a_finished_move_is_dismissed() {
+        let store = Store::in_memory();
+        let app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        assert!(!dismiss_finished(&app).await.unwrap(), "no move");
+        let running = MoveState {
+            waiting: vec![film_item("aaaa", 1)],
+            brought_over: 1,
+            ..MoveState::default()
+        };
+        save_state(&store, &running).await.unwrap();
+        assert!(!dismiss_finished(&app).await.unwrap());
+        assert!(is_shown(&load_state(&store).await.unwrap().unwrap()));
+        save_state(
+            &store,
+            &MoveState {
+                brought_over: 1,
+                given_up: 1,
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(dismiss_finished(&app).await.unwrap());
+        assert!(!is_shown(&load_state(&store).await.unwrap().unwrap()));
+    }
+
+    /// Decision 2 and rule 31: once a move has switched, the old account's client gets no call
+    /// from any job of the service, the scan, the reconcile run, the episode monitor, the upgrade
+    /// pass and the move's own runs, so nothing in the old account is deleted. Each of them lists
+    /// the new account instead.
+    #[tokio::test]
+    async fn after_a_move_no_job_calls_the_old_account() {
+        let store = Store::in_memory();
+        let account = new_account(&[]).await;
+        let old = Arc::new(OldAccount::default());
+        let app = app_on(store.clone(), old.clone(), Some(&account)).await;
+        listed(&store, MediaKind::Movie, 1).await;
+        listed(&store, MediaKind::Series, 5).await;
+        store
+            .put_owned("aaaa".into(), owned(MediaKind::Movie, 1, None, &[]))
+            .await
+            .unwrap();
+        app.provider.get_torrents().await.unwrap();
+        assert_eq!(
+            old.calls(),
+            1,
+            "a call through the holder reaches the old account"
+        );
+
+        start(&app, new_debrid(), "acct-new".into()).await.unwrap();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let jobs = tokio::spawn(crate::scheduler::run(app.clone(), shutdown));
+        until(
+            "every job has listed the new account and the move asked for its release",
+            || {
+                requests(&account, "GET /torrents/mylist?bypass_cache") >= 5
+                    && requests(&account, "POST /torrents/createtorrent") > 0
+            },
+        )
+        .await;
+        stop.send(true).unwrap();
+        jobs.await.unwrap();
+
+        assert_eq!(
+            old.calls(),
+            1,
+            "the old account got no call after the switch"
+        );
+        assert!(old.inner.deleted.lock().unwrap().is_empty());
+    }
+
+    // ── run_once ─────────────────────────────────────────────────────────────
+
+    /// A title check that answers `Match` whatever it is asked.
+    struct Matches;
+
+    #[async_trait::async_trait]
+    impl TitleValidator for Matches {
+        async fn validate(
+            &self,
+            _file: &str,
+            _torrent: &str,
+            _tmdb_id: u64,
+            _kind: MediaKind,
+            _season: Option<u32>,
+            _episode: Option<u32>,
+        ) -> TitleCheck {
+            TitleCheck::Match
+        }
+    }
+
+    /// A probe that finds a file whose address names `corrupt` corrupt, and reads no track from
+    /// any other (`observe` then accepts the copy, flagged unchecked).
+    struct Probe;
+
+    #[async_trait::async_trait]
+    impl Prober for Probe {
+        async fn probe(&self, url: &str) -> Result<Vec<Track>, ProbeError> {
+            if url.contains("corrupt") {
+                Err(ProbeError::Corrupt)
+            } else {
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// `app` on the new account `provider`, with an engine whose title check passes and whose
+    /// probe is [`Probe`].
+    fn on_new_account(app: &mut AppState, provider: MockProvider) {
+        app.connections.provider.set(Some(Arc::new(provider)));
+        app.engine = Arc::new(crate::acquire::AcquisitionEngine::new(
+            app.provider.clone(),
+            app.scraper.clone(),
+            Arc::new(Matches),
+            Arc::new(Probe),
+            app.store.clone(),
+            app.config.clone(),
+        ));
+    }
+
+    /// A new account that supplies each of `supplies` (a film whose torrent id is its hash), lists
+    /// `holds` already, and resolves every file to an address named after its torrent.
+    fn supplying(supplies: &[&str], holds: &[&str]) -> MockProvider {
+        let mut account = MockProvider {
+            torrents: holds.iter().map(|h| listing_entry(h)).collect(),
+            resolved_url: Some("http://cdn.invalid/file".into()),
+            ..MockProvider::default()
+        };
+        for hash in supplies {
+            account
+                .torrent_info_by_id
+                .insert(hash.to_string(), film_info(hash));
+            account
+                .resolved_url_by_torrent_id
+                .insert(hash.to_string(), format!("http://cdn.invalid/{hash}"));
+        }
+        account
+    }
+
+    /// The waiting item of the copy `hash` of the movie `tmdb_id`.
+    fn film_item(hash: &str, tmdb_id: u64) -> MoveItem {
+        let rec = owned(MediaKind::Movie, tmdb_id, None, &[]);
+        MoveItem {
+            hash: hash.into(),
+            request: rec.request,
+            provenance: rec.provenance,
+            provides: rec.provides,
+        }
+    }
+
+    /// The hashes still waiting.
+    async fn waiting(store: &Store) -> Vec<String> {
+        load_state(store)
+            .await
+            .unwrap()
+            .unwrap()
+            .waiting
+            .into_iter()
+            .map(|i| i.hash)
+            .collect()
+    }
+
+    /// Rules 32 to 34. A release the new account supplies is added and recorded `Pending`, as a
+    /// fetched copy is, with its title, its provenance and the episodes it had; `observe` checks it,
+    /// and once settled it counts as brought over. One the account refuses is given up at once, and
+    /// one whose check fails is given up once `observe` has rejected it; neither is asked for again.
+    /// One already in the new account counts as brought over with no add. A show pack keeps its
+    /// episodes.
+    #[tokio::test]
+    async fn a_run_brings_over_what_the_new_account_supplies_and_gives_up_the_rest() {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        for id in 1..=4 {
+            listed(&store, MediaKind::Movie, id).await;
+        }
+        listed(&store, MediaKind::Series, 5).await;
+        let mut account = supplying(&["film", "corrupt", "pack"], &["held"]);
+        let mut pack = film_info("pack");
+        pack.filename = "Show.S01.1080p".into();
+        pack.files = vec![
+            TorrentFile {
+                id: 1,
+                path: "/Show.S01E01.1080p.mkv".into(),
+                bytes: 900_000_000,
+                selected: 1,
+            },
+            TorrentFile {
+                id: 2,
+                path: "/Show.S01E02.1080p.mkv".into(),
+                bytes: 900_000_000,
+                selected: 1,
+            },
+        ];
+        account.torrent_info_by_id.insert("pack".into(), pack);
+        account.fail_add_magnet_hashes.insert("refused".into());
+        let (added, deleted) = (account.added.clone(), account.deleted.clone());
+        on_new_account(&mut app, account);
+        let pack_record = owned(MediaKind::Series, 5, None, &[(1, 1), (1, 2)]);
+        let mut pack_item = plan(
+            &[("pack".to_string(), pack_record.clone())],
+            &HashSet::new(),
+        )
+        .remove(0);
+        pack_item.provenance = Provenance { entries: vec![] };
+        save_state(
+            &store,
+            &MoveState {
+                waiting: vec![
+                    film_item("film", 1),
+                    film_item("refused", 2),
+                    film_item("held", 3),
+                    film_item("corrupt", 4),
+                    pack_item,
+                ],
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(run_once(&app).await, 5);
+
+        assert_eq!(
+            *added.lock().unwrap(),
+            ["film", "refused", "corrupt", "pack"],
+            "nothing adds a hash already in the account"
+        );
+        assert_eq!(waiting(&store).await, ["film", "corrupt", "pack"]);
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert_eq!((state.brought_over, state.given_up), (1, 1));
+        let film = store.get_owned("film".into()).await.unwrap();
+        assert_eq!(film.status, crate::store::OwnedStatus::Pending);
+        assert_eq!(film.request.tmdb_id, 1);
+        assert_eq!(film.provenance, Provenance::watchlist("alex"));
+        assert_eq!(
+            store.authoritative_meta("film".into()).await.unwrap().title,
+            "Title 1"
+        );
+        assert!(store.all_staging_intents().await.is_empty());
+        let recorded_pack = store.get_owned("pack".into()).await.unwrap();
+        assert_eq!(recorded_pack.provides, [(1, 1), (1, 2)]);
+        assert!(recorded_pack.provenance.entries.is_empty());
+        assert!(
+            store.get_owned("held".into()).await.is_none(),
+            "left to the mirror"
+        );
+
+        let listing: Vec<Torrent> = ["film", "corrupt", "pack", "held"]
+            .iter()
+            .map(|h| listing_entry(h))
+            .collect();
+        app.engine.observe(&listing).await;
+        assert_eq!(
+            store.get_owned("film".into()).await.unwrap().status,
+            crate::store::OwnedStatus::Verified
+        );
+        assert!(store.get_owned("corrupt".into()).await.is_none());
+        assert_eq!(*deleted.lock().unwrap(), ["corrupt"]);
+        let verified_pack = store.get_owned("pack".into()).await.unwrap();
+        assert_eq!(verified_pack.status, crate::store::OwnedStatus::Verified);
+        assert_eq!(
+            verified_pack.provides,
+            [(1, 1), (1, 2)],
+            "the same episodes"
+        );
+
+        assert_eq!(run_once(&app).await, 3);
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert!(state.waiting.is_empty());
+        assert_eq!((state.brought_over, state.given_up), (3, 2));
+        assert_eq!(run_once(&app).await, 0, "nothing waits");
+        assert_eq!(added.lock().unwrap().len(), 4, "nothing is asked for twice");
+    }
+
+    /// Rule 32's pacing: a run asks the new account for no more than [`RELEASES_PER_RUN`]
+    /// releases, while the ones it asked for wait for their check. The state survives a restart
+    /// (rule 36): a new `AppState` over the same store goes on, settling the checked copies, which
+    /// costs no request and so counts against no limit, and asking for the rest.
+    #[tokio::test]
+    async fn a_run_asks_for_no_more_than_its_limit_and_a_restart_goes_on() {
+        let store = Store::in_memory();
+        let hashes: Vec<String> = (0..RELEASES_PER_RUN + 2)
+            .map(|i| format!("h{i:02}"))
+            .collect();
+        let supplies: Vec<&str> = hashes.iter().map(String::as_str).collect();
+        let mut waiting_items = Vec::new();
+        for (i, hash) in hashes.iter().enumerate() {
+            listed(&store, MediaKind::Movie, i as u64 + 1).await;
+            waiting_items.push(film_item(hash, i as u64 + 1));
+        }
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        let account = supplying(&supplies, &[]);
+        let added = account.added.clone();
+        on_new_account(&mut app, account);
+        save_state(
+            &store,
+            &MoveState {
+                waiting: waiting_items,
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(run_once(&app).await, RELEASES_PER_RUN);
+        assert_eq!(added.lock().unwrap().len(), RELEASES_PER_RUN);
+
+        let mut restarted = crate::tasks::test_support::test_app(
+            store.clone(),
+            Arc::new(MockProvider::default()),
+            None,
+            false,
+        )
+        .await;
+        let account = supplying(&supplies, &[]);
+        let added_after = account.added.clone();
+        on_new_account(&mut restarted, account);
+        for hash in &hashes[..RELEASES_PER_RUN] {
+            store
+                .mark_verified_if_present(hash.clone(), None, false)
+                .await
+                .unwrap();
+        }
+        assert_eq!(run_once(&restarted).await, RELEASES_PER_RUN + 2);
+        assert_eq!(*added_after.lock().unwrap(), hashes[RELEASES_PER_RUN..]);
+        assert_eq!(waiting(&store).await, hashes[RELEASES_PER_RUN..]);
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert_eq!(state.brought_over as usize, RELEASES_PER_RUN);
+    }
+
+    /// A busy provider (TorBox at its active-download limit) ends the run with the release still
+    /// waiting, neither brought over nor given up; a release whose title is on no list now is given
+    /// up without being asked for, and so is one whose show request names no episode.
+    #[tokio::test]
+    async fn a_busy_account_ends_the_run_and_a_release_no_list_wants_is_given_up() {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        listed(&store, MediaKind::Movie, 1).await;
+        listed(&store, MediaKind::Series, 5).await;
+        let mut account = supplying(&["film", "unlisted", "pack"], &[]);
+        account.add_magnet_busy = true;
+        let added = account.added.clone();
+        on_new_account(&mut app, account);
+        let mut pack = film_item("pack", 5);
+        pack.request = owned(MediaKind::Series, 5, None, &[]).request;
+        save_state(
+            &store,
+            &MoveState {
+                waiting: vec![film_item("unlisted", 2), pack, film_item("film", 1)],
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(run_once(&app).await, 2);
+        assert_eq!(*added.lock().unwrap(), ["film"]);
+        assert_eq!(waiting(&store).await, ["film"]);
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert_eq!((state.brought_over, state.given_up), (0, 2));
+        assert!(store.all_staging_intents().await.is_empty());
+    }
+
+    /// Decision 7: after a move the reconcile run fetches a listed title whose release was given
+    /// up, as any listed title the library lacks (rule 33), and does not fetch one whose release
+    /// still waits.
+    #[tokio::test]
+    async fn the_reconcile_run_fetches_a_given_up_title_and_not_a_waiting_one() {
+        let store = Store::in_memory();
+        crate::tasks::test_support::finish_setup(&store).await;
+        for id in [1, 2] {
+            listed(&store, MediaKind::Movie, id).await;
+            store
+                .put_title(
+                    MediaType::Movie,
+                    id,
+                    crate::titles::TitleRecord {
+                        title: format!("Title {id}"),
+                        imdb_id: Some(format!("tt{id:07}")),
+                        fetched_at: crate::now_unix_secs(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        save_state(
+            &store,
+            &MoveState {
+                waiting: vec![film_item("aaaa", 1)],
+                given_up: 1,
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+        let scraper = Arc::new(crate::scraper::MockScraper::default());
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
+        let details = r#"{"title":"Some Title","release_date":"2001-01-01","original_language":"en","spoken_languages":[]}"#;
+        let server = crate::test_loopback::routes::spawn(vec![
+            (
+                "/movie/1?api_key=k",
+                crate::test_loopback::routes::Reply::json(details),
+            ),
+            (
+                "/movie/2?api_key=k",
+                crate::test_loopback::routes::Reply::json(details),
+            ),
+        ])
+        .await;
+        let tmdb = Arc::new(
+            crate::tmdb_client::TmdbClient::with_base_url("k".into(), server.base_url.clone())
+                .unwrap(),
+        );
+        let config = crate::tasks::test_support::default_config();
+        let engine = crate::acquire::AcquisitionEngine::new(
+            provider.clone(),
+            scraper.clone(),
+            Arc::new(Matches),
+            Arc::new(Probe),
+            store.clone(),
+            crate::config::ConfigHandle::new((*config).clone()),
+        );
+        crate::tasks::reconcile_wanted(
+            &engine,
+            &provider,
+            &tmdb,
+            &store,
+            &Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
+            Duration::from_secs(60),
+            crate::tasks::ReconcileRun {
+                now: crate::now_unix_secs(),
+                config: &config,
+                gate: &RunGate::default(),
+            },
+        )
+        .await;
+
+        assert_eq!(scraper.asked(), ["tt0000002"]);
+    }
+}

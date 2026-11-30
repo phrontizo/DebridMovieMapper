@@ -141,6 +141,8 @@ Two limits keep the number of searches down (`fetch_pacing.rs`).
   A search that could not run, and a busy provider, change nothing and are retried on the next run.
   An add in the UI, "Put back" included, clears the title's misses, and so does a completed removal (`Store::clear_leaving_where_unowned`).
   An entry made by started watching, a direct add or setup leaves them.
+- While a move to another debrid account still asks the new account for a title's release, neither job fetches the title; once that release is given up the title is fetched as any listed title the library lacks (`docs/modules/account_move.md`).
+  A move forgets every search that found nothing, since what one account cannot supply another may.
 
 The budget counts searches started.
 A title whose request cannot be built (no IMDB id anywhere, or a TMDB failure) still spends one unit per run.

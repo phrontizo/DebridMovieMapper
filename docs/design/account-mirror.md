@@ -26,3 +26,11 @@ A film with a multi-film copy is exempt as a whole, single-film copies included 
 A copy with `Manual` provenance (legacy records only) is removed with its title as well; setup suggests "keep forever" for such a title.
 `docs/design/watchlists.md` has the rules.
 A mirror copy can also be removed by the duplicate-dedup pass, where it competes on quality like any engine copy, by the upgrade engine superseding it with a better release, and by `observe`'s dead-status reap (`fail_and_reacquire`, Real-Debrid statuses only, not idle-gated since the torrent can't be streamed; a movie is replaced, a mirror show record is not).
+
+## A move to another debrid account
+
+A move forgets every owned record, mirror and engine alike, with its authoritative identification and selection slots, together with the stored identifications, the open staging intents and the removal marks, in one transaction (`Store::begin_account_move`, `docs/modules/account_move.md`); nothing in the old account is deleted.
+The scans of the new account then mirror whatever it already holds as copies added to the library directly, with empty provenance (rule 34).
+A release the move asks the new account for is recorded `Pending` with the provenance and the episodes its old record had, so a mirror copy brought over is still a mirror record once `observe` settles it.
+`observe` checks it as any fetched copy (rule 32), which a mirror copy never was, and a release it rejects is deleted in the new account and given up.
+A mirror season pack whose request named no episode is asked for by the first episode it supplied, and one whose episodes were unknown is given up, since `observe` could not check it.

@@ -22,6 +22,13 @@ pub enum SettingsNotChanged<R> {
     Failed(AppError),
 }
 
+/// What [`AppState::build_settings`] builds for a save: the configuration the record gives and the
+/// clients whose values changed, put in place by [`AppState::put_built`].
+pub(crate) struct BuiltSettings {
+    config: crate::config::Config,
+    replacement: crate::connections::Replacement,
+}
+
 /// Shared application state, constructed once at startup and cloned (cheaply —
 /// every field is an `Arc`/handle) into the background tasks spawned by the
 /// scheduler. Future phases (web UI) hang their handles off this struct.
@@ -56,6 +63,12 @@ pub struct AppState {
     /// Runs the reconcile job and the episode monitor early (`scheduler::periodic_or_nudged`).
     /// Each job subscribes; a nudge is `send_modify(|n| *n = n.wrapping_add(1))`.
     pub reconcile_nudge: tokio::sync::watch::Sender<u64>,
+    /// Runs the scan loop's next tick at once, and the account move's next run, as
+    /// `reconcile_nudge` runs the watchlist jobs. A switch to another debrid account nudges it.
+    pub scan_nudge: tokio::sync::watch::Sender<u64>,
+    /// Held for reading by every run that reads the debrid account and then writes records or
+    /// sends deletes, and for writing by a switch to another account (`account_move::RunGate`).
+    pub run_gate: Arc<crate::account_move::RunGate>,
     /// Unix time of the last accepted event, 0 for none: the last one from Jellyfin's Webhook
     /// plugin that `jellyfin_sync::apply_event` applied. The Jellyfin job reads it to back its full
     /// read off to hourly while events arrive (`jellyfin_sync::full_read_due`). Kept in memory, so
@@ -130,6 +143,8 @@ impl AppState {
             engine,
             read_activity: Arc::new(crate::read_activity::ReadActivity::new()),
             reconcile_nudge: tokio::sync::watch::channel(0).0,
+            scan_nudge: tokio::sync::watch::channel(0).0,
+            run_gate: Arc::new(crate::account_move::RunGate::default()),
             jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
@@ -145,7 +160,8 @@ impl AppState {
             self.http_client.clone(),
             self.read_activity.clone(),
         )
-        .with_config(self.config.clone());
+        .with_config(self.config.clone())
+        .with_run_gate(self.run_gate.clone());
         dav_server::DavHandler::builder()
             .filesystem(Box::new(fs))
             .locksystem(dav_server::fakels::FakeLs::new())
@@ -188,34 +204,76 @@ impl AppState {
         change: impl FnOnce(&mut Settings) -> Result<(), R>,
     ) -> Result<(), SettingsNotChanged<R>> {
         let saves = self.connections.saves.lock().await;
-        let stored = crate::settings::load(&self.store)
+        let mut record = self
+            .stored_settings(&saves)
             .await
             .map_err(SettingsNotChanged::Failed)?;
-        let Some(mut record) = stored else {
-            return Err(SettingsNotChanged::Failed(AppError::SettingsRecord(
-                "The database holds no settings record, so nothing was changed.".to_string(),
-            )));
-        };
         change(&mut record).map_err(SettingsNotChanged::Refused)?;
         self.put_settings(&saves, record)
             .await
             .map_err(SettingsNotChanged::Failed)
     }
 
-    /// The part of a save that follows the record: build every client whose values changed, save
-    /// the record, put the new clients in place and set the configuration, in that order. `_saves`
-    /// is the saves lock the caller holds from before its build to after its configuration set.
-    async fn put_settings(
+    /// The settings record as it is stored now, read under the saves lock (`_saves`) by a caller
+    /// that changes it. A database with no record is an `AppError::SettingsRecord`, as a record that
+    /// cannot be read is.
+    pub(crate) async fn stored_settings(
         &self,
         _saves: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<Settings, AppError> {
+        crate::settings::load(&self.store).await?.ok_or_else(|| {
+            AppError::SettingsRecord(
+                "The database holds no settings record, so nothing was changed.".to_string(),
+            )
+        })
+    }
+
+    /// The part of a save that follows the record: build every client whose values changed
+    /// ([`Self::build_settings`]), save the record, then put the new clients in place and set the
+    /// configuration ([`Self::put_built`]), in that order. `saves` is the saves lock the caller
+    /// holds from before its build to after its configuration set.
+    pub(crate) async fn put_settings(
+        &self,
+        saves: &tokio::sync::MutexGuard<'_, ()>,
         new: Settings,
     ) -> Result<(), AppError> {
+        let built = self.build_settings(saves, &new)?;
+        crate::settings::save(&self.store, &new).await?;
+        self.put_built(saves, built);
+        Ok(())
+    }
+
+    /// The first half of a save of `new`, under the saves lock (`_saves`): the configuration it
+    /// gives and every client whose values changed, built, with nothing put in place. A client
+    /// that cannot be built is the error, and nothing has changed.
+    pub(crate) fn build_settings(
+        &self,
+        _saves: &tokio::sync::MutexGuard<'_, ()>,
+        new: &Settings,
+    ) -> Result<BuiltSettings, AppError> {
         let config = new.to_config(&self.env);
         let replacement = self.connections.build(&config)?;
-        crate::settings::save(&self.store, &new).await?;
-        self.connections.swap(replacement);
-        self.config.set(config);
-        Ok(())
+        Ok(BuiltSettings {
+            config,
+            replacement,
+        })
+    }
+
+    /// The second half of a save, once its record is written: put the clients `built` holds in
+    /// place, then set the configuration, which wakes the jobs.
+    pub(crate) fn put_built(&self, _saves: &tokio::sync::MutexGuard<'_, ()>, built: BuiltSettings) {
+        self.connections.swap(built.replacement);
+        self.config.set(built.config);
+    }
+
+    /// The provider token now belongs to another account than the one the library was in: count
+    /// the change (`Connections::count_account_change`), so the scan loop's next tick starts from
+    /// an empty scan state, and forget what the engine and the repair manager keep by the old
+    /// account's ids (`AcquisitionEngine::forget_account`, `RepairManager::forget_account`).
+    pub(crate) async fn account_changed(&self) {
+        self.connections.count_account_change();
+        self.engine.forget_account().await;
+        self.repair_manager.forget_account().await;
     }
 
     /// Fill in the identity the settings record lacks from what a scan tick read: `account`, the

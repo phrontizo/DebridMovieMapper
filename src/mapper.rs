@@ -7,6 +7,7 @@ pub fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+pub mod account_move;
 pub mod acquire;
 pub mod app_state;
 pub mod auth;

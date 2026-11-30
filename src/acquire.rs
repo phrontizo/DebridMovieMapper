@@ -45,6 +45,24 @@ pub enum AcquireOutcome {
     ProviderBusy,
 }
 
+/// How [`AcquisitionEngine::add_release`] ended.
+#[derive(Debug)]
+pub(crate) enum Added {
+    /// Added and recorded `Pending`, for `observe` to check and settle.
+    Pending,
+    /// The staging intent could not be claimed (another stager holds it, or the write failed), so
+    /// nothing was added.
+    NotClaimed,
+    /// The hash was recorded as owned since the caller looked (this record), so nothing was added.
+    OwnedMeanwhile(Box<OwnedRecord>),
+    /// The add failed, so nothing was added; `busy` when the provider is busy (TorBox queued the
+    /// add at the account's active-download limit, or a 429 outlasted the client's retries).
+    Refused { busy: bool },
+    /// Added, but its record could not be written: the add was deleted again, or left for the
+    /// staging sweep when that delete failed.
+    NotRecorded,
+}
+
 /// The verdict of a [`TitleValidator`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TitleCheck {
@@ -337,7 +355,7 @@ fn dead_timeout(config: &crate::config::Config) -> Duration {
 
 /// A show request that names no single episode (an account-mirror season pack's record). Shows are
 /// acquired per episode, so such a request can't be scraped.
-fn requests_no_episode(req: &AcquireRequest) -> bool {
+pub(crate) fn requests_no_episode(req: &AcquireRequest) -> bool {
     req.kind == MediaKind::Series && (req.season.is_none() || req.episode.is_none())
 }
 
@@ -507,6 +525,16 @@ impl AcquisitionEngine {
     fn fetching_enabled(&self) -> bool {
         self.fetching_enabled
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Forget what the engine keeps of the account it has read, at a switch to another account
+    /// (`AppState::account_changed`): the stall and lookup-failure timers, keyed by the old
+    /// account's torrent ids, and the probe back-off and title-check strikes of its copies.
+    pub(crate) async fn forget_account(&self) {
+        self.progress.lock().await.clear();
+        self.info_fail_since.lock().await.clear();
+        self.verify_attempts.lock().await.clear();
+        self.validate_fails.lock().await.clear();
     }
 
     /// The scrape, filter and rank that `acquire` starts with, on its own: the candidates
@@ -773,199 +801,57 @@ impl AcquisitionEngine {
             if attempts >= config.acquisition.max_acquire_attempts {
                 break;
             }
-            // Claim the hash's staging intent BEFORE the add, as the upgrade engine's
-            // `add_staging_candidate` does: from the add until the Pending record below is written
-            // the account holds a torrent no owned record names, and an acquire cut off in between (a
-            // dropped job on shutdown, a caught panic, an OOM kill) must leave a trace, or the
-            // account mirror would adopt the never-checked release as a `Verified` copy. The scan
-            // loop's staging sweep deletes the torrent of an intent left open. Nothing is added
-            // without it. The claim is exclusive: while another stager (the upgrade job, another
-            // acquire) holds the hash, it may be adding this very torrent, which on TorBox an add of
-            // ours would return the id of, so retry later rather than add it or the next candidate.
-            match self
-                .store
-                .claim_staging_intent(cand.info_hash.clone(), now_secs())
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    debug!(
-                        "acquire: tmdb {} — {} is being staged or acquired elsewhere; retrying later",
-                        req.tmdb_id, cand.info_hash
-                    );
-                    return AcquireOutcome::TemporarilyUnavailable;
-                }
-                Err(e) => {
-                    warn!(
-                        "acquire: tmdb {} — staging intent write failed for {} ({}); not adding, retrying later",
-                        req.tmdb_id, cand.info_hash, e
-                    );
-                    return AcquireOutcome::TemporarilyUnavailable;
-                }
-            }
-            // Owned since the pre-scan (another stager recorded it just before our claim; the
-            // provider listing can lag that add by tens of seconds, the store doesn't): adding it
-            // would return that torrent's id on TorBox. Use it when it is this title's and supplies
-            // the request, otherwise move on. (A record the pre-scan saw is a lapsed copy of this
-            // title, absent and not in flight, re-added on purpose.)
+            // A record the pre-scan saw is a lapsed copy of this title, absent and not in flight,
+            // re-added on purpose; any other is looked for again once the claim is held.
             let owned_at_scan = owner.get(&cand.info_hash).copied().flatten().is_some();
-            let owned_now = if owned_at_scan {
-                None
-            } else {
-                self.store.get_owned(cand.info_hash.clone()).await
-            };
-            if let Some(rec) = owned_now {
-                let _ = self
-                    .store
-                    .clear_staging_intent(cand.info_hash.clone())
-                    .await;
-                if (rec.request.kind, rec.request.tmdb_id) == this_title
-                    && supplies_request(&rec, &req)
-                {
-                    debug!(
-                        "acquire: tmdb {} — {} was recorded since the scan; not adding it again",
-                        req.tmdb_id, cand.info_hash
-                    );
-                    return AcquireOutcome::Acquired(cand.info_hash.clone());
-                }
-                debug!(
-                    "acquire: tmdb {} — {} was recorded since the scan under another request; skipping it",
-                    req.tmdb_id, cand.info_hash
-                );
-                continue;
-            }
-            attempts += 1;
             debug!(
-                "acquire: tmdb {} — adding {}",
+                "acquire: tmdb {} — trying {}",
                 req.tmdb_id,
                 release_summary(&cand)
             );
-            let magnet = format!("magnet:?xt=urn:btih:{}", cand.info_hash);
-            let added = match self.provider.add_magnet(&magnet).await {
-                Ok(a) => a,
-                Err(e) => {
-                    // Nothing was added: close the intent, or a later sweep would delete a torrent of
-                    // this hash the user adds by hand.
-                    let _ = self
-                        .store
-                        .clear_staging_intent(cand.info_hash.clone())
-                        .await;
-                    // Busy (TorBox queued the add at the account's active-download limit, and its
-                    // client deleted the queued entry) or throttled: the next candidate's add, or
-                    // another title's, would fare no better, so stop and retry later.
-                    if crate::provider::is_provider_busy(&e) {
-                        warn!(
-                            "acquire: tmdb {} — the provider is busy ({}); not adding more candidates, retrying later",
-                            req.tmdb_id, e
-                        );
-                        return AcquireOutcome::ProviderBusy;
-                    }
-                    warn!(
-                        "add_magnet failed for {}: {} — trying next",
-                        cand.info_hash, e
-                    );
-                    continue;
-                }
-            };
-            if let Err(e) = self
-                .store
-                .set_staging_torrent_id(cand.info_hash.clone(), added.id.clone())
-                .await
-            {
-                // The sweep still finds the torrent by its hash in the listing.
-                warn!(
-                    "acquire: failed to record added torrent id {} for {}: {}",
-                    added.id, cand.info_hash, e
-                );
-            }
-            // Record Pending immediately (the verdict belongs to observe).
             let provides = match (req.kind, req.season, req.episode) {
                 (MediaKind::Series, Some(s), Some(e)) => vec![(s, e)],
                 _ => vec![],
             };
-            // If either write fails, roll the add back (as the upgrade engine's `record_staged`
-            // does): an untracked torrent would be skipped by every later acquire as already in the
-            // account, and the account mirror would adopt it with no provenance (never removed by
-            // the lifecycle, never title-checked or probed). The hash was absent from the listing
-            // before the add, so `added.id` is ours to delete, on TorBox too.
-            let recorded = match self
-                .store
-                .put_owned(
-                    cand.info_hash.clone(),
-                    OwnedRecord {
-                        request: req.clone(),
-                        provenance: provenance.clone(),
-                        added_at: now_secs(),
-                        status: OwnedStatus::Pending,
-                        provides,
-                        quality: Some(release::QualitySummary::of(
-                            &cand,
-                            &config.acquisition.prefs,
-                        )),
-                    },
+            let quality = release::QualitySummary::of(&cand, &config.acquisition.prefs);
+            match self
+                .add_release(
+                    &req,
+                    &provenance,
+                    &cand.info_hash,
+                    provides,
+                    Some(quality),
+                    !owned_at_scan,
                 )
                 .await
             {
-                Err(e) => Err(("owned-record", e)),
-                Ok(()) => match self
-                    .store
-                    .put_authoritative(cand.info_hash.clone(), req.metadata.clone())
-                    .await
-                {
-                    Ok(()) => Ok(()),
-                    Err(e) => {
-                        let _ = self.store.remove_owned(cand.info_hash.clone()).await;
-                        Err(("authoritative", e))
-                    }
-                },
-            };
-            if let Err((what, e)) = recorded {
-                warn!(
-                    "acquire: tmdb {} — added {} but its {} write failed ({}); deleting the add, retrying later",
-                    req.tmdb_id, cand.info_hash, what, e
-                );
-                // Close the intent only once the torrent is gone: a failed delete keeps it, so the
-                // account mirror leaves the unchecked torrent alone and the staging sweep deletes it
-                // (as the upgrade engine's `discard_staged` does).
-                match self.provider.delete_torrent(&added.id).await {
-                    Ok(()) => {
-                        let _ = self
-                            .store
-                            .clear_staging_intent(cand.info_hash.clone())
-                            .await;
-                    }
-                    Err(e) => warn!(
-                        "acquire: deleting the unrecorded add {} ({}) failed: {}; the staging sweep retries it",
-                        cand.info_hash, added.id, e
-                    ),
+                Added::Pending => {}
+                // Another stager may be adding this very torrent: retry later rather than add it or
+                // the next candidate.
+                Added::NotClaimed | Added::NotRecorded => {
+                    return AcquireOutcome::TemporarilyUnavailable
                 }
-                return AcquireOutcome::TemporarilyUnavailable;
-            }
-            // Recorded `Pending`: the intent is done. A failed clear is harmless — the sweep closes an
-            // intent whose hash is owned without deleting anything.
-            let _ = self
-                .store
-                .clear_staging_intent(cand.info_hash.clone())
-                .await;
-            // Best-effort: if the file list is already present (cached), select now so it is
-            // immediately resolvable; otherwise observe selects once metadata resolves.
-            //
-            // Select WITHOUT the addon hint (None, None) so the chosen file matches what `observe`
-            // later records/probes (`select_target` = the largest video). A valid
-            // single-feature movie's feature IS the largest (the pack-guard rejects multi-feature),
-            // so this is correct; and it keeps acquire and observe on the same file when a misleading
-            // hint points at a non-largest file (e.g. a sample) — acquire would select that while
-            // observe probes the largest, leaving the largest unselected → a broken locator → a stuck
-            // Pending.
-            if let Ok(info) = self.provider.get_torrent_info(&added.id).await {
-                let ids = select_ids_for(req.kind, &info);
-                if !ids.is_empty() {
-                    let csv = ids
-                        .iter()
-                        .map(|i| i.to_string())
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    let _ = self.provider.select_files(&added.id, &csv).await;
+                Added::OwnedMeanwhile(rec) => {
+                    if (rec.request.kind, rec.request.tmdb_id) == this_title
+                        && supplies_request(&rec, &req)
+                    {
+                        debug!(
+                            "acquire: tmdb {} — {} was recorded since the scan; not adding it again",
+                            req.tmdb_id, cand.info_hash
+                        );
+                        return AcquireOutcome::Acquired(cand.info_hash.clone());
+                    }
+                    debug!(
+                        "acquire: tmdb {} — {} was recorded since the scan under another request; skipping it",
+                        req.tmdb_id, cand.info_hash
+                    );
+                    continue;
+                }
+                // The next candidate's add, or another title's, would fare no better: stop.
+                Added::Refused { busy: true } => return AcquireOutcome::ProviderBusy,
+                Added::Refused { busy: false } => {
+                    attempts += 1;
+                    continue;
                 }
             }
             // A DIFFERENT owned hash for this exact slot may have lapsed off the provider (we just
@@ -991,6 +877,170 @@ impl AcquisitionEngine {
                 .map(|t| t.hash.to_ascii_lowercase())
                 .collect::<std::collections::HashSet<String>>()
         })
+    }
+
+    /// Add the release `hash` for `req` and record it `Pending`, with `provenance`, `provides` and
+    /// `quality`, for `observe` to check and settle: the path every fetched copy takes, which
+    /// `acquire` takes for its candidate and `account_move::run_once` for a release it brings over.
+    /// The caller has checked a provider listing first, so that nothing adds a hash already in the
+    /// account. The staging intent is claimed before the add; with `recheck_owned`, the store is
+    /// asked once more under it whether the hash is owned now, since another stager may have
+    /// recorded it since the caller looked (the provider listing can lag that add by tens of
+    /// seconds, the store doesn't), and adding it then would return that torrent's id on TorBox.
+    /// Once recorded, a best-effort `select_files` makes a cached add resolvable at once.
+    pub(crate) async fn add_release(
+        &self,
+        req: &AcquireRequest,
+        provenance: &Provenance,
+        hash: &str,
+        provides: Vec<(u32, u32)>,
+        quality: Option<release::QualitySummary>,
+        recheck_owned: bool,
+    ) -> Added {
+        // Claim the hash's staging intent BEFORE the add, as the upgrade engine's
+        // `add_staging_candidate` does: from the add until the Pending record below is written the
+        // account holds a torrent no owned record names, and an add cut off in between (a dropped
+        // job on shutdown, a caught panic, an OOM kill) must leave a trace, or the account mirror
+        // would adopt the never-checked release as a `Verified` copy. The scan loop's staging sweep
+        // deletes the torrent of an intent left open. Nothing is added without it. The claim is
+        // exclusive: while another stager (the upgrade job, another acquire) holds the hash, it may
+        // be adding this very torrent, which on TorBox an add of ours would return the id of.
+        match self
+            .store
+            .claim_staging_intent(hash.to_string(), now_secs())
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                debug!(
+                    "acquire: tmdb {} — {} is being staged or acquired elsewhere; retrying later",
+                    req.tmdb_id, hash
+                );
+                return Added::NotClaimed;
+            }
+            Err(e) => {
+                warn!(
+                    "acquire: tmdb {} — staging intent write failed for {} ({}); not adding, retrying later",
+                    req.tmdb_id, hash, e
+                );
+                return Added::NotClaimed;
+            }
+        }
+        if recheck_owned {
+            if let Some(rec) = self.store.get_owned(hash.to_string()).await {
+                let _ = self.store.clear_staging_intent(hash.to_string()).await;
+                return Added::OwnedMeanwhile(Box::new(rec));
+            }
+        }
+        debug!("acquire: tmdb {} — adding {}", req.tmdb_id, hash);
+        let magnet = format!("magnet:?xt=urn:btih:{hash}");
+        let added = match self.provider.add_magnet(&magnet).await {
+            Ok(a) => a,
+            Err(e) => {
+                // Nothing was added: close the intent, or a later sweep would delete a torrent of
+                // this hash the user adds by hand.
+                let _ = self.store.clear_staging_intent(hash.to_string()).await;
+                // Busy (TorBox queued the add at the account's active-download limit, and its
+                // client deleted the queued entry) or throttled.
+                if crate::provider::is_provider_busy(&e) {
+                    warn!(
+                        "acquire: tmdb {} — the provider is busy ({}); not adding more, retrying later",
+                        req.tmdb_id, e
+                    );
+                    return Added::Refused { busy: true };
+                }
+                warn!("add_magnet failed for {}: {}", hash, e);
+                return Added::Refused { busy: false };
+            }
+        };
+        if let Err(e) = self
+            .store
+            .set_staging_torrent_id(hash.to_string(), added.id.clone())
+            .await
+        {
+            // The sweep still finds the torrent by its hash in the listing.
+            warn!(
+                "acquire: failed to record added torrent id {} for {}: {}",
+                added.id, hash, e
+            );
+        }
+        // Record Pending immediately (the verdict belongs to observe). If either write fails, roll
+        // the add back (as the upgrade engine's `record_staged` does): an untracked torrent would be
+        // skipped by every later acquire as already in the account, and the account mirror would
+        // adopt it with no provenance (never removed by the lifecycle, never title-checked or
+        // probed). The hash was absent from the listing before the add, so `added.id` is ours to
+        // delete, on TorBox too.
+        let recorded = match self
+            .store
+            .put_owned(
+                hash.to_string(),
+                OwnedRecord {
+                    request: req.clone(),
+                    provenance: provenance.clone(),
+                    added_at: now_secs(),
+                    status: OwnedStatus::Pending,
+                    provides,
+                    quality,
+                },
+            )
+            .await
+        {
+            Err(e) => Err(("owned-record", e)),
+            Ok(()) => match self
+                .store
+                .put_authoritative(hash.to_string(), req.metadata.clone())
+                .await
+            {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let _ = self.store.remove_owned(hash.to_string()).await;
+                    Err(("authoritative", e))
+                }
+            },
+        };
+        if let Err((what, e)) = recorded {
+            warn!(
+                "acquire: tmdb {} — added {} but its {} write failed ({}); deleting the add, retrying later",
+                req.tmdb_id, hash, what, e
+            );
+            // Close the intent only once the torrent is gone: a failed delete keeps it, so the
+            // account mirror leaves the unchecked torrent alone and the staging sweep deletes it
+            // (as the upgrade engine's `discard_staged` does).
+            match self.provider.delete_torrent(&added.id).await {
+                Ok(()) => {
+                    let _ = self.store.clear_staging_intent(hash.to_string()).await;
+                }
+                Err(e) => warn!(
+                    "acquire: deleting the unrecorded add {} ({}) failed: {}; the staging sweep retries it",
+                    hash, added.id, e
+                ),
+            }
+            return Added::NotRecorded;
+        }
+        // Recorded `Pending`: the intent is done. A failed clear is harmless — the sweep closes an
+        // intent whose hash is owned without deleting anything.
+        let _ = self.store.clear_staging_intent(hash.to_string()).await;
+        // Best-effort: if the file list is already present (cached), select now so it is
+        // immediately resolvable; otherwise observe selects once metadata resolves.
+        //
+        // Select WITHOUT the addon hint (None, None) so the chosen file matches what `observe`
+        // later records/probes (`select_target` = the largest video). A valid single-feature
+        // movie's feature IS the largest (the pack-guard rejects multi-feature), so this is
+        // correct; and it keeps acquire and observe on the same file when a misleading hint points
+        // at a non-largest file (e.g. a sample) — acquire would select that while observe probes
+        // the largest, leaving the largest unselected → a broken locator → a stuck Pending.
+        if let Ok(info) = self.provider.get_torrent_info(&added.id).await {
+            let ids = select_ids_for(req.kind, &info);
+            if !ids.is_empty() {
+                let csv = ids
+                    .iter()
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let _ = self.provider.select_files(&added.id, &csv).await;
+            }
+        }
+        Added::Pending
     }
 
     /// Validate a file against the expected title: `file_path` is the file's path in its torrent and
@@ -5429,6 +5479,45 @@ mod tests {
             !eng.validate_fails.lock().await.contains_key("ghost"),
             "a validate_fails entry for an unowned hash must be pruned each observe tick"
         );
+    }
+
+    /// Decision 5 of the account move: at a switch to another account the engine forgets its
+    /// timers, keyed by the old account's torrent ids, and the probe back-off and title-check
+    /// strikes of the old account's copies, so none carries over to a torrent of the new account
+    /// that has the same id or the same release.
+    #[tokio::test]
+    async fn forgetting_the_account_drops_every_timer_and_strike() {
+        let eng = engine(
+            provider_returning("downloaded", "h"),
+            Arc::new(MockScraper::default()),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            store(),
+        );
+        eng.progress
+            .lock()
+            .await
+            .insert("t1".into(), (10.0, Instant::now()));
+        eng.info_fail_since
+            .lock()
+            .await
+            .insert("t1".into(), Instant::now());
+        eng.verify_attempts.lock().await.insert(
+            "h".into(),
+            DeferState {
+                attempts: 5,
+                last_probe_at: 1,
+                first_defer_at: 1,
+            },
+        );
+        eng.validate_fails.lock().await.insert("h".into(), 1);
+
+        eng.forget_account().await;
+
+        assert!(eng.progress.lock().await.is_empty());
+        assert!(eng.info_fail_since.lock().await.is_empty());
+        assert!(eng.verify_attempts.lock().await.is_empty());
+        assert!(eng.validate_fails.lock().await.is_empty());
     }
 
     /// A show request naming no episode — the shape of an account-mirror series record (and of an

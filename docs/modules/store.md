@@ -26,6 +26,14 @@ The `sessions` table holds `SessionRecord`s keyed by session token (`put_session
 The `ui_settings` table holds string values keyed by setting name (`ui_setting`, `set_ui_setting`); one of them, under `settings::SETTINGS_KEY`, is the settings record as JSON text (`settings.md`).
 `try_ui_setting` reads one as `ui_setting` does, but fails on a read error or a row that does not decode, where `ui_setting` reads as none, and its error names the key only; the settings record is read with it, so a record that cannot be read is never taken for none and seeded over.
 `put_raw_ui_setting_row` and `raw_ui_setting_row` are its `#[cfg(test)]` helpers, which write and read a row's bytes as they are.
+Another value, under `account_move::MOVE_KEY`, is the state of a move to another debrid account as JSON text (`account_move.md`).
+
+`begin_account_move(state, settings)` begins such a move in one write transaction (rule 31).
+It stores `state` under `MOVE_KEY` and `settings` as the settings record, each encoded as `set_ui_setting` encodes a value, and empties every table that holds the old account's records alone: `owned_hashes`, `authoritative_ids`, `selection`, `staging` (with this process's notes of its intents, dropped once the transaction commits), `removed_hashes`, `matches` and `fetch_misses`.
+It keeps `users`, `sessions`, `watchlist`, `list_left`, `leaving`, `watch_state` and `titles`, which are the users' and no account's, and the other `ui_settings` rows.
+It keeps `blacklist` and `upgrade_checks` too: a release a check rejected for a title is the same release in any account, and the cursor only orders the upgrade pass, whose rows for titles no longer owned the scan loop's daily prune drops.
+`trakt_tokens`, `wanted` and `meta` are kept as well, since none of them names a copy.
+A transaction that fails changes nothing (`a_move_forgets_the_old_accounts_records_and_keeps_the_users`, `a_move_that_fails_to_commit_changes_nothing`).
 `setup_finished_at` reads the `meta` key of the same name and returns `None` while it is absent or 0, and logs a read that fails as an error and returns `None`.
 `try_setup_finished_at` is the same read that returns the failure instead; the UI uses it, so an unread mark never leads its pages to setup.
 `commit_setup` is the one write that finishes first-start setup (`setup.md`), and the only code outside `users.rs` that writes a user record.

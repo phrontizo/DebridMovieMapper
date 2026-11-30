@@ -71,6 +71,9 @@ pub struct DebridFileSystem {
     repair_manager: Arc<RepairManager>,
     http_client: reqwest::Client,
     read_activity: Arc<crate::read_activity::ReadActivity>,
+    /// The run gate an instant repair holds while it runs (`account_move::RunGate`): its own until
+    /// [`Self::with_run_gate`] gives it the service's.
+    run_gate: Arc<crate::account_move::RunGate>,
     /// The running configuration, read at each open for the size of the FIRST read-ahead fetch on
     /// the opened media file (`CDN_FIRST_READ_MB`; later reads use `BUFFER_SIZE`). With none
     /// (`with_config` not called) the first fetch is `BUFFER_SIZE`, no enlargement.
@@ -91,8 +94,16 @@ impl DebridFileSystem {
             repair_manager,
             http_client,
             read_activity,
+            run_gate: Arc::new(crate::account_move::RunGate::default()),
             config: None,
         }
+    }
+
+    /// Hold `run_gate` (the service's, `AppState::run_gate`) while an instant repair runs, so a repair
+    /// never adds to or deletes from one account across a switch to another.
+    pub fn with_run_gate(mut self, run_gate: Arc<crate::account_move::RunGate>) -> Self {
+        self.run_gate = run_gate;
+        self
     }
 
     /// Read the first-read-ahead window from `config` (`Config::cdn_first_read_bytes`) each time a
@@ -229,6 +240,7 @@ impl DavFileSystem for DebridFileSystem {
                         buffer: Bytes::new(),
                         buffer_start: 0,
                         read_activity: self.read_activity.clone(),
+                        run_gate: self.run_gate.clone(),
                         modified_time,
                         confirmed_read: false,
                         first_read_bytes: self.first_read_bytes(),
@@ -363,6 +375,8 @@ struct ProxiedMediaFile {
     buffer: Bytes,
     buffer_start: u64,
     read_activity: Arc<crate::read_activity::ReadActivity>,
+    /// Held for reading while an instant repair runs.
+    run_gate: Arc<crate::account_move::RunGate>,
     /// Real per-torrent mtime (from the VFS `timestamps`), captured at open so the opened-file
     /// metadata matches what `read_dir`/`metadata` report for the same path.
     modified_time: SystemTime,
@@ -444,7 +458,14 @@ impl ProxiedMediaFile {
     /// read then fails: `try_instant_repair` returns the recorded copy instead of repairing the
     /// deleted torrent again.
     async fn attempt_instant_repair(&mut self) -> Result<String, FsError> {
-        match self.repair_manager.try_instant_repair(&self.locator).await {
+        // A repair re-adds by hash and can delete, so it holds the run gate to its end: it waits
+        // while a switch to another debrid account holds it, and never straddles one. The resolve
+        // of the repaired copy below writes nothing, and goes on without it.
+        let repaired = {
+            let _run = self.run_gate.run().await;
+            self.repair_manager.try_instant_repair(&self.locator).await
+        };
+        match repaired {
             Ok(new_locator) => {
                 tracing::info!(
                     "Instant repair succeeded for {} — new torrent {}",
@@ -1328,6 +1349,7 @@ mod provider_abstraction_tests {
             buffer: bytes::Bytes::new(),
             buffer_start: 0,
             read_activity: Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
+            run_gate: Arc::new(crate::account_move::RunGate::default()),
             modified_time: SystemTime::UNIX_EPOCH,
             confirmed_read: false,
             first_read_bytes: BUFFER_SIZE as u64,
@@ -1882,6 +1904,55 @@ mod provider_abstraction_tests {
         assert_eq!(f.locator.torrent_id, "new_tid");
         // ...and the stale resolution for the old locator was invalidated.
         assert!(invalidate_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    /// Decision 2 of the account move: the instant repair a read starts holds the run gate, so it
+    /// waits while a switch to another debrid account holds it, and re-adds nothing until the
+    /// switch is over.
+    #[tokio::test]
+    async fn an_instant_repair_waits_for_a_switch_to_another_account() {
+        use crate::rd_client::{AddMagnetResponse, TorrentInfo};
+        let mock = MockProvider {
+            unavailable_torrent_ids: ["old_tid".to_string()].into_iter().collect(),
+            add_magnet: Some(AddMagnetResponse {
+                id: "new_tid".to_string(),
+                uri: String::new(),
+            }),
+            torrent_info: Some(TorrentInfo {
+                id: "new_tid".to_string(),
+                hash: "H".to_string(),
+                status: "downloaded".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let added = mock.added.clone();
+        let gate = Arc::new(crate::account_move::RunGate::default());
+        let mut f = proxied(Arc::new(mock), broken_movie_locator(), 1000);
+        f.run_gate = gate.clone();
+        let switch = gate
+            .switch(std::time::Duration::from_secs(1))
+            .await
+            .expect("no run holds the gate");
+
+        let read = tokio::spawn(async move {
+            let _ = f.resolve_cdn_url().await;
+        });
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            added.lock().unwrap().is_empty(),
+            "nothing is re-added while the switch holds the gate"
+        );
+        assert!(!read.is_finished());
+        drop(switch);
+        read.await.unwrap();
+        assert_eq!(
+            *added.lock().unwrap(),
+            ["H"],
+            "the repair goes on once the switch is over"
+        );
     }
 
     #[tokio::test]

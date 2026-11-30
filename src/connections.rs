@@ -673,6 +673,9 @@ pub struct Connections {
     /// Taken by `AppState::apply_settings` from its build to its configuration set, so two saves
     /// never interleave.
     pub(crate) saves: tokio::sync::Mutex<()>,
+    /// How many times the account the provider token belongs to has changed while the service ran
+    /// ([`Self::count_account_change`]), which the scan loop compares at the start of each tick.
+    account_changes: std::sync::atomic::AtomicU64,
     /// How many times a job asked [`Connections::ready_to_run`].
     #[cfg(test)]
     ready_checks: std::sync::atomic::AtomicUsize,
@@ -751,6 +754,7 @@ impl Connections {
             built: std::sync::Mutex::new(built),
             was_missing: AtomicU8::new(0),
             saves: tokio::sync::Mutex::new(()),
+            account_changes: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             ready_checks: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -892,6 +896,19 @@ impl Connections {
             self.jellyfin.set(client);
         }
         *built = inputs;
+    }
+
+    /// Count a change of the account the provider token belongs to: a move to another account, or
+    /// another account's token saved over an empty library (`AppState::account_changed`). Raised
+    /// at the switch, while no run holds the run gate.
+    pub(crate) fn count_account_change(&self) {
+        self.account_changes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How many times the account has changed since the service started. When the scan loop finds
+    /// it changed since its last tick, the next tick starts from an empty scan state.
+    pub(crate) fn account_changes(&self) -> u64 {
+        self.account_changes.load(Ordering::SeqCst)
     }
 
     /// Whether a provider and a TMDB key are both set: what the library scan, the watchlist jobs

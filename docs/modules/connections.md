@@ -58,6 +58,8 @@ A client whose values did not change is kept with its rate limiter, its caches a
 `build` and `swap` each take the record of what the clients were built from under a `std::sync::Mutex`, and neither awaits.
 `AppState::apply_settings` saves the settings record between them and holds `Connections::saves`, a `tokio` mutex, from the build to its `ConfigHandle::set`, so two saves never interleave (`app_state.md`).
 That is how the running service changes its connections; `Connections::apply`, the two halves under one hold of that record, is for tests only.
+A switch to another debrid account takes the saves lock too, after the run gate (`account_move.md`).
+`count_account_change` counts a change of the account the provider token belongs to, raised at that switch, and `account_changes` reads the count, which the scan loop compares at the start of each tick (`tasks.md`).
 The jobs learn of a change from the configuration's next `ConfigHandle::set`, which `apply_settings` makes once the new clients are in place.
 The engine and `RepairManager` keep their in-memory state by torrent id when the provider changes.
 

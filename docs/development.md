@@ -162,6 +162,10 @@ Do not commit if any test fails.
   `execute_remove` deletes only what its own listing shows and forgets the record either way, so a later listing without the copy proves nothing on its own.
   The test therefore asserts that the removing run's deletes are exactly the copy's listed ids.
   It then waits up to 30 s for the listing to drop the copy (`common::poll_until_gone`), checks that the store no longer owns it, and asserts that the wrapper refused and adopted nothing.
+  `lifecycle_move_brings_sintel_over_real_debrid` / `lifecycle_move_brings_sintel_over_torbox` (sharing `run_move`) test one run of a move to another debrid account (`account_move::run_once`) against each live provider, as though the account in `.env` were the move's new one.
+  Each builds the service's `AppState` over a new, empty temporary store from a settings record holding the provider's token, which makes the one provider client the test uses, puts Sintel on a list, and stores a move's state with Sintel's release (`SINTEL_HASH`) waiting.
+  After the pre-clean, the run must handle that one release: Sintel is listed in the account and recorded as a copy still being checked (`Pending`), with no staging intent left open and the release still waiting for its check.
+  The test never starts a move, so it changes no record of the account's other copies, adds nothing but Sintel and deletes nothing but Sintel in its cleanup.
   The reconcile job removes no title while a copy of it in the provider listing has no persisted identification, since that copy might hold several films, and only a scan tick writes one.
   So the test writes, with `Store::put_matches`, the identification a tick would write for its own copy and for no other torrent.
   The tick's side of that hand-off has its own unit test, `a_scan_tick_identifies_an_engine_copy_so_its_leaving_title_is_removed` in `src/tasks.rs`.

@@ -141,10 +141,15 @@ pub(crate) const SERVER_MOVE_POINTS: [&str; 6] = [
     "A write that fails is tried again at the next sync, and nothing is cleared when one fails.",
 ];
 
-/// What confirming a move to another debrid account answers while that move is not built.
-pub(crate) const ACCOUNT_MOVE_UNAVAILABLE: &str = "Moving the library to another account is not \
-     available yet, so nothing was saved: the library stays in the account it is in, with the \
-     token that is set.";
+/// Above the provider's form when a save of another account's token over an empty library found
+/// the library busy for longer than `account_move::SWITCH_BOUND` (decision 8 of the account move).
+pub(crate) const LIBRARY_BUSY: &str = "The library was busy for a minute, so nothing was saved. \
+     Save once more.";
+/// What confirming a move to another debrid account answers when the library stayed busy for
+/// longer than `account_move::SWITCH_BOUND`. The confirmation is used up, so the admin sends the
+/// form again.
+pub(crate) const MOVE_BUSY: &str = "The library was busy for a minute, so it was not moved and \
+     nothing was saved. Save the provider form again to be asked once more.";
 /// What confirming a move to another Jellyfin server answers while that move is not built.
 pub(crate) const SERVER_MOVE_UNAVAILABLE: &str = "Moving to another Jellyfin server is not \
      available yet, so nothing was saved: the service keeps the Jellyfin connection that is set.";
@@ -316,6 +321,15 @@ impl Outcome {
         }
     }
 
+    /// The library stayed busy past the bound a change of account waits (503).
+    fn busy() -> Self {
+        Outcome::Refused {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            errors: Vec::new(),
+            alert: Some(LIBRARY_BUSY.to_string()),
+        }
+    }
+
     /// A failed test of the connection `tested` (decision 8 of the page): a value refused is said
     /// beside its field, or above Jellyfin's form, whose address and key are refused together
     /// (400); a service that could not be reached is said above the form (503). Neither sentence
@@ -478,6 +492,7 @@ pub(super) async fn save_connection(
 /// What the test of a new provider token found: the provider and the token it tested, the id of
 /// the account the token belongs to, what the library holds against that account, and whether
 /// that came from the account's listing (`listed`) or only from `Store::has_owned`.
+#[derive(Clone)]
 struct TestedToken {
     kind: ProviderKind,
     token: String,
@@ -511,17 +526,36 @@ async fn debrid_save(ctx: &Ctx, form: &Form, stored: &Settings) -> Outcome {
             }
         }
     }
-    // A library that was empty when it was looked at may have gained a copy while the token was
-    // tested, and the change would then be a move: the admin saves again to be asked.
-    if tested
+    // A token for another account is saved with no confirmation only because the library held no
+    // copy when it was looked at. The save changes the account, so it is guarded as a move is
+    // (decision 2 of the account move): under the run gate the library is looked at once more, and
+    // a copy that arrived while the token was tested makes the change a move to confirm.
+    if let Some(t) = tested
         .as_ref()
-        .is_some_and(|t| t.library == LibraryIn::Empty)
+        .filter(|t| t.library == LibraryIn::Empty && changes_account(stored, t))
     {
-        match ctx.app.store.has_owned().await {
-            Ok(false) => {}
-            Ok(true) => return Outcome::changed(),
-            Err(e) => return Outcome::Failed(e),
-        }
+        use crate::account_move::{save_over_empty_library, EmptyLibrarySave};
+        return match save_over_empty_library(&ctx.app, |s| decide_debrid(s, &parsed, Some(t))).await
+        {
+            EmptyLibrarySave::Saved => Outcome::Saved { cleared: false },
+            EmptyLibrarySave::Busy => Outcome::busy(),
+            EmptyLibrarySave::NotSaved(not) => settled(Err(not), false),
+            // The test found the library empty, so no listing was compared with it: where the
+            // listing would decide, the record counts as changed and the admin saves again.
+            EmptyLibrarySave::HoldsCopy => {
+                let holds = TestedToken {
+                    library: LibraryIn::NotHeldByNewAccount,
+                    listed: false,
+                    ..t.clone()
+                };
+                settled(
+                    ctx.app
+                        .change_settings(|s| decide_debrid(s, &parsed, Some(&holds)))
+                        .await,
+                    false,
+                )
+            }
+        };
     }
     settled(
         ctx.app
@@ -529,6 +563,20 @@ async fn debrid_save(ctx: &Ctx, form: &Form, stored: &Settings) -> Outcome {
             .await,
         false,
     )
+}
+
+/// Whether the token `t` tested is for another account than the one `stored` names, so that with
+/// a copy in the library it would be a move: the other provider, an account other than the one the
+/// record names, or one the record cannot compare by id and whose listing did not find the library
+/// (`settings::debrid_change`).
+fn changes_account(stored: &Settings, t: &TestedToken) -> bool {
+    debrid_change(
+        &stored.identity,
+        &stored.debrid,
+        t.kind,
+        &t.account,
+        LibraryIn::NotHeldByNewAccount,
+    ) == DebridChange::Move
 }
 
 /// Rule 12 and decision 5 of the page for the token `token` of `kind`, with no lock held: what the
@@ -844,26 +892,35 @@ pub(super) async fn confirm(ctx: &Ctx, form: &Form) -> Response<Body> {
         return redirect(&format!("{SETTINGS}?confirmation=gone"));
     };
     match change {
-        change @ PendingChange::Account { .. } => start_account_move(ctx, change).await,
+        PendingChange::Account {
+            debrid, account, ..
+        } => start_account_move(ctx, debrid, account).await,
         change @ PendingChange::Server { .. } => start_server_move(ctx, change).await,
     }
 }
 
-/// Start the move to another debrid account that the admin confirmed (rules 30 to 36). Moving the
-/// library is not built yet: this answers that it is not available, and nothing is saved.
-async fn start_account_move(ctx: &Ctx, change: PendingChange) -> Response<Body> {
-    drop(change);
-    info!(
-        "User {} confirmed a move to another debrid account, which is not available yet; nothing \
-         was saved",
-        ctx.user.id
-    );
-    message(
-        StatusCode::NOT_IMPLEMENTED,
-        Some(&ctx.user),
-        "Move not available",
-        html! { (ACCOUNT_MOVE_UNAVAILABLE) " " a href=(SETTINGS) { "Back to the settings." } },
-    )
+/// Start the move to another debrid account that the admin confirmed (rules 30 to 36), with the
+/// provider group's new values `debrid` and the account's id `account` (`account_move::start`).
+/// Once it has switched, the admin is sent back to the Settings page, which shows how far the move
+/// has got. A library that stays busy past the bound answers 503 and saves nothing; any other
+/// failure answers as a save that failed does.
+async fn start_account_move(ctx: &Ctx, debrid: DebridSettings, account: String) -> Response<Body> {
+    match crate::account_move::start(&ctx.app, debrid, account).await {
+        Ok(()) => {
+            info!(
+                "User {} confirmed a move to another debrid account",
+                ctx.user.id
+            );
+            redirect(&format!("{SETTINGS}?saved={}", Group::Debrid.slug()))
+        }
+        Err(AppError::LibraryBusy) => message(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(&ctx.user),
+            "Library busy",
+            html! { (MOVE_BUSY) " " a href=(SETTINGS) { "Back to the settings." } },
+        ),
+        Err(e) => not_saved(ctx, Group::Debrid, &e),
+    }
 }
 
 /// Start the move to another Jellyfin server that the admin confirmed (rules 37 to 44). It is not
@@ -1482,7 +1539,9 @@ mod tests {
             &provider
         ));
 
-        // With an empty library there is nothing to move.
+        // With an empty library there is nothing to move: the token is saved with no
+        // confirmation, and the account counts as changed, as at a move (decision 2), with nothing
+        // to bring over and so no line about a move.
         let f = fixture_with(&connected()).await;
         let _fakes = Fakes::start(&f).await;
         let resp = f
@@ -1492,6 +1551,7 @@ mod tests {
         let stored = f.stored().await;
         assert_eq!(stored.debrid.token.as_deref(), Some("tok-other"));
         assert_eq!(stored.identity.debrid_account.as_deref(), Some("7340002"));
+        assert_eq!(f.app.connections.account_changes(), 1);
         let (_, body) = f.get(location(&resp)).await;
         assert!(
             body.contains(
@@ -1499,6 +1559,7 @@ mod tests {
             ),
             "{body}"
         );
+        assert!(!body.contains(r#"id="move""#), "{body}");
     }
 
     /// Rule 14 and review focus 5: a token for the account the record holds is saved as any other
@@ -1600,16 +1661,17 @@ mod tests {
         assert_eq!(f.app.provider.name(), "real-debrid");
     }
 
-    /// Until moving to another account is built, confirming answers that it is not available,
-    /// and saves nothing. A confirmation is the admin's who asked for it and is used once: one
-    /// that is unknown, used or another admin's is refused, and leads back to the Settings page.
+    /// Rules 30 and 31: confirming a move to another account starts it (`account_move::start`).
+    /// The record holds the new token with the new account's id, the library's copy is forgotten
+    /// and noted as a release to bring over, and the Settings page says how far the move has got.
+    /// A confirmation is the admin's who asked for it and is used once: one that is unknown, used or
+    /// another admin's is refused, leads back to the Settings page and changes nothing.
     #[tokio::test]
-    async fn confirming_a_move_answers_that_it_is_not_available_and_saves_nothing() {
+    async fn confirming_a_move_to_another_account_starts_it_and_a_confirmation_is_used_once() {
         let f = fixture_with(&connected()).await;
         let _fakes = Fakes::start(&f).await;
         own(&f.store, "aaaa").await;
         let before = f.store.raw_ui_setting_row(SETTINGS_KEY);
-        let config = f.app.config.get();
         let resp = f
             .post("/ui/settings/debrid", "provider=torbox&token=tok-other")
             .await;
@@ -1623,24 +1685,67 @@ mod tests {
         assert_eq!(location(&resp), "/ui/settings?confirmation=gone");
         let (_, body) = f.get(location(&resp)).await;
         assert!(body.contains(CONFIRMATION_GONE), "{body}");
+        assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
 
         let resp = f.post(CONFIRM, &format!("move={id}")).await;
-        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
-        let body = body_text(resp).await;
-        assert!(body.contains(ACCOUNT_MOVE_UNAVAILABLE), "{body}");
-        assert!(body.contains(r#"href="/ui/settings""#));
-        assert_eq!(
-            f.store.raw_ui_setting_row(SETTINGS_KEY),
-            before,
-            "nothing saved"
+        assert_eq!(location(&resp), "/ui/settings?saved=debrid");
+        let stored = f.stored().await;
+        assert_eq!(stored.debrid.token.as_deref(), Some("tok-other"));
+        assert_eq!(stored.identity.debrid_account.as_deref(), Some("7340002"));
+        assert!(
+            !f.store.has_owned().await.unwrap(),
+            "the old copy is forgotten"
         );
-        assert!(Arc::ptr_eq(&f.app.config.get(), &config));
+        let state = crate::account_move::load_state(&f.store)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.waiting.len(), 1);
+        assert_eq!(state.waiting[0].hash, "aaaa");
+        let (_, body) = f.get(location(&resp)).await;
+        assert!(
+            body.contains(
+                "The library is moving to the new account: 0 brought over, 0 given up and 1 \
+                 still waiting."
+            ),
+            "{body}"
+        );
+        assert!(!body.contains("tok-other") && !body.contains("7340002"));
+        assert_page_wording(&body);
 
+        let moved = f.store.raw_ui_setting_row(SETTINGS_KEY);
         for form in [format!("move={id}"), "move=0123".to_string(), String::new()] {
             let resp = f.post(CONFIRM, &form).await;
             assert_eq!(location(&resp), "/ui/settings?confirmation=gone", "{form}");
         }
+        assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), moved);
+    }
+
+    /// Decision 8: a confirmed move that finds the library busy for longer than the bound answers
+    /// 503 with a sentence that says so, and saves nothing; the confirmation is used up.
+    #[tokio::test]
+    async fn a_confirmed_move_that_finds_the_library_busy_saves_nothing() {
+        let f = fixture_with(&connected()).await;
+        let _fakes = Fakes::start(&f).await;
+        own(&f.store, "aaaa").await;
+        let resp = f
+            .post("/ui/settings/debrid", "provider=torbox&token=tok-other")
+            .await;
+        let id = move_id(&body_text(resp).await);
+        let before = f.store.raw_ui_setting_row(SETTINGS_KEY);
+
+        tokio::time::pause();
+        let run = f.app.run_gate.run().await;
+        let resp = f.post(CONFIRM, &format!("move={id}")).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_text(resp).await;
+        assert!(body.contains(MOVE_BUSY), "{body}");
+        assert!(body.contains(r#"href="/ui/settings""#));
+        drop(run);
         assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
+        assert!(f.store.has_owned().await.unwrap());
+        let resp = f.post(CONFIRM, &format!("move={id}")).await;
+        assert_eq!(location(&resp), "/ui/settings?confirmation=gone");
     }
 
     /// Decision 7: a change waiting for its confirmation is held in memory, bound to the admin who
@@ -1992,21 +2097,39 @@ mod tests {
         assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
     }
 
-    /// The library gaining a copy while a token was tested over an empty library saves nothing:
-    /// the save would otherwise move the library with no confirmation. Nor is a provider and
-    /// token saved that no test was made for, as when another save changed the record meanwhile.
+    /// The library gaining a copy while a token for another account was tested over an empty
+    /// library saves nothing (decision 2 of the account move): the run gate is taken, the library
+    /// is looked at once more under it, and the copy found turns the save into the confirmation of
+    /// a move. Where the record names no account, so that only the listing could tell the accounts
+    /// apart, the record counts as changed instead, and the admin saves again to have the listing
+    /// read. Nor is a provider and token saved that no test was made for, as when another save
+    /// changed the record meanwhile.
     #[tokio::test]
     async fn a_change_made_while_a_connection_was_tested_saves_nothing() {
+        let fills_during_test = |f: &Fixture| {
+            let store = f.store.clone();
+            serve_fn(move |req| {
+                if req.starts_with("GET /user/me ") {
+                    store.put_raw_owned_row("aaaa", b"a copy the scan just added");
+                }
+                fake_provider(req, &[])
+            })
+        };
         let f = fixture_with(&connected()).await;
-        let store = f.store.clone();
-        let fills = serve_fn(move |req| {
-            if req.starts_with("GET /user/me ") {
-                store.put_raw_owned_row("aaaa", b"a copy the scan just added");
-            }
-            fake_provider(req, &[])
-        })
-        .await;
-        let _fakes = Fakes::with_provider(&f, fills).await;
+        let _fakes = Fakes::with_provider(&f, fills_during_test(&f).await).await;
+        let before = f.store.raw_ui_setting_row(SETTINGS_KEY);
+        let resp = f
+            .post("/ui/settings/debrid", "provider=torbox&token=tok-other")
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(body_text(resp)
+            .await
+            .contains("<h1>Move the library to another account?</h1>"));
+        assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
+        assert_eq!(f.app.connections.account_changes(), 0);
+
+        let f = fixture_with(&record()).await;
+        let _fakes = Fakes::with_provider(&f, fills_during_test(&f).await).await;
         let before = f.store.raw_ui_setting_row(SETTINGS_KEY);
         let resp = f
             .post("/ui/settings/debrid", "provider=torbox&token=tok-other")

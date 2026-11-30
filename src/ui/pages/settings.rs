@@ -22,6 +22,7 @@
 //! until then ([`PendingMoves`]), never in the page.
 
 use super::{form_error, message, not_found};
+use crate::account_move::{is_shown, MoveState};
 use crate::app_state::SettingsNotChanged;
 use crate::config::bool_word;
 use crate::error::AppError;
@@ -49,6 +50,9 @@ use connections::{confirm, save_connection, unusable, CONFIRM, CONFIRMATION_GONE
 
 /// The page.
 const SETTINGS: &str = "/ui/settings";
+
+/// Where an admin dismisses the line of a finished move to another debrid account.
+const MOVE_SEEN: &str = "/ui/settings/move-seen";
 
 /// Rule 10, beside the resolution limit.
 pub(crate) const RESOLUTION_SENTENCE: &str = "A change can bring a deletion forward. When you \
@@ -109,8 +113,8 @@ const ADDON_HINT: &str = "A Stremio addon's address, such as \
 /// Beside the release search's proxy.
 const PROXY_HINT: &str = "An http or https proxy that release searches go through, such as \
      http://user:password@host:3128. It is never shown. Leave it empty to keep the one that is \
-     set. A new proxy needs a release search address that is not https typed again, since the \
-     proxy would see it in full.";
+     set. When the release search address set is not an https address, a new proxy needs that \
+     address typed again, since the proxy would see it in full.";
 /// Beside the TMDB key.
 const TMDB_HINT: &str = "Leave it empty to keep the key that is set.";
 /// Beside Jellyfin's address.
@@ -918,6 +922,7 @@ where
             Ok(form) => confirm(&ctx, &form).await,
             Err(e) => form_error(e, Some(&ctx.user)),
         },
+        Method::POST if path == MOVE_SEEN => dismiss_move(&ctx).await,
         Method::POST => {
             let Some(group) = path
                 .strip_prefix("/ui/settings/")
@@ -1094,6 +1099,13 @@ async fn show(
     let set = secrets_set(&stored);
     let errors = refused.as_ref().map_or(&[][..], |r| r.errors);
     let ticks = ticks_to_draw(&stored.upgrades, errors);
+    let moving = match crate::account_move::load_state(&ctx.app.store).await {
+        Ok(state) => state.as_ref().and_then(move_line),
+        Err(e) => {
+            warn!("The Settings page could not read how far the account move has got: {e}");
+            None
+        }
+    };
     page(
         status,
         layout(
@@ -1105,6 +1117,9 @@ async fn show(
                     h1 { "Settings" }
                     @if let Some(notice) = &notice {
                         p.notice role="status" { (notice) }
+                    }
+                    @if let Some(moving) = &moving {
+                        (moving)
                     }
                     @for group in Group::ALL {
                         @let heading = format!("{}-heading", group.slug());
@@ -1138,6 +1153,56 @@ async fn show(
             },
         ),
     )
+}
+
+/// The line that says how far a move to another debrid account has got (rule 36): how many
+/// releases were brought over, how many given up and how many still wait, and for a finished move
+/// a button that dismisses the line. `None` for no move, or one dismissed.
+fn move_line(state: &MoveState) -> Option<Markup> {
+    if !is_shown(state) {
+        return None;
+    }
+    let (brought, given_up, waiting) = (state.brought_over, state.given_up, state.waiting.len());
+    Some(if waiting > 0 {
+        html! {
+            p.notice role="status" id="move" {
+                (format!("The library is moving to the new account: {brought} brought over, \
+                          {given_up} given up and {waiting} still waiting."))
+            }
+        }
+    } else {
+        html! {
+            p.notice role="status" id="move" {
+                (format!("The library has moved to the new account: {brought} brought over and \
+                          {given_up} given up. A listed title whose release was given up is \
+                          searched for as any title the library lacks."))
+            }
+            form method="post" action=(MOVE_SEEN) {
+                button type="submit" { "Dismiss" }
+            }
+        }
+    })
+}
+
+/// `POST /ui/settings/move-seen`: dismiss the line of a finished move
+/// (`account_move::dismiss_finished`) and go back to the page. A move still running keeps its
+/// line.
+async fn dismiss_move(ctx: &Ctx) -> Response<Body> {
+    match crate::account_move::dismiss_finished(&ctx.app).await {
+        Ok(_) => redirect(SETTINGS),
+        Err(e) => {
+            warn!("The line of the finished move could not be dismissed: {e}");
+            message(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some(&ctx.user),
+                "Not dismissed",
+                html! {
+                    "The line could not be dismissed. Try again. "
+                    a href=(SETTINGS) { "Back to the settings." }
+                },
+            )
+        }
+    }
 }
 
 /// The answer when the settings record cannot be read. Nothing has been written.
@@ -2190,6 +2255,75 @@ mod tests {
             };
             assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
         }
+    }
+
+    /// Rule 36 and decision 8: the page says how far a move to another account has got, how many
+    /// releases were brought over, how many given up and how many still wait. A finished move's line
+    /// stays, with a button that dismisses it, until an admin does, and then the page says nothing
+    /// of it. Drawing the page writes nothing.
+    #[tokio::test]
+    async fn the_page_says_how_far_a_move_has_got_until_a_finished_one_is_dismissed() {
+        use crate::account_move::{save_state, MoveItem, MoveState, MOVE_KEY};
+        let f = fixture().await;
+        let (_, body) = f.get("/ui/settings").await;
+        assert!(!body.contains(r#"id="move""#), "{body}");
+
+        let running = MoveState {
+            waiting: vec![MoveItem {
+                hash: "aaaa".into(),
+                ..MoveItem::default()
+            }],
+            brought_over: 3,
+            given_up: 1,
+        };
+        save_state(&f.store, &running).await.unwrap();
+        let (_, body) = f.get("/ui/settings").await;
+        assert!(
+            body.contains(
+                "The library is moving to the new account: 3 brought over, 1 given up and 1 \
+                 still waiting."
+            ),
+            "{body}"
+        );
+        assert!(
+            !body.contains(MOVE_SEEN),
+            "a move still running has no dismiss button"
+        );
+        let resp = f.post(MOVE_SEEN, "").await;
+        assert_eq!(location(&resp), "/ui/settings");
+        assert!(f.get("/ui/settings").await.1.contains("1 still waiting"));
+
+        let finished = MoveState {
+            brought_over: 4,
+            given_up: 1,
+            ..MoveState::default()
+        };
+        save_state(&f.store, &finished).await.unwrap();
+        let stored = f.store.raw_ui_setting_row(MOVE_KEY);
+        let (_, body) = f.get("/ui/settings").await;
+        assert!(
+            body.contains(
+                "The library has moved to the new account: 4 brought over and 1 given up. A \
+                 listed title whose release was given up is searched for as any title the \
+                 library lacks."
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains(&format!(r#"<form method="post" action="{MOVE_SEEN}">"#)),
+            "{body}"
+        );
+        assert_page_wording(&body);
+        assert_eq!(
+            f.store.raw_ui_setting_row(MOVE_KEY),
+            stored,
+            "a GET writes nothing"
+        );
+
+        let resp = f.post(MOVE_SEEN, "").await;
+        assert_eq!(location(&resp), "/ui/settings");
+        let (_, body) = f.get("/ui/settings").await;
+        assert!(!body.contains(r#"id="move""#), "{body}");
     }
 
     // ── the connections ──────────────────────────────────────────────────────

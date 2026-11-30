@@ -3464,7 +3464,6 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
-    /// Every user, ordered by id.
     /// Every user, as [`Store::all_users`] reads them, except that a transaction, table or row read
     /// that fails fails the call instead of reading as no users, so a check of every admin (the
     /// Settings page's rule 17) never takes an unread table for an empty one. A row that is read but
@@ -3482,6 +3481,7 @@ impl Store {
             .collect())
     }
 
+    /// Every user, ordered by id.
     pub async fn all_users(&self) -> Vec<UserRecord> {
         let db = self.db.clone();
         let r = tokio::task::spawn_blocking(move || {
@@ -4521,6 +4521,56 @@ impl Store {
         })
         .await;
         Self::join_or_default("all_staging_intents", r)
+    }
+
+    // ── a move to another debrid account ──────────────────────────────────────
+
+    /// Begin a move to another debrid account (rules 31 and 36 of the settings design), in ONE
+    /// write transaction: store `state` as the move's state (`account_move::MOVE_KEY`) and
+    /// `settings` as the settings record, each encoded as `set_ui_setting` encodes a value, and
+    /// forget what the store keeps for the old account alone. That is every owned record with its
+    /// authoritative identification and selection slots, the open staging intents (and this
+    /// process's notes of them, dropped once the transaction commits), the removal marks, the stored
+    /// identifications (`matches`, keyed by the old account's ids) and the searches that found
+    /// nothing. The users and their sessions, lists and watch state, the leaving times, the title
+    /// records, the blacklist and the upgrade cursor are kept. On `Err` nothing changed.
+    pub async fn begin_account_move(
+        &self,
+        state: crate::account_move::MoveState,
+        settings: &crate::settings::Settings,
+    ) -> Result<(), AppError> {
+        let encode = |text: Result<String, serde_json::Error>, what: &str| {
+            text.and_then(|text| serde_json::to_vec(&text))
+                .map_err(|_| AppError::Task(format!("the {what} does not encode")))
+        };
+        let state_row = encode(serde_json::to_string(&state), "state of the account move")?;
+        let settings_row = encode(serde_json::to_string(settings), "settings record")?;
+        let db = self.db.clone();
+        let local = self.local_staging.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db.begin_write()?;
+            {
+                let mut ui = txn.open_table(UI_SETTINGS_TABLE)?;
+                ui.insert(crate::account_move::MOVE_KEY, state_row.as_slice())?;
+                ui.insert(crate::settings::SETTINGS_KEY, settings_row.as_slice())?;
+            }
+            for table in [
+                OWNED_TABLE,
+                AUTH_TABLE,
+                SELECTION_TABLE,
+                STAGING_TABLE,
+                MATCHES_TABLE,
+                FETCH_MISSES_TABLE,
+            ] {
+                txn.open_table(table)?.retain(|_, _| false)?;
+            }
+            txn.open_table(REMOVED_HASHES_TABLE)?.retain(|_, _| false)?;
+            txn.commit()?;
+            Self::lock_local_staging(&local).clear();
+            Ok(())
+        })
+        .await;
+        Self::flatten_join(result)
     }
 }
 
@@ -9105,7 +9155,7 @@ mod setup_commit_tests {
     use crate::watch_state::ItemWatch;
     use crate::watchlist::{EntryOrigin, ListEntry};
 
-    fn commit(now: u64) -> SetupCommit {
+    pub(super) fn commit(now: u64) -> SetupCommit {
         SetupCommit {
             users: vec![UserRecord {
                 id: "a0a0a0a0a0a0a0a0".into(),
@@ -9318,5 +9368,253 @@ mod setup_commit_tests {
             !text.contains(&"s".repeat(64)) && !text.contains("argon2id"),
             "{text}"
         );
+    }
+}
+
+#[cfg(test)]
+mod account_move_tests {
+    use super::*;
+    use crate::account_move::{load_state, MoveItem, MoveState};
+    use crate::vfs::MediaType;
+
+    /// A `Verified` film copy of the movie `tmdb_id`.
+    fn film(tmdb_id: u64) -> OwnedRecord {
+        OwnedRecord {
+            request: AcquireRequest {
+                imdb_id: format!("tt{tmdb_id:07}"),
+                tmdb_id,
+                kind: crate::scraper::MediaKind::Movie,
+                season: None,
+                episode: None,
+                original_language: None,
+                spoken_languages: None,
+                metadata: MediaMetadata {
+                    title: format!("Film {tmdb_id}"),
+                    year: None,
+                    media_type: MediaType::Movie,
+                    external_id: Some(format!("tmdb:{tmdb_id}")),
+                },
+            },
+            provenance: Provenance::watchlist("a0a0a0a0a0a0a0a0"),
+            added_at: 1,
+            status: OwnedStatus::Verified,
+            provides: vec![],
+            quality: None,
+        }
+    }
+
+    /// The old account's records, and the users' own beside them: two copies with their
+    /// identifications and a slot, an open staging intent, a removal mark, a stored identification
+    /// of a listed torrent and a search that found nothing; and setup's users, list entry, watch
+    /// state and leaving time, a title record, a blacklist entry, an upgrade cursor, a session, a
+    /// setting of the UI and the settings record.
+    async fn library(store: &Store) {
+        let mut commit = super::setup_commit_tests::commit(1000);
+        commit.leaving = vec![(MediaType::Movie, 2)];
+        assert!(store.commit_setup(commit).await.unwrap());
+        for (hash, id) in [("aaaa", 1), ("bbbb", 2)] {
+            store.put_owned(hash.into(), film(id)).await.unwrap();
+            store
+                .put_authoritative(hash.into(), film(id).request.metadata)
+                .await
+                .unwrap();
+        }
+        store
+            .put_selection(
+                movie_slot(1),
+                SelectionEntry {
+                    hash: "aaaa".into(),
+                    file_path: "Film.mkv".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(store.claim_staging_intent("cccc".into(), 5).await.unwrap());
+        store
+            .mark_hashes_removed(vec!["dddd".into()], 6)
+            .await
+            .unwrap();
+        store
+            .put_matches(vec![(
+                "t1".into(),
+                TorrentInfo {
+                    hash: "aaaa".into(),
+                    ..Default::default()
+                },
+                film(1).request.metadata,
+            )])
+            .await
+            .unwrap();
+        store.record_fetch_miss(movie_slot(3), 7).await.unwrap();
+        store
+            .put_title(MediaType::Movie, 1, crate::titles::TitleRecord::default())
+            .await
+            .unwrap();
+        store
+            .blacklist_add(
+                crate::scraper::MediaKind::Movie,
+                4,
+                "eeee".into(),
+                "WrongTitle",
+                8,
+            )
+            .await
+            .unwrap();
+        store
+            .set_upgrade_checked(&MediaType::Movie, 1, 9)
+            .await
+            .unwrap();
+        store
+            .put_session(
+                "tok".into(),
+                SessionRecord {
+                    user_id: "a0a0a0a0a0a0a0a0".into(),
+                    expires_at: u64::MAX,
+                    credentials_version: 0,
+                },
+            )
+            .await
+            .unwrap();
+        crate::settings::save(store, &crate::settings::Settings::default())
+            .await
+            .unwrap();
+    }
+
+    /// What the move must keep (rule 35, and what is no account's alone), table by table.
+    async fn kept(store: &Store) -> Vec<String> {
+        let mut blacklist: Vec<String> = store.all_blacklisted_hashes().await.into_iter().collect();
+        blacklist.sort();
+        vec![
+            format!("users {:?}", store.all_users().await),
+            format!("session {:?}", store.get_session("tok".into()).await),
+            format!("entries {:?}", store.all_list_entries().await),
+            format!("left {:?}", store.all_left().await),
+            format!("leaving {:?}", store.all_leaving().await),
+            format!("watch {:?}", store.all_watch().await),
+            format!("titles {:?}", store.all_titles().await),
+            format!("blacklist {blacklist:?}"),
+            format!(
+                "cursor {:?}",
+                store.get_upgrade_checked(&MediaType::Movie, 1).await
+            ),
+            format!("setup {:?}", store.setup_finished_at().await),
+            format!(
+                "webhook {:?}",
+                store.ui_setting(crate::jellyfin_sync::WEBHOOK_SECRET).await
+            ),
+        ]
+    }
+
+    /// What the move forgets, table by table.
+    async fn forgotten(store: &Store) -> Vec<String> {
+        let mut removed: Vec<_> = store.removed_hashes().await.into_iter().collect();
+        removed.sort();
+        let mut matches: Vec<String> = store.load_all_matches().await.into_keys().collect();
+        matches.sort();
+        let mut misses: Vec<String> = store.all_fetch_misses().await.into_keys().collect();
+        misses.sort();
+        vec![
+            format!("owned {:?}", store.all_owned().await),
+            format!(
+                "authoritative {:?} {:?}",
+                store.authoritative_meta("aaaa".into()).await,
+                store.authoritative_meta("bbbb".into()).await
+            ),
+            format!("selection {:?}", store.all_selection().await),
+            format!("staging {:?}", store.all_staging_intents().await),
+            format!("removed {removed:?}"),
+            format!("matches {matches:?}"),
+            format!("misses {misses:?}"),
+        ]
+    }
+
+    /// The state of a move noting one release.
+    fn one_waiting() -> MoveState {
+        MoveState {
+            waiting: vec![MoveItem {
+                hash: "aaaa".into(),
+                ..MoveItem::default()
+            }],
+            brought_over: 0,
+            given_up: 0,
+        }
+    }
+
+    /// The settings record of the new account.
+    fn new_account() -> crate::settings::Settings {
+        let mut s = crate::settings::Settings::default();
+        s.debrid.provider = Some("torbox".into());
+        s.debrid.token = Some("tok-new".into());
+        s.identity.debrid_account = Some("acct-new".into());
+        s
+    }
+
+    /// Rule 31 and decision 4: in one step the store forgets every owned record with what hangs on
+    /// it (its identification and slots), the open staging intents with their notes in this
+    /// process, the removal marks, the stored identifications and the searches that found nothing,
+    /// and stores the move's state and the new settings. The users, their lists, sessions and watch
+    /// state, the leaving times, the titles, the blacklist and the upgrade cursor are untouched.
+    #[tokio::test]
+    async fn a_move_forgets_the_old_accounts_records_and_keeps_the_users() {
+        let store = Store::in_memory();
+        library(&store).await;
+        let before = kept(&store).await;
+        assert!(store.local_staging_age("cccc").is_some());
+
+        store
+            .begin_account_move(one_waiting(), &new_account())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            forgotten(&store).await,
+            [
+                "owned []",
+                "authoritative None None",
+                "selection []",
+                "staging []",
+                "removed []",
+                "matches []",
+                "misses []",
+            ]
+        );
+        assert!(store.local_staging_age("cccc").is_none());
+        assert!(!store.has_matches().await);
+        assert!(!store.has_owned().await.unwrap());
+        assert_eq!(kept(&store).await, before);
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert_eq!(state.waiting.len(), 1);
+        assert_eq!(state.waiting[0].hash, "aaaa");
+        assert_eq!(
+            crate::settings::load(&store).await.unwrap(),
+            Some(new_account())
+        );
+    }
+
+    /// A move whose transaction fails changes nothing: the old account's records, the users' and
+    /// the settings record are as they were, and no move is stored.
+    #[tokio::test]
+    async fn a_move_that_fails_to_commit_changes_nothing() {
+        let (store, switch) = fail_writes::fail_after_arm_store();
+        library(&store).await;
+        let per_commit = fail_writes::syncs_per_commit(&store, &switch).await;
+        let (kept_before, forgotten_before) = (kept(&store).await, forgotten(&store).await);
+        let settings_before = crate::settings::load(&store).await.unwrap();
+
+        switch.arm_after(0, per_commit);
+        assert!(store
+            .begin_account_move(one_waiting(), &new_account())
+            .await
+            .is_err());
+        switch.disarm();
+
+        let reopened = switch.reopen();
+        assert_eq!(kept(&reopened).await, kept_before);
+        assert_eq!(forgotten(&reopened).await, forgotten_before);
+        assert_eq!(
+            crate::settings::load(&reopened).await.unwrap(),
+            settings_before
+        );
+        assert!(load_state(&reopened).await.unwrap().is_none());
     }
 }

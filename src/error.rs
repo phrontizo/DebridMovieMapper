@@ -49,6 +49,11 @@ pub enum AppError {
     /// operator can do; it never holds the record's contents.
     #[error("{0}")]
     SettingsRecord(String),
+
+    /// A move to another debrid account found the library busy: the runs in flight did not end
+    /// within `account_move::SWITCH_BOUND`, so nothing was changed (`account_move::start`).
+    #[error("the library stayed busy, so the account was not changed")]
+    LibraryBusy,
 }
 
 /// Why a connection test failed (`Connections::test_debrid`, `Connections::test_tmdb`,

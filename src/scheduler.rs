@@ -27,6 +27,13 @@
 //!   when a change sets one, and waits for a change while it has none. Cadence:
 //!   `JELLYFIN_SYNC_INTERVAL_SECS`, the full read dropping to hourly while the Webhook plugin's
 //!   events arrive (`AppState::jellyfin_events`).
+//! - **Account move task** = `account_move::run_once`: asks the new account for the releases a move
+//!   to another debrid account noted. Cadence: `account_move::RUN_EVERY`, or at once on
+//!   `AppState::scan_nudge`, which a switch sends.
+//!
+//! The scan, reconcile, episode monitor, upgrade and account move runs each hold
+//! `AppState::run_gate` for reading from start to end, so no switch to another debrid account
+//! comes between a run's listing and what it writes or deletes (`account_move::RunGate`).
 //!
 //! Every task is always spawned: the upgrade task passes only while `UPGRADE_INTERVAL_SECS` is not
 //! 0, and the Jellyfin task runs only while a Jellyfin client is set. The scan, reconcile, episode
@@ -327,15 +334,17 @@ async fn wait_out(
 }
 
 /// Wait out `interval()` as [`periodic`] waits between runs ([`wait_out`]): a change on `changed`
-/// that makes the interval read differently waits the new one out from that moment. Returns `false`
-/// when shutdown fires (or its sender is dropped) first. The scan loop waits between ticks with it.
+/// that makes the interval read differently waits the new one out from that moment, and a change
+/// of `nudge` ends the wait at once. Returns `false` when shutdown fires (or its sender is dropped)
+/// first. The scan loop waits between ticks with it, nudged by `AppState::scan_nudge`.
 pub(crate) async fn wait_interval(
     interval: impl Fn() -> Duration,
     changed: &mut watch::Receiver<u64>,
+    nudge: &mut watch::Receiver<u64>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> bool {
     !matches!(
-        wait_out(&interval, &|| true, changed, None, shutdown, None).await,
+        wait_out(&interval, &|| true, changed, Some(nudge), shutdown, None).await,
         Waited::Shutdown
     )
 }
@@ -537,6 +546,9 @@ pub(crate) async fn reconcile_job(app: &AppState, namer: &TitleNamer, now: u64) 
     }
     // The run's configuration: a change made while it runs applies from the next run.
     let config = app.config.get();
+    // Held to the end of `reconcile_wanted`, so no switch to another account comes between its
+    // listing and its fetches and removals.
+    let run = app.run_gate.run().await;
     if let Err(e) = maintain_lists(&app.store, now).await {
         tracing::warn!("Watchlist maintenance failed ({e}); skipping this reconcile run");
         return;
@@ -551,9 +563,11 @@ pub(crate) async fn reconcile_job(app: &AppState, namer: &TitleNamer, now: u64) 
         ReconcileRun {
             now,
             config: &config,
+            gate: &app.run_gate,
         },
     )
     .await;
+    drop(run);
     namer.start(app, now);
 }
 
@@ -748,14 +762,18 @@ async fn episode_job(app: &AppState, assumed: &crate::tasks::AssumedCoverage) {
         return;
     }
     let config = app.config.get();
+    let _run = app.run_gate.run().await;
     monitor_episodes(
         app.engine.as_ref(),
         &app.provider,
         &app.tmdb_client,
         &app.store,
         assumed,
-        crate::now_unix_secs(),
-        &config,
+        ReconcileRun {
+            now: crate::now_unix_secs(),
+            config: &config,
+            gate: &app.run_gate,
+        },
     )
     .await;
 }
@@ -916,6 +934,23 @@ pub async fn run(app: AppState, shutdown: watch::Receiver<bool>) {
     // The Jellyfin job runs whether Jellyfin is set or not, and reads only while it is.
     handles.push(tokio::spawn(jellyfin_task(app.clone(), shutdown.clone())));
 
+    // The account move: asks the new account for the releases a move noted, a few each run, every
+    // `RUN_EVERY` and at once after a switch, which nudges the scan. A run with nothing waiting
+    // reads the store once and ends.
+    let move_app = app.clone();
+    handles.push(tokio::spawn(periodic_or_nudged(
+        || crate::account_move::RUN_EVERY,
+        app.config.changed(),
+        app.scan_nudge.subscribe(),
+        shutdown.clone(),
+        move || {
+            let app = move_app.clone();
+            async move {
+                crate::account_move::run_once(&app).await;
+            }
+        },
+    )));
+
     // The upgrade job runs whether the engine is on or not, and passes only while it is on.
     let delay_app = app.clone();
     let announce_app = app.clone();
@@ -1022,6 +1057,8 @@ fn make_test_app() -> crate::app_state::AppState {
         engine,
         read_activity: Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
         reconcile_nudge: tokio::sync::watch::channel(0).0,
+        scan_nudge: tokio::sync::watch::channel(0).0,
+        run_gate: Arc::new(crate::account_move::RunGate::default()),
         jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     }
 }

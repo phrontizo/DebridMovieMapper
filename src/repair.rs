@@ -298,6 +298,16 @@ impl RepairManager {
         std::mem::take(&mut *map)
     }
 
+    /// Forget everything kept by the ids of the account the service has read, at a switch to
+    /// another account (`AppState::account_changed`): each torrent's repair state (the hidden ids
+    /// and the attempt counts), the replacements waiting for the scan loop, and the redirects of
+    /// repaired files.
+    pub async fn forget_account(&self) {
+        self.health_status.write().await.clear();
+        self.repair_replacements.write().await.clear();
+        self.repaired_locators.write().await.clear();
+    }
+
     /// Put back replacements [`Self::take_repair_replacements`] returned to a scan tick that then
     /// used none of them (its listing failed, or was a suspect empty one), so the next tick still
     /// reuses each old identification. An entry recorded for the same new id since the take wins.
@@ -2372,6 +2382,33 @@ mod tests {
             hidden.contains("failed1"),
             "Failed torrent should be hidden"
         );
+    }
+
+    /// Decision 5 of the account move: at a switch to another account the manager forgets its
+    /// hidden ids and attempt counts, the replacements waiting for the scan loop and the redirects,
+    /// all of them the old account's torrent ids, so a torrent of the new account with the same id
+    /// is neither hidden nor redirected.
+    #[tokio::test]
+    async fn forgetting_the_account_drops_every_repair_state() {
+        let manager = make_test_manager();
+        manager.set_state_for_test("t1", RepairState::Failed).await;
+        manager
+            .repair_replacements
+            .write()
+            .await
+            .insert("t2".into(), "t1".into());
+        manager
+            .record_redirect("t1", &TorrentInfo::default(), "h")
+            .await;
+        assert!(manager.should_hide_torrent("t1").await);
+
+        manager.forget_account().await;
+
+        assert!(!manager.should_hide_torrent("t1").await);
+        assert!(manager.hidden_torrent_ids().await.is_empty());
+        assert!(manager.health_status.read().await.is_empty());
+        assert!(manager.take_repair_replacements().await.is_empty());
+        assert!(manager.repaired_locators.read().await.is_empty());
     }
 
     #[tokio::test]

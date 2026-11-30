@@ -289,7 +289,8 @@ Every route answers 403 ("Admins only") to a signed-in user who is not an admin,
 | `POST /ui/settings/library` | Saves the removal delay, the searches per run and the episode file names. |
 | `POST /ui/settings/upgrades` | Saves the upgrade interval, the titles per pass, the idle time and the two removal switches. |
 | `POST /ui/settings/advanced` | Saves the four intervals, the two fetch timeouts, the releases tried per fetch and the size of the first read. |
-| `POST /ui/settings/confirm` | Confirms a move to another account or server that a connection's save asked about. |
+| `POST /ui/settings/confirm` | Confirms a move to another account or server that a connection's save asked about; a move to another account then starts. |
+| `POST /ui/settings/move-seen` | Dismisses the line of a finished move to another account. |
 
 Any other path under `/ui/settings` answers 404.
 The page shows the stored record, read once per request (`settings::load`), since the record holds each value as it was typed.
@@ -368,7 +369,7 @@ The release search address, its proxy and the Jellyfin connection as a whole eac
 Jellyfin's address and library folder are shown, since rule 8 does not list them.
 Two refusals keep a stored secret from going where the admin did not send it, both before any request.
 A Jellyfin address that changes with the key left blank is refused beside the key (rule 16), and a new proxy, while the stored release search address is not an https one and the save keeps it, is refused beside the address (rule 15), since the new proxy would see that address in full (`a_new_jellyfin_address_with_the_key_left_blank_sends_the_key_nowhere`, `a_new_proxy_with_a_plain_http_release_search_address_kept_is_refused`).
-The key's and the proxy's sentences say so: "Leave it empty to keep the key that is set, unless the address changes: a new address needs the key typed again." and "A new proxy needs a release search address that is not https typed again, since the proxy would see it in full."
+The key's and the proxy's sentences say so: "Leave it empty to keep the key that is set, unless the address changes: a new address needs the key typed again." and "When the release search address set is not an https address, a new proxy needs that address typed again, since the proxy would see it in full."
 While the record holds a token, a release search or a Jellyfin connection and its holder holds no client, which is what a start leaves when a stored value builds none (`connections.md`), a sentence above the group says so: "The token that is set cannot be used, so nothing in the library can be read or fetched until one that works is saved.", "The release search that is set cannot be used, so no release can be found until its address or proxy is changed." or "The Jellyfin connection that is set cannot be used. Type its address and key again, or clear it." (`a_stored_connection_that_cannot_be_used_says_so`).
 `no_response_or_log_line_holds_a_stored_or_a_typed_secret` looks for every stored and typed secret, and every account and server id, in the plain page, in the pages after a valid save, a refused one and a move to confirm, and in what was logged at any level meanwhile.
 
@@ -378,11 +379,16 @@ A connection's save (`save_connection`) takes these steps in order, and only the
    A form that changes nothing ends here, saying so.
 2. It tests the connection, with no lock held (rule 12), so the lock is never held across a test of 15 seconds or a listing of 60, and other saves and a scan tick's identity write go on meanwhile.
 3. Through `AppState::change_settings`, it applies the form again to the record as it is stored then, decides whether the new values are the account or the server the record holds or a move, and saves, recording the account's or the server's id in the same save.
-   Under the lock, values other than the record's must be the ones the test tested, or another save changed the record meanwhile, and nothing is saved; so must a record that the listing now decides for where the test did not list the account.
+   Under the lock, values other than the record's must be the ones the test tested, or another save changed the record meanwhile, and nothing is saved.
+   A record that the listing now decides for, where the test did not list the account, saves nothing either.
 
 The provider's form tests the token only when the provider or the token changes, so that a provider that is down does not stop an admin from correcting the release search (`a_blank_secret_keeps_the_stored_one_and_a_clear_removes_an_optional_one`).
 Its test first finds what the library holds against the new account: the account's listing where `settings::listing_decides` says it decides, and `Store::has_owned` otherwise (`connections.md`); it then reads the account the token belongs to.
-When the library held no copy, `has_owned` is asked again just before the save, and a copy that arrived meanwhile answers 409, since the save could otherwise move the library with no confirmation (`a_change_made_while_a_connection_was_tested_saves_nothing`).
+A token for another account, or for the other provider, is saved with no confirmation only while the library holds no copy, and that save changes the account, so it is guarded as a move is (`account_move::save_over_empty_library`, `account_move.md`).
+It takes the run gate first, waiting at most a minute for the runs in flight, then asks `has_owned` again under it, and only then saves under the saves lock.
+A copy that arrived while the token was tested makes the change a move, and the page asks the admin to confirm it; where the record names no account, so that only the listing could tell the accounts apart and none was read, the save answers 409 instead and the admin saves again (`a_change_made_while_a_connection_was_tested_saves_nothing`).
+A save that goes through switches to the new account as a move does, with nothing to bring over but what a move still running waits for, and the account counts as changed (`a_token_for_another_account_asks_to_confirm_a_move_while_the_library_holds_a_copy`).
+A token for the account the record names, or for the account the listing found the library in, needs none of this.
 Under the lock `settings::debrid_change` decides: a token for the same account is saved as any other value, with the account's id recorded (`a_token_for_the_same_account_is_saved_as_any_other_value`), and a token for another account, or for the other provider, while the library holds a copy is a move (`a_token_for_another_account_asks_to_confirm_a_move_while_the_library_holds_a_copy`, `the_provider_can_be_chosen_at_any_time_and_the_other_one_is_a_move`).
 The TMDB form tests a key when one is typed that is not the stored key.
 The Jellyfin form tests the connection when any of its three values changes.
@@ -404,6 +410,7 @@ A failed test, a rule and a record changed meanwhile each answer with one senten
 | Jellyfin could not be reached | 503 | above the form | "Jellyfin could not be reached at that address, so the connection could not be tested and nothing was saved. Check the address, or try again later." |
 | Rule 17 | 400 | above the form | `settings::JELLYFIN_CHANGE_REFUSED` |
 | The record or the library changed while the test ran | 409 | above the form | "These settings, or the library, changed while the new values were being tested, so nothing was saved. Look at them again and save once more." |
+| Another account's token over an empty library found the library busy for a minute | 503 | above the form | "The library was busy for a minute, so nothing was saved. Save once more." |
 
 The provider's sentences name Real-Debrid or TorBox, whichever the form chose.
 A saved connection is in use at once: the next call through `AppState::provider` goes to the new client, the Jellyfin holder holds the new server's client, and TMDB has the new key (rule 20, `a_saved_connection_is_in_use_at_once`).
@@ -418,8 +425,15 @@ Its form sends only an id, `move`, and the page holds neither the token nor the 
 An admin holds one at a time: a new move replaces the one they held.
 Each new move held, and each confirmation sent with an id, first drops every change older than ten minutes, so a typed token or key outlives its ten minutes only until some admin next asks for or confirms a move (`an_expired_move_is_dropped_when_any_confirmation_is_taken`).
 `POST /ui/settings/confirm` takes the change the id names; one that is unknown, used, expired or another admin's redirects to `/ui/settings?confirmation=gone`, which says "That confirmation can no longer be used: it was used already, it is more than ten minutes old, it is another admin's, or the service does not know it, as after a restart. Nothing was changed.", and another admin's stays held for its own.
-Neither move is built yet: `start_account_move` and `start_server_move` answer 501, "Moving the library to another account is not available yet, so nothing was saved: the library stays in the account it is in, with the token that is set." or "Moving to another Jellyfin server is not available yet, so nothing was saved: the service keeps the Jellyfin connection that is set.", and save nothing (`confirming_a_move_answers_that_it_is_not_available_and_saves_nothing`).
-Those two functions are where the moves will start.
+Confirming a move to another account starts it: `start_account_move` calls `account_move::start` with the provider group's values and the account's id the change holds, and once the switch is made redirects to `/ui/settings?saved=debrid` (`confirming_a_move_to_another_account_starts_it_and_a_confirmation_is_used_once`).
+A library that stays busy for a minute answers 503 with "The library was busy for a minute, so it was not moved and nothing was saved. Save the provider form again to be asked once more.", since the confirmation is used up (`a_confirmed_move_that_finds_the_library_busy_saves_nothing`); any other failure answers 500 as a save that failed does.
+A move to another Jellyfin server is not built yet: `start_server_move` answers 501 with "Moving to another Jellyfin server is not available yet, so nothing was saved: the service keeps the Jellyfin connection that is set." and saves nothing (`another_jellyfin_server_asks_to_confirm_a_move_that_is_not_available_yet`).
+That function is where the move will start.
+
+While a move to another account runs, the page says how far it has got above the groups (rule 36): "The library is moving to the new account: 3 brought over, 1 given up and 1 still waiting." (`account_move::load_state`).
+Once nothing waits it says "The library has moved to the new account: 4 brought over and 1 given up. A listed title whose release was given up is searched for as any title the library lacks.", with a "Dismiss" button that posts to `/ui/settings/move-seen`.
+The line stays until an admin dismisses it (`account_move::dismiss_finished`), and a move still running is not dismissed; drawing the page writes nothing (`the_page_says_how_far_a_move_has_got_until_a_finished_one_is_dismissed`).
+A move state that cannot be read draws no line and is logged at warn.
 
 The page's tests reach no real host: they send the provider's and TMDB's requests to loopback servers through `Connections::send_to` (`connections.md`), and type the addresses of fake Jellyfin servers.
 

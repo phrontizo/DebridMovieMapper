@@ -365,6 +365,10 @@ The navigation has Library, My watchlist, Search and, for an admin, Users, Finis
   Every list entry of such a title was made at setup, and an entry made at setup counts only plays made after setup, so the title would otherwise stay.
   A title someone keeps forever, or a show that is still running, is never listed.
   "Take these off the lists" takes the ticked ones off, and those the library holds leave it after the removal delay unless someone puts one back from its page.
+- Settings, for an admin, edits the settings the service keeps in its database, each group with its own Save.
+  A token for another debrid account, or for the other provider, moves the library there once you confirm it.
+  The service then forgets the copies in the present account and deletes nothing there, and asks the new account for the same releases, about 40 an hour.
+  A release the new account cannot supply is given up, and a title still on a list is searched for again; the page says how many were brought over, how many given up and how many still wait.
 - About, linked from the foot of every page, gives the version and the credits: TMDB's logo and notice, the other services the UI relies on, and where the licences of the built-in libraries are.
 
 A title shows one status: on a list, kept forever, leaving on a date, fetching, not found yet, collection or unmatched.
