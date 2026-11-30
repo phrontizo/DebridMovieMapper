@@ -78,7 +78,7 @@ A test still running then fails as unreachable.
 - `Connections::test_debrid(kind, token)` reads the account the token belongs to (`DebridProvider::account_id`) and returns its id.
 - `Connections::test_tmdb(key)` sends a request that needs a valid key and changes nothing (`TmdbClient::check_key`, TMDB's `GET /authentication`).
   The TMDB client's retry loop can send it again after a 429 or a 5xx, up to ten times, inside the bound.
-- `test_jellyfin(url, key, mount)` reads the users (`GET /Users`), then the server's id (`JellyfinClient::server_id`, `GET /System/Info`), and returns the id.
+- `test_jellyfin(url, key, mount)` reads the users (`GET /Users`), then the server's id and version (`JellyfinClient::server_info`, `GET /System/Info`), and returns both; the Settings page refuses a move to a server older than 10.9 with them (`ui.md`).
   It sends GET requests only and never signs in.
 
 Each test trims the token, key, address and folder it is given and tests what is left, which is the value a save stores, so a token pasted with a line break after it passes its test (`a_value_is_tested_trimmed_as_a_save_stores_it`).

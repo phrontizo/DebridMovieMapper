@@ -9,6 +9,7 @@
 `run_gate` is the `account_move::RunGate` every run that reads the debrid account and then writes records or deletes holds for reading, and a switch to another account takes for writing.
 `jellyfin_gate` is a second `RunGate`, for the Jellyfin server: every run that reads the server and then writes the store, or reads the store and then writes the server, holds it for reading, and a move to another server takes it for writing (`jellyfin_sync.md`).
 `jellyfin_events` is an `Arc<AtomicU64>` holding the unix time of the last event from Jellyfin's Webhook plugin that `jellyfin_sync::apply_event` applied, or 0 for none.
+A move to another Jellyfin server sets it back to 0, since those events were the old server's.
 The webhook route sets it, and the Jellyfin job reads it to back its full read off to hourly (`scheduler.md`).
 It is kept in memory, so a restart starts with none.
 

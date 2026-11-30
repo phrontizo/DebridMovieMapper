@@ -370,9 +370,10 @@ The navigation has Library, My watchlist, Search and, for an admin, Users, Finis
   The service then forgets the copies in the present account and deletes nothing there, and asks the new account for the same releases, about 40 an hour.
   A release the new account cannot supply (it refuses the add, fails it three times, or the copy fails its check) is given up, and a title still on a list is searched for again; the page says how many were brought over, how many given up and how many still wait.
   When the library stays busy for 45 seconds, nothing is moved or saved and the page asks you to save again.
-  A Jellyfin address and key that lead to another Jellyfin server move the service to it once you confirm, which you cannot do while an admin has no password of their own.
+  A Jellyfin address and key that lead to another Jellyfin server move the service to it once you confirm, which you cannot do while an admin has no password of their own, nor to a server older than Jellyfin 10.9.
   Each user is linked again to the new server's account of the same Jellyfin user name, and the page lists who was linked and who was not; link the others on the users page.
-  The service then writes what each linked user has watched to the new server, a played mark with its date and a resume position, up to 100 items at each sync.
+  The service then writes what each linked user has watched to the new server, a played mark with its date and a resume position with its date, up to 100 items at each sync, which needs Jellyfin 10.9 or later.
+  When the server refuses three writes in a row, the service stops writing until the next sync and logs a warning that says so.
   An item the new server does not hold yet is written once it appears there, and until an item is written, the new server reporting it unplayed does not clear what the service holds.
   A played mark is never undone on either server, and of two resume positions the later one wins.
 - About, linked from the foot of every page, gives the version and the credits: TMDB's logo and notice, the other services the UI relies on, and where the licences of the built-in libraries are.

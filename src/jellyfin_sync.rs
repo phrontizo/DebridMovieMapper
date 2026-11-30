@@ -379,18 +379,30 @@ pub fn full_read_due(last_full_read: Option<u64>, last_event: Option<u64>, now: 
     !events_arriving || now.saturating_sub(last_full_read) >= EVENT_BACKOFF_SECS
 }
 
-/// How many linked users a pass synced, how many it could not read, and how many it did not come
-/// to because a switch to another server waited.
+/// How many linked users a pass synced, how many it could not read, how many it did not come to
+/// because a switch to another server waited, and how many items it wrote to the server.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SyncOutcome {
     pub synced: usize,
     pub failed: usize,
     pub skipped: usize,
+    pub written: usize,
 }
 
-/// Sync every user linked to a Jellyfin user. A user whose read fails counts as failed and keeps
-/// their stored state. While a switch to another server waits for `gate` (decision 9), it stops at
-/// its next user, and the users it did not come to count as skipped.
+/// How many writes in a row, with none accepted between them, a run takes the server to refuse
+/// before it ends: a refusal of one item is about that item, but a server older than 10.9 has no
+/// route for the writes and refuses them all.
+pub const REFUSALS_THAT_END_A_RUN: usize = 3;
+
+/// Sync every user linked to a Jellyfin user: read their items, store the reading, then write to
+/// the server what is still to be written from that same reading ([`write_outstanding`], rules 39
+/// to 43), so the writing sends no read of its own. A user whose read fails counts as failed,
+/// keeps their stored state and gets no writing. While a switch to another server waits for `gate`
+/// (decision 9), it stops at its next user, and the users it did not come to count as skipped.
+///
+/// The writes go to the server the settings record names, read once at the start; the caller
+/// holds `gate` for reading throughout, so that server and `jellyfin`'s are one until the run ends.
+/// A record that cannot be read, or one that names no server, writes nothing.
 pub async fn sync_all(
     store: &Store,
     jellyfin: &JellyfinClient,
@@ -398,6 +410,13 @@ pub async fn sync_all(
     now: u64,
 ) -> SyncOutcome {
     let mut outcome = SyncOutcome::default();
+    let server = record_server(store).await.unwrap_or_else(|e| {
+        warn!("No stored watch state is written to Jellyfin in this run: the settings could not be read ({e})");
+        None
+    });
+    let mut run = server
+        .as_deref()
+        .map(|server| WriteRun::new(store, jellyfin, gate, server, now));
     for user in store
         .all_users()
         .await
@@ -408,19 +427,45 @@ pub async fn sync_all(
             outcome.skipped += 1;
             continue;
         }
-        match sync_user(store, jellyfin, &user, now).await {
-            Ok(n) => {
+        let Some(account) = user.jellyfin_user_id.as_deref() else {
+            continue;
+        };
+        let read = async {
+            let items = jellyfin.user_items(account).await?;
+            let stored =
+                store_reading(store, jellyfin.mount_path(), &user.id, account, &items, now).await?;
+            Ok::<_, AppError>((items, stored))
+        };
+        match read.await {
+            Ok((items, stored)) => {
                 debug!(
-                    "Jellyfin watch state synced for user {}: {n} items",
-                    user.id
+                    "Jellyfin watch state synced for user {}: {} items",
+                    user.id,
+                    stored.unwrap_or(0)
                 );
                 outcome.synced += 1;
+                // A reading discarded for a link moved meanwhile gets no writing.
+                if let (Some(run), Some(_)) = (run.as_mut(), stored) {
+                    if let Err(e) = write_outstanding(run, &user, account, &items).await {
+                        warn!(
+                            "The stored watch state of user {} was not written to Jellyfin: {e}",
+                            user.id
+                        );
+                    }
+                }
             }
             Err(e) => {
                 warn!("Jellyfin watch state not synced for user {}: {e}", user.id);
                 outcome.failed += 1;
             }
         }
+    }
+    outcome.written = run.map_or(0, |run| run.written);
+    if outcome.written > 0 {
+        info!(
+            "Wrote {} item(s) of stored watch state to Jellyfin",
+            outcome.written
+        );
     }
     outcome
 }
@@ -445,10 +490,10 @@ pub async fn sync_and_maintain_lists(
 
 // ── writing the stored watch state to a new server ───────────────────────────
 
-/// How many items [`write_outstanding`] writes at most in one run, of all users together
-/// (decision 4): an item costs one or two requests, so a run sends at most twice as many. The
-/// rest wait for the next run. An item the server needs nothing written for is settled with no
-/// request and does not count.
+/// How many items [`write_outstanding`] writes at most in one run of the sync, of all users
+/// together (decision 4). An item costs one or two requests for each server item that stands for
+/// it, so a film the server holds twice costs up to four. The rest wait for the next run. An item
+/// the server needs nothing written for is settled with no request and does not count.
 pub const WRITES_PER_RUN: usize = 100;
 
 /// One request an item needs, to the item's id on the server.
@@ -456,8 +501,8 @@ pub const WRITES_PER_RUN: usize = 100;
 enum Write {
     /// A played mark, with its time or none.
     Played(Option<u64>),
-    /// The resume position, in seconds (0 for none).
-    Resume(u64),
+    /// The resume position, in seconds (0 for none), with the time it was reached or none.
+    Resume(u64, Option<u64>),
 }
 
 /// The writes that bring `on_server`, the server's state of an item, to `merged`: a played mark
@@ -469,7 +514,7 @@ fn writes_for(merged: &ItemWatch, on_server: &JellyfinItem) -> Vec<Write> {
         writes.push(Write::Played(merged.last_played_at));
     }
     if merged.position_secs != on_server.position_secs {
-        writes.push(Write::Resume(merged.position_secs));
+        writes.push(Write::Resume(merged.position_secs, merged.last_played_at));
     }
     writes
 }
@@ -485,115 +530,214 @@ struct Planned {
     writes: Vec<(String, Write)>,
 }
 
-/// What [`write_user`] did: how many items it wrote, and whether a write failed in a way that
-/// stops the run (anything but a 404 for one item).
-struct UserWritten {
-    written: usize,
-    stopped: bool,
-}
-
-/// Rules 39 to 43: write each linked user's stored watch state that is still unwritten to the
-/// Jellyfin server the settings record names, and return how many items it wrote. The Jellyfin
-/// job runs it after each full read.
-///
-/// For each linked user who has an item unwritten for that server (`Store::unwritten_items`), and
-/// only then, it reads the user's items from the server (`JellyfinClient::user_items`, a GET),
-/// holding no lock, so a user with nothing unwritten costs no request. For each unwritten item the
-/// server holds, the stored state and the server's come to their merge (rule 42, as
-/// `updates_for` folds and times the server's reports for a sync), and the requests that take the
-/// server there are sent (`JellyfinClient::mark_played`, `JellyfinClient::set_resume`). An item
-/// whose requests all succeed, or which needs none, is settled under the user-changes lock while
-/// the user is still linked to the account read (`Store::settle_written`): it takes the merge and is
-/// no longer unwritten. An item the server does not hold has nothing sent and stays unwritten until
-/// a run finds it there (rule 40). A write that fails leaves its item unwritten and its stored
-/// state as it was, for the next run (rule 43); a 404 skips that item alone, and any other failure
-/// ends the run. At most [`WRITES_PER_RUN`] items are written in a run.
-///
-/// It holds `AppState::jellyfin_gate` for reading from start to end, and stops at its next user
-/// while a move to another server waits (decision 9). It sends nothing with no client, with no
-/// server named in the record, and before any user has something unwritten. A log line names a
-/// user by their id in the service and gives counts and the request's error, which holds neither
-/// the key nor the address; never the server's id.
-pub async fn write_outstanding(app: &AppState, now: u64) -> usize {
-    let _run = app.jellyfin_gate.run().await;
-    let Some(jellyfin) = app.jellyfin_client.get() else {
-        return 0;
-    };
-    let store = &app.store;
-    let server = match record_server(store).await {
-        Ok(Some(server)) => server,
-        Ok(None) => return 0,
-        Err(e) => {
-            warn!("No stored watch state was written to Jellyfin: the settings could not be read ({e})");
-            return 0;
-        }
-    };
-    let users = match store.try_all_users().await {
-        Ok(users) => users,
-        Err(e) => {
-            warn!(
-                "No stored watch state was written to Jellyfin: the users could not be read ({e})"
-            );
-            return 0;
-        }
-    };
-    let mut budget = WRITES_PER_RUN;
-    let mut written = 0;
-    for user in users.iter().filter(|u| u.jellyfin_user_id.is_some()) {
-        if budget == 0 || app.jellyfin_gate.switch_waiting() {
-            break;
-        }
-        match write_user(store, &jellyfin, user, &server, &mut budget, now).await {
-            Ok(done) => {
-                written += done.written;
-                if done.stopped {
-                    break;
-                }
-            }
-            Err(e) => warn!(
-                "The stored watch state of user {} was not written to Jellyfin: {e}",
-                user.id
-            ),
-        }
-    }
-    if written > 0 {
-        info!("Wrote {written} item(s) of stored watch state to Jellyfin");
-    }
-    written
-}
-
-/// [`write_outstanding`] for one user, drawing on `budget`.
-async fn write_user(
-    store: &Store,
-    jellyfin: &JellyfinClient,
-    user: &UserRecord,
-    server: &str,
-    budget: &mut usize,
+/// The writing of one run of the sync, across its users: what it writes with (the store, the
+/// client the run took, the gate the run holds, the server the record names and the run's time),
+/// and what it has done so far: the items it may still write ([`WRITES_PER_RUN`]), how many writes
+/// in a row the server refused for their item, whether the writing has ended for the run, and how
+/// many items it wrote.
+struct WriteRun<'a> {
+    store: &'a Store,
+    jellyfin: &'a JellyfinClient,
+    gate: &'a crate::account_move::RunGate,
+    server: &'a str,
     now: u64,
-) -> Result<UserWritten, AppError> {
-    let mut done = UserWritten {
-        written: 0,
-        stopped: false,
-    };
-    let Some(account) = user.jellyfin_user_id.as_deref() else {
-        return Ok(done);
-    };
+    budget: usize,
+    refused_in_a_row: usize,
+    ended: bool,
+    written: usize,
+}
+
+impl<'a> WriteRun<'a> {
+    fn new(
+        store: &'a Store,
+        jellyfin: &'a JellyfinClient,
+        gate: &'a crate::account_move::RunGate,
+        server: &'a str,
+        now: u64,
+    ) -> Self {
+        Self {
+            store,
+            jellyfin,
+            gate,
+            server,
+            now,
+            budget: WRITES_PER_RUN,
+            refused_in_a_row: 0,
+            ended: false,
+            written: 0,
+        }
+    }
+}
+
+/// Whether `e`, a write's failure, is the server refusing that item: a 4xx other than 401 and 403
+/// (the key), 408 (a timeout) and 429 (too many requests). A 404 for an item the server deleted
+/// after the reading is the ordinary case; a server older than 10.9 answers 404 to every write.
+fn refused_for_its_item(e: &AppError) -> bool {
+    use reqwest::StatusCode;
+    matches!(e, AppError::UpstreamStatus { status, .. }
+        if status.is_client_error()
+            && ![
+                StatusCode::UNAUTHORIZED,
+                StatusCode::FORBIDDEN,
+                StatusCode::REQUEST_TIMEOUT,
+                StatusCode::TOO_MANY_REQUESTS,
+            ]
+            .contains(status))
+}
+
+/// Whether the user `user_id` is still linked to the Jellyfin account `account`.
+async fn still_linked(store: &Store, user_id: &str, account: &str) -> bool {
+    store
+        .get_user(user_id.to_string())
+        .await
+        .is_some_and(|u| u.jellyfin_user_id.as_deref() == Some(account))
+}
+
+/// Rules 39 to 43 for one user: write to the run's server the user's stored watch state that is
+/// still unwritten for it, from `items`, the reading of the account `account` that [`sync_all`]
+/// has just stored. It sends no read of its own, and nothing when the user has nothing unwritten
+/// for that server (`Store::unwritten_items`).
+///
+/// For each unwritten item the reading holds, the stored state and the server's come to their
+/// merge (rule 42, the server's reports folded and timed as the sync folds and times them, with
+/// `updates_for`), and the requests that take the server there are sent
+/// (`JellyfinClient::mark_played`, `JellyfinClient::set_resume`), each to every server item that
+/// stands for it. An item whose requests all succeed, or which needs none, is settled under the
+/// user-changes lock while the user is still linked to `account` (`Store::settle_written`): it
+/// takes the merge and is no longer unwritten. An item the reading does not hold has nothing sent
+/// and stays unwritten until a reading holds it (rule 40).
+///
+/// Before each item's writes it stops for the run while a move to another server waits for the
+/// run's gate (decision 9), and stops for this user once the user's record no longer links to
+/// `account`. A write the server refuses for its item (`refused_for_its_item`) leaves that item
+/// unwritten and goes on with the next; [`REFUSALS_THAT_END_A_RUN`] such refusals in a row, across
+/// the run's users with no write accepted between them, end the writing for the run with one
+/// warning. Any other failure ends it at once. Nothing is settled or cleared for an item whose
+/// write failed (rule 43). At most [`WRITES_PER_RUN`] items are written in a run. A log line names a
+/// user by their id in the service and gives the request's error, which holds neither the key nor
+/// the address; never the server's id. A store read that fails is the error.
+async fn write_outstanding(
+    run: &mut WriteRun<'_>,
+    user: &UserRecord,
+    account: &str,
+    items: &[JellyfinItem],
+) -> Result<(), AppError> {
+    if run.ended {
+        return Ok(());
+    }
+    let (store, jellyfin) = (run.store, run.jellyfin);
     let unwritten = store
-        .unwritten_items(user.id.clone(), server.to_string())
+        .unwritten_items(user.id.clone(), run.server.to_string())
         .await?;
     if unwritten.is_empty() {
-        return Ok(done);
+        return Ok(());
     }
-    let items = jellyfin.user_items(account).await?;
-    let mount = jellyfin.mount_path();
+    let planned = plan(
+        store,
+        jellyfin.mount_path(),
+        user,
+        items,
+        unwritten,
+        run.now,
+    )
+    .await;
+    let mut settled = Vec::new();
+    'items: for item in planned {
+        if !item.writes.is_empty() {
+            if run.budget == 0 {
+                continue;
+            }
+            if run.gate.switch_waiting() {
+                run.ended = true;
+                break;
+            }
+            if !still_linked(store, &user.id, account).await {
+                break;
+            }
+            run.budget -= 1;
+        }
+        for (item_id, write) in &item.writes {
+            let sent = match *write {
+                Write::Played(at) => jellyfin.mark_played(account, item_id, at).await,
+                Write::Resume(position, at) => {
+                    jellyfin.set_resume(account, item_id, position, at).await
+                }
+            };
+            let Err(e) = sent else {
+                run.refused_in_a_row = 0;
+                continue;
+            };
+            if !refused_for_its_item(&e) {
+                warn!(
+                    "A write of user {}'s stored watch state to Jellyfin failed ({e}); no more \
+                     are sent in this run, and it is tried again at the next sync",
+                    user.id
+                );
+                run.ended = true;
+                break 'items;
+            }
+            debug!(
+                "Jellyfin refused a write of user {}'s stored watch state ({e}); the item is tried \
+                 again at the next sync",
+                user.id
+            );
+            run.refused_in_a_row += 1;
+            if run.refused_in_a_row >= REFUSALS_THAT_END_A_RUN {
+                warn!(
+                    "Jellyfin refused {REFUSALS_THAT_END_A_RUN} writes in a row, so no more are \
+                     sent in this run. Writing what users have watched needs Jellyfin {}.{} or \
+                     later.",
+                    crate::jellyfin_client::WRITES_FROM.0,
+                    crate::jellyfin_client::WRITES_FROM.1
+                );
+                run.ended = true;
+                break 'items;
+            }
+            continue 'items;
+        }
+        if !item.writes.is_empty() {
+            run.written += 1;
+        }
+        settled.push((item.media_type, item.tmdb_id, item.stored, item.merged));
+    }
+    if settled.is_empty() {
+        return Ok(());
+    }
+    let _guard = crate::users::user_changes_guard().await;
+    if still_linked(store, &user.id, account).await {
+        if let Err(e) = store
+            .settle_written(user.id.clone(), run.server.to_string(), settled)
+            .await
+        {
+            warn!(
+                "The writes of user {}'s stored watch state were sent to Jellyfin, but the \
+                 service could not record them ({e}); the next run settles them",
+                user.id
+            );
+        }
+    }
+    Ok(())
+}
+
+/// What [`write_outstanding`] works out for each of `user`'s `unwritten` items that `items`, the
+/// reading, holds: the merge of the stored state and the server's, and the requests that take each
+/// server item standing for it there.
+async fn plan(
+    store: &Store,
+    mount: &str,
+    user: &UserRecord,
+    items: &[JellyfinItem],
+    unwritten: Vec<(MediaType, u64, ItemWatch)>,
+    now: u64,
+) -> Vec<Planned> {
     let mut holding: HashMap<MappedItem, Vec<&JellyfinItem>> = HashMap::new();
-    for item in &items {
+    for item in items {
         for mapped in titles_of_item(item, mount) {
             holding.entry(mapped).or_default().push(item);
         }
     }
-    let previous = stored_state_of(store, &user.id, &items, mount).await;
-    let reports: HashMap<MappedItem, ItemWatch> = updates_for(&items, mount, &previous, Some(now))
+    let previous = stored_state_of(store, &user.id, items, mount).await;
+    let reports: HashMap<MappedItem, ItemWatch> = updates_for(items, mount, &previous, Some(now))
         .into_iter()
         .map(|u| {
             (
@@ -620,12 +764,6 @@ async fn write_user(
                     .map(|w| (i.id.clone(), w))
             })
             .collect();
-        if !writes.is_empty() {
-            if *budget == 0 {
-                continue;
-            }
-            *budget -= 1;
-        }
         planned.push(Planned {
             media_type,
             tmdb_id,
@@ -634,46 +772,7 @@ async fn write_user(
             writes,
         });
     }
-    let mut settled = Vec::new();
-    'items: for item in planned {
-        for (item_id, write) in &item.writes {
-            let sent = match *write {
-                Write::Played(at) => jellyfin.mark_played(account, item_id, at).await,
-                Write::Resume(position) => jellyfin.set_resume(account, item_id, position).await,
-            };
-            if let Err(e) = sent {
-                warn!(
-                    "A write of user {}'s stored watch state to Jellyfin failed ({e}); it is tried \
-                     again at the next sync",
-                    user.id
-                );
-                let gone = matches!(&e, AppError::UpstreamStatus { status, .. } if *status == reqwest::StatusCode::NOT_FOUND);
-                if gone {
-                    continue 'items;
-                }
-                done.stopped = true;
-                break 'items;
-            }
-        }
-        if !item.writes.is_empty() {
-            done.written += 1;
-        }
-        settled.push((item.media_type, item.tmdb_id, item.stored, item.merged));
-    }
-    if settled.is_empty() {
-        return Ok(done);
-    }
-    let _guard = crate::users::user_changes_guard().await;
-    let still_linked = store
-        .get_user(user.id.clone())
-        .await
-        .is_some_and(|u| u.jellyfin_user_id.as_deref() == Some(account));
-    if still_linked {
-        store
-            .settle_written(user.id.clone(), server.to_string(), settled)
-            .await?;
-    }
-    Ok(done)
+    planned
 }
 
 // ── the move to another server ────────────────────────────────────────────────
@@ -782,6 +881,10 @@ async fn move_in(
         .begin_server_move(&record, relinked.records.clone(), server)
         .await?;
     app.put_built(&saves, built);
+    // The events applied so far were the old server's; with none, the Jellyfin job's next wake
+    // reads the new server in full, whatever it remembers of its last full read.
+    app.jellyfin_events
+        .store(0, std::sync::atomic::Ordering::SeqCst);
     info!(
         "The service moved to another Jellyfin server: {} user(s) linked again, {} left unlinked",
         relinked.linked.len(),
@@ -1265,7 +1368,8 @@ mod tests {
             SyncOutcome {
                 synced: 0,
                 failed: 1,
-                skipped: 0
+                skipped: 0,
+                written: 0
             }
         );
         assert_eq!(store.all_watch().await, before);
@@ -1326,7 +1430,8 @@ mod tests {
                 SyncOutcome {
                     synced: 1,
                     failed: 0,
-                    skipped: 0
+                    skipped: 0,
+                    written: 0
                 }
             );
             assert!(store
@@ -1905,7 +2010,8 @@ mod tests {
             SyncOutcome {
                 synced: 1,
                 failed: 0,
-                skipped: 0
+                skipped: 0,
+                written: 0
             }
         );
         assert!(store
@@ -1967,6 +2073,10 @@ mod tests {
         items: std::collections::HashMap<String, Vec<serde_json::Value>>,
         /// What a write answers when it is not 200.
         write_status: Option<u16>,
+        /// What a write to one item answers instead of 200, by item id.
+        refuse: std::collections::HashMap<String, u16>,
+        /// Close the connection of every write, unanswered.
+        drop_writes: bool,
         /// A request whose line holds this waits until the receiver reads `true`.
         hold: Option<(String, tokio::sync::watch::Receiver<bool>)>,
     }
@@ -2010,6 +2120,9 @@ mod tests {
             let item = path
                 .trim_start_matches("/UserItems/")
                 .trim_end_matches("/UserData");
+            if let Some(&status) = fake.refuse.get(item) {
+                return Reply::json(status, "");
+            }
             let account = param(line, "userId").unwrap_or_default();
             let fields: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
             let Some(found) = fake
@@ -2061,6 +2174,9 @@ mod tests {
                         .filter(|(holds, _)| line.contains(holds.as_str()));
                     if let Some((_, mut released)) = hold {
                         let _ = released.wait_for(|go| *go).await;
+                    }
+                    if line.starts_with("POST ") && fake.lock().unwrap().drop_writes {
+                        return;
                     }
                     let reply = answer(&fake, &req);
                     crate::test_loopback::write_reply(&mut sock, &reply).await;
@@ -2126,6 +2242,11 @@ mod tests {
         record.identity.jellyfin_server = Some(server.into());
         crate::settings::save(store, &record).await.unwrap();
         app
+    }
+
+    /// The Jellyfin client `app`'s holder holds.
+    fn app_client(app: &AppState) -> Arc<JellyfinClient> {
+        app.jellyfin_client.get().expect("a Jellyfin client")
     }
 
     /// User `id`, named `name`, linked to `account` under the Jellyfin user name `name` lowercased,
@@ -2209,16 +2330,10 @@ mod tests {
             ],
         )
         .await;
-        sync_user(
-            &store,
-            &client(&server),
-            &store.get_user("u1".into()).await.unwrap(),
-            5000,
-        )
-        .await
-        .unwrap();
+        let jellyfin = app_client(&app);
+        let run = |now| sync_all(&store, &jellyfin, &app.jellyfin_gate, now);
 
-        assert_eq!(write_outstanding(&app, 5000).await, 2);
+        assert_eq!(run(5000).await.written, 2);
 
         assert_eq!(
             not_gets(&server),
@@ -2229,7 +2344,10 @@ mod tests {
                 ),
                 (
                     write_line(2, SAM_B),
-                    serde_json::json!({"PlaybackPositionTicks": 6_000_000_000_i64})
+                    serde_json::json!({
+                        "PlaybackPositionTicks": 6_000_000_000_i64,
+                        "LastPlayedDate": "1970-01-01T00:11:40Z"
+                    })
                 ),
             ]
         );
@@ -2253,14 +2371,14 @@ mod tests {
             .get_mut(SAM_B)
             .unwrap()
             .push(on_server(3, false, 0, None));
-        assert_eq!(write_outstanding(&app, 6000).await, 1);
+        assert_eq!(run(6000).await.written, 1);
         assert_eq!(not_gets(&server).len(), 3);
         assert_eq!(not_gets(&server)[2].0, write_line(3, SAM_B));
         assert_eq!(
             stored(&store, "u1", 3).await,
             Some((true, 0, Some(800), false))
         );
-        assert_eq!(write_outstanding(&app, 7000).await, 0);
+        assert_eq!(run(7000).await.written, 0);
         assert_eq!(not_gets(&server).len(), 3, "nothing is written twice");
     }
 
@@ -2282,7 +2400,8 @@ mod tests {
             Some((true, 0, Some(500), true))
         );
 
-        assert_eq!(write_outstanding(&app, 5000).await, 1);
+        let written = sync_all(&store, &app_client(&app), &app.jellyfin_gate, 5000).await;
+        assert_eq!(written.written, 1);
         sync_user(&store, &client(&server), &sam, 5100)
             .await
             .unwrap();
@@ -2335,10 +2454,7 @@ mod tests {
         )
         .await;
 
-        sync_user(&store, &client(&server), &sam, 5000)
-            .await
-            .unwrap();
-        write_outstanding(&app, 5000).await;
+        sync_all(&store, &app_client(&app), &app.jellyfin_gate, 5000).await;
         sync_user(&store, &client(&server), &sam, 5100)
             .await
             .unwrap();
@@ -2357,11 +2473,10 @@ mod tests {
             Some((false, 1200, Some(900), false)),
             "the server's later position"
         );
-        // The store's later position. A position is written with no time, so the server keeps its
-        // own, and the next reading stores that.
+        // The store's later position, written with its time, so the next reading keeps both.
         assert_eq!(
             stored(&store, "u1", 4).await,
-            Some((false, 1200, Some(100), false)),
+            Some((false, 1200, Some(900), false)),
             "the store's later position"
         );
         assert_eq!(
@@ -2415,11 +2530,14 @@ mod tests {
         let before = store.all_watch().await;
         fake.lock().unwrap().write_status = Some(500);
 
-        let (written, logs) =
-            crate::test_log::capture_async(tracing::Level::TRACE, write_outstanding(&app, 5000))
-                .await;
+        let jellyfin = app_client(&app);
+        let (written, logs) = crate::test_log::capture_async(
+            tracing::Level::TRACE,
+            sync_all(&store, &jellyfin, &app.jellyfin_gate, 5000),
+        )
+        .await;
 
-        assert_eq!(written, 0);
+        assert_eq!(written.written, 0);
         assert_eq!(store.all_watch().await, before);
         assert_eq!(not_gets(&server).len(), 1);
         let ours: Vec<&str> = logs
@@ -2438,7 +2556,8 @@ mod tests {
         }
 
         fake.lock().unwrap().write_status = None;
-        assert_eq!(write_outstanding(&app, 6000).await, 1);
+        let again = sync_all(&store, &jellyfin, &app.jellyfin_gate, 6000).await;
+        assert_eq!(again.written, 1);
         assert_eq!(
             stored(&store, "u1", 1).await,
             Some((true, 0, Some(500), false))
@@ -2497,8 +2616,9 @@ mod tests {
         }
     }
 
-    /// Decision 9: while a switch to another server waits, a sync run stops at its next user, and
-    /// so does `write_outstanding`: the user in hand is finished, and the next is not read.
+    /// Decision 9: while a switch to another server waits, a sync run stops at its next user and
+    /// before its next item's writes: the reading in hand is stored, nothing is written from it,
+    /// and the next user is not read.
     #[tokio::test]
     async fn a_run_stops_at_its_next_user_while_a_switch_waits() {
         let store = Store::in_memory();
@@ -2533,47 +2653,336 @@ mod tests {
         };
 
         let gate = &app.jellyfin_gate;
-        for run in 0..2 {
-            let jellyfin = client(&server);
-            let mut sync = Box::pin(async {
-                if run == 0 {
-                    // As the Jellyfin job holds the gate around its sync.
-                    let _run = gate.run().await;
-                    sync_all(&store, &jellyfin, gate, 5000).await;
-                } else {
-                    write_outstanding(&app, 5000).await;
+        let jellyfin = client(&server);
+        let mut sync = Box::pin(async {
+            // As the Jellyfin job holds the gate around its sync.
+            let _run = gate.run().await;
+            sync_all(&store, &jellyfin, gate, 5000).await
+        });
+        let held = tokio::time::timeout(std::time::Duration::from_millis(300), &mut sync).await;
+        assert!(held.is_err(), "the run waits on Sam's read");
+        let switch = gate.switch(std::time::Duration::from_secs(30));
+        let (outcome, switched) = tokio::join!(
+            async {
+                while !gate.switch_waiting() {
+                    tokio::task::yield_now().await;
                 }
-            });
-            let held = tokio::time::timeout(std::time::Duration::from_millis(300), &mut sync).await;
-            assert!(held.is_err(), "the run waits on Sam's read");
-            let switch = gate.switch(std::time::Duration::from_secs(30));
-            let (_, switched) = tokio::join!(
-                async {
-                    while !gate.switch_waiting() {
-                        tokio::task::yield_now().await;
-                    }
-                    go.send_replace(true);
-                    sync.await;
-                },
-                switch
-            );
-            assert!(switched.is_some());
+                go.send_replace(true);
+                sync.await
+            },
+            switch
+        );
+        assert!(switched.is_some());
+        assert_eq!(asked(KIM_B), 0, "Kim is not read once the switch waits");
+        assert_eq!(
+            (outcome.synced, outcome.skipped, outcome.written),
+            (1, 1, 0)
+        );
+        assert!(not_gets(&server).is_empty(), "nothing is written");
+        for user in ["u1", "u2"] {
             assert_eq!(
-                asked(KIM_B),
-                0,
-                "run {run}: Kim is not read once the switch waits"
+                stored(&store, user, 1).await,
+                Some((true, 0, Some(500), true)),
+                "{user}"
             );
-            go.send_replace(false);
         }
+    }
+
+    /// How many times `server` was asked for the first page of `account`'s items.
+    fn listings(server: &Loopback, account: &str) -> usize {
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.contains(&format!("userId={account}")) && r.contains("startIndex=0"))
+            .count()
+    }
+
+    /// Sam, linked to `SAM_B`, holding played films `films` read from server A, which `server`
+    /// (whose id is `SRV_B`, the one the record names) holds unplayed.
+    async fn sam_with_films(films: &[u64]) -> (Store, Loopback, Arc<Mutex<Fake>>, AppState) {
+        let store = Store::in_memory();
+        let (server, fake) = new_server(
+            SAM_B,
+            "sam",
+            films
+                .iter()
+                .map(|&f| on_server(f, false, 0, None))
+                .collect(),
+        )
+        .await;
+        let app = app_on_server(&store, &server, SRV_B).await;
+        linked(&store, "u1", "Sam", SAM_B).await;
+        let marks: Vec<_> = films.iter().map(|&f| (f, true, 0, Some(500 + f))).collect();
+        marks_from(&store, "u1", Some(SRV_A), &marks).await;
+        (store, server, fake, app)
+    }
+
+    /// Finding 1 of the review: an answer of 4xx other than 401, 403, 408 and 429 is about its
+    /// item. That item stays unwritten with its stored state as it was, the run goes on with the
+    /// next, and the next run tries it again.
+    #[tokio::test]
+    async fn a_write_refused_for_its_item_skips_that_item_and_the_run_goes_on() {
+        let (store, server, fake, app) = sam_with_films(&[1, 2, 3, 4, 5]).await;
+        fake.lock().unwrap().refuse = [(item_id(2), 404), (item_id(4), 400)].into();
+        let jellyfin = app_client(&app);
+
+        let first = sync_all(&store, &jellyfin, &app.jellyfin_gate, 5000).await;
+
+        assert_eq!(first.written, 3);
+        assert_eq!(not_gets(&server).len(), 5, "every item was tried");
+        for film in [1, 3, 5] {
+            assert_eq!(
+                stored(&store, "u1", film).await,
+                Some((true, 0, Some(500 + film), false))
+            );
+        }
+        for film in [2, 4] {
+            assert_eq!(
+                stored(&store, "u1", film).await,
+                Some((true, 0, Some(500 + film), true)),
+                "film {film} is refused and stays as it was"
+            );
+        }
+
+        fake.lock().unwrap().refuse.clear();
+        let second = sync_all(&store, &jellyfin, &app.jellyfin_gate, 6000).await;
+        assert_eq!(second.written, 2);
+        for film in [2, 4] {
+            assert_eq!(
+                stored(&store, "u1", film).await,
+                Some((true, 0, Some(500 + film), false))
+            );
+        }
+    }
+
+    /// Finding 1: a server that refuses every write, as one older than 10.9 does with a 404, gets
+    /// `REFUSALS_THAT_END_A_RUN` (3) writes in a run, counted across its users, and one warning
+    /// that names the version the writes need. Nothing is settled or cleared.
+    #[tokio::test]
+    async fn a_server_that_refuses_every_write_gets_three_writes_and_one_warning() {
+        assert_eq!(REFUSALS_THAT_END_A_RUN, 3);
+        let store = Store::in_memory();
+        let fake = Arc::new(Mutex::new(Fake {
+            accounts: vec![(SAM_B.into(), "sam".into()), (KIM_B.into(), "kim".into())],
+            items: [
+                (
+                    SAM_B.to_string(),
+                    vec![on_server(1, false, 0, None), on_server(2, false, 0, None)],
+                ),
+                (
+                    KIM_B.to_string(),
+                    (3..=5).map(|f| on_server(f, false, 0, None)).collect(),
+                ),
+            ]
+            .into(),
+            write_status: Some(404),
+            ..Fake::default()
+        }));
+        let server = fake_server(fake).await;
+        let app = app_on_server(&store, &server, SRV_B).await;
+        let sam = linked(&store, "u1", "Sam", SAM_B).await;
+        let kim = linked(&store, "u2", "Kim", KIM_B).await;
+        marks_from(
+            &store,
+            "u1",
+            Some(SRV_A),
+            &[(1, true, 0, Some(5)), (2, true, 0, Some(6))],
+        )
+        .await;
+        marks_from(
+            &store,
+            "u2",
+            Some(SRV_A),
+            &[
+                (3, true, 0, Some(7)),
+                (4, true, 0, Some(8)),
+                (5, true, 0, Some(9)),
+            ],
+        )
+        .await;
+        for u in [&sam, &kim] {
+            sync_user(&store, &client(&server), u, 5000).await.unwrap();
+        }
+        let before = store.all_watch().await;
+        let jellyfin = app_client(&app);
+
+        let (outcome, logs) = crate::test_log::capture_async(
+            tracing::Level::DEBUG,
+            sync_all(&store, &jellyfin, &app.jellyfin_gate, 5100),
+        )
+        .await;
+
+        assert_eq!(outcome.written, 0);
+        assert_eq!(not_gets(&server).len(), 3);
+        assert_eq!(store.all_watch().await, before);
+        let warnings: Vec<&str> = logs
+            .lines()
+            .filter(|l| l.contains(" debridmoviemapper::") && l.contains("WARN"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        assert!(warnings[0].contains("10.9"), "{}", warnings[0]);
+    }
+
+    /// Finding 1: a write refused for the server rather than the item (a 401 here), and a write
+    /// that gets no answer, end the run at that write, with nothing settled.
+    #[tokio::test]
+    async fn a_write_refused_for_the_server_or_unanswered_ends_the_run_at_once() {
+        for unanswered in [false, true] {
+            let (store, server, fake, app) = sam_with_films(&[1, 2, 3]).await;
+            if unanswered {
+                fake.lock().unwrap().drop_writes = true;
+            } else {
+                fake.lock().unwrap().write_status = Some(401);
+            }
+            let run = sync_all(&store, &app_client(&app), &app.jellyfin_gate, 5000).await;
+            assert_eq!(run.written, 0, "{unanswered}");
+            assert_eq!(not_gets(&server).len(), 1, "{unanswered}");
+            for film in [1, 2, 3] {
+                assert_eq!(
+                    stored(&store, "u1", film).await,
+                    Some((true, 0, Some(500 + film), true)),
+                    "{unanswered}"
+                );
+            }
+        }
+    }
+
+    /// Finding 7: a link an admin changes while a write is in flight ends that user's writing in
+    /// the run. No further write goes to the account they were unlinked from, and the write in
+    /// flight is not settled, since the link no longer stands.
+    #[tokio::test]
+    async fn a_link_changed_while_a_write_is_in_flight_ends_that_users_writing() {
+        let (go, released) = tokio::sync::watch::channel(false);
+        let (store, server, fake, app) = sam_with_films(&[1, 2]).await;
+        fake.lock().unwrap().hold = Some((format!("POST /UserItems/{}/", item_id(1)), released));
+        let jellyfin = app_client(&app);
+        let run = {
+            let (store, jellyfin, gate) =
+                (store.clone(), jellyfin.clone(), app.jellyfin_gate.clone());
+            tokio::spawn(async move { sync_all(&store, &jellyfin, &gate, 5000).await })
+        };
+        until("the first write is sent", || !not_gets(&server).is_empty()).await;
+        let mut moved = store.get_user("u1".into()).await.unwrap();
+        moved.jellyfin_user_id = Some("5a5b0000000000000000000000000009".into());
+        store.put_user(moved).await.unwrap();
+        go.send_replace(true);
+        let outcome = run.await.unwrap();
+
+        assert_eq!(not_gets(&server).len(), 1, "no second write");
+        assert_eq!(outcome.written, 1, "the write in flight was made");
+        for film in [1, 2] {
+            assert_eq!(
+                stored(&store, "u1", film).await,
+                Some((true, 0, Some(500 + film), true)),
+                "film {film}"
+            );
+        }
+    }
+
+    /// Finding 2: the writing sends no read of its own. A user whose only unwritten mark is for a
+    /// title the server does not hold has their listing read once in each whole run of the job, by
+    /// the sync, and the server gets no write.
+    #[tokio::test]
+    async fn the_writing_reads_nothing_of_its_own_over_whole_runs_of_the_job() {
+        let store = Store::in_memory();
+        let (server, _) = new_server(SAM_B, "sam", vec![on_server(1, false, 0, None)]).await;
+        let app = app_on_server(&store, &server, SRV_B).await;
+        linked(&store, "u1", "Sam", SAM_B).await;
+        marks_from(&store, "u1", Some(SRV_A), &[(3, true, 0, Some(800))]).await;
+        let last_full_read = std::sync::atomic::AtomicU64::new(0);
+        for (run, now) in [5000, 5400].into_iter().enumerate() {
+            crate::scheduler::jellyfin_job(&app, &last_full_read, now).await;
+            assert_eq!(listings(&server, SAM_B), run + 1, "run {run}");
+        }
+        assert!(not_gets(&server).is_empty());
         assert_eq!(
-            stored(&store, "u1", 1).await,
-            Some((true, 0, Some(500), false)),
-            "Sam's write was made"
+            stored(&store, "u1", 3).await,
+            Some((true, 0, Some(800), true))
         );
+    }
+
+    /// Finding 4: each write comes back as a webhook event, so a wake after a run that wrote reads
+    /// in full whatever events arrived, and writes what the last run left. Once a run writes
+    /// nothing, the back-off to an hourly read applies again.
+    #[tokio::test]
+    async fn a_wake_after_a_run_that_wrote_reads_in_full_whatever_events_arrived() {
+        let films: Vec<u64> = (1..=WRITES_PER_RUN as u64 + 1).collect();
+        let (_store, server, _, app) = sam_with_films(&films).await;
+        let last_full_read = std::sync::atomic::AtomicU64::new(0);
+        let wake = |now| crate::scheduler::jellyfin_job(&app, &last_full_read, now);
+
+        wake(10_000).await;
         assert_eq!(
-            stored(&store, "u2", 1).await,
-            Some((true, 0, Some(500), true))
+            (listings(&server, SAM_B), not_gets(&server).len()),
+            (1, WRITES_PER_RUN)
         );
+        app.jellyfin_events
+            .store(10_000, std::sync::atomic::Ordering::SeqCst);
+        wake(10_300).await;
+        assert_eq!(
+            (listings(&server, SAM_B), not_gets(&server).len()),
+            (2, WRITES_PER_RUN + 1),
+            "the wake after a run that wrote reads and writes"
+        );
+        wake(10_600).await;
+        assert_eq!(
+            listings(&server, SAM_B),
+            3,
+            "and again after a run that wrote one"
+        );
+        app.jellyfin_events
+            .store(10_600, std::sync::atomic::Ordering::SeqCst);
+        wake(10_900).await;
+        assert_eq!(
+            (listings(&server, SAM_B), not_gets(&server).len()),
+            (3, WRITES_PER_RUN + 1),
+            "a run that wrote nothing is followed by a skipped wake"
+        );
+    }
+
+    /// Decision 3 with a record that names no server: two runs of the job and an applied webhook
+    /// event send Jellyfin nothing but GET requests, and note no mark as unwritten.
+    #[tokio::test]
+    async fn a_deployment_with_no_server_recorded_sends_jellyfin_only_get_requests() {
+        let store = Store::in_memory();
+        let (server, _) = new_server(
+            SAM_B,
+            "sam",
+            vec![
+                on_server(1, true, 0, Some(500)),
+                on_server(2, false, 0, None),
+            ],
+        )
+        .await;
+        let app = app_on_server(&store, &server, SRV_A).await;
+        let mut record = crate::settings::load(&store).await.unwrap().unwrap();
+        record.identity.jellyfin_server = None;
+        crate::settings::save(&store, &record).await.unwrap();
+        linked(&store, "u1", "Sam", SAM_B).await;
+        marks_from(
+            &store,
+            "u1",
+            None,
+            &[(1, true, 0, Some(500)), (2, true, 0, Some(600))],
+        )
+        .await;
+
+        let last_full_read = std::sync::atomic::AtomicU64::new(0);
+        crate::scheduler::jellyfin_job(&app, &last_full_read, 5000).await;
+        crate::scheduler::jellyfin_job(&app, &last_full_read, 5400).await;
+        assert!(apply_event(&app, SAM_B, &item_id(1), 5500).await.unwrap());
+
+        let requests = server.requests.lock().unwrap().clone();
+        assert!(requests.len() >= 5, "both runs and the event read");
+        assert!(
+            requests.iter().all(|r| r.starts_with("GET ")),
+            "{requests:#?}"
+        );
+        for (_, _, _, w) in store.all_watch().await {
+            assert_eq!((w.server.as_deref(), w.unwritten.len()), (None, 0));
+        }
     }
 
     // The move itself.
@@ -2677,8 +3086,8 @@ mod tests {
         );
 
         // The first run after it writes Sam's mark to the new server.
-        sync_user(&store, &now_held, &sam, 7100).await.unwrap();
-        assert_eq!(write_outstanding(&app, 7100).await, 1);
+        let first = sync_all(&store, &now_held, &app.jellyfin_gate, 7100).await;
+        assert_eq!(first.written, 1);
         assert_eq!(not_gets(&new)[0].0, write_line(1, SAM_B));
     }
 
@@ -2943,5 +3352,92 @@ mod tests {
         for (_, _, _, w) in store.all_watch().await {
             assert_eq!(w.server.as_deref(), Some(SRV_B));
         }
+    }
+
+    /// A third server, and Sam's account on it.
+    const SRV_C: &str = "cccc0000cccc0000cccc0000cccc0000";
+    const SAM_C: &str = "5a5c0000000000000000000000000001";
+
+    /// Finding 2: the reading and the writes made from it are under one hold of the Jellyfin gate.
+    /// A move that waits while a run writes gets the gate after the item in hand: the run sends
+    /// no further write, and nothing is written through the new server's client from the old
+    /// server's reading.
+    #[tokio::test]
+    async fn a_move_that_waits_while_a_run_writes_gets_the_gate_after_the_item_in_hand() {
+        let (go, released) = tokio::sync::watch::channel(false);
+        let (store, old, fake, app) = sam_with_films(&[1, 2]).await;
+        fake.lock().unwrap().hold = Some((format!("POST /UserItems/{}/", item_id(1)), released));
+        let (new, _) = new_server(
+            SAM_C,
+            "Sam",
+            vec![on_server(1, false, 0, None), on_server(2, false, 0, None)],
+        )
+        .await;
+        let job = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                let last_full_read = std::sync::atomic::AtomicU64::new(0);
+                crate::scheduler::jellyfin_job(&app, &last_full_read, 6000).await;
+            })
+        };
+        until("the first write is sent", || !not_gets(&old).is_empty()).await;
+        let mover = {
+            let (app, values) = (app.clone(), values_of(&new));
+            let accounts = vec![crate::jellyfin_client::JellyfinUser {
+                id: SAM_C.into(),
+                name: "Sam".into(),
+            }];
+            tokio::spawn(
+                async move { move_to_server(&app, values, SRV_C.into(), accounts, 7000).await },
+            )
+        };
+        until("the move waits", || app.jellyfin_gate.switch_waiting()).await;
+        go.send_replace(true);
+        assert!(matches!(
+            mover.await.unwrap().unwrap(),
+            ServerMove::Moved(_)
+        ));
+        job.await.unwrap();
+
+        assert_eq!(
+            not_gets(&old).len(),
+            1,
+            "the run stopped after the item in hand"
+        );
+        assert!(not_gets(&new).is_empty(), "nothing through the new client");
+        for film in [1, 2] {
+            let w = store
+                .get_watch("u1".into(), MediaType::Movie, film)
+                .await
+                .unwrap();
+            assert_eq!(
+                (w.server.as_deref(), w.is_unwritten(0, 0)),
+                (Some(SRV_C), true),
+                "film {film} waits for the new server"
+            );
+        }
+    }
+
+    /// Finding 5: after a move, the job's next wake reads the new server in full, whatever its
+    /// memory of the old server's last full read and events says.
+    #[tokio::test]
+    async fn after_a_move_the_next_wake_reads_the_new_server() {
+        let store = Store::in_memory();
+        let (old, _) = new_server("a0000000000000000000000000000001", "sam", vec![]).await;
+        let (new, _) = new_server(SAM_B, "Sam", vec![on_server(1, false, 0, None)]).await;
+        let app = on_server_a(&store, &old).await;
+        let last_full_read = std::sync::atomic::AtomicU64::new(0);
+        crate::scheduler::jellyfin_job(&app, &last_full_read, 10_000).await;
+        assert_eq!(listings(&old, "a0000000000000000000000000000001"), 1);
+        app.jellyfin_events
+            .store(10_050, std::sync::atomic::Ordering::SeqCst);
+
+        let moved = move_to_server(&app, values_of(&new), SRV_B.into(), accounts_b(), 10_060)
+            .await
+            .unwrap();
+        assert!(matches!(moved, ServerMove::Moved(_)));
+        crate::scheduler::jellyfin_job(&app, &last_full_read, 10_100).await;
+
+        assert_eq!(listings(&new, SAM_B), 1, "the wake read the new server");
     }
 }

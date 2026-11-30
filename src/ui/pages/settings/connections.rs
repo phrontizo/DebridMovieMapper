@@ -164,6 +164,16 @@ pub(crate) const SERVER_MOVE_UNLINKED: &str =
 pub(crate) const SERVER_MOVE_UNREAD: &str = "The new Jellyfin server did not give its users, so \
      the service did not move to it and nothing was saved. Save the Jellyfin form again to be asked \
      once more.";
+/// Above Jellyfin's form, and on the page a confirmation answers with, when the server a move would
+/// go to is older than `jellyfin_client::WRITES_FROM`, which the writing of the watch state needs.
+pub(crate) const JELLYFIN_TOO_OLD: &str = "That Jellyfin server runs a version older than 10.9. \
+     Moving to it needs 10.9 or later, because the service then writes what each user has watched \
+     to it, so nothing was saved.";
+/// What confirming a move to another Jellyfin server answers when the server at that address now
+/// gives another id than the one the form was sent for.
+pub(crate) const SERVER_MOVE_OTHER: &str = "The Jellyfin server at that address is no longer the \
+     one the form was sent for, so the service did not move and nothing was saved. Save the \
+     Jellyfin form again.";
 /// What confirming a move to another Jellyfin server answers when the Jellyfin sync stayed busy for
 /// longer than `account_move::SWITCH_BOUND`.
 pub(crate) const SERVER_MOVE_BUSY: &str = "The Jellyfin sync was busy for 45 seconds, so the \
@@ -703,10 +713,11 @@ async fn tmdb_save(ctx: &Ctx, form: &Form, stored: &Settings) -> Outcome {
     )
 }
 
-/// What the test of a Jellyfin connection found: the values it tested, and the server's id.
+/// What the test of a Jellyfin connection found: the values it tested, and the server's id and
+/// version.
 struct TestedServer {
     values: JellyfinSettings,
-    id: String,
+    info: crate::jellyfin_client::ServerInfo,
 }
 
 /// The Jellyfin form's save, up to the decision under the lock ([`decide_jellyfin`]). A change of
@@ -729,10 +740,10 @@ async fn jellyfin_save(ctx: &Ctx, form: &Form, stored: &Settings) -> Outcome {
     let mut tested = None;
     if let Some(c) = new.connection() {
         match crate::connections::test_jellyfin(&c.url, &c.api_key, &c.mount_path).await {
-            Ok(id) => {
+            Ok(info) => {
                 tested = Some(TestedServer {
                     values: new.clone(),
-                    id,
+                    info,
                 })
             }
             Err(failure) => return Outcome::test_failed(Tested::Jellyfin, failure),
@@ -790,7 +801,10 @@ async fn an_admin_has_no_password(store: &crate::store::Store) -> Result<bool, A
 /// was read through. `settings::jellyfin_change` then decides: the same server is saved with its
 /// id as the identity, and a clear keeps the id, so a server set later is still told from this
 /// one; a move saves nothing and is handed back for the admin to confirm (rule 16); and rule 17's
-/// refusal is the sentence to show.
+/// refusal is the sentence to show. A move to a server whose version is known to be older than
+/// `jellyfin_client::WRITES_FROM` is refused with [`JELLYFIN_TOO_OLD`], since the writing of the
+/// watch state that follows a move needs it; a first connection and the same server are not
+/// checked.
 fn decide_jellyfin(
     s: &mut Settings,
     form: &JellyfinForm,
@@ -803,13 +817,14 @@ fn decide_jellyfin(
     if new == s.jellyfin {
         return Ok(());
     }
-    let server = match form {
+    let tested = match form {
         JellyfinForm::Clear => None,
         JellyfinForm::Set { .. } => match tested.filter(|t| t.values == new) {
-            Some(t) => Some(t.id.as_str()),
+            Some(t) => Some(t),
             None => return Err(Refusal::Changed),
         },
     };
+    let server = tested.map(|t| t.info.id.as_str());
     let mut identity = s.identity.clone();
     if identity.jellyfin_server.is_none() && s.jellyfin == read.jellyfin {
         identity.jellyfin_server = present.map(str::to_string);
@@ -817,6 +832,9 @@ fn decide_jellyfin(
     let change = jellyfin_change(&identity, &s.jellyfin, server, an_admin_has_no_password);
     match (change, server) {
         (Err(sentence), _) => Err(Refusal::Rule(sentence)),
+        (Ok(JellyfinChange::Move), Some(_)) if tested.is_some_and(|t| !t.info.takes_writes()) => {
+            Err(Refusal::Rule(JELLYFIN_TOO_OLD))
+        }
         (Ok(JellyfinChange::Move), Some(server)) => {
             Err(Refusal::Move(Box::new(PendingChange::Server {
                 jellyfin: new,
@@ -948,9 +966,12 @@ async fn start_account_move(ctx: &Ctx, debrid: DebridSettings, account: String) 
 
 /// Make the move to another Jellyfin server that the admin confirmed (rules 37 to 39), with the
 /// Jellyfin group's new values `jellyfin` and the new server's id `server`. With no lock held, it
-/// first reads the new server's users through a client built for those values, within
-/// `connections::TEST_BOUND`; a server that does not give them starts no move and the page says so
-/// (503). The move is then `jellyfin_sync::move_to_server`. Once it is made, the session that sent
+/// first reads the new server's users, id and version through a client built for those values,
+/// within `connections::TEST_BOUND`; a server that does not give them starts no move and the page
+/// says so (503). A server that now answers another id than `server`, read up to ten minutes
+/// earlier, starts no move either (409, [`SERVER_MOVE_OTHER`]), nor does one older than
+/// `jellyfin_client::WRITES_FROM` (400, [`JELLYFIN_TOO_OLD`]); a version that cannot be read refuses
+/// nothing. The move is then `jellyfin_sync::move_to_server`. Once it is made, the session that sent
 /// the confirmation keeps the admin signed in if the move moved their own link, and the page lists
 /// who was linked again and who was not, by name. Rule 38's refusal answers 400 with its sentence,
 /// a Jellyfin sync that stays busy past the bound answers 503, and a record that already names the
@@ -963,7 +984,8 @@ async fn start_server_move(
     session: Option<&str>,
 ) -> Response<Body> {
     use crate::jellyfin_sync::{move_to_server, ServerMove};
-    let Ok(accounts) = new_server_accounts(&jellyfin).await else {
+    let back = || html! { " " a href=(SETTINGS) { "Back to the settings." } };
+    let Ok((accounts, info)) = new_server_reading(&jellyfin).await else {
         info!(
             "User {} confirmed a move to another Jellyfin server whose users could not be read; \
              nothing was saved",
@@ -973,16 +995,37 @@ async fn start_server_move(
             StatusCode::SERVICE_UNAVAILABLE,
             Some(&ctx.user),
             "Jellyfin not reached",
-            html! { (SERVER_MOVE_UNREAD) " " a href=(SETTINGS) { "Back to the settings." } },
+            html! { (SERVER_MOVE_UNREAD) (back()) },
         );
     };
+    if !crate::jellyfin_client::same_id(&info.id, &server) {
+        info!(
+            "User {} confirmed a move to another Jellyfin server, and the server at that address \
+             is now another; nothing was saved",
+            ctx.user.id
+        );
+        return message(
+            StatusCode::CONFLICT,
+            Some(&ctx.user),
+            "Another server",
+            html! { (SERVER_MOVE_OTHER) (back()) },
+        );
+    }
+    if !info.takes_writes() {
+        return message(
+            StatusCode::BAD_REQUEST,
+            Some(&ctx.user),
+            "Jellyfin too old",
+            html! { (JELLYFIN_TOO_OLD) (back()) },
+        );
+    }
     match move_to_server(&ctx.app, jellyfin, server, accounts, ctx.now).await {
         Ok(ServerMove::Moved(relinked)) => {
             info!(
                 "User {} confirmed a move to another Jellyfin server",
                 ctx.user.id
             );
-            keep_session(ctx, session).await;
+            keep_session(&ctx.app.store, &ctx.user.id, session, &relinked).await;
             moved_page(ctx, &relinked)
         }
         Ok(ServerMove::Saved) => redirect(&format!("{SETTINGS}?saved={}", Group::Jellyfin.slug())),
@@ -1002,19 +1045,27 @@ async fn start_server_move(
     }
 }
 
-/// Step 1 of a move to another Jellyfin server: the users of the server `jellyfin` names, read with
-/// a client of its own (GET requests only) within `connections::TEST_BOUND`. `Err` when the values
-/// build no client, the server does not answer, or it refuses the key.
-async fn new_server_accounts(
+/// Step 1 of a move to another Jellyfin server: the users of the server `jellyfin` names, then its
+/// id and version (`JellyfinClient::server_info`), read with a client of its own (GET requests
+/// only) within `connections::TEST_BOUND`. `Err` when the values build no client, the server does
+/// not answer, or it refuses the key.
+async fn new_server_reading(
     jellyfin: &JellyfinSettings,
-) -> Result<Vec<crate::jellyfin_client::JellyfinUser>, ()> {
+) -> Result<
+    (
+        Vec<crate::jellyfin_client::JellyfinUser>,
+        crate::jellyfin_client::ServerInfo,
+    ),
+    (),
+> {
     let c = jellyfin.connection().ok_or(())?;
     let client = crate::jellyfin_client::JellyfinClient::new(c.url, c.api_key, c.mount_path)
         .map_err(|_| ())?;
-    match tokio::time::timeout(crate::connections::TEST_BOUND, client.users()).await {
-        Ok(Ok(accounts)) => Ok(accounts),
+    let read = async { Ok::<_, AppError>((client.users().await?, client.server_info().await?)) };
+    match tokio::time::timeout(crate::connections::TEST_BOUND, read).await {
+        Ok(Ok(reading)) => Ok(reading),
         Ok(Err(e)) => {
-            info!("The new Jellyfin server's users could not be read: {e}");
+            info!("The new Jellyfin server could not be read: {e}");
             Err(())
         }
         Err(_) => Err(()),
@@ -1022,24 +1073,40 @@ async fn new_server_accounts(
 }
 
 /// After a move that moved the confirming admin's own link, which raised their credentials version
-/// and so ended their sessions, the session that sent the confirmation takes the new version, so
-/// they stay signed in, as the users page keeps the session of an admin who changes their own way
-/// of signing in. A failure is logged at warn; the move stands.
-async fn keep_session(ctx: &Ctx, session: Option<&str>) {
+/// and so ended their sessions, the session that sent the confirmation (`session`, the admin being
+/// `user_id`) takes the new version, so they stay signed in, as the users page keeps the session of
+/// an admin who changes their own way of signing in. It does so only when the move wrote this
+/// admin's record (`relinked`), the session held the version that record had just before the move
+/// wrote it, and the stored record still holds the version the move wrote; a session another
+/// change ended stays ended. A failure is logged at warn; the move stands.
+async fn keep_session(
+    store: &crate::store::Store,
+    user_id: &str,
+    session: Option<&str>,
+    relinked: &crate::users::Relinked,
+) {
     let Some(token) = session else {
         return;
     };
-    let store = &ctx.app.store;
+    let Some(written) = relinked.records.iter().find(|r| r.id == user_id) else {
+        return;
+    };
+    let Some(&before) = relinked.before.get(user_id) else {
+        return;
+    };
     let (Some(user), Some(mut own)) = (
-        store.get_user(ctx.user.id.clone()).await,
+        store.get_user(user_id.to_string()).await,
         store.get_session(token.to_string()).await,
     ) else {
         return;
     };
-    if own.user_id != user.id || own.credentials_version == user.credentials_version {
+    if own.user_id != user.id
+        || own.credentials_version != before
+        || user.credentials_version != written.credentials_version
+    {
         return;
     }
-    own.credentials_version = user.credentials_version;
+    own.credentials_version = written.credentials_version;
     if let Err(e) = store.put_session(token.to_string(), own).await {
         warn!("The move to another Jellyfin server was made, but the session that confirmed it was not kept: {e}");
     }
@@ -2334,6 +2401,190 @@ mod tests {
         assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
     }
 
+    /// A fake Jellyfin server that lists the user sam and answers `GET /System/Info` with the id
+    /// and the version (`None` for no `Version` field) that `info` holds when it is asked, taking
+    /// the keys `fake_jellyfin_server` takes.
+    async fn changing_server(
+        info: Arc<std::sync::Mutex<(&'static str, Option<&'static str>)>>,
+    ) -> Loopback {
+        serve_fn(move |req| {
+            if !(req.contains("Token=\"jf-key\"") || req.contains("Token=\"jf-new\"")) {
+                return Reply::json(401, "{}");
+            }
+            match req.split(' ').nth(1).unwrap_or_default() {
+                "/Users" => Reply::json(200, r#"[{"Name":"sam","Id":"jf-sam"}]"#),
+                "/System/Info" => {
+                    let (id, version) = *info.lock().unwrap();
+                    let mut body = serde_json::json!({"ServerName": "home", "Id": id});
+                    if let Some(version) = version {
+                        body["Version"] = serde_json::json!(version);
+                    }
+                    Reply::json(200, body.to_string())
+                }
+                _ => Reply::json(200, r#"{"Items":[],"TotalRecordCount":0}"#),
+            }
+        })
+        .await
+    }
+
+    /// Finding 1 of the review: the writing needs Jellyfin 10.9 or later, so a move to a server
+    /// older than that is refused when the form is sent, with nothing to confirm, and again at the
+    /// confirmation, with nothing saved. A version that cannot be read refuses nothing, and the
+    /// same server at another address is never checked.
+    #[tokio::test]
+    async fn a_move_to_a_server_older_than_10_9_is_refused_when_asked_and_when_confirmed() {
+        let a = fake_jellyfin_server("srv-a").await;
+        let b_info = Arc::new(std::sync::Mutex::new(("srv-b", Some("10.8.13"))));
+        let b = changing_server(b_info.clone()).await;
+        let f = fixture_with(&with_jellyfin(&a, Some("srv-a"))).await;
+        f.app
+            .connections
+            .jellyfin
+            .set(Some(jellyfin_client_for(&a)));
+        let before = f.store.raw_ui_setting_row(SETTINGS_KEY);
+        let client = f.app.jellyfin_client.get().unwrap();
+        let ask = || async {
+            f.post("/ui/settings/jellyfin", &jellyfin_form(&b.base, "jf-new"))
+                .await
+        };
+
+        let resp = ask().await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(alert(&body_text(resp).await), JELLYFIN_TOO_OLD);
+        assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
+
+        *b_info.lock().unwrap() = ("srv-b", Some("10.11.2"));
+        let id = move_id(&body_text(ask().await).await);
+        *b_info.lock().unwrap() = ("srv-b", Some("10.8.13"));
+        let resp = f.post(CONFIRM, &format!("move={id}")).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(resp).await;
+        assert!(body.contains(JELLYFIN_TOO_OLD), "{body}");
+        assert_page_wording(&body);
+        assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
+        assert!(Arc::ptr_eq(&f.app.jellyfin_client.get().unwrap(), &client));
+        assert!(b.heads().iter().all(|h| h.starts_with("GET ")));
+
+        *b_info.lock().unwrap() = ("srv-b", Some("unstable"));
+        let id = move_id(&body_text(ask().await).await);
+        let resp = f.post(CONFIRM, &format!("move={id}")).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "an unread version refuses nothing"
+        );
+        assert_eq!(
+            f.stored().await.identity.jellyfin_server.as_deref(),
+            Some("srv-b")
+        );
+
+        let b_again =
+            changing_server(Arc::new(std::sync::Mutex::new(("srv-b", Some("10.8.1"))))).await;
+        let resp = f
+            .post(
+                "/ui/settings/jellyfin",
+                &jellyfin_form(&b_again.base, "jf-new"),
+            )
+            .await;
+        assert_eq!(
+            location(&resp),
+            "/ui/settings?saved=jellyfin",
+            "the server the record names is not checked"
+        );
+    }
+
+    /// Finding 6 of the review: `keep_session` revives only the session the move itself ended:
+    /// the move wrote this admin's record, the session held the version that record had just
+    /// before, and the stored record still holds the version the move wrote. A version raised by
+    /// anything else, a session that held another version, and a record the move did not write
+    /// leave the session alone.
+    #[tokio::test]
+    async fn keep_session_revives_only_the_session_the_move_itself_ended() {
+        let store = Store::in_memory();
+        let alex = person(&store, "Alex", Role::Admin).await;
+        let kim = person(&store, "Kim", Role::Admin).await;
+        let mut written = alex.clone();
+        written.credentials_version = alex.credentials_version + 1;
+        let relinked = crate::users::Relinked {
+            linked: vec!["Alex".into()],
+            unlinked: vec![],
+            records: vec![written.clone()],
+            before: [(alex.id.clone(), alex.credentials_version)].into(),
+        };
+        let version = |token: String| {
+            let store = store.clone();
+            async move { store.get_session(token).await.unwrap().credentials_version }
+        };
+        store.put_user(written.clone()).await.unwrap();
+
+        let token = session(&store, &alex).await;
+        keep_session(&store, &alex.id, Some(&token), &relinked).await;
+        assert_eq!(
+            version(token).await,
+            written.credentials_version,
+            "the move's own raise"
+        );
+
+        let held_other = crate::auth::new_token();
+        let other = crate::users::SessionRecord {
+            user_id: alex.id.clone(),
+            expires_at: crate::now_unix_secs() + 3600,
+            credentials_version: 7,
+        };
+        store.put_session(held_other.clone(), other).await.unwrap();
+        keep_session(&store, &alex.id, Some(&held_other), &relinked).await;
+        assert_eq!(
+            version(held_other).await,
+            7,
+            "a session that held another version"
+        );
+
+        let token = session(&store, &alex).await;
+        let mut reset = written.clone();
+        reset.credentials_version += 1;
+        store.put_user(reset).await.unwrap();
+        keep_session(&store, &alex.id, Some(&token), &relinked).await;
+        assert_eq!(version(token).await, 0, "a version raised after the move");
+
+        let token = session(&store, &kim).await;
+        let mut raised = kim.clone();
+        raised.credentials_version += 1;
+        store.put_user(raised).await.unwrap();
+        keep_session(&store, &kim.id, Some(&token), &relinked).await;
+        assert_eq!(version(token).await, 0, "a record the move did not write");
+    }
+
+    /// Finding 1: the confirmation reads the server's id again, since up to ten minutes pass after
+    /// the form was sent. A server at that address that answers another id starts no move, and
+    /// nothing is saved.
+    #[tokio::test]
+    async fn a_server_that_answers_another_id_at_the_confirmation_starts_no_move() {
+        let a = fake_jellyfin_server("srv-a").await;
+        let b_info = Arc::new(std::sync::Mutex::new(("srv-b", Some("10.11.2"))));
+        let b = changing_server(b_info.clone()).await;
+        let f = fixture_with(&with_jellyfin(&a, Some("srv-a"))).await;
+        f.app
+            .connections
+            .jellyfin
+            .set(Some(jellyfin_client_for(&a)));
+        let before = f.store.raw_ui_setting_row(SETTINGS_KEY);
+        let users = f.store.all_users().await;
+        let resp = f
+            .post("/ui/settings/jellyfin", &jellyfin_form(&b.base, "jf-new"))
+            .await;
+        let id = move_id(&body_text(resp).await);
+
+        *b_info.lock().unwrap() = ("srv-z", Some("10.11.2"));
+        let resp = f.post(CONFIRM, &format!("move={id}")).await;
+
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = body_text(resp).await;
+        assert!(body.contains(SERVER_MOVE_OTHER), "{body}");
+        assert!(!body.contains("srv-z") && !body.contains("srv-b"), "{body}");
+        assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
+        assert_eq!(f.store.all_users().await, users);
+    }
+
     /// Rule 17: clearing Jellyfin, or moving it to another server, while an admin has no local
     /// password is refused with the rule's sentence, and nothing is saved; the same server at a
     /// new address is still saved, and so is a save that does not touch Jellyfin.
@@ -2567,7 +2818,10 @@ mod tests {
                 url: Some("http://other:8096".into()),
                 ..Default::default()
             },
-            id: "srv".into(),
+            info: crate::jellyfin_client::ServerInfo {
+                id: "srv".into(),
+                version: None,
+            },
         };
         let mut s = connected();
         let read = s.clone();
@@ -2807,7 +3061,10 @@ mod tests {
         .unwrap();
         let tested = TestedServer {
             values: values("http://new:8096"),
-            id: "srv-a".into(),
+            info: crate::jellyfin_client::ServerInfo {
+                id: "srv-a".into(),
+                version: None,
+            },
         };
         let mut read = connected();
         read.jellyfin = values("http://old:8096");

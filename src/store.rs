@@ -333,8 +333,8 @@ pub struct RemovalPreview {
     pub not_in_library: Vec<(crate::vfs::MediaType, u64)>,
 }
 
-/// What a Jellyfin link writes, in one transaction ([`Store::commit_link`]).
-#[derive(Debug)]
+/// What a Jellyfin link writes, in one transaction ([`Store::commit_link`]). The server's id names
+/// a household's server, so `Debug` says only whether one is set.
 pub struct LinkCommit {
     /// The user record the link was judged against; the commit writes only while it is stored.
     pub expected: UserRecord,
@@ -350,6 +350,19 @@ pub struct LinkCommit {
     pub server: Option<String>,
     /// The time of the link: of the left records and of the leaving times it starts.
     pub now: u64,
+}
+
+impl std::fmt::Debug for LinkCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkCommit")
+            .field("expected", &self.expected)
+            .field("user", &self.user)
+            .field("removals", &self.removals)
+            .field("updates", &self.updates)
+            .field("server", &self.server.as_ref().map(|_| "<set>"))
+            .field("now", &self.now)
+            .finish()
+    }
 }
 
 /// What [`Store::commit_link`] did.
@@ -10059,6 +10072,37 @@ mod server_move_tests {
         assert_eq!(
             watch(&store, "u1", 2).await.unwrap().unwritten,
             vec![(0, 0)]
+        );
+    }
+
+    /// Finding 8 of the review: a link's commit names the server its reading is from, and its
+    /// `Debug` says only whether one is set, as `TitleWatch`'s does.
+    #[test]
+    fn a_link_commits_debug_hides_the_servers_id() {
+        let user = UserRecord {
+            id: "u1".into(),
+            name: "Sam".into(),
+            role: crate::users::Role::User,
+            password_hash: None,
+            jellyfin_user_id: Some("jf".into()),
+            jellyfin_username: Some("sam".into()),
+            created_at: 1,
+            tracking_since: Some(1),
+            credentials_version: 0,
+        };
+        let commit = LinkCommit {
+            expected: user.clone(),
+            user,
+            removals: vec![],
+            updates: vec![film(1, true, 0, Some(5))],
+            server: Some("4f1c9e2a7b3d4e5f".into()),
+            now: 9,
+        };
+        let shown = format!("{commit:?}");
+        assert!(!shown.contains("4f1c9e2a7b3d4e5f"), "{shown}");
+        assert!(
+            shown.contains("server") && shown.contains("now: 9"),
+            "{shown}"
         );
     }
 

@@ -494,14 +494,15 @@ pub async fn refresh_jellyfin_name(
 }
 
 /// Who a move to another Jellyfin server links again and who it leaves unlinked (rule 37), by
-/// their names in the service, each list sorted without regard to case; and the user records as
-/// the move writes them (`Store::begin_server_move`): every user who had a link, with it made
-/// again or removed.
+/// their names in the service, each list sorted without regard to case; the user records as the
+/// move writes them (`Store::begin_server_move`): every user who had a link, with it made again or
+/// removed; and the credentials version each of those records had as it was read, by user id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Relinked {
     pub linked: Vec<String>,
     pub unlinked: Vec<String>,
     pub(crate) records: Vec<UserRecord>,
+    pub(crate) before: std::collections::HashMap<String, u64>,
 }
 
 /// Rule 37: make each user's Jellyfin link again on the new server, whose accounts are
@@ -542,8 +543,12 @@ pub async fn relink_by_name(
         linked: Vec::new(),
         unlinked: Vec::new(),
         records: Vec::new(),
+        before: std::collections::HashMap::new(),
     };
     for (user, account) in chosen {
+        relinked
+            .before
+            .insert(user.id.clone(), user.credentials_version);
         let mut record = user.clone();
         match account.filter(|a| chosen_by[a.id.as_str()] == 1) {
             Some(account) => {

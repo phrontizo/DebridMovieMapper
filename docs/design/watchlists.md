@@ -222,20 +222,22 @@ Watch marks on such an item are recorded, but they put a title on a list only if
 
 ### Writing to a new Jellyfin server
 
-The service writes to Jellyfin only after a change of server, which rules 37 to 44 of the settings design describe and the owner decided on 29 November 2026; writing to players in general stays stage 3.
+The service writes to Jellyfin only after a change of server, or a link on the users page to a server other than the one a user's state was read from, which rules 37 to 44 of the settings design describe and the owner decided on 29 November 2026; writing to players in general stays stage 3.
 A new server reports every item it holds as unplayed for its accounts, and before this an unplayed report cleared the stored mark.
+The writes need Jellyfin 10.9 or later, so a move to an older server is refused, when the form is sent and again when the move is confirmed.
 
 - Each user's stored state records the server it was last in step with (`jellyfin_sync.rs`, `watch_state.rs`).
   A state stored before that was kept counts as in step with the server the settings record names, and the first sync records it, so a deployment that never changes server writes nothing to Jellyfin.
 - A confirmed move to another server links each user again by their Jellyfin user name and notes every stored mark as still to be written there.
   So does a link on the users page to a server other than the one the user's state was read from.
-- After each full read, the service writes each linked user's unwritten marks to the server: a played mark with its date and a resume position, for every item the server holds, at most 100 items a run.
+- In each full read, once a linked user's reading is stored, the service writes that user's unwritten marks to the server from the same reading: a played mark with its date and a resume position with its date, for every item the server holds, at most 100 items a run.
   An item the server does not hold yet is written once the server reports it.
 - Until an item is written, an unplayed report from the server does not clear the stored mark.
   Once it is written, an unplayed report means the user marked it unplayed there, as before.
 - A played mark is never undone on either side, and of two resume positions the later one wins on both sides.
-  A position is written without its time, so the server keeps its own time for the item, and the service then stores that time.
 - A write that fails is tried again at the next sync, and nothing is cleared on a failure.
+  A write the server refuses for its item skips that item, three such refusals in a row end the writing for the run with a warning that the writes need Jellyfin 10.9 or later, and any other failure ends it at once.
+- Each write comes back as an event when the Webhook plugin is set up, so after a run that wrote, the next sync reads in full whatever events arrived, and the writing keeps the sync's interval.
 
 ## Users and sign-in
 

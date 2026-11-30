@@ -1863,10 +1863,10 @@ mod tests {
         );
         assert_eq!(state(kim.id.clone()).await, (true, false));
 
-        assert_eq!(
-            crate::jellyfin_sync::write_outstanding(&f.app, 9000).await,
-            1
-        );
+        let client = f.app.jellyfin_client.get().unwrap();
+        let run =
+            crate::jellyfin_sync::sync_all(&f.store, &client, &f.app.jellyfin_gate, 9000).await;
+        assert_eq!(run.written, 1);
         let writes: Vec<String> = jellyfin
             .requests
             .lock()
@@ -1886,5 +1886,89 @@ mod tests {
             serde_json::json!({"Played": true, "LastPlayedDate": "1970-01-01T00:08:20Z"})
         );
         assert_eq!(state(jo.id).await, (true, false));
+    }
+
+    /// Decision 3 on this page: on a deployment that never moved, adding a linked user and linking
+    /// one whose stored marks have no server recorded send Jellyfin nothing but GET requests, and
+    /// note no mark as unwritten; nor does the next run of the sync, which would write any.
+    #[tokio::test]
+    async fn an_add_and_a_link_on_a_deployment_that_never_moved_send_only_get_requests() {
+        const SERVER: &str = "aaaa0000aaaa0000aaaa0000aaaa0000";
+        const JO: &str = "10000000000000000000000000000001";
+        const KIM: &str = "10000000000000000000000000000002";
+        let jellyfin = serve_fn(move |req| {
+            let line = req.lines().next().unwrap_or_default();
+            if line.starts_with("GET /Users ") {
+                return Reply::json(
+                    200,
+                    format!(r#"[{{"Name":"jo","Id":"{JO}"}},{{"Name":"kim","Id":"{KIM}"}}]"#),
+                );
+            }
+            if line.starts_with("POST ") {
+                return Reply::json(200, "{}");
+            }
+            let items = if line.contains("includeItemTypes=Series") {
+                vec![]
+            } else {
+                vec![serde_json::json!({
+                    "Id": "f0000000000000000000000000000001", "Type": "Movie",
+                    "ProviderIds": {"Tmdb": "45745"},
+                    "UserData": {"Played": false, "PlaybackPositionTicks": 0}
+                })]
+            };
+            let body = serde_json::json!({"Items": items, "TotalRecordCount": items.len()});
+            Reply::json(200, body.to_string())
+        })
+        .await;
+        let f = fixture(Some(&jellyfin.base)).await;
+        let mut record = crate::settings::Settings::default();
+        record.identity.jellyfin_server = Some(SERVER.into());
+        crate::settings::save(&f.store, &record).await.unwrap();
+        let kim = person(&f.store, "Kim", Role::User).await;
+        let played = |tmdb_id| crate::watch_state::WatchUpdate {
+            media_type: MediaType::Movie,
+            tmdb_id,
+            item: crate::watch_state::ItemWatch {
+                season: 0,
+                episode: 0,
+                played: true,
+                position_secs: 0,
+                last_played_at: Some(600),
+            },
+        };
+        f.store
+            .merge_watch(kim.id.clone(), vec![played(45745), played(7)])
+            .await
+            .unwrap();
+
+        let resp = f
+            .post(
+                "/ui/users/add",
+                &format!("name=Jo&role=user&password=password1&jellyfin={JO}"),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let resp = f
+            .post(
+                &format!("/ui/users/{}/link", kim.id),
+                &format!("jellyfin={KIM}"),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let client = f.app.jellyfin_client.get().unwrap();
+        let run =
+            crate::jellyfin_sync::sync_all(&f.store, &client, &f.app.jellyfin_gate, 9000).await;
+
+        assert_eq!(run.written, 0);
+        let requests = jellyfin.requests.lock().unwrap().clone();
+        assert!(
+            requests.iter().all(|r| r.starts_with("GET ")),
+            "{requests:#?}"
+        );
+        let rows = f.store.all_watch().await;
+        assert!(!rows.is_empty());
+        for (user, _, id, w) in rows {
+            assert!(w.unwritten.is_empty(), "{user} {id}");
+        }
     }
 }

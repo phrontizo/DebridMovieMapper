@@ -22,6 +22,9 @@ The routes and fields below were checked against Jellyfin 10.11.11, except the s
 `users()` is `GET /Users` with the API key, and returns each account's `Id` and `Name`.
 
 `server_id()` is `GET /System/Info` with the API key, and returns the answer's `Id`, the server's own id, as text exactly as Jellyfin sends it.
+`server_info()` is the same request, and returns that id with the server's version: `major.minor` of the answer's `Version`, or none when it cannot be read so (`server_info_reads_the_id_and_the_version_the_writes_need`).
+`ServerInfo::takes_writes` says whether the server can take the two writes below: one known to be older than `WRITES_FROM` (10.9) cannot, and one whose version could not be read refuses nothing.
+`ServerInfo`'s `Debug` hides the id.
 The settings record keeps it to tell a new address or key for the same server from another server (rule 16), so it is never logged, put in an error or shown.
 In Jellyfin 10.11's source (`SystemController`, `SystemManager`) the route needs the `FirstTimeSetupOrIgnoreParentalControl` policy, which an API key meets as an administrator, and its `Id` is the server's `SystemId`, as is the `Id` of the anonymous `GET /System/Info/Public`; the client uses the authenticated route, so the id comes from an answer the configured key was accepted for.
 The answer is read as JSON without a typed field, so no decode error can quote a part of it, and an answer without an `Id` is an `AppError::Upstream` that quotes nothing.
@@ -64,13 +67,14 @@ The sign-in is tested only against the loopback server, so its 401 and 403 handl
 
 ## Writes
 
-The two writes are the only requests besides the notification and the sign-in that are not a GET, and only `jellyfin_sync::write_outstanding` sends them, after a move to another server (`jellyfin_sync.md`).
+The two writes are the only requests besides the notification and the sign-in that are not a GET, and only `jellyfin_sync::write_outstanding` sends them, after a move to another server or a link on a server other than the one a user's state was read from (`jellyfin_sync.md`).
 Both are `POST /UserItems/{itemId}/UserData?userId=…` with the API key and a JSON body, Jellyfin 10.11's `ItemsController.UpdateItemUserData`.
+The route is in Jellyfin's `release-10.9.z` and not in `release-10.8.z`, so the writes need Jellyfin 10.9 or later (`WRITES_FROM`); an older server answers every write with a 404, and a move to one is refused (`ui.md`).
 In 10.11's source (`UserDataManager.SaveUserData` with an `UpdateUserItemDataDto`) that request sets only the fields the body holds, and an API key may send it for any user, since it counts as an administrator (`RequestHelpers.GetUserId`, `AssertCanUpdateUser`).
 `mark_played(user_id, item_id, played_at)` sends `Played: true` and, when the mark has a date, `LastPlayedDate` in UTC to the second (`mark_played_sends_the_played_mark_with_its_date_to_the_users_item`).
 A mark with no date sends no date, so the item stays undated there.
-`set_resume(user_id, item_id, position_secs)` sends `PlaybackPositionTicks` alone, the seconds times 10,000,000, and 0 clears the position (`set_resume_sends_the_position_in_ticks_and_nothing_else`).
-It sends no time, so Jellyfin keeps the `LastPlayedDate` it holds for the item.
+`set_resume(user_id, item_id, position_secs, played_at)` sends `PlaybackPositionTicks`, the seconds times 10,000,000, with 0 clearing the position, and, when the position has a time, `LastPlayedDate` in UTC to the second (`set_resume_sends_the_position_in_ticks_and_its_time_when_it_has_one`).
+Jellyfin orders a user's "Continue Watching" by that date, so a position written with no date would land at the end of the row.
 
 The route Jellyfin's clients use to mark an item played, `POST /UserPlayedItems/{itemId}?datePlayed=…` (`PlaystateController.MarkPlayedItem`), is not used.
 It adds one to the play count whenever it is given a date, resets the resume position, and logs a session for the API key against the user (`RequestHelpers.GetSession`).

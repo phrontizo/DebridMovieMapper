@@ -559,18 +559,23 @@ pub(crate) async fn test_tmdb_at(key: &str, base: &str) -> Result<(), Connection
     tmdb_test(key, &Endpoints::at(base)).await
 }
 
-/// Rule 12 for Jellyfin: read its users, then the server's id (`JellyfinClient::server_id`), with
-/// a client of its own and GET requests only, within [`TEST_BOUND`]. It never signs in. The
-/// server's id, which the caller keeps as the record's identity and never shows; or why the
-/// address or key cannot be used. A blank address or key is refused without a request. `url` is
-/// the base address, so the tests point it at a loopback server.
-pub async fn test_jellyfin(url: &str, key: &str, mount: &str) -> Result<String, ConnectionFailure> {
+/// Rule 12 for Jellyfin: read its users, then the server's id and version
+/// (`JellyfinClient::server_info`), with a client of its own and GET requests only, within
+/// [`TEST_BOUND`]. It never signs in. What the server said, whose id the caller keeps as the
+/// record's identity and never shows, and whose version a move checks; or why the address or key
+/// cannot be used. A blank address or key is refused without a request. `url` is the base address,
+/// so the tests point it at a loopback server.
+pub async fn test_jellyfin(
+    url: &str,
+    key: &str,
+    mount: &str,
+) -> Result<crate::jellyfin_client::ServerInfo, ConnectionFailure> {
     let (url, key) = (not_blank(url)?, not_blank(key)?);
     let client = JellyfinClient::new(url.to_string(), key.to_string(), mount.trim().to_string())
         .map_err(|_| ConnectionFailure::Refused)?;
     within_bound(TEST_BOUND, async {
         client.users().await?;
-        client.server_id().await
+        client.server_info().await
     })
     .await
 }
@@ -1583,7 +1588,9 @@ mod tests {
     async fn test_jellyfin_reads_the_users_and_the_server_id_with_gets_only() {
         let server = serve_fn(jellyfin_answer).await;
         assert_eq!(
-            test_jellyfin(&server.base, "jf-key", "/media").await,
+            test_jellyfin(&server.base, "jf-key", "/media")
+                .await
+                .map(|info| info.id),
             Ok("0123456789abcdef0123456789abcdef".to_string())
         );
         let heads = server.heads();
@@ -1975,7 +1982,9 @@ mod tests {
 
         let jellyfin = serve_fn(jellyfin_answer).await;
         assert_eq!(
-            test_jellyfin(&format!(" {} ", jellyfin.base), " jf-key\n", " /media ").await,
+            test_jellyfin(&format!(" {} ", jellyfin.base), " jf-key\n", " /media ")
+                .await
+                .map(|info| info.id),
             Ok("0123456789abcdef0123456789abcdef".to_string())
         );
         assert!(

@@ -297,6 +297,36 @@ impl JellyfinClient {
     }
 }
 
+/// The first Jellyfin version with the route the two writes use, `POST /UserItems/{itemId}/UserData`
+/// (it is in `release-10.9.z` and not in `release-10.8.z`).
+pub const WRITES_FROM: (u32, u32) = (10, 9);
+
+/// What `GET /System/Info` says of a server: its id and its version as `(major, minor)`, `None`
+/// when the answer's `Version` cannot be read so. The id names a household's server, so `Debug`
+/// says only whether it is set.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ServerInfo {
+    pub id: String,
+    pub version: Option<(u32, u32)>,
+}
+
+impl ServerInfo {
+    /// Whether the server can take the two writes: a version older than [`WRITES_FROM`] cannot,
+    /// and one that could not be read refuses nothing.
+    pub fn takes_writes(&self) -> bool {
+        self.version.is_none_or(|v| v >= WRITES_FROM)
+    }
+}
+
+impl std::fmt::Debug for ServerInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerInfo")
+            .field("id", &"<redacted>")
+            .field("version", &self.version)
+            .finish()
+    }
+}
+
 /// A Jellyfin account, as `GET /Users` lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JellyfinUser {
@@ -458,6 +488,16 @@ fn series_tmdb_ids(series: Vec<WireSeries>) -> HashMap<String, u64> {
 fn unix_secs(date: &str) -> Option<u64> {
     let time = chrono::DateTime::parse_from_rfc3339(date).ok()?;
     u64::try_from(time.timestamp()).ok()
+}
+
+/// Unix seconds `at` as the `LastPlayedDate` a write sends: UTC to the second, with a `Z`, which
+/// Jellyfin reads as UTC. A time out of range is an error of the write `what`, with no request.
+fn utc_date(what: &str, at: u64) -> Result<String, AppError> {
+    let date = i64::try_from(at)
+        .ok()
+        .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
+        .ok_or_else(|| AppError::Upstream(format!("Jellyfin {what}: the date is out of range")))?;
+    Ok(date.format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
 /// Whether two item or user ids name the same thing. Jellyfin writes an id as 32 hex digits, and a
@@ -700,13 +740,26 @@ impl JellyfinClient {
     /// household's server, so it is never logged, put in an error or shown. The request is sent
     /// once, with no retry: the scan tick that reads it tries again at its next run.
     pub async fn server_id(&self) -> Result<String, AppError> {
+        Ok(self.server_info().await?.id)
+    }
+
+    /// The server's id, as [`Self::server_id`] reads it, and its version, both from one
+    /// `GET /System/Info` sent once: the version is `major.minor` of the answer's `Version`, or
+    /// `None` when that cannot be read so. A move to another server checks it, since the two
+    /// writes need [`WRITES_FROM`] or later.
+    pub async fn server_info(&self) -> Result<ServerInfo, AppError> {
         // Decoded as a `Value`, so no decode error can quote a field of the answer.
         let info: serde_json::Value = self
             .get_json_retrying("server information", "/System/Info", &[], 0)
             .await?;
-        crate::provider::id_text(&info["Id"]).ok_or_else(|| {
+        let id = crate::provider::id_text(&info["Id"]).ok_or_else(|| {
             AppError::Upstream("Jellyfin server information: the answer holds no id".to_string())
-        })
+        })?;
+        let version = info["Version"].as_str().and_then(|v| {
+            let mut parts = v.trim().split('.');
+            Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+        });
+        Ok(ServerInfo { id, version })
     }
 
     /// Every account on the Jellyfin server.
@@ -836,26 +889,22 @@ impl JellyfinClient {
     ) -> Result<(), AppError> {
         let mut fields = serde_json::json!({ "Played": true });
         if let Some(at) = played_at {
-            let date = i64::try_from(at)
-                .ok()
-                .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
-                .ok_or_else(|| {
-                    AppError::Upstream("Jellyfin played mark: the date is out of range".into())
-                })?;
-            fields["LastPlayedDate"] =
-                serde_json::json!(date.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+            fields["LastPlayedDate"] = serde_json::json!(utc_date("played mark", at)?);
         }
         self.write_user_data("played mark", user_id, item_id, fields)
             .await
     }
 
     /// Set the position the user `user_id` resumes the item `item_id` from, in whole seconds (0
-    /// for none): `PlaybackPositionTicks` alone, to the route [`Self::mark_played`] uses.
+    /// for none), reached at `played_at` (unix seconds) when given: `PlaybackPositionTicks` and,
+    /// with a time, `LastPlayedDate` in UTC to the second, to the route [`Self::mark_played`] uses.
+    /// Jellyfin orders a user's "Continue Watching" by that date.
     pub async fn set_resume(
         &self,
         user_id: &str,
         item_id: &str,
         position_secs: u64,
+        played_at: Option<u64>,
     ) -> Result<(), AppError> {
         let ticks = i64::try_from(position_secs)
             .ok()
@@ -863,13 +912,12 @@ impl JellyfinClient {
             .ok_or_else(|| {
                 AppError::Upstream("Jellyfin resume position: the position is out of range".into())
             })?;
-        self.write_user_data(
-            "resume position",
-            user_id,
-            item_id,
-            serde_json::json!({ "PlaybackPositionTicks": ticks }),
-        )
-        .await
+        let mut fields = serde_json::json!({ "PlaybackPositionTicks": ticks });
+        if let Some(at) = played_at {
+            fields["LastPlayedDate"] = serde_json::json!(utc_date("resume position", at)?);
+        }
+        self.write_user_data("resume position", user_id, item_id, fields)
+            .await
     }
 
     /// The two writes' request: `fields` as JSON to `POST /UserItems/{item_id}/UserData` with
@@ -2259,17 +2307,24 @@ mod tests {
         assert_eq!(sent[1].3, serde_json::json!({"Played": true}));
     }
 
-    /// `set_resume` sends only `PlaybackPositionTicks`, the position in ticks of 100 ns, to the
-    /// same route: Jellyfin changes no other field of the user's data for the item.
+    /// `set_resume` sends `PlaybackPositionTicks`, the position in ticks of 100 ns, and the time
+    /// it was reached as `LastPlayedDate` in UTC to the second when it has one, to the same route:
+    /// Jellyfin changes no other field of the user's data for the item. With no time it sends the
+    /// position alone.
     #[tokio::test]
-    async fn set_resume_sends_the_position_in_ticks_and_nothing_else() {
+    async fn set_resume_sends_the_position_in_ticks_and_its_time_when_it_has_one() {
         let server = write_server().await;
-        client_for(&server.base)
-            .set_resume(USER_ID, SINTEL_ID, 600)
+        let client = client_for(&server.base);
+        client
+            .set_resume(USER_ID, SINTEL_ID, 600, None)
+            .await
+            .unwrap();
+        client
+            .set_resume(USER_ID, S01E02_ID, 60, Some(1_794_000_000))
             .await
             .unwrap();
         let sent = writes_sent(&server);
-        assert_eq!(sent.len(), 1);
+        assert_eq!(sent.len(), 2);
         assert_eq!(
             sent[0].0,
             format!("POST /UserItems/{SINTEL_ID}/UserData?userId={USER_ID} HTTP/1.1")
@@ -2282,6 +2337,52 @@ mod tests {
             sent[0].3,
             serde_json::json!({"PlaybackPositionTicks": 6_000_000_000_i64})
         );
+        assert_eq!(
+            sent[1].0,
+            format!("POST /UserItems/{S01E02_ID}/UserData?userId={USER_ID} HTTP/1.1")
+        );
+        assert_eq!(
+            sent[1].3,
+            serde_json::json!({
+                "PlaybackPositionTicks": 600_000_000_i64,
+                "LastPlayedDate": "2026-11-06T21:20:00Z"
+            })
+        );
+    }
+
+    /// `server_info` reads the server's id and its version from `GET /System/Info`, sent once.
+    /// The version is `major.minor` of the `Version` it answers; one that cannot be read so is
+    /// none. Only a version known to be older than 10.9, which has no route for the two writes,
+    /// cannot take them.
+    #[tokio::test]
+    async fn server_info_reads_the_id_and_the_version_the_writes_need() {
+        use std::sync::atomic::Ordering;
+        for (version, read) in [
+            (Some("10.11.0"), Some((10, 11))),
+            (Some("10.9.2"), Some((10, 9))),
+            (Some("10.8.13"), Some((10, 8))),
+            (Some("11.0"), Some((11, 0))),
+            (Some("unstable"), None),
+            (None, None),
+        ] {
+            let mut info = serde_json::json!({"ServerName": "home", "Id": "4f1c9e2a"});
+            if let Some(version) = version {
+                info["Version"] = serde_json::json!(version);
+            }
+            let server = serve_fn(move |_| Reply::json(200, info.to_string())).await;
+            let got = client_for(&server.base).server_info().await.unwrap();
+            assert_eq!(got.id, "4f1c9e2a");
+            assert_eq!(got.version, read, "{version:?}");
+            assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+            assert!(server.heads()[0].starts_with("GET /System/Info "));
+            assert_eq!(
+                got.takes_writes(),
+                !matches!(read, Some(v) if v < WRITES_FROM),
+                "{version:?}"
+            );
+            assert!(!format!("{got:?}").contains("4f1c9e2a"), "{got:?}");
+        }
+        assert_eq!(WRITES_FROM, (10, 9));
     }
 
     /// A write is sent once: the next sync tries it again. A status that fails it is an
@@ -2301,7 +2402,7 @@ mod tests {
         let (results, logs) = crate::test_log::capture_async(tracing::Level::TRACE, async {
             (
                 client.mark_played(USER_ID, SINTEL_ID, Some(1)).await,
-                client.set_resume(USER_ID, SINTEL_ID, 60).await,
+                client.set_resume(USER_ID, SINTEL_ID, 60, None).await,
             )
         })
         .await;
@@ -2337,7 +2438,10 @@ mod tests {
         drop(gone);
         // What a log line shows of it: its Display. (A connect error's `Debug` names the socket
         // address, as every read's does, so no log line formats one that way.)
-        let err = client.set_resume(USER_ID, SINTEL_ID, 60).await.unwrap_err();
+        let err = client
+            .set_resume(USER_ID, SINTEL_ID, 60, None)
+            .await
+            .unwrap_err();
         let text = err.to_string();
         assert!(
             !text.contains("s3cret-k3y") && !text.contains(&address),
@@ -2359,7 +2463,7 @@ mod tests {
             (USER_ID, &format!("{SINTEL_ID}?x=1")[..]),
         ] {
             assert!(client.mark_played(user, item, None).await.is_err());
-            assert!(client.set_resume(user, item, 60).await.is_err());
+            assert!(client.set_resume(user, item, 60, None).await.is_err());
         }
         assert!(server.heads().is_empty(), "{:?}", server.heads());
     }

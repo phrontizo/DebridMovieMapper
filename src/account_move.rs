@@ -43,11 +43,17 @@ pub const RUN_EVERY: Duration = Duration::from_secs(15 * 60);
 /// at all) before the release is given up, so a move always ends.
 pub const MAX_FAILED_ADDS: u32 = 3;
 
-/// The run gate: a read-write lock that every run which reads the debrid account and then writes
-/// records or sends deletes holds for reading from its start to its end, and that a switch to
-/// another account takes for writing. No run therefore lists one account and acts after the switch
-/// to another. While a switch waits, [`Self::switch_waiting`] is true, and the runs that loop over
-/// titles stop at their next one, so the wait is short.
+/// A run gate: a read-write lock between the runs that read a connection's far side and then act
+/// on what they read, which hold it for reading from start to end, and a switch to another far
+/// side, which takes it for writing. No run therefore reads one side and acts after the switch to
+/// another. While a switch waits, [`Self::switch_waiting`] is true, and the runs that loop stop at
+/// their next step, so the wait is short.
+///
+/// The service has two. `AppState::run_gate` is the debrid account's: the runs that read the
+/// account and then write records or send deletes hold it, and a move to another account
+/// ([`start`], [`save_over_empty_library`]) switches it. `AppState::jellyfin_gate` is the Jellyfin
+/// server's: the runs that read the server and write the store, or read the store and write the
+/// server, hold it, and a move to another server (`jellyfin_sync::move_to_server`) switches it.
 ///
 /// The lock queues fairly: once a switch waits, a run that asks for the gate waits behind it. So no
 /// holder may ask for the gate again while it holds it, and nothing that holds it for reading may

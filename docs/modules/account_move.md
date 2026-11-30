@@ -40,8 +40,9 @@ A media server is told the files went, and told of each one again as it comes ba
 
 ## The run gate
 
-`RunGate` is an async read-write lock on `AppState::run_gate`.
-A second one, `AppState::jellyfin_gate`, does the same for the Jellyfin server, between the runs that read the server and write the store, or the other way round, and a move to another server (`jellyfin_sync.md`); this section is about the first.
+`RunGate` is an async read-write lock between the runs that read a connection's far side and then act on what they read, and a switch to another far side; its doc comment describes both of its uses.
+`AppState::run_gate` is the debrid account's, which this section is about.
+The second, `AppState::jellyfin_gate`, does the same for the Jellyfin server, between the runs that read the server and write the store, or the other way round, and a move to another server (`jellyfin_sync.md`).
 Each run that reads the debrid account and then writes records or sends deletes holds it for reading from its start to its end, and a switch takes it for writing, so no run lists one account and acts after the switch to another (`a_scan_tick_in_flight_ends_before_the_switch_and_acts_on_nothing_after_it`).
 The holders are a scan tick (`tasks::run_scan_loop`), a reconcile run and an episode run (`scheduler::reconcile_job`, `scheduler::episode_job`), an upgrade pass (`upgrade::run_upgrade_once`), `run_once`, and an instant repair a WebDAV read starts (inside `RepairManager::try_instant_repair`, `repair.md`); a WebDAV read itself does not hold it.
 While a switch waits, `RunGate::switch_waiting` is true, and each holder stops at its next checkpoint, so the switch waits only for the work in hand (`an_upgrade_pass_stops_at_its_next_title_when_a_move_is_waiting`).
