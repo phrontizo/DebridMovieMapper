@@ -22,6 +22,10 @@ Every episode of the seasons above 0 before the last episode's season has aired,
 A show numbered straight through gives a later season's episodes numbers above that season's count, and then the episode number is the count.
 The count is never more than `episode_count`, and a show with no last episode has aired none.
 A last episode with no season or episode number, or one in season 0, which says nothing of the regular episodes, gives no aired count, and so does a response that lists no seasons (`parse_title_card_counts_the_regular_episodes_that_have_aired`).
+From the same reading, `last_season` (a `LastSeason`) holds the season of the last episode to air and whether TMDB lists more episodes of that season than have aired.
+The episodes aired in that season are the last one's number, or, for a show numbered straight through, that number less the episodes of the seasons before it.
+A show with nothing aired gives season 0 with none more to air.
+`last_season` is `None` when the aired count is, and when the last episode's season is not in the response's `seasons` (`parse_title_card_reads_the_season_of_the_last_episode_to_air`).
 `poster(size, file)` fetches an image from the image host (`image_base`, default `https://image.tmdb.org/t/p`) with a plain GET.
 It does not use the API's pacing or retry budget, and any non-2xx status is an error.
 It returns an error without a request when `size` or `file` is empty or contains `/`, `\`, `..`, `?`, `#` or `%`.

@@ -707,8 +707,17 @@ The page answers 404 when `titles::ensure_title_for_page` returns nothing and th
 A title the library holds or a list names is shown without a title record, named as the library page names it.
 When the lists cannot be read, the page answers 503 with "The library could not be read. Try again."
 It shows the poster, the name and year, whether the title is a movie or a show, the card's reason as its status, and the overview.
-The line under the name reads "Movie", "Show (ended)" (TMDB's ended or cancelled), "Show (still running)" (returning, or in production), or "Show" alone for a show TMDB lists as planned or as a pilot, one with a status the service does not read, and one with no status in its record.
-A show whose record names a next episode gets a line under that: "S01E05 airs on 30 Nov 2026", or "S01E05 airs today"; once the episode's day has passed, by the date in UTC, the line is gone.
+The line under the name reads "Movie", "Show (ended)" (TMDB's ended or cancelled), a running show's line (returning, or in production), or "Show" alone for a show TMDB lists as planned or as a pilot, one with a status the service does not read, and one with no status in its record.
+A running show's line says which season is coming, from the record's next episode and the season of its last episode to air (`kind_lines` and `season_coming`), taking the first case that holds:
+
+1. The next episode airs today or later, by the date in UTC, in a season after the last episode's: "Show (season 2 coming on 14 Jan 2027)", or "Show (season 2 starts today)" on the day.
+   A show with nothing aired yet waits for season 1, so its first episode's day gives "Show (season 1 coming on 1 Feb 2027)".
+2. No episode is known to air today or later, and every episode TMDB lists of the last episode's season has aired: "Show (season 2 coming soon)", one season after the last episode's, or "Show (season 1 coming soon)" when nothing has aired.
+3. Otherwise a season is under way, and the line reads "Show (still running)".
+
+The line reads "Show (still running)" too when the record holds no last season, so it cannot tell which case holds: a record fetched before it held one, or one for which TMDB's answer gave none, such as a last episode without an episode number (`tmdb_client.md`).
+A show whose record names a next episode gets a second line: "S01E05 airs on 30 Nov 2026", or "S01E05 airs today"; once the episode's day has passed, by the date in UTC, the line is gone.
+It is left out in case 1, where the line above already names the day.
 A title whose record has a trailer links to it under the overview, "Trailer on YouTube", opening `https://www.youtube.com/watch?v={key}` in a new tab with `rel="noopener noreferrer"`.
 A stored key that is no YouTube id (`tmdb_client::is_youtube_key`) is never put in the link.
 A viewer who does not list the title gets "Add to my list".

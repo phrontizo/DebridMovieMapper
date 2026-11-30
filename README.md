@@ -358,6 +358,7 @@ The navigation has Library, My watchlist, Search and, for an admin, Users, Finis
 - My watchlist lists your entries with your progress and how each got on the list, and below them the titles that left your list in the last 7 days.
 - A title's page shows who lists it and why, what the library holds and, for a title it does not hold, what is available to fetch.
   A show's page says whether the show has ended or is still running and, when TMDB lists one, when its next episode airs.
+  Between two seasons of a running show it says which season is coming and when, such as "season 2 coming on 14 Jan 2027", or "season 2 coming soon" while TMDB gives no date.
   A title with a trailer on TMDB links to it on YouTube.
   Any signed-in user can open any title's page, and every signed-in user sees there who lists the title and how far each of them has got.
   An admin can add the title to, or take it off, another user's list from there.

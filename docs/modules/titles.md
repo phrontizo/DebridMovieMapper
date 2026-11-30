@@ -2,15 +2,16 @@
 
 The details of a title that the UI shows, cached from TMDB.
 `TitleRecord` holds the title, year, show status (`None` for a movie), overview, poster path, IMDB id, episode count (every regular episode TMDB lists, `None` for a movie) and `fetched_at`.
-It also holds how many of a show's regular episodes have aired (`aired_episode_count`, see `tmdb_client.md`), a show's next episode (`tmdb_client::NextEpisode`: season, episode and air date), the YouTube id of the title's trailer, and `details_version`.
-Those four are `#[serde(default)]`, so a row written before they existed reads with none of them and needs no schema step.
-`details_version` is `TITLE_DETAILS_VERSION` (2) in a record fetched from TMDB, 1 in a row fetched before the aired count, and 0 in an older row and in a record made without a fetch.
+It also holds how many of a show's regular episodes have aired (`aired_episode_count`, see `tmdb_client.md`), the season of its last episode to air and whether more of that season is to come (`last_season`, a `tmdb_client::LastSeason`), a show's next episode (`tmdb_client::NextEpisode`: season, episode and air date), the YouTube id of the title's trailer, and `details_version`.
+Those five are `#[serde(default)]`, so a row written before they existed reads with none of them and needs no schema step.
+`details_version` is `TITLE_DETAILS_VERSION` (3) in a record fetched from TMDB, 2 in a row fetched before the last season, 1 in one fetched before the aired count, and 0 in an older row and in a record made without a fetch.
+A title's page says from the last season and the next episode which season of a running show is coming (`ui.md`).
 The pages count a user's watched episodes out of the aired count, while the list rules' finished estimate keeps the episode count (`watchlist::show_probably_finished_from`).
 `Store` keeps one record per title in the `titles` table (see `store.md`).
 `TITLE_MAX_AGE_SECS` is seven days.
 `ensure_title` returns the cached record while it is younger than that, and otherwise fetches a fresh one with `TmdbClient::title_card` and stores it.
 A failed fetch returns the stale record, or `None` when there is none.
-`ensure_title_for_page` is the same for a title's own page, which shows the next episode, the trailer and the watched count out of the aired episodes.
+`ensure_title_for_page` is the same for a title's own page, which shows the next episode, the season coming, the trailer and the watched count out of the aired episodes.
 It also fetches again a record whose `details_version` is below `TITLE_DETAILS_VERSION`, and one whose next episode has aired since the record was fetched (`current_for_page`, comparing dates in UTC).
 A record fetched after that episode's day is kept, so a show TMDB has not moved on costs a single request however often its page is opened.
 The list rules and the other pages use `ensure_title`, so neither rule costs them a request.

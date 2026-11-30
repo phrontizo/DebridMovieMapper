@@ -177,6 +177,10 @@ pub struct TitleCard {
     /// Of those, the ones that have aired, by `last_episode_to_air`; `None` for a movie, for a show
     /// that lists no seasons, and for one whose last episode cannot be read.
     pub aired_episode_count: Option<u32>,
+    /// The season of the last episode to air, by the same `last_episode_to_air`; `None` for a
+    /// movie, for a show that lists no seasons, for one whose last episode cannot be read, and for
+    /// one whose last episode is in a season TMDB does not list.
+    pub last_season: Option<LastSeason>,
     /// A show's next episode, when TMDB lists one with a date; `None` for a movie.
     pub next_episode: Option<NextEpisode>,
     /// The YouTube id of the title's trailer, when TMDB lists one.
@@ -191,6 +195,17 @@ pub struct NextEpisode {
     pub episode: u32,
     /// The day it airs, `YYYY-MM-DD` as TMDB gives it, checked to be a real date.
     pub air_date: String,
+}
+
+/// The season of a show's last episode to air, from `last_episode_to_air`. It is stored in a
+/// title record (`titles::TitleRecord`), so its fields follow the rule on stored types in
+/// `store.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LastSeason {
+    /// The season, above 0; 0 when no regular episode has aired.
+    pub season: u32,
+    /// Whether TMDB lists more episodes of that season than have aired. False for season 0.
+    pub more_to_air: bool,
 }
 
 /// The error a request returns while the client has no key: a 401, as TMDB answers a rejected
@@ -851,6 +866,9 @@ pub(crate) fn parse_title_card(v: &serde_json::Value, kind: crate::vfs::MediaTyp
         .zip(episode_count)
         .zip(last_aired)
         .map(|((seasons, total), last)| aired_episode_count(last, seasons, total));
+    let last_season = seasons
+        .zip(last_aired)
+        .and_then(|(seasons, last)| season_of_last_aired(last, seasons));
     TitleCard {
         title: text(name_key).unwrap_or_default(),
         year: text(date_key)
@@ -862,6 +880,7 @@ pub(crate) fn parse_title_card(v: &serde_json::Value, kind: crate::vfs::MediaTyp
         imdb_id: v.get("external_ids").and_then(parse_external_ids),
         episode_count,
         aired_episode_count,
+        last_season,
         next_episode: is_show.then(|| parse_next_episode(v)).flatten(),
         trailer_key: parse_trailer_key(v),
     }
@@ -910,20 +929,51 @@ fn aired_episode_count(last: LastAired, seasons: &[serde_json::Value], total: u3
     let LastAired::Episode { season, episode } = last else {
         return 0;
     };
-    let before: u64 = seasons
-        .iter()
-        .filter(|s| (1..season).contains(&season_number(s)))
-        .filter_map(season_episode_count)
-        .sum();
-    let in_its_season = seasons
-        .iter()
-        .find(|s| season_number(s) == season)
-        .and_then(season_episode_count);
+    let (before, in_its_season) = episodes_around(season, seasons);
     let aired = match in_its_season {
         Some(count) if episode > count => episode,
         _ => before.saturating_add(episode),
     };
     u32::try_from(aired.min(u64::from(total))).unwrap_or(total)
+}
+
+/// The season of `last`, and whether `seasons` lists more of its episodes than have aired: the
+/// episodes aired in it are the last one's number, or, numbered straight through, that number less
+/// the episodes of the seasons before. Season 0, with none to come, when no episode has aired.
+/// `None` when TMDB does not list the last episode's season.
+fn season_of_last_aired(last: LastAired, seasons: &[serde_json::Value]) -> Option<LastSeason> {
+    let LastAired::Episode { season, episode } = last else {
+        return Some(LastSeason {
+            season: 0,
+            more_to_air: false,
+        });
+    };
+    let (before, in_its_season) = episodes_around(season, seasons);
+    let count = in_its_season?;
+    let aired_in_it = if episode > count {
+        episode.saturating_sub(before)
+    } else {
+        episode
+    };
+    Some(LastSeason {
+        season: u32::try_from(season).ok()?,
+        more_to_air: aired_in_it < count,
+    })
+}
+
+/// Where `season` stands among a show's `seasons`: the episodes TMDB lists in the seasons above 0
+/// before it, and the episodes it lists in `season` itself (`None` when it does not list it).
+fn episodes_around(season: u64, seasons: &[serde_json::Value]) -> (u64, Option<u64>) {
+    let before = seasons
+        .iter()
+        .filter(|s| (1..season).contains(&season_number(s)))
+        .filter_map(season_episode_count)
+        .sum();
+    let in_it = seasons
+        .iter()
+        .find(|s| season_number(s) == season)
+        .and_then(season_episode_count);
+    (before, in_it)
 }
 
 /// Parse the `episodes` array from a TMDB `/tv/{id}/season/{season}` response into a
@@ -1202,6 +1252,91 @@ mod tests {
             (movie.aired_episode_count, movie.episode_count),
             (None, None)
         );
+    }
+
+    /// A show's card holds the season of its last episode to air and whether that season lists
+    /// episodes that have not aired, from the same `last_episode_to_air` as the aired count.
+    #[test]
+    fn parse_title_card_reads_the_season_of_the_last_episode_to_air() {
+        let season = |number: u64, count: u64| serde_json::json!({"season_number":number,"episode_count":count});
+        let episode = |season: u64, episode: u64| serde_json::json!({"season_number":season,"episode_number":episode});
+        let last_season = |v: serde_json::Value| parse_title_card(&v, MediaType::Show).last_season;
+        let card = |seasons: Vec<serde_json::Value>, last: serde_json::Value| {
+            last_season(
+                serde_json::json!({"name":"Show","seasons":seasons,"last_episode_to_air":last}),
+            )
+        };
+        let at = |season: u32, more_to_air: bool| {
+            Some(LastSeason {
+                season,
+                more_to_air,
+            })
+        };
+
+        // TMDB's tv 108545: season 1 of 8 aired, season 2 first airs on 14 January 2027.
+        assert_eq!(
+            last_season(
+                serde_json::json!({"name":"Show","status":"Returning Series",
+                "seasons":[{"season_number":1,"episode_count":8},{"season_number":2,"episode_count":6}],
+                "last_episode_to_air":{"season_number":1,"episode_number":8,"air_date":"2024-03-28"},
+                "next_episode_to_air":{"season_number":2,"episode_number":1,"air_date":"2027-01-14"}})
+            ),
+            at(1, false)
+        );
+        // TMDB's tv 118642: season 1 of 8 aired, season 2 listed with no episode and no date.
+        assert_eq!(
+            last_season(
+                serde_json::json!({"name":"Show","status":"Returning Series",
+                "seasons":[{"season_number":1,"episode_count":8},
+                           {"season_number":2,"episode_count":0,"air_date":null}],
+                "last_episode_to_air":{"season_number":1,"episode_number":8,"air_date":"2024-05-02"},
+                "next_episode_to_air":null})
+            ),
+            at(1, false)
+        );
+        // A season under way, and one numbered straight through, under way and finished.
+        assert_eq!(card(vec![season(1, 10)], episode(1, 3)), at(1, true));
+        assert_eq!(
+            card(vec![season(1, 10), season(2, 10)], episode(2, 3)),
+            at(2, true)
+        );
+        assert_eq!(
+            card(vec![season(1, 12), season(2, 12)], episode(2, 20)),
+            at(2, true)
+        );
+        assert_eq!(
+            card(vec![season(1, 12), season(2, 12)], episode(2, 24)),
+            at(2, false)
+        );
+        // Specials are not a season here.
+        assert_eq!(
+            card(vec![season(0, 5), season(1, 8)], episode(1, 8)),
+            at(1, false)
+        );
+        // Nothing aired is season 0, with nothing more of it to air.
+        assert_eq!(
+            card(vec![season(1, 8)], serde_json::Value::Null),
+            at(0, false)
+        );
+        // The record cannot tell: a last episode that cannot be read, one in a season TMDB does
+        // not list, a show that lists no seasons, and a movie.
+        for last in [
+            serde_json::json!({"season_number":1}),
+            serde_json::json!({"episode_number":3}),
+            episode(0, 2),
+            episode(3, 1),
+        ] {
+            assert_eq!(card(vec![season(1, 8)], last.clone()), None, "{last}");
+        }
+        assert_eq!(
+            last_season(serde_json::json!({"name":"Show","last_episode_to_air":episode(1, 2)})),
+            None
+        );
+        let movie = parse_title_card(
+            &serde_json::json!({"title":"Film","seasons":[season(1, 8)],"last_episode_to_air":episode(1, 2)}),
+            MediaType::Movie,
+        );
+        assert_eq!(movie.last_season, None);
     }
 
     /// `next_episode_to_air` gives a show's next episode when it has a season, an episode and a

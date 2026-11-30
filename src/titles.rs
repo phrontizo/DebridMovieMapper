@@ -9,10 +9,10 @@ use tracing::debug;
 pub const TITLE_MAX_AGE_SECS: u64 = 7 * 86_400;
 
 /// What a record fetched by this build holds. Version 1 added the next episode and the trailer,
-/// and version 2 the aired episode count. A record below it was written before the details a
-/// title's own page shows were all fetched, so that page fetches it again
-/// ([`ensure_title_for_page`]).
-pub const TITLE_DETAILS_VERSION: u8 = 2;
+/// version 2 the aired episode count, and version 3 the season of the last episode to air. A
+/// record below it was written before the details a title's own page shows were all fetched, so
+/// that page fetches it again ([`ensure_title_for_page`]).
+pub const TITLE_DETAILS_VERSION: u8 = 3;
 
 /// TMDB details of one title, cached by `Store`. A movie and a show share this shape.
 ///
@@ -33,6 +33,11 @@ pub struct TitleRecord {
     /// for a movie, for a show TMDB gave no count for, and in a row written before the field.
     #[serde(default)]
     pub aired_episode_count: Option<u32>,
+    /// The season of the last episode to air, and whether more of it is to come
+    /// (`tmdb_client::TitleCard::last_season`). `None` for a movie, for a show TMDB gave none
+    /// for, and in a row written before the field.
+    #[serde(default)]
+    pub last_season: Option<crate::tmdb_client::LastSeason>,
     pub fetched_at: u64,
     /// A show's next episode as TMDB listed it at `fetched_at`. `None` for a movie and for a show
     /// TMDB lists none for.
@@ -98,6 +103,7 @@ async fn fetch_record(
             .or_else(|| stored.and_then(|s| s.imdb_id.clone())),
         episode_count: card.episode_count,
         aired_episode_count: card.aired_episode_count,
+        last_season: card.last_season,
         fetched_at: now,
         next_episode: card.next_episode,
         trailer_key: card.trailer_key,
@@ -121,9 +127,9 @@ pub async fn ensure_title(
     ensure(store, tmdb, media_type, tmdb_id, now, young).await
 }
 
-/// [`ensure_title`] for a title's own page, which shows the next episode, the trailer and the
-/// watched count out of the aired episodes. It also fetches again a record written before those
-/// were fetched, and one whose next episode has aired since (`current_for_page`). The list rules and the other pages use [`ensure_title`], so neither
+/// [`ensure_title`] for a title's own page, which shows the next episode, the season coming, the
+/// trailer and the watched count out of the aired episodes. It also fetches again a record written
+/// before those were fetched, and one whose next episode has aired since (`current_for_page`). The list rules and the other pages use [`ensure_title`], so neither
 /// costs them a request.
 pub async fn ensure_title_for_page(
     store: &Store,
@@ -682,6 +688,66 @@ mod tests {
                 rec.details_version
             ),
             ("Show", Some(8), Some(14), TITLE_DETAILS_VERSION)
+        );
+        assert_eq!(store.get_title(MediaType::Show, 9).await, Some(rec));
+        ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 120).await;
+        assert_eq!(server.hits("/tv/9"), 1);
+    }
+
+    /// A row the build before the last season wrote (details version 2) reads with no last
+    /// season. The list rules go on using it, and a title's own page fetches it again, once, and
+    /// stores the season of the last episode to air and whether more of it is to come.
+    #[tokio::test]
+    async fn a_row_from_before_the_last_season_reads_without_one_and_the_page_fetches_it_again() {
+        let row = format!(
+            r#"{{"title":"Old","year":"2024","status":"Returning","overview":"","poster_path":null,
+                "imdb_id":null,"episode_count":8,"aired_episode_count":8,"fetched_at":{},
+                "next_episode":null,"trailer_key":null,"details_version":2}}"#,
+            nov(28)
+        );
+        let old: TitleRecord = serde_json::from_str(&row).unwrap();
+        assert_eq!(
+            (
+                old.last_season,
+                old.aired_episode_count,
+                old.details_version
+            ),
+            (None, Some(8), 2)
+        );
+        assert!(old.details_version < TITLE_DETAILS_VERSION);
+        let server = spawn(vec![(
+            SHOW,
+            Reply::json(
+                r#"{"name":"Show","status":"Returning Series",
+                "seasons":[{"season_number":1,"episode_count":8},
+                           {"season_number":2,"episode_count":0,"air_date":null}],
+                "last_episode_to_air":{"season_number":1,"episode_number":8,"air_date":"2024-05-02"},
+                "next_episode_to_air":null}"#,
+            ),
+        )])
+        .await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let store = Store::in_memory();
+        store.put_title(MediaType::Show, 9, old).await.unwrap();
+
+        let rec = ensure_title(&store, &tmdb, MediaType::Show, 9, nov(28) + 60)
+            .await
+            .unwrap();
+        assert_eq!((rec.last_season, server.hits("/tv/9")), (None, 0));
+        let rec = ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 60)
+            .await
+            .unwrap();
+        assert_eq!(server.hits("/tv/9"), 1);
+        assert_eq!(
+            (rec.title.as_str(), rec.last_season, rec.details_version),
+            (
+                "Show",
+                Some(crate::tmdb_client::LastSeason {
+                    season: 1,
+                    more_to_air: false
+                }),
+                TITLE_DETAILS_VERSION
+            )
         );
         assert_eq!(store.get_title(MediaType::Show, 9).await, Some(rec));
         ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 120).await;

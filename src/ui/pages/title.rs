@@ -402,17 +402,106 @@ async fn why_lines(
     (listers, left)
 }
 
-/// What a title is, as the line under its name says it: "Movie", "Show (ended)" (TMDB's ended or
-/// cancelled), "Show (still running)" (returning, or in production), or "Show" alone when TMDB
+/// The two lines under a title's name: what it is, and when a show's next episode airs
+/// ([`next_episode_text`]).
+///
+/// The first is "Movie", "Show (ended)" (TMDB's ended or cancelled), or "Show" alone when TMDB
 /// lists the show as planned or as a pilot, gives a status the service does not read, or the
-/// record has none.
-fn kind_text(media_type: &MediaType, status: Option<ShowStatus>) -> &'static str {
-    match (media_type, status) {
-        (MediaType::Movie, _) => "Movie",
-        (MediaType::Show, Some(ShowStatus::Ended)) => "Show (ended)",
-        (MediaType::Show, Some(ShowStatus::Returning)) => "Show (still running)",
-        (MediaType::Show, Some(ShowStatus::Other) | None) => "Show",
+/// record has none. A running show (returning, or in production) says which season is coming
+/// when its record can tell ([`season_coming`]): "Show (season 2 coming on 14 Jan 2027)", "Show
+/// (season 2 starts today)" or "Show (season 2 coming soon)". Otherwise it is "Show (still
+/// running)". The second line is left out when the first names the day a season starts, since it
+/// would say the same.
+fn kind_lines(
+    media_type: &MediaType,
+    record: Option<&TitleRecord>,
+    now: u64,
+) -> (String, Option<String>) {
+    let status = record.and_then(|r| r.status);
+    let coming = match (media_type, status) {
+        (MediaType::Show, Some(ShowStatus::Returning)) => {
+            record.and_then(|r| season_coming(r, now))
+        }
+        _ => None,
+    };
+    let names_the_day = matches!(
+        coming,
+        Some(SeasonComing::On { .. } | SeasonComing::Today { .. })
+    );
+    let kind = match (media_type, status, coming) {
+        (MediaType::Movie, _, _) => "Movie".to_string(),
+        (MediaType::Show, Some(ShowStatus::Ended), _) => "Show (ended)".to_string(),
+        (MediaType::Show, Some(ShowStatus::Returning), Some(SeasonComing::On { season, day })) => {
+            format!("Show (season {season} coming on {day})")
+        }
+        (MediaType::Show, Some(ShowStatus::Returning), Some(SeasonComing::Today { season })) => {
+            format!("Show (season {season} starts today)")
+        }
+        (MediaType::Show, Some(ShowStatus::Returning), Some(SeasonComing::Soon { season })) => {
+            format!("Show (season {season} coming soon)")
+        }
+        (MediaType::Show, Some(ShowStatus::Returning), None) => "Show (still running)".to_string(),
+        (MediaType::Show, Some(ShowStatus::Other) | None, _) => "Show".to_string(),
+    };
+    let next = match media_type {
+        MediaType::Show if !names_the_day => record
+            .and_then(|r| r.next_episode.as_ref())
+            .and_then(|next| next_episode_text(next, now)),
+        _ => None,
+    };
+    (kind, next)
+}
+
+/// The season a running show waits for, as [`season_coming`] reads it from its record.
+#[derive(Debug, PartialEq, Eq)]
+enum SeasonComing {
+    /// The season's first episode airs on a later day, written as [`day_text`] writes it.
+    On { season: u32, day: String },
+    /// The season's first episode airs today.
+    Today { season: u32 },
+    /// The last season has finished, and TMDB gives no day for the next.
+    Soon { season: u32 },
+}
+
+/// Which season a running show waits for, from `record` at `now`, in this order:
+///
+/// 1. The next episode airs today or later, in a season after the last episode's (season 1 when
+///    nothing has aired): that season starts on the next episode's day.
+/// 2. No episode is known to air today or later, and the last episode's season has none more to
+///    air: the season after it is coming, with no day yet.
+/// 3. Otherwise a season is under way: `None`.
+///
+/// `None` too when the record cannot tell, because it holds no last season: it was written
+/// before the field, or TMDB's last episode could not be read.
+fn season_coming(record: &TitleRecord, now: u64) -> Option<SeasonComing> {
+    let last = record.last_season?;
+    let today = crate::titles::utc_date(now);
+    let next = record
+        .next_episode
+        .as_ref()
+        .filter(|next| next.air_date >= today);
+    match next {
+        Some(next) if next.season > last.season => Some(if next.air_date == today {
+            SeasonComing::Today {
+                season: next.season,
+            }
+        } else {
+            SeasonComing::On {
+                season: next.season,
+                day: day_text(&next.air_date)?,
+            }
+        }),
+        Some(_) => None,
+        None => (!last.more_to_air).then(|| SeasonComing::Soon {
+            season: last.season.saturating_add(1),
+        }),
     }
+}
+
+/// A day as TMDB gives it (`YYYY-MM-DD`), as a page writes it: "14 Jan 2027".
+fn day_text(air_date: &str) -> Option<String> {
+    let date = chrono::NaiveDate::parse_from_str(air_date, "%Y-%m-%d").ok()?;
+    Some(date.format("%-d %b %Y").to_string())
 }
 
 /// When a show's next episode airs: "S01E05 airs on 30 Nov 2026", or "S01E05 airs today". `None`
@@ -426,8 +515,7 @@ fn next_episode_text(next: &NextEpisode, now: u64) -> Option<String> {
     if next.air_date == today {
         return Some(format!("{code} airs today"));
     }
-    let date = chrono::NaiveDate::parse_from_str(&next.air_date, "%Y-%m-%d").ok()?;
-    Some(format!("{code} airs on {}", date.format("%-d %b %Y")))
+    Some(format!("{code} airs on {}", day_text(&next.air_date)?))
 }
 
 /// What a show copy holds: "13 episodes, seasons 1 to 2", "1 episode, season 3", or, for a copy
@@ -590,14 +678,7 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
     );
     let on_my_list = card.as_ref().is_some_and(|c: &Card| c.on_my_list);
     let overview = record.as_ref().map_or("", |r| r.overview.trim());
-    let kind = kind_text(&title.0, record.as_ref().and_then(|r| r.status));
-    let next_episode = match title.0 {
-        MediaType::Show => record
-            .as_ref()
-            .and_then(|r| r.next_episode.as_ref())
-            .and_then(|next| next_episode_text(next, ctx.now)),
-        MediaType::Movie => None,
-    };
+    let (kind, next_episode) = kind_lines(&title.0, record.as_ref(), ctx.now);
     // A key that is no YouTube id is never put in a link, whoever wrote the record.
     let trailer = record
         .as_ref()
@@ -2106,6 +2187,241 @@ mod tests {
             .unwrap();
         let (_, body) = r.page("/ui/title/m/2").await;
         assert!(!body.contains("next-episode"), "{body}");
+    }
+
+    /// The record a page would hold for a TMDB answer of a show, fetched by this build just now.
+    fn record_from(answer: serde_json::Value) -> TitleRecord {
+        let card = crate::tmdb_client::parse_title_card(&answer, MediaType::Show);
+        TitleRecord {
+            title: card.title,
+            status: card.status,
+            episode_count: card.episode_count,
+            aired_episode_count: card.aired_episode_count,
+            next_episode: card.next_episode,
+            last_season: card.last_season,
+            fetched_at: crate::now_unix_secs(),
+            details_version: crate::titles::TITLE_DETAILS_VERSION,
+            ..Default::default()
+        }
+    }
+
+    /// The record of a running show (TMDB's "Returning Series"), as [`answer`] gives it.
+    fn running(
+        seasons: &[(u32, u32)],
+        last: Option<(u32, u32)>,
+        next: Option<(u32, u32, &str)>,
+    ) -> TitleRecord {
+        record_from(answer("Returning Series", seasons, last, next))
+    }
+
+    /// A show's TMDB answer with `status`, its `seasons` as (number, episode count), its last
+    /// episode to air and its next one with a date, each as (season, episode) or none.
+    fn answer(
+        status: &str,
+        seasons: &[(u32, u32)],
+        last: Option<(u32, u32)>,
+        next: Option<(u32, u32, &str)>,
+    ) -> serde_json::Value {
+        let seasons: Vec<_> = seasons
+            .iter()
+            .map(|(n, count)| serde_json::json!({"season_number":n,"episode_count":count}))
+            .collect();
+        let last = last.map(|(s, e)| serde_json::json!({"season_number":s,"episode_number":e}));
+        let next = next.map(
+            |(s, e, air)| serde_json::json!({"season_number":s,"episode_number":e,"air_date":air}),
+        );
+        serde_json::json!({"name":"Show","status":status,"seasons":seasons,
+            "last_episode_to_air":last,"next_episode_to_air":next})
+    }
+
+    /// Midday UTC on a day.
+    fn midday(y: i32, m: u32, d: u32) -> u64 {
+        chrono::NaiveDate::from_ymd_opt(y, m, d)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp() as u64
+    }
+
+    /// The line under a running show's name says which season is coming and when, once the last
+    /// one has finished; the next-episode line under it is left out when the first already names
+    /// the day. A season under way, and a record that cannot tell, read "Show (still running)".
+    #[test]
+    fn the_line_under_a_running_shows_name_says_which_season_is_coming() {
+        let nov_30 = midday(2026, 11, 30);
+        let lines = |rec: &TitleRecord, now: u64| kind_lines(&MediaType::Show, Some(rec), now);
+        let still = "Show (still running)".to_string();
+
+        // TMDB's tv 108545: season 1 of 8 aired, season 2 first airs on 14 January 2027.
+        let tv_108545 = running(&[(1, 8), (2, 6)], Some((1, 8)), Some((2, 1, "2027-01-14")));
+        assert_eq!(
+            lines(&tv_108545, nov_30),
+            ("Show (season 2 coming on 14 Jan 2027)".to_string(), None)
+        );
+        assert_eq!(
+            lines(&tv_108545, midday(2027, 1, 14)),
+            ("Show (season 2 starts today)".to_string(), None)
+        );
+        // TMDB's tv 118642: season 1 of 8 aired, season 2 listed with no episode or date.
+        let tv_118642 = running(&[(1, 8), (2, 0)], Some((1, 8)), None);
+        assert_eq!(
+            lines(&tv_118642, nov_30),
+            ("Show (season 2 coming soon)".to_string(), None)
+        );
+        // A season under way, with its next episode dated, and with none known.
+        assert_eq!(
+            lines(
+                &running(
+                    &[(1, 10), (2, 10)],
+                    Some((2, 4)),
+                    Some((2, 5, "2026-12-03"))
+                ),
+                nov_30
+            ),
+            (still.clone(), Some("S02E05 airs on 3 Dec 2026".to_string()))
+        );
+        assert_eq!(
+            lines(&running(&[(1, 10)], Some((1, 3)), None), nov_30),
+            (still.clone(), None)
+        );
+        // A next episode whose day has passed is none: the season is finished, or under way.
+        assert_eq!(
+            lines(
+                &running(&[(1, 8), (2, 6)], Some((1, 8)), Some((2, 1, "2026-11-29"))),
+                nov_30
+            ),
+            ("Show (season 2 coming soon)".to_string(), None)
+        );
+        assert_eq!(
+            lines(
+                &running(&[(1, 10)], Some((1, 3)), Some((1, 4, "2026-11-29"))),
+                nov_30
+            ),
+            (still.clone(), None)
+        );
+        // Nothing aired: season 1, on its first episode's day or soon.
+        assert_eq!(
+            lines(
+                &running(&[(1, 8)], None, Some((1, 1, "2027-02-01"))),
+                nov_30
+            ),
+            ("Show (season 1 coming on 1 Feb 2027)".to_string(), None)
+        );
+        assert_eq!(
+            lines(&running(&[(1, 8)], None, None), nov_30),
+            ("Show (season 1 coming soon)".to_string(), None)
+        );
+        // A record that cannot tell: one written before the last season was stored, and one
+        // whose last episode TMDB gave without an episode number.
+        let before = TitleRecord {
+            last_season: None,
+            details_version: crate::titles::TITLE_DETAILS_VERSION - 1,
+            ..tv_108545.clone()
+        };
+        assert_eq!(
+            lines(&before, nov_30),
+            (
+                still.clone(),
+                Some("S02E01 airs on 14 Jan 2027".to_string())
+            )
+        );
+        let mut unread = answer("Returning Series", &[(1, 8), (2, 6)], None, None);
+        unread["last_episode_to_air"] = serde_json::json!({"season_number":1});
+        assert_eq!(lines(&record_from(unread), nov_30), (still.clone(), None));
+        // An ended show, one with another status or none, and a movie read as before.
+        let ended = record_from(answer(
+            "Ended",
+            &[(1, 8), (2, 6)],
+            Some((1, 8)),
+            Some((2, 1, "2027-01-14")),
+        ));
+        assert_eq!(
+            lines(&ended, nov_30),
+            (
+                "Show (ended)".to_string(),
+                Some("S02E01 airs on 14 Jan 2027".to_string())
+            )
+        );
+        let planned = record_from(answer("Planned", &[(1, 8)], None, None));
+        assert_eq!(lines(&planned, nov_30), ("Show".to_string(), None));
+        let no_status = TitleRecord {
+            status: None,
+            ..tv_118642.clone()
+        };
+        assert_eq!(lines(&no_status, nov_30), ("Show".to_string(), None));
+        assert_eq!(
+            kind_lines(&MediaType::Movie, Some(&tv_108545), nov_30),
+            ("Movie".to_string(), None)
+        );
+        assert_eq!(
+            kind_lines(&MediaType::Show, None, nov_30),
+            ("Show".to_string(), None)
+        );
+    }
+
+    /// On the page: a season about to start is named with its day in the line under the name,
+    /// with no next-episode line; one with no date is "coming soon"; a season under way keeps
+    /// "Show (still running)" and the next-episode line; and so does a record stored before the
+    /// last season, when TMDB cannot give a newer one.
+    #[tokio::test]
+    async fn a_running_shows_page_says_which_season_is_coming_and_when() {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        let now = crate::now_unix_secs();
+        let day = |offset_days: i64| {
+            chrono::DateTime::from_timestamp(now as i64 + offset_days * 86_400, 0).unwrap()
+        };
+        let later = day(45);
+        let ymd = |at: chrono::DateTime<chrono::Utc>| at.format("%Y-%m-%d").to_string();
+        let soon = running(&[(1, 8), (2, 6)], Some((1, 8)), Some((2, 1, &ymd(later))));
+        let today = running(&[(1, 8), (2, 6)], Some((1, 8)), Some((2, 1, &ymd(day(0)))));
+        let undated = running(&[(1, 8), (2, 0)], Some((1, 8)), None);
+        let under_way = running(&[(1, 10), (2, 10)], Some((2, 4)), Some((2, 5, &ymd(later))));
+        // TMDB has no answer for show 28 (the fake answers 404), so the page keeps the record.
+        let before = TitleRecord {
+            last_season: None,
+            details_version: crate::titles::TITLE_DETAILS_VERSION - 1,
+            ..soon.clone()
+        };
+        let later_text = later.format("%-d %b %Y");
+        let next_line = |text: String| format!(r#"<p class="next-episode">{text}</p>"#);
+        for (id, record, kind, next) in [
+            (
+                20,
+                soon,
+                format!("Show (season 2 coming on {later_text})"),
+                None,
+            ),
+            (22, today, "Show (season 2 starts today)".to_string(), None),
+            (24, undated, "Show (season 2 coming soon)".to_string(), None),
+            (
+                26,
+                under_way,
+                "Show (still running)".to_string(),
+                Some(next_line(format!("S02E05 airs on {later_text}"))),
+            ),
+            (
+                28,
+                before,
+                "Show (still running)".to_string(),
+                Some(next_line(format!("S02E01 airs on {later_text}"))),
+            ),
+        ] {
+            r.store
+                .put_title(MediaType::Show, id, record)
+                .await
+                .unwrap();
+            let (status, body) = r.page(&format!("/ui/title/s/{id}")).await;
+            assert_eq!(status, StatusCode::OK, "{id}");
+            assert!(
+                body.contains(&format!(r#"<p class="kind">{kind}</p>"#)),
+                "{id}: {kind} in {body}"
+            );
+            match next {
+                Some(line) => assert!(body.contains(&line), "{id}: {line} in {body}"),
+                None => assert!(!body.contains("next-episode"), "{id}: {body}"),
+            }
+        }
     }
 
     /// A title with a trailer links to it on YouTube, in a new tab that learns nothing of this
