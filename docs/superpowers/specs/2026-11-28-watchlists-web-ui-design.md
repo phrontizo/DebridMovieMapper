@@ -29,6 +29,17 @@ This document designs stage 1 and records what was agreed about the others.
 
 Agreed so far for the later stages:
 
+- Stage 2 starts from a change of model, which the owner decided on 30 November 2026: a torrent is no longer one title's copy.
+  A torrent holds files, and each file is a copy of a film or of an episode, or of nothing the service can place.
+  The titles in one torrent need not be related.
+  Today each torrent has one identification and one owned record, and a torrent that holds several films is identified as its largest one.
+  The code works round that in several places: the exemption from removal of a film with such a copy, the upgrade engine's skip of its title, dedup's guard, the rejection of a pack at a fetch, the copies an account move leaves out and counts (`docs/modules/account_move.md`), and the protection of a show's copy that holds a file with no episode code.
+  The new model takes the place of those special cases.
+  It is the foundation the rest of the stage builds on, since a re-match and the placing of a file ask the same question of one file, and it goes into the stage's schema version step.
+  A torrent can only be removed whole.
+  So a title that nobody lists, whose copy shares a torrent with a title that is kept, stays in the library, and the library shows it with an attribution of where it came from.
+  The stage's design settles what the attribution says.
+  Until the stage is built, the special cases stay as they are.
 - Stage 2 also gives a title's page the releases behind it: which ones are available, which one was chosen, and the scores that decided it.
   An admin can pick a particular release in place of the chosen one, and can blacklist a release from the same place.
   A picked release still takes part in upgrades, so it needs a record of its own kind and cannot reuse `Manual`.
