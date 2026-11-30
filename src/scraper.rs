@@ -53,7 +53,10 @@ pub fn build_http_client(proxy_url: Option<&str>) -> Result<reqwest::Client, App
 
 /// Check a release search address for form, as [`build_http_client`] checks a proxy's: it must be
 /// an http(s) address with a host. A real check would cost a search (rule 13 of the settings
-/// design). The error omits the address, which can hold the provider token.
+/// design). The error omits the address, which can hold the provider token, and names the
+/// Settings page's field rather than the variable: the seed does not check the address, and the
+/// page shows a sentence of its own, so the text is seen in the start-up warning about a stored
+/// address (`Connections::new`).
 pub fn check_search_address(url: &str) -> Result<(), AppError> {
     let parsed = reqwest::Url::parse(url.trim()).ok();
     let usable = parsed.is_some_and(|u| {
@@ -63,7 +66,7 @@ pub fn check_search_address(url: &str) -> Result<(), AppError> {
         Ok(())
     } else {
         Err(AppError::Config(
-            "SCRAPER_ADDON_URL must be an http(s) address like \
+            "the release search address must be an http(s) address like \
              https://addon.example/manifest.json"
                 .to_string(),
         ))
@@ -388,7 +391,7 @@ impl Scraper for TorrentioScraper {
         // distinctly so the operator can tell a config problem apart from a transient upstream blip.
         if is_config_error_status(resp.status()) {
             warn!(
-                "scrape: addon returned {} for {} — misconfigured SCRAPER_ADDON_URL or revoked provider token?",
+                "scrape: addon returned {} for {} — a wrong release search address on the Settings page, or a revoked provider token?",
                 resp.status(),
                 imdb_id
             );

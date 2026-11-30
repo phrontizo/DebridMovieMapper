@@ -35,7 +35,7 @@ When the writes were sent and only the store's record of them failed, the warnin
 At most `WRITES_PER_RUN` (100) items are written in a run, of all users together; an item settled with no request does not count.
 An item costs one or two requests for each server item that stands for it, so a film the server holds twice costs up to four.
 Each write makes Jellyfin save the user's data for the item, which its Webhook plugin reports as a "User Data Saved" event, and events back the full read off to once an hour (`full_read_due`).
-So after a run that wrote anything, the job's next wake reads in full whatever events arrived, and once a run writes nothing the back-off applies as before (`a_wake_after_a_run_that_wrote_reads_in_full_whatever_events_arrived`, `scheduler.md`).
+So after a run that wrote anything, the job's next wake reads in full whatever events arrived, also when another user's read failed in that run, and once a run writes nothing the back-off applies as before (`a_wake_after_a_run_that_wrote_reads_in_full_whatever_events_arrived`, `a_run_that_wrote_forgets_its_last_full_read_though_a_read_failed`, `scheduler.md`).
 At the default `JELLYFIN_SYNC_INTERVAL_SECS` of 300, 3,000 marks the new server holds are written in 30 runs, about two and a half hours, with or without the Webhook plugin.
 
 The run's state is a `WriteRun`, held for one run of `sync_all`: what it writes with (the store, the client, the gate, the server's id and the run's time), the budget left, the refusals in a row and whether the writing has ended.
@@ -55,7 +55,8 @@ In order:
    A user left unlinked then has their marks written once an admin links them there.
    A failure in any of these changes nothing.
 5. It puts the clients in place and sets the configuration (`AppState::put_built`), and gives `ServerMove::Moved` with who was linked and who was not.
-   It also sets `AppState::jellyfin_events` to none, since the events applied so far were the old server's, so the Jellyfin job's next wake reads the new server in full, whatever it remembers of its last full read (`after_a_move_the_next_wake_reads_the_new_server`).
+   It also sets `AppState::jellyfin_events` to none, since the events applied so far were the old server's, and notes the move (`Connections::note_server_move`).
+   The Jellyfin job's next wake takes the note and forgets its last full read, so it reads the new server in full, whatever it remembers of that read and whatever events the new server sent since the move (`after_a_move_the_next_wake_reads_the_new_server`, `the_wake_after_a_move_reads_the_new_server_whatever_the_job_remembered`).
 
 It sends no request while it holds a lock, and nothing to either server: the writing is the sync's, from the next run on (`a_move_links_users_again_notes_their_marks_and_switches_to_the_new_server`).
 A sync run in flight when the move is confirmed holds the gate, so the move waits for it: the run finishes the user in hand, stops before the next, and nothing it read from the old server is written after the switch (`a_sync_in_flight_ends_before_the_switch_and_writes_nothing_after_it`).

@@ -179,12 +179,15 @@ Before a group's save that may switch the account (a provider and token other th
 The mark goes with the store that follows: with the draft's own change when the change was made, or with the draft exactly as it was, its revision included, when the library or the sync stayed busy.
 A draft found with the mark still set belongs to a save that was cut short, and only two places can tell that no save is in flight: the start of the process (`setup::finish_interrupted_change`, `main.md`), and a setup POST once it holds the draft lock, since the save's task holds that lock from start to end.
 Both finish the draft change the cut-short save would have made, and only that one (`SetupDraft::finish_interrupted`): the account's, the server's, or both, whether or not the switch itself was made, then clear the mark and store the draft.
-A GET takes no lock and writes nothing, so it cannot tell a save in flight from one cut short: for a draft with the mark set it shows the screen the draft will be on once the change is finished, the library step or the users step.
+A GET takes no lock and writes nothing, so it cannot tell a save in flight from one cut short: for a draft with the mark set it shows the screen the draft will be on once the change is finished.
+A change of account takes a draft that had passed the library step back to it, and a change of server takes a draft that holds a link and had passed the users step back to that step.
+Neither change takes a draft forward, and a change of server moves nothing on a draft with no link, so any other draft shows the step it is on.
 
 When nothing was refused, the provider token and the TMDB key that no save in the request tested are tested once each, with no lock held, as typed ones are (`test_stored`, decision 2 of Task 10), and a failure shows the page's sentence beside the field, or above the group for a service that could not be reached.
 Going on then needs a provider and a TMDB key the service can use (`Connections::ready`); one missing says "Choose a provider and type its token: setup cannot go on without one." or "Type a TMDB key: setup cannot go on without one." beside its field.
 A refused form is drawn again with the values sent, never a secret, the messages beside their fields, and "Setup cannot go on yet. The message beside each marked field, or above its group, says why. A connection that was not refused is saved." above the form, with 400, 409 or 503 as the page answers.
-Going on marks `connections_done`, and wakes the scan (`AppState::scan_nudge`) when this request's save made the service ready or switched the account, and not otherwise.
+Going on marks `connections_done`.
+The request wakes the scan (`AppState::scan_nudge`) when its save made the service ready or switched the account, whether or not it goes on, and not otherwise: a request refused for one group can save another that makes the service ready, and the next request would find it ready already (`a_save_that_makes_the_service_ready_wakes_the_scan_though_the_screen_is_refused`).
 The test of a stored token and key on going on runs after acceptance too, since the library step sends the admin back here when the provider cannot be read.
 `test_stored` answers a `TestRefusal`, which can only be a refused or unreachable test, so no other error passes for a test that passed.
 

@@ -1513,7 +1513,7 @@ fn downgrade_allowed_or_log(
         release::Improvement::Downgrade if app.config.allow_resolution_downgrade => true,
         release::Improvement::Downgrade => {
             info!(
-                "upgrade: tmdb {} would downgrade {}({}p) -> {}({}p) [set ALLOW_RESOLUTION_DOWNGRADE=true to enable]",
+                "upgrade: tmdb {} would downgrade {}({}p) -> {}({}p) [turn on Replace copies above the highest resolution on the Settings page to enable]",
                 tmdb_id,
                 old_hash,
                 current.resolution,
@@ -11971,7 +11971,7 @@ mod tests {
     async fn a_move_waits(
         app: &AppState,
     ) -> (
-        tokio::sync::RwLockReadGuard<'_, ()>,
+        crate::account_move::RunHold<'_>,
         tokio::task::JoinHandle<bool>,
     ) {
         let run = app.run_gate.run().await;

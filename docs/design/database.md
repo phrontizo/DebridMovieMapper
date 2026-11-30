@@ -26,6 +26,7 @@ Authoritative tables hold what exists nowhere else:
 - `watch_state` holds what each user has watched, which Jellyfin stops reporting once a title leaves the library.
 - `ui_settings` holds the settings record, the setup draft, the designated user and the webhook secret, and the `meta` table holds the time setup finished.
   The settings record holds every setting but the six that stay in the environment, tokens and keys included, so losing it loses them (`docs/modules/settings.md`).
+  It is stored as text, not encrypted (rule 29 of the settings design), so `metadata.db` and every copy or backup of it carry the provider token, the TMDB key, the Jellyfin key and the release search and proxy addresses.
 - `trakt_tokens` and `wanted` hold what a Trakt setup stored.
   Only first-start setup reads them, and confirming setup empties them.
 
@@ -37,6 +38,7 @@ The rest can be rebuilt.
 
 A genuinely corrupt / damaged `metadata.db` (a bad-header `Io(InvalidData)`, a truncated file, redb's `Corrupted`/`RepairAborted`) is **moved aside** to `<db_path>.corrupt` (or `<db_path>.corrupt.<n>` when that name already exists, so an earlier backup is never clobbered) and recreated rather than crashing the service.
 The old file is kept as `<db_path>.corrupt`, but the recreated DB starts without the users, lists, watch state, provenance, selections and blacklist, and with setup unfinished (only the `matches` cache and the `upgrade_checks` cursor regenerate), so this is not lossless.
+Its settings record is seeded from the environment again at that start, and the file moved aside can still hold the old record, tokens included.
 A truncated file whose intact header records a longer layout makes redb panic inside `Database::create`; `try_open` catches the panic and treats it as corruption.
 Authoritative tables added in later phases are migrated, never silently dropped (e.g. v7→v8 rewrites owned records in place to flag `quality.unverified` on those a `selection` entry serves from a non-MKV/MP4 file — engine-acquired copies; pre-existing account-mirror copies have no selection entry and are not flagged retroactively).
 A **transient/incompatible** open failure — another instance holding the lock (`DatabaseAlreadyOpen`), a permission/disk I/O error, an intact database in an older `redb` on-disk format (`UpgradeRequired`, e.g. after a `redb` dependency bump), an intact database in a NEWER `redb` on-disk format (redb reports it as `Corrupted("Expected file format version <= N, found M")`, which `db_open_failure` classifies as transient), **or a schema written by a NEWER build of this app** (our stored schema version is ahead of the binary, e.g. after a rollback) — is classified separately (`db_open_failure` / the `try_open` version check) and **fails startup** instead of discarding a possibly-intact database (its authoritative tables, listed above, are not regenerable; the operator rolls the binary forward / backs up / migrates rather than losing them).

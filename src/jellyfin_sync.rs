@@ -394,18 +394,21 @@ pub struct SyncOutcome {
 /// the server what is still to be written from that same reading
 /// ([`crate::jellyfin_move::write_outstanding`], rules 39 to 43), so the writing sends no read of
 /// its own. A user whose read fails counts as failed,
-/// keeps their stored state and gets no writing. While a switch to another server waits for `gate`
-/// (decision 9), it stops at its next user, and the users it did not come to count as skipped.
+/// keeps their stored state and gets no writing. While a switch to another server waits for the
+/// gate `held` holds (decision 9), it stops at its next user, and the users it did not come to
+/// count as skipped.
 ///
-/// The writes go to the server the settings record names, read once at the start; the caller
-/// holds `gate` for reading throughout, so that server and `jellyfin`'s are one until the run ends.
-/// A record that cannot be read, or one that names no server, writes nothing.
+/// The writes go to the server the settings record names, read once at the start. The caller
+/// passes its hold of `AppState::jellyfin_gate` for reading, `held`, which lasts the whole call,
+/// so that server and `jellyfin`'s are one until the run ends. A record that cannot be read, or one
+/// that names no server, writes nothing.
 pub async fn sync_all(
     store: &Store,
     jellyfin: &JellyfinClient,
-    gate: &crate::account_move::RunGate,
+    held: &crate::account_move::RunHold<'_>,
     now: u64,
 ) -> SyncOutcome {
+    let gate = held.gate();
     let mut outcome = SyncOutcome::default();
     let server = record_server(store).await.unwrap_or_else(|e| {
         warn!("No stored watch state is written to Jellyfin in this run: the settings could not be read ({e})");
@@ -471,14 +474,14 @@ pub async fn sync_all(
 /// ([`crate::watchlist::maintain_lists`], which does nothing until first-start setup is finished).
 /// A user whose read failed keeps their previous state, so no list changes on the strength of a
 /// failed read. A failed list write is logged and the outcome of the sync is returned all the same.
-/// The caller holds `gate` for reading throughout.
+/// `held` is the caller's hold of `AppState::jellyfin_gate` for reading, as for [`sync_all`].
 pub async fn sync_and_maintain_lists(
     store: &Store,
     jellyfin: &JellyfinClient,
-    gate: &crate::account_move::RunGate,
+    held: &crate::account_move::RunHold<'_>,
     now: u64,
 ) -> SyncOutcome {
-    let outcome = sync_all(store, jellyfin, gate, now).await;
+    let outcome = sync_all(store, jellyfin, held, now).await;
     if let Err(e) = crate::watchlist::maintain_lists(store, now).await {
         warn!("Watchlist maintenance after the Jellyfin sync failed: {e}");
     }
@@ -956,8 +959,9 @@ pub(crate) mod tests {
         let server = jellyfin_with(vec![movie_json(45745, false, 0)], true).await;
         store.put_user(user("u1", Some("jf1"))).await.unwrap();
         store.put_user(user("u2", None)).await.unwrap();
+        let gate = RunGate::default();
         assert_eq!(
-            sync_all(&store, &client(&server), &RunGate::default(), 2000).await,
+            sync_all(&store, &client(&server), &gate.run().await, 2000).await,
             SyncOutcome {
                 synced: 0,
                 failed: 1,
@@ -1015,8 +1019,9 @@ pub(crate) mod tests {
             started["UserData"]["LastPlayedDate"] = serde_json::json!("1970-01-01T00:25:00Z");
             let server = jellyfin_with(vec![started], false).await;
 
+            let gate = RunGate::default();
             let outcome =
-                sync_and_maintain_lists(&store, &client(&server), &RunGate::default(), 2000).await;
+                sync_and_maintain_lists(&store, &client(&server), &gate.run().await, 2000).await;
 
             assert_eq!(
                 outcome,
@@ -1598,8 +1603,9 @@ pub(crate) mod tests {
         let server = jellyfin_with(vec![movie_json(45745, true, 0)], false).await;
         store.put_user(user("u1", Some("jf1"))).await.unwrap();
         store.put_user(user("u2", None)).await.unwrap();
+        let gate = RunGate::default();
         assert_eq!(
-            sync_all(&store, &client(&server), &RunGate::default(), 2000).await,
+            sync_all(&store, &client(&server), &gate.run().await, 2000).await,
             SyncOutcome {
                 synced: 1,
                 failed: 0,

@@ -3030,7 +3030,7 @@ pub(crate) async fn dedup_owned(
         } else if config.dedup_remove_duplicates {
             "DRY RUN until first-start setup is finished"
         } else {
-            "DRY RUN (set DEDUP_REMOVE_DUPLICATES=true to remove)"
+            "DRY RUN (turn on Remove duplicates on the Settings page to remove)"
         }
     );
     let short = |h: &str| h.get(..8).unwrap_or(h).to_string();

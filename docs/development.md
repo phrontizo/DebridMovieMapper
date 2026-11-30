@@ -10,8 +10,10 @@ This page holds the notes behind them, and the annotated commands.
 cargo build --release
 
 # Run locally. The binary loads .env from the working directory (or a parent) through dotenvy, and
-# an exported value wins, even a blank one. Setting both provider tokens is a startup error, so with
-# a TorBox key in .env, blank RD_API_TOKEN or use the TORBOX_API_KEY form below.
+# an exported value wins, even a blank one. Setting both provider tokens stops a start that seeds
+# a database with no settings, so with a TorBox key in .env, blank RD_API_TOKEN or use the
+# TORBOX_API_KEY form below. With no token and no key at all the service starts too, and setup at
+# http://localhost:8080/ui asks for them.
 # A .env value containing spaces must be quoted (SOME_SETTING="two words"): a line dotenvy
 # can't parse stops startup with a Configuration error.
 # A local run is a full instance acting on the configured account: it mirrors every torrent, observe
@@ -123,6 +125,8 @@ The command is in `CLAUDE.md`, under "Development process".
 
 Integration test binaries must run sequentially (not `-- --ignored` on all at once) because they share the live provider accounts and their rate limits, and the ignored set also holds full-library scans.
 The live provider tests skip a provider whose token is unset or blank, so configure only the providers you hold a live account for and blank a lapsed token (dotenvy doesn't override an exported value).
+They read every token and key from the environment and `.env` (`common::token`), never from a database's settings record, so a token kept only on a deployment's Settings page has to be in `.env` or the environment for the gate to test that provider.
+A test that needs a settings record, such as the account move's in `lifecycle_test`, builds one in its own temporary store from the token it read.
 `repair_integration_test` repairs live on both providers.
 The `protect_id` path (a transient failure after a same-id re-add) is covered only by `MockProvider` unit tests in `repair.rs`.
 Do not commit if any test fails.

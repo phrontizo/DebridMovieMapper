@@ -237,7 +237,8 @@ The writes need Jellyfin 10.9 or later, so a move to an older server is refused,
 - A played mark is never undone on either side, and of two resume positions the later one wins on both sides.
 - A write that fails is tried again at the next sync, and nothing is cleared on a failure.
   A write the server refuses for its item skips that item, three such refusals in a row end the writing for the run with a warning that the writes need Jellyfin 10.9 or later, and any other failure ends it at once.
-- Each write comes back as an event when the Webhook plugin is set up, so after a run that wrote, the next sync reads in full whatever events arrived, and the writing keeps the sync's interval.
+- Each write comes back as an event when the Webhook plugin is set up, so after a run that wrote, whatever else happened in it, the next sync reads in full whatever events arrived, and the writing keeps the sync's interval.
+  After a move to another server, the next sync reads the new server in full, whatever events it has sent since the move.
 
 ## Users and sign-in
 

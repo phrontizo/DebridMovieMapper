@@ -11,7 +11,7 @@ Each user's watchlist decides what the library holds: a listed title is fetched,
 ## Commands
 
 ```bash
-# Run locally. .env is loaded through dotenvy and an exported value wins, even a blank one.
+# Run locally; these seed a first start. .env is loaded through dotenvy and an exported value wins, even a blank one.
 RD_API_TOKEN=<token> TMDB_API_KEY=<key> cargo run
 # Smoke run: a test account, a scratch database and the upgrade engine off.
 RD_API_TOKEN= TORBOX_API_KEY=<test-account-key> TMDB_API_KEY=<key> DB_PATH=target/smoke.db UPGRADE_INTERVAL_SECS=0 cargo run
@@ -31,9 +31,7 @@ Never run `cargo test -- --ignored` across all binaries. The ignored tests call 
 
 ## Configuration
 
-Set `TMDB_API_KEY` and one of `RD_API_TOKEN` or `TORBOX_API_KEY`: both tokens stop the first start, and while either is missing the jobs that need it do nothing.
-
-All settings but `DB_PATH`, `PORT`, `RUST_LOG`, `UI_ALLOWED_HOSTS` and the two reset variables live in a database record that the environment seeds only when the database has none (`settings.rs`); a record that cannot be read stops start-up.
+Only `DB_PATH`, `PORT`, `RUST_LOG`, `UI_ALLOWED_HOSTS` and the two reset variables stay in the environment. The rest live in a record (`settings.rs`) that the Settings page edits and the environment seeds only into a database without one; an unreadable record stops start-up. Setup asks for the provider token and TMDB key, and the jobs needing a missing one do nothing.
 
 Optional:
 

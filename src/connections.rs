@@ -682,6 +682,9 @@ pub struct Connections {
     /// How many times the account the provider token belongs to has changed while the service ran
     /// ([`Self::count_account_change`]), which the scan loop compares at the start of each tick.
     account_changes: std::sync::atomic::AtomicU64,
+    /// Whether the service moved to another Jellyfin server since the Jellyfin job last woke
+    /// ([`Self::note_server_move`], [`Self::take_server_move`]).
+    server_moved: std::sync::atomic::AtomicBool,
     /// How many times a job asked [`Connections::ready_to_run`].
     #[cfg(test)]
     ready_checks: std::sync::atomic::AtomicUsize,
@@ -761,6 +764,7 @@ impl Connections {
             was_missing: AtomicU8::new(0),
             saves: tokio::sync::Mutex::new(()),
             account_changes: std::sync::atomic::AtomicU64::new(0),
+            server_moved: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             ready_checks: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -915,6 +919,18 @@ impl Connections {
     /// it changed since its last tick, the next tick starts from an empty scan state.
     pub(crate) fn account_changes(&self) -> u64 {
         self.account_changes.load(Ordering::SeqCst)
+    }
+
+    /// Note a move to another Jellyfin server (`jellyfin_move::move_to_server`), made while no
+    /// run holds the Jellyfin gate.
+    pub(crate) fn note_server_move(&self) {
+        self.server_moved.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the service moved to another Jellyfin server since the last call, which the
+    /// Jellyfin job makes as it wakes: its memory of its last full read is then the old server's.
+    pub(crate) fn take_server_move(&self) -> bool {
+        self.server_moved.swap(false, Ordering::SeqCst)
     }
 
     /// Whether a provider and a TMDB key are both set: what the library scan, the watchlist jobs

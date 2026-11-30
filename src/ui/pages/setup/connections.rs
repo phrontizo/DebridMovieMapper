@@ -279,7 +279,7 @@ async fn make_move(app: &AppState, change: PendingChange, now: u64) -> Outcome {
 /// tested once each, as typed ones are ([`test_stored`]), and going on then needs a provider and
 /// a TMDB key the service can use (`Connections::ready`). Going on marks the screen sent and
 /// accepted. The scan is woken (`AppState::scan_nudge`) when this request's save made the service
-/// ready or switched the account, and not otherwise.
+/// ready or switched the account, whether or not the request goes on, and not otherwise.
 async fn save_connections(ui: &UiService, mut s: Setup, form: &Form, now: u64) -> Response<Body> {
     let app = &ui.app;
     let was_ready = app.connections.ready();
@@ -438,6 +438,11 @@ async fn save_connections(ui: &UiService, mut s: Setup, form: &Form, now: u64) -
             }
         }
     }
+    // Whether or not the request goes on: the next one finds the service ready already, or the
+    // account switched already, and would wake nothing.
+    if (!was_ready && app.connections.ready()) || app.connections.account_changes() != switches {
+        app.scan_nudge.send_modify(|n| *n = n.wrapping_add(1));
+    }
     // A failure that broke off the loop leaves no change under way: a save or a move that failed
     // was not made.
     s.draft.changing = Changing::default();
@@ -465,10 +470,6 @@ async fn save_connections(ui: &UiService, mut s: Setup, form: &Form, now: u64) -
     }
     if !going_on {
         return connections_screen(ui, &s, status, Some(&problems)).await;
-    }
-    let made_ready = !was_ready && app.connections.ready();
-    if made_ready || app.connections.account_changes() != switches {
-        app.scan_nudge.send_modify(|n| *n = n.wrapping_add(1));
     }
     redirect(SETUP)
 }
@@ -812,6 +813,41 @@ mod tests {
             ))
             .await;
         assert_eq!(led_to(resp).await, "/ui/setup");
+        assert!(f.app.connections.ready());
+        assert!(scan.has_changed().unwrap(), "the scan is woken");
+    }
+
+    /// Decision 5b of Task 11: a request whose save makes the service ready wakes the scan though
+    /// it does not go on, here a TMDB key typed beside a Jellyfin key its server refuses. The next
+    /// request finds the service ready already and wakes nothing, so this one has to.
+    #[tokio::test]
+    async fn a_save_that_makes_the_service_ready_wakes_the_scan_though_the_screen_is_refused() {
+        let server = jellyfin_server("srv-a", "10.10.3").await;
+        let mut record = seeded();
+        record.tmdb.api_key = None;
+        let (f, _fakes) = at_connections(&record, &[]).await;
+        f.app.tmdb_client.set_api_key(None);
+        assert!(!f.app.connections.ready());
+        let scan = f.app.scan_nudge.subscribe();
+        let resp =
+            f.ui.handle(post(
+                "/ui/setup/connections",
+                &connections_form(
+                    &record,
+                    &[
+                        ("tmdb_api_key", "key-good"),
+                        ("jellyfin_url", &server.base),
+                        ("jellyfin_api_key", "jf-bad"),
+                        ("jellyfin_rclone_mount_path", "/media"),
+                    ],
+                ),
+            ))
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let stored = record_of(&f.store).await;
+        assert_eq!(stored.tmdb.api_key.as_deref(), Some("key-good"));
+        assert_eq!(stored.jellyfin.url, None, "the Jellyfin group is refused");
+        assert!(!stored_draft(&f.store).await.connections_done);
         assert!(f.app.connections.ready());
         assert!(scan.has_changed().unwrap(), "the scan is woken");
     }

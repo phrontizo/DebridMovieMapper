@@ -23,7 +23,7 @@ Each module has a page under `docs/modules/`, named after it.
 
 | Module | Purpose |
 |--------|---------|
-| `main.rs` | Start-up, `.env` loading, the accept loop (connection limit, keepalive, `/ui` routing), `--healthcheck`, shutdown |
+| `main.rs` | Start-up (`.env` loading, the settings record's load or seed), the accept loop (connection limit, keepalive, `/ui` routing), `--healthcheck`, shutdown |
 | `config.rs` | `Config`, `EnvOnly` and the parsers every setting is read with, `WatchlistConfig`, `load_dotenv` |
 | `settings.rs` | The settings record: its seed from the environment, load and save, and `to_config` |
 | `app_state.rs` | `AppState`: the shared handles the jobs carry; `AppState::build` for start-up and `apply_settings` |
@@ -173,7 +173,8 @@ Embedded `redb` database (`metadata.db`), created automatically on first run.
 Some tables can be rebuilt: `matches` (the TMDB identification cache), `blacklist` (TTL'd; losing it only lets rejected releases be tried again), `upgrade_checks` (the upgrade cursor), `sessions` (losing it signs everyone out), `titles` (TMDB's details of each title, fetched again, except an IMDB id setup imported from Trakt that TMDB does not return, which is lost with the table; the daily maintenance drops a record nothing names unless it holds an IMDB id), `fetch_misses` (losing it lets a search that found nothing run again), `staging` (open staging intents of upgrade candidates and acquisitions; losing it only forgets adds cut off before they were checked or recorded, which the account mirror may then adopt) and `removed_hashes` (the reconcile job's removals of the last day; losing it only lets the mirror adopt a deleted copy from a listing fetched before its removal).
 The rest are authoritative and exist nowhere else: `owned_hashes` (provenance, `provides`, quality), `authoritative_ids`, `selection`, `users`, `watchlist`, `list_left`, `leaving`, `watch_state`, `ui_settings` (the settings record, the setup draft, the designated user and the webhook secret) and the time setup finished in `meta`.
 `trakt_tokens` and `wanted` hold what a Trakt setup stored, which only setup's import reads and confirming setup empties (`docs/design/database.md`).
-Deleting the file loses the users, the watchlists, the leaving times, the watch state and the provenance.
+Deleting the file loses the users, the watchlists, the leaving times, the watch state, the provenance and the settings, which the next start seeds from the environment again.
+The settings record holds the tokens and keys as text, so a copy of the file carries them (`docs/design/database.md`).
 Every copy is re-adopted as an empty-provenance mirror record, and setup runs again, so the service fetches and removes nothing until an admin has finished it.
 Managed selections fall back to the VFS default.
 All `redb` access goes through `store.rs` (the `Store` type); modules never open transactions inline.

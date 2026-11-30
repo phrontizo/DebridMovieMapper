@@ -148,10 +148,9 @@ impl AppState {
         let config = stored.to_config(&env);
         info!("Scan interval: {}s", config.scan_interval_secs);
         let connections = Arc::new(Connections::new(&config)?);
+        // With no Jellyfin client, the Jellyfin job's start-up line says what is off and why.
         if connections.jellyfin.get().is_some() {
             info!("Jellyfin notification enabled");
-        } else {
-            info!("Jellyfin notification disabled (the settings need JELLYFIN_URL, JELLYFIN_API_KEY and JELLYFIN_RCLONE_MOUNT_PATH)");
         }
         if config.acquisition.scraper_proxy_url.is_some() && connections.scraper.get().is_some() {
             // Only when a release search was built to use it. Don't log the URL — it may contain

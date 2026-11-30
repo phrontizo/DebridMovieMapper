@@ -329,8 +329,8 @@ pub enum ServerMove {
 /// request dropped at any moment leaves the move not made or made whole:
 ///
 /// 1. Take `AppState::jellyfin_gate` for writing, waiting at most `account_move::SWITCH_BOUND` for
-///    the runs in flight: a sync and its list rules, [`write_outstanding`], an event, a link. When
-///    they do not end in time it is `AppError::LibraryBusy`, and nothing has changed.
+///    the runs in flight: a sync with its writing and its list rules, an event, a link. When they
+///    do not end in time it is `AppError::LibraryBusy`, and nothing has changed.
 /// 2. Take the saves lock (always after the gate), load the record as it is stored now, and take
 ///    the user-changes lock.
 /// 3. Decide with `settings::jellyfin_change` against the record and the users as they are now: rule
@@ -340,10 +340,13 @@ pub enum ServerMove {
 ///    in one store transaction (`Store::begin_server_move`) save the record with the new values and
 ///    id, write the users, and note every stored mark of every user as still to be written to the
 ///    new server. A failure in any of them changes nothing.
-/// 5. Put the clients in place and set the configuration (`AppState::put_built`).
+/// 5. Put the clients in place and set the configuration (`AppState::put_built`), and note the move
+///    (`Connections::note_server_move`), so the Jellyfin job's next wake reads the new server in
+///    full whatever it remembers of its last full read.
 ///
 /// No request is sent while it holds a lock, and it writes nothing to either server: the writing is
-/// [`write_outstanding`]'s, from the next run on.
+/// part of the sync's run (`jellyfin_sync::sync_all`, through [`write_outstanding`]), from the
+/// next run on.
 pub async fn move_to_server(
     app: &AppState,
     jellyfin: crate::settings::JellyfinSettings,
@@ -412,10 +415,12 @@ async fn move_in(
         .begin_server_move(&record, relinked.records.clone(), server)
         .await?;
     app.put_built(&saves, built);
-    // The events applied so far were the old server's; with none, the Jellyfin job's next wake
-    // reads the new server in full, whatever it remembers of its last full read.
+    // The events applied so far, and the Jellyfin job's last full read, were the old server's. The
+    // job learns of the move at its next wake and forgets that read, so the wake reads the new
+    // server in full, whatever events the new server sends before it.
     app.jellyfin_events
         .store(0, std::sync::atomic::Ordering::SeqCst);
+    app.connections.note_server_move();
     info!(
         "The service moved to another Jellyfin server: {} user(s) linked again, {} left unlinked",
         relinked.linked.len(),
@@ -484,6 +489,8 @@ mod tests {
         drop_writes: bool,
         /// A request whose line holds this waits until the receiver reads `true`.
         hold: Option<(String, tokio::sync::watch::Receiver<bool>)>,
+        /// The accounts whose item listing answers 404.
+        failing_reads: Vec<String>,
     }
 
     /// A query parameter of a request line's target.
@@ -546,6 +553,9 @@ mod tests {
             return Reply::json(200, r#"{"Items":[],"TotalRecordCount":0}"#);
         }
         let account = param(line, "userId").unwrap_or_default();
+        if fake.failing_reads.contains(&account) {
+            return Reply::json(404, "{}");
+        }
         let mut items = fake.items.get(&account).cloned().unwrap_or_default();
         if let Some(ids) = param(line, "ids") {
             items.retain(|i| i["Id"] == ids.as_str());
@@ -656,6 +666,17 @@ mod tests {
         app.jellyfin_client.get().expect("a Jellyfin client")
     }
 
+    /// [`sync_all`] as the Jellyfin job calls it, holding `app`'s Jellyfin gate for reading
+    /// throughout.
+    async fn sync_held(
+        app: &AppState,
+        store: &Store,
+        jellyfin: &JellyfinClient,
+        now: u64,
+    ) -> crate::jellyfin_sync::SyncOutcome {
+        sync_all(store, jellyfin, &app.jellyfin_gate.run().await, now).await
+    }
+
     /// User `id`, named `name`, linked to `account` under the Jellyfin user name `name` lowercased,
     /// with a password, put in `store`.
     async fn linked(store: &Store, id: &str, name: &str, account: &str) -> UserRecord {
@@ -738,7 +759,7 @@ mod tests {
         )
         .await;
         let jellyfin = app_client(&app);
-        let run = |now| sync_all(&store, &jellyfin, &app.jellyfin_gate, now);
+        let run = |now| sync_held(&app, &store, &jellyfin, now);
 
         assert_eq!(run(5000).await.written, 2);
 
@@ -807,7 +828,7 @@ mod tests {
             Some((true, 0, Some(500), true))
         );
 
-        let written = sync_all(&store, &app_client(&app), &app.jellyfin_gate, 5000).await;
+        let written = sync_held(&app, &store, &app_client(&app), 5000).await;
         assert_eq!(written.written, 1);
         sync_user(&store, &client(&server), &sam, 5100)
             .await
@@ -861,7 +882,7 @@ mod tests {
         )
         .await;
 
-        sync_all(&store, &app_client(&app), &app.jellyfin_gate, 5000).await;
+        sync_held(&app, &store, &app_client(&app), 5000).await;
         sync_user(&store, &client(&server), &sam, 5100)
             .await
             .unwrap();
@@ -940,7 +961,7 @@ mod tests {
         let jellyfin = app_client(&app);
         let (written, logs) = crate::test_log::capture_async(
             tracing::Level::TRACE,
-            sync_all(&store, &jellyfin, &app.jellyfin_gate, 5000),
+            sync_held(&app, &store, &jellyfin, 5000),
         )
         .await;
 
@@ -963,7 +984,7 @@ mod tests {
         }
 
         fake.lock().unwrap().write_status = None;
-        let again = sync_all(&store, &jellyfin, &app.jellyfin_gate, 6000).await;
+        let again = sync_held(&app, &store, &jellyfin, 6000).await;
         assert_eq!(again.written, 1);
         assert_eq!(
             stored(&store, "u1", 1).await,
@@ -1063,8 +1084,8 @@ mod tests {
         let jellyfin = client(&server);
         let mut sync = Box::pin(async {
             // As the Jellyfin job holds the gate around its sync.
-            let _run = gate.run().await;
-            sync_all(&store, &jellyfin, gate, 5000).await
+            let held = gate.run().await;
+            sync_all(&store, &jellyfin, &held, 5000).await
         });
         let held = tokio::time::timeout(std::time::Duration::from_millis(300), &mut sync).await;
         assert!(held.is_err(), "the run waits on Sam's read");
@@ -1135,7 +1156,7 @@ mod tests {
         fake.lock().unwrap().refuse = [(item_id(2), 404), (item_id(4), 400)].into();
         let jellyfin = app_client(&app);
 
-        let first = sync_all(&store, &jellyfin, &app.jellyfin_gate, 5000).await;
+        let first = sync_held(&app, &store, &jellyfin, 5000).await;
 
         assert_eq!(first.written, 3);
         assert_eq!(not_gets(&server).len(), 5, "every item was tried");
@@ -1154,7 +1175,7 @@ mod tests {
         }
 
         fake.lock().unwrap().refuse.clear();
-        let second = sync_all(&store, &jellyfin, &app.jellyfin_gate, 6000).await;
+        let second = sync_held(&app, &store, &jellyfin, 6000).await;
         assert_eq!(second.written, 2);
         for film in [2, 4] {
             assert_eq!(
@@ -1217,7 +1238,7 @@ mod tests {
 
         let (outcome, logs) = crate::test_log::capture_async(
             tracing::Level::DEBUG,
-            sync_all(&store, &jellyfin, &app.jellyfin_gate, 5100),
+            sync_held(&app, &store, &jellyfin, 5100),
         )
         .await;
 
@@ -1243,7 +1264,7 @@ mod tests {
             } else {
                 fake.lock().unwrap().write_status = Some(401);
             }
-            let run = sync_all(&store, &app_client(&app), &app.jellyfin_gate, 5000).await;
+            let run = sync_held(&app, &store, &app_client(&app), 5000).await;
             assert_eq!(run.written, 0, "{unanswered}");
             assert_eq!(not_gets(&server).len(), 1, "{unanswered}");
             for film in [1, 2, 3] {
@@ -1268,7 +1289,7 @@ mod tests {
         let run = {
             let (store, jellyfin, gate) =
                 (store.clone(), jellyfin.clone(), app.jellyfin_gate.clone());
-            tokio::spawn(async move { sync_all(&store, &jellyfin, &gate, 5000).await })
+            tokio::spawn(async move { sync_all(&store, &jellyfin, &gate.run().await, 5000).await })
         };
         until("the first write is sent", || !not_gets(&server).is_empty()).await;
         let mut moved = store.get_user("u1".into()).await.unwrap();
@@ -1347,6 +1368,67 @@ mod tests {
             (3, WRITES_PER_RUN + 1),
             "a run that wrote nothing is followed by a skipped wake"
         );
+    }
+
+    /// Decision 5a of Task 11, item 2: a run that wrote forgets its last full read though another
+    /// user's read failed in it, so the echo of its writes does not hold the next read back.
+    #[tokio::test]
+    async fn a_run_that_wrote_forgets_its_last_full_read_though_a_read_failed() {
+        let (store, server, fake, app) = sam_with_films(&[1]).await;
+        linked(&store, "u2", "Kim", KIM_B).await;
+        fake.lock().unwrap().failing_reads = vec![KIM_B.to_string()];
+        // A full read 300 s before the wake, which the job remembers.
+        let last_full_read = std::sync::atomic::AtomicU64::new(10_000);
+        let wake = |now| crate::scheduler::jellyfin_job(&app, &last_full_read, now);
+
+        wake(10_300).await;
+        assert_eq!(not_gets(&server).len(), 1, "Sam's mark is written");
+        assert_eq!(listings(&server, KIM_B), 1, "Kim's read failed");
+        assert_eq!(
+            last_full_read.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the run wrote, so its last full read is forgotten"
+        );
+        // The write comes back as an event.
+        app.jellyfin_events
+            .store(10_300, std::sync::atomic::Ordering::SeqCst);
+        wake(10_600).await;
+        assert_eq!(
+            listings(&server, SAM_B),
+            2,
+            "the wake after it reads in full"
+        );
+    }
+
+    /// Decision 5a of Task 11, item 1: after a move to another server, the job's next wake reads
+    /// the new server in full, though it remembers a full read of the old server from moments
+    /// before and an event from the new server has been applied since the move.
+    #[tokio::test]
+    async fn the_wake_after_a_move_reads_the_new_server_whatever_the_job_remembered() {
+        let store = Store::in_memory();
+        let (old, _) = new_server("a0000000000000000000000000000001", "sam", vec![]).await;
+        let (new, _) = new_server(SAM_B, "Sam", vec![on_server(1, false, 0, None)]).await;
+        let app = on_server_a(&store, &old).await;
+        let last_full_read = std::sync::atomic::AtomicU64::new(0);
+        crate::scheduler::jellyfin_job(&app, &last_full_read, 10_000).await;
+        assert_eq!(
+            last_full_read.load(std::sync::atomic::Ordering::SeqCst),
+            10_000,
+            "a full read of the old server"
+        );
+
+        let moved = move_to_server(&app, values_of(&new), SRV_B.into(), accounts_b(), 10_050)
+            .await
+            .unwrap();
+        assert!(matches!(moved, ServerMove::Moved(_)));
+        // An event from the new server, applied as the webhook route applies one.
+        assert!(apply_event(&app, SAM_B, &item_id(1), 10_100).await.unwrap());
+        app.jellyfin_events
+            .fetch_max(10_100, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(listings(&new, SAM_B), 0, "the event read one item");
+
+        crate::scheduler::jellyfin_job(&app, &last_full_read, 10_300).await;
+        assert_eq!(listings(&new, SAM_B), 1, "the wake reads the new server");
     }
 
     /// Decision 3 with a record that names no server: two runs of the job and an applied webhook
@@ -1493,7 +1575,7 @@ mod tests {
         );
 
         // The first run after it writes Sam's mark to the new server.
-        let first = sync_all(&store, &now_held, &app.jellyfin_gate, 7100).await;
+        let first = sync_held(&app, &store, &now_held, 7100).await;
         assert_eq!(first.written, 1);
         assert_eq!(not_gets(&new)[0].0, write_line(1, SAM_B));
     }

@@ -18,7 +18,8 @@ It holds `done`, `identified`, `total` and `failed`, which the scan loop sets (`
 
 `AppState::build(store, stored, env)` is what start-up builds once the settings record is loaded (`main.md`).
 It drops any password reset `env` holds, builds the `Config` from the record (`Settings::to_config`), and the connections it holds (`Connections::new`), each holder empty where the record holds none.
-It logs the scan interval, whether Jellyfin notification is on, and, when a release search was built and a proxy is set, that the search goes through the proxy, without its address.
+It logs the scan interval, that Jellyfin notification is on when a Jellyfin client was built, and, when a release search was built and a proxy is set, that the search goes through the proxy, without its address.
+With no Jellyfin client it logs nothing about Jellyfin: the Jellyfin job's line then says that the notifications and the watch sync are off and where they are set (`scheduler.md`).
 It builds the CDN HTTP client, the title validator over the TMDB client, the prober, the configuration handle, the engine and the repair manager, the last two over the provider holder, so none of them changes type and each call they make goes to the client set at that moment.
 A record with no provider token or no TMDB key builds as any other (rule 23): the jobs that need them do nothing until both are set (`connections.md`).
 A stored connection no client can be built from counts as missing: its holder is left empty with a warning that names it and never its value, and the state builds (`a_stored_token_no_client_can_be_built_from_does_not_stop_the_start`, `a_stored_release_search_that_cannot_be_built_does_not_stop_the_start`).

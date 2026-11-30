@@ -48,7 +48,7 @@ When `has_watch_state` cannot read the table, the sync fails and writes nothing.
 Linking an existing user takes their first reading with the link instead (`users::link_jellyfin_with_reading`, `users.md`), and adding a user with a link in the UI calls `sync_user` once straight away (`ui.md`).
 A title Jellyfin no longer reports keeps its stored state.
 
-`sync_all` takes the store, the client and the Jellyfin gate (`AppState::jellyfin_gate`), and syncs every user with a `jellyfin_user_id`.
+`sync_all` takes the store, the client and the caller's hold of the Jellyfin gate for reading (the `account_move::RunHold` that `AppState::jellyfin_gate.run()` gives), so a caller that does not hold the gate does not compile, and it syncs every user with a `jellyfin_user_id`.
 For each user it reads the items, stores the reading as `sync_user` does, then writes to the server what is still to be written from that same reading (`jellyfin_move::write_outstanding`, `jellyfin_move.md`), so the writing sends no read of its own.
 A user whose read fails counts as failed, none of their state changes, and they get no writing; nor does a user whose reading was discarded for a link moved meanwhile.
 While a move to another server waits for the gate, it stops at its next user, and the users it does not come to count as skipped (decision 9, `a_run_stops_at_its_next_user_while_a_switch_waits`).
@@ -56,7 +56,7 @@ It returns a `SyncOutcome` of `synced`, `failed`, `skipped` and `written` counts
 Log lines name a user by id and give counts, never a title, a path or an item name.
 `sync_user` reads and stores one user and writes nothing; the users page's add of a linked user uses it.
 
-`sync_and_maintain_lists` is the body of the Jellyfin job's sync: `sync_all`, then `watchlist::maintain_lists` over the stored state, the job holding the gate for reading throughout (`scheduler.md`).
+`sync_and_maintain_lists` is the body of the Jellyfin job's sync: `sync_all`, then `watchlist::maintain_lists` over the stored state, and it takes the job's hold of the gate in the same way, which lasts throughout (`scheduler.md`).
 A user whose read failed keeps their previous state, so no list changes on the strength of a failed read.
 A failed list write is logged at warn, and the sync's outcome is returned all the same.
 Before first-start setup is finished the sync still stores watch state, and `maintain_lists` changes nothing.

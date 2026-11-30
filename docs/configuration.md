@@ -1,6 +1,6 @@
 # Configuration
 
-Every environment variable the service reads, with its parser, limits and fallbacks.
+Every setting the service has, with its parser, limits and fallbacks: the six it reads from the environment at every start, and the thirty the settings record in the database holds.
 The README's environment-variable table is the user-facing version.
 
 ## Where the settings are kept
@@ -16,109 +16,24 @@ Start-up logs one warning naming each of them that the environment sets to a val
 A record that cannot be read stops start-up, and the record is left as it is.
 The record holds the tokens and keys as text, so a copy of `metadata.db` carries them.
 
-## The provider token and the TMDB key
+After the first start, an admin changes the record on the Settings page, one group at a time, and first-start setup's connections and settings screens change it in the same way (`docs/modules/ui.md`).
+A field takes what its variable takes, with the same limits and words, and refuses with the reason beside it what the variable's parser would clamp or replace (rule 7 of the settings design, `docs/modules/settings.md`).
+The clamping and the fallbacks given below are what the seed does with a value from the environment.
+A change applies without a restart, as rules 19 to 21 of the settings design set out (`docs/architecture.md`).
 
-- A debrid provider token, one of:
-  - `RD_API_TOKEN` — Real-Debrid API token
-  - `TORBOX_API_KEY` — TorBox API token
+## Read from the environment at every start
 
-  Set one or the other, not both.
-  Setting **both** stops the start that seeds the record, with "Set only one of RD_API_TOKEN or TORBOX_API_KEY, not both".
-- `TMDB_API_KEY` — TMDB API key
+`main` reads `RUST_LOG` itself when it sets up logging, and `config::EnvOnly::from_env` reads the other five before the store opens (`docs/modules/config.md`).
+The Settings page does not hold them, and the environment's value is the one used at every start.
 
-The service needs both to do anything, but it starts without them.
-While the settings record holds no token or no TMDB key, it serves the web UI and the library as the database last held it, and the library scan, the watchlist jobs and the upgrade pass do nothing; the log says once what is missing (`docs/modules/connections.md`).
-With no provider, no file in that library can be read.
-A stored token or release search that no client can be built from counts as missing, and the log says which, never its value.
-The first start writes the record whatever it lacks, so after a start that lacked one, adding it to the environment changes nothing: only a new database is seeded again.
-
-## Optional
-
-- `SCAN_INTERVAL_SECS` (default: 60, minimum: 10) — how often to poll the active debrid provider
 - `DB_PATH` (default: `metadata.db`) — path to the redb database file
 - `PORT` (default: 8080) — WebDAV server listen port
-- `CDN_FIRST_READ_MB` (default: 8, clamped 2–16) — size (MB) of the FIRST read-ahead CDN fetch when a media file is opened.
-  Front-loads the container header + early index so a player's open/ffprobe burst is served from one cold fetch instead of several round-trips (the dominant on-demand-streaming startup cost).
-  Subsequent reads use the normal `BUFFER_SIZE` (2 MB) window.
-  Set `2` to disable the enlargement (= prior behaviour).
-  `DebridFileSystem` reads it from the configuration handle that `with_config` gives it, each time it opens a file (`open`).
-- `EPISODE_FILE_NAMES` (default: `canonical`) — how the VFS names episode files.
-  `canonical` serves `Show (Year) - S01E02.mkv`, built from the episode the service reads the file as (see `docs/modules/vfs.md`), so Kodi, Jellyfin and Plex read the same episode; Kodi's default rules otherwise read more episodes out of an episode title such as `Inside the Episode S2 E1`.
-  `original` serves the torrents' own file names.
-  A file the service can't number keeps its own name either way.
-  Switching renames the library's episode files: every media server sees them as new files, and Kodi, which keys watched state by path, loses its watched marks unless it syncs them (for example through a Kodi add-on that syncs watched state).
-  Parsed by `config::parse_episode_file_names` (anything else falls back to `canonical` with a warning).
-  Because the default is `canonical`, upgrading a deployment from a version without it renames its episode files once; set `EPISODE_FILE_NAMES=original` before upgrading to keep the old names.
-  The database records the naming the VFS last served (`Store::served_episode_names`, a `meta` key; none recorded reads as original names), and a restart pre-populates the VFS in it (`tasks::prepopulate_vfs`).
-  A change of naming is applied by the first scan that finds the library idle (`ReadActivity::all_idle` under `UPGRADE_IDLE_SECS`, its start-up grace included), so a file being played keeps its name (`tasks::tick_episode_names`).
-  That scan diffs every renamed folder, records the new naming, and then tells Jellyfin which folders changed.
-  A tree that holds no file has nothing to rename and takes the configured naming at once.
 - `RUST_LOG` (default: `info`) — log verbosity via a `tracing-subscriber` `EnvFilter` directive (the `env-filter` feature is enabled).
   Unset → `info` (unchanged behaviour); a malformed directive falls back to `info` rather than crashing startup.
   Scope it to this crate to avoid dependency noise, e.g. `RUST_LOG=debridmoviemapper=debug`, or target one module: `RUST_LOG=debridmoviemapper::acquire=debug,info`.
   Takes effect on (re)start.
   The acquisition lifecycle is instrumented for `debug`: `acquire` (scrape count, ranked top-3 with cached/resolution/source/seeders, the candidate added, idempotent/lapsed/NoAcceptableRelease outcomes), `observe` (per-tick reason a Pending torrent is still waiting — absent/no-files/selecting/downloading/probe-deferring — plus reaps at `warn` and `Verified` at `info`), `scraper` (candidate counts; never the token-bearing URL), and `tasks` (reconcile op counts).
   `dav_fs` playback resolves log at `trace`, since they fire on every file open (e.g. `RUST_LOG=debridmoviemapper::dav_fs=trace`; never the CDN URL).
-- `JELLYFIN_URL` — Jellyfin server URL (e.g. `http://jellyfin:8096`)
-- `JELLYFIN_API_KEY` — Jellyfin API key
-- `JELLYFIN_RCLONE_MOUNT_PATH` — rclone mount path as seen by Jellyfin (e.g. `/media`)
-
-  All three must be set to enable Jellyfin.
-  Without them there are no library notifications, no Jellyfin reading of watch state, no sign-in with Jellyfin credentials and no Jellyfin link on a user.
-  Nothing then goes on a list by being watched, and only watch history already stored (imported at setup from a Trakt setup, or read from Jellyfin while it was configured) can take a title off as finished (`docs/design/watchlists.md`).
-
-## Optional — Acquisition quality preferences (SP1)
-
-(full descriptions in `README.md`'s env-var table)
-
-- `MAX_RESOLUTION` (default: `1080`) — hard resolution ceiling for acquisition (`720`/`1080`/`2160`, each also accepted with a `p` suffix, or the `2160` synonyms `4k`/`uhd`); candidates above it are excluded.
-- `AUDIO_LANGUAGE` (default: `original`) — required audio language: a 2-/3-letter ISO code or `original` (TMDB's original language **plus its listed `spoken_languages`** — any of them is acceptable, for both ranking and the probe; a title with no spoken languages listed behaves exactly as before, original only.
-  An explicit ISO code ignores spoken languages entirely).
-  A value that is not a language code (a full name, a locale, a 2-letter code `probe::is_known_language_code` doesn't know, `off`/`any`/`all`, or `und`/`mul`, which the probe knows but no parsed track carries: `config::NO_TRACK_CODES`) falls back to `original` with a warning.
-  An unknown 3-letter code is used as written, with a warning (`config::parse_lang_code`), so a misspelt one gets every release rejected and blacklisted for 30 days.
-  `no` is Norwegian and `na` is Nauruan; each is kept, with a warning that names the 3-letter code (`nor`, `nau`) to write instead (`config::MISREADABLE_CODES`).
-- `SUBTITLE_LANGUAGE` (default: unset = `none`) — required subtitle language (ISO code), or `none`/`off`/unset to skip the check.
-  Any other value goes through the same validation as `AUDIO_LANGUAGE`, and a rejected one falls back to `none`.
-  A no-language code (`xx`/`zxx`, `probe::is_no_language`) is refused too and falls back to `none` with a warning (`SubReq::parse`).
-  For the audio it turns the check off, but the probe's subtitle check has no such exemption, so taken as written it would reject and blacklist every release.
-- `PREFER_HEVC` (default: `true`) / `PREFER_HDR` (default: `false`) — scoring preferences for HEVC and HDR/Dolby-Vision encodes.
-- `STALL_TIMEOUT_SECS` (default: 1800, minimum: 60) — seconds without download progress before a Pending torrent is re-acquired.
-- `MAX_ACQUIRE_ATTEMPTS` (default: 5, minimum: 1) — how many of the top-ranked candidates one acquisition pass tries to add, moving to the next only when the add itself fails (an add the provider reports busy, e.g. TorBox at its active-download limit, stops the acquisition instead; see `docs/modules/acquire.md`).
-  A release later rejected by `observe` (wrong title or audio, corrupt, stalled, dead) is blacklisted and the next-best candidate is tried, so over time every non-blacklisted candidate may be tried.
-- `SCRAPER_ADDON_URL` (default: auto-templated from the provider token) — override the Torrentio/Stremio addon base URL.
-  A pasted addon manifest URL (`…/manifest.json`) is accepted; `TorrentioScraper::build_base_url` drops the suffix.
-- `SCRAPER_PROXY_URL` (default: unset) — route ONLY the scraper's traffic through an HTTP(S) proxy (a non-http(s) scheme is a startup error); CDN/TMDB/provider stay direct.
-- `SCRAPER_MIN_INTERVAL_MS` (default: 1000, clamped 100–60000) — minimum spacing between scraper requests.
-  Torrentio sends no rate-limit headers and answered 429 once ~80–100 requests arrived within a minute (the hourly episode check can scrape 100–200 episodes back to back), so every scrape is paced through the scraper's own `AdaptiveRateLimiter`; a 429 doubles the interval (honouring `Retry-After`) and is retried, up to 3 requests per scrape, before surfacing as the retriable error.
-  Lower it for a self-hosted addon.
-
-## Retired settings
-
-`config::RETIRED_SETTINGS` names seven settings that are no longer read: `TRAKT_CLIENT_ID`, `TRAKT_CLIENT_SECRET`, `TRAKT_SYNC_INTERVAL_SECS`, `TRAKT_EPISODE_CHECK_INTERVAL_SECS`, `TRAKT_CATCHUP_LOOKBACK`, `TRAKT_ENROL_ALLOWED_HOSTS` and `REMOVE_FINISHED_SHOWS`.
-Each is ignored.
-Start-up logs one warning that names those of them set to a non-blank value, and carries on (`config::warn_retired_settings`).
-When `REMOVE_FINISHED_SHOWS` is among them, the warning adds "A finished title now comes off its user's list and leaves the library after REMOVAL_DELAY_SECS; mark it Keep forever in the web UI to keep it."
-Under the shipped `compose.yml` none of them is passed into the container, so the warning does not appear there.
-`WATCHLIST_SYNC_INTERVAL_SECS` and `EPISODE_CHECK_INTERVAL_SECS` take the place of the two Trakt intervals, and `UI_ALLOWED_HOSTS` that of `TRAKT_ENROL_ALLOWED_HOSTS`.
-Nothing replaces `TRAKT_CLIENT_ID`, `TRAKT_CLIENT_SECRET` or `TRAKT_CATCHUP_LOOKBACK`.
-`REMOVE_FINISHED_SHOWS` was a safety switch whose default, `false`, only logged the finished shows the Trakt build would remove.
-Its place is taken by the list rules: a finished title comes off its user's list and leaves after `REMOVAL_DELAY_SECS`, "Keep forever" keeps it, and since `REMOVAL_DELAY_SECS` has no upper limit, a very large value in effect stops removal by the lists.
-
-## Optional — Watchlists and web UI
-
-- `WATCHLIST_SYNC_INTERVAL_SECS` (default `900`, minimum `60`) — how often the reconcile job runs.
-  It applies the list rules, fetches listed movies and removes titles nobody lists once their delay is over.
-  An add in the UI runs it at once.
-- `EPISODE_CHECK_INTERVAL_SECS` (default `3600`, minimum `300`) — how often the episode monitor runs.
-  It fetches the aired episodes of listed shows and takes a finished show off the lists of the users who finished it.
-- `REMOVAL_DELAY_SECS` (default `604800`, a week; `0` is allowed) — how long a title stays in the library after it left its last list.
-  `0` removes it at the next reconcile run, once the library is idle.
-  A film whose copy holds several films is never removed (`docs/design/watchlists.md`).
-  There is no upper limit; the reconcile core adds the delay with `checked_add` (`wanted::removal_due`), so a value too large to add is never due.
-- `FETCH_BUDGET_PER_RUN` (default `60`, minimum `1`) — the most searches, one per movie or episode, that one run of the reconcile job or of the episode monitor starts.
-  Titles added in the UI go first, and the rest wait for a later run.
-- `JELLYFIN_SYNC_INTERVAL_SECS` (default `300`, minimum `60`) — how often the Jellyfin sync runs.
-  While events from Jellyfin's Webhook plugin arrive, the job still wakes this often but does its full read once an hour (`scheduler.md`).
 - `UI_ALLOWED_HOSTS` (default: unset) — extra host names accepted in the `Host` header of the web UI, comma-separated, on top of IP literals, `localhost`/`*.localhost`, single-label names and `.local`/`.lan`/`.internal`/`.home.arpa` names.
   A port in an entry is ignored.
   Any other `Host` gets `421 Misdirected Request` (a DNS-rebinding guard, checked before the same-origin guard, for every method; a request with no `Host` header is allowed).
@@ -135,9 +50,88 @@ Its place is taken by the list rules: a finished title comes off its user's list
   The other warnings give the stored name of the user that was matched.
   None of these stops start-up.
 
-A value below a minimum is raised to it without a warning, and an unparseable value falls back to the default with a warning in the log.
+## Kept in the settings record
 
-## Optional — Upgrade engine (SP3)
+The groups below are the Settings page's, in its order, and each value is kept in the form its variable takes (`docs/modules/settings.md`).
+When the seed reads a value from the environment, a value below a minimum is raised to it without a warning, and an unparseable value falls back to the default with a warning in the log; the page refuses either.
+The full descriptions are in the README's table.
+
+### Provider and release search
+
+- A debrid provider token, one of:
+  - `RD_API_TOKEN` — Real-Debrid API token
+  - `TORBOX_API_KEY` — TorBox API token
+
+  Set one or the other, not both.
+  Setting **both** stops the start that seeds the record, with "Set only one of RD_API_TOKEN or TORBOX_API_KEY, not both".
+  The record keeps the provider and its token, whichever variable it came from, and the page names the provider and takes its token.
+- `SCRAPER_ADDON_URL` (default: auto-templated from the provider token) — override the Torrentio/Stremio addon base URL.
+  A pasted addon manifest URL (`…/manifest.json`) is accepted; `TorrentioScraper::build_base_url` drops the suffix.
+  The seed stores the address unchecked.
+  A stored address that is not an http(s) address with a host (`scraper::check_search_address`) leaves the release search off at start, with the warning "The stored release search cannot be used (…), so no release search is set until it is changed", whose reason never holds the address (`Connections::new`, `docs/modules/connections.md`).
+  The Settings page refuses such an address, typed or kept, so the admin changes or clears it there.
+- `SCRAPER_PROXY_URL` (default: unset) — route ONLY the scraper's traffic through an HTTP(S) proxy; CDN/TMDB/provider stay direct.
+  A non-http(s) scheme stops the start that seeds the record, and the Settings page refuses one.
+- `SCRAPER_MIN_INTERVAL_MS` (default: 1000, clamped 100–60000) — minimum spacing between scraper requests.
+  Torrentio sends no rate-limit headers and answered 429 once ~80–100 requests arrived within a minute (the hourly episode check can scrape 100–200 episodes back to back), so every scrape is paced through the scraper's own `AdaptiveRateLimiter`; a 429 doubles the interval (honouring `Retry-After`) and is retried, up to 3 requests per scrape, before surfacing as the retriable error.
+  Lower it for a self-hosted addon.
+
+### TMDB
+
+- `TMDB_API_KEY` — TMDB API key
+
+The service needs a provider token and a TMDB key to do anything, but it starts without them.
+While the settings record holds no token or no TMDB key, it serves the web UI and the library as the database last held it, and the library scan, the watchlist jobs and the upgrade pass do nothing; the log says once what is missing (`docs/modules/connections.md`).
+With no provider, no file in that library can be read.
+A stored token or release search that no client can be built from counts as missing, and the log says which, never its value.
+First-start setup's connections screen asks for the provider, its token and the TMDB key, tests each one it saves, and does not go on without both (rule 12, `docs/modules/ui.md`); the Settings page changes them later.
+The first start writes the record whatever it lacks, so after a start that lacked one, adding it to the environment changes nothing: setup or the Settings page is where it goes, and only a new database is seeded again.
+
+### Jellyfin
+
+- `JELLYFIN_URL` — Jellyfin server URL (e.g. `http://jellyfin:8096`)
+- `JELLYFIN_API_KEY` — Jellyfin API key
+- `JELLYFIN_RCLONE_MOUNT_PATH` — rclone mount path as seen by Jellyfin (e.g. `/media`)
+
+  All three must be set to enable Jellyfin.
+  Without them there are no library notifications, no Jellyfin reading of watch state, no sign-in with Jellyfin credentials and no Jellyfin link on a user.
+  Nothing then goes on a list by being watched, and only watch history already stored (imported at setup from a Trakt setup, or read from Jellyfin while it was configured) can take a title off as finished (`docs/design/watchlists.md`).
+
+### Quality
+
+- `MAX_RESOLUTION` (default: `1080`) — hard resolution ceiling for acquisition (`720`/`1080`/`2160`, each also accepted with a `p` suffix, or the `2160` synonyms `4k`/`uhd`); candidates above it are excluded.
+- `AUDIO_LANGUAGE` (default: `original`) — required audio language: a 2-/3-letter ISO code or `original` (TMDB's original language **plus its listed `spoken_languages`** — any of them is acceptable, for both ranking and the probe; a title with no spoken languages listed behaves exactly as before, original only.
+  An explicit ISO code ignores spoken languages entirely).
+  A value that is not a language code (a full name, a locale, a 2-letter code `probe::is_known_language_code` doesn't know, `off`/`any`/`all`, or `und`/`mul`, which the probe knows but no parsed track carries: `config::NO_TRACK_CODES`) falls back to `original` with a warning.
+  An unknown 3-letter code is used as written, with a warning (`config::parse_lang_code`), so a misspelt one gets every release rejected and blacklisted for 30 days.
+  `no` is Norwegian and `na` is Nauruan; each is kept, with a warning that names the 3-letter code (`nor`, `nau`) to write instead (`config::MISREADABLE_CODES`).
+- `SUBTITLE_LANGUAGE` (default: unset = `none`) — required subtitle language (ISO code), or `none`/`off`/unset to skip the check.
+  Any other value goes through the same validation as `AUDIO_LANGUAGE`, and a rejected one falls back to `none`.
+  A no-language code (`xx`/`zxx`, `probe::is_no_language`) is refused too and falls back to `none` with a warning (`SubReq::parse`).
+  For the audio it turns the check off, but the probe's subtitle check has no such exemption, so taken as written it would reject and blacklist every release.
+- `PREFER_HEVC` (default: `true`) / `PREFER_HDR` (default: `false`) — scoring preferences for HEVC and HDR/Dolby-Vision encodes.
+
+### Library
+
+- `REMOVAL_DELAY_SECS` (default `604800`, a week; `0` is allowed) — how long a title stays in the library after it left its last list.
+  `0` removes it at the next reconcile run, once the library is idle.
+  A film whose copy holds several films is never removed (`docs/design/watchlists.md`).
+  There is no upper limit; the reconcile core adds the delay with `checked_add` (`wanted::removal_due`), so a value too large to add is never due.
+- `FETCH_BUDGET_PER_RUN` (default `60`, minimum `1`) — the most searches, one per movie or episode, that one run of the reconcile job or of the episode monitor starts.
+  Titles added in the UI go first, and the rest wait for a later run.
+- `EPISODE_FILE_NAMES` (default: `canonical`) — how the VFS names episode files.
+  `canonical` serves `Show (Year) - S01E02.mkv`, built from the episode the service reads the file as (see `docs/modules/vfs.md`), so Kodi, Jellyfin and Plex read the same episode; Kodi's default rules otherwise read more episodes out of an episode title such as `Inside the Episode S2 E1`.
+  `original` serves the torrents' own file names.
+  A file the service can't number keeps its own name either way.
+  Switching renames the library's episode files: every media server sees them as new files, and Kodi, which keys watched state by path, loses its watched marks unless it syncs them (for example through a Kodi add-on that syncs watched state).
+  Parsed by `config::parse_episode_file_names` (anything else falls back to `canonical` with a warning).
+  Because the default is `canonical`, upgrading a deployment from a version without it renames its episode files once; set `EPISODE_FILE_NAMES=original` before upgrading to keep the old names.
+  The database records the naming the VFS last served (`Store::served_episode_names`, a `meta` key; none recorded reads as original names), and a restart pre-populates the VFS in it (`tasks::prepopulate_vfs`).
+  A change of naming is applied by the first scan that finds the library idle (`ReadActivity::all_idle` under `UPGRADE_IDLE_SECS`, its start-up grace included), so a file being played keeps its name (`tasks::tick_episode_names`).
+  That scan diffs every renamed folder, records the new naming, and then tells Jellyfin which folders changed.
+  A tree that holds no file has nothing to rename and takes the configured naming at once.
+
+### Upgrades and clean-up
 
 - `UPGRADE_INTERVAL_SECS` (default: 86400 = daily; `0`, or the boolean off-words `off`/`false`/`no`, disables; minimum 600 when non-zero; any other non-number keeps the daily default and warns that the engine is on, `config::parse_upgrade_interval`) — how often to run the quality-upgrade + full-season consolidation pass.
   On by default; set to `0` to disable entirely.
@@ -154,7 +148,6 @@ A value below a minimum is raised to it without a warning, and an unparseable va
 
   **Start-up grace:** read activity is in-memory only, so right after a (re)start there is no read history — for the first `UPGRADE_IDLE_SECS` after the process starts the library counts as **not idle**, so every idle-gated deletion defers instead of firing on the first tick (a redeploy once deleted 81 torrents 34 s after start-up).
   The upgrade job therefore waits out the grace before its first pass (`scheduler::upgrade_schedule` with `upgrade_first_run_delay`), rather than running a start-up pass that would defer every title and leave the next one a full `UPGRADE_INTERVAL_SECS` away (a service restarted at least daily would otherwise never upgrade).
-- `ACQUIRE_DEAD_TIMEOUT_SECS` (default: 600, minimum: 120) — seconds an optimistically-added `Pending` torrent may remain unresolved before `observe` reaps it as dead, blacklists the hash, and re-scrapes.
 - `DEDUP_REMOVE_DUPLICATES` (default: `true`) — when `true`/`1`/`yes`/`on`, the duplicate-dedup pass actually **deletes** redundant torrents from the provider.
   `false`/`0`/`no`/`off` is a **dry-run** that only logs the plan (`dedup: …` lines) so it can be reviewed first.
   The default was `false` until the settings moved into the database; the record of an environment that leaves the variable unset now holds `true`, and one that sets it keeps the value set (`settings::Settings::seed`).
@@ -174,3 +167,35 @@ A value below a minimum is raised to it without a warning, and an unparseable va
   Only the old pack is pruned, and the scan loop's selection repoint then moves a slot to any better within-ceiling copy the show already owns for that episode.
   An over-ceiling pack holding a video file with no episode code that its record doesn't account for (`upgrade::copies_holding_codeless_files`) is not corrected at all: pack correction skips it before scraping, since keeping it beside a replacement would stage another pack on every visit.
   A pack the engine acquired whose record maps that file to an episode in its `provides` (`vfs::codeless_episode_files`, e.g. `Season 04/E09 - Title.mkv` under an explicit season) is corrected like any other.
+
+### Advanced
+
+- `SCAN_INTERVAL_SECS` (default: 60, minimum: 10) — how often to poll the active debrid provider
+- `WATCHLIST_SYNC_INTERVAL_SECS` (default `900`, minimum `60`) — how often the reconcile job runs.
+  It applies the list rules, fetches listed movies and removes titles nobody lists once their delay is over.
+  An add in the UI runs it at once.
+- `EPISODE_CHECK_INTERVAL_SECS` (default `3600`, minimum `300`) — how often the episode monitor runs.
+  It fetches the aired episodes of listed shows and takes a finished show off the lists of the users who finished it.
+- `JELLYFIN_SYNC_INTERVAL_SECS` (default `300`, minimum `60`) — how often the Jellyfin sync runs.
+  While events from Jellyfin's Webhook plugin arrive, the job still wakes this often but does its full read once an hour (`scheduler.md`).
+- `STALL_TIMEOUT_SECS` (default: 1800, minimum: 60) — seconds without download progress before a Pending torrent is re-acquired.
+- `ACQUIRE_DEAD_TIMEOUT_SECS` (default: 600, minimum: 120) — seconds an optimistically-added `Pending` torrent may remain unresolved before `observe` reaps it as dead, blacklists the hash, and re-scrapes.
+- `MAX_ACQUIRE_ATTEMPTS` (default: 5, minimum: 1) — how many of the top-ranked candidates one acquisition pass tries to add, moving to the next only when the add itself fails (an add the provider reports busy, e.g. TorBox at its active-download limit, stops the acquisition instead; see `docs/modules/acquire.md`).
+  A release later rejected by `observe` (wrong title or audio, corrupt, stalled, dead) is blacklisted and the next-best candidate is tried, so over time every non-blacklisted candidate may be tried.
+- `CDN_FIRST_READ_MB` (default: 8, clamped 2–16) — size (MB) of the FIRST read-ahead CDN fetch when a media file is opened.
+  Front-loads the container header + early index so a player's open/ffprobe burst is served from one cold fetch instead of several round-trips (the dominant on-demand-streaming startup cost).
+  Subsequent reads use the normal `BUFFER_SIZE` (2 MB) window.
+  Set `2` to disable the enlargement (= prior behaviour).
+  `DebridFileSystem` reads it from the configuration handle that `with_config` gives it, each time it opens a file (`open`).
+
+## Retired settings
+
+`config::RETIRED_SETTINGS` names seven settings that are no longer read: `TRAKT_CLIENT_ID`, `TRAKT_CLIENT_SECRET`, `TRAKT_SYNC_INTERVAL_SECS`, `TRAKT_EPISODE_CHECK_INTERVAL_SECS`, `TRAKT_CATCHUP_LOOKBACK`, `TRAKT_ENROL_ALLOWED_HOSTS` and `REMOVE_FINISHED_SHOWS`.
+Each is ignored.
+Start-up logs one warning that names those of them set to a non-blank value, and carries on (`config::warn_retired_settings`).
+When `REMOVE_FINISHED_SHOWS` is among them, the warning adds "A finished title now comes off its user's list and leaves the library after REMOVAL_DELAY_SECS; mark it Keep forever in the web UI to keep it."
+Under the shipped `compose.yml` none of them is passed into the container, so the warning does not appear there.
+`WATCHLIST_SYNC_INTERVAL_SECS` and `EPISODE_CHECK_INTERVAL_SECS` take the place of the two Trakt intervals, and `UI_ALLOWED_HOSTS` that of `TRAKT_ENROL_ALLOWED_HOSTS`.
+Nothing replaces `TRAKT_CLIENT_ID`, `TRAKT_CLIENT_SECRET` or `TRAKT_CATCHUP_LOOKBACK`.
+`REMOVE_FINISHED_SHOWS` was a safety switch whose default, `false`, only logged the finished shows the Trakt build would remove.
+Its place is taken by the list rules: a finished title comes off its user's list and leaves after `REMOVAL_DELAY_SECS`, "Keep forever" keeps it, and since `REMOVAL_DELAY_SECS` has no upper limit, a very large value in effect stops removal by the lists.

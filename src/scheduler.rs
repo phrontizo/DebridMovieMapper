@@ -445,6 +445,13 @@ async fn wait_until_on(
     true
 }
 
+/// What [`jellyfin_schedule`] logs each time it finds no Jellyfin client: at start-up, where it is
+/// the one line that says Jellyfin is off, and after a change that clears it. It names the Settings
+/// page's fields, since the environment is no longer read for them.
+const JELLYFIN_OFF: &str = "Jellyfin off: no library notifications and no watch sync until the \
+     Settings page holds a Jellyfin address, Jellyfin API key and library folder in Jellyfin that \
+     can be used";
+
 /// The Jellyfin job: `job` runs while `jellyfin` holds a client, and waits for a configuration
 /// change while it holds none, with no timer. A client is used as soon as one is there: at
 /// start-up, or at the first change that finds one (rule 20, and the configuration is set only once
@@ -471,7 +478,7 @@ async fn jellyfin_schedule<F, Fut>(
             return;
         }
         if !on() {
-            info!("Jellyfin watch sync off: the settings hold no usable Jellyfin connection");
+            info!("{JELLYFIN_OFF}");
             if !wait_until_on(&on, &mut changed, &mut shutdown).await {
                 return;
             }
@@ -781,16 +788,23 @@ async fn episode_job(app: &AppState, assumed: &crate::tasks::AssumedCoverage) {
 /// One wake of the Jellyfin job at `now`, on the Jellyfin client the holder has as it starts, and
 /// none when it has none. It asks [`full_read_due`] first, with `last_full_read`
 /// (the job's own memory of its last full read, 0 for none) and `AppState::jellyfin_events`, so the
-/// full read drops to hourly while the Webhook plugin's events arrive. A full read is
+/// full read drops to hourly while the Webhook plugin's events arrive. A wake that finds the
+/// service moved to another Jellyfin server since the last one (`Connections::take_server_move`)
+/// forgets its last full read before it asks, since that read was the old server's. A full read is
 /// [`sync_and_maintain_lists`]: each user's reading, the writes made from it of the stored watch
 /// state still to be written to the server (rules 39 to 43), then the list rules, all under one
 /// hold of `AppState::jellyfin_gate` for reading, on the client the holder has once the job holds
 /// the gate. It is remembered only when no user's read failed, none was left for a waiting move,
-/// and nothing was written; after a run that wrote, the next wake reads in full whatever events
-/// arrived, since each write comes back from the Webhook plugin as an event.
+/// and nothing was written. A run that wrote forgets the last full read, whatever else happened in
+/// it, so the next wake reads in full whatever events arrived, since each write comes back from
+/// the Webhook plugin as an event.
 pub(crate) async fn jellyfin_job(app: &AppState, last_full_read: &AtomicU64, now: u64) {
     if app.jellyfin_client.get().is_none() {
         return;
+    }
+    if app.connections.take_server_move() {
+        // That read was the old server's.
+        last_full_read.store(0, Ordering::SeqCst);
     }
     let since = |at: u64| (at != 0).then_some(at);
     let last_read = since(last_full_read.load(Ordering::SeqCst));
@@ -800,12 +814,16 @@ pub(crate) async fn jellyfin_job(app: &AppState, last_full_read: &AtomicU64, now
         return;
     }
     let outcome = {
-        let _run = app.jellyfin_gate.run().await;
+        let held = app.jellyfin_gate.run().await;
         let Some(jellyfin) = app.jellyfin_client.get() else {
             return;
         };
-        sync_and_maintain_lists(&app.store, &jellyfin, &app.jellyfin_gate, now).await
+        sync_and_maintain_lists(&app.store, &jellyfin, &held, now).await
     };
+    if outcome.written > 0 {
+        // The writes come back as events, which would back the next read off to hourly.
+        last_full_read.store(0, Ordering::SeqCst);
+    }
     if outcome.failed > 0 {
         tracing::warn!(
             "Jellyfin watch sync: {} users synced, {} failed",
@@ -818,8 +836,6 @@ pub(crate) async fn jellyfin_job(app: &AppState, last_full_read: &AtomicU64, now
             outcome.synced, outcome.skipped
         );
     } else if outcome.written > 0 {
-        // The writes come back as events, which would back the next read off to hourly.
-        last_full_read.store(0, Ordering::SeqCst);
         tracing::debug!(
             "Jellyfin watch sync: {} users synced, {} items written; the next wake reads in full",
             outcome.synced,
@@ -1728,6 +1744,36 @@ mod tests {
             .await
             .expect("shutdown ends the job")
             .unwrap();
+    }
+
+    /// Decision 4 of Task 11: with no Jellyfin client, one line says that the library
+    /// notifications and the watch sync are both off and where they are set, the Settings page,
+    /// and names no environment variable.
+    #[tokio::test]
+    async fn with_no_jellyfin_client_one_line_says_what_is_off_and_where_it_is_set() {
+        let app = make_test_app();
+        assert!(app.jellyfin_client.get().is_none());
+        let (_tx, rx) = watch::channel(false);
+        let (_, logs) = crate::test_log::capture_async(
+            tracing::Level::INFO,
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                jellyfin_schedule(
+                    app.config.clone(),
+                    app.jellyfin_client.clone(),
+                    rx,
+                    || {},
+                    || async {},
+                ),
+            ),
+        )
+        .await;
+        let off: Vec<&str> = logs.lines().filter(|l| l.contains("Jellyfin")).collect();
+        assert_eq!(off.len(), 1, "{logs}");
+        for words in ["no library notifications", "no watch sync", "Settings page"] {
+            assert!(off[0].contains(words), "{words}: {}", off[0]);
+        }
+        assert!(!logs.contains("JELLYFIN_"), "{logs}");
     }
 
     /// Rule 23: while no provider is set, a run of the reconcile job, of the episode monitor and

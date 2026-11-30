@@ -1864,8 +1864,9 @@ mod tests {
         assert_eq!(state(kim.id.clone()).await, (true, false));
 
         let client = f.app.jellyfin_client.get().unwrap();
-        let run =
-            crate::jellyfin_sync::sync_all(&f.store, &client, &f.app.jellyfin_gate, 9000).await;
+        let held = f.app.jellyfin_gate.run().await;
+        let run = crate::jellyfin_sync::sync_all(&f.store, &client, &held, 9000).await;
+        drop(held);
         assert_eq!(run.written, 1);
         let writes: Vec<String> = jellyfin
             .requests
@@ -1956,8 +1957,9 @@ mod tests {
             .await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         let client = f.app.jellyfin_client.get().unwrap();
-        let run =
-            crate::jellyfin_sync::sync_all(&f.store, &client, &f.app.jellyfin_gate, 9000).await;
+        let held = f.app.jellyfin_gate.run().await;
+        let run = crate::jellyfin_sync::sync_all(&f.store, &client, &held, 9000).await;
+        drop(held);
 
         assert_eq!(run.written, 0);
         let requests = jellyfin.requests.lock().unwrap().clone();

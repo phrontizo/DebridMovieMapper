@@ -74,10 +74,28 @@ impl Drop for Waiting<'_> {
     }
 }
 
+/// A run's hold of a [`RunGate`] for reading, from [`RunGate::run`] until it is dropped. A
+/// function that must be called under the gate takes one, so a caller that does not hold the gate
+/// does not compile.
+pub struct RunHold<'a> {
+    gate: &'a RunGate,
+    _read: tokio::sync::RwLockReadGuard<'a, ()>,
+}
+
+impl RunHold<'_> {
+    /// The gate this holds.
+    pub fn gate(&self) -> &RunGate {
+        self.gate
+    }
+}
+
 impl RunGate {
     /// Hold the gate for a run, from its start to its end.
-    pub async fn run(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
-        self.runs.read().await
+    pub async fn run(&self) -> RunHold<'_> {
+        RunHold {
+            gate: self,
+            _read: self.runs.read().await,
+        }
     }
 
     /// Whether a switch waits for the runs in flight to end.
