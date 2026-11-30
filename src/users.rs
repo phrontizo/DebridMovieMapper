@@ -5,7 +5,7 @@
 
 use crate::auth::{hash_password, random_hex, MIN_PASSWORD_CHARS};
 use crate::error::AppError;
-use crate::jellyfin_client::JellyfinClient;
+use crate::jellyfin_client::{JellyfinClient, JellyfinUser};
 use crate::jellyfin_sync::{stored_state_of, updates_for};
 use crate::store::Store;
 use crate::vfs::MediaType;
@@ -493,6 +493,82 @@ pub async fn refresh_jellyfin_name(
     Ok(true)
 }
 
+/// Who a move to another Jellyfin server links again and who it leaves unlinked (rule 37), by
+/// their names in the service, each list sorted without regard to case; and the user records as
+/// the move writes them (`Store::begin_server_move`): every user who had a link, with it made
+/// again or removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Relinked {
+    pub linked: Vec<String>,
+    pub unlinked: Vec<String>,
+    pub(crate) records: Vec<UserRecord>,
+}
+
+/// Rule 37: make each user's Jellyfin link again on the new server, whose accounts are
+/// `jellyfin_users`, by the Jellyfin user name the user record holds, the names compared as user
+/// names are (without regard to case or surrounding spaces). A user whose name exactly one account
+/// answers to, and whom no other user's name leads to that account, is linked to it under the name
+/// the new server gives it, and tracked from `now`, as a link through the users page is. Any other
+/// user who had a link, one with no user name stored included, is left unlinked, for an admin to
+/// link on the users page; so two users never end up linked to one account. Either way the link
+/// moved or went, so the credentials version rises and the user's sessions end. A user with no link
+/// is not touched. It reads the users and writes nothing: the move writes the records it returns in
+/// its own transaction, holding the lock every user change holds. A read that fails is the error.
+pub async fn relink_by_name(
+    store: &Store,
+    jellyfin_users: &[JellyfinUser],
+    now: u64,
+) -> Result<Relinked, AppError> {
+    let users = store.try_all_users().await?;
+    let account_of = |user: &UserRecord| -> Option<&JellyfinUser> {
+        let name = user
+            .jellyfin_username
+            .as_deref()
+            .filter(|n| !n.trim().is_empty())?;
+        let mut answering = jellyfin_users.iter().filter(|a| same_name(&a.name, name));
+        let one = answering.next()?;
+        answering.next().is_none().then_some(one)
+    };
+    let chosen: Vec<(&UserRecord, Option<&JellyfinUser>)> = users
+        .iter()
+        .filter(|u| u.jellyfin_user_id.is_some())
+        .map(|u| (u, account_of(u)))
+        .collect();
+    let mut chosen_by = std::collections::HashMap::<&str, usize>::new();
+    for account in chosen.iter().filter_map(|(_, a)| *a) {
+        *chosen_by.entry(account.id.as_str()).or_default() += 1;
+    }
+    let mut relinked = Relinked {
+        linked: Vec::new(),
+        unlinked: Vec::new(),
+        records: Vec::new(),
+    };
+    for (user, account) in chosen {
+        let mut record = user.clone();
+        match account.filter(|a| chosen_by[a.id.as_str()] == 1) {
+            Some(account) => {
+                if link_moves(&record, Some(&account.id)) {
+                    raise_credentials_version(&mut record);
+                }
+                record.jellyfin_user_id = Some(account.id.clone());
+                record.jellyfin_username = Some(account.name.clone());
+                record.tracking_since = Some(now);
+                relinked.linked.push(record.name.clone());
+            }
+            None => {
+                raise_credentials_version(&mut record);
+                record.jellyfin_user_id = None;
+                record.jellyfin_username = None;
+                relinked.unlinked.push(record.name.clone());
+            }
+        }
+        relinked.records.push(record);
+    }
+    relinked.linked.sort_by_key(|n| n.to_lowercase());
+    relinked.unlinked.sort_by_key(|n| n.to_lowercase());
+    Ok(relinked)
+}
+
 /// What a link's reading did: how many watch items it wrote, how many entries on the user's list
 /// came off because the reading showed their titles finished, and how many of those titles then
 /// started leaving the library because nobody else lists them.
@@ -570,10 +646,19 @@ pub async fn link_jellyfin_with_reading(
 
     let before_link = now.saturating_sub(1);
     let mount = jellyfin.mount_path();
+    // The server the reading is from: the user's stored state is reckoned against it (rule 44).
+    let server = crate::settings::load(store)
+        .await?
+        .and_then(|s| s.identity.jellyfin_server);
     // The stored state of each title the reading covers, and that state once the updates apply.
     let stored = stored_state_of(store, &user.id, &items, mount).await;
     let mut updates = updates_for(&items, mount, &stored, None);
     let mut after = stored;
+    if let Some(server) = &server {
+        for watch in after.values_mut() {
+            watch.reckon_against(server);
+        }
+    }
     for u in &mut updates {
         if u.item.last_played_at.is_some_and(|at| at >= now) {
             u.item.last_played_at = Some(before_link);
@@ -581,7 +666,7 @@ pub async fn link_jellyfin_with_reading(
         after
             .entry((u.media_type.clone(), u.tmdb_id))
             .or_default()
-            .apply(u.item.clone());
+            .take_report(u.item.clone());
     }
 
     let lists = store.list_snapshot().await?;
@@ -630,6 +715,7 @@ pub async fn link_jellyfin_with_reading(
         user: linked,
         removals,
         updates,
+        server,
         now,
     };
     match store.commit_link(commit).await? {
@@ -1904,5 +1990,124 @@ mod tests {
         drop(guard);
         adding.await.unwrap().unwrap();
         assert_eq!(store.all_users().await.len(), 1);
+    }
+
+    // ── a move to another Jellyfin server ────────────────────────────────────
+
+    /// A user named `name`, linked to the old server's account `jf-old-<name>` under the Jellyfin
+    /// user name `jellyfin_name` when given, tracked since 1 and at credentials version 2.
+    fn on_old_server(id: &str, name: &str, jellyfin_name: Option<&str>) -> UserRecord {
+        UserRecord {
+            id: id.into(),
+            name: name.into(),
+            role: Role::User,
+            password_hash: Some("$argon2id$hash".into()),
+            jellyfin_user_id: jellyfin_name.map(|n| format!("jf-old-{n}")),
+            jellyfin_username: jellyfin_name.map(str::to_string),
+            created_at: 1,
+            tracking_since: Some(1),
+            credentials_version: 2,
+        }
+    }
+
+    fn account(id: &str, name: &str) -> JellyfinUser {
+        JellyfinUser {
+            id: id.into(),
+            name: name.into(),
+        }
+    }
+
+    /// Rule 37: on a move each link is made again by the Jellyfin user name. A user whose name is
+    /// on the new server is linked to that account under the name the new server gives it, tracked
+    /// from the move; a user whose name is not, or who had a link with no name, is left unlinked;
+    /// either way the link changed, so the credentials version rises. A user with no link is not
+    /// touched. The names come back sorted, and nothing is written: the move writes the records in
+    /// its own transaction (`Store::begin_server_move`).
+    #[tokio::test]
+    async fn a_move_links_each_user_again_by_their_jellyfin_user_name() {
+        let store = Store::in_memory();
+        let mut nameless = on_old_server("u4", "Ash", None);
+        nameless.jellyfin_user_id = Some("jf-old-ash".into());
+        for u in [
+            on_old_server("u1", "Sam", Some("sam")),
+            on_old_server("u2", "Kim", Some("kim")),
+            on_old_server("u3", "Lee", None),
+            nameless,
+            on_old_server("u5", "Pat", Some("pat")),
+        ] {
+            store.put_user(u).await.unwrap();
+        }
+        let before = store.all_users().await;
+        let new_server = [
+            account("jf-new-sam", "Sam"),
+            account("jf-new-kim", "KIM "),
+            account("jf-new-other", "someone"),
+        ];
+
+        let relinked = relink_by_name(&store, &new_server, 900).await.unwrap();
+
+        assert_eq!(relinked.linked, ["Kim", "Sam"]);
+        assert_eq!(relinked.unlinked, ["Ash", "Pat"]);
+        assert_eq!(store.all_users().await, before, "nothing is written");
+        let by_id: std::collections::HashMap<&str, &UserRecord> = relinked
+            .records
+            .iter()
+            .map(|u| (u.id.as_str(), u))
+            .collect();
+        assert_eq!(by_id.len(), 4, "Lee had no link");
+        let sam = by_id["u1"];
+        assert_eq!(
+            (
+                sam.jellyfin_user_id.as_deref(),
+                sam.jellyfin_username.as_deref()
+            ),
+            (Some("jf-new-sam"), Some("Sam"))
+        );
+        assert_eq!(
+            (sam.tracking_since, sam.credentials_version),
+            (Some(900), 3)
+        );
+        assert_eq!(by_id["u2"].jellyfin_user_id.as_deref(), Some("jf-new-kim"));
+        for gone in ["u4", "u5"] {
+            let u = by_id[gone];
+            assert_eq!(
+                (
+                    u.jellyfin_user_id.as_deref(),
+                    u.jellyfin_username.as_deref()
+                ),
+                (None, None)
+            );
+            assert_eq!((u.tracking_since, u.credentials_version), (Some(1), 3));
+        }
+    }
+
+    /// Rule 37: two users never end up linked to one account. A name two accounts of the new
+    /// server answer to, and an account two users' names lead to, link nobody.
+    #[tokio::test]
+    async fn a_move_never_links_two_users_to_one_account() {
+        let store = Store::in_memory();
+        for u in [
+            on_old_server("u1", "Sam", Some("sam")),
+            on_old_server("u2", "Kim", Some("kim")),
+            on_old_server("u3", "Kimberly", Some("KIM")),
+            on_old_server("u4", "Pat", Some("pat")),
+        ] {
+            store.put_user(u).await.unwrap();
+        }
+        let new_server = [
+            account("jf-sam-1", "sam"),
+            account("jf-sam-2", " Sam"),
+            account("jf-kim", "kim"),
+            account("jf-pat", "pat"),
+        ];
+        let relinked = relink_by_name(&store, &new_server, 900).await.unwrap();
+        assert_eq!(relinked.linked, ["Pat"]);
+        assert_eq!(relinked.unlinked, ["Kim", "Kimberly", "Sam"]);
+        let links: Vec<&str> = relinked
+            .records
+            .iter()
+            .filter_map(|u| u.jellyfin_user_id.as_deref())
+            .collect();
+        assert_eq!(links, ["jf-pat"]);
     }
 }

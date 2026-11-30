@@ -822,6 +822,93 @@ impl JellyfinClient {
         }
         Ok(item_from_wire(item, &series))
     }
+
+    /// Mark the item `item_id` played for the user `user_id`, last played at `played_at` (unix
+    /// seconds), or with no date: `POST /UserItems/{itemId}/UserData?userId=…` with `Played` and,
+    /// when given, `LastPlayedDate` in UTC to the second. Jellyfin 10.11 changes those fields
+    /// alone, so a mark with no date leaves the item undated, and the play count and the resume
+    /// position are as they were. [`Self::write_user_data`] sends it.
+    pub async fn mark_played(
+        &self,
+        user_id: &str,
+        item_id: &str,
+        played_at: Option<u64>,
+    ) -> Result<(), AppError> {
+        let mut fields = serde_json::json!({ "Played": true });
+        if let Some(at) = played_at {
+            let date = i64::try_from(at)
+                .ok()
+                .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
+                .ok_or_else(|| {
+                    AppError::Upstream("Jellyfin played mark: the date is out of range".into())
+                })?;
+            fields["LastPlayedDate"] =
+                serde_json::json!(date.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        }
+        self.write_user_data("played mark", user_id, item_id, fields)
+            .await
+    }
+
+    /// Set the position the user `user_id` resumes the item `item_id` from, in whole seconds (0
+    /// for none): `PlaybackPositionTicks` alone, to the route [`Self::mark_played`] uses.
+    pub async fn set_resume(
+        &self,
+        user_id: &str,
+        item_id: &str,
+        position_secs: u64,
+    ) -> Result<(), AppError> {
+        let ticks = i64::try_from(position_secs)
+            .ok()
+            .and_then(|secs| secs.checked_mul(TICKS_PER_SEC))
+            .ok_or_else(|| {
+                AppError::Upstream("Jellyfin resume position: the position is out of range".into())
+            })?;
+        self.write_user_data(
+            "resume position",
+            user_id,
+            item_id,
+            serde_json::json!({ "PlaybackPositionTicks": ticks }),
+        )
+        .await
+    }
+
+    /// The two writes' request: `fields` as JSON to `POST /UserItems/{item_id}/UserData` with
+    /// `userId` and the API key (Jellyfin 10.11's `ItemsController.UpdateItemUserData`, which an
+    /// API key may send for any user, and which sets only the fields sent). Each id must be a
+    /// Jellyfin id, since it goes into the path and the query, and any other is refused with no
+    /// request. It is sent once, with no retry: the next sync tries it again. A status that fails
+    /// it is an `AppError::UpstreamStatus`; no error carries the URL, and nothing is logged.
+    async fn write_user_data(
+        &self,
+        what: &str,
+        user_id: &str,
+        item_id: &str,
+        fields: serde_json::Value,
+    ) -> Result<(), AppError> {
+        use crate::jellyfin_sync::is_jellyfin_id;
+        if !is_jellyfin_id(user_id) || !is_jellyfin_id(item_id) {
+            return Err(AppError::Upstream(format!(
+                "Jellyfin {what}: a user or item id that is not a Jellyfin id, so nothing was sent"
+            )));
+        }
+        let url = format!("{}/UserItems/{item_id}/UserData", self.url);
+        let (status, _) = self
+            .exchange(what, 0, || {
+                self.http
+                    .post(&url)
+                    .header(AUTHORIZATION, self.auth_header.clone())
+                    .query(&[("userId", user_id)])
+                    .json(&fields)
+            })
+            .await?;
+        if !status.is_success() {
+            return Err(AppError::UpstreamStatus {
+                what: format!("Jellyfin {what}"),
+                status,
+            });
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -2092,5 +2179,188 @@ mod tests {
         let err = client_for(&no_id.base).server_id().await.unwrap_err();
         assert!(matches!(&err, AppError::Upstream(_)), "{err:?}");
         assert!(!err.to_string().contains("home-server-name"), "{err}");
+    }
+
+    // Writes: the played mark and the resume position, which only
+    // `jellyfin_sync::write_outstanding` sends.
+
+    /// A Jellyfin user id, as `GET /Users` gives it.
+    const USER_ID: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+    /// A fake Jellyfin that answers every write with the user data Jellyfin 10.11 sends back.
+    async fn write_server() -> Loopback {
+        serve_fn(|_| {
+            Reply::json(
+                200,
+                r#"{"Played":true,"PlaybackPositionTicks":0,"Key":"k"}"#,
+            )
+        })
+        .await
+    }
+
+    /// Each request's line, its `Content-Type`, its `Authorization` and its body as JSON.
+    fn writes_sent(
+        server: &Loopback,
+    ) -> Vec<(String, Option<String>, Option<String>, serde_json::Value)> {
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|req| {
+                let (head, body) = req.split_once("\r\n\r\n").unwrap();
+                let header = |name: &str| {
+                    head.split("\r\n").skip(1).find_map(|line| {
+                        let (n, v) = line.split_once(':')?;
+                        n.trim()
+                            .eq_ignore_ascii_case(name)
+                            .then(|| v.trim().to_string())
+                    })
+                };
+                (
+                    head.split("\r\n").next().unwrap().to_string(),
+                    header("content-type"),
+                    header("authorization"),
+                    serde_json::from_str(body).unwrap_or(serde_json::Value::Null),
+                )
+            })
+            .collect()
+    }
+
+    /// `mark_played` is `POST /UserItems/{itemId}/UserData?userId=…` with the API key and the
+    /// fields `Played` and, when the mark has a date, `LastPlayedDate` in UTC to the second
+    /// (Jellyfin 10.11's `ItemsController.UpdateItemUserData`). A mark with no date sends no date,
+    /// so Jellyfin keeps the item undated.
+    #[tokio::test]
+    async fn mark_played_sends_the_played_mark_with_its_date_to_the_users_item() {
+        let server = write_server().await;
+        let client = client_for(&server.base);
+        client
+            .mark_played(USER_ID, SINTEL_ID, Some(1_794_000_000))
+            .await
+            .unwrap();
+        client.mark_played(USER_ID, S01E02_ID, None).await.unwrap();
+
+        let sent = writes_sent(&server);
+        assert_eq!(sent.len(), 2);
+        let line =
+            |item: &str| format!("POST /UserItems/{item}/UserData?userId={USER_ID} HTTP/1.1");
+        assert_eq!(sent[0].0, line(SINTEL_ID));
+        assert_eq!(sent[0].1.as_deref(), Some("application/json"));
+        assert_eq!(
+            sent[0].2.as_deref(),
+            Some("MediaBrowser Token=\"test-key\"")
+        );
+        assert_eq!(
+            sent[0].3,
+            serde_json::json!({"Played": true, "LastPlayedDate": "2026-11-06T21:20:00Z"})
+        );
+        assert_eq!(sent[1].0, line(S01E02_ID));
+        assert_eq!(sent[1].3, serde_json::json!({"Played": true}));
+    }
+
+    /// `set_resume` sends only `PlaybackPositionTicks`, the position in ticks of 100 ns, to the
+    /// same route: Jellyfin changes no other field of the user's data for the item.
+    #[tokio::test]
+    async fn set_resume_sends_the_position_in_ticks_and_nothing_else() {
+        let server = write_server().await;
+        client_for(&server.base)
+            .set_resume(USER_ID, SINTEL_ID, 600)
+            .await
+            .unwrap();
+        let sent = writes_sent(&server);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].0,
+            format!("POST /UserItems/{SINTEL_ID}/UserData?userId={USER_ID} HTTP/1.1")
+        );
+        assert_eq!(
+            sent[0].2.as_deref(),
+            Some("MediaBrowser Token=\"test-key\"")
+        );
+        assert_eq!(
+            sent[0].3,
+            serde_json::json!({"PlaybackPositionTicks": 6_000_000_000_i64})
+        );
+    }
+
+    /// A write is sent once: the next sync tries it again. A status that fails it is an
+    /// `AppError::UpstreamStatus` with that status, and neither its error nor what it logs names
+    /// the key or the server's address; nor does the error of a server that cannot be reached.
+    #[tokio::test]
+    async fn a_write_is_sent_once_and_its_failure_names_no_key_and_no_address() {
+        use std::sync::atomic::Ordering;
+        let down = serve(Vec::new(), Some(Step::status(503))).await;
+        let address = down.base.trim_start_matches("http://").to_string();
+        let client = JellyfinClient::new(
+            down.base.clone(),
+            "s3cret-k3y".to_string(),
+            "/media".to_string(),
+        )
+        .unwrap();
+        let (results, logs) = crate::test_log::capture_async(tracing::Level::TRACE, async {
+            (
+                client.mark_played(USER_ID, SINTEL_ID, Some(1)).await,
+                client.set_resume(USER_ID, SINTEL_ID, 60).await,
+            )
+        })
+        .await;
+        assert_eq!(down.connections.load(Ordering::SeqCst), 2, "each sent once");
+        for result in [results.0, results.1] {
+            let err = result.unwrap_err();
+            assert!(
+                matches!(&err, AppError::UpstreamStatus { status, .. } if *status == StatusCode::SERVICE_UNAVAILABLE),
+                "{err:?}"
+            );
+            let text = format!("{err} {err:?}");
+            assert!(
+                !text.contains("s3cret-k3y") && !text.contains(&address),
+                "{text}"
+            );
+        }
+        // The service's own lines; hyper's trace lines name the address it connects to.
+        let ours: Vec<&str> = logs
+            .lines()
+            .filter(|l| l.contains(" debridmoviemapper::"))
+            .collect();
+        assert!(
+            ours.iter()
+                .all(|l| !l.contains("s3cret-k3y") && !l.contains(&address)),
+            "{ours:#?}"
+        );
+        assert!(!logs.contains("s3cret-k3y"), "{logs}");
+
+        let gone = serve(Vec::new(), None).await;
+        let address = gone.base.trim_start_matches("http://").to_string();
+        let client =
+            JellyfinClient::new(gone.base.clone(), "s3cret-k3y".into(), "/media".into()).unwrap();
+        drop(gone);
+        // What a log line shows of it: its Display. (A connect error's `Debug` names the socket
+        // address, as every read's does, so no log line formats one that way.)
+        let err = client.set_resume(USER_ID, SINTEL_ID, 60).await.unwrap_err();
+        let text = err.to_string();
+        assert!(
+            !text.contains("s3cret-k3y") && !text.contains(&address),
+            "{text}"
+        );
+        assert!(!format!("{err:?}").contains("s3cret-k3y"));
+    }
+
+    /// The ids go into the request's path and query, so an id that is not a Jellyfin id is refused
+    /// with no request.
+    #[tokio::test]
+    async fn a_write_for_an_id_that_is_not_a_jellyfin_id_sends_nothing() {
+        let server = write_server().await;
+        let client = client_for(&server.base);
+        for (user, item) in [
+            (USER_ID, "../Users"),
+            (USER_ID, "it1"),
+            ("jf1", SINTEL_ID),
+            (USER_ID, &format!("{SINTEL_ID}?x=1")[..]),
+        ] {
+            assert!(client.mark_played(user, item, None).await.is_err());
+            assert!(client.set_resume(user, item, 60).await.is_err());
+        }
+        assert!(server.heads().is_empty(), "{:?}", server.heads());
     }
 }

@@ -4492,6 +4492,7 @@ pub(crate) mod test_support {
             reconcile_nudge: tokio::sync::watch::channel(0).0,
             scan_nudge: tokio::sync::watch::channel(0).0,
             run_gate: Arc::new(crate::account_move::RunGate::default()),
+            jellyfin_gate: Arc::new(crate::account_move::RunGate::default()),
             jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }

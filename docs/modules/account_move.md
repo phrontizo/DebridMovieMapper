@@ -25,6 +25,7 @@ It takes these steps in order:
 No request is sent while either lock is held: the token was tested when the form was sent, and Jellyfin is told what went from a task of its own.
 
 `start` does all of this in a task of its own (`in_own_task`), so a request that the browser or a proxy drops leaves the switch either not made or made in whole.
+`in_own_task` takes what the switch is to, a debrid account or a Jellyfin server, which its error line names, and the move to another Jellyfin server runs in it too (`jellyfin_sync::move_to_server`, `jellyfin_sync.md`).
 When the request goes while its switch still waits for the gate, the switch carries on, since the admin asked for it, and is made or given up within the bound; a switch already writing finishes the swap and the rest (`a_caller_dropped_while_its_switch_waits_leaves_the_switch_whole`, `a_caller_dropped_while_the_transaction_commits_leaves_the_switch_whole`).
 A task that panics answers as a save that failed, and the panic is logged at error.
 
@@ -40,6 +41,7 @@ A media server is told the files went, and told of each one again as it comes ba
 ## The run gate
 
 `RunGate` is an async read-write lock on `AppState::run_gate`.
+A second one, `AppState::jellyfin_gate`, does the same for the Jellyfin server, between the runs that read the server and write the store, or the other way round, and a move to another server (`jellyfin_sync.md`); this section is about the first.
 Each run that reads the debrid account and then writes records or sends deletes holds it for reading from its start to its end, and a switch takes it for writing, so no run lists one account and acts after the switch to another (`a_scan_tick_in_flight_ends_before_the_switch_and_acts_on_nothing_after_it`).
 The holders are a scan tick (`tasks::run_scan_loop`), a reconcile run and an episode run (`scheduler::reconcile_job`, `scheduler::episode_job`), an upgrade pass (`upgrade::run_upgrade_once`), `run_once`, and an instant repair a WebDAV read starts (inside `RepairManager::try_instant_repair`, `repair.md`); a WebDAV read itself does not hold it.
 While a switch waits, `RunGate::switch_waiting` is true, and each holder stops at its next checkpoint, so the switch waits only for the work in hand (`an_upgrade_pass_stops_at_its_next_title_when_a_move_is_waiting`).
@@ -47,14 +49,14 @@ The lock queues fairly, so a run that asks for it while a switch waits waits beh
 Nothing that holds it for reading waits for the saves lock: the scan tick's `AppState::record_identity` only tries that lock.
 A task a run spawned and left behind is not held: a detached delete (the scan tick's same-hash duplicate, the delete of a torrent an instant repair replaced) or a notification of Jellyfin.
 Such a delete that runs after a switch goes to the new account with the old account's id, and fails there.
-The ids of one account do not name torrents of another: the test account's 508 torrents have ids of eight and nine digits, so TorBox does not number torrents per account, and Real-Debrid's ids are random strings.
+The ids of one account do not name torrents of another: TorBox numbers torrents across all its accounts, and Real-Debrid's ids are random strings.
 
 A switch waits at most `SWITCH_BOUND` (45 s).
 Once it waits, each holder does at most this much more before it lets go:
 
 - A scan tick finishes the stage in hand.
   It checks after its listing, before each copy `observe` checks, after `observe`, between two identifications, before the account mirror, before the daily maintenance, and before each title of the maintenance's IMDB backfill and title refresh.
-  The longest stage is one copy's check in `observe` (a lookup, a title check and a probe of a few MB), one identification (one TMDB retry budget during an outage), or one TMDB lookup of the maintenance.
+  The longest stage is one copy's check in `observe` (a lookup, a title check and a probe of a few MB, and, for a copy it rejects, the replacement `fail_and_reacquire` fetches: a search, a listing and up to `MAX_ACQUIRE_ATTEMPTS` adds), one identification (one TMDB retry budget during an outage), or one TMDB lookup of the maintenance.
   A maintenance a waiting switch cut short stays due, so the next tick runs it again rather than the next day (`a_maintenance_a_waiting_move_cuts_short_runs_again_at_the_next_tick`).
 - A reconcile run finishes one title's removal or fetch, and an episode run one episode's fetch: a search, a listing and an add (`monitor_episodes_stops_before_its_next_episode_when_a_move_is_waiting`).
 - An upgrade pass finishes the candidate in hand, whose staging lookups wait up to 15 s and whose wait for a cached copy up to 10 s more, and its probe.

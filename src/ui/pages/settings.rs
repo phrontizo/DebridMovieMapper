@@ -918,10 +918,14 @@ where
             let notice = notice(req.uri().query());
             show(&ctx, StatusCode::OK, notice, None).await
         }
-        Method::POST if path == CONFIRM => match read_form(req.into_body(), MAX_FORM_BYTES).await {
-            Ok(form) => confirm(&ctx, &form).await,
-            Err(e) => form_error(e, Some(&ctx.user)),
-        },
+        Method::POST if path == CONFIRM => {
+            let session = crate::ui::http::cookie(req.headers(), crate::ui::SESSION_COOKIE)
+                .map(str::to_string);
+            match read_form(req.into_body(), MAX_FORM_BYTES).await {
+                Ok(form) => confirm(&ctx, &form, session.as_deref()).await,
+                Err(e) => form_error(e, Some(&ctx.user)),
+            }
+        }
         Method::POST if path == MOVE_SEEN => dismiss_move(&ctx).await,
         Method::POST => {
             let Some(group) = path

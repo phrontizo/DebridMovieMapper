@@ -1,7 +1,7 @@
 # `jellyfin_client.rs`
 
 Optional Jellyfin client.
-It notifies Jellyfin of changed paths, lists Jellyfin's users, reads every movie and episode with one user's watch state, reads the server's id, and checks a user's Jellyfin password.
+It notifies Jellyfin of changed paths, lists Jellyfin's users, reads every movie and episode with one user's watch state, reads the server's id, checks a user's Jellyfin password, and writes a played mark and a resume position for a user (below).
 `new()` rejects a key containing `"`, `\` or `,`, which would break the quoted `Token` parameter, and an address that is not a valid URL or does not start with `http://` or `https://`.
 Its error names neither the key nor the address, nor the scheme it found: an address can hold a user name and a password, and a schemeless one parses with the user name as its scheme (`a_refused_address_is_named_in_neither_the_error_nor_the_log`).
 No page shows that error yet.
@@ -62,9 +62,31 @@ Any other status, or no answer at all, is an error.
 The access token in a successful answer is never parsed.
 The sign-in is tested only against the loopback server, so its 401 and 403 handling is unverified against a real Jellyfin.
 
+## Writes
+
+The two writes are the only requests besides the notification and the sign-in that are not a GET, and only `jellyfin_sync::write_outstanding` sends them, after a move to another server (`jellyfin_sync.md`).
+Both are `POST /UserItems/{itemId}/UserData?userId=…` with the API key and a JSON body, Jellyfin 10.11's `ItemsController.UpdateItemUserData`.
+In 10.11's source (`UserDataManager.SaveUserData` with an `UpdateUserItemDataDto`) that request sets only the fields the body holds, and an API key may send it for any user, since it counts as an administrator (`RequestHelpers.GetUserId`, `AssertCanUpdateUser`).
+`mark_played(user_id, item_id, played_at)` sends `Played: true` and, when the mark has a date, `LastPlayedDate` in UTC to the second (`mark_played_sends_the_played_mark_with_its_date_to_the_users_item`).
+A mark with no date sends no date, so the item stays undated there.
+`set_resume(user_id, item_id, position_secs)` sends `PlaybackPositionTicks` alone, the seconds times 10,000,000, and 0 clears the position (`set_resume_sends_the_position_in_ticks_and_nothing_else`).
+It sends no time, so Jellyfin keeps the `LastPlayedDate` it holds for the item.
+
+The route Jellyfin's clients use to mark an item played, `POST /UserPlayedItems/{itemId}?datePlayed=…` (`PlaystateController.MarkPlayedItem`), is not used.
+It adds one to the play count whenever it is given a date, resets the resume position, and logs a session for the API key against the user (`RequestHelpers.GetSession`).
+Given no date, it stamps the item with the time of the request when the item had none, and the next reading would store that as a play made just then, which could finish a title on a list or count as the user starting it.
+
+Each id must be a Jellyfin id (`jellyfin_sync::is_jellyfin_id`), since it goes into the path and the query, and any other is refused with no request (`a_write_for_an_id_that_is_not_a_jellyfin_id_sends_nothing`).
+A write is sent once, with no retry, because the next sync tries it again.
+A status that fails it is an `AppError::UpstreamStatus` named "Jellyfin played mark" or "Jellyfin resume position", and neither it nor a transport failure's text holds the key or the address (`a_write_is_sent_once_and_its_failure_names_no_key_and_no_address`).
+A connect error's `Debug` names the socket address, as every read's does, so a log line shows an error by its `Display`.
+The client logs nothing about a write.
+
+## Retries
+
 Every read but `server_id`, and the sign-in, retry a transport failure (one while the body is read included), a 429 and any 5xx three times, 2 s apart, so a request is sent at most four times.
 Any other status is not retried.
 Each retry is logged at warn level with the request's name (`user list`, `item listing from 2000`, `sign-in` and so on) and the cause, and nothing else about the request, so the password never reaches a log.
 A status that fails the request is an `AppError::UpstreamStatus` that carries the status, whose text is such as "Unexpected upstream response: Jellyfin item listing from 2000: status 500 Internal Server Error", so a connection test can tell a refused key from a server that is down (`a_read_the_server_refuses_carries_its_status`).
 A transport failure is an `AppError::Http`, and an answer that does not decode an `AppError::Upstream`; none carries the URL.
-`tests/jellyfin_live_test.rs` runs the reads against a real server (`docs/development.md`).
+`tests/jellyfin_live_test.rs` runs the reads against a real server, and one played mark that it skips unless `JELLYFIN_LIVE_WRITE=1` is set (`docs/development.md`).

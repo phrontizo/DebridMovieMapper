@@ -69,6 +69,11 @@ pub struct AppState {
     /// Held for reading by every run that reads the debrid account and then writes records or
     /// sends deletes, and for writing by a switch to another account (`account_move::RunGate`).
     pub run_gate: Arc<crate::account_move::RunGate>,
+    /// The same gate for the Jellyfin server: held for reading by every run that reads the server
+    /// and then writes the store, or reads the store and then writes the server, and for writing
+    /// by a move to another server (`jellyfin_sync::move_to_server`), so no run that read one
+    /// server writes after the switch to another.
+    pub jellyfin_gate: Arc<crate::account_move::RunGate>,
     /// Unix time of the last accepted event, 0 for none: the last one from Jellyfin's Webhook
     /// plugin that `jellyfin_sync::apply_event` applied. The Jellyfin job reads it to back its full
     /// read off to hourly while events arrive (`jellyfin_sync::full_read_due`). Kept in memory, so
@@ -146,6 +151,7 @@ impl AppState {
             reconcile_nudge: tokio::sync::watch::channel(0).0,
             scan_nudge: tokio::sync::watch::channel(0).0,
             run_gate,
+            jellyfin_gate: Arc::new(crate::account_move::RunGate::default()),
             jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }

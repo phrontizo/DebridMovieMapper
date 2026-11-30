@@ -15,10 +15,52 @@ pub struct ItemWatch {
     pub last_played_at: Option<u64>,
 }
 
-/// The items of one title a user has played or started, sorted by `(season, episode)`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// The items of one title a user has played or started, sorted by `(season, episode)`, and the
+/// Jellyfin server they are reckoned against (rules 39 to 44 of the settings design).
+///
+/// `server` is the id of the server this state was last in step with (`JellyfinClient::server_id`),
+/// and `unwritten` holds the items whose stored state is still to be written to it, sorted. A state
+/// stored before either existed reads with neither, and a state with neither is stored as it was
+/// before. The server's id names a household's server, so `Debug` says only whether it is set.
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TitleWatch {
     pub items: Vec<ItemWatch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unwritten: Vec<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+}
+
+impl std::fmt::Debug for TitleWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TitleWatch")
+            .field("items", &self.items)
+            .field("unwritten", &self.unwritten)
+            .field("server", &self.server.as_ref().map(|_| "<set>"))
+            .finish()
+    }
+}
+
+/// Rule 42: what a stored item and a report of it from the server come to together. A report with
+/// no play and no position is no news, and the stored item stands. Otherwise a played mark on
+/// either side is kept, the position is the one of the side played later (the stored one when
+/// both times are equal, a dated time being later than none), and the time is the later one.
+pub fn merged(stored: &ItemWatch, reported: &ItemWatch) -> ItemWatch {
+    if !reported.played && reported.position_secs == 0 {
+        return stored.clone();
+    }
+    let later = if reported.last_played_at > stored.last_played_at {
+        reported
+    } else {
+        stored
+    };
+    ItemWatch {
+        season: stored.season,
+        episode: stored.episode,
+        played: stored.played || reported.played,
+        position_secs: later.position_secs,
+        last_played_at: stored.last_played_at.max(reported.last_played_at),
+    }
 }
 
 /// One change to a user's watch state for a title.
@@ -30,7 +72,8 @@ pub struct WatchUpdate {
 }
 
 impl TitleWatch {
-    /// Replace the state of `item`'s (season, episode). An item neither played nor started is removed.
+    /// Replace the state of `item`'s (season, episode). An item neither played nor started is
+    /// removed, and is no longer unwritten.
     pub fn apply(&mut self, item: ItemWatch) {
         let key = (item.season, item.episode);
         match self
@@ -39,6 +82,7 @@ impl TitleWatch {
         {
             Ok(at) if !item.played && item.position_secs == 0 => {
                 self.items.remove(at);
+                self.unwritten.retain(|k| *k != key);
             }
             Ok(at) => self.items[at] = item,
             Err(_) if !item.played && item.position_secs == 0 => {}
@@ -66,6 +110,77 @@ impl TitleWatch {
             .filter(|i| i.played || i.position_secs > 0)
             .filter_map(|i| i.last_played_at)
             .max()
+    }
+
+    /// The stored state of the item `(season, episode)`.
+    pub fn item(&self, season: u32, episode: u32) -> Option<&ItemWatch> {
+        self.items
+            .iter()
+            .find(|i| i.season == season && i.episode == episode)
+    }
+
+    /// Whether the item `(season, episode)` is still to be written to the server.
+    pub fn is_unwritten(&self, season: u32, episode: u32) -> bool {
+        self.unwritten.contains(&(season, episode))
+    }
+
+    /// Decision 3 and rule 44: reckon this state against the server `server`. A state with no
+    /// server recorded counts as in step with it: the id is recorded and nothing is marked. A
+    /// state of another server has every item marked unwritten for this one ([`Self::note_unwritten`]).
+    /// The same server, its id compared as `jellyfin_client::same_id` compares ids, changes nothing.
+    /// Returns whether anything changed.
+    pub fn reckon_against(&mut self, server: &str) -> bool {
+        match self.server.as_deref() {
+            Some(known) if crate::jellyfin_client::same_id(known, server) => false,
+            Some(_) => {
+                self.note_unwritten(server);
+                true
+            }
+            None => {
+                self.server = Some(server.to_string());
+                true
+            }
+        }
+    }
+
+    /// Mark every item as still to be written to the server `server`, which this state is reckoned
+    /// against from now on.
+    pub fn note_unwritten(&mut self, server: &str) {
+        self.unwritten = self.items.iter().map(|i| (i.season, i.episode)).collect();
+        self.server = Some(server.to_string());
+    }
+
+    /// Take a report of `item` from the server this state is reckoned against. For an item still
+    /// unwritten the stored state takes the merge of the two ([`merged`], rule 42), so a report
+    /// that the item is unplayed does not clear the stored mark (rule 41), and the item stays
+    /// unwritten. Any other item takes the report as [`Self::apply`] does.
+    pub fn take_report(&mut self, item: ItemWatch) {
+        if self.is_unwritten(item.season, item.episode) {
+            if let Some(stored) = self.item(item.season, item.episode) {
+                let merged = merged(stored, &item);
+                self.apply(merged);
+            }
+            return;
+        }
+        self.apply(item);
+    }
+
+    /// The item `written` has been written to the server: store it and take it off the unwritten
+    /// items, while the stored item is still `planned`, the one the write was worked out from, or
+    /// is already `written`. Returns whether it settled; when the stored item changed meanwhile
+    /// it stays unwritten, and the next run works it out again.
+    pub fn settle(&mut self, planned: &ItemWatch, written: ItemWatch) -> bool {
+        let key = (written.season, written.episode);
+        if !self.is_unwritten(key.0, key.1) {
+            return false;
+        }
+        match self.item(key.0, key.1) {
+            Some(stored) if stored == planned || *stored == written => {}
+            _ => return false,
+        }
+        self.unwritten.retain(|k| *k != key);
+        self.apply(written);
+        true
     }
 }
 
@@ -156,5 +271,172 @@ mod tests {
         }
         assert_eq!(w.watched(None), vec![(1, 1), (1, 2), (2, 1)]);
         assert_eq!(w.items.len(), 3);
+    }
+
+    fn item(
+        season: u32,
+        episode: u32,
+        played: bool,
+        position_secs: u64,
+        at: Option<u64>,
+    ) -> ItemWatch {
+        ItemWatch {
+            season,
+            episode,
+            played,
+            position_secs,
+            last_played_at: at,
+        }
+    }
+
+    /// A state of two episodes, played and started, reckoned against `server`.
+    fn on(server: Option<&str>) -> TitleWatch {
+        let mut w = TitleWatch::default();
+        w.apply(item(1, 1, true, 0, Some(100)));
+        w.apply(item(1, 2, false, 600, Some(200)));
+        w.server = server.map(str::to_string);
+        w
+    }
+
+    /// Decision 3: a state with no server recorded counts as in step with the server it is first
+    /// reckoned against, which is recorded and marks nothing unwritten; the same server, its id
+    /// written with dashes or capitals, changes nothing; another server marks every item
+    /// unwritten for it.
+    #[test]
+    fn a_state_is_reckoned_against_one_server() {
+        let mut w = on(None);
+        assert!(w.reckon_against("a1b2c3d4e5f60718293a4b5c6d7e8f90"));
+        assert_eq!(
+            w.server.as_deref(),
+            Some("a1b2c3d4e5f60718293a4b5c6d7e8f90")
+        );
+        assert!(w.unwritten.is_empty());
+
+        assert!(!w.reckon_against("A1B2C3D4-E5F6-0718-293A-4B5C6D7E8F90"));
+        assert!(w.unwritten.is_empty());
+
+        assert!(w.reckon_against("99999999999999999999999999999999"));
+        assert_eq!(
+            w.server.as_deref(),
+            Some("99999999999999999999999999999999")
+        );
+        assert_eq!(w.unwritten, vec![(1, 1), (1, 2)]);
+        assert!(!w.reckon_against("99999999999999999999999999999999"));
+
+        let mut moved = on(Some("a"));
+        moved.note_unwritten("b");
+        assert_eq!(
+            (moved.server.as_deref(), moved.unwritten.len()),
+            (Some("b"), 2)
+        );
+    }
+
+    /// Rule 41: a report of an item still unwritten that it is unplayed and unstarted does not
+    /// clear the stored mark. Once the item is written, such a report clears it as before.
+    #[test]
+    fn an_unplayed_report_clears_a_mark_only_once_it_is_written() {
+        let mut w = on(Some("a"));
+        w.note_unwritten("b");
+        w.take_report(item(1, 1, false, 0, None));
+        w.take_report(item(1, 2, false, 0, Some(900)));
+        assert_eq!(w, {
+            let mut kept = on(Some("b"));
+            kept.unwritten = vec![(1, 1), (1, 2)];
+            kept
+        });
+
+        let stored = w.items[0].clone();
+        assert!(w.settle(&stored, stored.clone()));
+        assert_eq!(w.unwritten, vec![(1, 2)]);
+        w.take_report(item(1, 1, false, 0, None));
+        assert_eq!(
+            w.items.len(),
+            1,
+            "the written item's unplayed report clears it"
+        );
+        assert_eq!(w.items[0].episode, 2);
+    }
+
+    /// Rule 42: of a stored item and a report from the server, a played mark on either side is
+    /// kept, the later play's position wins, and the time is the later one. A report with no play
+    /// and no position changes nothing.
+    #[test]
+    fn a_merge_never_undoes_a_played_mark_and_the_later_position_wins() {
+        let finished = item(1, 1, true, 0, Some(300));
+        let later_start = item(1, 1, false, 900, Some(400));
+        assert_eq!(
+            merged(&finished, &later_start),
+            item(1, 1, true, 900, Some(400))
+        );
+        let earlier_start = item(1, 1, false, 900, Some(100));
+        assert_eq!(merged(&finished, &earlier_start), finished);
+
+        let at_600 = item(1, 1, false, 600, Some(100));
+        assert_eq!(
+            merged(&at_600, &item(1, 1, false, 1200, Some(500))),
+            item(1, 1, false, 1200, Some(500))
+        );
+        assert_eq!(
+            merged(&item(1, 1, false, 1200, Some(500)), &at_600),
+            item(1, 1, false, 1200, Some(500))
+        );
+        assert_eq!(
+            merged(&at_600, &item(1, 1, true, 0, Some(200))),
+            item(1, 1, true, 0, Some(200))
+        );
+
+        let undated = item(1, 1, true, 0, None);
+        assert_eq!(merged(&undated, &item(1, 1, false, 0, None)), undated);
+        assert_eq!(
+            merged(&undated, &item(1, 1, false, 300, Some(50))),
+            item(1, 1, true, 300, Some(50))
+        );
+
+        // An unwritten item takes the merge, and stays unwritten.
+        let mut w = on(Some("a"));
+        w.note_unwritten("b");
+        w.take_report(item(1, 2, true, 0, Some(250)));
+        assert_eq!(w.items[1], item(1, 2, true, 0, Some(250)));
+        assert_eq!(w.unwritten, vec![(1, 1), (1, 2)]);
+    }
+
+    /// Settling a written item stores what was written and takes it off the unwritten items, while
+    /// the stored item is still the one the write was planned from, or already what was written.
+    /// Otherwise it changes nothing and the item stays unwritten.
+    #[test]
+    fn a_written_item_settles_only_while_it_is_as_it_was_planned() {
+        let mut w = on(Some("a"));
+        w.note_unwritten("b");
+        let planned = w.items[1].clone();
+        let written = item(1, 2, false, 900, Some(400));
+        let mut changed = w.clone();
+        changed.items[1].position_secs = 700;
+        assert!(!changed.settle(&planned, written.clone()));
+        assert_eq!(changed.unwritten.len(), 2);
+
+        assert!(w.settle(&planned, written.clone()));
+        assert_eq!(
+            (w.items[1].clone(), w.unwritten.clone()),
+            (written.clone(), vec![(1, 1)])
+        );
+        assert!(!w.settle(&planned, written), "settled once");
+    }
+
+    /// A row stored before this record existed reads with no unwritten item and no server, and a
+    /// state that has neither is stored exactly as before. `Debug` shows whether a server is set,
+    /// never its id.
+    #[test]
+    fn a_state_from_before_reads_and_is_stored_as_it_was() {
+        let old = r#"{"items":[{"season":0,"episode":0,"played":true,"position_secs":0,"last_played_at":5}]}"#;
+        let w: TitleWatch = serde_json::from_str(old).unwrap();
+        assert!(w.unwritten.is_empty() && w.server.is_none());
+        assert_eq!(serde_json::to_string(&w).unwrap(), old);
+
+        let mut moved = w.clone();
+        moved.note_unwritten("4f1c9e2a7b3d4e5f8a9b0c1d2e3f4a5b");
+        let back: TitleWatch =
+            serde_json::from_str(&serde_json::to_string(&moved).unwrap()).unwrap();
+        assert_eq!(back, moved);
+        assert!(!format!("{moved:?}").contains("4f1c9e2a"), "{moved:?}");
     }
 }

@@ -344,6 +344,10 @@ pub struct LinkCommit {
     pub removals: Vec<ListChange>,
     /// The reading, as updates to the user's watch state.
     pub updates: Vec<WatchUpdate>,
+    /// The Jellyfin server the reading was read from, when the settings record names one: every
+    /// row of the user is reckoned against it before the reading is stored
+    /// ([`Store::merge_reading`]).
+    pub server: Option<String>,
     /// The time of the link: of the left records and of the leaving times it starts.
     pub now: u64,
 }
@@ -434,18 +438,62 @@ fn json_err(e: serde_json::Error) -> AppError {
     AppError::Task(format!("list record (de)serialisation failed: {e}"))
 }
 
+/// Every watch state row of `user_id` in `table`, by key, with its state, or `None` for a row this
+/// build cannot decode, which is logged by its key.
+fn user_watch_rows(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+    user_id: &str,
+) -> Result<Vec<(String, Option<TitleWatch>)>, AppError> {
+    let prefix = format!("{user_id}|");
+    let mut rows = Vec::new();
+    for row in table.range(prefix.as_str()..).map_err(db_err)? {
+        let (k, v) = row.map_err(db_err)?;
+        let key = k.value();
+        if !key.starts_with(&prefix) {
+            break;
+        }
+        let watch = serde_json::from_slice::<TitleWatch>(v.value()).ok();
+        if watch.is_none() {
+            error!("watch_state row {key} does not decode");
+        }
+        rows.push((key.to_string(), watch));
+    }
+    Ok(rows)
+}
+
+/// What [`merge_watch_in`] did: how many titles' items changed, and whether it wrote anything at
+/// all, a row reckoned against a server included.
+struct WatchMerged {
+    changed: usize,
+    wrote: bool,
+}
+
 /// [`Store::merge_watch`]'s body inside `txn`: apply `updates` to `user_id`'s stored watch state,
-/// title by title. A title's row is written only when the merged state differs from the stored
-/// one, and removed when it is left with no items. Returns how many rows it changed.
+/// title by title, each with `TitleWatch::take_report`, so an item still unwritten takes the merge
+/// of rules 41 and 42 and any other the report. With `server`, the server the updates were read
+/// from, every row of the user is first reckoned against it (`TitleWatch::reckon_against`), the
+/// rows the updates do not cover too, and a title the updates first report is of that server. A
+/// title's row is written only when its state differs from the stored one, and removed when it is
+/// left with no items.
 fn merge_watch_in(
     txn: &redb::WriteTransaction,
     user_id: &str,
+    server: Option<&str>,
     updates: Vec<WatchUpdate>,
-) -> Result<usize, AppError> {
+) -> Result<WatchMerged, AppError> {
     let mut table = txn.open_table(WATCH_STATE_TABLE).map_err(db_err)?;
     // Each title's stored state (`None` for no row) and its state once the updates apply.
     let mut by_title: std::collections::BTreeMap<String, (Option<TitleWatch>, TitleWatch)> =
         std::collections::BTreeMap::new();
+    if let Some(server) = server {
+        for (key, stored) in user_watch_rows(&table, user_id)? {
+            if let Some(stored) = stored {
+                let mut reckoned = stored.clone();
+                reckoned.reckon_against(server);
+                by_title.insert(key, (Some(stored), reckoned));
+            }
+        }
+    }
     for u in updates {
         let key = list_key(user_id, &u.media_type, u.tmdb_id);
         if !by_title.contains_key(&key) {
@@ -461,21 +509,28 @@ fn merge_watch_in(
                 },
                 None => (None, TitleWatch::default()),
             };
+            let mut merged = merged;
+            if merged.server.is_none() {
+                merged.server = server.map(str::to_string);
+            }
             by_title.insert(key.clone(), (stored, merged));
         }
         if let Some((_, w)) = by_title.get_mut(&key) {
-            w.apply(u.item);
+            w.take_report(u.item);
         }
     }
-    let mut changed = 0;
+    let mut merged = WatchMerged {
+        changed: 0,
+        wrote: false,
+    };
     for (key, (stored, w)) in &by_title {
+        let items_changed = stored.as_ref().is_none_or(|s| s.items != w.items);
         match (stored, w.items.is_empty()) {
-            (None, true) => {}
+            (None, true) => continue,
             (Some(_), true) => {
                 table.remove(key.as_str()).map_err(db_err)?;
-                changed += 1;
             }
-            (Some(stored), false) if stored == w => {}
+            (Some(stored), false) if stored == w => continue,
             _ => {
                 let bytes = serde_json::to_vec(w).map_err(|e| {
                     AppError::Task(format!("watch_state row {key} did not serialise: {e}"))
@@ -483,11 +538,12 @@ fn merge_watch_in(
                 table
                     .insert(key.as_str(), bytes.as_slice())
                     .map_err(db_err)?;
-                changed += 1;
             }
         }
+        merged.wrote = true;
+        merged.changed += usize::from(items_changed);
     }
-    Ok(changed)
+    Ok(merged)
 }
 
 /// Apply `changes` inside `txn`, as [`Store::apply_list_changes`] describes. Returns the title of
@@ -3033,23 +3089,136 @@ impl Store {
     }
 
     /// Apply `updates` to one user's watch state in one write transaction. Each title's stored
-    /// state is read and changed with `TitleWatch::apply`, and its row is written back only when
-    /// the result differs; a title left with no items has its row removed. Returns how many rows
-    /// changed. With none changed, nothing is committed.
+    /// state is read and changed with `TitleWatch::take_report` (as `TitleWatch::apply` for an
+    /// item that is not still to be written to a Jellyfin server), and its row is written back
+    /// only when the result differs; a title left with no items has its row removed. Returns how
+    /// many rows changed. With none changed, nothing is committed.
     pub async fn merge_watch(
         &self,
         user_id: String,
         updates: Vec<WatchUpdate>,
     ) -> Result<usize, AppError> {
+        self.merge_reading(user_id, None, updates).await
+    }
+
+    /// [`Store::merge_watch`] for a reading from the Jellyfin server `server`, in one write
+    /// transaction: every row of the user is first reckoned against that server
+    /// (`TitleWatch::reckon_against`: a row with none recorded is recorded as in step with it, and
+    /// one of another server has every item marked unwritten), and a title the reading first
+    /// reports is of that server. With `None` (no server known) it is `merge_watch`. Returns how
+    /// many titles' items changed; with nothing written, nothing is committed.
+    pub async fn merge_reading(
+        &self,
+        user_id: String,
+        server: Option<String>,
+        updates: Vec<WatchUpdate>,
+    ) -> Result<usize, AppError> {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<usize, AppError> {
             let txn = db.begin_write().map_err(db_err)?;
-            let changed = merge_watch_in(&txn, &user_id, updates)?;
-            // With nothing changed the transaction is dropped, which aborts it: nothing is written.
-            if changed > 0 {
+            let merged = merge_watch_in(&txn, &user_id, server.as_deref(), updates)?;
+            // With nothing written the transaction is dropped, which aborts it.
+            if merged.wrote {
                 txn.commit().map_err(db_err)?;
             }
-            Ok(changed)
+            Ok(merged.changed)
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Each item of `user_id`'s stored watch state still to be written to the Jellyfin server
+    /// `server`, with its title: the unwritten items of the rows reckoned against that server, the
+    /// ids compared as `jellyfin_client::same_id` compares them, in key order. A row of another
+    /// server, or of none, has nothing to write to it. A read that fails is the error, and a row
+    /// that does not decode is logged by its key and skipped.
+    pub async fn unwritten_items(
+        &self,
+        user_id: String,
+        server: String,
+    ) -> Result<Vec<(crate::vfs::MediaType, u64, crate::watch_state::ItemWatch)>, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+            let txn = db.begin_read().map_err(db_err)?;
+            let table = txn.open_table(WATCH_STATE_TABLE).map_err(db_err)?;
+            let mut out = Vec::new();
+            for (key, watch) in user_watch_rows(&table, &user_id)? {
+                let Some(watch) = watch else { continue };
+                let ours = watch
+                    .server
+                    .as_deref()
+                    .is_some_and(|s| crate::jellyfin_client::same_id(s, &server));
+                let Some((media_type, tmdb_id)) =
+                    key.split_once('|').and_then(|(_, t)| parse_title_key(t))
+                else {
+                    continue;
+                };
+                if !ours {
+                    continue;
+                }
+                for &(season, episode) in &watch.unwritten {
+                    if let Some(item) = watch.item(season, episode) {
+                        out.push((media_type.clone(), tmdb_id, item.clone()));
+                    }
+                }
+            }
+            Ok(out)
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// Settle what `jellyfin_sync::write_outstanding` wrote for `user_id` to the server `server`,
+    /// in one write transaction: each `(type, tmdb id, planned, written)` item, of a row still
+    /// reckoned against that server, is stored as written and is no longer unwritten while the
+    /// stored item is still the planned one or already the written one (`TitleWatch::settle`).
+    /// Returns how many items settled; with none, nothing is committed.
+    pub async fn settle_written(
+        &self,
+        user_id: String,
+        server: String,
+        settled: Vec<(
+            crate::vfs::MediaType,
+            u64,
+            crate::watch_state::ItemWatch,
+            crate::watch_state::ItemWatch,
+        )>,
+    ) -> Result<usize, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<usize, AppError> {
+            let txn = db.begin_write().map_err(db_err)?;
+            let mut count = 0;
+            {
+                let mut table = txn.open_table(WATCH_STATE_TABLE).map_err(db_err)?;
+                for (media_type, tmdb_id, planned, written) in settled {
+                    let key = list_key(&user_id, &media_type, tmdb_id);
+                    let Some(mut watch) = table
+                        .get(key.as_str())
+                        .map_err(db_err)?
+                        .and_then(|v| serde_json::from_slice::<TitleWatch>(v.value()).ok())
+                    else {
+                        continue;
+                    };
+                    let ours = watch
+                        .server
+                        .as_deref()
+                        .is_some_and(|s| crate::jellyfin_client::same_id(s, &server));
+                    if !ours || !watch.settle(&planned, written) {
+                        continue;
+                    }
+                    let bytes = serde_json::to_vec(&watch).map_err(|e| {
+                        AppError::Task(format!("watch_state row {key} did not serialise: {e}"))
+                    })?;
+                    table
+                        .insert(key.as_str(), bytes.as_slice())
+                        .map_err(db_err)?;
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                txn.commit().map_err(db_err)?;
+            }
+            Ok(count)
         })
         .await;
         Self::flatten_join_app(result)
@@ -3419,7 +3588,7 @@ impl Store {
                 }
                 leaving
             };
-            merge_watch_in(&txn, id, commit.updates)?;
+            merge_watch_in(&txn, id, commit.server.as_deref(), commit.updates)?;
             txn.open_table(USERS_TABLE)
                 .map_err(db_err)?
                 .insert(id, user_bytes.as_slice())
@@ -4589,6 +4758,72 @@ impl Store {
         })
         .await;
         Self::flatten_join(result)
+    }
+
+    // ── a move to another Jellyfin server ─────────────────────────────────────
+
+    /// Move to another Jellyfin server (rules 37 and 39 of the settings design), in ONE write
+    /// transaction: store `settings` as the settings record, encoded as `set_ui_setting` encodes
+    /// a value; write `users`, the user records with their links made again by name
+    /// (`users::relink_by_name`); and note every stored mark of every user as still to be written
+    /// to the server `server` (`TitleWatch::note_unwritten`), so the new server's first readings
+    /// clear none of them and a user left unlinked has theirs written once linked there. A watch
+    /// state row that does not decode is logged by its key and left as it is. On `Err` nothing
+    /// changed.
+    pub async fn begin_server_move(
+        &self,
+        settings: &crate::settings::Settings,
+        users: Vec<UserRecord>,
+        server: String,
+    ) -> Result<(), AppError> {
+        let settings_row = serde_json::to_string(settings)
+            .and_then(|text| serde_json::to_vec(&text))
+            .map_err(|_| AppError::Task("the settings record does not encode".into()))?;
+        let user_rows = users
+            .iter()
+            .map(|u| Ok((u.id.clone(), serde_json::to_vec(u).map_err(json_err)?)))
+            .collect::<Result<Vec<_>, AppError>>()?;
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+            let txn = db.begin_write().map_err(db_err)?;
+            txn.open_table(UI_SETTINGS_TABLE)
+                .map_err(db_err)?
+                .insert(crate::settings::SETTINGS_KEY, settings_row.as_slice())
+                .map_err(db_err)?;
+            {
+                let mut table = txn.open_table(USERS_TABLE).map_err(db_err)?;
+                for (id, row) in &user_rows {
+                    table.insert(id.as_str(), row.as_slice()).map_err(db_err)?;
+                }
+            }
+            {
+                let mut table = txn.open_table(WATCH_STATE_TABLE).map_err(db_err)?;
+                let mut noted = Vec::new();
+                for row in table.iter().map_err(db_err)? {
+                    let (k, v) = row.map_err(db_err)?;
+                    match serde_json::from_slice::<TitleWatch>(v.value()) {
+                        Ok(mut watch) => {
+                            watch.note_unwritten(&server);
+                            let bytes = serde_json::to_vec(&watch).map_err(json_err)?;
+                            noted.push((k.value().to_string(), bytes));
+                        }
+                        Err(_) => error!(
+                            "watch_state row {} does not decode; it is left as it is",
+                            k.value()
+                        ),
+                    }
+                }
+                for (key, bytes) in &noted {
+                    table
+                        .insert(key.as_str(), bytes.as_slice())
+                        .map_err(db_err)?;
+                }
+            }
+            txn.commit().map_err(db_err)?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join_app(result)
     }
 }
 
@@ -7092,7 +7327,7 @@ mod tests {
         let txn = st.db.begin_write().unwrap();
         let mut changed = None;
         let logs = crate::test_log::capture(tracing::Level::WARN, || {
-            changed = Some(merge_watch_in(&txn, "u1", vec![played(1)]));
+            changed = Some(merge_watch_in(&txn, "u1", None, vec![played(1)]).map(|m| m.changed));
         });
         txn.commit().unwrap();
         assert_eq!(changed.unwrap().unwrap(), 1);
@@ -9665,5 +9900,240 @@ mod account_move_tests {
             settings_before
         );
         assert!(load_state(&reopened).await.unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod server_move_tests {
+    use super::*;
+    use crate::vfs::MediaType;
+    use crate::watch_state::ItemWatch;
+
+    fn film(tmdb_id: u64, played: bool, position_secs: u64, at: Option<u64>) -> WatchUpdate {
+        WatchUpdate {
+            media_type: MediaType::Movie,
+            tmdb_id,
+            item: ItemWatch {
+                season: 0,
+                episode: 0,
+                played,
+                position_secs,
+                last_played_at: at,
+            },
+        }
+    }
+
+    async fn watch(store: &Store, user: &str, tmdb_id: u64) -> Option<TitleWatch> {
+        store
+            .get_watch(user.into(), MediaType::Movie, tmdb_id)
+            .await
+    }
+
+    /// Decision 3 and rule 41 in the store: a reading reckons every row of its user against the
+    /// server it was read from, the rows it does not cover too. A row with no server recorded is
+    /// recorded as in step with it and marks nothing, so an unplayed report clears its mark as
+    /// before; a row of another server has its items marked unwritten, and the same report keeps
+    /// the mark. Another user's rows, and a reading with no server known, reckon nothing. It
+    /// counts the titles whose items changed.
+    #[tokio::test]
+    async fn a_reading_reckons_every_row_of_its_user_against_its_server() {
+        let store = Store::in_memory();
+        for user in ["u1", "u2"] {
+            store
+                .merge_watch(
+                    user.into(),
+                    vec![film(1, true, 0, Some(5)), film(2, true, 0, Some(6))],
+                )
+                .await
+                .unwrap();
+        }
+        let changed = store
+            .merge_reading(
+                "u1".into(),
+                Some("srv-b".into()),
+                vec![film(1, false, 0, None)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed, 1);
+        assert!(watch(&store, "u1", 1).await.is_none(), "cleared as before");
+        let kept = watch(&store, "u1", 2).await.unwrap();
+        assert_eq!(
+            (kept.server.as_deref(), kept.unwritten.len()),
+            (Some("srv-b"), 0)
+        );
+        assert!(watch(&store, "u2", 2).await.unwrap().server.is_none());
+
+        // u1's film 2 is now of server b; a reading from server c marks it unwritten and keeps it.
+        let changed = store
+            .merge_reading(
+                "u1".into(),
+                Some("srv-c".into()),
+                vec![film(2, false, 0, None)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed, 0);
+        let moved = watch(&store, "u1", 2).await.unwrap();
+        assert_eq!(moved.server.as_deref(), Some("srv-c"));
+        assert_eq!(moved.unwritten, vec![(0, 0)]);
+        assert!(moved.items[0].played);
+
+        // A title first reported by a reading is of that reading's server.
+        store
+            .merge_reading(
+                "u1".into(),
+                Some("srv-c".into()),
+                vec![film(3, true, 0, Some(9))],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            watch(&store, "u1", 3).await.unwrap().server.as_deref(),
+            Some("srv-c")
+        );
+        store
+            .merge_reading("u2".into(), None, vec![film(4, true, 0, Some(9))])
+            .await
+            .unwrap();
+        assert!(watch(&store, "u2", 4).await.unwrap().server.is_none());
+        assert!(watch(&store, "u2", 1).await.unwrap().server.is_none());
+    }
+
+    /// The items still to be written to a server are those of the user's rows reckoned against it
+    /// (the id compared without dashes or case). Settling one stores what was written and takes it
+    /// off them, while the stored item is still the one planned from; one changed meanwhile stays.
+    #[tokio::test]
+    async fn the_unwritten_items_are_read_and_settled_by_their_server() {
+        let srv = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let store = Store::in_memory();
+        store
+            .merge_watch(
+                "u1".into(),
+                vec![film(1, true, 0, Some(5)), film(2, false, 60, Some(6))],
+            )
+            .await
+            .unwrap();
+        store
+            .merge_reading("u1".into(), Some("old".into()), vec![])
+            .await
+            .unwrap();
+        store
+            .merge_reading("u1".into(), Some(srv.into()), vec![])
+            .await
+            .unwrap();
+        store
+            .merge_watch("u1".into(), vec![film(3, true, 0, Some(7))])
+            .await
+            .unwrap();
+        let unwritten = store
+            .unwritten_items("u1".into(), srv.to_uppercase())
+            .await
+            .unwrap();
+        let titles: Vec<u64> = unwritten.iter().map(|(_, id, _)| *id).collect();
+        assert_eq!(titles, [1, 2], "film 3 has no server and nothing unwritten");
+        assert!(store
+            .unwritten_items("u1".into(), "other".into())
+            .await
+            .unwrap()
+            .is_empty());
+
+        let planned = unwritten[0].2.clone();
+        let mut written = planned.clone();
+        written.last_played_at = Some(8);
+        let stale = film(2, false, 30, Some(1)).item;
+        let settled = store
+            .settle_written(
+                "u1".into(),
+                srv.into(),
+                vec![
+                    (MediaType::Movie, 1, planned, written.clone()),
+                    (MediaType::Movie, 2, stale.clone(), stale),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(settled, 1);
+        let one = watch(&store, "u1", 1).await.unwrap();
+        assert_eq!((one.items[0].clone(), one.unwritten.len()), (written, 0));
+        assert_eq!(
+            watch(&store, "u1", 2).await.unwrap().unwritten,
+            vec![(0, 0)]
+        );
+    }
+
+    /// Decision 2: a move to another Jellyfin server is one transaction: the settings record, the
+    /// users linked again, and every stored mark of every user noted as still to be written to
+    /// the new server. A commit that fails changes none of them.
+    #[tokio::test]
+    async fn a_server_move_is_one_transaction() {
+        let (store, switch) = crate::store::fail_writes::fail_after_arm_store();
+        let mut record = crate::settings::Settings::default();
+        crate::settings::save(&store, &record).await.unwrap();
+        let user = UserRecord {
+            id: "u1".into(),
+            name: "Sam".into(),
+            role: crate::users::Role::User,
+            password_hash: None,
+            jellyfin_user_id: Some("jf-old".into()),
+            jellyfin_username: Some("sam".into()),
+            created_at: 1,
+            tracking_since: Some(1),
+            credentials_version: 0,
+        };
+        store.put_user(user.clone()).await.unwrap();
+        for who in ["u1", "u2"] {
+            store
+                .merge_reading(
+                    who.into(),
+                    Some("srv-a".into()),
+                    vec![film(1, true, 0, Some(5))],
+                )
+                .await
+                .unwrap();
+        }
+        record.identity.jellyfin_server = Some("srv-b".into());
+        let mut relinked = user.clone();
+        relinked.jellyfin_user_id = Some("jf-new".into());
+
+        let per_commit = crate::store::fail_writes::syncs_per_commit(&store, &switch).await;
+        switch.arm_after(0, per_commit);
+        assert!(store
+            .begin_server_move(&record, vec![relinked.clone()], "srv-b".into())
+            .await
+            .is_err());
+        switch.disarm();
+        let reopened = switch.reopen();
+        assert_eq!(reopened.get_user("u1".into()).await, Some(user));
+        assert_eq!(
+            crate::settings::load(&reopened)
+                .await
+                .unwrap()
+                .unwrap()
+                .identity
+                .jellyfin_server,
+            None
+        );
+        assert_eq!(
+            watch(&reopened, "u1", 1).await.unwrap().server.as_deref(),
+            Some("srv-a")
+        );
+
+        reopened
+            .begin_server_move(&record, vec![relinked.clone()], "srv-b".into())
+            .await
+            .unwrap();
+        assert_eq!(reopened.get_user("u1".into()).await, Some(relinked));
+        assert_eq!(
+            crate::settings::load(&reopened).await.unwrap(),
+            Some(record)
+        );
+        for who in ["u1", "u2"] {
+            let w = watch(&reopened, who, 1).await.unwrap();
+            assert_eq!(
+                (w.server.as_deref(), w.unwritten.clone()),
+                (Some("srv-b"), vec![(0, 0)])
+            );
+        }
     }
 }

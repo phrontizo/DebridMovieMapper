@@ -44,11 +44,12 @@ A client is used as soon as one is there: at start-up, and at the first configur
 Each time it turns on, `jellyfin_task` forgets the time of the last full read, so that first run reads in full whatever webhook events have arrived, since the connection may name another server (`a_connection_set_again_gets_a_full_read_at_once_whatever_events_arrived`); a change from one connection to another starts nothing early.
 `AppState::apply_settings` sets the configuration only once the new clients are in place, so the change that wakes the job finds the client it brought.
 A change that finds the holder empty ends the wait in progress, and no run follows until one finds a client again; a run in progress ends on the client it took as it started (`the_jellyfin_job_runs_once_jellyfin_is_set_and_stops_when_it_is_cleared`).
-`jellyfin_job` takes the client from the holder as it starts, and does nothing when there is none.
+`jellyfin_job` does nothing when the holder has no client.
 `jellyfin_job` first asks `jellyfin_sync::full_read_due`, with the time of the job's last full read and `AppState::jellyfin_events`, so the full read drops to once an hour while events from Jellyfin's Webhook plugin arrive.
-A full read is `jellyfin_sync::sync_and_maintain_lists` (the sync, then the list rules).
+A full read is `jellyfin_sync::sync_and_maintain_lists` (the sync, then the list rules), holding `AppState::jellyfin_gate` for reading throughout, on the client the holder has once the job holds the gate, so no move to another server comes between the read and the list rules (`jellyfin_sync.md`).
 The job keeps the time of its last full read in memory, so the first wake after a restart always reads.
-It records that time only when no user's read failed, so a failed read is tried again on the next wake and not an hour later.
-It logs the outcome at debug, or at warn when a user failed, and a wake that skips the read at debug.
+It records that time only when no user's read failed and none was left for a move that waited, so neither holds the next read back for an hour.
+It logs the outcome at debug, at warn when a user failed, or at info when users were left for a move, and a wake that skips the read at debug.
+After a full read, with the gate let go, the job runs `jellyfin_sync::write_outstanding`, which writes the stored watch state still to be written to the server and takes the gate itself.
 Every job is spawned whether or not first-start setup is finished.
 Until it is, the list rules, the reconcile, the episode monitor and the upgrade pass return at once, and the scan loop holds back what it would fetch or remove (see `tasks.md`).

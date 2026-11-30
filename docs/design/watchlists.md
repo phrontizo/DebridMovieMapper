@@ -189,7 +189,7 @@ A direct add whose user's watch state cannot be read skips that title with a war
 The service keeps watch state per user and title (`watch_state.rs`).
 For a movie it holds a played mark, a resume position and a last-played time, and for a show the same three per episode.
 An item with a resume position counts as in progress whether or not it is also marked played.
-The store has no source-specific fields.
+The store has no source-specific fields, apart from what a change of Jellyfin server needs: the server a state was last in step with, and the items still to be written to it (below).
 
 The store is the service's own record.
 Jellyfin stops reporting an item when its title leaves the library, and the service keeps what it knew.
@@ -219,6 +219,23 @@ Watch state is read only when `JELLYFIN_URL`, `JELLYFIN_API_KEY` and `JELLYFIN_R
 An item is mapped to a title by its path under `JELLYFIN_RCLONE_MOUNT_PATH`, using the `[tmdbid-N]` folder and `vfs::parse_se_all` for the episode.
 When the path does not resolve, the item's own TMDB id with its season and episode is used.
 Watch marks on such an item are recorded, but they put a title on a list only if the library holds it.
+
+### Writing to a new Jellyfin server
+
+The service writes to Jellyfin only after a change of server, which rules 37 to 44 of the settings design describe and the owner decided on 29 November 2026; writing to players in general stays stage 3.
+A new server reports every item it holds as unplayed for its accounts, and before this an unplayed report cleared the stored mark.
+
+- Each user's stored state records the server it was last in step with (`jellyfin_sync.rs`, `watch_state.rs`).
+  A state stored before that was kept counts as in step with the server the settings record names, and the first sync records it, so a deployment that never changes server writes nothing to Jellyfin.
+- A confirmed move to another server links each user again by their Jellyfin user name and notes every stored mark as still to be written there.
+  So does a link on the users page to a server other than the one the user's state was read from.
+- After each full read, the service writes each linked user's unwritten marks to the server: a played mark with its date and a resume position, for every item the server holds, at most 100 items a run.
+  An item the server does not hold yet is written once the server reports it.
+- Until an item is written, an unplayed report from the server does not clear the stored mark.
+  Once it is written, an unplayed report means the user marked it unplayed there, as before.
+- A played mark is never undone on either side, and of two resume positions the later one wins on both sides.
+  A position is written without its time, so the server keeps its own time for the item, and the service then stores that time.
+- A write that fails is tried again at the next sync, and nothing is cleared on a failure.
 
 ## Users and sign-in
 

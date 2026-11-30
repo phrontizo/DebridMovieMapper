@@ -37,7 +37,7 @@ It keeps `blacklist` and `upgrade_checks` too: a release a check rejected for a 
 A transaction that fails changes nothing (`a_move_forgets_the_old_accounts_records_and_keeps_the_users`, `a_move_that_fails_to_commit_changes_nothing`).
 `setup_finished_at` reads the `meta` key of the same name and returns `None` while it is absent or 0, and logs a read that fails as an error and returns `None`.
 `try_setup_finished_at` is the same read that returns the failure instead; the UI uses it, so an unread mark never leads its pages to setup.
-`commit_setup` is the one write that finishes first-start setup (`setup.md`), and the only code outside `users.rs` that writes a user record.
+`commit_setup` is the one write that finishes first-start setup (`setup.md`), and with `begin_server_move` the only code outside `users.rs` that writes a user record; `begin_server_move` writes the records `users::relink_by_name` makes.
 It writes a `SetupCommit` in one write transaction, and the check that setup is not finished runs inside it, so two confirmations sent together write once and the second gets `Ok(false)` with nothing written.
 The transaction writes the users and adds the entries as `ListChange::Add` adds them.
 It starts a leaving row at `now` for each title in `leaving` that no entry lists, so no title ends up both listed and leaving whatever the commit says.
@@ -66,7 +66,7 @@ It answers `true` as soon as a row that reads lists the title, and fails when th
 An `Add` also deletes that user's `list_left` row for the title, a `Remove` of an existing entry writes one, and a `Remove` or `SetKeep` of an entry that does not exist changes nothing.
 A `RemoveFinished` takes an entry off only while the stored entry is the one the decision was made on: the same `added_at` and `counts_from`, and not kept forever.
 It then writes the `list_left` row with `LeftReason::Finished` and keeps the leaving rule as a `Remove` does; otherwise it changes nothing.
-`commit_link` writes a Jellyfin link in one write transaction: its `RemoveFinished` changes as `apply_list_changes` applies them, its watch updates as `merge_watch` applies them, and the linked user record.
+`commit_link` writes a Jellyfin link in one write transaction: its `RemoveFinished` changes as `apply_list_changes` applies them, its watch updates as `merge_reading` applies them for the server the link names, and the linked user record.
 It writes only while the stored user record is the one the link was judged against, and otherwise returns `Ok(None)` having written nothing; a failure also writes nothing.
 It returns how many entries came off and how many of their titles are then leaving and have an owned record, so are in the library (`LinkCommitted`).
 `set_leaving_if_unlisted` starts the clock for titles nobody lists and keeps an older clock, and `clear_leaving` drops one.
@@ -92,9 +92,16 @@ The `watch_state` table holds a `TitleWatch` per user and title, keyed by `<user
 `put_raw_watch_row` is its `#[cfg(test)]` helper.
 `try_all_watch` reads every row as `all_watch` does, in one read transaction, but fails on a read error, a row that does not decode or a key that names no user and title, where `all_watch` skips the row; the error names the row's key only, and the finished titles page reads the watch state with it (`ui.md`).
 `has_watch_state` says whether a user has any row at all, and fails when the table cannot be read; the Jellyfin sync uses it to tell a user's first reading (`jellyfin_sync.md`).
-`merge_watch` applies a batch of `WatchUpdate`s for one user in one write transaction, reading each title's stored state and applying the updates.
+`merge_watch` applies a batch of `WatchUpdate`s for one user in one write transaction, reading each title's stored state and applying each update with `TitleWatch::take_report`, which keeps an item still to be written to a Jellyfin server from being cleared (`watch_state.md`).
 It writes a title's row back only when the result differs from what was stored, removes the row of a title left with no items, and returns how many rows changed; with none changed it commits nothing.
 A row it cannot decode (written by a later build, say) is written over as if absent and its key is logged at warn, as `commit_setup` does, so one bad row cannot stop that user's sync for good.
+`merge_reading(user, server, updates)` is `merge_watch` for a reading from the Jellyfin server `server`: in the same transaction it first reckons every row of the user against that server (`TitleWatch::reckon_against`), and a title the reading first reports is of that server.
+It returns how many titles' items changed, and commits when it wrote anything, a row reckoned included (`a_reading_reckons_every_row_of_its_user_against_its_server`); with no server it is `merge_watch`.
+`commit_link` reckons the user's rows against the server its `LinkCommit` names in the same way.
+`unwritten_items(user, server)` reads, in one read transaction, each item still to be written to that server, of the user's rows reckoned against it, the ids compared as `jellyfin_client::same_id` compares them.
+`settle_written(user, server, settled)` stores, in one write transaction, each item `jellyfin_sync::write_outstanding` wrote and takes it off the unwritten items, while the stored item is still the one the write was planned from (`TitleWatch::settle`, `the_unwritten_items_are_read_and_settled_by_their_server`).
+`begin_server_move(settings, users, server)` makes a move to another Jellyfin server in one write transaction (rules 37 and 39): it saves `settings` as the settings record, writes `users`, the records `users::relink_by_name` made again, and notes every stored mark of every user as still to be written to the new server (`TitleWatch::note_unwritten`).
+A watch row that does not decode is logged by its key and left as it is, and a transaction that fails changes nothing (`a_server_move_is_one_transaction`).
 The `titles` table holds the cached `TitleRecord` of a title under its `title_key` (`get_title`, `put_title`, `all_titles`).
 `put_title_if_absent` writes a record only while the title has none, checked in its own write transaction, and says whether it wrote; the search page stores its stubs with it.
 `prune_unnamed_titles` deletes, in one write transaction, every title record nothing names: no owned record, no list entry, no left record, no leaving time and no fetch miss is for that title.

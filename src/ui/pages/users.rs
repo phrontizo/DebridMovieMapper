@@ -145,13 +145,15 @@ async fn refused(ctx: &Ctx, e: &UserError, name: &str) -> Response<Body> {
 
 /// `POST /ui/users/add`: a user with a name, a role, and a password, a Jellyfin account or both.
 /// A linked user's watch state is read once at once; when that read fails the user stays, and the
-/// page says it is read at the next sync.
+/// page says it is read at the next sync. It holds `AppState::jellyfin_gate` for reading from the
+/// read of Jellyfin's users to the reading stored, so no move to another server comes between.
 async fn post_add(ctx: &Ctx, form: &Form) -> Response<Body> {
     let name = form.get("name").unwrap_or_default();
     let role = match form.get("role") {
         Some("admin") => Role::Admin,
         _ => Role::User,
     };
+    let _run = ctx.app.jellyfin_gate.run().await;
     let client = ctx.app.jellyfin_client.get();
     let jellyfin = match chosen_link(client.as_deref(), form).await {
         Ok(link) => link,
@@ -269,8 +271,12 @@ async fn post_role(ctx: &Ctx, id: &str, form: &Form) -> Response<Body> {
 /// it ([`users::refresh_jellyfin_name`]), and when the list cannot be read nothing changes. Removing
 /// a link, or moving it to another account, ends the user's sessions apart from the one that sent
 /// the form. After a link the page says how many titles on their list came off as already
-/// finished, and how many of those leave the library ([`link_notice`]).
+/// finished, and how many of those leave the library ([`link_notice`]). It holds
+/// `AppState::jellyfin_gate` for reading from the read of Jellyfin's users to the link's write, so
+/// the account chosen, the reading and the server the link's state is reckoned against (rule 44)
+/// are all of one server.
 async fn post_link(ctx: &Ctx, id: &str, form: &Form, session: Option<&str>) -> Response<Body> {
+    let _run = ctx.app.jellyfin_gate.run().await;
     let store = &ctx.app.store;
     let current = store
         .get_user(id.to_string())
@@ -769,6 +775,7 @@ mod tests {
     struct Fixture {
         ui: UiService,
         store: Store,
+        app: crate::app_state::AppState,
         alex: UserRecord,
         token: String,
     }
@@ -782,6 +789,7 @@ mod tests {
         Fixture {
             ui: f.ui,
             store: f.store,
+            app: f.app,
             alex,
             token,
         }
@@ -1755,5 +1763,128 @@ mod tests {
                 assert!(!lower.contains(word), "{word}: {body}");
             }
         }
+    }
+
+    /// Rule 44 through this page: Jo's watch state was read from another server than the one the
+    /// settings record names, and linking her here notes her marks as still to be written there:
+    /// the server's report that her film is unplayed does not clear the mark, and the next run of
+    /// the writing sends it with its date. Kim's state is in step with this server, and linking her
+    /// again to the account she had there notes nothing and gets nothing written.
+    #[tokio::test]
+    async fn a_link_on_another_server_gets_the_writing_and_a_link_again_on_the_same_gets_none() {
+        const SERVER: &str = "bbbb0000bbbb0000bbbb0000bbbb0000";
+        const JO: &str = "10000000000000000000000000000001";
+        const KIM: &str = "10000000000000000000000000000002";
+        let film = |played: bool| {
+            serde_json::json!({
+                "Id": "f0000000000000000000000000000001", "Type": "Movie",
+                "ProviderIds": {"Tmdb": "45745"},
+                "UserData": {"Played": played, "PlaybackPositionTicks": 0}
+            })
+        };
+        let jellyfin = serve_fn(move |req| {
+            let line = req.lines().next().unwrap_or_default();
+            if line.starts_with("GET /Users ") {
+                return Reply::json(
+                    200,
+                    format!(r#"[{{"Name":"jo","Id":"{JO}"}},{{"Name":"kim","Id":"{KIM}"}}]"#),
+                );
+            }
+            if line.starts_with("POST ") {
+                return Reply::json(200, "{}");
+            }
+            let items = if line.contains("includeItemTypes=Series") {
+                vec![]
+            } else if line.contains(&format!("userId={KIM}")) {
+                vec![film(true)]
+            } else {
+                vec![film(false)]
+            };
+            let body = serde_json::json!({"Items": items, "TotalRecordCount": items.len()});
+            Reply::json(200, body.to_string())
+        })
+        .await;
+        let f = fixture(Some(&jellyfin.base)).await;
+        let mut record = crate::settings::Settings::default();
+        record.identity.jellyfin_server = Some(SERVER.into());
+        crate::settings::save(&f.store, &record).await.unwrap();
+        let jo = person(&f.store, "Jo", Role::User).await;
+        let mut kim = person(&f.store, "Kim", Role::User).await;
+        kim.jellyfin_user_id = Some(KIM.into());
+        kim.jellyfin_username = Some("kim".into());
+        f.store.put_user(kim.clone()).await.unwrap();
+        let played = |at| crate::watch_state::WatchUpdate {
+            media_type: MediaType::Movie,
+            tmdb_id: 45745,
+            item: crate::watch_state::ItemWatch {
+                season: 0,
+                episode: 0,
+                played: true,
+                position_secs: 0,
+                last_played_at: Some(at),
+            },
+        };
+        f.store
+            .merge_reading(
+                jo.id.clone(),
+                Some("aaaa0000aaaa0000aaaa0000aaaa0000".into()),
+                vec![played(500)],
+            )
+            .await
+            .unwrap();
+        f.store
+            .merge_reading(kim.id.clone(), Some(SERVER.into()), vec![played(600)])
+            .await
+            .unwrap();
+
+        let resp = f
+            .post(
+                &format!("/ui/users/{}/link", jo.id),
+                &format!("jellyfin={JO}"),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        for form in ["jellyfin=".to_string(), format!("jellyfin={KIM}")] {
+            let resp = f.post(&format!("/ui/users/{}/link", kim.id), &form).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{form}");
+        }
+        let state = |id: String| async {
+            let w = f
+                .store
+                .get_watch(id, MediaType::Movie, 45745)
+                .await
+                .unwrap();
+            (w.items[0].played, w.is_unwritten(0, 0))
+        };
+        assert_eq!(
+            state(jo.id.clone()).await,
+            (true, true),
+            "Jo's mark stays, to be written"
+        );
+        assert_eq!(state(kim.id.clone()).await, (true, false));
+
+        assert_eq!(
+            crate::jellyfin_sync::write_outstanding(&f.app, 9000).await,
+            1
+        );
+        let writes: Vec<String> = jellyfin
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| !r.starts_with("GET "))
+            .cloned()
+            .collect();
+        assert_eq!(writes.len(), 1, "{writes:#?}");
+        assert!(writes[0].starts_with(&format!(
+            "POST /UserItems/f0000000000000000000000000000001/UserData?userId={JO} "
+        )));
+        let body: serde_json::Value =
+            serde_json::from_str(writes[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"Played": true, "LastPlayedDate": "1970-01-01T00:08:20Z"})
+        );
+        assert_eq!(state(jo.id).await, (true, false));
     }
 }

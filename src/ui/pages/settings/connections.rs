@@ -150,9 +150,25 @@ pub(crate) const LIBRARY_BUSY: &str = "The library was busy for 45 seconds, so n
 /// form again.
 pub(crate) const MOVE_BUSY: &str = "The library was busy for 45 seconds, so it was not moved \
      and nothing was saved. Save the provider form again to be asked once more.";
-/// What confirming a move to another Jellyfin server answers while that move is not built.
-pub(crate) const SERVER_MOVE_UNAVAILABLE: &str = "Moving to another Jellyfin server is not \
-     available yet, so nothing was saved: the service keeps the Jellyfin connection that is set.";
+/// The first line of the page a confirmed move to another Jellyfin server answers with.
+pub(crate) const SERVER_MOVE_DONE: &str = "The service now uses the new Jellyfin server. What \
+     each linked user has watched is written to it over the next syncs, for every item it holds.";
+/// Above the names of the users a move linked again (rule 37).
+pub(crate) const SERVER_MOVE_LINKED: &str =
+    "Linked to the account of the same name on the new server:";
+/// Above the names of the users a move left unlinked (rule 37).
+pub(crate) const SERVER_MOVE_UNLINKED: &str =
+    "Not linked, because the new server has no single account of the same name:";
+/// What confirming a move to another Jellyfin server answers when the new server's users could
+/// not be read. The confirmation is used up, so the admin sends the form again.
+pub(crate) const SERVER_MOVE_UNREAD: &str = "The new Jellyfin server did not give its users, so \
+     the service did not move to it and nothing was saved. Save the Jellyfin form again to be asked \
+     once more.";
+/// What confirming a move to another Jellyfin server answers when the Jellyfin sync stayed busy for
+/// longer than `account_move::SWITCH_BOUND`.
+pub(crate) const SERVER_MOVE_BUSY: &str = "The Jellyfin sync was busy for 45 seconds, so the \
+     service did not move to the new server and nothing was saved. Save the Jellyfin form again to \
+     be asked once more.";
 
 /// A move the admin has still to confirm: the values the move would save, the id of the account
 /// or the server they reach, which the move records, and how the service came to call it a move.
@@ -812,8 +828,11 @@ fn decide_jellyfin(
                 },
             })))
         }
-        // A clear has no server to move to, and `jellyfin_change` lets one through as `Same`.
-        (Ok(_), _) => {
+        // A move with no server to move to is nothing this page can confirm; `jellyfin_change`
+        // never answers one, and saving it would move the service with no confirmation.
+        (Ok(JellyfinChange::Move), None) => Err(Refusal::Changed),
+        // The same server, or a clear, which `jellyfin_change` lets through as `Same`.
+        (Ok(JellyfinChange::Same), _) => {
             s.identity.jellyfin_server = server.map(str::to_string).or(identity.jellyfin_server);
             s.jellyfin = new;
             Ok(())
@@ -884,8 +903,8 @@ fn confirmation(ctx: &Ctx, change: PendingChange) -> Response<Body> {
 
 /// `POST /ui/settings/confirm`: the admin confirms the move held under the form's `move` id. One
 /// that is unknown, used, expired or another admin's is refused, and the admin is sent back to the
-/// Settings page with a notice; nothing changes.
-pub(super) async fn confirm(ctx: &Ctx, form: &Form) -> Response<Body> {
+/// Settings page with a notice; nothing changes. `session` is the session that sent the form.
+pub(super) async fn confirm(ctx: &Ctx, form: &Form, session: Option<&str>) -> Response<Body> {
     let now = tokio::time::Instant::now();
     let Some(change) = form
         .get("move")
@@ -897,7 +916,9 @@ pub(super) async fn confirm(ctx: &Ctx, form: &Form) -> Response<Body> {
         PendingChange::Account {
             debrid, account, ..
         } => start_account_move(ctx, debrid, account).await,
-        change @ PendingChange::Server { .. } => start_server_move(ctx, change).await,
+        PendingChange::Server {
+            jellyfin, server, ..
+        } => start_server_move(ctx, jellyfin, server, session).await,
     }
 }
 
@@ -925,20 +946,132 @@ async fn start_account_move(ctx: &Ctx, debrid: DebridSettings, account: String) 
     }
 }
 
-/// Start the move to another Jellyfin server that the admin confirmed (rules 37 to 44). It is not
-/// built yet: this answers that it is not available, and nothing is saved.
-async fn start_server_move(ctx: &Ctx, change: PendingChange) -> Response<Body> {
-    drop(change);
-    info!(
-        "User {} confirmed a move to another Jellyfin server, which is not available yet; nothing \
-         was saved",
-        ctx.user.id
-    );
-    message(
-        StatusCode::NOT_IMPLEMENTED,
-        Some(&ctx.user),
-        "Move not available",
-        html! { (SERVER_MOVE_UNAVAILABLE) " " a href=(SETTINGS) { "Back to the settings." } },
+/// Make the move to another Jellyfin server that the admin confirmed (rules 37 to 39), with the
+/// Jellyfin group's new values `jellyfin` and the new server's id `server`. With no lock held, it
+/// first reads the new server's users through a client built for those values, within
+/// `connections::TEST_BOUND`; a server that does not give them starts no move and the page says so
+/// (503). The move is then `jellyfin_sync::move_to_server`. Once it is made, the session that sent
+/// the confirmation keeps the admin signed in if the move moved their own link, and the page lists
+/// who was linked again and who was not, by name. Rule 38's refusal answers 400 with its sentence,
+/// a Jellyfin sync that stays busy past the bound answers 503, and a record that already names the
+/// server saves the values and leads back to the Settings page. Any other failure answers as a save
+/// that failed does. Nothing is written to either server here.
+async fn start_server_move(
+    ctx: &Ctx,
+    jellyfin: JellyfinSettings,
+    server: String,
+    session: Option<&str>,
+) -> Response<Body> {
+    use crate::jellyfin_sync::{move_to_server, ServerMove};
+    let Ok(accounts) = new_server_accounts(&jellyfin).await else {
+        info!(
+            "User {} confirmed a move to another Jellyfin server whose users could not be read; \
+             nothing was saved",
+            ctx.user.id
+        );
+        return message(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(&ctx.user),
+            "Jellyfin not reached",
+            html! { (SERVER_MOVE_UNREAD) " " a href=(SETTINGS) { "Back to the settings." } },
+        );
+    };
+    match move_to_server(&ctx.app, jellyfin, server, accounts, ctx.now).await {
+        Ok(ServerMove::Moved(relinked)) => {
+            info!(
+                "User {} confirmed a move to another Jellyfin server",
+                ctx.user.id
+            );
+            keep_session(ctx, session).await;
+            moved_page(ctx, &relinked)
+        }
+        Ok(ServerMove::Saved) => redirect(&format!("{SETTINGS}?saved={}", Group::Jellyfin.slug())),
+        Ok(ServerMove::Refused(sentence)) => message(
+            StatusCode::BAD_REQUEST,
+            Some(&ctx.user),
+            "Not moved",
+            html! { (sentence) " " a href=(SETTINGS) { "Back to the settings." } },
+        ),
+        Err(AppError::LibraryBusy) => message(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(&ctx.user),
+            "Jellyfin sync busy",
+            html! { (SERVER_MOVE_BUSY) " " a href=(SETTINGS) { "Back to the settings." } },
+        ),
+        Err(e) => not_saved(ctx, Group::Jellyfin, &e),
+    }
+}
+
+/// Step 1 of a move to another Jellyfin server: the users of the server `jellyfin` names, read with
+/// a client of its own (GET requests only) within `connections::TEST_BOUND`. `Err` when the values
+/// build no client, the server does not answer, or it refuses the key.
+async fn new_server_accounts(
+    jellyfin: &JellyfinSettings,
+) -> Result<Vec<crate::jellyfin_client::JellyfinUser>, ()> {
+    let c = jellyfin.connection().ok_or(())?;
+    let client = crate::jellyfin_client::JellyfinClient::new(c.url, c.api_key, c.mount_path)
+        .map_err(|_| ())?;
+    match tokio::time::timeout(crate::connections::TEST_BOUND, client.users()).await {
+        Ok(Ok(accounts)) => Ok(accounts),
+        Ok(Err(e)) => {
+            info!("The new Jellyfin server's users could not be read: {e}");
+            Err(())
+        }
+        Err(_) => Err(()),
+    }
+}
+
+/// After a move that moved the confirming admin's own link, which raised their credentials version
+/// and so ended their sessions, the session that sent the confirmation takes the new version, so
+/// they stay signed in, as the users page keeps the session of an admin who changes their own way
+/// of signing in. A failure is logged at warn; the move stands.
+async fn keep_session(ctx: &Ctx, session: Option<&str>) {
+    let Some(token) = session else {
+        return;
+    };
+    let store = &ctx.app.store;
+    let (Some(user), Some(mut own)) = (
+        store.get_user(ctx.user.id.clone()).await,
+        store.get_session(token.to_string()).await,
+    ) else {
+        return;
+    };
+    if own.user_id != user.id || own.credentials_version == user.credentials_version {
+        return;
+    }
+    own.credentials_version = user.credentials_version;
+    if let Err(e) = store.put_session(token.to_string(), own).await {
+        warn!("The move to another Jellyfin server was made, but the session that confirmed it was not kept: {e}");
+    }
+}
+
+/// The page a move to another Jellyfin server answers with: that it is made, who was linked again
+/// and who was not (rule 37), by their names in the service, and the way to the users page.
+fn moved_page(ctx: &Ctx, relinked: &crate::users::Relinked) -> Response<Body> {
+    let heading = "Moved to another Jellyfin server";
+    page(
+        StatusCode::OK,
+        layout(
+            heading,
+            Some(&ctx.user),
+            Nav::Settings,
+            html! {
+                div.settings {
+                    h1 { (heading) }
+                    p { (SERVER_MOVE_DONE) }
+                    @if !relinked.linked.is_empty() {
+                        p { (SERVER_MOVE_LINKED) }
+                        ul { @for name in &relinked.linked { li { (name) } } }
+                    }
+                    @if !relinked.unlinked.is_empty() {
+                        p { (SERVER_MOVE_UNLINKED) }
+                        ul { @for name in &relinked.unlinked { li { (name) } } }
+                        p { "Link them on the " a href="/ui/users" { "users page" } "." }
+                    }
+                    p { a href=(SETTINGS) { "Back to the settings." } }
+                }
+            },
+        ),
     )
 }
 
@@ -1914,20 +2047,95 @@ mod tests {
         assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
     }
 
-    /// Rule 16: an address and key for another Jellyfin server are not saved; the page answers
-    /// with a confirmation that says what a move does (rules 37 to 43), and confirming answers that
-    /// the move is not available yet and saves nothing. The same server at another address is
-    /// saved as any other value.
+    /// A fake Jellyfin server whose id is `id` and whose users are `users` (name, id), taking the
+    /// keys `fake_jellyfin_server` takes.
+    async fn fake_jellyfin_server_of(id: &'static str, users: &'static [(&str, &str)]) -> Loopback {
+        serve_fn(move |req| {
+            if !(req.contains("Token=\"jf-key\"") || req.contains("Token=\"jf-new\"")) {
+                return Reply::json(401, "{}");
+            }
+            match req.split(' ').nth(1).unwrap_or_default() {
+                "/Users" => {
+                    let list: Vec<_> = users
+                        .iter()
+                        .map(|(name, id)| serde_json::json!({"Name": name, "Id": id}))
+                        .collect();
+                    Reply::json(200, serde_json::Value::Array(list).to_string())
+                }
+                "/System/Info" => {
+                    Reply::json(200, format!(r#"{{"ServerName":"home","Id":"{id}"}}"#))
+                }
+                _ => Reply::json(200, r#"{"Items":[],"TotalRecordCount":0}"#),
+            }
+        })
+        .await
+    }
+
+    /// `user` linked to the Jellyfin account `account` under the user name `name`.
+    async fn link(store: &Store, user: &crate::users::UserRecord, account: &str, name: &str) {
+        let mut linked = user.clone();
+        linked.jellyfin_user_id = Some(account.into());
+        linked.jellyfin_username = Some(name.into());
+        store.put_user(linked).await.unwrap();
+    }
+
+    /// A played film in `user`'s stored watch state, read from the server `server`.
+    async fn played_film(store: &Store, user: &crate::users::UserRecord, server: &str) {
+        let update = crate::watch_state::WatchUpdate {
+            media_type: crate::vfs::MediaType::Movie,
+            tmdb_id: 1,
+            item: crate::watch_state::ItemWatch {
+                season: 0,
+                episode: 0,
+                played: true,
+                position_secs: 0,
+                last_played_at: Some(500),
+            },
+        };
+        store
+            .merge_reading(user.id.clone(), Some(server.into()), vec![update])
+            .await
+            .unwrap();
+    }
+
+    /// Rules 16, 37 and 39: an address and key for another Jellyfin server are not saved; the page
+    /// answers with a confirmation that says what a move does (rules 37 to 43). The same server at
+    /// another address is saved as any other value. Confirming reads the new server's users, links
+    /// each user again by their Jellyfin user name, notes every stored mark as still to be written
+    /// to the new server, saves the new values with its id, and puts a client for it in place; the
+    /// page lists who was linked and who was not, by name. The admin who confirmed, whose own link
+    /// moved, stays signed in, and nothing is written to either server.
     #[tokio::test]
-    async fn another_jellyfin_server_asks_to_confirm_a_move_that_is_not_available_yet() {
+    async fn another_jellyfin_server_asks_to_confirm_a_move_and_confirming_makes_it() {
         let a = fake_jellyfin_server("4f1c9e2a7b3d4e5f8a9b0c1d2e3f4a5b").await;
-        let b = fake_jellyfin_server("99999999999999999999999999999999").await;
+        let b = fake_jellyfin_server_of(
+            "99999999999999999999999999999999",
+            &[("Alex", "b-alex-1d"), ("sam", "b-sam-1d")],
+        )
+        .await;
         let a_again = fake_jellyfin_server("4F1C9E2A-7B3D-4E5F-8A9B-0C1D2E3F4A5B").await;
         let f = fixture_with(&with_jellyfin(&a, Some("4f1c9e2a7b3d4e5f8a9b0c1d2e3f4a5b"))).await;
         f.app
             .connections
             .jellyfin
             .set(Some(jellyfin_client_for(&a)));
+        link(&f.store, &f.alex, "a-alex-1d", "alex").await;
+        let sam = person(&f.store, "Sam", Role::User).await;
+        link(&f.store, &sam, "a-sam-1d", "sam").await;
+        let pat = person(&f.store, "Pat", Role::User).await;
+        link(&f.store, &pat, "a-pat-1d", "pat").await;
+        played_film(&f.store, &sam, "4f1c9e2a7b3d4e5f8a9b0c1d2e3f4a5b").await;
+
+        let resp = f
+            .post(
+                "/ui/settings/jellyfin",
+                &jellyfin_form(&a_again.base, "jf-key"),
+            )
+            .await;
+        assert_eq!(location(&resp), "/ui/settings?saved=jellyfin");
+        let stored = f.stored().await;
+        assert_eq!(stored.jellyfin.url.as_deref(), Some(a_again.base.as_str()));
+        assert_eq!(stored.jellyfin.api_key.as_deref(), Some("jf-key"));
         let before = f.store.raw_ui_setting_row(SETTINGS_KEY);
         let client = f.app.jellyfin_client.get().unwrap();
 
@@ -1957,21 +2165,173 @@ mod tests {
         assert!(Arc::ptr_eq(&f.app.jellyfin_client.get().unwrap(), &client));
 
         let resp = f.post(CONFIRM, &format!("move={}", move_id(&body))).await;
-        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
-        assert!(body_text(resp).await.contains(SERVER_MOVE_UNAVAILABLE));
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_text(resp).await;
+        assert!(
+            body.contains("<h1>Moved to another Jellyfin server</h1>"),
+            "{body}"
+        );
+        assert!(
+            body.contains(&format!(
+                "{SERVER_MOVE_LINKED}</p><ul><li>Alex</li><li>Sam</li></ul>"
+            )),
+            "{body}"
+        );
+        assert!(
+            body.contains(&format!("{SERVER_MOVE_UNLINKED}</p><ul><li>Pat</li></ul>")),
+            "{body}"
+        );
+        assert!(body.contains(r#"href="/ui/users""#), "{body}");
+        for hidden in [
+            "jf-new",
+            "99999999",
+            "b-sam-1d",
+            "b-alex-1d",
+            b.base.as_str(),
+        ] {
+            assert!(!body.contains(hidden), "{hidden}: {body}");
+        }
+        assert_page_wording(&body);
+
+        let stored = f.stored().await;
+        assert_eq!(stored.jellyfin.url.as_deref(), Some(b.base.as_str()));
+        assert_eq!(stored.jellyfin.api_key.as_deref(), Some("jf-new"));
+        assert_eq!(
+            stored.identity.jellyfin_server.as_deref(),
+            Some("99999999999999999999999999999999")
+        );
+        let held = f.app.jellyfin_client.get().unwrap();
+        assert!(!Arc::ptr_eq(&held, &client), "a client for the new server");
+        let account = |id: String| async { f.store.get_user(id).await.unwrap().jellyfin_user_id };
+        assert_eq!(account(sam.id.clone()).await.as_deref(), Some("b-sam-1d"));
+        assert_eq!(
+            account(f.alex.id.clone()).await.as_deref(),
+            Some("b-alex-1d")
+        );
+        assert_eq!(account(pat.id.clone()).await, None);
+        let film = f
+            .store
+            .get_watch(sam.id.clone(), crate::vfs::MediaType::Movie, 1)
+            .await
+            .unwrap();
+        assert!(film.is_unwritten(0, 0), "Sam's mark waits to be written");
+        for server in [&a, &a_again, &b] {
+            assert!(
+                server.heads().iter().all(|h| h.starts_with("GET ")),
+                "{:?}",
+                server.heads()
+            );
+        }
+        let (status, _) = f.get("/ui/settings").await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the admin who confirmed is still signed in"
+        );
+    }
+
+    /// Rule 38 when the move is confirmed: an admin who has no local password by then refuses it
+    /// with the rule's sentence, and nothing is saved. A new server whose users cannot be read at
+    /// the confirmation starts no move, and the page says so.
+    #[tokio::test]
+    async fn a_confirmed_move_is_refused_while_an_admin_has_no_password_or_the_server_cannot_be_read(
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let a = fake_jellyfin_server("srv-a").await;
+        let refusing = Arc::new(AtomicBool::new(false));
+        let b = {
+            let refusing = refusing.clone();
+            serve_fn(move |req| match req.split(' ').nth(1).unwrap_or_default() {
+                _ if refusing.load(Ordering::SeqCst) => Reply::json(401, "{}"),
+                "/Users" => Reply::json(200, r#"[{"Name":"kim","Id":"b-kim"}]"#),
+                "/System/Info" => Reply::json(200, r#"{"Id":"srv-b"}"#),
+                _ => Reply::json(200, r#"{"Items":[],"TotalRecordCount":0}"#),
+            })
+            .await
+        };
+        let f = fixture_with(&with_jellyfin(&a, Some("srv-a"))).await;
+        f.app
+            .connections
+            .jellyfin
+            .set(Some(jellyfin_client_for(&a)));
+        let kim = person(&f.store, "Kim", Role::Admin).await;
+        link(&f.store, &kim, "a-kim", "kim").await;
+        let before = f.store.raw_ui_setting_row(SETTINGS_KEY);
+        let client = f.app.jellyfin_client.get().unwrap();
+        let ask = || async {
+            let resp = f
+                .post("/ui/settings/jellyfin", &jellyfin_form(&b.base, "jf-new"))
+                .await;
+            move_id(&body_text(resp).await)
+        };
+
+        let id = ask().await;
+        crate::users::set_password(&f.store, &kim.id, None)
+            .await
+            .unwrap();
+        let users_now = f.store.all_users().await;
+        let resp = f.post(CONFIRM, &format!("move={id}")).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(resp).await;
+        assert!(
+            body.contains(crate::settings::JELLYFIN_CHANGE_REFUSED),
+            "{body}"
+        );
         assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
+        assert_eq!(f.store.all_users().await, users_now);
         assert!(Arc::ptr_eq(&f.app.jellyfin_client.get().unwrap(), &client));
 
+        // Kim has a password again; the server now refuses the key the move would use.
+        crate::users::set_password(&f.store, &kim.id, Some("password2"))
+            .await
+            .unwrap();
+        let id = ask().await;
+        let users_before = f.store.all_users().await;
+        refusing.store(true, Ordering::SeqCst);
+        let resp = f.post(CONFIRM, &format!("move={id}")).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_text(resp).await;
+        assert!(body.contains(SERVER_MOVE_UNREAD), "{body}");
+        assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
+        assert_eq!(f.store.all_users().await, users_before);
+        assert!(Arc::ptr_eq(&f.app.jellyfin_client.get().unwrap(), &client));
+        assert!(b.heads().iter().all(|h| h.starts_with("GET ")));
+    }
+
+    /// Decision 9 on the page: a confirmed move that finds the Jellyfin sync busy for longer than
+    /// the bound answers 503 with a sentence that says so, and saves nothing. The clock is paused
+    /// once the move waits for the gate, after its read of the new server's users.
+    #[tokio::test]
+    async fn a_confirmed_move_that_finds_the_jellyfin_sync_busy_saves_nothing() {
+        let a = fake_jellyfin_server("srv-a").await;
+        let b = fake_jellyfin_server("srv-b").await;
+        let f = fixture_with(&with_jellyfin(&a, Some("srv-a"))).await;
+        f.app
+            .connections
+            .jellyfin
+            .set(Some(jellyfin_client_for(&a)));
         let resp = f
-            .post(
-                "/ui/settings/jellyfin",
-                &jellyfin_form(&a_again.base, "jf-key"),
-            )
+            .post("/ui/settings/jellyfin", &jellyfin_form(&b.base, "jf-new"))
             .await;
-        assert_eq!(location(&resp), "/ui/settings?saved=jellyfin");
-        let stored = f.stored().await;
-        assert_eq!(stored.jellyfin.url.as_deref(), Some(a_again.base.as_str()));
-        assert_eq!(stored.jellyfin.api_key.as_deref(), Some("jf-key"));
+        let id = move_id(&body_text(resp).await);
+        let before = f.store.raw_ui_setting_row(SETTINGS_KEY);
+
+        let run = f.app.jellyfin_gate.run().await;
+        let form = format!("move={id}");
+        let confirm = f.post(CONFIRM, &form);
+        let pause = async {
+            while !f.app.jellyfin_gate.switch_waiting() {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::pause();
+        };
+        let (resp, ()) = tokio::join!(confirm, pause);
+        drop(run);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_text(resp).await;
+        assert!(body.contains(SERVER_MOVE_BUSY), "{body}");
+        assert_page_wording(&body);
+        assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
     }
 
     /// Rule 17: clearing Jellyfin, or moving it to another server, while an admin has no local

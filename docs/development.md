@@ -48,7 +48,8 @@ cargo test --lib -- --ignored
 # (INTEGRATION_TEST_LIMIT, read only by integration_test, caps the torrents identified per account)
 INTEGRATION_TEST_LIMIT=10 cargo test --test integration_test -- --ignored
 
-# Read-only live test of the Jellyfin reads (JELLYFIN_URL and JELLYFIN_API_KEY; not part of the gate)
+# Read-only live test of the Jellyfin reads (JELLYFIN_URL and JELLYFIN_API_KEY; not part of the gate).
+# Its one write skips unless JELLYFIN_LIVE_WRITE=1 is set, so this command stays read-only.
 cargo test --test jellyfin_live_test -- --ignored --show-output
 
 # Acquisition is driven by the watchlists in the database (the temporary --acquire CLI was removed
@@ -206,8 +207,15 @@ Do not commit if any test fails.
 
 **Additional integration test files** (all `#[ignore]`, require API tokens): `test_all_rd_torrents.rs`, `test_short_titles.rs`, `test_media_generation.rs`, `video_player_simulation.rs`, `sp1_live_test.rs` (live Torrentio scraper smoke, incl. `scraper_live_through_http_proxy` which validates `SCRAPER_PROXY_URL` against a real proxy — negative control + positive case, the latter skipped when the proxy isn't routable).
 These are supplementary and not part of the pre-commit gate.
-`jellyfin_live_test.rs` checks `JellyfinClient`'s reads against the Jellyfin server in `JELLYFIN_URL`, with the key in `JELLYFIN_API_KEY`, and skips when either is unset or blank.
-It is read-only: it sends only `GET /Users`, `GET /Items` and `GET /System/Info` and never signs in, so `authenticate` is covered by the loopback tests alone.
+`jellyfin_live_test.rs` checks `JellyfinClient` against the Jellyfin server in `JELLYFIN_URL`, with the key in `JELLYFIN_API_KEY`, and skips when either is unset or blank.
+Its reads send only `GET /Users`, `GET /Items` and `GET /System/Info`, and it never signs in, so `authenticate` is covered by the loopback tests alone.
+One test writes, `a_played_item_marked_played_again_with_its_own_date_reads_back_the_same`, and it skips with a line saying so unless `JELLYFIN_LIVE_WRITE=1` is set, so the command above runs every ignored test of the file and stays read-only.
+Set the variable on the command line for that one test, never in `.env`: `JELLYFIN_LIVE_WRITE=1 cargo test --test jellyfin_live_test -- --ignored --exact a_played_item_marked_played_again_with_its_own_date_reads_back_the_same --show-output`.
+For the first user the server lists, it takes an item that user has already played, with a date and no resume position, marks it played again with that date (`JellyfinClient::mark_played`), reads it back and checks it is still played with that date to the second; if it is not, it sends the date once more and fails.
+The write can change only the part of a second the stored date had.
+It is that narrow because the server may be a household's, reporting plays to a deployment in use: it never marks an unplayed item, which would take a film off its user's list there, never sets a position and never marks anything unplayed, and it skips when no such item exists.
+It prints "ok" or its skip line, and nothing about the server.
+`set_resume` has no live test; the loopback tests cover both writes.
 `jellyfin_reads_users_and_the_first_users_items` lists the users and reads the first user's movies and episodes.
 It checks that it read as many items as the server's `TotalRecordCount`, none of them twice, and that `user_item` agrees with the listing for one movie and one episode.
 The server may be someone's home server, so the test prints counts only: users, and per kind how many items carry a TMDB id, a path, a path under `JELLYFIN_RCLONE_MOUNT_PATH`, a played mark, a resume position and a last-played time.

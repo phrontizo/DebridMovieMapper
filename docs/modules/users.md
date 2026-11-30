@@ -6,7 +6,7 @@ The record types for web UI accounts and sessions.
 Its `Debug` prints `password_hash` as `<redacted>` whether or not one is set.
 `SessionRecord` holds the owning `user_id`, an `expires_at` time and the `credentials_version` the user had when the session was opened.
 Both versions are `#[serde(default)]`, so a record from an earlier build reads as version 0.
-`credentials_version` rises in the same write as each change of how the user signs in: a password set or cleared (`set_password`), and a Jellyfin link removed or moved to another account (`link_jellyfin`, `link_jellyfin_with_reading`).
+`credentials_version` rises in the same write as each change of how the user signs in: a password set or cleared (`set_password`), and a Jellyfin link removed or moved to another account (`link_jellyfin`, `link_jellyfin_with_reading`, and `relink_by_name` on a move to another server).
 A first link, a link to the account the user already has, a name refreshed and a role change leave it.
 A session whose version is not its user's is no session (`ui.md`), so every session opened before such a change ends with it.
 `Store` persists both (see `store.md`).
@@ -61,16 +61,29 @@ It works in this order:
    The history keeps its real dates, except that a time at or after `now` is lowered to `now - 1`.
    A play with no date is stored with no time at all, unless the store already holds the item with the same played mark and position, which keeps its stored time.
    A play with no time counts as watched for an entry with no `counts_from`, never counts against a `counts_from`, and never counts as newly started.
+   The reading is from the server the settings record names, and the user's stored state is first reckoned against it (`TitleWatch::reckon_against`, rule 44): state read from another server has every item marked as still to be written to this one, so the updates clear none of its marks (`TitleWatch::take_report`, rule 41), and `jellyfin_sync::write_outstanding` writes them; state with no server recorded counts as in step with this one.
+   A record that cannot be read returns `UserError::Store` and writes nothing.
 5. Every entry of the user that has no `counts_from` and is not kept forever is judged against the state the user will have once the updates are applied (`finished_by_history`).
    A movie is finished when `watchlist::movie_finished` holds with no time, whenever the play was made, and a show when `watchlist::show_probably_finished` holds with the show's title record in the store; TMDB is not asked.
    A show the estimate cannot judge is left as it is, and the episode monitor's exact rule decides it at its next run.
    For a title the reading does not cover, the stored state is read with `Store::try_get_watch`, and when it cannot be read the link returns `UserError::Store` and writes nothing.
    Each finished entry leaves through a `ListChange::RemoveFinished` naming the entry as it was read.
    An entry with a `counts_from` is left to the normal rules, which count only the plays since then: it was made on purpose for a title already finished, kept at setup or added again in the UI to watch again.
-6. One store transaction (`Store::commit_link`) writes the removals with their left records (reason "finished", at `now`) and leaving times, the watch state, and the user record with the link and `tracking_since = now`.
+6. One store transaction (`Store::commit_link`) writes the removals with their left records (reason "finished", at `now`) and leaving times, the watch state reckoned against the server, and the user record with the link and `tracking_since = now`.
    It writes only while the stored user record is the one read in step 3.
    A failed write returns `UserError::Store` and leaves all of them as they were.
 
 The new `tracking_since` means nothing in the reading counts as the user starting a title, which also holds when a link replaces another.
 No `counts_from` is set or moved.
 It returns a `LinkReading` with the number of watch items it wrote, the number of entries that came off as finished (`finished`), and how many of those titles are in the library and started leaving because nobody else lists them (`leaving`).
+The users page holds `AppState::jellyfin_gate` around a link (`ui.md`), so the account, the reading and the server it is reckoned against are of one server.
+
+## A move to another Jellyfin server
+
+`relink_by_name(store, jellyfin_users, now)` works out each user's Jellyfin link again for a move to another server (rule 37), `jellyfin_users` being the new server's accounts.
+A user whose stored Jellyfin user name exactly one account answers to, compared as user names are, and whom no other user's name leads to that account, is linked to it under the name the new server gives it and tracked from `now`, as a link through the users page is.
+Any other user who had a link, one with no user name stored included, is left unlinked for an admin to link on the users page, so two users never end up linked to one account (`a_move_links_each_user_again_by_their_jellyfin_user_name`, `a_move_never_links_two_users_to_one_account`).
+Either way the link moved or went, so the credentials version rises and the user's sessions end; a user with no link is not touched.
+It returns a `Relinked` with the names in the service of those linked and those left unlinked, each sorted without regard to case, and the user records as the move writes them.
+It reads the users and writes nothing: `jellyfin_sync::move_to_server` writes the records in its one store transaction (`Store::begin_server_move`), holding the lock every user change holds.
+A move is refused while an admin has no local password (rule 38), so no admin is left with neither a password nor a link; a user who is not an admin and has no password is left unable to sign in until linked again.

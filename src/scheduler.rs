@@ -782,12 +782,16 @@ async fn episode_job(app: &AppState, assumed: &crate::tasks::AssumedCoverage) {
 /// none when it has none. It asks [`full_read_due`] first, with `last_full_read`
 /// (the job's own memory of its last full read, 0 for none) and `AppState::jellyfin_events`, so the
 /// full read drops to hourly while the Webhook plugin's events arrive. A full read is
-/// [`sync_and_maintain_lists`]; it is remembered only when no user's read failed, so a failing
-/// read never holds the next one back for an hour.
+/// [`sync_and_maintain_lists`], holding `AppState::jellyfin_gate` for reading from the read to the
+/// list rules' last write, on the client the holder has once it holds the gate; it is remembered
+/// only when no user's read failed and none was left for a waiting move, so neither holds the next
+/// one back for an hour. After it, with the gate let go, `jellyfin_sync::write_outstanding` writes
+/// the stored watch state still to be written to the server (rules 39 to 43), holding the gate
+/// itself: no holder takes the gate twice.
 pub(crate) async fn jellyfin_job(app: &AppState, last_full_read: &AtomicU64, now: u64) {
-    let Some(jellyfin) = app.jellyfin_client.get() else {
+    if app.jellyfin_client.get().is_none() {
         return;
-    };
+    }
     let since = |at: u64| (at != 0).then_some(at);
     let last_read = since(last_full_read.load(Ordering::SeqCst));
     let last_event = since(app.jellyfin_events.load(Ordering::SeqCst));
@@ -795,17 +799,29 @@ pub(crate) async fn jellyfin_job(app: &AppState, last_full_read: &AtomicU64, now
         tracing::debug!("Jellyfin watch sync skipped: webhook events are arriving");
         return;
     }
-    let outcome = sync_and_maintain_lists(&app.store, &jellyfin, now).await;
+    let outcome = {
+        let _run = app.jellyfin_gate.run().await;
+        let Some(jellyfin) = app.jellyfin_client.get() else {
+            return;
+        };
+        sync_and_maintain_lists(&app.store, &jellyfin, &app.jellyfin_gate, now).await
+    };
     if outcome.failed > 0 {
         tracing::warn!(
             "Jellyfin watch sync: {} users synced, {} failed",
             outcome.synced,
             outcome.failed
         );
+    } else if outcome.skipped > 0 {
+        info!(
+            "Jellyfin watch sync: {} users synced, {} left for the move to another server",
+            outcome.synced, outcome.skipped
+        );
     } else {
         last_full_read.store(now, Ordering::SeqCst);
         tracing::debug!("Jellyfin watch sync: {} users synced", outcome.synced);
     }
+    crate::jellyfin_sync::write_outstanding(app, now).await;
 }
 
 /// Backoff before restarting a panicked scan loop — long enough to avoid a tight respawn storm on a
@@ -1059,6 +1075,7 @@ fn make_test_app() -> crate::app_state::AppState {
         reconcile_nudge: tokio::sync::watch::channel(0).0,
         scan_nudge: tokio::sync::watch::channel(0).0,
         run_gate: Arc::new(crate::account_move::RunGate::default()),
+        jellyfin_gate: Arc::new(crate::account_move::RunGate::default()),
         jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     }
 }

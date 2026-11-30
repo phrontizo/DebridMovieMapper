@@ -199,6 +199,8 @@ A link to an account the list no longer has stays chosen in its form, so sending
 
 A link goes through `users::link_jellyfin_with_reading` (`users.md`), which takes the account's reading as part of the link and starts tracking at the link.
 The reading is the truth: an entry with no `counts_from`, not kept forever, whose title the history shows finished comes off the user's list at the link, and nothing in the history puts a title on it.
+A user whose watch state was read from another server than the one the settings record names has their stored marks noted at the link as still to be written to this one (rule 44), so its reading clears none of them and `jellyfin_sync::write_outstanding` writes them; a user linked again on the same server gets no writing (`a_link_on_another_server_gets_the_writing_and_a_link_again_on_the_same_gets_none`).
+The link and the add of a linked user hold `AppState::jellyfin_gate` for reading from the read of Jellyfin's users to the last write, so no move to another server comes between the account chosen and the reading stored.
 A user changed by another request while the link read Jellyfin is refused with "That user was changed while the link was being made, so it was not made. Try again." and status 400.
 Sending the form with no account for a user who has none changes nothing and redirects to `/ui/users`.
 Sending it with the account the user already has takes no reading, ends no session and redirects to `/ui/users`, so a second press of "Link" takes nothing off.
@@ -289,7 +291,7 @@ Every route answers 403 ("Admins only") to a signed-in user who is not an admin,
 | `POST /ui/settings/library` | Saves the removal delay, the searches per run and the episode file names. |
 | `POST /ui/settings/upgrades` | Saves the upgrade interval, the titles per pass, the idle time and the two removal switches. |
 | `POST /ui/settings/advanced` | Saves the four intervals, the two fetch timeouts, the releases tried per fetch and the size of the first read. |
-| `POST /ui/settings/confirm` | Confirms a move to another account or server that a connection's save asked about; a move to another account then starts. |
+| `POST /ui/settings/confirm` | Confirms a move to another account or server that a connection's save asked about; a move to another account then starts, and a move to another server is made. |
 | `POST /ui/settings/move-seen` | Dismisses the line of a finished move to another account. |
 
 Any other path under `/ui/settings` answers 404.
@@ -395,7 +397,8 @@ The TMDB form tests a key when one is typed that is not the stored key.
 The Jellyfin form tests the connection when any of its three values changes.
 Before it decides, with no server id in the record and a connection set, it reads the present server's id once through the client the holder holds (`Connections::present_server_id`), records it (`AppState::record_identity`), and decides with it, so the same server at a new address is saved; a server that does not answer leaves none, and a new server is then a move (`with_no_server_stored_the_present_server_is_read_first`).
 Whether an admin has no local password is read from the store just before the save and passed in, since the function the save applies cannot await; a read that fails (`Store::try_all_users`) answers 500 and logs the store's error.
-Under the lock `settings::jellyfin_change` decides: the same server is saved with its id recorded, another server is a move (`another_jellyfin_server_asks_to_confirm_a_move_that_is_not_available_yet`), and clearing, or a move, while an admin has no local password is refused (rule 17, `clearing_or_moving_jellyfin_while_an_admin_has_no_password_is_refused`).
+Under the lock `settings::jellyfin_change` decides: the same server is saved with its id recorded, another server is a move (`another_jellyfin_server_asks_to_confirm_a_move_and_confirming_makes_it`), and clearing, or a move, while an admin has no local password is refused (rule 17, `clearing_or_moving_jellyfin_while_an_admin_has_no_password_is_refused`).
+A move with no server id to move to is refused as a record changed meanwhile (409); `jellyfin_change` never answers one, and this keeps a later change there from saving a move with no confirmation.
 A clear removes the three values and keeps the server's id, so a server set later is still told from this one.
 A save that leaves Jellyfin's values as they are never meets rule 17's refusal.
 
@@ -428,8 +431,15 @@ Each new move held, and each confirmation sent with an id, first drops every cha
 `POST /ui/settings/confirm` takes the change the id names; one that is unknown, used, expired or another admin's redirects to `/ui/settings?confirmation=gone`, which says "That confirmation can no longer be used: it was used already, it is more than ten minutes old, it is another admin's, or the service does not know it, as after a restart. Nothing was changed.", and another admin's stays held for its own.
 Confirming a move to another account starts it: `start_account_move` calls `account_move::start` with the provider group's values and the account's id the change holds, and once the switch is made redirects to `/ui/settings?saved=debrid` (`confirming_a_move_to_another_account_starts_it_and_a_confirmation_is_used_once`).
 A library that stays busy for 45 seconds answers 503 with "The library was busy for 45 seconds, so it was not moved and nothing was saved. Save the provider form again to be asked once more.", since the confirmation is used up (`a_confirmed_move_that_finds_the_library_busy_saves_nothing`); any other failure answers 500 as a save that failed does.
-A move to another Jellyfin server is not built yet: `start_server_move` answers 501 with "Moving to another Jellyfin server is not available yet, so nothing was saved: the service keeps the Jellyfin connection that is set." and saves nothing (`another_jellyfin_server_asks_to_confirm_a_move_that_is_not_available_yet`).
-That function is where the move will start.
+Confirming a move to another Jellyfin server makes it (rules 37 to 39): `start_server_move` first reads the new server's users through a client built for the values the change holds, with no lock held and within 15 seconds (`connections::TEST_BOUND`), then calls `jellyfin_sync::move_to_server` with those values, the server's id and the users (`jellyfin_sync.md`).
+It answers 200 with "Moved to another Jellyfin server", the sentence "The service now uses the new Jellyfin server. What each linked user has watched is written to it over the next syncs, for every item it holds.", and two lists of names in the service: "Linked to the account of the same name on the new server:" and "Not linked, because the new server has no single account of the same name:", the second followed by a link to the users page (`another_jellyfin_server_asks_to_confirm_a_move_and_confirming_makes_it`).
+The page shows no id, key or address.
+The move ends the sessions of every user whose link it moved or removed, so the session that sent the confirmation takes the confirming admin's new credentials version, and they stay signed in, as the users page keeps an admin who changes their own link.
+A new server whose users cannot be read answers 503 with "The new Jellyfin server did not give its users, so the service did not move to it and nothing was saved. Save the Jellyfin form again to be asked once more."
+Rule 38, checked again at the confirmation, answers 400 with `settings::JELLYFIN_CHANGE_REFUSED` (`a_confirmed_move_is_refused_while_an_admin_has_no_password_or_the_server_cannot_be_read`).
+A Jellyfin sync that stays busy for 45 seconds answers 503 with "The Jellyfin sync was busy for 45 seconds, so the service did not move to the new server and nothing was saved. Save the Jellyfin form again to be asked once more." (`a_confirmed_move_that_finds_the_jellyfin_sync_busy_saves_nothing`).
+A record that names that server by then saves the values and redirects to `/ui/settings?saved=jellyfin`, and any other failure answers 500 as a save that failed does.
+Nothing is written to either server while the move is made.
 
 While a move to another account runs, the page says how far it has got above the groups (rule 36): "The library is moving to the new account: 3 brought over, 1 given up and 1 still waiting." (`account_move::load_state`).
 Once nothing waits it says "The library has moved to the new account: 4 brought over and 1 given up. A listed title whose release was given up is searched for as any title the library lacks.", with a "Dismiss" button that posts to `/ui/settings/move-seen`.

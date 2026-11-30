@@ -303,27 +303,36 @@ pub async fn start(
     account: String,
 ) -> Result<(), AppError> {
     let app = app.clone();
-    in_own_task(async move { start_in(&app, debrid, account).await })
-        .await
-        .unwrap_or_else(|| Err(AppError::Task(SWITCH_STOPPED.to_string())))
+    in_own_task(DEBRID_ACCOUNT, async move {
+        start_in(&app, debrid, account).await
+    })
+    .await
+    .unwrap_or_else(|| Err(AppError::Task(switch_stopped(DEBRID_ACCOUNT))))
 }
 
-/// What a switch whose task panicked answers, as a save that failed.
-const SWITCH_STOPPED: &str = "the switch to another debrid account stopped part-way";
+/// What the switches of this module switch to, for [`in_own_task`] and [`switch_stopped`].
+const DEBRID_ACCOUNT: &str = "debrid account";
 
-/// Run `work` in a task of its own and wait for its answer. The task goes on to its end when its
-/// caller is dropped, so a switch is not cut short by the request that asked for it: a switch still
-/// waiting for the gate goes on, since the admin asked for it, and is made or given up within
-/// [`SWITCH_BOUND`]; one already writing finishes the swap and the rest. `None` when the task
-/// panicked, which is logged at error.
-async fn in_own_task<T: Send + 'static>(
+/// What a switch to another `what` whose task panicked answers, as a save that failed.
+pub(crate) fn switch_stopped(what: &str) -> String {
+    format!("the switch to another {what} stopped part-way")
+}
+
+/// Run `work`, a switch to another `what` (a debrid account or a Jellyfin server), in a task of its
+/// own and wait for its answer. The task goes on to its end when its caller is dropped, so a switch
+/// is not cut short by the request that asked for it: a switch still waiting for its gate goes on,
+/// since the admin asked for it, and is made or given up within [`SWITCH_BOUND`]; one already
+/// writing finishes the swap and the rest. `None` when the task panicked, which is logged at error
+/// with `what`.
+pub(crate) async fn in_own_task<T: Send + 'static>(
+    what: &'static str,
     work: impl std::future::Future<Output = T> + Send + 'static,
 ) -> Option<T> {
     match tokio::spawn(work).await {
         Ok(answer) => Some(answer),
         Err(e) => {
             tracing::error!(
-                "The switch to another debrid account stopped part-way ({})",
+                "The switch to another {what} stopped part-way ({})",
                 if e.is_panic() {
                     "it panicked"
                 } else {
@@ -382,11 +391,11 @@ pub async fn save_over_empty_library<R: Send + 'static>(
     change: impl FnOnce(&mut Settings) -> Result<(), R> + Send + 'static,
 ) -> EmptyLibrarySave<R> {
     let app = app.clone();
-    in_own_task(async move { save_in(&app, change).await })
+    in_own_task(DEBRID_ACCOUNT, async move { save_in(&app, change).await })
         .await
         .unwrap_or_else(|| {
             EmptyLibrarySave::NotSaved(crate::app_state::SettingsNotChanged::Failed(
-                AppError::Task(SWITCH_STOPPED.to_string()),
+                AppError::Task(switch_stopped(DEBRID_ACCOUNT)),
             ))
         })
 }
