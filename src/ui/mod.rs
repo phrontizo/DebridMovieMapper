@@ -523,7 +523,8 @@ pub(crate) mod test_support {
         with_header(req, "cookie", &format!("{SESSION_COOKIE}={token}"))
     }
 
-    /// A UI over an empty library whose first-start setup is not finished.
+    /// A UI over an empty library whose first-start setup is not finished, and whose first read
+    /// of the library is done (`AppState::first_scan`).
     pub(crate) struct BeforeSetup {
         pub ui: UiService,
         pub store: Store,
@@ -542,11 +543,22 @@ pub(crate) mod test_support {
                 JellyfinClient::new(base.to_string(), "test-key".into(), "/media".into()).unwrap(),
             )
         }));
+        app.first_scan
+            .done
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         BeforeSetup {
             ui: UiService::new(app.clone()),
             store,
             app,
         }
+    }
+
+    /// Mark the stored draft's connections screen as sent and accepted, for a test that walks
+    /// setup from the admin step and has no connection to test.
+    pub(crate) async fn connections_accepted(store: &Store) {
+        let mut draft = stored_draft(store).await;
+        draft.connections_done = true;
+        put_draft(store, &draft).await;
     }
 
     /// The draft as stored, or the empty one.
@@ -1507,6 +1519,7 @@ mod tests {
             f.ui.handle(post("/ui/setup/admin", "name=Sam&password=password1"))
                 .await;
         assert_eq!(location(&resp), "/ui/setup");
+        connections_accepted(&f.store).await;
         let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
         assert!(!body.contains("Trakt"), "{body}");
         f.ui.handle(post("/ui/setup/users/done", "")).await;
@@ -1545,6 +1558,7 @@ mod tests {
         let f = before_setup(None).await;
         f.ui.handle(post("/ui/setup/admin", "name=Sam&password=password1"))
             .await;
+        connections_accepted(&f.store).await;
         let stored = f.store.ui_setting(SETUP_DRAFT).await.unwrap();
         assert!(stored.contains("$argon2id$"), "{stored}");
         assert!(!stored.contains("password1"), "{stored}");
@@ -1575,12 +1589,13 @@ mod tests {
         let f = before_setup(None).await;
         f.ui.handle(post("/ui/setup/admin", "name=Sam&password=password1"))
             .await;
+        connections_accepted(&f.store).await;
         // A new UiService over the same store, as after a restart.
         let again = UiService::new(f.app.clone());
         let body = body_text(again.handle(get("/ui/setup")).await).await;
         assert!(body.contains("action=\"/ui/setup/users/add\""), "{body}");
         assert!(
-            body.contains("<li class=\"current\" aria-current=\"step\">2 Users</li>"),
+            body.contains("<li class=\"current\" aria-current=\"step\">3 Users</li>"),
             "{body}"
         );
         assert!(body.contains("Sam"));

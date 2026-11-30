@@ -1,8 +1,9 @@
 //! First-start setup: the draft the setup pages keep, what they suggest for each title already in
 //! the library, and the one write that finishes setup.
 //!
-//! Until the admin confirms, setup writes the draft ([`SETUP_DRAFT`]) and, when its pages take a
-//! watch reading, the title records of the watched shows in the library (the scan loop's
+//! Until the admin confirms, setup writes the draft ([`SETUP_DRAFT`]), the settings record from its
+//! connections and settings screens (`ui::pages::setup`), and, when its pages take a watch reading,
+//! the title records of the watched shows in the library (the scan loop's
 //! `titles::refresh_titles`), which judge whether a show is finished; it writes nothing else. The
 //! confirmation computes everything else from the library as it is at that moment and writes it in
 //! one transaction ([`Store::commit_setup`]). A title starts leaving only when its row comes to no
@@ -90,8 +91,9 @@ pub struct RowChoice {
     pub keep_forever: bool,
 }
 
-/// What setup has gathered so far. Kept under [`SETUP_DRAFT`] between requests.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// What setup has gathered so far. Kept under [`SETUP_DRAFT`] between requests. Its `Debug` says
+/// only whether a Jellyfin server is named, never its id.
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SetupDraft {
     /// The step the admin is on.
     #[serde(default)]
@@ -111,6 +113,37 @@ pub struct SetupDraft {
     /// has nothing to offer.
     #[serde(default)]
     pub finished_submitted: bool,
+    /// Whether the connections screen was sent and accepted: a provider and a TMDB key the service
+    /// can use, each tested. Until it is, every screen after the admin's is the connections screen.
+    #[serde(default)]
+    pub connections_done: bool,
+    /// Whether the settings screen was sent and accepted. Until it is, the confirmation is the
+    /// settings screen.
+    #[serde(default)]
+    pub settings_done: bool,
+    /// The id of the Jellyfin server the draft's links were made on, which the confirmation checks
+    /// the settings record still names. Never shown or logged.
+    #[serde(default)]
+    pub jellyfin_server: Option<String>,
+}
+
+impl std::fmt::Debug for SetupDraft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetupDraft")
+            .field("step", &self.step)
+            .field("users", &self.users)
+            .field("trakt_map", &self.trakt_map)
+            .field("rows", &self.rows)
+            .field("revision", &self.revision)
+            .field("finished_submitted", &self.finished_submitted)
+            .field("connections_done", &self.connections_done)
+            .field("settings_done", &self.settings_done)
+            .field(
+                "jellyfin_server",
+                &self.jellyfin_server.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl SetupDraft {
@@ -140,6 +173,50 @@ impl SetupDraft {
             if user.as_deref() == Some(id) {
                 *user = None;
             }
+        }
+        true
+    }
+
+    /// The draft once the library is another debrid account's (decision 3 of Task 10): the
+    /// choices made for the old library's titles go, the finished titles screen is due again, and
+    /// a draft past the library step goes back to it.
+    pub fn library_changed(&mut self) {
+        self.rows.clear();
+        self.finished_submitted = false;
+        if self.step > SetupStep::Library {
+            self.step = SetupStep::Library;
+        }
+    }
+
+    /// The draft once the Jellyfin connection changed to the server `server`, or was cleared
+    /// (`None`), while setup is open (decision 3 of Task 10). Every link the draft held was to an
+    /// account of the old server, so every link goes, and a user other than the first left with
+    /// neither a password nor a link goes too ([`Self::remove_user`]); the first user, the admin,
+    /// always has a password. A draft that held a link then goes back to the users step, and its
+    /// finished titles screen is due again. The draft names `server` as the server its links are
+    /// made on. True when the draft held a link.
+    pub fn jellyfin_changed(&mut self, server: Option<String>) -> bool {
+        let linked = self.users.iter().any(|u| u.jellyfin.is_some());
+        self.jellyfin_server = server;
+        if !linked {
+            return false;
+        }
+        for user in &mut self.users {
+            user.jellyfin = None;
+        }
+        let stranded: Vec<String> = self
+            .users
+            .iter()
+            .skip(1)
+            .filter(|u| u.password_hash.is_none())
+            .map(|u| u.id.clone())
+            .collect();
+        for id in stranded {
+            self.remove_user(&id);
+        }
+        self.finished_submitted = false;
+        if self.step > SetupStep::Users {
+            self.step = SetupStep::Users;
         }
         true
     }
@@ -909,11 +986,13 @@ pub(crate) mod test_support {
         }
     }
 
-    /// A draft at the confirm step with `users`.
+    /// A draft at the confirm step with `users`, whose connections and settings screens were sent.
     pub(crate) fn draft(users: Vec<DraftUser>) -> SetupDraft {
         SetupDraft {
             step: SetupStep::Confirm,
             users,
+            connections_done: true,
+            settings_done: true,
             ..Default::default()
         }
     }

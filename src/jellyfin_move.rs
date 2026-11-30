@@ -562,14 +562,16 @@ mod tests {
             base: format!("http://{}", listener.local_addr().unwrap()),
             connections: Default::default(),
             requests: Default::default(),
+            arrived: Default::default(),
         };
-        let log = server.requests.clone();
+        let (log, arrived) = (server.requests.clone(), server.arrived.clone());
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
-                let (fake, log) = (fake.clone(), log.clone());
+                let (fake, log, arrived) = (fake.clone(), log.clone(), arrived.clone());
                 tokio::spawn(async move {
                     let req = crate::test_loopback::read_request(&mut sock).await;
                     log.lock().unwrap().push(req.clone());
+                    arrived.notify_waiters();
                     let line = req.lines().next().unwrap_or_default().to_string();
                     let hold = fake
                         .lock()

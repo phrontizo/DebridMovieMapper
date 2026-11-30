@@ -14,6 +14,10 @@ It holds the step (`SetupStep`: `Admin`, `Users`, `Trakt`, `Library` or `Confirm
 Its `revision` is a fresh random value on every save, which binds a confirmation to the summary it was sent from (`ui.md`).
 `finished_submitted` says whether the finished titles screen was sent since the library table was last sent and the draft's users last changed; that screen is no `SetupStep`, since a new variant would need a schema version step, so the draft is at `Confirm` while it shows (`ui.md`).
 A draft stored before the field existed reads it as `false`.
+`connections_done` and `settings_done` say whether the connections screen and the settings screen were sent and accepted; neither screen is a `SetupStep` either (`ui.md`).
+A draft stored before they existed reads both as `false`, so an admin who was part-way through setup when the service was upgraded lands on the connections screen and keeps the rest of the draft.
+`jellyfin_server` is the id of the Jellyfin server the draft's links were made on, which the confirmation checks the settings record still names.
+It is never shown or logged, and the draft's `Debug` says only whether it is set.
 A `DraftUser` has a 16-hex-character id, a name, a role, an Argon2id hash when the user has a password, and an optional Jellyfin link as (Jellyfin id, user name).
 Its `Debug` prints the hash as `<redacted>`.
 The first user is the admin.
@@ -25,6 +29,12 @@ A title with no row takes its suggestion.
 A row that loses its last user that way is deleted, so its title takes its suggestion again instead of going on no list.
 A row the admin had already set to no list stays as it is.
 A row that names a user the draft does not have is ignored, both in the table and at the confirmation, and its title takes its suggestion.
+
+Two changes made on the connections screen while setup is open change the draft too.
+`SetupDraft::library_changed`, after a switch to another debrid account, drops `rows` and `finished_submitted`, and a draft past the library step goes back to it, since the answers were about the old account's titles.
+`SetupDraft::jellyfin_changed(server)`, after a change to another Jellyfin server or a clear, takes every link out of the draft, because each was to an account of the old server.
+A user other than the first who is then left with neither a password nor a link is taken out with `remove_user`; the first user is the admin and always has a password.
+A draft that held a link goes back to the users step, its finished titles screen is due again, and it names `server` as the server its links are made on.
 
 ## Suggestions
 
@@ -108,5 +118,5 @@ The first user becomes the designated user for titles added to the library direc
 The log line it writes holds counts only.
 
 Setup never calls `users::add_user` or the Jellyfin sync, and it leaves the engine's fetch switch alone.
-Its one write besides the draft before the confirmation is the title records of watched shows, which the pages fetch through `titles::refresh_titles` into the cache the scan loop fills.
+Before the confirmation it writes, besides the draft, the settings record from its connections and settings screens, and the title records of watched shows, which the pages fetch through `titles::refresh_titles` into the cache the scan loop fills.
 The reconcile job and the episode monitor turn fetching on once they find setup finished, and the pages nudge both after a confirmation.

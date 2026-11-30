@@ -1,6 +1,6 @@
 # `app_state.rs`
 
-`AppState` — `Clone` bundle of shared handles (provider, tmdb, vfs, store, repair, config, connections, env, jellyfin, http, scraper, engine, read_activity, reconcile_nudge, scan_nudge, run_gate, jellyfin_gate, jellyfin_events) carried by the scheduler's jobs.
+`AppState` — `Clone` bundle of shared handles (provider, tmdb, vfs, store, repair, config, connections, env, jellyfin, http, scraper, engine, read_activity, reconcile_nudge, scan_nudge, run_gate, jellyfin_gate, jellyfin_events, first_scan, env_moved) carried by the scheduler's jobs.
 `config` is a `config::ConfigHandle`: each job reads it once at the start of a run (`ConfigHandle::get`), and the web UI once per request (`ui.md`), so every clone of the `AppState` sees a change from its next read (`config.md`).
 `connections` holds the four connections (`connections.md`), and `provider`, `tmdb_client`, `scraper` and `jellyfin_client` are its holders: `provider` is the `SwitchProvider` and `scraper` the `SwitchScraper`, under the types they always had, `tmdb_client` is its one TMDB client, and `jellyfin_client` is the `JellyfinHolder`, whose `get` gives the client at that moment.
 `env` is the `EnvOnly` the state was built with, holding no password reset.
@@ -12,6 +12,9 @@
 A move to another Jellyfin server sets it back to 0, since those events were the old server's.
 The webhook route sets it, and the Jellyfin job reads it to back its full read off to hourly (`scheduler.md`).
 It is kept in memory, so a restart starts with none.
+`first_scan` is an `Arc<FirstScan>`: how far the first read of the library has got, which setup's library step waits for (rule 25 of the settings design, `ui.md`).
+It holds `done`, `identified`, `total` and `failed`, which the scan loop sets (`tasks.md`); `account_changed` starts it again with `FirstScan::restart`, and it is kept in memory, so a process that starts again reads the library again.
+`env_moved` names the moved variables the environment sets (`settings::env_set`), read once by `build`, which setup's settings screen lists as no longer needed (rule 28); it holds no value.
 
 `AppState::build(store, stored, env)` is what start-up builds once the settings record is loaded (`main.md`).
 It drops any password reset `env` holds, builds the `Config` from the record (`Settings::to_config`), and the connections it holds (`Connections::new`), each holder empty where the record holds none.
@@ -51,4 +54,4 @@ It saves the record when it filled anything, swaps no client and sets no configu
 Its log line says what it recorded and never an id.
 
 `account_changed()` is what a switch to another debrid account runs once the new clients are in place, a move and another account's token saved over an empty library alike (`account_move.md`).
-It counts the change (`Connections::count_account_change`), so the scan loop's next tick starts from a fresh scan state, and forgets what the engine and the repair manager keep by the old account's ids (`AcquisitionEngine::forget_account`, `RepairManager::forget_account`).
+It counts the change (`Connections::count_account_change`), so the scan loop's next tick starts from a fresh scan state, starts the first read of the library again (`a_change_of_account_starts_the_first_read_again`), and forgets what the engine and the repair manager keep by the old account's ids (`AcquisitionEngine::forget_account`, `RepairManager::forget_account`).

@@ -12,6 +12,7 @@ use crate::vfs::{DebridVfs, MediaMetadata, MediaType};
 use crate::wanted::Lister;
 use futures_util::StreamExt;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -319,6 +320,10 @@ struct ScanState {
     /// `Connections::account_changes` when this state was made: a tick that reads another starts
     /// from a fresh state (`run_scan_loop`).
     account_changes: u64,
+    /// How many of the next VFS builds fail as a failed build does, without building: a build that
+    /// fails cannot be brought about otherwise.
+    #[cfg(test)]
+    failing_builds: usize,
 }
 
 impl ScanState {
@@ -335,15 +340,19 @@ impl ScanState {
             served_names: None,
             names_change_waiting: false,
             account_changes: 0,
+            #[cfg(test)]
+            failing_builds: 0,
         }
     }
 }
 
 /// The episode naming a scan tick builds the tree in (rule 21 of the settings design). The tick's
 /// first VFS update decides it ([`update_tick_vfs`]), so the idle check comes right before the
-/// build that would rename, after the listing, `observe`, the sweeps and the identifications; every
-/// later update of the tick uses the same answer, and a tick that ends before any build decides
-/// nothing. It is the configured `EPISODE_FILE_NAMES`, unless the tree is served in the other
+/// build that would rename: after the listing, `observe`, the sweeps and the identifications, or,
+/// when the listing holds more than ten new entries, after the first ten of them, since the tick
+/// builds after every ten. Every later update of the tick uses the same answer, unless the build
+/// that decided it failed: the next build then decides again. A tick that ends before any build
+/// decides nothing. It is the configured `EPISODE_FILE_NAMES`, unless the tree is served in the other
 /// naming (`ScanState::served_names`) while the library is not idle: a renamed file is pulled out
 /// from under its player, so the tick keeps the names served. Idle is judged as dedup's removals
 /// and the selection repoint judge it, `ReadActivity::all_idle` under the snapshot's
@@ -400,7 +409,9 @@ fn holds_no_file(node: &crate::vfs::VfsNode) -> bool {
 /// tick's first build decides it ([`tick_episode_names`] under `config`, the tick's snapshot) and
 /// every later build of the tick reuses it. Once the tree is built in it, that naming is the naming
 /// served, and a build that changes the naming served logs at info that the change has been
-/// applied. A build that fails leaves the naming served as it was, as it leaves the tree.
+/// applied. A build that fails leaves the naming served as it was, as it leaves the tree, and
+/// empties `tick_names`, so the tick's next build decides again with a fresh check for an idle
+/// library.
 async fn update_tick_vfs(
     app: &AppState,
     state: &mut ScanState,
@@ -412,16 +423,31 @@ async fn update_tick_vfs(
         Some(names) => names,
         None => *tick_names.insert(tick_episode_names(app, state, config).await),
     };
-    let built = update_vfs(
-        &app.vfs,
-        current_data,
-        &app.repair_manager,
-        app.jellyfin_client.get(),
-        &app.store,
-        names,
-    )
-    .await;
+    #[cfg(test)]
+    let fails = {
+        let fails = state.failing_builds > 0;
+        state.failing_builds = state.failing_builds.saturating_sub(1);
+        fails
+    };
+    #[cfg(not(test))]
+    let fails = false;
+    let built = if fails {
+        None
+    } else {
+        update_vfs(
+            &app.vfs,
+            current_data,
+            &app.repair_manager,
+            app.jellyfin_client.get(),
+            &app.store,
+            names,
+        )
+        .await
+    };
     if built.is_none() {
+        // The tree was left as it was, so the naming decided for it is dropped: the next build of
+        // the tick decides again, with a fresh check for an idle library.
+        *tick_names = None;
         return;
     }
     if state.served_names.is_some_and(|served| served != names) {
@@ -690,7 +716,11 @@ async fn record_missing_identity(
 /// while no provider or no TMDB key is set, the tick does nothing more and is `Skipped`
 /// (`Connections::ready_to_run`, which logs the change once). Otherwise it takes its configuration
 /// snapshot, and its first VFS update decides the one episode naming every update of the tick
-/// builds in ([`tick_episode_names`]).
+/// builds in ([`tick_episode_names`]); with more than ten new entries in the listing, that update
+/// comes after the first ten identifications, and one whose build fails leaves the next to decide.
+/// It also keeps `AppState::first_scan` until the first read is done: how many of the listing's
+/// torrents are identified, whether the listing failed, and, once a tick has listed the account,
+/// tried to identify everything it holds and run the account mirror, that the read is done.
 async fn scan_tick(
     app: &AppState,
     state: &mut ScanState,
@@ -713,7 +743,8 @@ async fn scan_tick(
     // The tick's configuration: a change made while it runs applies from the next tick.
     let config = app.config.get();
     // The one episode naming every VFS update of this tick builds the tree in, decided by the
-    // first of them (`update_tick_vfs`), right before the build that would rename.
+    // first of them (`update_tick_vfs`), right before the build that would rename, and decided
+    // again by the next one when that build fails.
     let mut names = None;
     let is_prune_tick = state
         .last_prune_at
@@ -787,12 +818,14 @@ async fn scan_tick(
         Ok(torrents) => torrents,
         Err(e) => {
             error!("Failed to get torrents: {}", e);
+            app.first_scan.failed.store(true, Ordering::SeqCst);
             repair_manager
                 .restore_repair_replacements(repair_replacements)
                 .await;
             return TickEnd::Skipped;
         }
     };
+    app.first_scan.failed.store(false, Ordering::SeqCst);
     state.consecutive_empty = if torrents.is_empty() {
         state.consecutive_empty.saturating_add(1)
     } else {
@@ -1009,6 +1042,17 @@ async fn scan_tick(
         }
     }
 
+    // Until the first read is done, how far it has got: every `downloaded` torrent the listing
+    // shows, of which all but those still to identify are identified already.
+    let first_read = !app.first_scan.is_done();
+    if first_read {
+        let shown = current_data.len() + to_identify.len() - retry_slots.len();
+        app.first_scan.total.store(shown, Ordering::SeqCst);
+        app.first_scan
+            .identified
+            .store(shown - to_identify.len(), Ordering::SeqCst);
+    }
+
     // The tick's TMDB circuit breaker: set by the first refresh or identification whose TMDB search
     // failed, after which neither asks TMDB again this tick.
     let tmdb_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1070,6 +1114,9 @@ async fn scan_tick(
                 return TickEnd::Skipped;
             }
             processed_new += 1;
+            if first_read {
+                app.first_scan.identified.fetch_add(1, Ordering::SeqCst);
+            }
             match result {
                 Ok((id, info, metadata, tmdb_failed)) => {
                     // A due retry replaces the fallback it was shown under in place.
@@ -1145,6 +1192,12 @@ async fn scan_tick(
                 e
             );
         }
+    }
+    // The library is read once: listed, everything in the listing tried, and mirrored. The tick
+    // holds the run gate, so a switch to another account, which starts the read again, comes
+    // after this.
+    if first_read && !app.first_scan.done.swap(true, Ordering::SeqCst) {
+        info!("scan: the first read of the library is done");
     }
 
     // Duplicate-dedup: now the whole library is owned, plan + (if enabled, idle-gated)
@@ -4494,6 +4547,8 @@ pub(crate) mod test_support {
             run_gate: Arc::new(crate::account_move::RunGate::default()),
             jellyfin_gate: Arc::new(crate::account_move::RunGate::default()),
             jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            first_scan: Arc::new(crate::app_state::FirstScan::default()),
+            env_moved: Arc::from([]),
         }
     }
 
@@ -14364,9 +14419,272 @@ mod scan_tick_tests {
         );
     }
 
+    /// A provider that answers as `inner` and, when it is asked for the files of `on`, records a
+    /// read of a hash on a tracker (`read`): a player that starts while a scan tick identifies.
+    struct ReadsDuringIdentification {
+        inner: MockProvider,
+        on: &'static str,
+        read: Mutex<Option<(Arc<crate::read_activity::ReadActivity>, &'static str)>>,
+    }
+    impl std::fmt::Debug for ReadsDuringIdentification {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("ReadsDuringIdentification")
+        }
+    }
+    #[async_trait::async_trait]
+    impl DebridProvider for ReadsDuringIdentification {
+        fn name(&self) -> &'static str {
+            "reads-during-identification"
+        }
+        async fn get_torrents(&self) -> Result<Vec<Torrent>, reqwest::Error> {
+            self.inner.get_torrents().await
+        }
+        async fn get_torrent_info(&self, id: &str) -> Result<TorrentInfo, reqwest::Error> {
+            if id == self.on {
+                let read = self.read.lock().unwrap().take();
+                if let Some((activity, hash)) = read {
+                    activity.touch(hash).await;
+                }
+            }
+            self.inner.get_torrent_info(id).await
+        }
+        async fn add_magnet(
+            &self,
+            magnet: &str,
+        ) -> Result<crate::rd_client::AddMagnetResponse, reqwest::Error> {
+            self.inner.add_magnet(magnet).await
+        }
+        async fn select_files(&self, t: &str, f: &str) -> Result<(), reqwest::Error> {
+            self.inner.select_files(t, f).await
+        }
+        async fn delete_torrent(&self, id: &str) -> Result<(), reqwest::Error> {
+            self.inner.delete_torrent(id).await
+        }
+        async fn resolve_url(
+            &self,
+            l: &crate::provider::FileLocator,
+        ) -> Result<String, crate::error::AppError> {
+            self.inner.resolve_url(l).await
+        }
+        async fn invalidate(&self, l: &crate::provider::FileLocator) {
+            self.inner.invalidate(l).await
+        }
+    }
+
+    /// Eleven new films, `t10` to `t20` (hashes `h10` to `h20`), each an engine copy whose
+    /// identification is stored, so the tick identifies them with no TMDB request: the listing of
+    /// `t1` and the films, and each film's files.
+    async fn eleven_new_films(store: &Store) -> (Vec<Torrent>, HashMap<String, TorrentInfo>) {
+        let mut listing = vec![listed("t1", "h1")];
+        let mut files = HashMap::new();
+        for n in 10..=20u64 {
+            let (id, hash) = (format!("t{n}"), format!("h{n}"));
+            store
+                .put_authoritative(hash.clone(), movie_meta(n))
+                .await
+                .unwrap();
+            listing.push(listed(&id, &hash));
+            let file = format!("Film.{n}.2001.1080p.BluRay.mkv");
+            files.insert(id.clone(), info(&id, &hash, &[(file.as_str(), 1)]));
+        }
+        (listing, files)
+    }
+
+    /// Carried from Task 5's review: a build that fails decides nothing, so the next build of the
+    /// same tick checks for an idle library again. Here the tick's first build, after its first ten
+    /// identifications, finds the library idle and would apply a change of episode file names, but
+    /// fails; a player then starts reading episode 1, and the tick's last build keeps the names
+    /// served.
+    #[tokio::test]
+    async fn a_build_that_fails_leaves_the_next_build_of_the_tick_to_check_for_an_idle_library() {
+        use crate::vfs::EpisodeNames::{Canonical, Original};
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let (listing, files) = eleven_new_films(&store).await;
+        let provider = Arc::new(ReadsDuringIdentification {
+            inner: MockProvider {
+                torrents: listing,
+                torrent_info_by_id: files,
+                ..Default::default()
+            },
+            on: "t20",
+            read: Mutex::new(None),
+        });
+        let app = app(store.clone(), provider.clone(), None, false).await;
+        let mut state = knows_episode_1();
+        // The tree is served in canonical names, and the change waits for no one yet.
+        let built = update_vfs(
+            &app.vfs,
+            &[(show_episode(1), some_show())],
+            &app.repair_manager,
+            None,
+            &store,
+            Canonical,
+        )
+        .await;
+        assert!(built.is_some());
+        state.served_names = Some(Canonical);
+        save_episode_names(&app, Original);
+        *provider.read.lock().unwrap() = Some((app.read_activity.clone(), "h1"));
+        state.failing_builds = 1;
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert!(
+            provider.read.lock().unwrap().is_none(),
+            "the read began during the identifications"
+        );
+        assert_eq!(state.failing_builds, 0, "the first build failed");
+        assert_eq!(served_season_01(&app).await, season_01(Canonical, &[1]));
+        assert_eq!(store.served_episode_names().await, Some(Canonical));
+    }
+
+    /// A provider that answers as `inner` and, when it is asked for the files of `on`, notes how far
+    /// the first read has got (`seen`).
+    struct NotesProgress {
+        inner: MockProvider,
+        on: &'static str,
+        scan: Mutex<Option<Arc<crate::app_state::FirstScan>>>,
+        seen: Mutex<Option<(usize, usize, bool)>>,
+    }
+    impl std::fmt::Debug for NotesProgress {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("NotesProgress")
+        }
+    }
+    #[async_trait::async_trait]
+    impl DebridProvider for NotesProgress {
+        fn name(&self) -> &'static str {
+            "notes-progress"
+        }
+        async fn get_torrents(&self) -> Result<Vec<Torrent>, reqwest::Error> {
+            self.inner.get_torrents().await
+        }
+        async fn get_torrent_info(&self, id: &str) -> Result<TorrentInfo, reqwest::Error> {
+            if id == self.on {
+                let scan = self.scan.lock().unwrap().clone();
+                if let Some(scan) = scan {
+                    let (identified, total) = scan.progress();
+                    *self.seen.lock().unwrap() = Some((identified, total, scan.is_done()));
+                }
+            }
+            self.inner.get_torrent_info(id).await
+        }
+        async fn add_magnet(
+            &self,
+            magnet: &str,
+        ) -> Result<crate::rd_client::AddMagnetResponse, reqwest::Error> {
+            self.inner.add_magnet(magnet).await
+        }
+        async fn select_files(&self, t: &str, f: &str) -> Result<(), reqwest::Error> {
+            self.inner.select_files(t, f).await
+        }
+        async fn delete_torrent(&self, id: &str) -> Result<(), reqwest::Error> {
+            self.inner.delete_torrent(id).await
+        }
+        async fn resolve_url(
+            &self,
+            l: &crate::provider::FileLocator,
+        ) -> Result<String, crate::error::AppError> {
+            self.inner.resolve_url(l).await
+        }
+        async fn invalidate(&self, l: &crate::provider::FileLocator) {
+            self.inner.invalidate(l).await
+        }
+    }
+
+    /// Rule 25 and decision 4 of Task 10: the first tick that lists the account, tries to identify
+    /// everything the listing holds and runs the account mirror finishes the first read. While it
+    /// identifies, `identified` counts the torrents identified so far, the ones already identified
+    /// first, against the listing's total; at the end every one counts, and the mirror has run.
+    #[tokio::test]
+    async fn the_first_read_is_done_once_a_tick_has_listed_identified_and_mirrored() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let (listing, files) = eleven_new_films(&store).await;
+        let provider = Arc::new(NotesProgress {
+            inner: MockProvider {
+                torrents: listing,
+                torrent_info_by_id: files,
+                ..Default::default()
+            },
+            on: "t12",
+            scan: Mutex::new(None),
+            seen: Mutex::new(None),
+        });
+        let app =
+            super::test_support::app_before_setup(store.clone(), provider.clone(), None, false)
+                .await;
+        *provider.scan.lock().unwrap() = Some(app.first_scan.clone());
+        let mut state = knows_episode_1();
+        assert!(!app.first_scan.is_done());
+        assert_eq!(app.first_scan.progress(), (0, 0));
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert_eq!(
+            *provider.seen.lock().unwrap(),
+            Some((3, 12, false)),
+            "episode 1 was identified before the tick, and t10 and t11 by it"
+        );
+        assert!(app.first_scan.is_done());
+        assert_eq!(app.first_scan.progress(), (12, 12));
+        assert!(!app.first_scan.has_failed());
+        assert!(
+            store.get_owned("h20".into()).await.is_some(),
+            "the account mirror ran"
+        );
+    }
+
+    /// An empty account finishes the first read on the first tick.
+    #[tokio::test]
+    async fn an_empty_account_finishes_the_first_read_on_the_first_tick() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
+        let app =
+            super::test_support::app_before_setup(Store::in_memory(), provider, None, false).await;
+        let mut state = ScanState::new(HashMap::new());
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert!(app.first_scan.is_done());
+        assert_eq!(app.first_scan.progress(), (0, 0));
+    }
+
+    /// A listing that fails finishes nothing and marks the read failed, and the next listing that
+    /// works clears the mark; a suspect wholesale-empty listing finishes nothing either.
+    #[tokio::test]
+    async fn a_failed_or_suspect_listing_does_not_finish_the_first_read() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let provider: Arc<dyn DebridProvider> = Arc::new(ListingSeq {
+            inner: MockProvider {
+                torrents: vec![listed("t1", "h1")],
+                ..Default::default()
+            },
+            listings: Mutex::new(VecDeque::from([Err(()), Ok(Vec::new())])),
+        });
+        let app =
+            super::test_support::app_before_setup(Store::in_memory(), provider, None, false).await;
+        let mut state = knows_episode_1();
+
+        let end = scan_tick(&app, &mut state, &mut shutdown).await;
+        assert!(matches!(end, TickEnd::Skipped));
+        assert!(app.first_scan.has_failed());
+        assert!(!app.first_scan.is_done());
+
+        // Episode 1 is known, so an empty listing is suspect: it works, but finishes nothing.
+        let end = scan_tick(&app, &mut state, &mut shutdown).await;
+        assert!(matches!(end, TickEnd::Skipped));
+        assert!(!app.first_scan.has_failed(), "the listing worked");
+        assert!(!app.first_scan.is_done());
+
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert!(app.first_scan.is_done());
+        assert_eq!(app.first_scan.progress(), (1, 1));
+    }
+
     /// The tick that applies a change of episode file names tells Jellyfin once, with the season
     /// folder whose files it renamed. The notification goes out from a task of its own after
-    /// `jellyfin_client::NOTIFICATION_DELAY`, which the paused clock runs through.
+    /// `jellyfin_client::NOTIFICATION_DELAY`, which the paused clock runs through. Every wait is
+    /// bounded by the paused clock: the test waits for the request itself
+    /// (`Loopback::requests_reach`), under a bound far longer than the client's own timeout, so a
+    /// request in flight fails on that timeout first.
     #[tokio::test(start_paused = true)]
     async fn the_tick_that_applies_a_changed_naming_tells_jellyfin_once_with_the_renamed_folder() {
         use crate::vfs::EpisodeNames::Original;
@@ -14396,18 +14714,12 @@ mod scan_tick_tests {
         done(scan_tick(&app, &mut state, &mut shutdown).await);
         assert_eq!(served_season_01(&app).await, season_01(Original, &[1]));
 
-        let sent = || jellyfin.requests.lock().unwrap().clone();
-        let started = std::time::Instant::now();
-        while sent().is_empty() {
-            assert!(
-                started.elapsed() < Duration::from_secs(10),
-                "Jellyfin was never told"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(600), jellyfin.requests_reach(1))
+            .await
+            .expect("Jellyfin was never told");
         // Long enough for any retry or a second notification: none comes.
         tokio::time::sleep(Duration::from_secs(120)).await;
-        let sent = sent();
+        let sent = jellyfin.requests.lock().unwrap().clone();
         assert_eq!(sent.len(), 1, "{sent:?}");
         let body: serde_json::Value =
             serde_json::from_str(sent[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();

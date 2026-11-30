@@ -49,11 +49,21 @@ A tick reads the configuration once, when it starts (`ConfigHandle::get`), and e
 That includes `dedup_owned`, and `observe`, which the tick runs through `AcquisitionEngine::observe_under` with the tick's snapshot (`a_scan_tick_observes_under_the_configuration_it_started_with`).
 The tick's first VFS update decides which episode naming it and every later update of the tick build the tree in (`update_tick_vfs`, `tick_episode_names`, rule 21 of the settings design), so a tick never builds the tree in two namings.
 The idle check therefore comes right before the build that would rename, after the listing, `observe`, the sweeps and the identifications, and a player that starts while the tick lists the account keeps its names for that tick (`a_read_that_begins_while_a_tick_lists_the_account_keeps_the_old_names`).
+With more than ten new entries in the listing, the first build follows only the first ten identifications, since the tick builds after every ten.
+A build that fails decides nothing: the next build of the tick checks for an idle library again (`a_build_that_fails_leaves_the_next_build_of_the_tick_to_check_for_an_idle_library`).
 A tick that ends before any build decides nothing and logs nothing about the naming (`a_tick_that_ends_before_any_build_decides_no_naming`).
 That naming is the configured `EPISODE_FILE_NAMES`, unless the tree is served in the other naming while the library is not idle; the tick then keeps the names served, since renaming a file pulls it out from under its player.
 Idle is judged as dedup's removals and the selection repoint judge it, by `ReadActivity::all_idle` under the snapshot's `UPGRADE_IDLE_SECS`: a read of any file in the library holds a change back, and for one idle window after start-up the library is not idle.
 The naming served is kept in `ScanState::served_names`, which the start-up pre-populate sets (`start_scan_state`) and each VFS update of a tick sets once its build is swapped in (`update_tick_vfs`).
 So a tick decides without reading the store, and a build that fails leaves the naming served as it was.
+
+Until the first read of the library is done, a tick keeps `AppState::first_scan` (`app_state.md`), which setup's library step waits for (rule 25 of the settings design).
+A listing that fails sets `failed`, and the next listing that works clears it.
+Once the listing is in, `total` is the number of `downloaded` torrents the tick shows from it, and `identified` the number of those already identified, which each identification the tick tries then raises.
+The first tick that listed the account, tried to identify everything the listing holds and ran the account mirror sets `done` (`the_first_read_is_done_once_a_tick_has_listed_identified_and_mirrored`), so an empty account is done on its first tick (`an_empty_account_finishes_the_first_read_on_the_first_tick`).
+A tick that ends before the mirror, a failed listing and a suspect wholesale-empty one set nothing done (`a_failed_or_suspect_listing_does_not_finish_the_first_read`).
+The tick holds the run gate while it sets `done`, so a switch to another account, which starts the read again (`AppState::account_changed`), always comes after it.
+A process that starts again reads the library again, since the record is kept in memory only.
 A tree that holds no file takes the configured naming at once, so a fresh install does not rename everything once its first idle window has passed (`a_first_tick_over_an_empty_tree_builds_in_the_configured_naming_at_once`).
 While a player reads, every tick keeps the names served and the database keeps recording them, including a tick that identifies a new episode (`a_changed_naming_waits_while_an_episode_is_being_read`).
 The build that saves the tree on a shutdown during identification keeps them too (`a_shutdown_during_identification_saves_the_tree_in_the_naming_served`).

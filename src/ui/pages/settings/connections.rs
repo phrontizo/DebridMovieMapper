@@ -2,11 +2,12 @@
 //! the TMDB key and of Jellyfin, each tested before it is saved; the decision, under the saves
 //! lock, whether the new values are the account or the server the record holds or a move; and the
 //! page that asks the admin to confirm a move, with the moves held in memory until then
-//! ([`PendingMoves`]). The field tables and the drawing of the page are the parent's, with the
-//! other groups.
+//! ([`PendingMoves`]). Setup's connections screen makes the same saves ([`connection_outcome`],
+//! by [`Saver::Setup`]) and answers them itself. The field tables and the drawing of the page are
+//! the parent's, with the other groups.
 
 use super::{not_saved, secret_is_set, show, Connection, Group, Refused, SETTINGS};
-use crate::app_state::SettingsNotChanged;
+use crate::app_state::{AppState, SettingsNotChanged};
 use crate::error::{AppError, ConnectionFailure};
 use crate::provider::ProviderKind;
 use crate::settings::{
@@ -145,6 +146,14 @@ pub(crate) const SERVER_MOVE_POINTS: [&str; 6] = [
 /// the library busy for longer than `account_move::SWITCH_BOUND` (decision 8 of the account move).
 pub(crate) const LIBRARY_BUSY: &str = "The library was busy for 45 seconds, so nothing was saved. \
      Save once more.";
+/// Above the provider's form on setup's connections screen when a token for another account found
+/// the library busy for longer than `account_move::SWITCH_BOUND`.
+pub(crate) const SETUP_LIBRARY_BUSY: &str = "The library was busy for 45 seconds, so the new \
+     token was not saved. Send the form once more.";
+/// Above Jellyfin's form on setup's connections screen when a change to another Jellyfin server
+/// found the Jellyfin sync busy for longer than `account_move::SWITCH_BOUND`.
+pub(crate) const SETUP_SYNC_BUSY: &str = "The Jellyfin sync was busy for 45 seconds, so the new \
+     Jellyfin server was not saved. Send the form once more.";
 /// What confirming a move to another debrid account answers when the library stayed busy for
 /// longer than `account_move::SWITCH_BOUND`. The confirmation is used up, so the admin sends the
 /// form again.
@@ -310,8 +319,31 @@ impl PendingMoves {
 
 // ── the connections ──────────────────────────────────────────────────────────
 
+/// Who saves a connection: an admin on the Settings page, or first-start setup, where nobody is
+/// signed in and no user exists yet. The saves are the same; three things differ (decision 1 of
+/// Task 10). Rule 17 needs no read of the users in setup, a server older than Jellyfin 10.9 is not
+/// refused there, since no watch state is stored to write to it, and a log line names "Setup" for
+/// the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Saver<'a> {
+    /// The admin whose user id this is.
+    Admin(&'a str),
+    /// First-start setup.
+    Setup,
+}
+
+impl Saver<'_> {
+    /// Who a log line names.
+    pub(crate) fn who(self) -> String {
+        match self {
+            Saver::Admin(id) => format!("User {id}"),
+            Saver::Setup => "Setup".to_string(),
+        }
+    }
+}
+
 /// How a connection's save ended.
-enum Outcome {
+pub(crate) enum Outcome {
     /// Saved; `cleared` for Jellyfin cleared.
     Saved { cleared: bool },
     /// The form changed nothing, so nothing was tested or saved.
@@ -347,12 +379,17 @@ impl Outcome {
         }
     }
 
-    /// The library stayed busy past the bound a change of account waits (503).
-    fn busy() -> Self {
+    /// The library stayed busy past the bound a change of account waits (503), with the sentence
+    /// of the place `saver` saves from.
+    fn busy(saver: Saver<'_>) -> Self {
+        let sentence = match saver {
+            Saver::Admin(_) => LIBRARY_BUSY,
+            Saver::Setup => SETUP_LIBRARY_BUSY,
+        };
         Outcome::Refused {
             status: StatusCode::SERVICE_UNAVAILABLE,
             errors: Vec::new(),
-            alert: Some(LIBRARY_BUSY.to_string()),
+            alert: Some(sentence.to_string()),
         }
     }
 
@@ -467,10 +504,8 @@ fn settled(result: Result<(), SettingsNotChanged<Refusal>>, cleared: bool) -> Ou
     }
 }
 
-/// `POST /ui/settings/{debrid,tmdb,jellyfin}`. In order: read the form; read the record and
-/// refuse what the form shows to be wrong against it; test the connection, with no lock held;
-/// then, under the saves lock, apply the form to the record as it is stored then, decide whether
-/// it is the same account or server or a move, and save, recording the identity in the same save.
+/// `POST /ui/settings/{debrid,tmdb,jellyfin}`: the save of `connection` ([`connection_outcome`])
+/// by the signed-in admin, answered as the page answers it. A move is held for its confirmation.
 pub(super) async fn save_connection(
     ctx: &Ctx,
     connection: Connection,
@@ -485,14 +520,10 @@ pub(super) async fn save_connection(
         }
         Err(e) => return not_saved(ctx, group, &e),
     };
-    let outcome = match connection {
-        Connection::Debrid => debrid_save(ctx, form, &stored).await,
-        Connection::Tmdb => tmdb_save(ctx, form, &stored).await,
-        Connection::Jellyfin => jellyfin_save(ctx, form, &stored).await,
-    };
-    match outcome {
+    let saver = Saver::Admin(&ctx.user.id);
+    match connection_outcome(&ctx.app, saver, connection, form, &stored).await {
         Outcome::Saved { cleared } => {
-            info!("User {} saved the {} settings", ctx.user.id, group.slug());
+            info!("{} saved the {} settings", saver.who(), group.slug());
             let said = if cleared { "cleared" } else { "saved" };
             redirect(&format!("{SETTINGS}?{said}={}", group.slug()))
         }
@@ -515,6 +546,64 @@ pub(super) async fn save_connection(
     }
 }
 
+/// The save of `connection` from `form` by `saver`, over the record `stored`, as the record was
+/// read when the save began. In order: read the form and refuse what it shows to be wrong against
+/// the record; test the connection, with no lock held; then, under the saves lock, apply the form
+/// to the record as it is stored then, decide whether it is the same account or server or a move,
+/// and save, recording the identity in the same save. A move saves nothing and is handed back:
+/// the Settings page asks the admin to confirm it, and setup makes it at once.
+pub(crate) async fn connection_outcome(
+    app: &AppState,
+    saver: Saver<'_>,
+    connection: Connection,
+    form: &Form,
+    stored: &Settings,
+) -> Outcome {
+    match connection {
+        Connection::Debrid => debrid_save(app, saver, form, stored).await,
+        Connection::Tmdb => tmdb_save(app, form, stored).await,
+        Connection::Jellyfin => jellyfin_save(app, saver, form, stored).await,
+    }
+}
+
+/// Decision 2 of Task 10: test what the record `stored` holds for `connection` once, with no lock
+/// held, as a typed value is tested: the provider token, or the TMDB key. `Ok` with nothing stored
+/// to test, and for Jellyfin, which setup can go on without. A test that fails is the outcome to
+/// answer with, which says what the page says of a typed value.
+pub(crate) async fn test_stored(
+    app: &AppState,
+    connection: Connection,
+    stored: &Settings,
+) -> Result<(), Outcome> {
+    match connection {
+        Connection::Debrid => {
+            let Some((kind, token)) = stored.debrid.connection() else {
+                return Ok(());
+            };
+            app.connections
+                .test_debrid(kind, &token)
+                .await
+                .map(|_| ())
+                .map_err(|failure| Outcome::test_failed(Tested::Provider(kind), failure))
+        }
+        Connection::Tmdb => {
+            let Some(key) = stored
+                .tmdb
+                .api_key
+                .as_deref()
+                .filter(|key| !key.trim().is_empty())
+            else {
+                return Ok(());
+            };
+            app.connections
+                .test_tmdb(key)
+                .await
+                .map_err(|failure| Outcome::test_failed(Tested::Tmdb, failure))
+        }
+        Connection::Jellyfin => Ok(()),
+    }
+}
+
 /// What the test of a new provider token found: the provider and the token it tested, the id of
 /// the account the token belongs to, what the library holds against that account, and whether
 /// that came from the account's listing (`listed`) or only from `Store::has_owned`.
@@ -530,7 +619,7 @@ struct TestedToken {
 /// The provider form's save, up to the decision under the lock ([`decide_debrid`]). Only a change
 /// of the provider or the token is tested (decision 2 of the page), so that a provider that is down
 /// does not stop an admin from correcting the release search.
-async fn debrid_save(ctx: &Ctx, form: &Form, stored: &Settings) -> Outcome {
+async fn debrid_save(app: &AppState, saver: Saver<'_>, form: &Form, stored: &Settings) -> Outcome {
     let get = |name: &str| form.get(name).map(str::to_string);
     let parsed = match debrid_from_form(&get) {
         Ok(parsed) => parsed,
@@ -546,7 +635,7 @@ async fn debrid_save(ctx: &Ctx, form: &Form, stored: &Settings) -> Outcome {
     let mut tested = None;
     if let Some((kind, token)) = new.connection() {
         if Some((kind, token.clone())) != stored.debrid.connection() {
-            match test_token(ctx, stored, kind, &token).await {
+            match test_token(app, stored, kind, &token).await {
                 Ok(found) => tested = Some(found),
                 Err(outcome) => return outcome,
             }
@@ -564,9 +653,9 @@ async fn debrid_save(ctx: &Ctx, form: &Form, stored: &Settings) -> Outcome {
         // The save runs in a task of its own, so its change owns what it reads.
         let (form, tested) = (parsed.clone(), t.clone());
         let change = move |s: &mut Settings| decide_debrid(s, &form, Some(&tested));
-        return match save_over_empty_library(&ctx.app, change).await {
+        return match save_over_empty_library(app, change).await {
             EmptyLibrarySave::Saved => Outcome::Saved { cleared: false },
-            EmptyLibrarySave::Busy => Outcome::busy(),
+            EmptyLibrarySave::Busy => Outcome::busy(saver),
             EmptyLibrarySave::NotSaved(not) => settled(Err(not), false),
             // The test found the library empty, so no listing was compared with it: where the
             // listing would decide, the record counts as changed and the admin saves again.
@@ -577,8 +666,7 @@ async fn debrid_save(ctx: &Ctx, form: &Form, stored: &Settings) -> Outcome {
                     ..t.clone()
                 };
                 settled(
-                    ctx.app
-                        .change_settings(|s| decide_debrid(s, &parsed, Some(&holds)))
+                    app.change_settings(|s| decide_debrid(s, &parsed, Some(&holds)))
                         .await,
                     false,
                 )
@@ -586,8 +674,7 @@ async fn debrid_save(ctx: &Ctx, form: &Form, stored: &Settings) -> Outcome {
         };
     }
     settled(
-        ctx.app
-            .change_settings(|s| decide_debrid(s, &parsed, tested.as_ref()))
+        app.change_settings(|s| decide_debrid(s, &parsed, tested.as_ref()))
             .await,
         false,
     )
@@ -612,15 +699,15 @@ fn changes_account(stored: &Settings, t: &TestedToken) -> bool {
 /// listing is read and from `Store::has_owned` otherwise, then the account it belongs to. A test
 /// that fails is the outcome to answer with.
 async fn test_token(
-    ctx: &Ctx,
+    app: &AppState,
     stored: &Settings,
     kind: ProviderKind,
     token: &str,
 ) -> Result<TestedToken, Outcome> {
-    let connections = &ctx.app.connections;
+    let connections = &app.connections;
     let listed = listing_decides(&stored.identity, &stored.debrid, kind);
     let library = if listed {
-        match connections.library_in(&ctx.app.store, kind, token).await {
+        match connections.library_in(&app.store, kind, token).await {
             Ok(library) => library,
             Err(AppError::Connection(failure)) => {
                 return Err(Outcome::test_failed(Tested::Provider(kind), failure))
@@ -628,7 +715,7 @@ async fn test_token(
             Err(e) => return Err(Outcome::Failed(e)),
         }
     } else {
-        match ctx.app.store.has_owned().await {
+        match app.store.has_owned().await {
             Ok(false) => LibraryIn::Empty,
             // `debrid_change` reads no more than that the library holds a copy here; of the two
             // answers this one would be a move.
@@ -692,23 +779,22 @@ fn decide_debrid(
 
 /// The TMDB form's save: a key typed is tested (rule 12), and a blank one, or the stored one,
 /// changes nothing.
-async fn tmdb_save(ctx: &Ctx, form: &Form, stored: &Settings) -> Outcome {
+async fn tmdb_save(app: &AppState, form: &Form, stored: &Settings) -> Outcome {
     let Some(key) = tmdb_from_form(&|name| form.get(name).map(str::to_string)) else {
         return Outcome::Unchanged;
     };
     if stored.tmdb.api_key.as_deref().map(str::trim) == Some(key.as_str()) {
         return Outcome::Unchanged;
     }
-    if let Err(failure) = ctx.app.connections.test_tmdb(&key).await {
+    if let Err(failure) = app.connections.test_tmdb(&key).await {
         return Outcome::test_failed(Tested::Tmdb, failure);
     }
     settled(
-        ctx.app
-            .change_settings(|s| {
-                s.tmdb.api_key = Some(key.clone());
-                Ok(())
-            })
-            .await,
+        app.change_settings(|s| {
+            s.tmdb.api_key = Some(key.clone());
+            Ok(())
+        })
+        .await,
         false,
     )
 }
@@ -724,8 +810,15 @@ struct TestedServer {
 /// any of the three values is tested (rule 12). With no server id stored and a connection set, the
 /// present server's id is read once through the held client, recorded, and used for the decision
 /// (decision 6 of the page). Whether an admin has no local password is read just before the save
-/// (rule 17), since the function the save applies cannot await.
-async fn jellyfin_save(ctx: &Ctx, form: &Form, stored: &Settings) -> Outcome {
+/// (rule 17), since the function the save applies cannot await; in setup no user exists, so
+/// nothing is read and rule 17 refuses nothing, and a server older than Jellyfin 10.9 is not
+/// refused either (decision 3 of Task 10).
+async fn jellyfin_save(
+    app: &AppState,
+    saver: Saver<'_>,
+    form: &Form,
+    stored: &Settings,
+) -> Outcome {
     let parsed = match jellyfin_from_form(&|name| form.get(name).map(str::to_string)) {
         Ok(parsed) => parsed,
         Err(errors) => return Outcome::refused(errors),
@@ -751,35 +844,35 @@ async fn jellyfin_save(ctx: &Ctx, form: &Form, stored: &Settings) -> Outcome {
     }
     let mut present = None;
     if stored.identity.jellyfin_server.is_none() && stored.jellyfin.connection().is_some() {
-        if let Some((client, id)) = ctx.app.connections.present_server_id().await {
-            if let Err(e) = ctx
-                .app
-                .record_identity(None, Some((client, id.clone())))
-                .await
-            {
+        if let Some((client, id)) = app.connections.present_server_id().await {
+            if let Err(e) = app.record_identity(None, Some((client, id.clone()))).await {
                 warn!("Which Jellyfin server the address names could not be recorded: {e}");
             }
             present = Some(id);
         }
     }
-    let no_password = match an_admin_has_no_password(&ctx.app.store).await {
-        Ok(no_password) => no_password,
-        Err(e) => return Outcome::Failed(e),
+    let no_password = match saver {
+        Saver::Admin(_) => match an_admin_has_no_password(&app.store).await {
+            Ok(no_password) => no_password,
+            Err(e) => return Outcome::Failed(e),
+        },
+        Saver::Setup => false,
     };
     let cleared = parsed == JellyfinForm::Clear;
+    let refuse_old = matches!(saver, Saver::Admin(_));
     settled(
-        ctx.app
-            .change_settings(|s| {
-                decide_jellyfin(
-                    s,
-                    &parsed,
-                    stored,
-                    tested.as_ref(),
-                    present.as_deref(),
-                    no_password,
-                )
-            })
-            .await,
+        app.change_settings(|s| {
+            decide_jellyfin(
+                s,
+                &parsed,
+                stored,
+                tested.as_ref(),
+                present.as_deref(),
+                no_password,
+                refuse_old,
+            )
+        })
+        .await,
         cleared,
     )
 }
@@ -801,10 +894,10 @@ async fn an_admin_has_no_password(store: &crate::store::Store) -> Result<bool, A
 /// was read through. `settings::jellyfin_change` then decides: the same server is saved with its
 /// id as the identity, and a clear keeps the id, so a server set later is still told from this
 /// one; a move saves nothing and is handed back for the admin to confirm (rule 16); and rule 17's
-/// refusal is the sentence to show. A move to a server whose version is known to be older than
-/// `jellyfin_client::WRITES_FROM` is refused with [`JELLYFIN_TOO_OLD`], since the writing of the
-/// watch state that follows a move needs it; a first connection and the same server are not
-/// checked.
+/// refusal is the sentence to show. With `refuse_old`, a move to a server whose version is known
+/// to be older than `jellyfin_client::WRITES_FROM` is refused with [`JELLYFIN_TOO_OLD`], since the
+/// writing of the watch state that follows a move needs it; a first connection and the same server
+/// are not checked.
 fn decide_jellyfin(
     s: &mut Settings,
     form: &JellyfinForm,
@@ -812,6 +905,7 @@ fn decide_jellyfin(
     tested: Option<&TestedServer>,
     present: Option<&str>,
     an_admin_has_no_password: bool,
+    refuse_old: bool,
 ) -> Result<(), Refusal> {
     let new = form.apply(&s.jellyfin).map_err(Refusal::Fields)?;
     if new == s.jellyfin {
@@ -832,7 +926,9 @@ fn decide_jellyfin(
     let change = jellyfin_change(&identity, &s.jellyfin, server, an_admin_has_no_password);
     match (change, server) {
         (Err(sentence), _) => Err(Refusal::Rule(sentence)),
-        (Ok(JellyfinChange::Move), Some(_)) if tested.is_some_and(|t| !t.info.takes_writes()) => {
+        (Ok(JellyfinChange::Move), Some(_))
+            if refuse_old && tested.is_some_and(|t| !t.info.takes_writes()) =>
+        {
             Err(Refusal::Rule(JELLYFIN_TOO_OLD))
         }
         (Ok(JellyfinChange::Move), Some(server)) => {
@@ -1142,10 +1238,14 @@ fn moved_page(ctx: &Ctx, relinked: &crate::users::Relinked) -> Response<Body> {
     )
 }
 
-/// What the page says above a connection's form while what the record holds for it built no
-/// client: a token, a release search or a Jellyfin connection that is set but cannot be used.
-pub(super) fn unusable(ctx: &Ctx, group: Group, stored: &Settings) -> Vec<&'static str> {
-    let connections = &ctx.app.connections;
+/// What the page, and setup's connections screen, say above a connection's form while what the
+/// record holds for it built no client in `connections`: a token, a release search or a Jellyfin
+/// connection that is set but cannot be used.
+pub(crate) fn unusable(
+    connections: &crate::connections::Connections,
+    group: Group,
+    stored: &Settings,
+) -> Vec<&'static str> {
     let mut said = Vec::new();
     match group {
         Group::Debrid => {
@@ -2826,7 +2926,15 @@ mod tests {
         let mut s = connected();
         let read = s.clone();
         assert!(matches!(
-            decide_jellyfin(&mut s, &jellyfin_form, &read, Some(&other), None, false),
+            decide_jellyfin(
+                &mut s,
+                &jellyfin_form,
+                &read,
+                Some(&other),
+                None,
+                false,
+                true
+            ),
             Err(Refusal::Changed)
         ));
         assert_eq!(s, read);
@@ -3070,7 +3178,16 @@ mod tests {
         read.jellyfin = values("http://old:8096");
 
         let mut s = read.clone();
-        assert!(decide_jellyfin(&mut s, &form, &read, Some(&tested), Some("srv-a"), false).is_ok());
+        assert!(decide_jellyfin(
+            &mut s,
+            &form,
+            &read,
+            Some(&tested),
+            Some("srv-a"),
+            false,
+            true
+        )
+        .is_ok());
         assert_eq!(
             s.jellyfin,
             values("http://new:8096"),
@@ -3080,7 +3197,15 @@ mod tests {
         let mut s = read.clone();
         s.jellyfin = values("http://changed:8096");
         let before = s.clone();
-        match decide_jellyfin(&mut s, &form, &read, Some(&tested), Some("srv-a"), false) {
+        match decide_jellyfin(
+            &mut s,
+            &form,
+            &read,
+            Some(&tested),
+            Some("srv-a"),
+            false,
+            true,
+        ) {
             Err(Refusal::Move(change)) => {
                 assert!(
                     matches!(

@@ -291,13 +291,15 @@ Anyone who can reach the page can run setup, so run it before you expose the por
 The steps are:
 
 1. The admin: a name and a password, and optionally a Jellyfin account to link.
-2. Other users: each needs a password, a Jellyfin account or both.
-3. Lists stored by a Trakt setup, when the database holds any (see [Upgrading from a Trakt setup](#upgrading-from-a-trakt-setup)).
-4. The library: every title already in it, with what is known about the title, a suggested list and a "Keep forever" tick.
-5. Finished titles, shown only when there are any: the titles that every user you put them with has already finished, and nobody else is partway through, each ticked to go on no list.
-6. The confirmation: how many titles go on a list, how many leave and on what date, and how many movies and episodes the service will start fetching.
+2. The connections: the Real-Debrid or TorBox token, the TMDB key and, optionally, Jellyfin. A value set in the environment is filled in, and the token and the key are tested before setup goes on. Until setup is finished, anyone who can reach the page can enter these.
+3. Other users: each needs a password, a Jellyfin account or both.
+4. Lists stored by a Trakt setup, when the database holds any (see [Upgrading from a Trakt setup](#upgrading-from-a-trakt-setup)).
+5. The library: every title already in it, with what is known about the title, a suggested list and a "Keep forever" tick. While the library is read for the first time, the step shows how far the read has got.
+6. Finished titles, shown only when there are any: the titles that every user you put them with has already finished, and nobody else is partway through, each ticked to go on no list.
+7. The settings: quality, the library, upgrades and clean-up, and the advanced values. The screen ends with the environment variables that are set and no longer needed.
+8. The confirmation: how many titles go on a list, how many leave and on what date, and how many movies and episodes the service will start fetching.
 
-Nothing is written until you confirm, and the confirmation writes everything in one step.
+The connections and the settings are saved when you send their screens. Nothing else is written until you confirm, and the confirmation writes everything in one step.
 A half-finished setup survives a restart.
 Until you confirm, the service fetches nothing and removes nothing, except for two things that only finish what an earlier build began.
 It still checks the copies that build was fetching, and deletes one that fails its checks without fetching another in its place.

@@ -9,6 +9,7 @@ use crate::settings::Settings;
 use crate::store::Store;
 use crate::tmdb_client::TmdbClient;
 use crate::vfs::DebridVfs;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{debug, info};
@@ -20,6 +21,51 @@ pub enum SettingsNotChanged<R> {
     Refused(R),
     /// The record could not be read or saved, or a client could not be built from it.
     Failed(AppError),
+}
+
+/// How far the first read of the library has got, for setup's library step (rule 25 of the
+/// settings design). The scan loop sets it (`tasks::scan_tick`), and a switch to another debrid
+/// account starts it again ([`AppState::account_changed`]). It is kept in memory, so a process
+/// that starts again reads the library again.
+#[derive(Debug, Default)]
+pub struct FirstScan {
+    /// Set by the first tick that listed the account, tried to identify everything the listing
+    /// holds and ran the account mirror.
+    pub done: AtomicBool,
+    /// How many of the torrents the library shows from the listing are identified so far.
+    pub identified: AtomicUsize,
+    /// How many torrents the library shows from the listing.
+    pub total: AtomicUsize,
+    /// Set when the last tick's listing failed, and cleared by the next listing that works.
+    pub failed: AtomicBool,
+}
+
+impl FirstScan {
+    /// Whether the first read is done.
+    pub fn is_done(&self) -> bool {
+        self.done.load(Ordering::SeqCst)
+    }
+
+    /// Whether the last tick's listing failed.
+    pub fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
+    }
+
+    /// `(identified, total)`.
+    pub fn progress(&self) -> (usize, usize) {
+        (
+            self.identified.load(Ordering::SeqCst),
+            self.total.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Start the first read again: not done, nothing counted and nothing failed.
+    pub fn restart(&self) {
+        self.done.store(false, Ordering::SeqCst);
+        self.identified.store(0, Ordering::SeqCst);
+        self.total.store(0, Ordering::SeqCst);
+        self.failed.store(false, Ordering::SeqCst);
+    }
 }
 
 /// What [`AppState::build_settings`] builds for a save: the configuration the record gives and the
@@ -79,6 +125,11 @@ pub struct AppState {
     /// read off to hourly while events arrive (`jellyfin_sync::full_read_due`). Kept in memory, so
     /// a restart starts with none.
     pub jellyfin_events: Arc<std::sync::atomic::AtomicU64>,
+    /// How far the first read of the library has got ([`FirstScan`]).
+    pub first_scan: Arc<FirstScan>,
+    /// The moved variables the environment sets (`settings::env_set`), read once at start-up, which
+    /// setup's settings screen names as no longer needed (rule 28). Names only, never a value.
+    pub env_moved: Arc<[&'static str]>,
 }
 
 impl AppState {
@@ -153,6 +204,8 @@ impl AppState {
             run_gate,
             jellyfin_gate: Arc::new(crate::account_move::RunGate::default()),
             jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            first_scan: Arc::new(FirstScan::default()),
+            env_moved: crate::settings::env_set(&|name| std::env::var(name).ok()).into(),
         })
     }
 
@@ -274,10 +327,12 @@ impl AppState {
 
     /// The provider token now belongs to another account than the one the library was in: count
     /// the change (`Connections::count_account_change`), so the scan loop's next tick starts from
-    /// an empty scan state, and forget what the engine and the repair manager keep by the old
-    /// account's ids (`AcquisitionEngine::forget_account`, `RepairManager::forget_account`).
+    /// an empty scan state, start the first read of the library again ([`FirstScan`]), and forget
+    /// what the engine and the repair manager keep by the old account's ids
+    /// (`AcquisitionEngine::forget_account`, `RepairManager::forget_account`).
     pub(crate) async fn account_changed(&self) {
         self.connections.count_account_change();
+        self.first_scan.restart();
         self.engine.forget_account().await;
         self.repair_manager.forget_account().await;
     }
@@ -589,6 +644,24 @@ mod tests {
         assert!(matches!(failed, Err(SettingsNotChanged::Failed(_))));
         assert_eq!(crate::settings::load(&bare.store).await.unwrap(), None);
         assert!(Arc::ptr_eq(&bare.config.get(), &config));
+    }
+
+    /// Decision 3 of Task 10: a change of debrid account starts the first read of the library
+    /// again, so setup's library step waits for the new account to be read.
+    #[tokio::test]
+    async fn a_change_of_account_starts_the_first_read_again() {
+        let stored = settings("tok1", None);
+        let app = AppState::build(Store::in_memory(), &stored, env()).unwrap();
+        let scan = &app.first_scan;
+        scan.done.store(true, Ordering::SeqCst);
+        scan.identified.store(5, Ordering::SeqCst);
+        scan.total.store(9, Ordering::SeqCst);
+        scan.failed.store(true, Ordering::SeqCst);
+
+        app.account_changed().await;
+        assert!(!scan.is_done());
+        assert_eq!(scan.progress(), (0, 0));
+        assert!(!scan.has_failed());
     }
 
     /// A stored token no provider client can be built from (one with a line break, which no

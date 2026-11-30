@@ -2,7 +2,8 @@
 //! (as [`crate::test_log`] is). [`serve`] runs one [`Step`] per accepted connection: answer the
 //! request, close the connection before or after reading it, or hold it open without answering.
 //! [`serve_fn`] answers every request with a reply built from its text. Both count the connections
-//! they accept and record each request they read. Every reply carries `Connection: close`, so each
+//! they accept, record each request they read, and wake a test waiting for it
+//! ([`Loopback::requests_reach`]). Every reply carries `Connection: close`, so each
 //! request the client sends arrives on a connection of its own and takes the next step.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -72,9 +73,26 @@ pub(crate) struct Loopback {
     pub connections: Arc<AtomicUsize>,
     /// Each request read so far (head and body), in arrival order.
     pub requests: Arc<Mutex<Vec<String>>>,
+    /// Notified each time a request is added to `requests` ([`Loopback::requests_reach`]).
+    pub arrived: Arc<tokio::sync::Notify>,
 }
 
 impl Loopback {
+    /// Wait until `n` requests have been read, woken by each one that arrives rather than by a
+    /// clock, so a test on a paused clock can bound the wait with `tokio::time::timeout`.
+    pub(crate) async fn requests_reach(&self, n: usize) {
+        loop {
+            let arrived = self.arrived.notified();
+            tokio::pin!(arrived);
+            // Registered before the count is read, so a request that lands in between wakes it.
+            arrived.as_mut().enable();
+            if self.requests.lock().unwrap().len() >= n {
+                return;
+            }
+            arrived.await;
+        }
+    }
+
     /// The head (request line and headers) of each request read so far.
     pub(crate) fn heads(&self) -> Vec<String> {
         self.requests
@@ -93,6 +111,7 @@ async fn bind() -> (TcpListener, Loopback) {
         base: format!("http://{addr}"),
         connections: Arc::new(AtomicUsize::new(0)),
         requests: Arc::new(Mutex::new(Vec::new())),
+        arrived: Arc::new(tokio::sync::Notify::new()),
     };
     (listener, server)
 }
@@ -103,6 +122,7 @@ async fn bind() -> (TcpListener, Loopback) {
 pub(crate) async fn serve(steps: Vec<Step>, then: Option<Step>) -> Loopback {
     let (listener, server) = bind().await;
     let (count, log) = (server.connections.clone(), server.requests.clone());
+    let arrived = server.arrived.clone();
     tokio::spawn(async move {
         for step in steps.into_iter().chain(then.into_iter().cycle()) {
             let Ok((mut sock, _)) = listener.accept().await else {
@@ -111,6 +131,7 @@ pub(crate) async fn serve(steps: Vec<Step>, then: Option<Step>) -> Loopback {
             count.fetch_add(1, Ordering::SeqCst);
             let req = read_request(&mut sock).await;
             log.lock().unwrap().push(req);
+            arrived.notify_waiters();
             match step {
                 Step::Reply(reply) => write_reply(&mut sock, &reply).await,
                 Step::HangUntilClosed => {
@@ -128,12 +149,14 @@ pub(crate) async fn serve(steps: Vec<Step>, then: Option<Step>) -> Loopback {
 pub(crate) async fn serve_fn(respond: impl Fn(&str) -> Reply + Send + 'static) -> Loopback {
     let (listener, server) = bind().await;
     let (count, log) = (server.connections.clone(), server.requests.clone());
+    let arrived = server.arrived.clone();
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
             count.fetch_add(1, Ordering::SeqCst);
             let req = read_request(&mut sock).await;
             let reply = respond(&req);
             log.lock().unwrap().push(req);
+            arrived.notify_waiters();
             write_reply(&mut sock, &reply).await;
         }
     });

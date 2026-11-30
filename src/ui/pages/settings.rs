@@ -45,8 +45,14 @@ use tracing::{info, warn};
 
 mod connections;
 
-pub(crate) use connections::PendingMoves;
-use connections::{confirm, save_connection, unusable, CONFIRM, CONFIRMATION_GONE};
+/// For setup's tests of the sentence above a connection that cannot be used.
+#[cfg(test)]
+pub(crate) use connections::TOKEN_UNUSABLE;
+use connections::{confirm, save_connection, CONFIRM, CONFIRMATION_GONE};
+pub(crate) use connections::{
+    connection_outcome, test_stored, unusable, Outcome, PendingChange, PendingMoves, Saver,
+    SETUP_LIBRARY_BUSY, SETUP_SYNC_BUSY,
+};
 
 /// The page.
 const SETTINGS: &str = "/ui/settings";
@@ -131,6 +137,40 @@ const JELLYFIN_MOUNT_HINT: &str =
 const JELLYFIN_CLEAR_HINT: &str = "Jellyfin is then no longer told about changes or read for \
      what users have watched, and a user linked to Jellyfin can sign in only with a password set \
      here.";
+
+/// Beside the provider token on setup's connections screen, where a token for another account is
+/// saved with no confirmation.
+const SETUP_TOKEN_HINT: &str = "Leave it empty to keep the token that is set. A token for \
+     another account, or for the other provider, is saved at once: the library is then read from \
+     that account, and the choices made on the existing library step are made again.";
+/// Beside Jellyfin's address on setup's connections screen, where another server is saved with no
+/// confirmation.
+const SETUP_JELLYFIN_URL_HINT: &str = "Jellyfin's address, such as http://jellyfin:8096. An \
+     address and key for another Jellyfin server are saved at once, and every link to a Jellyfin \
+     account is taken away, so the users are linked again on the users step.";
+/// Beside the box that clears the Jellyfin connection, on setup's connections screen.
+const SETUP_JELLYFIN_CLEAR_HINT: &str = "Jellyfin is then no longer told about changes or read \
+     for what users have watched, and every link to a Jellyfin account is taken away.";
+
+/// Where a group's fields are drawn ([`group_fields`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// The Settings page, where a move to another account or server waits for a confirmation.
+    Page,
+    /// First-start setup, where it is saved at once.
+    Setup,
+}
+
+/// The sentences under `field` where it is drawn: in setup, those of the three fields whose
+/// sentences speak of a confirmation or of signing in say what setup does instead.
+fn hint_in(field: &Field, place: Place) -> &'static [&'static str] {
+    match (place, field.name) {
+        (Place::Setup, "token") => &[SETUP_TOKEN_HINT],
+        (Place::Setup, "jellyfin_url") => &[SETUP_JELLYFIN_URL_HINT],
+        (Place::Setup, "jellyfin_clear") => &[SETUP_JELLYFIN_CLEAR_HINT],
+        _ => field.hint,
+    }
+}
 
 /// Whether a path belongs to this page: `/ui/settings` or anything under `/ui/settings/`.
 pub(crate) fn is_settings_path(path: &str) -> bool {
@@ -456,7 +496,7 @@ impl Group {
     ];
 
     /// The last part of the group's save route, `/ui/settings/{slug}`, and of its notice's query.
-    fn slug(self) -> &'static str {
+    pub(crate) fn slug(self) -> &'static str {
         match self {
             Group::Debrid => "debrid",
             Group::Tmdb => "tmdb",
@@ -472,7 +512,7 @@ impl Group {
         Group::ALL.into_iter().find(|group| group.slug() == slug)
     }
 
-    fn heading(self) -> &'static str {
+    pub(crate) fn heading(self) -> &'static str {
         match self {
             Group::Debrid => "Provider and release search",
             Group::Tmdb => "TMDB",
@@ -571,14 +611,17 @@ enum Saves {
 
 /// A connection's group, whose save tests the connection first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Connection {
+pub(crate) enum Connection {
     Debrid,
     Tmdb,
     Jellyfin,
 }
 
 impl Connection {
-    fn group(self) -> Group {
+    pub(crate) const ALL: [Connection; 3] =
+        [Connection::Debrid, Connection::Tmdb, Connection::Jellyfin];
+
+    pub(crate) fn group(self) -> Group {
         match self {
             Connection::Debrid => Group::Debrid,
             Connection::Tmdb => Group::Tmdb,
@@ -620,7 +663,10 @@ pub(crate) fn tick_name(switch: DeletingSwitch) -> &'static str {
 /// and each whose tick a refusal in `errors` names. A save is refused against the record as it is
 /// under the saves lock and the page then reads it again, so a switch another save turned on in
 /// between still gets the tick its message sits beside.
-fn ticks_to_draw(stored: &UpgradeSettings, errors: &[FieldError]) -> Vec<DeletingSwitch> {
+pub(crate) fn ticks_to_draw(
+    stored: &UpgradeSettings,
+    errors: &[FieldError],
+) -> Vec<DeletingSwitch> {
     DeletingSwitch::ALL
         .into_iter()
         .filter(|switch| {
@@ -641,7 +687,7 @@ fn tick_label(switch: DeletingSwitch) -> &'static str {
 }
 
 /// Whether a checkbox's value is a ticked box.
-fn is_ticked(value: Option<&str>) -> bool {
+pub(crate) fn is_ticked(value: Option<&str>) -> bool {
     value.and_then(bool_word) == Some(true)
 }
 
@@ -733,18 +779,19 @@ pub(crate) fn secrets_set(s: &Settings) -> impl Fn(&str) -> bool + '_ {
 
 /// One group's fields, with no form and no Save around them, so that a page can put them in a
 /// form of its own: each field with its label and default, the value `values` gives for it, its
-/// sentences, the note a language code the service warns about calls for, and the message
-/// `errors` holds for it, beside it. A secret's field never shows a value, whatever `values`
-/// gives, and says instead whether `set` reports one stored. A field with a message is marked
-/// `aria-invalid`, and its `aria-describedby` names its sentences, its note and its message. After
-/// each switch in `ticks` that this group holds comes its tick, which says the admin has read what
-/// the switch deletes. Every value is escaped by `maud`.
+/// sentences as `place` says them ([`hint_in`]), the note a language code the service warns about
+/// calls for, and the message `errors` holds for it, beside it. A secret's field never shows a
+/// value, whatever `values` gives, and says instead whether `set` reports one stored. A field with
+/// a message is marked `aria-invalid`, and its `aria-describedby` names its sentences, its note
+/// and its message. After each switch in `ticks` that this group holds comes its tick, which says
+/// the admin has read what the switch deletes. Every value is escaped by `maud`.
 pub(crate) fn group_fields(
     group: Group,
     values: &dyn Fn(&str) -> Option<String>,
     errors: &[FieldError],
     ticks: &[DeletingSwitch],
     set: &dyn Fn(&str) -> bool,
+    place: Place,
 ) -> Markup {
     let defaults = stored_values(&Settings::default());
     let error = |name: &str| {
@@ -759,7 +806,14 @@ pub(crate) fn group_fields(
                 Kind::Secret => None,
                 _ => values(field.name),
             };
-            (field_markup(field, value, defaults.get(field.name), error(field.name), set(field.name)))
+            (field_markup(
+                field,
+                hint_in(field, place),
+                value,
+                defaults.get(field.name),
+                error(field.name),
+                set(field.name),
+            ))
             @for switch in ticks.iter().filter(|switch| switch.field() == field.name) {
                 (tick_markup(*switch, values(tick_name(*switch)), error(tick_name(*switch))))
             }
@@ -776,6 +830,7 @@ fn described_by(ids: &[&Option<String>]) -> Option<String> {
 
 fn field_markup(
     field: &Field,
+    sentences: &[&str],
     value: Option<String>,
     default: Option<&String>,
     error: Option<&str>,
@@ -792,7 +847,7 @@ fn field_markup(
         _ => None,
     }
     .into_iter()
-    .chain(field.hint.iter().map(|s| s.to_string()))
+    .chain(sentences.iter().map(|s| s.to_string()))
     .collect();
     let note = match field.kind {
         Kind::Language { note, .. } => note(&value),
@@ -1130,7 +1185,7 @@ async fn show(
                         @let this = refused.as_ref().filter(|r| r.group == group);
                         section aria-labelledby=(heading) {
                             h2 id=(heading) { (group.heading()) }
-                            @for caution in unusable(ctx, group, &stored) {
+                            @for caution in unusable(&ctx.app.connections, group, &stored) {
                                 p.caution { (caution) }
                             }
                             @if let Some(r) = this {
@@ -1145,9 +1200,17 @@ async fn show(
                                             r.errors,
                                             &ticks,
                                             &set,
+                                            Place::Page,
                                         ))
                                     }
-                                    None => (group_fields(group, &from_record, &[], &ticks, &set)),
+                                    None => (group_fields(
+                                        group,
+                                        &from_record,
+                                        &[],
+                                        &ticks,
+                                        &set,
+                                        Place::Page,
+                                    )),
                                 }
                                 button type="submit" { (group.button()) }
                             }
@@ -2107,6 +2170,7 @@ mod tests {
             &named,
             &ticks_to_draw(&on, &named),
             &|_| false,
+            Place::Page,
         )
         .into_string();
         assert!(
@@ -2186,7 +2250,7 @@ mod tests {
                 ][..],
             ),
         ] {
-            let out = group_fields(group, &values, &[], &[], &|_| false).into_string();
+            let out = group_fields(group, &values, &[], &[], &|_| false, Place::Page).into_string();
             assert!(!out.contains("<form") && !out.contains("<button"), "{out}");
             for field in fields {
                 assert!(
@@ -2202,6 +2266,7 @@ mod tests {
             &[],
             &[DeletingSwitch::RemoveDuplicates],
             &|_| false,
+            Place::Page,
         )
         .into_string();
         assert!(
@@ -2209,6 +2274,43 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("upgrade_engine_read"), "{out}");
+    }
+
+    /// Decision 3 of Task 10: drawn for setup, the three fields whose sentences speak of a
+    /// confirmation or of signing in say what setup does instead, and every other field keeps the
+    /// page's sentences.
+    #[test]
+    fn group_fields_in_setup_say_what_setup_does_with_another_account_or_server() {
+        let draw = |group, place| {
+            group_fields(group, &|_| None, &[], &[], &|_| false, place).into_string()
+        };
+        for (group, field, page, setup) in [
+            (Group::Debrid, "token", TOKEN_HINT, SETUP_TOKEN_HINT),
+            (
+                Group::Jellyfin,
+                "jellyfin_url",
+                JELLYFIN_URL_HINT,
+                SETUP_JELLYFIN_URL_HINT,
+            ),
+            (
+                Group::Jellyfin,
+                "jellyfin_clear",
+                JELLYFIN_CLEAR_HINT,
+                SETUP_JELLYFIN_CLEAR_HINT,
+            ),
+        ] {
+            let on_page = draw(group, Place::Page);
+            let in_setup = draw(group, Place::Setup);
+            assert!(block(&on_page, field).contains(page), "{on_page}");
+            assert!(block(&in_setup, field).contains(setup), "{in_setup}");
+            assert!(!in_setup.contains(page), "{in_setup}");
+            assert!(!in_setup.contains("confirm"), "{in_setup}");
+        }
+        assert!(draw(Group::Debrid, Place::Setup).contains(ADDON_HINT));
+        assert_eq!(
+            draw(Group::Upgrades, Place::Setup),
+            draw(Group::Upgrades, Place::Page)
+        );
     }
 
     /// While the record cannot be read the page says so, and a save changes nothing. A path the

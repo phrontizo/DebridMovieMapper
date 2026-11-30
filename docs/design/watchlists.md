@@ -300,24 +300,38 @@ A 1.x install that is upgraded and left alone holds nothing in flight, so it los
 1.x also deleted a second entry for the same torrent at once, and this version keeps it until setup is finished.
 `docs/architecture.md` lists the jobs the gate stops.
 
-The steps are:
+The steps are (rule 24 of the settings design):
 
 1. The admin: a name and a password, and optionally a Jellyfin link.
-2. The other users, each with a password, a Jellyfin link or both.
-3. The lists a Trakt setup stored, shown only when the database holds any.
+2. The connections: the provider and its token with the release search, the TMDB key, and Jellyfin, which is optional.
+   Each is saved as the Settings page saves it, tested first, and a value the environment set is filled in already.
+   Going on with nothing typed tests the stored token and key once, and going on needs a provider and a TMDB key the service can use.
+   The screen says that anyone who can reach it can enter these until setup is finished (rule 26).
+   With no user stored there is no confirmation: a token for another account, or another Jellyfin server, is saved at once.
+   Another account starts the first read of the library again and drops the choices made for the old library; another Jellyfin server, or a clear, takes every link to a Jellyfin account away, so the users are linked again.
+3. The other users, each with a password, a Jellyfin link or both.
+4. The lists a Trakt setup stored, shown only when the database holds any.
    Each stored name goes to a user or is skipped, and its titles become that user's entries.
    The watched movies and episodes stored with those rows become that user's watch state.
-4. The titles already in the library, each with what is known about it, a suggested list and a "keep forever" tick.
-5. The finished titles (see "Finished titles" under the rules): the titles of step 4 that every user the table puts them with has finished, and nobody else is partway through, each ticked to go on no list.
+5. The titles already in the library, each with what is known about it, a suggested list and a "keep forever" tick.
+   The step needs the library read once (rule 25): until a scan tick has listed the account, tried to identify everything it holds and run the account mirror, the step says how far the read has got and cannot be passed.
+6. The finished titles (see "Finished titles" under the rules): the titles of step 5 that every user the table puts them with has finished, and nobody else is partway through, each ticked to go on no list.
    It is shown only when it has a title to offer, and the confirmation cannot be reached before it is sent.
-6. The confirmation: how many titles go on a list, how many leave and on what date, and how many movies and episodes the service will start fetching.
+7. The settings: the quality, library, upgrade and clean-up, and advanced values, in one form with one save.
+   The upgrade engine and the removal of duplicates are on, and going on stands for the tick that says the admin has read what each deletes (rule 27); the resolution downgrade needs its tick when it is turned on.
+   The screen ends with the moved environment variables that are set, by name, and says they are no longer needed (rule 28).
+   The setup gate holds back whatever these switches allow until the confirmation.
+8. The confirmation: how many titles go on a list, how many leave and on what date, and how many movies and episodes the service will start fetching.
    Nothing is written until this step is confirmed, and it is written in one transaction (`Store::commit_setup`).
+
+Until the connections are accepted every step after the admin's shows the connections screen, and the confirmation cannot be reached before the settings are accepted either.
+A token for another account saved during setup changes which account the library is, and deletes nothing in either account.
 
 The suggestion for a title in the library (`setup::suggest`) takes the first row that applies:
 
 | What is known | Suggested list |
 |---|---|
-| A stored list that step 3 gave to a user has it | that user's |
+| A stored list that step 4 gave to a user has it | that user's |
 | Some user started it and has not finished | those users' |
 | Nobody has started it | the admin's |
 | Everyone who started it has finished it | those users' |
@@ -338,6 +352,7 @@ For a finished show of which the library holds only some episodes, the service t
 
 Setup refuses to show the library step or to confirm while Jellyfin cannot be read for a linked user, or while the library cannot be read from the database.
 The confirmation is bound to the summary it was drawn from, and asks the admin to look again when the choices changed in the meantime.
+It holds the Jellyfin gate from its reading of what the linked users have watched to its write, so a change to another Jellyfin server waits for it, and it writes nothing when the users were linked on another server than the one in use.
 After a confirmation, setup removes the stored Trakt accounts and lists.
 
 ## Tables
