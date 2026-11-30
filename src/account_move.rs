@@ -57,7 +57,8 @@ pub const MAX_FAILED_ADDS: u32 = 3;
 ///
 /// The lock queues fairly: once a switch waits, a run that asks for the gate waits behind it. So no
 /// holder may ask for the gate again while it holds it, and nothing that holds it for reading may
-/// wait for `Connections::saves`, which a switch holds while it holds the gate.
+/// wait for the saves lock (`Connections::lock_saves`), which a switch holds while it holds the
+/// gate.
 #[derive(Debug, Default)]
 pub struct RunGate {
     runs: tokio::sync::RwLock<()>,
@@ -297,7 +298,7 @@ async fn next_state(store: &Store) -> Result<MoveState, AppError> {
 /// woken. No request is sent before either lock is let go.
 async fn switch(
     app: &AppState,
-    saves: &tokio::sync::MutexGuard<'_, ()>,
+    saves: &crate::connections::SavesGuard,
     record: Settings,
 ) -> Result<(), AppError> {
     let built = app.build_settings(saves, &record)?;
@@ -334,23 +335,24 @@ pub async fn start(
         start_in(&app, debrid, account).await
     })
     .await
-    .unwrap_or_else(|| Err(AppError::Task(switch_stopped(DEBRID_ACCOUNT))))
+    .unwrap_or_else(|| Err(AppError::Task(stopped_part_way(DEBRID_ACCOUNT))))
 }
 
-/// What the switches of this module switch to, for [`in_own_task`] and [`switch_stopped`].
-const DEBRID_ACCOUNT: &str = "debrid account";
+/// What the switches of this module are, for [`in_own_task`] and [`stopped_part_way`].
+const DEBRID_ACCOUNT: &str = "switch to another debrid account";
 
-/// What a switch to another `what` whose task panicked answers, as a save that failed.
-pub(crate) fn switch_stopped(what: &str) -> String {
-    format!("the switch to another {what} stopped part-way")
+/// What `what`, work whose task panicked, answers, as a save that failed.
+pub(crate) fn stopped_part_way(what: &str) -> String {
+    format!("the {what} stopped part-way")
 }
 
-/// Run `work`, a switch to another `what` (a debrid account or a Jellyfin server), in a task of its
-/// own and wait for its answer. The task goes on to its end when its caller is dropped, so a switch
-/// is not cut short by the request that asked for it: a switch still waiting for its gate goes on,
-/// since the admin asked for it, and is made or given up within [`SWITCH_BOUND`]; one already
-/// writing finishes the swap and the rest. The task logs through the caller's subscriber. `None`
-/// when the task panicked, which is logged at error with `what`.
+/// Run `work` in a task of its own and wait for its answer: `what` is a save of the settings
+/// record (`AppState::change_settings`) or a switch to another debrid account or Jellyfin server.
+/// The task goes on to its end when its caller is dropped, so the work is not cut short by the
+/// request that asked for it: a switch still waiting for its gate goes on, since the admin asked
+/// for it, and is made or given up within [`SWITCH_BOUND`]; work already writing finishes the swap
+/// and the rest. The task logs through the caller's subscriber. `None` when the task panicked,
+/// which is logged at error with `what`.
 pub(crate) async fn in_own_task<T: Send + 'static>(
     what: &'static str,
     work: impl std::future::Future<Output = T> + Send + 'static,
@@ -360,7 +362,7 @@ pub(crate) async fn in_own_task<T: Send + 'static>(
         Ok(answer) => Some(answer),
         Err(e) => {
             tracing::error!(
-                "The switch to another {what} stopped part-way ({})",
+                "The {what} stopped part-way ({})",
                 if e.is_panic() {
                     "it panicked"
                 } else {
@@ -381,7 +383,7 @@ async fn start_in(app: &AppState, debrid: DebridSettings, account: String) -> Re
         );
         return Err(AppError::LibraryBusy);
     };
-    let saves = app.connections.saves.lock().await;
+    let saves = app.connections.lock_saves().await;
     let mut record = app.stored_settings(&saves).await?;
     let stays = names_account(&record, &debrid, &account);
     record.debrid = debrid;
@@ -423,7 +425,7 @@ pub async fn save_over_empty_library<R: Send + 'static>(
         .await
         .unwrap_or_else(|| {
             EmptyLibrarySave::NotSaved(crate::app_state::SettingsNotChanged::Failed(
-                AppError::Task(switch_stopped(DEBRID_ACCOUNT)),
+                AppError::Task(stopped_part_way(DEBRID_ACCOUNT)),
             ))
         })
 }
@@ -442,7 +444,7 @@ async fn save_in<R>(
         Ok(true) => return EmptyLibrarySave::HoldsCopy,
         Err(e) => return EmptyLibrarySave::NotSaved(Failed(e)),
     }
-    let saves = app.connections.saves.lock().await;
+    let saves = app.connections.lock_saves().await;
     let mut record = match app.stored_settings(&saves).await {
         Ok(record) => record,
         Err(e) => return EmptyLibrarySave::NotSaved(Failed(e)),
@@ -473,7 +475,7 @@ pub fn is_shown(state: &MoveState) -> bool {
 /// while it writes a new move, a stored move with nothing waiting is replaced by one that shows
 /// nothing. A move still running is left as it is. Returns whether a move was dismissed.
 pub async fn dismiss_finished(app: &AppState) -> Result<bool, AppError> {
-    let _saves = app.connections.saves.lock().await;
+    let _saves = app.connections.lock_saves().await;
     match load_state(&app.store).await? {
         Some(state) if state.waiting.is_empty() && is_shown(&state) => {
             save_state(&app.store, &MoveState::default()).await?;

@@ -308,8 +308,8 @@ async fn plan(
 
 // ── the move to another server ────────────────────────────────────────────────
 
-/// What a move to another `what` is, in [`crate::account_move::in_own_task`]'s error line.
-const JELLYFIN_SERVER: &str = "Jellyfin server";
+/// What a move to another server is, in [`crate::account_move::in_own_task`]'s error line.
+const JELLYFIN_SERVER: &str = "switch to another Jellyfin server";
 
 /// What a confirmed move to another Jellyfin server did.
 #[derive(Debug)]
@@ -360,7 +360,7 @@ pub async fn move_to_server(
     })
     .await
     .unwrap_or_else(|| {
-        Err(AppError::Task(crate::account_move::switch_stopped(
+        Err(AppError::Task(crate::account_move::stopped_part_way(
             JELLYFIN_SERVER,
         )))
     })
@@ -384,7 +384,7 @@ async fn move_in(
         );
         return Err(AppError::LibraryBusy);
     };
-    let saves = app.connections.saves.lock().await;
+    let saves = app.connections.lock_saves().await;
     let mut record = app.stored_settings(&saves).await?;
     let _users = crate::users::user_changes_guard().await;
     let an_admin_has_no_password = app

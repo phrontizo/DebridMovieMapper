@@ -30,7 +30,7 @@ The `ui_settings` table holds string values keyed by setting name (`ui_setting`,
 Another value, under `account_move::MOVE_KEY`, is the state of a move to another debrid account as JSON text (`account_move.md`).
 
 `begin_account_move(state, settings)` begins such a move in one write transaction (rule 31).
-It stores `state` under `MOVE_KEY` and `settings` as the settings record, each encoded as `set_ui_setting` encodes a value, and empties every table that holds the old account's records alone: `owned_hashes`, `authoritative_ids`, `selection`, `staging` (with this process's notes of its intents, dropped once the transaction commits), `removed_hashes`, `matches` and `fetch_misses`.
+It stores `state` under `MOVE_KEY` and `settings` as the settings record (its text from `settings::encode`), each encoded as `set_ui_setting` encodes a value (`ui_setting_row`), and empties every table that holds the old account's records alone: `owned_hashes`, `authoritative_ids`, `selection`, `staging` (with this process's notes of its intents, dropped once the transaction commits), `removed_hashes`, `matches` and `fetch_misses`.
 It keeps `users`, `sessions`, `watchlist`, `list_left`, `leaving`, `watch_state` and `titles`, which are the users' and no account's, and the other `ui_settings` rows.
 It keeps `blacklist` and `upgrade_checks` too: a release a check rejected for a title is the same release in any account, and the cursor only orders the upgrade pass, whose rows for titles no longer owned the scan loop's daily prune drops.
 `trakt_tokens`, `wanted` and `meta` are kept as well, since none of them names a copy.

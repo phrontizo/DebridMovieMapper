@@ -57,12 +57,14 @@ The Jellyfin client is rebuilt when any of its three values changes, and the TMD
 A client whose values did not change is kept with its rate limiter, its caches and its pacing (`a_save_of_an_unrelated_setting_keeps_every_client`).
 
 `build` and `swap` each take the record of what the clients were built from under a `std::sync::Mutex`, and neither awaits.
-`AppState::apply_settings` saves the settings record between them and holds `Connections::saves`, a `tokio` mutex, from the build to its `ConfigHandle::set`, so two saves never interleave (`app_state.md`).
+A save of the settings record writes the record between them (`AppState::put_settings`), and holds the saves lock, a `tokio` mutex, from its read of the record to its `ConfigHandle::set`, so two saves never interleave (`app_state.md`).
+`lock_saves` takes that lock and gives a `SavesGuard`, an owned hold that a save moves into the task it finishes in, and `try_lock_saves` takes it only when it is free, for `AppState::record_identity`.
+The functions that read the record to change it, build from it, write it or put what was built in place take a `SavesGuard`, so no other guard can be passed for one.
 That is how the running service changes its connections; `Connections::apply`, the two halves under one hold of that record, is for tests only.
-A switch to another debrid account takes the saves lock too, after the run gate (`account_move.md`).
+A switch to another debrid account or Jellyfin server takes the saves lock too, after its gate (`account_move.md`, `jellyfin_move.md`).
 `count_account_change` counts a change of the account the provider token belongs to, raised at that switch, and `account_changes` reads the count, which the scan loop compares at the start of each tick (`tasks.md`).
 `note_server_move` notes a move to another Jellyfin server (`jellyfin_move.md`), and `take_server_move` reads the note and clears it; the Jellyfin job takes it as it wakes and then forgets its last full read, which was the old server's (`scheduler.md`).
-The jobs learn of a change from the configuration's next `ConfigHandle::set`, which `apply_settings` makes once the new clients are in place.
+The jobs learn of a change from the configuration's next `ConfigHandle::set`, which a save makes once the new clients are in place (`AppState::put_built`).
 The engine and `RepairManager` keep their in-memory state by torrent id when the provider's values change within one account, and forget it at a change of account (`AppState::account_changed`, `account_move.md`).
 
 `ready()` is true while a provider client and a TMDB key are both set: what the library scan, the watchlist jobs and the upgrade pass need.

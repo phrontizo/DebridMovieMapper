@@ -382,6 +382,7 @@ A number is a text field with `inputmode="numeric"`, the upgrade interval a plai
 A save of one of the four groups that are not connections reads its group with the group's form function (`settings::quality_from_form` and the three beside it), so a field takes what its environment variable took and refuses what that variable's parser would have clamped or replaced (rule 7).
 A blank field takes its default, and a checkbox the form does not send is off.
 The save then goes through `AppState::change_settings` (`app_state.md`), which loads the record as it is stored at that moment and assigns this group only, so two admins who save different groups keep each other's changes, and so does a save that follows a scan tick's identity write.
+It runs in a task the request cannot cut short, so a POST the browser drops while the record is written leaves the page and the running service the same (`a_group_save_dropped_during_its_commit_leaves_the_page_and_the_service_the_same`).
 A save that goes through redirects to `/ui/settings?saved=<group>`, and the page then says the group is saved and when its values apply (rules 19 to 21):
 
 | Group | The notice |

@@ -451,6 +451,12 @@ fn json_err(e: serde_json::Error) -> AppError {
     AppError::Task(format!("list record (de)serialisation failed: {e}"))
 }
 
+/// The row of a `ui_settings` value whose text is `text`: the text as a JSON string, as
+/// `Store::set_ui_setting` stores it. The error names no value.
+fn ui_setting_row(text: &str) -> Result<Vec<u8>, AppError> {
+    serde_json::to_vec(text).map_err(|_| AppError::Task("a ui setting does not encode".into()))
+}
+
 /// Every watch state row of `user_id` in `table`, by key, with its state, or `None` for a row this
 /// build cannot decode, which is logged by its key.
 fn user_watch_rows(
@@ -4739,12 +4745,10 @@ impl Store {
         state: crate::account_move::MoveState,
         settings: &crate::settings::Settings,
     ) -> Result<(), AppError> {
-        let encode = |text: Result<String, serde_json::Error>, what: &str| {
-            text.and_then(|text| serde_json::to_vec(&text))
-                .map_err(|_| AppError::Task(format!("the {what} does not encode")))
-        };
-        let state_row = encode(serde_json::to_string(&state), "state of the account move")?;
-        let settings_row = encode(serde_json::to_string(settings), "settings record")?;
+        let state_text = serde_json::to_string(&state)
+            .map_err(|_| AppError::Task("the state of the account move does not encode".into()))?;
+        let state_row = ui_setting_row(&state_text)?;
+        let settings_row = ui_setting_row(&crate::settings::encode(settings)?)?;
         let db = self.db.clone();
         let local = self.local_staging.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
@@ -4789,9 +4793,7 @@ impl Store {
         users: Vec<UserRecord>,
         server: String,
     ) -> Result<(), AppError> {
-        let settings_row = serde_json::to_string(settings)
-            .and_then(|text| serde_json::to_vec(&text))
-            .map_err(|_| AppError::Task("the settings record does not encode".into()))?;
+        let settings_row = ui_setting_row(&crate::settings::encode(settings)?)?;
         let user_rows = users
             .iter()
             .map(|u| Ok((u.id.clone(), serde_json::to_vec(u).map_err(json_err)?)))

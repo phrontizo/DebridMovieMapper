@@ -601,11 +601,23 @@ pub(super) async fn post_settings(ui: &UiService, mut s: Setup, form: &Form) -> 
                 .collect();
         return settings_screen(ui, &s, StatusCode::BAD_REQUEST, Some(&refusal(errors))).await;
     };
+    // The save runs in a task of its own (`AppState::change_settings`), so its change owns what it
+    // reads of the form.
+    let ticks: Vec<DeletingSwitch> = DeletingSwitch::ALL
+        .into_iter()
+        .filter(|switch| stands_for_tick(*switch) || is_ticked(form.get(tick_name(*switch))))
+        .collect();
+    let (quality, library, upgrades, advanced) = (
+        quality.clone(),
+        library.clone(),
+        upgrades.clone(),
+        advanced.clone(),
+    );
     let saved = ui
         .app
-        .change_settings(|record| {
-            let ticked = |switch| stands_for_tick(switch) || is_ticked(form.get(tick_name(switch)));
-            let refused: Vec<FieldError> = unticked(&record.upgrades, upgrades, &ticked)
+        .change_settings(move |record| {
+            let ticked = |switch| ticks.contains(&switch);
+            let refused: Vec<FieldError> = unticked(&record.upgrades, &upgrades, &ticked)
                 .into_iter()
                 .map(|switch| FieldError {
                     field: tick_name(switch),
@@ -615,10 +627,10 @@ pub(super) async fn post_settings(ui: &UiService, mut s: Setup, form: &Form) -> 
             if !refused.is_empty() {
                 return Err(refused);
             }
-            record.quality = quality.clone();
-            record.library = library.clone();
-            record.upgrades = upgrades.clone();
-            record.advanced = advanced.clone();
+            record.quality = quality;
+            record.library = library;
+            record.upgrades = upgrades;
+            record.advanced = advanced;
             Ok(())
         })
         .await;

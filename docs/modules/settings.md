@@ -25,7 +25,9 @@ It reads each moved variable by name and passes it through the parser `Config` h
 A missing value is not an error: an environment with no token or no TMDB key seeds a record without one.
 Two contradictions are errors, each with the message start-up has always given and neither holding the token nor the address: both provider tokens set ("Set only one of RD_API_TOKEN or TORBOX_API_KEY, not both", from `provider::choose_provider`), and a proxy address that is not `http` or `https` (`scraper::build_http_client`'s error).
 The three Jellyfin values are kept as they are set, trimmed, and Jellyfin is on only while all three are set, as before; so the two fixed Jellyfin lines of `compose.yml` are in the record of a compose install that has no Jellyfin key.
-`DEDUP_REMOVE_DUPLICATES` set in the environment keeps its value; unset, it seeds `true`.
+`DEDUP_REMOVE_DUPLICATES` seeds `true` only when it is unset or blank (`seed_dedup`).
+A value that is set is read as the builds before the changed default read it: a boolean word as itself, and any other word (`flase`, `dry-run`, `disabled`) as `false`, the dry run, with the parser's warning saying it falls back to `false` (`seed_keeps_a_dedup_switch_the_environment_set`).
+`env_differing` reads the variable through the same function, so such a word stands for `false` there too (`env_differing_reads_a_dedup_word_that_is_no_boolean_as_off`).
 
 ## Start-up
 
@@ -36,12 +38,15 @@ A record that cannot be read stops the start and nothing is written over it: `lo
 Either failure is an `AppError::SettingsRecord` whose text `main` prints as it is and then exits 1: "The settings record in the database cannot be read (cause). It has been left as it is; restore the database from a copy, or start the build that wrote the record."
 The cause is the store's own (such as "ui_settings row settings does not decode") or "it does not decode as settings at line L, column C", and never the row's contents (`a_record_that_cannot_be_read_is_reported_as_such`).
 `save` writes the record with `Store::set_ui_setting`.
+`encode` gives the record's stored form, its JSON text, and is the one place it is built: `save`, `Store::begin_account_move` and `Store::begin_server_move` all store what it gives.
 When the seed cannot be written, `load_or_seed` stops the start with "The settings could not be written to the database (cause). Nothing was stored, so the next start reads them from the environment again; check that the database file can be written and that its disk has space." (`a_seed_that_cannot_be_written_is_reported_as_such`).
 An environment the seed refuses is the seed's `AppError::Config`, which `main` prints as a `Configuration error`.
 
 `env_set(lookup)` lists the moved variables set to something other than blank, in the order of `MOVED`.
 `env_differing(s, lookup)` lists those of them whose value differs from what `s` holds, comparing each as its parser reads it, so `MAX_RESOLUTION=4k` does not differ from a stored `2160p`, nor `SCAN_INTERVAL_SECS=1` from a stored 10.
 A token is the stored one only when it is the stored provider's variable, so the other provider's token always differs.
+A Jellyfin address is compared without its trailing `/`s, as `JellyfinClient::new` reads it.
+`compose.yml` always passes `JELLYFIN_URL` and `JELLYFIN_RCLONE_MOUNT_PATH`, so while the record holds no Jellyfin connection, as after an admin cleared it on the page, neither is named (`env_differing_leaves_out_the_fixed_jellyfin_lines_while_no_jellyfin_is_set`).
 It reads the environment's values with their parsers' warnings silenced (a `NoSubscriber` scope), since those values are not the ones the service uses.
 `warn_env_differing` logs one warning naming those variables, and that the Settings page holds them now, when there is at least one; it names variables only, never a value.
 `main` calls it right after `load_or_seed`, so a record just seeded from the environment never warns.

@@ -150,7 +150,8 @@ The first start writes the record whatever it lacks, so after a start that lacke
   The upgrade job therefore waits out the grace before its first pass (`scheduler::upgrade_schedule` with `upgrade_first_run_delay`), rather than running a start-up pass that would defer every title and leave the next one a full `UPGRADE_INTERVAL_SECS` away (a service restarted at least daily would otherwise never upgrade).
 - `DEDUP_REMOVE_DUPLICATES` (default: `true`) — when `true`/`1`/`yes`/`on`, the duplicate-dedup pass actually **deletes** redundant torrents from the provider.
   `false`/`0`/`no`/`off` is a **dry-run** that only logs the plan (`dedup: …` lines) so it can be reviewed first.
-  The default was `false` until the settings moved into the database; the record of an environment that leaves the variable unset now holds `true`, and one that sets it keeps the value set (`settings::Settings::seed`).
+  The default was `false` until the settings moved into the database; the record of an environment that leaves the variable unset or blank now holds `true`, and one that sets it keeps the value set (`settings::Settings::seed`).
+  A value that is set and is no boolean word seeds `false`, the dry run the builds before fell back to, with a warning that says so; for this variable alone the fallback is not the default.
   Removal is additionally idle-gated (`UPGRADE_IDLE_SECS`, incl. its start-up grace) so it never interrupts an active stream.
   A copy is only ever removed in favour of copies of the **same or better quality** (quality first — resolution, then source tier, then checked before unchecked, an untagged axis counting as the lowest; see `docs/modules/tasks.md`); pre-existing account-mirror copies get no protection.
   Only settled (`Verified`) copies take part — a `Pending` acquisition is neither removed nor allowed to displace one.

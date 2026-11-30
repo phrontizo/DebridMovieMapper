@@ -6,7 +6,7 @@
 `ConfigHandle::get` returns the configuration as it is now, as an `Arc<Config>` snapshot that does not change when the configuration does.
 `ConfigHandle::set` replaces it for every clone and then wakes each receiver that `ConfigHandle::changed` gave out (`set_is_seen_by_the_next_get_and_wakes_changed`).
 A job takes one snapshot at the start of each run and keeps it to the run's end, and a job waiting for its next run listens on `changed` to read its interval again (`scheduler.md`).
-`AppState::apply_settings` calls `set` once a save has gone through and its new clients are in place (`app_state.md`).
+Each save of the settings record calls `set` once the record is written and the new clients are in place (`AppState::put_built`, `app_state.md`).
 Nothing here reads a moved setting from the environment any more: the record's seed reads those through the parsers here, by name.
 `EnvOnly::from_env` reads `DB_PATH` (blank gives `metadata.db`), `PORT` (`resolve_port`), `UI_ALLOWED_HOSTS` (`parse_allowed_hosts`) and the password reset (`parse_password_reset`), and `main` reads it before it opens the store, since `DB_PATH` names the database.
 `EnvOnly::from_parts` is the same on values already read.

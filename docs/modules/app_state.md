@@ -28,26 +28,30 @@ Only the TMDB or the CDN client failing to build, which no stored value can caus
 `dav_handler()` gives the WebDAV handler over the state: a `dav_fs::DebridFileSystem` over the provider holder, the VFS, the repair manager, the CDN client and the read tracker, which reads `CDN_FIRST_READ_MB` from the configuration at each open, with the 2 MB read buffer.
 The repair manager is built with the state's run gate (`RepairManager::with_run_gate`), which an instant repair holds while it runs.
 
-`apply_settings(new)` saves `new` as the settings record and runs on it.
-It builds the new `Config` from `new` and `env`, builds every client whose values changed (`Connections::build`), saves the record (`settings::save`), puts the new clients in place (`Connections::swap`) and sets the configuration, in that order, so a job the change wakes finds the new clients there.
-If a client cannot be built or the record cannot be saved, it returns the error and nothing has changed: the clients, the configuration and the stored record are as they were, and no job is woken (rule 18; `apply_settings_that_fails_to_save_leaves_the_running_service_as_it_was`, `apply_settings_that_cannot_build_a_client_saves_nothing`).
-A save that goes through replaces only the clients whose values changed, the new token reaching the release search too (`apply_settings_replaces_what_changed_saves_the_record_and_sets_the_configuration`).
-Saves are taken one at a time: each holds `Connections::saves` from its build to its configuration set.
-A request in flight finishes on the client it started with, and a job's run in progress keeps the configuration it started with.
+`change_settings(change)` is how the settings record is saved, for every caller but the two switches to another debrid account or Jellyfin server: each form of the Settings page and setup's connections and settings screens (`ui.md`).
+It changes the record as it is stored when the save runs, so a caller changes only the part it means to.
+It takes the saves lock (`Connections::lock_saves`), whose hold is owned, then hands the hold to a task of its own (`account_move::in_own_task`).
+In that task it loads the stored record afresh (`stored_settings`), hands it to `change`, and saves the result (`put_settings`).
+`put_settings` builds the new `Config` from the record and `env` and every client whose values changed (`build_settings`, which changes nothing), writes the record (`settings::save`), then puts the new clients in place (`Connections::swap`) and sets the configuration (`put_built`), in that order, so a job the change wakes finds the new clients there.
+A switch to another debrid account or Jellyfin server uses the same parts in a task of its own, with its own store transaction as the write between (`account_move.md`, `jellyfin_move.md`).
+Each of these parts takes a `connections::SavesGuard` as proof that the saves lock is held, and no other guard can be passed for one.
 
-`change_settings(change)` changes the record as it is stored when the save runs, for a caller that changes only part of it, as each form of the Settings page does (`ui.md`).
-Under `Connections::saves` it loads the stored record afresh (`stored_settings`), hands it to `change`, and then does what `apply_settings` does; the two share that part (`put_settings`, which takes the guard of the lock its caller holds).
-`put_settings` is two halves around the record's write: `build_settings` builds the configuration and the clients whose values changed and changes nothing, and `put_built` puts the clients in place and sets the configuration.
-A switch to another debrid account shares them, with `Store::begin_account_move` as the write between (`account_move.md`).
+The task goes on to its end when its caller is dropped, as when the browser or a proxy drops the request, so a save is made in whole or not at all (rule 18).
+Once the lock is taken the record is written, and the clients and the configuration follow it (`a_caller_dropped_while_the_record_commits_leaves_the_save_whole`, and on the Settings page `a_group_save_dropped_during_its_commit_leaves_the_page_and_the_service_the_same`).
+A caller dropped while it waits for the lock saves nothing.
+The lock is held from the read of the record to the configuration set, so a save sent while another one's write commits waits for it and is handed the record that one stored, also when that one's caller has gone (`a_save_sent_while_another_commits_waits_for_it_and_both_are_applied_in_order`).
 A save of one group therefore keeps what another save stored before it, even one its caller never read, and keeps an identity `record_identity` wrote (`change_settings_keeps_what_another_save_stored_meanwhile`, `change_settings_keeps_the_identity_record_identity_wrote`).
+Since the task outlives its caller, `change` and its refusal own what they hold (`Send + 'static`), so a page reads what it needs from its form before it saves.
 `change` may refuse with a value of its own type, and then nothing is saved and `SettingsNotChanged::Refused` carries the refusal back.
-A record that cannot be read, a database with none, a client that cannot be built and a write the store refuses are `SettingsNotChanged::Failed`.
-Either way the record, the clients and the running configuration stay as they were, and no job is woken (`a_change_that_refuses_leaves_the_record_the_clients_and_the_configuration_as_they_were`).
+A record that cannot be read, a database with none, a client that cannot be built, a write the store refuses and a task that panicked are `SettingsNotChanged::Failed`.
+Either way the record, the clients and the running configuration stay as they were, and no job is woken (`a_change_that_refuses_leaves_the_record_the_clients_and_the_configuration_as_they_were`, `a_save_the_store_refuses_leaves_the_running_service_as_it_was`, `a_save_that_cannot_build_a_client_saves_nothing`).
+A save that goes through replaces only the clients whose values changed, the new token reaching the release search too (`a_save_replaces_what_changed_saves_the_record_and_sets_the_configuration`).
 `change` runs under the lock, so a question it asks of the record, such as whether a switch was off, is answered by the record it changes.
 It is a plain function and cannot await a read of its own.
+A request in flight finishes on the client it started with, and a job's run in progress keeps the configuration it started with.
 
 `record_identity(account, server)` fills in the identity the settings record lacks from what a scan tick read (`tasks.md`): each id comes with the client it was read from.
-It takes `Connections::saves` only when the lock is free: while a save holds it, it records nothing and the next tick tries again, so a tick never waits on a save (`record_identity_records_nothing_while_a_save_holds_the_lock`).
+It takes the saves lock only when it is free (`Connections::try_lock_saves`): while a save holds it, it records nothing and the next tick tries again, so a tick never waits on a save (`record_identity_records_nothing_while_a_save_holds_the_lock`).
 Under the lock it loads the stored record afresh, so a save made since the tick's read keeps its changes, and fills in only a field that is unset.
 It writes an id only while the holder still holds the client the id came from, compared with `Arc::ptr_eq`: a save that replaced the client since the read could have named another account or server, and the next tick reads the new client.
 A stored id is never replaced here, whatever the read gave.

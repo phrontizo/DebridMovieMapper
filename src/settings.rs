@@ -319,6 +319,18 @@ pub fn jellyfin_change(
 /// moved into the database; an environment that sets the variable keeps its value.
 const DEDUP_REMOVE_DUPLICATES_DEFAULT: bool = true;
 
+/// What the seed reads `DEDUP_REMOVE_DUPLICATES`'s `raw` value as. Unset or blank is the new
+/// default, on ([`DEDUP_REMOVE_DUPLICATES_DEFAULT`]). A value that is set is read as the builds
+/// before the changed default read it: a boolean word as itself, and any other word as off, the dry
+/// run, with the parser's warning saying it falls back to `false` (rules 4 and 5 of the settings
+/// design).
+fn seed_dedup(raw: Option<String>) -> bool {
+    if non_blank(raw.as_deref()).is_none() {
+        return DEDUP_REMOVE_DUPLICATES_DEFAULT;
+    }
+    AcquisitionConfig::parse_bool(raw, "DEDUP_REMOVE_DUPLICATES", false)
+}
+
 /// `DebridSettings::provider` of each provider.
 const REALDEBRID: &str = "realdebrid";
 const TORBOX: &str = "torbox";
@@ -553,11 +565,7 @@ impl Settings {
                 upgrade_interval_secs: upgrade.interval_secs,
                 upgrade_budget_per_tick: upgrade.budget_per_tick,
                 upgrade_idle_secs: upgrade.idle_secs,
-                dedup_remove_duplicates: AcquisitionConfig::parse_bool(
-                    lookup("DEDUP_REMOVE_DUPLICATES"),
-                    "DEDUP_REMOVE_DUPLICATES",
-                    DEDUP_REMOVE_DUPLICATES_DEFAULT,
-                ),
+                dedup_remove_duplicates: seed_dedup(lookup("DEDUP_REMOVE_DUPLICATES")),
                 allow_resolution_downgrade: AcquisitionConfig::parse_bool(
                     lookup("ALLOW_RESOLUTION_DOWNGRADE"),
                     "ALLOW_RESOLUTION_DOWNGRADE",
@@ -686,11 +694,17 @@ pub async fn load(store: &Store) -> Result<Option<Settings>, AppError> {
     })
 }
 
+/// The record's stored form: its JSON text, which the store keeps as the `ui_settings` value under
+/// [`SETTINGS_KEY`]. [`save`], `Store::begin_account_move` and `Store::begin_server_move` all store
+/// what this gives. The error names no value.
+pub(crate) fn encode(s: &Settings) -> Result<String, AppError> {
+    serde_json::to_string(s)
+        .map_err(|_| AppError::Task("the settings record does not encode".to_string()))
+}
+
 /// Store `s` as the record.
 pub async fn save(store: &Store, s: &Settings) -> Result<(), AppError> {
-    let encoded = serde_json::to_string(s)
-        .map_err(|_| AppError::Task("the settings record does not encode".to_string()))?;
-    store.set_ui_setting(SETTINGS_KEY, encoded).await
+    store.set_ui_setting(SETTINGS_KEY, encode(s)?).await
 }
 
 /// The stored record, or, when the database has none, the record the environment gives
@@ -726,8 +740,11 @@ pub fn env_set(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<&'static str> {
 /// The variables of [`MOVED`] the environment sets to a value other than the one `s` holds, in
 /// the order of [`MOVED`]. A value is compared as its parser reads it, so `4k` is the stored
 /// `2160p` and a clamped number is the stored limit. A token counts as the stored one only for
-/// the stored provider. A variable that is unset or blank is never named. The parsers' warnings
-/// are not logged here: the environment's values are not the ones the service uses.
+/// the stored provider, and a Jellyfin address is compared without its trailing `/`s. A variable
+/// that is unset or blank is never named, nor are `JELLYFIN_URL` and `JELLYFIN_RCLONE_MOUNT_PATH`
+/// while the record holds no Jellyfin connection, since compose.yml always passes them. The
+/// parsers' warnings are not logged here: the environment's values are not the ones the service
+/// uses.
 pub fn env_differing(s: &Settings, lookup: &dyn Fn(&str) -> Option<String>) -> Vec<&'static str> {
     let set = env_set(lookup);
     if set.is_empty() {
@@ -740,6 +757,12 @@ pub fn env_differing(s: &Settings, lookup: &dyn Fn(&str) -> Option<String>) -> V
     set.into_iter()
         .filter(|name| !holds_the_same(name, s, &from_env, lookup))
         .collect()
+}
+
+/// A Jellyfin address as the Jellyfin client reads it (`JellyfinClient::new`): without the
+/// trailing `/`s.
+fn jellyfin_address(url: &str) -> &str {
+    url.trim_end_matches('/')
 }
 
 /// Whether `stored` holds what `from_env` (the environment's record) holds for variable `name`.
@@ -763,10 +786,18 @@ fn holds_the_same(
             s.debrid.scraper_min_interval_ms == e.debrid.scraper_min_interval_ms
         }
         "TMDB_API_KEY" => s.tmdb.api_key == e.tmdb.api_key,
-        "JELLYFIN_URL" => s.jellyfin.url == e.jellyfin.url,
+        // compose.yml always passes the address and the folder. While the record holds no
+        // Jellyfin connection, as after an admin cleared it on the page, they say nothing the
+        // admin has not already decided, so neither is named.
+        "JELLYFIN_URL" => {
+            s.jellyfin.connection().is_none()
+                || s.jellyfin.url.as_deref().map(jellyfin_address)
+                    == e.jellyfin.url.as_deref().map(jellyfin_address)
+        }
         "JELLYFIN_API_KEY" => s.jellyfin.api_key == e.jellyfin.api_key,
         "JELLYFIN_RCLONE_MOUNT_PATH" => {
-            s.jellyfin.rclone_mount_path == e.jellyfin.rclone_mount_path
+            s.jellyfin.connection().is_none()
+                || s.jellyfin.rclone_mount_path == e.jellyfin.rclone_mount_path
         }
         "MAX_RESOLUTION" => s.quality.max_resolution == e.quality.max_resolution,
         "AUDIO_LANGUAGE" => s.quality.audio_language == e.quality.audio_language,
@@ -1802,15 +1833,39 @@ mod tests {
             let s = seeded(&[("DEDUP_REMOVE_DUPLICATES", raw)]);
             assert_eq!(s.upgrades.dedup_remove_duplicates, on, "{raw:?}");
         }
-        // A value the parser does not take falls back to the default, now on, with a warning.
-        let logs = crate::test_log::capture(tracing::Level::WARN, || {
-            let s = seeded(&[("DEDUP_REMOVE_DUPLICATES", "ture")]);
-            assert!(s.upgrades.dedup_remove_duplicates);
-        });
-        assert!(
-            logs.contains("Invalid DEDUP_REMOVE_DUPLICATES value 'ture', falling back to true"),
-            "{logs}"
-        );
+        // A1-I1 of the final review: a value that is set and is no boolean word seeds off, the dry
+        // run the builds before the changed default fell back to, with a warning that says so
+        // (rules 4 and 5). Only an unset or blank value seeds the new default, on.
+        for raw in ["flase", "dry-run", "disabled", "n"] {
+            let logs = crate::test_log::capture(tracing::Level::WARN, || {
+                let s = seeded(&[("DEDUP_REMOVE_DUPLICATES", raw)]);
+                assert!(!s.upgrades.dedup_remove_duplicates, "{raw:?}");
+            });
+            assert!(
+                logs.contains(&format!(
+                    "Invalid DEDUP_REMOVE_DUPLICATES value '{raw}', falling back to false"
+                )),
+                "{logs}"
+            );
+        }
+        for raw in ["", "   "] {
+            let s = seeded(&[("DEDUP_REMOVE_DUPLICATES", raw)]);
+            assert!(s.upgrades.dedup_remove_duplicates, "{raw:?}");
+        }
+        assert!(seeded(&[]).upgrades.dedup_remove_duplicates);
+    }
+
+    /// A1-I1 of the final review: the warning about values that differ from the record reads the
+    /// variable as the seed does, so a word that is no boolean stands for off. A record holding off
+    /// is not named for it, and one holding on is.
+    #[test]
+    fn env_differing_reads_a_dedup_word_that_is_no_boolean_as_off() {
+        let lookup = |name: &str| (name == "DEDUP_REMOVE_DUPLICATES").then(|| "flase".to_string());
+        let mut stored = Settings::default();
+        stored.upgrades.dedup_remove_duplicates = false;
+        assert!(env_differing(&stored, &lookup).is_empty());
+        stored.upgrades.dedup_remove_duplicates = true;
+        assert_eq!(env_differing(&stored, &lookup), ["DEDUP_REMOVE_DUPLICATES"]);
     }
 
     /// Each removal switch seeds its own field, so a name swap can never turn on the deletion
@@ -2629,7 +2684,15 @@ mod tests {
         assert_eq!(names, moved, "one row per moved variable");
 
         for (name, value, other) in VALUES {
-            let stored = seeded(&[(name, value)]);
+            // With a Jellyfin connection stored, since the warning leaves the address and the
+            // folder out while the record holds none (A1-M3 of the final review). The row's own
+            // value comes first, so it is the one seeded.
+            let stored = seeded(&[
+                (name, value),
+                ("JELLYFIN_URL", "http://a.example:8096"),
+                ("JELLYFIN_API_KEY", "jf-SECRET-a"),
+                ("JELLYFIN_RCLONE_MOUNT_PATH", "/media"),
+            ]);
             assert!(
                 env_differing(&stored, &env(&[(name, value)])).is_empty(),
                 "{name} set to the stored value"
@@ -2678,6 +2741,42 @@ mod tests {
                 &env(&[("SCAN_INTERVAL_SECS", "120"), ("TMDB_API_KEY", "k")])
             ),
             vec!["TMDB_API_KEY", "SCAN_INTERVAL_SECS"]
+        );
+    }
+
+    /// A1-M3 of the final review: compose.yml always passes `JELLYFIN_URL` and
+    /// `JELLYFIN_RCLONE_MOUNT_PATH`. While the record holds no Jellyfin connection, as after an
+    /// admin cleared it on the page, neither is named. The address is compared with a trailing `/`
+    /// trimmed, as the Jellyfin client reads it, so the same address saved with one is not named;
+    /// another address is.
+    #[test]
+    fn env_differing_leaves_out_the_fixed_jellyfin_lines_while_no_jellyfin_is_set() {
+        let compose = [
+            ("JELLYFIN_URL", "http://jellyfin:8096"),
+            ("JELLYFIN_RCLONE_MOUNT_PATH", "/media"),
+        ];
+        let mut cleared = Settings::default();
+        cleared.jellyfin.api_key = Some("jf-key".into());
+        assert!(env_differing(&cleared, &env(&compose)).is_empty());
+        cleared.jellyfin.url = Some("http://other:8096".into());
+        cleared.jellyfin.api_key = None;
+        cleared.jellyfin.rclone_mount_path = Some("/mnt".into());
+        assert!(env_differing(&cleared, &env(&compose)).is_empty());
+
+        let mut set = Settings::default();
+        set.jellyfin.url = Some("http://jellyfin:8096/".into());
+        set.jellyfin.api_key = Some("jf-key".into());
+        set.jellyfin.rclone_mount_path = Some("/media".into());
+        assert!(env_differing(&set, &env(&compose)).is_empty());
+        set.jellyfin.url = Some("http://jellyfin:8096".into());
+        assert!(
+            env_differing(&set, &env(&[("JELLYFIN_URL", "http://jellyfin:8096//")])).is_empty()
+        );
+        set.jellyfin.url = Some("http://elsewhere:8096".into());
+        set.jellyfin.rclone_mount_path = Some("/mnt".into());
+        assert_eq!(
+            env_differing(&set, &env(&compose)),
+            ["JELLYFIN_URL", "JELLYFIN_RCLONE_MOUNT_PATH"]
         );
     }
 

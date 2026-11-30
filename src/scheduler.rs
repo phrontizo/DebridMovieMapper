@@ -1678,8 +1678,9 @@ mod tests {
 
     /// The Jellyfin job is spawned whether or not Jellyfin is set. While the holder is empty no run
     /// comes, however long it waits. A client set while the service runs is used at once: the
-    /// change that finds it (the configuration is set once the client is in place, as
-    /// `AppState::apply_settings` does) starts a run, then one follows per interval. Clearing the
+    /// change that finds it (the configuration is set once the client is in place, as a save of
+    /// the settings record does, `AppState::put_built`) starts a run, then one follows per
+    /// interval. Clearing the
     /// client stops the runs, and setting it again runs at once again, all with no restart.
     #[tokio::test(start_paused = true)]
     async fn the_jellyfin_job_runs_once_jellyfin_is_set_and_stops_when_it_is_cleared() {

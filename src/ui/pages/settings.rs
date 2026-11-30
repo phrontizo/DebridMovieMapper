@@ -1051,8 +1051,13 @@ async fn save(ctx: &Ctx, values: Values, form: &Form) -> Response<Body> {
             .await
         }
         Values::Upgrades => {
-            change_group(app, upgrades_from_form(&get), |s, upgrades| {
-                let ticked = |switch| is_ticked(form.get(tick_name(switch)));
+            // The save runs in a task of its own, so its change owns what it reads of the form.
+            let ticks: Vec<DeletingSwitch> = DeletingSwitch::ALL
+                .into_iter()
+                .filter(|switch| is_ticked(form.get(tick_name(*switch))))
+                .collect();
+            change_group(app, upgrades_from_form(&get), move |s, upgrades| {
+                let ticked = |switch| ticks.contains(&switch);
                 let refused: Vec<FieldError> = unticked(&s.upgrades, &upgrades, &ticked)
                     .into_iter()
                     .map(|switch| FieldError {
@@ -1113,13 +1118,13 @@ fn not_saved(ctx: &Ctx, group: Group, e: &AppError) -> Response<Body> {
 /// Put a group a form function read (`parsed`) into the record as it is stored now, through
 /// `change`, which assigns it and may refuse (`AppState::change_settings`). A form the function
 /// refused saves nothing.
-async fn change_group<T>(
+async fn change_group<T: Send + 'static>(
     app: &crate::app_state::AppState,
     parsed: Result<T, Vec<FieldError>>,
-    change: impl FnOnce(&mut Settings, T) -> Result<(), Vec<FieldError>>,
+    change: impl FnOnce(&mut Settings, T) -> Result<(), Vec<FieldError>> + Send + 'static,
 ) -> Result<(), SettingsNotChanged<Vec<FieldError>>> {
     match parsed {
-        Ok(group) => app.change_settings(|s| change(s, group)).await,
+        Ok(group) => app.change_settings(move |s| change(s, group)).await,
         Err(errors) => Err(SettingsNotChanged::Refused(errors)),
     }
 }
@@ -1401,7 +1406,12 @@ mod tests {
     }
 
     pub(super) async fn fixture_with(stored: &Settings) -> Fixture {
-        let f = before_setup(None).await;
+        fixture_on(Store::in_memory(), stored).await
+    }
+
+    /// [`fixture_with`] over `store`.
+    pub(super) async fn fixture_on(store: Store, stored: &Settings) -> Fixture {
+        let f = before_setup_on(store, None).await;
         crate::tasks::test_support::finish_setup(&f.store).await;
         crate::settings::save(&f.store, stored).await.unwrap();
         let alex = person(&f.store, "Alex", Role::Admin).await;
@@ -2311,6 +2321,62 @@ mod tests {
             draw(Group::Upgrades, Place::Setup),
             draw(Group::Upgrades, Place::Page)
         );
+    }
+
+    /// A2-I1 of the final review: a group form's POST that the browser drops while the record's
+    /// write commits leaves the page and the service the same. Once the commit ends, the page
+    /// shows the removal of duplicates off and the running configuration has it off, so the page
+    /// never shows a switch that deletes as off while the service goes on deleting.
+    #[tokio::test]
+    async fn a_group_save_dropped_during_its_commit_leaves_the_page_and_the_service_the_same() {
+        let (store, switch) = crate::store::fail_writes::fail_after_arm_store();
+        let f = fixture_on(store, &record()).await;
+        // The service runs on the stored record, whose removal of duplicates is on.
+        f.app.config.set(record().to_config(&f.app.env));
+        assert!(f.app.config.get().dedup_remove_duplicates);
+        let interval = record().upgrades.upgrade_interval_secs.to_string();
+        let (_, body) = f.get("/ui/settings").await;
+        let mut form = sent_by(&body, "/ui/settings/upgrades");
+        form = form.replace("&dedup_remove_duplicates=on", "");
+        assert!(
+            form.contains(&format!("upgrade_interval_secs={interval}")),
+            "{form}"
+        );
+
+        switch.hold_commits();
+        let request = signed(post("/ui/settings/upgrades", &form), &f.token);
+        let ui = f.ui.clone();
+        let sent = tokio::spawn(async move { ui.handle(request).await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !switch.commit_held() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the record's write is committing");
+        sent.abort();
+        let _ = sent.await;
+        switch.release_commits();
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while f.stored().await.upgrades.dedup_remove_duplicates {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the record is saved");
+        let (_, body) = f.get("/ui/settings").await;
+        assert!(
+            !control(&body, "dedup_remove_duplicates").contains(" checked"),
+            "the page shows the switch off"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while f.app.config.get().dedup_remove_duplicates {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the service has the switch off too");
     }
 
     /// While the record cannot be read the page says so, and a save changes nothing. A path the

@@ -26,7 +26,7 @@ Each module has a page under `docs/modules/`, named after it.
 | `main.rs` | Start-up (`.env` loading, the settings record's load or seed), the accept loop (connection limit, keepalive, `/ui` routing), `--healthcheck`, shutdown |
 | `config.rs` | `Config`, `EnvOnly` and the parsers every setting is read with, `WatchlistConfig`, `load_dotenv` |
 | `settings.rs` | The settings record: its seed from the environment, load and save, and `to_config` |
-| `app_state.rs` | `AppState`: the shared handles the jobs carry; `AppState::build` for start-up and `apply_settings` |
+| `app_state.rs` | `AppState`: the shared handles the jobs carry; `AppState::build` for start-up and `change_settings`, the save of the settings record |
 | `connections.rs` | The provider, TMDB, Jellyfin and release search connections, each in a holder whose client can be replaced or absent |
 | `scheduler.rs` | `periodic` / `periodic_after`, and `run`, which spawns the jobs |
 | `tasks.rs` | Scan loop (`scan_tick`), account mirror, dedup, reapers and backfills; `reconcile_wanted`, `monitor_episodes` |
@@ -81,7 +81,8 @@ The daily prune tick of the scan loop is timed by the clock, so a change of the 
 Each schedule reads its interval before each wait, and a change of the configuration wakes a waiting job: when its interval now reads differently it waits the new one out from that moment, without running early, and otherwise it goes on waiting as it was.
 The WebDAV file system reads `CDN_FIRST_READ_MB` from the handle each time it opens a file, and the web UI reads the handle once per request, and every value a page shows from the configuration comes from that reading.
 The Settings page shows the stored record instead, and a title page's answer of what could be fetched is kept for a while under the preferences it was worked out with (`docs/modules/ui.md`).
-`AppState::apply_settings` and `AppState::change_settings` are the ways the configuration changes at run time, together with the connections (`docs/modules/app_state.md`); the Settings page saves through `change_settings`, which changes the record as it is stored when the save runs.
+`AppState::change_settings` is how the configuration and the connections change at run time, and the two switches to another debrid account or Jellyfin server use its parts (`docs/modules/app_state.md`).
+The Settings page and setup save through it: it changes the record as it is stored when the save runs, in a task its request cannot cut short.
 
 The jobs:
 

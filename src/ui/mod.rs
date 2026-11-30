@@ -533,7 +533,11 @@ pub(crate) mod test_support {
 
     /// [`BeforeSetup`], with a Jellyfin client for `jellyfin` (a base URL) when given.
     pub(crate) async fn before_setup(jellyfin: Option<&str>) -> BeforeSetup {
-        let store = Store::in_memory();
+        before_setup_on(Store::in_memory(), jellyfin).await
+    }
+
+    /// [`before_setup`] over `store`.
+    pub(crate) async fn before_setup_on(store: Store, jellyfin: Option<&str>) -> BeforeSetup {
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider::default());
         let app =
             crate::tasks::test_support::app_before_setup(store.clone(), provider, None, false)

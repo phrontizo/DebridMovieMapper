@@ -661,6 +661,16 @@ async fn listed_against(
     Ok(library_in_listing(&owned, unreadable, &listed))
 }
 
+/// A hold of the saves lock ([`Connections::lock_saves`]), until it is dropped. The functions that
+/// read the settings record to change it, build from it, write it or put what was built in place
+/// (`AppState::stored_settings`, `build_settings`, `put_settings`, `put_built`) take one as proof
+/// that the lock is held, and no other guard can be passed for it.
+#[must_use = "the saves lock is let go as soon as the hold is dropped"]
+#[clippy::has_significant_drop]
+pub(crate) struct SavesGuard {
+    _held: tokio::sync::OwnedMutexGuard<()>,
+}
+
 /// The four holders, and what their clients were built from.
 pub struct Connections {
     pub provider: Arc<SwitchProvider>,
@@ -676,9 +686,10 @@ pub struct Connections {
     /// What the last [`Connections::ready_to_run`] found missing ([`missing`]), so each change of
     /// it is logged once.
     was_missing: AtomicU8,
-    /// Taken by `AppState::apply_settings` from its build to its configuration set, so two saves
-    /// never interleave.
-    pub(crate) saves: tokio::sync::Mutex<()>,
+    /// The saves lock, taken through [`Self::lock_saves`] by every save of the settings record from
+    /// its read of the record to its configuration set, so two saves never interleave. A save owns
+    /// its hold ([`SavesGuard`]), so it can hand it to the task it finishes in.
+    saves: Arc<tokio::sync::Mutex<()>>,
     /// How many times the account the provider token belongs to has changed while the service ran
     /// ([`Self::count_account_change`]), which the scan loop compares at the start of each tick.
     account_changes: std::sync::atomic::AtomicU64,
@@ -762,7 +773,7 @@ impl Connections {
             scraper: Arc::new(SwitchScraper::new(scraper)),
             built: std::sync::Mutex::new(built),
             was_missing: AtomicU8::new(0),
-            saves: tokio::sync::Mutex::new(()),
+            saves: Arc::new(tokio::sync::Mutex::new(())),
             account_changes: std::sync::atomic::AtomicU64::new(0),
             server_moved: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -774,6 +785,23 @@ impl Connections {
 
     fn lock_built(&self) -> std::sync::MutexGuard<'_, Inputs> {
         self.built.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Take the saves lock, waiting for a save that holds it. The hold is owned, so a save can
+    /// move it into the task it finishes in, and lasts until the [`SavesGuard`] is dropped.
+    pub(crate) async fn lock_saves(&self) -> SavesGuard {
+        SavesGuard {
+            _held: self.saves.clone().lock_owned().await,
+        }
+    }
+
+    /// Take the saves lock only when no save holds it.
+    pub(crate) fn try_lock_saves(&self) -> Option<SavesGuard> {
+        self.saves
+            .clone()
+            .try_lock_owned()
+            .ok()
+            .map(|held| SavesGuard { _held: held })
     }
 
     /// Where what these connections build for the provider and TMDB sends its requests.
@@ -855,8 +883,9 @@ impl Connections {
     }
 
     /// [`Self::build`] then [`Self::swap`], for the tests, under one hold of the record of what
-    /// the clients were built from. The service changes its connections through
-    /// `AppState::apply_settings`, which holds [`Self::saves`] across both.
+    /// the clients were built from. The service changes its connections through a save of the
+    /// settings record (`AppState::change_settings`, `AppState::put_settings`), which holds the
+    /// saves lock across both.
     #[cfg(test)]
     pub(crate) fn apply(&self, config: &Config) -> Result<(), AppError> {
         let mut built = self.lock_built();
@@ -873,16 +902,16 @@ impl Connections {
     /// token changes, the release search when its base address (which holds the token when no
     /// address is set), its proxy or its minimum interval changes, and the Jellyfin client when any
     /// of its three values changes. The TMDB key needs no new client: [`Self::swap`] sets it in
-    /// place on the one there is. `AppState::apply_settings` saves
-    /// the record between this and [`Self::swap`], holding [`Self::saves`] across both, so no
-    /// other save comes between them.
+    /// place on the one there is. A save of the settings record (`AppState::put_settings`) writes
+    /// the record between this and [`Self::swap`], holding the saves lock across both, so no other
+    /// save comes between them.
     pub(crate) fn build(&self, config: &Config) -> Result<Replacement, AppError> {
         Replacement::new(&self.lock_built(), config, &self.endpoints())
     }
 
     /// Put `replacement`'s clients in place. A call in flight finishes on the client it started
     /// with. The jobs learn of the change from the configuration's next `ConfigHandle::set`, which
-    /// `AppState::apply_settings` makes once the clients are in place.
+    /// a save (`AppState::put_built`) makes once the clients are in place.
     pub(crate) fn swap(&self, replacement: Replacement) {
         self.put_in_place(replacement, &mut self.lock_built());
     }

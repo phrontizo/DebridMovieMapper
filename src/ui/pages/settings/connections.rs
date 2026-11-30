@@ -695,15 +695,17 @@ async fn debrid_save(app: &AppState, saver: Saver<'_>, form: &Form, stored: &Set
                     ..t.clone()
                 };
                 settled(
-                    app.change_settings(|s| decide_debrid(s, &parsed, Some(&holds)))
+                    app.change_settings(move |s| decide_debrid(s, &parsed, Some(&holds)))
                         .await,
                     false,
                 )
             }
         };
     }
+    // The save runs in a task of its own (`AppState::change_settings`), so its change owns what it
+    // reads.
     settled(
-        app.change_settings(|s| decide_debrid(s, &parsed, tested.as_ref()))
+        app.change_settings(move |s| decide_debrid(s, &parsed, tested.as_ref()))
             .await,
         false,
     )
@@ -819,8 +821,8 @@ async fn tmdb_save(app: &AppState, form: &Form, stored: &Settings) -> Outcome {
         return Outcome::test_failed(Tested::Tmdb, failure);
     }
     settled(
-        app.change_settings(|s| {
-            s.tmdb.api_key = Some(key.clone());
+        app.change_settings(move |s| {
+            s.tmdb.api_key = Some(key);
             Ok(())
         })
         .await,
@@ -889,12 +891,13 @@ async fn jellyfin_save(
     };
     let cleared = parsed == JellyfinForm::Clear;
     let refuse_old = matches!(saver, Saver::Admin(_));
+    let read = stored.clone();
     settled(
-        app.change_settings(|s| {
+        app.change_settings(move |s| {
             decide_jellyfin(
                 s,
                 &parsed,
-                stored,
+                &read,
                 tested.as_ref(),
                 present.as_deref(),
                 no_password,

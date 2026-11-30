@@ -12,7 +12,7 @@ It takes these steps in order:
 1. It takes the run gate for writing (`RunGate::switch`), waiting at most `SWITCH_BOUND` (45 s) for the runs in flight to end.
    The bound is under the minute a reverse proxy commonly waits for an answer, so the admin gets the page's busy answer before the proxy's own error.
    When the runs do not end in time it returns `AppError::LibraryBusy` and nothing has changed (`a_move_gives_up_after_the_bound_and_changes_nothing`).
-2. It takes the saves lock (`Connections::saves`); the run gate always comes first and the saves lock second, and both are held to the end.
+2. It takes the saves lock (`Connections::lock_saves`); the run gate always comes first and the saves lock second, and both are held to the end.
 3. It loads the record as it is stored now (`AppState::stored_settings`) and puts `debrid` and `account` in it.
    When the record already names this provider and this account there is nothing to move, and the values are saved as `AppState::change_settings` saves them (`a_token_for_the_account_the_record_names_saves_the_values_and_moves_nothing`).
 4. It builds the new clients (`AppState::build_settings`); a client that cannot be built changes nothing.
@@ -25,7 +25,8 @@ It takes these steps in order:
 No request is sent while either lock is held: the token was tested when the form was sent, and Jellyfin is told what went from a task of its own.
 
 `start` does all of this in a task of its own (`in_own_task`), so a request that the browser or a proxy drops leaves the switch either not made or made in whole.
-`in_own_task` takes what the switch is to, a debrid account or a Jellyfin server, which its error line names, and the move to another Jellyfin server runs in it too (`jellyfin_move::move_to_server`, `jellyfin_move.md`).
+`in_own_task` takes what the work is, which its error line names: a switch to another debrid account or Jellyfin server, or a save of the settings record.
+The move to another Jellyfin server runs in it too (`jellyfin_move::move_to_server`, `jellyfin_move.md`), and so does every other save of the record (`AppState::change_settings`, `app_state.md`).
 The task logs through its caller's subscriber, so what a switch logs goes where its request's lines go.
 When the request goes while its switch still waits for the gate, the switch carries on, since the admin asked for it, and is made or given up within the bound; a switch already writing finishes the swap and the rest (`a_caller_dropped_while_its_switch_waits_leaves_the_switch_whole`, `a_caller_dropped_while_the_transaction_commits_leaves_the_switch_whole`).
 A task that panics answers as a save that failed, and the panic is logged at error.
