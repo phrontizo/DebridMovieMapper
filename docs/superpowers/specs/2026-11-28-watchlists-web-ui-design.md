@@ -76,6 +76,9 @@ Future work outside the five stages:
   The upgrade pass has no such step: it moves the pack's episodes to better cached single-episode releases, and folds those into a cached season pack when one is at least as good.
   A pack therefore stays when the better release is cached only as a season pack.
   `docs/modules/upgrade.md` describes the two steps.
+- Ratings for a title, from TMDB and from Rotten Tomatoes, which the owner asked for on 30 November 2026.
+  The service already reads TMDB's vote average and vote count with its search results (`src/tmdb_client.rs`), where they help to score a match (`src/identification.rs`), and no page shows them.
+  TMDB does not carry Rotten Tomatoes' figures, so the design has to settle where those come from, and where a rating is shown.
 
 ## Goals for stage 1
 
