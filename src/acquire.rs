@@ -282,6 +282,11 @@ pub struct AcquisitionEngine {
     config: crate::config::ConfigHandle,
     /// torrent_id -> (last progress, when first seen at that progress) for stall detection.
     progress: Arc<Mutex<HashMap<String, (f64, Instant)>>>,
+    /// lowercased hash -> the download progress, in percent, the last scan saw for a `Pending` copy
+    /// still downloading at the provider, for a title's page ([`Self::download_progress`]).
+    /// `observe` writes it where it runs the stall check and drops it as soon as it sees the copy
+    /// is no longer downloading. In memory only, and never held across an await.
+    downloading: std::sync::Mutex<HashMap<String, f64>>,
     /// hash -> deferred-probe state (count + last-probe time): bounds the initial fast re-probe
     /// burst then backs off. A transient-deferring probe is never accepted unverified.
     verify_attempts: Arc<Mutex<HashMap<String, DeferState>>>,
@@ -496,6 +501,7 @@ impl AcquisitionEngine {
             store,
             config,
             progress: Arc::new(Mutex::new(HashMap::new())),
+            downloading: std::sync::Mutex::new(HashMap::new()),
             verify_attempts: Arc::new(Mutex::new(HashMap::new())),
             validate_fails: Arc::new(Mutex::new(HashMap::new())),
             info_fail_since: Arc::new(Mutex::new(HashMap::new())),
@@ -531,11 +537,45 @@ impl AcquisitionEngine {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// The download progress, in percent, that the last scan saw for the copy `hash` while it was
+    /// a `Pending` copy still downloading at the provider, or `None`: a title's page shows it. It
+    /// sends no request and holds the lock only to read.
+    pub fn download_progress(&self, hash: &str) -> Option<f64> {
+        self.downloads()
+            .get(hash.to_ascii_lowercase().as_str())
+            .copied()
+    }
+
+    /// The download progress by hash, for a moment's read or write.
+    fn downloads(&self) -> std::sync::MutexGuard<'_, HashMap<String, f64>> {
+        self.downloading
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Note that the last scan saw the copy `hash` downloading at `progress` percent.
+    fn note_downloading(&self, hash: &str, progress: f64) {
+        self.downloads().insert(hash.to_ascii_lowercase(), progress);
+    }
+
+    /// Drop the download progress of the copy `hash`, which is no longer downloading.
+    fn forget_downloading(&self, hash: &str) {
+        self.downloads().remove(hash.to_ascii_lowercase().as_str());
+    }
+
+    /// Test only: note a copy's download progress as a scan would, for a page's test.
+    #[cfg(test)]
+    pub(crate) fn note_download_progress(&self, hash: &str, progress: f64) {
+        self.note_downloading(hash, progress);
+    }
+
     /// Forget what the engine keeps of the account it has read, at a switch to another account
     /// (`AppState::account_changed`): the stall and lookup-failure timers, keyed by the old
-    /// account's torrent ids, and the probe back-off and title-check strikes of its copies.
+    /// account's torrent ids, the download progress of its copies, and the probe back-off and
+    /// title-check strikes of its copies.
     pub(crate) async fn forget_account(&self) {
         self.progress.lock().await.clear();
+        self.downloads().clear();
         self.info_fail_since.lock().await.clear();
         self.verify_attempts.lock().await.clear();
         self.validate_fails.lock().await.clear();
@@ -1346,9 +1386,11 @@ impl AcquisitionEngine {
                 break;
             }
             let Some(t) = by_hash.get(hash.as_str()).copied() else {
-                // Not in the listing. A Pending torrent that never registered/resolved is dead
-                // once it has been waiting longer than the dead-timeout — but only trust "absent"
-                // when the listing isn't wholesale empty.
+                // Not in the listing, so not downloading there either.
+                self.forget_downloading(hash);
+                // A Pending torrent that never registered/resolved is dead once it has been
+                // waiting longer than the dead-timeout — but only trust "absent" when the listing
+                // isn't wholesale empty.
                 if rec.status == OwnedStatus::Pending {
                     let age = now_secs().saturating_sub(rec.added_at);
                     if age > dead_timeout.as_secs() && !listing_empty {
@@ -1367,10 +1409,17 @@ impl AcquisitionEngine {
                 .get(hash.as_str())
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            if matches!(
+            let dead = matches!(
                 t.status.as_str(),
                 "magnet_error" | "dead" | "error" | "virus"
-            ) {
+            );
+            // A title's page gives a copy's download progress only while the last scan saw it
+            // downloading: a checked copy, or one the provider lists as downloaded or dead, has
+            // none. A copy still downloading gets its figure at the stall check below.
+            if rec.status != OwnedStatus::Pending || dead || t.status == "downloaded" {
+                self.forget_downloading(hash);
+            }
+            if dead {
                 // Reaping a settled dead copy deletes something that may be the user's, so it waits
                 // for first-start setup. A `Pending` copy is the engine's own fetch still in flight,
                 // and is settled as usual: rejected, deleted, and (while fetching is off) not
@@ -1520,6 +1569,7 @@ impl AcquisitionEngine {
                     self.reject(config, hash, ids, rec, "Stalled", &mut deleted)
                         .await;
                 } else {
+                    self.note_downloading(hash, t.progress);
                     debug!(
                         "observe: tmdb {} hash {} downloading (status={:?}, progress={:.0}%) — waiting",
                         rec.request.tmdb_id, hash, t.status, t.progress
@@ -1727,6 +1777,9 @@ impl AcquisitionEngine {
             .lock()
             .await
             .retain(|h, _| owned_hashes.contains(h.as_str()));
+        // And the download progress, for a copy whose record another job removed.
+        self.downloads()
+            .retain(|h, _| owned_hashes.contains(h.as_str()));
         deleted
     }
 
@@ -1745,7 +1798,8 @@ impl AcquisitionEngine {
 
     /// [`Self::fail_and_reacquire`] of `hash`, owned as `rec`, for `observe` under its `config`,
     /// noting in `deleted` a hash whose listed torrents it deleted. Returns whether the rejection
-    /// went through (every delete succeeded).
+    /// went through (every delete succeeded). A rejected copy has no download progress, whether
+    /// or not the rejection went through.
     async fn reject(
         &self,
         config: &crate::config::Config,
@@ -1755,6 +1809,7 @@ impl AcquisitionEngine {
         reason: &str,
         deleted: &mut std::collections::HashSet<String>,
     ) -> bool {
+        self.forget_downloading(hash);
         let removed = self
             .fail_and_reacquire(
                 config,
@@ -5621,6 +5676,99 @@ mod tests {
         assert!(eng.info_fail_since.lock().await.is_empty());
         assert!(eng.verify_attempts.lock().await.is_empty());
         assert!(eng.validate_fails.lock().await.is_empty());
+    }
+
+    /// A store holding `h1` as a `Pending` movie copy, and an engine over a provider that lists it,
+    /// whose probe defers (`Transient`), after one scan saw it downloading at 42.9 percent.
+    async fn seen_downloading() -> (Store, AcquisitionEngine) {
+        let st = store();
+        st.put_owned(
+            "h1".into(),
+            OwnedRecord {
+                request: req(),
+                provenance: Provenance::manual(),
+                added_at: now_secs(),
+                status: OwnedStatus::Pending,
+                provides: vec![],
+                quality: None,
+            },
+        )
+        .await
+        .unwrap();
+        let eng = engine(
+            provider_returning("downloaded", "h1"),
+            Arc::new(MockScraper::default()),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Err(ProbeError::Transient))),
+            st.clone(),
+        );
+        eng.observe(&[torrent("tid_h1", "h1", "downloading", 42.9)])
+            .await;
+        (st, eng)
+    }
+
+    /// A title's page reads, by hash, the download progress the last scan saw for a `Pending` copy
+    /// still downloading, with any case of the hash. The stall check keeps its own entry by the
+    /// provider's id, as before.
+    #[tokio::test]
+    async fn a_copy_still_downloading_has_its_progress_by_hash() {
+        let (_st, eng) = seen_downloading().await;
+        assert_eq!(eng.download_progress("h1"), Some(42.9));
+        assert_eq!(eng.download_progress("H1"), Some(42.9));
+        eng.observe(&[torrent("tid_h1", "h1", "downloading", 50.0)])
+            .await;
+        assert_eq!(eng.download_progress("h1"), Some(50.0));
+        assert_eq!(
+            eng.progress.lock().await.get("tid_h1").map(|(p, _)| *p),
+            Some(50.0)
+        );
+        assert_eq!(eng.download_progress("h2"), None);
+    }
+
+    /// Once a scan sees the copy downloaded, about to be checked, it has no figure, though it is
+    /// still `Pending` (here its probe defers).
+    #[tokio::test]
+    async fn a_copy_seen_downloaded_has_no_progress() {
+        let (st, eng) = seen_downloading().await;
+        assert_eq!(eng.download_progress("h1"), Some(42.9));
+        eng.observe(&[torrent("tid_h1", "h1", "downloaded", 100.0)])
+            .await;
+        assert_eq!(
+            st.get_owned("h1".into()).await.unwrap().status,
+            OwnedStatus::Pending
+        );
+        assert_eq!(eng.download_progress("h1"), None);
+    }
+
+    /// A copy rejected (here, dead at the provider) has no figure.
+    #[tokio::test]
+    async fn a_rejected_copy_has_no_progress() {
+        let (st, eng) = seen_downloading().await;
+        assert_eq!(eng.download_progress("h1"), Some(42.9));
+        eng.observe(&[torrent("tid_h1", "h1", "dead", 42.9)]).await;
+        assert!(st.get_owned("h1".into()).await.is_none());
+        assert_eq!(eng.download_progress("h1"), None);
+    }
+
+    /// A copy the listing no longer holds has no figure, though its record waits for the dead
+    /// timeout.
+    #[tokio::test]
+    async fn a_copy_gone_from_the_listing_has_no_progress() {
+        let (st, eng) = seen_downloading().await;
+        assert_eq!(eng.download_progress("h1"), Some(42.9));
+        eng.observe(&[torrent("tid_other", "other", "downloaded", 100.0)])
+            .await;
+        assert!(st.get_owned("h1".into()).await.is_some());
+        assert_eq!(eng.download_progress("h1"), None);
+    }
+
+    /// At a switch to another account the engine forgets the download progress too.
+    #[tokio::test]
+    async fn forgetting_the_account_drops_the_download_progress() {
+        let (_st, eng) = seen_downloading().await;
+        assert_eq!(eng.download_progress("h1"), Some(42.9));
+        eng.forget_account().await;
+        assert_eq!(eng.download_progress("h1"), None);
     }
 
     /// A show request naming no episode — the shape of an account-mirror series record (and of an

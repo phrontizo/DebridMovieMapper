@@ -356,7 +356,8 @@ The navigation has Library, My watchlist, Search and, for an admin, Users, Finis
   The poster and the name both open the title's page.
   A switch changes between a grid of posters and rows, and the browser remembers the choice.
 - My watchlist lists your entries with your progress and how each got on the list, and below them the titles that left your list in the last 7 days.
-- A title's page shows who lists it and why, what the library holds and, for a title it does not hold, what is available to fetch.
+- A title's page shows who lists it and why, what the library holds and, for a title it does not hold, what is available to download.
+  A copy still being fetched says so, with how far its download had got when the last scan saw it downloading, and a listed title the library holds no copy of yet says it is fetched at the library's next run.
   A show's page says whether the show has ended or is still running and, when TMDB lists one, when its next episode airs.
   Between two seasons of a running show it says which season is coming and when, such as "season 2 coming on 14 Jan 2027", or "season 2 coming soon" while TMDB gives no date.
   A title with a trailer on TMDB links to it on YouTube.

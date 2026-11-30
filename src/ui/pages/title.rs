@@ -64,19 +64,15 @@ impl Availability {
     }
 }
 
-/// The sentence the page shows for `answer`. A show is checked at its first episode, and an
-/// available one says so. A best candidate whose quality is not known names none.
-pub(crate) fn sentence(media_type: &MediaType, answer: &Availability) -> String {
+/// The sentence the page shows for `answer`, the same for a movie and a show, though a show is
+/// checked at its first episode. A best candidate whose quality is not known names none.
+pub(crate) fn sentence(answer: &Availability) -> String {
     match answer {
         Availability::Available { best } => {
-            let first = match media_type {
-                MediaType::Show => "First episode: ",
-                MediaType::Movie => "",
-            };
             if *best == QualitySummary::unknown().label() {
-                format!("{first}Available now")
+                "Available now".to_string()
             } else {
-                format!("{first}Available now, up to {best}")
+                format!("Available now, up to {best}")
             }
         }
         Availability::Nothing => "Nothing available yet".to_string(),
@@ -304,14 +300,14 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
 
 /// What is available, as one element holding one sentence of plain text: the fragment route's
 /// whole answer, and the page's own line once it has checked.
-fn answer_markup(media_type: &MediaType, answer: &Availability) -> Markup {
-    html! { p.availability { (sentence(media_type, answer)) } }
+fn answer_markup(answer: &Availability) -> Markup {
+    html! { p.availability { (sentence(answer)) } }
 }
 
 /// Answer the fragment route. A title the library holds is never checked, and answers 404.
 async fn fragment(ctx: &Ctx, title: (MediaType, u64)) -> Response<Body> {
     match availability(&ctx.app, &ctx.config, &ctx.checks, title.0.clone(), title.1).await {
-        Some(answer) => page(StatusCode::OK, answer_markup(&title.0, &answer)),
+        Some(answer) => page(StatusCode::OK, answer_markup(&answer)),
         None => not_found(Some(&ctx.user)),
     }
 }
@@ -536,9 +532,16 @@ fn episodes_text(episodes: &[(u32, u32)]) -> String {
     }
 }
 
-/// One copy as "What the library holds" says it: what it holds, its quality, how it arrived, and
-/// whether it is still being checked. Nothing else of the copy is shown.
-fn copy_line(media_type: &MediaType, episodes: &[(u32, u32)], rec: &OwnedRecord) -> String {
+/// One copy as "What the library holds" says it: what it holds, its quality, how it arrived, and,
+/// while its record is `Pending`, that it is being fetched. `progress` is the percentage the fetch
+/// engine's last scan saw it downloading at (`AcquisitionEngine::download_progress`), shown rounded
+/// down while it is below 100. Nothing else of the copy is shown.
+fn copy_line(
+    media_type: &MediaType,
+    episodes: &[(u32, u32)],
+    rec: &OwnedRecord,
+    progress: Option<f64>,
+) -> String {
     let holds = match media_type {
         MediaType::Movie => "Movie".to_string(),
         MediaType::Show => episodes_text(episodes),
@@ -553,18 +556,24 @@ fn copy_line(media_type: &MediaType, episodes: &[(u32, u32)], rec: &OwnedRecord)
     } else {
         "fetched automatically"
     };
-    let checking = if rec.status == OwnedStatus::Pending {
-        " · being checked"
-    } else {
-        ""
+    let fetching = match (&rec.status, progress) {
+        (OwnedStatus::Pending, Some(percent)) if percent < 100.0 => {
+            format!(" · being fetched, {}% downloaded", percent.floor() as u32)
+        }
+        (OwnedStatus::Pending, _) => " · being fetched".to_string(),
+        (OwnedStatus::Verified, _) => String::new(),
     };
-    format!("{holds} · {quality} · {arrived}{checking}")
+    format!("{holds} · {quality} · {arrived}{fetching}")
 }
 
 /// One line per copy of `title` the library holds, the best first as dedup ranks them, or `None`
 /// when it holds none. A show copy holds the episodes its record supplies, as the episode monitor
-/// counts them (`tasks::group_owned`).
-fn holds_lines(owned: &[(String, OwnedRecord)], title: &(MediaType, u64)) -> Option<Vec<String>> {
+/// counts them (`tasks::group_owned`). `progress` gives a copy's download progress by its hash.
+fn holds_lines(
+    owned: &[(String, OwnedRecord)],
+    title: &(MediaType, u64),
+    progress: impl Fn(&str) -> Option<f64>,
+) -> Option<Vec<String>> {
     let groups = group_owned(owned);
     let group = groups.get(title)?;
     let by_hash: HashMap<String, &OwnedRecord> = owned
@@ -585,7 +594,7 @@ fn holds_lines(owned: &[(String, OwnedRecord)], title: &(MediaType, u64)) -> Opt
     Some(
         copies
             .into_iter()
-            .map(|(c, rec)| copy_line(&title.0, &c.episodes, rec))
+            .map(|(c, rec)| copy_line(&title.0, &c.episodes, rec, progress(&c.hash)))
             .collect(),
     )
 }
@@ -621,7 +630,10 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
     if record.is_none() && card.is_none() {
         return not_found(Some(&ctx.user));
     }
-    let holds = holds_lines(&store.all_owned().await, &title);
+    // The figure the fetch engine's last scan saw: the page asks the provider nothing.
+    let holds = holds_lines(&store.all_owned().await, &title, |hash| {
+        ctx.app.engine.download_progress(hash)
+    });
     let answer = match (&holds, check) {
         (None, true) => {
             availability(&ctx.app, &ctx.config, &ctx.checks, title.0.clone(), title.1).await
@@ -677,6 +689,10 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
         |c| c.reason.clone(),
     );
     let on_my_list = card.as_ref().is_some_and(|c: &Card| c.on_my_list);
+    // A title on a list that the library holds no copy of, and that no search has missed.
+    let fetched_next_run = card
+        .as_ref()
+        .is_some_and(|c| matches!(c.status, CardStatus::Fetching));
     let overview = record.as_ref().map_or("", |r| r.overview.trim());
     let (kind, next_episode) = kind_lines(&title.0, record.as_ref(), ctx.now);
     // A key that is no YouTube id is never put in a link, whoever wrote the record.
@@ -787,13 +803,16 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
                 } @else {
                     section.box.available
                         data-availability=[answer.is_none().then(|| format!("{path}/availability"))] {
-                        h2 { "What is available" }
+                        h2 { "What is available to download" }
                         @if let Some(answer) = &answer {
-                            (answer_markup(&title.0, answer))
+                            (answer_markup(answer))
                         } @else {
                             p.availability {
                                 a href=(format!("{path}?check=1")) { "Check what is available" }
                             }
+                        }
+                        @if fetched_next_run {
+                            p.next-run { "It is on a list, so the library fetches it at its next run." }
                         }
                     }
                 }
@@ -1028,12 +1047,9 @@ mod tests {
         );
         assert_eq!(
             body_text(resp).await,
-            answer_markup(
-                &MediaType::Movie,
-                &Availability::Available {
-                    best: "4K Remux".into()
-                }
-            )
+            answer_markup(&Availability::Available {
+                best: "4K Remux".into()
+            })
             .into_string()
         );
     }
@@ -1095,10 +1111,7 @@ mod tests {
         .expect("the check that waited answers without scraping");
         assert!(asked_at.elapsed() >= wait, "{:?}", asked_at.elapsed());
         assert_eq!(second, Some(Availability::Unknown));
-        assert_eq!(
-            sentence(&MediaType::Show, &Availability::Unknown),
-            "Could not check just now"
-        );
+        assert_eq!(sentence(&Availability::Unknown), "Could not check just now");
         assert_eq!(scraper.calls(), 1, "the check that waited scraped nothing");
 
         scraper.through.add_permits(1);
@@ -1439,7 +1452,7 @@ mod tests {
             items(&body, "holds"),
             vec![
                 "Movie · 4K Remux · fetched automatically",
-                "Movie · 1080p WEB · added directly · being checked",
+                "Movie · 1080p WEB · added directly · being fetched",
             ]
         );
         // Neither a hash nor a file name, and no check of what is available.
@@ -1459,6 +1472,142 @@ mod tests {
             ]
         );
         reads_as_a_page_should(&body);
+    }
+
+    /// A copy's line ends "being fetched" while its record is `Pending`, with how far its download
+    /// had got when the last scan saw it downloading, rounded down and only below 100. A checked
+    /// copy has no such ending, whatever the engine holds.
+    #[test]
+    fn a_copy_being_fetched_says_how_far_its_download_has_got() {
+        let line = |status: OwnedStatus, progress: Option<f64>| {
+            let rec = copy(
+                (MediaType::Movie, 1),
+                status,
+                Provenance::watchlist("a1b2c3d4e5f60718"),
+                Some((1080, 3_000)),
+                vec![],
+            );
+            copy_line(&MediaType::Movie, &[], &rec, progress)
+        };
+        let fetching = "Movie · 1080p WEB · fetched automatically · being fetched";
+        assert_eq!(
+            line(OwnedStatus::Pending, Some(42.9)),
+            format!("{fetching}, 42% downloaded")
+        );
+        assert_eq!(line(OwnedStatus::Pending, None), fetching);
+        assert_eq!(line(OwnedStatus::Pending, Some(100.0)), fetching);
+        let checked = "Movie · 1080p WEB · fetched automatically";
+        assert_eq!(line(OwnedStatus::Verified, Some(42.9)), checked);
+        assert_eq!(line(OwnedStatus::Verified, None), checked);
+    }
+
+    /// On the page, a copy the engine's last scan saw downloading says how far it had got.
+    #[tokio::test]
+    async fn the_page_says_how_far_a_copy_being_fetched_has_got() {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        known(&r.store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
+        let rec = copy(
+            (MediaType::Movie, 1),
+            OwnedStatus::Pending,
+            Provenance::watchlist("a1b2c3d4e5f60718"),
+            Some((1080, 3_000)),
+            vec![],
+        );
+        r.store.put_owned(hash(11), rec).await.unwrap();
+        r.app.engine.note_download_progress(&hash(11), 42.9);
+
+        let (status, body) = r.page("/ui/title/m/1").await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            items(&body, "holds"),
+            vec!["Movie · 1080p WEB · fetched automatically · being fetched, 42% downloaded"]
+        );
+        reads_as_a_page_should(&body);
+    }
+
+    /// Every sentence of what is available. A show's is a movie's, naming no episode, though its
+    /// check is of its first one (the fragment route's tests check both through a real check).
+    #[test]
+    fn the_availability_sentences_are_the_same_for_a_movie_and_a_show() {
+        let known = Availability::Available {
+            best: "1080p BluRay".into(),
+        };
+        let unknown = Availability::Available {
+            best: QualitySummary::unknown().label(),
+        };
+        for (answer, text) in [
+            (&known, "Available now, up to 1080p BluRay"),
+            (&unknown, "Available now"),
+            (&Availability::Nothing, "Nothing available yet"),
+            (
+                &Availability::NoImdbId,
+                "This title cannot be fetched because it has no IMDB id",
+            ),
+            (&Availability::Unknown, "Could not check just now"),
+        ] {
+            assert_eq!(sentence(answer), text);
+            assert!(!sentence(answer).contains("episode"), "{text}");
+        }
+    }
+
+    /// The box of a title the library holds no copy of is "What is available to download". A
+    /// title on a list that no search has missed says under the sentence that the library fetches
+    /// it at its next run, before the check and after it. A title on no list, and one a search
+    /// missed, do not. The fragment route still answers the one sentence alone.
+    #[tokio::test]
+    async fn a_listed_title_with_no_copy_says_it_is_fetched_at_the_next_run() {
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![remux_2160()],
+            ..Default::default()
+        });
+        let r = rig(scraper).await;
+        let store = &r.store;
+        let now = crate::now_unix_secs();
+        known(store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
+        known(store, MediaType::Movie, 4, "Delta", Some("tt0000004")).await;
+        known(store, MediaType::Movie, 5, "Echo", Some("tt0000005")).await;
+        listed(store, &r.sam, (MediaType::Movie, 1), EntryOrigin::Ui, now).await;
+        listed(store, &r.sam, (MediaType::Movie, 5), EntryOrigin::Ui, now).await;
+        store
+            .record_fetch_miss(crate::store::movie_slot(5), now)
+            .await
+            .unwrap();
+        let heading = "<h2>What is available to download</h2>";
+        let next_run = r#"<p class="next-run">It is on a list, so the library fetches it at its next run.</p>"#;
+
+        let (_, body) = r.page("/ui/title/m/1").await;
+        assert!(body.contains(heading), "{body}");
+        assert!(
+            body.contains(&format!(
+                r#"<a href="/ui/title/m/1?check=1">Check what is available</a></p>{next_run}"#
+            )),
+            "{body}"
+        );
+        reads_as_a_page_should(&body);
+        let (_, body) = r.page("/ui/title/m/1?check=1").await;
+        assert!(
+            body.contains(&format!(
+                r#"<p class="availability">Available now, up to 4K Remux</p>{next_run}"#
+            )),
+            "{body}"
+        );
+        let resp = r.get_as(&r.token, "/ui/title/m/1/availability").await;
+        assert_eq!(
+            body_text(resp).await,
+            r#"<p class="availability">Available now, up to 4K Remux</p>"#
+        );
+
+        let (_, body) = r.page("/ui/title/m/4").await;
+        assert!(body.contains(heading), "{body}");
+        assert!(!body.contains("next-run"), "{body}");
+        let (_, body) = r.page("/ui/title/m/5").await;
+        assert!(body.contains(heading), "{body}");
+        assert!(
+            body.contains("Not found yet. The library keeps looking."),
+            "{body}"
+        );
+        assert!(!body.contains("next-run"), "{body}");
     }
 
     #[tokio::test]
@@ -1795,7 +1944,7 @@ mod tests {
         );
         assert_eq!(
             text_for(show_with_one_candidate_1080_web()).await,
-            "First episode: Available now, up to 1080p WEB"
+            "Available now, up to 1080p WEB"
         );
         assert_eq!(text_for(no_candidates()).await, "Nothing available yet");
         assert_eq!(
@@ -2464,11 +2613,7 @@ mod tests {
         let unknown = Availability::Available {
             best: QualitySummary::unknown().label(),
         };
-        assert_eq!(sentence(&MediaType::Movie, &unknown), "Available now");
-        assert_eq!(
-            sentence(&MediaType::Show, &unknown),
-            "First episode: Available now"
-        );
+        assert_eq!(sentence(&unknown), "Available now");
         // A candidate whose name gives neither a resolution nor a source.
         let untagged = RawCandidate {
             name: "Torrentio".into(),
@@ -2481,6 +2626,20 @@ mod tests {
             scraper: scraping(vec![untagged]),
             title: (MediaType::Movie, 1),
             imdb: Some("tt0000001"),
+        };
+        assert_eq!(text_for(case).await, "Available now");
+        // A show's first episode, untagged too, reads the same.
+        let untagged_episode = RawCandidate {
+            name: "Torrentio".into(),
+            description: "Bravo S01E01\nRD+".into(),
+            info_hash: "b0".into(),
+            file_idx: Some(0),
+            file_name: Some("Bravo.S01E01.mkv".into()),
+        };
+        let case = Case {
+            scraper: scraping(vec![untagged_episode]),
+            title: (MediaType::Show, 2),
+            imdb: Some("tt0000002"),
         };
         assert_eq!(text_for(case).await, "Available now");
     }

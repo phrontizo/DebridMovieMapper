@@ -738,16 +738,21 @@ A movie copy reads "Movie · 4K Remux · fetched automatically", and a show copy
 A show copy's episodes are the ones `tasks::group_owned` counts for its record: its `provides`, else its request's episode.
 One episode reads "1 episode, season 3", and a copy with none known reads "Episodes not known".
 A copy with empty provenance was "added directly", and any other was "fetched automatically".
-A copy with no recorded quality is "Unknown quality", and a `Pending` copy adds " · being checked".
+A copy with no recorded quality is "Unknown quality".
+A `Pending` copy adds " · being fetched", and " · being fetched, 42% downloaded" when the fetch engine's last scan saw it still downloading at 42.9 percent (`AcquisitionEngine::download_progress`, by the copy's hash).
+The figure is rounded down and shown only below 100, and it can be a scan interval old: the page asks the provider nothing.
+A copy the engine has no figure for, such as one the provider already held or one no scan has seen downloading since the service started, reads " · being fetched".
 No line shows a hash or a file name.
 
-For a title the library does not hold, that box is replaced by what is available.
+For a title the library does not hold, that box is replaced by "What is available to download".
 `app.js` fetches the fragment route and puts the sentence into the box with `textContent`.
 The fragment is one `<p class="availability">` holding one sentence of plain text, and the script takes only the text between its tags, so nothing fetched is parsed as markup.
 A failed fetch, or a redirect such as the one to sign-in after the session has ended, leaves the box as it was.
 Without the script, the box has a link to `?check=1`, and the page then checks while it renders.
-The sentences are "Available now, up to 4K Remux" (the quality label of the best candidate), prefixed "First episode: " for a show, "Nothing available yet", "This title cannot be fetched because it has no IMDB id", and "Could not check just now".
-When the best candidate's label is "Unknown quality", the first sentence is "Available now" alone, still with "First episode: " for a show.
+The sentences are "Available now, up to 4K Remux" (the quality label of the best candidate), "Nothing available yet", "This title cannot be fetched because it has no IMDB id", and "Could not check just now", the same for a movie and a show.
+When the best candidate's label is "Unknown quality", the first sentence is "Available now" alone.
+A title on a list that no search has missed (its card's status is `Fetching`) has a second line under the sentence, "It is on a list, so the library fetches it at its next run.", which the script leaves as it is.
+A title on no list has none, and neither has one a search missed, whose line under the name already reads "Not found yet. The library keeps looking."
 
 `title::availability` asks what the fetch engine would try first.
 It builds the request with `tasks::build_acquire_request`, passing the title record's IMDB id as the hint and season 1 episode 1 for a show, and calls `AcquisitionEngine::rank_candidates_under` with the request's reading of the configuration.
