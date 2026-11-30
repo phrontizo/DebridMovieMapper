@@ -570,7 +570,8 @@ pub(crate) fn origin_text(entry: &ListEntry, whose: Whose) -> String {
 /// How far the user has got with a title. A movie is "Watched", "Partway through" or "Not
 /// started". A show counts the regular episodes watched to the end, out of those the title record
 /// says have aired, or out of its episode count when it has no aired count; a count of zero is no
-/// count, and specials are not counted.
+/// count, and specials are not counted. It is never out of fewer than were watched: a watched
+/// episode has aired, though a record fetched days ago may not know it yet.
 pub(crate) fn progress_text(
     media_type: MediaType,
     watch: Option<&TitleWatch>,
@@ -593,7 +594,10 @@ pub(crate) fn progress_text(
             let out_of = title.and_then(|t| t.aired_episode_count.or(t.episode_count));
             match out_of.filter(|c| *c > 0) {
                 _ if n == 0 => "Not started".to_string(),
-                Some(count) => format!("{n} of {count} watched"),
+                Some(count) => {
+                    let count = usize::try_from(count).unwrap_or(usize::MAX).max(n);
+                    format!("{n} of {count} watched")
+                }
                 None => format!("{n} watched"),
             }
         }
@@ -1926,6 +1930,35 @@ mod tests {
                 Some(&aired(Some(8)))
             ),
             "3 of 8 watched"
+        );
+        // A show is never counted out of fewer episodes than were watched: an episode watched has
+        // aired, though the record, which can be days old, does not know it yet. Here a ninth
+        // episode watched against 8 aired, and a whole second season watched on its first day.
+        let eight_aired = aired(Some(8));
+        let nine: Vec<(u32, u32)> = (1..=9).map(|e| (1, e)).collect();
+        assert_eq!(
+            progress_text(MediaType::Show, Some(&watch_of(&nine)), Some(&eight_aired)),
+            "9 of 9 watched"
+        );
+        let two_seasons: Vec<(u32, u32)> = (1..=8)
+            .map(|e| (1, e))
+            .chain((1..=8).map(|e| (2, e)))
+            .collect();
+        assert_eq!(
+            progress_text(
+                MediaType::Show,
+                Some(&watch_of(&two_seasons)),
+                Some(&eight_aired)
+            ),
+            "16 of 16 watched"
+        );
+        assert_eq!(
+            progress_text(
+                MediaType::Show,
+                Some(&watch_of(&two_seasons)),
+                Some(&aired(None))
+            ),
+            "16 of 16 watched"
         );
         // Nothing aired and nothing watched reads as before; a count of zero is no count.
         assert_eq!(

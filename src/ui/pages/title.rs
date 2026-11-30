@@ -455,40 +455,41 @@ enum SeasonComing {
     On { season: u32, day: String },
     /// The season's first episode airs today.
     Today { season: u32 },
-    /// The last season has finished, and TMDB gives no day for the next.
+    /// The last season has finished, and TMDB lists the next with no day for it.
     Soon { season: u32 },
 }
 
 /// Which season a running show waits for, from `record` at `now`, in this order:
 ///
-/// 1. The next episode airs today or later, in a season after the last episode's (season 1 when
-///    nothing has aired): that season starts on the next episode's day.
-/// 2. No episode is known to air today or later, and the last episode's season has none more to
-///    air: the season after it is coming, with no day yet.
-/// 3. Otherwise a season is under way: `None`.
+/// 1. The next episode is in a season after the last episode's (season 1 when nothing has
+///    aired). On a later day, that season starts then; today, it starts today. When its day has
+///    passed, the season has started, and a season is under way: `None`.
+/// 2. No episode is known to air today or later, the last episode's season has none more to air,
+///    and TMDB lists the season after it: that season is coming, with no day yet.
+/// 3. Otherwise a season is under way, or TMDB may yet list more of it: `None`.
 ///
 /// `None` too when the record cannot tell, because it holds no last season: it was written
 /// before the field, or TMDB's last episode could not be read.
 fn season_coming(record: &TitleRecord, now: u64) -> Option<SeasonComing> {
     let last = record.last_season?;
     let today = crate::titles::utc_date(now);
-    let next = record
-        .next_episode
-        .as_ref()
-        .filter(|next| next.air_date >= today);
-    match next {
-        Some(next) if next.season > last.season => Some(if next.air_date == today {
-            SeasonComing::Today {
-                season: next.season,
+    match record.next_episode.as_ref() {
+        Some(next) if next.season > last.season => {
+            if next.air_date < today {
+                None
+            } else if next.air_date == today {
+                Some(SeasonComing::Today {
+                    season: next.season,
+                })
+            } else {
+                Some(SeasonComing::On {
+                    season: next.season,
+                    day: day_text(&next.air_date)?,
+                })
             }
-        } else {
-            SeasonComing::On {
-                season: next.season,
-                day: day_text(&next.air_date)?,
-            }
-        }),
-        Some(_) => None,
-        None => (!last.more_to_air).then(|| SeasonComing::Soon {
+        }
+        Some(next) if next.air_date >= today => None,
+        _ => (!last.more_to_air && last.next_season_listed).then(|| SeasonComing::Soon {
             season: last.season.saturating_add(1),
         }),
     }
@@ -689,10 +690,17 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
         |c| c.reason.clone(),
     );
     let on_my_list = card.as_ref().is_some_and(|c: &Card| c.on_my_list);
-    // A title on a list that the library holds no copy of, and that no search has missed.
-    let fetched_next_run = card
+    // A title on a list that the library holds no copy of, and that no search has missed, is
+    // looked for at the next run, unless it has no IMDB id, which every search needs.
+    let has_imdb_id = record
         .as_ref()
-        .is_some_and(|c| matches!(c.status, CardStatus::Fetching));
+        .and_then(|r| r.imdb_id.as_deref())
+        .is_some_and(|id| !id.trim().is_empty())
+        && !matches!(answer, Some(Availability::NoImdbId));
+    let looked_for_next_run = has_imdb_id
+        && card
+            .as_ref()
+            .is_some_and(|c| matches!(c.status, CardStatus::Fetching));
     let overview = record.as_ref().map_or("", |r| r.overview.trim());
     let (kind, next_episode) = kind_lines(&title.0, record.as_ref(), ctx.now);
     // A key that is no YouTube id is never put in a link, whoever wrote the record.
@@ -811,8 +819,8 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
                                 a href=(format!("{path}?check=1")) { "Check what is available" }
                             }
                         }
-                        @if fetched_next_run {
-                            p.next-run { "It is on a list, so the library fetches it at its next run." }
+                        @if looked_for_next_run {
+                            p.next-run { "It is on a list, so the library looks for it at its next run." }
                         }
                     }
                 }
@@ -1552,11 +1560,12 @@ mod tests {
     }
 
     /// The box of a title the library holds no copy of is "What is available to download". A
-    /// title on a list that no search has missed says under the sentence that the library fetches
-    /// it at its next run, before the check and after it. A title on no list, and one a search
-    /// missed, do not. The fragment route still answers the one sentence alone.
+    /// title on a list that no search has missed says under the sentence that the library looks
+    /// for it at its next run, before the check and after it. A title on no list, one a search
+    /// missed, and one with no IMDB id, which no run can look for, do not. The fragment route
+    /// still answers the one sentence alone.
     #[tokio::test]
-    async fn a_listed_title_with_no_copy_says_it_is_fetched_at_the_next_run() {
+    async fn a_listed_title_with_no_copy_says_the_library_looks_for_it_at_the_next_run() {
         let scraper = Arc::new(MockScraper {
             candidates: vec![remux_2160()],
             ..Default::default()
@@ -1574,7 +1583,7 @@ mod tests {
             .await
             .unwrap();
         let heading = "<h2>What is available to download</h2>";
-        let next_run = r#"<p class="next-run">It is on a list, so the library fetches it at its next run.</p>"#;
+        let next_run = r#"<p class="next-run">It is on a list, so the library looks for it at its next run.</p>"#;
 
         let (_, body) = r.page("/ui/title/m/1").await;
         assert!(body.contains(heading), "{body}");
@@ -1608,6 +1617,36 @@ mod tests {
             "{body}"
         );
         assert!(!body.contains("next-run"), "{body}");
+
+        // Movie 3 has no IMDB id in its record or at TMDB: listed, it is never looked for.
+        known(store, MediaType::Movie, 3, "Charlie", None).await;
+        listed(store, &r.sam, (MediaType::Movie, 3), EntryOrigin::Ui, now).await;
+        let (_, body) = r.page("/ui/title/m/3").await;
+        assert!(body.contains(heading), "{body}");
+        assert!(!body.contains("next-run"), "{body}");
+        let (_, body) = r.page("/ui/title/m/3?check=1").await;
+        assert!(
+            body.contains(
+                r#"<p class="availability">This title cannot be fetched because it has no IMDB id</p>"#
+            ),
+            "{body}"
+        );
+        assert!(!body.contains("next-run"), "{body}");
+    }
+
+    /// The line about the next run is spaced and dimmed by a rule of its own, beside the
+    /// availability sentence's, rather than the browser's paragraph margins.
+    #[test]
+    fn the_stylesheet_has_a_rule_for_the_next_run_line() {
+        let css = crate::ui::APP_CSS;
+        let rule = css
+            .split(".next-run {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .unwrap_or_else(|| panic!("no .next-run rule"));
+        assert!(rule.contains("margin:"), "{rule}");
+        let availability = css.find(".availability {").unwrap();
+        assert!(css.find(".next-run {").unwrap() > availability);
     }
 
     #[tokio::test]
@@ -2434,19 +2473,35 @@ mod tests {
             lines(&running(&[(1, 10)], Some((1, 3)), None), nov_30),
             (still.clone(), None)
         );
-        // A next episode whose day has passed is none: the season is finished, or under way.
+        // A next episode whose day has passed: the first of a later season means that season has
+        // started; one of the season under way is none.
         assert_eq!(
             lines(
                 &running(&[(1, 8), (2, 6)], Some((1, 8)), Some((2, 1, "2026-11-29"))),
                 nov_30
             ),
-            ("Show (season 2 coming soon)".to_string(), None)
+            (still.clone(), None)
         );
         assert_eq!(
             lines(
                 &running(&[(1, 10)], Some((1, 3)), Some((1, 4, "2026-11-29"))),
                 nov_30
             ),
+            (still.clone(), None)
+        );
+        // The next season is "coming soon" only when TMDB lists it: a season whose four listed
+        // episodes have all aired may simply have more to be announced.
+        assert_eq!(
+            lines(&running(&[(1, 4)], Some((1, 4)), None), nov_30),
+            (still.clone(), None)
+        );
+        assert_eq!(
+            lines(&running(&[(1, 4), (2, 0)], Some((1, 4)), None), nov_30),
+            ("Show (season 2 coming soon)".to_string(), None)
+        );
+        // Nothing aired, and no season listed: nothing says one is coming.
+        assert_eq!(
+            lines(&running(&[], None, None), nov_30),
             (still.clone(), None)
         );
         // Nothing aired: season 1, on its first episode's day or soon.

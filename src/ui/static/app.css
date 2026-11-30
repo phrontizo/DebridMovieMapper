@@ -933,3 +933,9 @@ form.row input[type="password"] {
 .availability {
   margin: 0;
 }
+
+.next-run {
+  margin: 0.3rem 0 0;
+  color: var(--text-dim);
+  font-size: 0.9rem;
+}

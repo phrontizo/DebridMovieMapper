@@ -284,8 +284,8 @@ pub struct AcquisitionEngine {
     progress: Arc<Mutex<HashMap<String, (f64, Instant)>>>,
     /// lowercased hash -> the download progress, in percent, the last scan saw for a `Pending` copy
     /// still downloading at the provider, for a title's page ([`Self::download_progress`]).
-    /// `observe` writes it where it runs the stall check and drops it as soon as it sees the copy
-    /// is no longer downloading. In memory only, and never held across an await.
+    /// `observe` writes it as soon as it has the copy's listing entry, and drops it as soon as it
+    /// sees the copy is no longer downloading. In memory only, and never held across an await.
     downloading: std::sync::Mutex<HashMap<String, f64>>,
     /// hash -> deferred-probe state (count + last-probe time): bounds the initial fast re-probe
     /// burst then backs off. A transient-deferring probe is never accepted unverified.
@@ -1414,9 +1414,12 @@ impl AcquisitionEngine {
                 "magnet_error" | "dead" | "error" | "virus"
             );
             // A title's page gives a copy's download progress only while the last scan saw it
-            // downloading: a checked copy, or one the provider lists as downloaded or dead, has
-            // none. A copy still downloading gets its figure at the stall check below.
-            if rec.status != OwnedStatus::Pending || dead || t.status == "downloaded" {
+            // downloading: a `Pending` copy the provider lists as neither downloaded nor dead gets
+            // this scan's figure here, whichever way the pass leaves it below, and a checked copy,
+            // or one listed as downloaded or dead, has none.
+            if rec.status == OwnedStatus::Pending && !dead && t.status != "downloaded" {
+                self.note_downloading(hash, t.progress);
+            } else {
                 self.forget_downloading(hash);
             }
             if dead {
@@ -1569,7 +1572,6 @@ impl AcquisitionEngine {
                     self.reject(config, hash, ids, rec, "Stalled", &mut deleted)
                         .await;
                 } else {
-                    self.note_downloading(hash, t.progress);
                     debug!(
                         "observe: tmdb {} hash {} downloading (status={:?}, progress={:.0}%) — waiting",
                         rec.request.tmdb_id, hash, t.status, t.progress
@@ -5759,6 +5761,78 @@ mod tests {
         eng.observe(&[torrent("tid_other", "other", "downloaded", 100.0)])
             .await;
         assert!(st.get_owned("h1".into()).await.is_some());
+        assert_eq!(eng.download_progress("h1"), None);
+    }
+
+    /// A copy listed as downloading has the last scan's figure even when `observe` leaves it
+    /// early, here because the lookup of its details fails: the figure is noted where the
+    /// listing's entry is in hand.
+    #[tokio::test]
+    async fn a_copy_whose_details_cannot_be_read_still_has_the_last_scans_progress() {
+        let st = store();
+        st.put_owned(
+            "h1".into(),
+            OwnedRecord {
+                request: req(),
+                provenance: Provenance::manual(),
+                added_at: now_secs(),
+                status: OwnedStatus::Pending,
+                provides: vec![],
+                quality: None,
+            },
+        )
+        .await
+        .unwrap();
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            fail_info_ids: std::collections::HashSet::from(["tid_h1".to_string()]),
+            ..Default::default()
+        });
+        let eng = engine_dead(
+            provider,
+            Arc::new(MockScraper::default()),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+            3600,
+        );
+        eng.observe(&[torrent("tid_h1", "h1", "downloading", 42.9)])
+            .await;
+        assert_eq!(eng.download_progress("h1"), Some(42.9));
+        eng.observe(&[torrent("tid_h1", "h1", "downloading", 50.0)])
+            .await;
+        assert_eq!(eng.download_progress("h1"), Some(50.0));
+    }
+
+    /// A copy rejected for a stall has no figure: the rejection drops it, though the scan noted
+    /// the copy downloading just before.
+    #[tokio::test]
+    async fn a_copy_rejected_for_a_stall_has_no_progress() {
+        let st = store();
+        st.put_owned(
+            "h1".into(),
+            OwnedRecord {
+                request: req(),
+                provenance: Provenance::manual(),
+                added_at: now_secs(),
+                status: OwnedStatus::Pending,
+                provides: vec![],
+                quality: None,
+            },
+        )
+        .await
+        .unwrap();
+        let eng = AcquisitionEngine::new(
+            provider_returning("downloading", "h1"),
+            Arc::new(MockScraper::default()),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+            // A stall timeout of 0: the first scan finds the copy stalled.
+            config_with(prefs(), 5, 0, 600),
+        );
+        eng.observe(&[torrent("tid_h1", "h1", "downloading", 42.9)])
+            .await;
+        assert!(st.get_owned("h1".into()).await.is_none());
         assert_eq!(eng.download_progress("h1"), None);
     }
 

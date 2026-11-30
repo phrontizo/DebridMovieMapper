@@ -178,8 +178,9 @@ pub struct TitleCard {
     /// that lists no seasons, and for one whose last episode cannot be read.
     pub aired_episode_count: Option<u32>,
     /// The season of the last episode to air, by the same `last_episode_to_air`; `None` for a
-    /// movie, for a show that lists no seasons, for one whose last episode cannot be read, and for
-    /// one whose last episode is in a season TMDB does not list.
+    /// movie, for a show that lists no seasons, for one whose last episode cannot be read or was a
+    /// special, and for one whose last episode is in a season TMDB does not list or lists with no
+    /// episode count.
     pub last_season: Option<LastSeason>,
     /// A show's next episode, when TMDB lists one with a date; `None` for a movie.
     pub next_episode: Option<NextEpisode>,
@@ -206,6 +207,10 @@ pub struct LastSeason {
     pub season: u32,
     /// Whether TMDB lists more episodes of that season than have aired. False for season 0.
     pub more_to_air: bool,
+    /// Whether TMDB's list of seasons holds the season after it, with episodes or not. False in a
+    /// record written before the field.
+    #[serde(default)]
+    pub next_season_listed: bool,
 }
 
 /// The error a request returns while the client has no key: a 401, as TMDB answers a rejected
@@ -899,17 +904,21 @@ fn season_episode_count(season: &serde_json::Value) -> Option<u64> {
     season.get("episode_count").and_then(|n| n.as_u64())
 }
 
-/// A show's last regular episode to air, as `last_episode_to_air` gives it.
+/// What `last_episode_to_air` says of a show's regular episodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LastAired {
     /// TMDB lists no last episode: none has aired.
     Nothing,
     /// The last episode to air, in a season above 0.
     Episode { season: u64, episode: u64 },
+    /// The last episode to air was a special (season 0), and `next_episode_to_air` gives the next
+    /// regular episode: every regular episode before that one has aired.
+    BeforeNext { season: u64, episode: u64 },
 }
 
-/// A show's `last_episode_to_air`. `None` when it cannot be read: it has no season or no episode
-/// number, or it is in season 0, which says nothing of the regular episodes.
+/// A show's `last_episode_to_air`. A special in season 0 says nothing of the regular episodes, so
+/// for one the next episode to air is read instead. `None` when it cannot be read: no season or no
+/// episode number, or a special with no next regular episode that has both.
 fn parse_last_aired(v: &serde_json::Value) -> Option<LastAired> {
     let last = match v.get("last_episode_to_air") {
         None | Some(serde_json::Value::Null) => return Some(LastAired::Nothing),
@@ -917,40 +926,70 @@ fn parse_last_aired(v: &serde_json::Value) -> Option<LastAired> {
     };
     let season = last.get("season_number")?.as_u64()?;
     let episode = last.get("episode_number")?.as_u64()?;
-    (season > 0).then_some(LastAired::Episode { season, episode })
+    if season > 0 {
+        return Some(LastAired::Episode { season, episode });
+    }
+    let next = v.get("next_episode_to_air")?;
+    let season = next.get("season_number")?.as_u64()?;
+    let episode = next.get("episode_number")?.as_u64()?;
+    (season > 0).then_some(LastAired::BeforeNext { season, episode })
 }
 
 /// How many regular episodes of a show have aired when `last` is the last to air, from the episode
-/// counts of `seasons`, never more than `total`. They are every episode of the seasons above 0
-/// before the last episode's season, and that season's episodes up to its number. A show numbered
-/// straight through gives a later season's episodes numbers above that season's count, and then
-/// the number is the count.
+/// counts of `seasons`, never more than `total`: those up to and including the last episode
+/// ([`episodes_up_to`]), or up to the one before the next when the last was a special.
 fn aired_episode_count(last: LastAired, seasons: &[serde_json::Value], total: u32) -> u32 {
-    let LastAired::Episode { season, episode } = last else {
-        return 0;
-    };
-    let (before, in_its_season) = episodes_around(season, seasons);
-    let aired = match in_its_season {
-        Some(count) if episode > count => episode,
-        _ => before.saturating_add(episode),
+    let aired = match last {
+        LastAired::Nothing => 0,
+        LastAired::Episode { season, episode } => episodes_up_to(season, episode, seasons),
+        LastAired::BeforeNext { season, episode } => {
+            episodes_up_to(season, episode, seasons).saturating_sub(1)
+        }
     };
     u32::try_from(aired.min(u64::from(total))).unwrap_or(total)
 }
 
-/// The season of `last`, and whether `seasons` lists more of its episodes than have aired: the
-/// episodes aired in it are the last one's number, or, numbered straight through, that number less
-/// the episodes of the seasons before. Season 0, with none to come, when no episode has aired.
-/// `None` when TMDB does not list the last episode's season.
+/// How many regular episodes run up to and including `episode` of `season`: every episode of the
+/// seasons above 0 before it, and its own number. For a show numbered straight through, the number
+/// alone ([`numbered_straight_through`]).
+fn episodes_up_to(season: u64, episode: u64, seasons: &[serde_json::Value]) -> u64 {
+    let (before, in_its_season) = episodes_around(season, seasons);
+    if numbered_straight_through(episode, before, in_its_season) {
+        episode
+    } else {
+        before.saturating_add(episode)
+    }
+}
+
+/// Whether an episode's number counts every episode of the show rather than its season's: it is
+/// above its season's count, and above the episodes of the seasons before, as the number of a later
+/// season's episode is when a show is numbered straight through. Episode 8 of a season of 5, after
+/// a season of 20, is not: it is read season by season.
+fn numbered_straight_through(episode: u64, before: u64, in_its_season: Option<u64>) -> bool {
+    in_its_season.is_some_and(|count| episode > count) && episode > before
+}
+
+/// The season of `last`, whether `seasons` lists more of its episodes than have aired, and whether
+/// it lists the season after it. The episodes aired in it are the last one's number, or, numbered
+/// straight through, that number less the episodes of the seasons before. Season 0, with none to
+/// come, when no episode has aired. `None` when TMDB does not list the last episode's season or
+/// gives it no episode count, and when the last episode was a special.
 fn season_of_last_aired(last: LastAired, seasons: &[serde_json::Value]) -> Option<LastSeason> {
-    let LastAired::Episode { season, episode } = last else {
-        return Some(LastSeason {
-            season: 0,
-            more_to_air: false,
-        });
+    let listed = |season: u64| seasons.iter().any(|s| season_number(s) == season);
+    let (season, episode) = match last {
+        LastAired::Nothing => {
+            return Some(LastSeason {
+                season: 0,
+                more_to_air: false,
+                next_season_listed: listed(1),
+            })
+        }
+        LastAired::BeforeNext { .. } => return None,
+        LastAired::Episode { season, episode } => (season, episode),
     };
     let (before, in_its_season) = episodes_around(season, seasons);
     let count = in_its_season?;
-    let aired_in_it = if episode > count {
+    let aired_in_it = if numbered_straight_through(episode, before, in_its_season) {
         episode.saturating_sub(before)
     } else {
         episode
@@ -958,6 +997,7 @@ fn season_of_last_aired(last: LastAired, seasons: &[serde_json::Value]) -> Optio
     Some(LastSeason {
         season: u32::try_from(season).ok()?,
         more_to_air: aired_in_it < count,
+        next_season_listed: listed(season.saturating_add(1)),
     })
 }
 
@@ -1254,6 +1294,64 @@ mod tests {
         );
     }
 
+    /// When the last episode to air is a special, the count runs to the episode before the next
+    /// one to air. An episode number is read as numbered straight through only when it is above
+    /// the episodes of the seasons before its own.
+    #[test]
+    fn parse_title_card_counts_past_a_special_and_reads_straight_through_numbers_with_care() {
+        let season = |number: u64, count: u64| serde_json::json!({"season_number":number,"episode_count":count});
+        let episode = |season: u64, episode: u64| serde_json::json!({"season_number":season,"episode_number":episode});
+        let aired =
+            |seasons: Vec<serde_json::Value>, last: serde_json::Value, next: serde_json::Value| {
+                parse_title_card(
+                    &serde_json::json!({"name":"Show","seasons":seasons,
+                    "last_episode_to_air":last,"next_episode_to_air":next}),
+                    MediaType::Show,
+                )
+                .aired_episode_count
+            };
+        let with_specials = || vec![season(0, 3), season(1, 8), season(2, 6)];
+
+        // A special aired between seasons 1 and 2, and season 2 starts next: all of season 1.
+        assert_eq!(
+            aired(with_specials(), episode(0, 3), episode(2, 1)),
+            Some(8)
+        );
+        // A special aired during season 1, and its episode 5 is next.
+        assert_eq!(
+            aired(with_specials(), episode(0, 3), episode(1, 5)),
+            Some(4)
+        );
+        // Never above the total: the next episode is in a season TMDB does not list.
+        assert_eq!(
+            aired(with_specials(), episode(0, 3), episode(3, 1)),
+            Some(14)
+        );
+        // With no next episode, one that cannot be read, or another special, there is no count.
+        for next in [
+            serde_json::Value::Null,
+            serde_json::json!({"season_number":2}),
+            episode(0, 4),
+        ] {
+            assert_eq!(
+                aired(with_specials(), episode(0, 3), next.clone()),
+                None,
+                "{next}"
+            );
+        }
+        // Seasons of 20 and 5, with episode 8 of season 2 the last to air: 8 is above the
+        // season's count but not above the 20 before it, so it is read season by season (28),
+        // and never above the 25 listed.
+        assert_eq!(
+            aired(
+                vec![season(1, 20), season(2, 5)],
+                episode(2, 8),
+                serde_json::Value::Null
+            ),
+            Some(25)
+        );
+    }
+
     /// A show's card holds the season of its last episode to air and whether that season lists
     /// episodes that have not aired, from the same `last_episode_to_air` as the aired count.
     #[test]
@@ -1266,10 +1364,12 @@ mod tests {
                 serde_json::json!({"name":"Show","seasons":seasons,"last_episode_to_air":last}),
             )
         };
-        let at = |season: u32, more_to_air: bool| {
+        // The season, whether more of it is to air, and whether TMDB lists the season after it.
+        let at = |season: u32, more_to_air: bool, next_season_listed: bool| {
             Some(LastSeason {
                 season,
                 more_to_air,
+                next_season_listed,
             })
         };
 
@@ -1281,7 +1381,7 @@ mod tests {
                 "last_episode_to_air":{"season_number":1,"episode_number":8,"air_date":"2024-03-28"},
                 "next_episode_to_air":{"season_number":2,"episode_number":1,"air_date":"2027-01-14"}})
             ),
-            at(1, false)
+            at(1, false, true)
         );
         // TMDB's tv 118642: season 1 of 8 aired, season 2 listed with no episode and no date.
         assert_eq!(
@@ -1292,34 +1392,53 @@ mod tests {
                 "last_episode_to_air":{"season_number":1,"episode_number":8,"air_date":"2024-05-02"},
                 "next_episode_to_air":null})
             ),
-            at(1, false)
+            at(1, false, true)
         );
         // A season under way, and one numbered straight through, under way and finished.
-        assert_eq!(card(vec![season(1, 10)], episode(1, 3)), at(1, true));
+        assert_eq!(card(vec![season(1, 10)], episode(1, 3)), at(1, true, false));
         assert_eq!(
             card(vec![season(1, 10), season(2, 10)], episode(2, 3)),
-            at(2, true)
+            at(2, true, false)
         );
         assert_eq!(
             card(vec![season(1, 12), season(2, 12)], episode(2, 20)),
-            at(2, true)
+            at(2, true, false)
         );
         assert_eq!(
             card(vec![season(1, 12), season(2, 12)], episode(2, 24)),
-            at(2, false)
+            at(2, false, false)
         );
+        // An episode number above its season's count but not above the seasons before is read
+        // season by season: episode 8 of a season of 5 has none more to air.
+        assert_eq!(
+            card(vec![season(1, 20), season(2, 5)], episode(2, 8)),
+            at(2, false, false)
+        );
+        // All four listed episodes aired, and the next season listed or not.
+        assert_eq!(
+            card(vec![season(1, 4), season(2, 0)], episode(1, 4)),
+            at(1, false, true)
+        );
+        assert_eq!(card(vec![season(1, 4)], episode(1, 4)), at(1, false, false));
         // Specials are not a season here.
         assert_eq!(
             card(vec![season(0, 5), season(1, 8)], episode(1, 8)),
-            at(1, false)
+            at(1, false, false)
         );
-        // Nothing aired is season 0, with nothing more of it to air.
+        // Nothing aired is season 0, with nothing more of it to air; season 1 comes after it.
         assert_eq!(
             card(vec![season(1, 8)], serde_json::Value::Null),
-            at(0, false)
+            at(0, false, true)
         );
         // The record cannot tell: a last episode that cannot be read, one in a season TMDB does
-        // not list, a show that lists no seasons, and a movie.
+        // not list or lists with no episode count, a show that lists no seasons, and a movie.
+        assert_eq!(
+            card(
+                vec![season(1, 8), serde_json::json!({"season_number":2})],
+                episode(2, 1)
+            ),
+            None
+        );
         for last in [
             serde_json::json!({"season_number":1}),
             serde_json::json!({"episode_number":3}),

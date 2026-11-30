@@ -20,12 +20,14 @@ A show's `episode_count` is the sum of `seasons[].episode_count` over seasons nu
 Its `aired_episode_count` is how many of those have aired, from the same response: `parse_last_aired` reads `last_episode_to_air` once, and `aired_episode_count` counts from it.
 Every episode of the seasons above 0 before the last episode's season has aired, and so have that season's episodes up to the last one's number.
 A show numbered straight through gives a later season's episodes numbers above that season's count, and then the episode number is the count.
+That reading needs the number to be above the episodes of the seasons before its own too, so episode 8 of a season of 5, after a season of 20, is read season by season (`numbered_straight_through`).
 The count is never more than `episode_count`, and a show with no last episode has aired none.
-A last episode with no season or episode number, or one in season 0, which says nothing of the regular episodes, gives no aired count, and so does a response that lists no seasons (`parse_title_card_counts_the_regular_episodes_that_have_aired`).
-From the same reading, `last_season` (a `LastSeason`) holds the season of the last episode to air and whether TMDB lists more episodes of that season than have aired.
+A last episode in season 0, a special, says nothing of the regular episodes, so the count then runs to the episode before `next_episode_to_air`: that episode counted as a last one would be, less one, never above the total (`parse_title_card_counts_past_a_special_and_reads_straight_through_numbers_with_care`).
+A last episode with no season or episode number, a special with no next regular episode that has both, and a response that lists no seasons give no aired count (`parse_title_card_counts_the_regular_episodes_that_have_aired`).
+From the same reading, `last_season` (a `LastSeason`) holds the season of the last episode to air, whether TMDB lists more episodes of that season than have aired, and whether its list of seasons holds the season after it (`next_season_listed`).
 The episodes aired in that season are the last one's number, or, for a show numbered straight through, that number less the episodes of the seasons before it.
-A show with nothing aired gives season 0 with none more to air.
-`last_season` is `None` when the aired count is, and when the last episode's season is not in the response's `seasons` (`parse_title_card_reads_the_season_of_the_last_episode_to_air`).
+A show with nothing aired gives season 0 with none more to air, and the season after it is season 1.
+`last_season` is `None` when the aired count is, when the last episode was a special, and when the last episode's season is not in the response's `seasons` or is listed there with no episode count (`parse_title_card_reads_the_season_of_the_last_episode_to_air`).
 `poster(size, file)` fetches an image from the image host (`image_base`, default `https://image.tmdb.org/t/p`) with a plain GET.
 It does not use the API's pacing or retry budget, and any non-2xx status is an error.
 It returns an error without a request when `size` or `file` is empty or contains `/`, `\`, `..`, `?`, `#` or `%`.

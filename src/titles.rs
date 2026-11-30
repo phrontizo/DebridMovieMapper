@@ -9,10 +9,11 @@ use tracing::debug;
 pub const TITLE_MAX_AGE_SECS: u64 = 7 * 86_400;
 
 /// What a record fetched by this build holds. Version 1 added the next episode and the trailer,
-/// version 2 the aired episode count, and version 3 the season of the last episode to air. A
-/// record below it was written before the details a title's own page shows were all fetched, so
-/// that page fetches it again ([`ensure_title_for_page`]).
-pub const TITLE_DETAILS_VERSION: u8 = 3;
+/// version 2 the aired episode count, version 3 the season of the last episode to air, and
+/// version 4 whether TMDB lists the season after it. A record below it was written before the
+/// details a title's own page shows were all fetched, so that page fetches it again
+/// ([`ensure_title_for_page`]), and so does the daily refresh ([`refresh_titles`]).
+pub const TITLE_DETAILS_VERSION: u8 = 4;
 
 /// TMDB details of one title, cached by `Store`. A movie and a show share this shape.
 ///
@@ -129,8 +130,8 @@ pub async fn ensure_title(
 
 /// [`ensure_title`] for a title's own page, which shows the next episode, the season coming, the
 /// trailer and the watched count out of the aired episodes. It also fetches again a record written
-/// before those were fetched, and one whose next episode has aired since (`current_for_page`). The list rules and the other pages use [`ensure_title`], so neither
-/// costs them a request.
+/// before those were fetched, and one whose next episode has aired since (`current_for_page`).
+/// The list rules and the other pages use [`ensure_title`], so neither costs them a request.
 pub async fn ensure_title_for_page(
     store: &Store,
     tmdb: &TmdbClient,
@@ -166,11 +167,13 @@ async fn ensure(
     }
 }
 
-/// Refresh every title whose record is absent or at least TITLE_MAX_AGE_SECS old. A permanent
-/// failure (a 4xx such as a 404) skips that title; the first transient one ends the pass, so a TMDB
-/// outage costs one title's retry budget, not one per title. `stop` is asked before each fetch and
-/// ends the pass when it holds (the scan loop's daily maintenance stops so for a waiting switch to
-/// another debrid account). Returns how many records were refreshed.
+/// Refresh every title whose record is absent, at least TITLE_MAX_AGE_SECS old, or written by a
+/// build that fetched fewer details (`details_version` below [`TITLE_DETAILS_VERSION`]), so a page
+/// that reads the stored record without fetching has this build's details after one pass. A
+/// permanent failure (a 4xx such as a 404) skips that title; the first transient one ends the
+/// pass, so a TMDB outage costs one title's retry budget, not one per title. `stop` is asked before
+/// each fetch and ends the pass when it holds (the scan loop's daily maintenance stops so for a
+/// waiting switch to another debrid account). Returns how many records were refreshed.
 pub async fn refresh_titles(
     store: &Store,
     tmdb: &TmdbClient,
@@ -178,7 +181,9 @@ pub async fn refresh_titles(
     now: u64,
     stop: impl Fn() -> bool,
 ) -> usize {
-    let skip = |rec: Option<&TitleRecord>| rec.is_some_and(|r| young(r, now));
+    let skip = |rec: Option<&TitleRecord>| {
+        rec.is_some_and(|r| young(r, now) && r.details_version >= TITLE_DETAILS_VERSION)
+    };
     fetch_where(store, tmdb, titles, now, skip, stop)
         .await
         .fetched
@@ -744,7 +749,8 @@ mod tests {
                 "Show",
                 Some(crate::tmdb_client::LastSeason {
                     season: 1,
-                    more_to_air: false
+                    more_to_air: false,
+                    next_season_listed: true,
                 }),
                 TITLE_DETAILS_VERSION
             )
@@ -752,6 +758,84 @@ mod tests {
         assert_eq!(store.get_title(MediaType::Show, 9).await, Some(rec));
         ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 120).await;
         assert_eq!(server.hits("/tv/9"), 1);
+    }
+
+    /// A row the build before the next season was read wrote (details version 3) reads as if TMDB
+    /// listed no next season, which leaves the page's line at "still running", and a title's own
+    /// page fetches it again for the fact.
+    #[tokio::test]
+    async fn a_row_from_before_the_next_season_reads_without_it_and_the_page_fetches_it_again() {
+        let row = format!(
+            r#"{{"title":"Old","status":"Returning","overview":"","poster_path":null,"imdb_id":null,
+                "episode_count":8,"aired_episode_count":8,"fetched_at":{},
+                "last_season":{{"season":1,"more_to_air":false}},"details_version":3}}"#,
+            nov(28)
+        );
+        let old: TitleRecord = serde_json::from_str(&row).unwrap();
+        assert_eq!(
+            old.last_season.map(|l| (l.season, l.next_season_listed)),
+            Some((1, false))
+        );
+        assert!(old.details_version < TITLE_DETAILS_VERSION);
+        let server = spawn(vec![(
+            SHOW,
+            Reply::json(
+                r#"{"name":"Show","status":"Returning Series",
+                "seasons":[{"season_number":1,"episode_count":8},{"season_number":2,"episode_count":0}],
+                "last_episode_to_air":{"season_number":1,"episode_number":8}}"#,
+            ),
+        )])
+        .await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let store = Store::in_memory();
+        store.put_title(MediaType::Show, 9, old).await.unwrap();
+        let rec = ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 60)
+            .await
+            .unwrap();
+        assert_eq!(server.hits("/tv/9"), 1);
+        assert_eq!(rec.last_season.map(|l| l.next_season_listed), Some(true));
+    }
+
+    /// The daily refresh fetches again a record a week old, and also a younger one written before
+    /// the details this build fetches, so the watchlist page does not keep an older count for a
+    /// week. A young record at this build's version is left alone.
+    #[tokio::test]
+    async fn refresh_titles_fetches_a_record_from_an_older_build_however_young() {
+        let card =
+            |id: u64| format!("/movie/{id}?api_key=k&append_to_response=external_ids%2Cvideos");
+        let server = spawn(vec![
+            (card(1).as_str(), Reply::json(r#"{"title":"One"}"#)),
+            (card(2).as_str(), Reply::json(r#"{"title":"Two"}"#)),
+        ])
+        .await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let store = Store::in_memory();
+        let now = 1_000_000;
+        let young = |version: u8| TitleRecord {
+            title: "Stored".into(),
+            fetched_at: now - 60,
+            details_version: version,
+            ..Default::default()
+        };
+        store
+            .put_title(MediaType::Movie, 1, young(TITLE_DETAILS_VERSION - 1))
+            .await
+            .unwrap();
+        store
+            .put_title(MediaType::Movie, 2, young(TITLE_DETAILS_VERSION))
+            .await
+            .unwrap();
+        let titles = [(MediaType::Movie, 1), (MediaType::Movie, 2)];
+
+        assert_eq!(
+            refresh_titles(&store, &tmdb, &titles, now, || false).await,
+            1
+        );
+        assert_eq!((server.hits("/movie/1"), server.hits("/movie/2")), (1, 0));
+        assert_eq!(
+            store.get_title(MediaType::Movie, 1).await.unwrap().title,
+            "One"
+        );
     }
 
     /// The page's record is fetched again once the next episode it names has aired, and only

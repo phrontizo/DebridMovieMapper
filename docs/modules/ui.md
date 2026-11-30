@@ -672,7 +672,8 @@ Progress is "Watched", "Partway through" or "Not started" for a movie.
 For a show it is "12 of 32 watched", out of the regular episodes the title record says have aired (`aired_episode_count`), so a season TMDB lists that has not aired yet is not counted.
 A record with no aired count counts out of its episode count, every regular episode TMDB lists.
 It is "12 watched" when the record has neither count, or a count of zero, and "Not started" when no regular episode is watched; specials are not counted.
-The watchlist page reads the stored record without fetching it, so a record fetched before the aired count counts out of every listed episode until it is fetched again: when the title's page is opened, or by the daily refresh once the record is a week old.
+A show is never counted out of fewer episodes than the user has watched: a watched episode has aired, though a record fetched days ago may not know it yet, so a user who has watched nine episodes of a show whose record says eight have aired reads "9 of 9 watched".
+The watchlist page reads the stored record without fetching it, so a record from an older build counts as that build did until it is fetched again: when the title's page is opened, or at the next daily refresh, which fetches such a record however young it is (`titles.md`).
 How the entry got there is "Added in the UI, 2 Nov", "Added when you started watching, 26 Nov", "Imported from Trakt", "Added at setup" or "Added to the library directly, 27 Nov".
 "Added in the UI" names nobody, because an admin can add an entry to another user's list and the entry does not record who added it.
 `origin_text` takes whose entry it is (`Whose`): for another user's entry, a title's page says "Added when they started watching, 26 Nov", and every other sentence is the same.
@@ -710,14 +711,16 @@ It shows the poster, the name and year, whether the title is a movie or a show, 
 The line under the name reads "Movie", "Show (ended)" (TMDB's ended or cancelled), a running show's line (returning, or in production), or "Show" alone for a show TMDB lists as planned or as a pilot, one with a status the service does not read, and one with no status in its record.
 A running show's line says which season is coming, from the record's next episode and the season of its last episode to air (`kind_lines` and `season_coming`), taking the first case that holds:
 
-1. The next episode airs today or later, by the date in UTC, in a season after the last episode's: "Show (season 2 coming on 14 Jan 2027)", or "Show (season 2 starts today)" on the day.
+1. The next episode is in a season after the last episode's. On a later day, by the date in UTC, the line reads "Show (season 2 coming on 14 Jan 2027)", and on the day itself "Show (season 2 starts today)".
    A show with nothing aired yet waits for season 1, so its first episode's day gives "Show (season 1 coming on 1 Feb 2027)".
-2. No episode is known to air today or later, and every episode TMDB lists of the last episode's season has aired: "Show (season 2 coming soon)", one season after the last episode's, or "Show (season 1 coming soon)" when nothing has aired.
+   Once that day has passed, the season has started, and the line reads "Show (still running)".
+2. No episode is known to air today or later, every episode TMDB lists of the last episode's season has aired, and TMDB lists the season after it: "Show (season 2 coming soon)", or "Show (season 1 coming soon)" when nothing has aired and TMDB lists a season 1.
+   TMDB often lists only the episodes announced so far, so a season whose listed episodes have all aired, with no later season listed, may still be under way, and its line stays "Show (still running)".
 3. Otherwise a season is under way, and the line reads "Show (still running)".
 
 The line reads "Show (still running)" too when the record holds no last season, so it cannot tell which case holds: a record fetched before it held one, or one for which TMDB's answer gave none, such as a last episode without an episode number (`tmdb_client.md`).
 A show whose record names a next episode gets a second line: "S01E05 airs on 30 Nov 2026", or "S01E05 airs today"; once the episode's day has passed, by the date in UTC, the line is gone.
-It is left out in case 1, where the line above already names the day.
+It is left out when the line above names the day a season starts.
 A title whose record has a trailer links to it under the overview, "Trailer on YouTube", opening `https://www.youtube.com/watch?v={key}` in a new tab with `rel="noopener noreferrer"`.
 A stored key that is no YouTube id (`tmdb_client::is_youtube_key`) is never put in the link.
 A viewer who does not list the title gets "Add to my list".
@@ -751,8 +754,9 @@ A failed fetch, or a redirect such as the one to sign-in after the session has e
 Without the script, the box has a link to `?check=1`, and the page then checks while it renders.
 The sentences are "Available now, up to 4K Remux" (the quality label of the best candidate), "Nothing available yet", "This title cannot be fetched because it has no IMDB id", and "Could not check just now", the same for a movie and a show.
 When the best candidate's label is "Unknown quality", the first sentence is "Available now" alone.
-A title on a list that no search has missed (its card's status is `Fetching`) has a second line under the sentence, "It is on a list, so the library fetches it at its next run.", which the script leaves as it is.
-A title on no list has none, and neither has one a search missed, whose line under the name already reads "Not found yet. The library keeps looking."
+A title on a list that no search has missed (its card's status is `Fetching`), and whose record holds an IMDB id, has a second line under the sentence, "It is on a list, so the library looks for it at its next run.", which the script leaves as it is.
+`.next-run` in `app.css` spaces that line from the sentence and dims it, in the colour the line under a title's name takes.
+A title on no list has none, and neither has one a search missed, whose line under the name already reads "Not found yet. The library keeps looking.", nor one with no IMDB id, which no search can look for and whose check answers "This title cannot be fetched because it has no IMDB id".
 
 `title::availability` asks what the fetch engine would try first.
 It builds the request with `tasks::build_acquire_request`, passing the title record's IMDB id as the hint and season 1 episode 1 for a show, and calls `AcquisitionEngine::rank_candidates_under` with the request's reading of the configuration.
