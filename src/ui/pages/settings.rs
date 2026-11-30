@@ -48,7 +48,9 @@ mod connections;
 /// For setup's tests of the sentence above a connection that cannot be used.
 #[cfg(test)]
 pub(crate) use connections::TOKEN_UNUSABLE;
-use connections::{confirm, save_connection, CONFIRM, CONFIRMATION_GONE};
+use connections::{
+    confirm, save_connection, several_films_left_behind, CONFIRM, CONFIRMATION_GONE,
+};
 pub(crate) use connections::{
     connection_outcome, test_stored, unusable, Outcome, PendingChange, PendingMoves, Saver,
     SETUP_LIBRARY_BUSY, SETUP_SYNC_BUSY,
@@ -1228,18 +1230,21 @@ async fn show(
 }
 
 /// The line that says how far a move to another debrid account has got (rule 36): how many
-/// releases were brought over, how many given up and how many still wait, and for a finished move
-/// a button that dismisses the line. `None` for no move, or one dismissed.
+/// releases were brought over, how many given up and how many still wait, how many copies that
+/// hold several films it left in the old account when there are any, and for a finished move a
+/// button that dismisses the line. `None` for no move, or one dismissed.
 fn move_line(state: &MoveState) -> Option<Markup> {
     if !is_shown(state) {
         return None;
     }
     let (brought, given_up, waiting) = (state.brought_over, state.given_up, state.waiting.len());
+    let left_behind = several_films_left_behind(state.several_films_left);
     Some(if waiting > 0 {
         html! {
             p.notice role="status" id="move" {
                 (format!("The library is moving to the new account: {brought} brought over, \
                           {given_up} given up and {waiting} still waiting."))
+                @if let Some(left_behind) = &left_behind { " " (left_behind) }
             }
         }
     } else {
@@ -1248,6 +1253,7 @@ fn move_line(state: &MoveState) -> Option<Markup> {
                 (format!("The library has moved to the new account: {brought} brought over and \
                           {given_up} given up. A listed title whose release was given up is \
                           searched for as any title the library lacks."))
+                @if let Some(left_behind) = &left_behind { " " (left_behind) }
             }
             form method="post" action=(MOVE_SEEN) {
                 button type="submit" { "Dismiss" }
@@ -2461,6 +2467,7 @@ mod tests {
             }],
             brought_over: 3,
             given_up: 1,
+            ..MoveState::default()
         };
         save_state(&f.store, &running).await.unwrap();
         let (_, body) = f.get("/ui/settings").await;

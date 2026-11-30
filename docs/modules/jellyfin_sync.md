@@ -37,6 +37,7 @@ A row of another server has every item marked as still to be written to this one
 Each update then goes through `TitleWatch::take_report`, so an item still unwritten keeps its mark against a report that it is unplayed and takes the merge of rule 42 (rule 41, `an_unplayed_report_clears_a_stored_mark_only_once_it_is_written`).
 With no server named, or no record, it is `merge_watch`, and a record that cannot be read fails the sync and writes nothing.
 `merge_reading` writes only the titles whose state changed, so a reading that repeats the store writes nothing, and `store_reading` and `sync_user` return how many titles' items changed.
+Such a reading, its rows reckoned against the server already, opens no write transaction either, since `merge_reading` works the merge out in a read transaction first (`store.md`, `a_reading_that_changes_nothing_opens_no_write_transaction`).
 The lock is never held across a Jellyfin request.
 A link reads Jellyfin holding no lock too, and writes its removals, its reading and the user record in one transaction under the lock, so `store_reading` sees a link either whole or not at all.
 A caller must not hold it, since the lock is a `tokio` mutex that one task cannot take twice; neither `sync_all` nor the users page's add does.

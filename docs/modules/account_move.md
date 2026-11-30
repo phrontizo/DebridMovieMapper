@@ -18,6 +18,7 @@ It takes these steps in order:
 4. It builds the new clients (`AppState::build_settings`); a client that cannot be built changes nothing.
 5. It makes the move's state (`next_state`): every owned record as an item (`plan`), and every release a move still running waits for, each release once, less those of a title that is leaving, counted afresh (rule 36, `a_second_move_starts_from_the_copies_held_then_and_the_releases_still_waiting`).
    Each item an owned record gives notes whether its title is on no list at that moment (`MoveItem::on_no_list`), and a release carried over from a move still running keeps the note it was given when that move noted it.
+   A film's copy whose release holds several films is left out and counted (`MoveState::several_films_left`), as `plan` below describes; the stored identifications that tell such a release are read here, before the transaction forgets them (`Store::try_all_matches`).
    Before first-start setup is finished the state notes nothing, since no list exists yet and setup's library step reads the new account; the old account's records are forgotten all the same (`before_setup_a_move_notes_nothing_and_forgets_the_old_account`).
 6. In one store transaction (`Store::begin_account_move`, `store.md`) it stores the state, forgets everything the store keeps for the old account and saves the record; a failure changes nothing (`a_move_that_cannot_build_or_save_changes_nothing`).
 7. It puts the new clients in place and sets the configuration (`AppState::put_built`), counts the account as changed and forgets what the engine and the repair manager keep by the old account's ids (`AppState::account_changed`), empties the served tree (`tasks::empty_vfs`), and nudges the scan loop and the move's job (`AppState::scan_nudge`).
@@ -34,8 +35,18 @@ A task that panics answers as a save that failed, and the panic is logged at err
 `plan(owned, leaving)` turns each owned record into a `MoveItem`: its hash (lowercased), its request, its provenance, the episodes it supplies and its quality, in the order the records are read, leaving out a copy whose title is leaving (rule 30); two copies of one title are both noted.
 A show request that names no episode, as an account-mirror season pack's does, names the first episode the copy supplies instead, since `observe` checks a show's copy by the file of its requested episode (`every_copy_becomes_an_item_except_those_of_a_leaving_title`).
 
+A film's copy whose release holds several films (more than one selected video of feature size, `tasks::multi_feature_hashes` over the stored identifications) is left out of the plan and counted (`Plan::several_films`).
+The account mirror records such a copy as one film's copy, and the rest of the service protects it: the watchlist rule exempts its film from removal, and the upgrade engine keeps it out of the movie path.
+Brought over, it would be added to the new account and checked there, and `observe` would reject it as a pack of several films, delete it there, blacklist it for the one recorded film and fetch a single film in its place, so the other films would leave the library.
+The move therefore adds nothing, deletes nothing, blacklists nothing and fetches nothing for such a copy, and it stays in the old account, which a move never deletes from.
+An admin can add it to the new account by hand, and the account mirror then takes it up as it takes up anything already in an account.
+The film it was recorded for has no copy in the new account and does not wait in the move, so while it is on a list the list rules fetch it as any listed title the library lacks.
+A show's copy is never left out for this, since a season pack holds several feature-sized files by nature, and a copy of several films whose title is leaving is left out as a leaving one and not counted (`the_plan_leaves_a_copy_of_several_films_out_and_counts_it`, `a_move_sends_no_add_for_a_copy_of_several_films_and_counts_it`).
+`several_films_left_out` gives the count a move made now would leave out, for the confirmation page (`ui.md`).
+
 After the switch the record holds the new values and the new account's id, the provider holder holds the new account's client, and the tree holds no file, so a read between the switch and the next scan finds no file of the old account and starts no repair (`a_move_notes_the_copies_forgets_them_and_switches_to_the_new_account`).
-A file that was already open keeps the address it holds; if it has to ask again, the usual repair adds its release to the new account, and `run_once` later finds it there and counts it as brought over.
+A file that was already open keeps the address it holds.
+If it has to ask again, the instant repair first asks the new account about the old account's torrent id, which names nothing there, and gives up as `Failed`, so nothing is added (`repair.md`); the file comes back once `run_once` brings its release over and the scan serves it.
 The scan loop's next tick finds the account changed (`Connections::account_changes`) and starts from an empty scan state, as a fresh process would (`tasks.md`).
 With the old identifications forgotten, its first listing of the new account is not suspect, though every copy the library knew is gone from it.
 A media server is told the files went, and told of each one again as it comes back.
@@ -62,8 +73,11 @@ A switch waits at most `SWITCH_BOUND` (45 s).
 Once it waits, each holder does at most this much more before it lets go:
 
 - A scan tick finishes the stage in hand.
-  It checks after its listing, before each copy `observe` checks, after `observe`, between two identifications, before the account mirror, before the daily maintenance, and before each title of the maintenance's IMDB backfill and title refresh.
-  The longest stage is one copy's check in `observe` (a lookup, a title check and a probe of a few MB, and, for a copy it rejects, the replacement `fail_and_reacquire` fetches: a search, a listing and up to `MAX_ACQUIRE_ATTEMPTS` adds), one identification (one TMDB retry budget during an outage), or one TMDB lookup of the maintenance.
+  It checks after its listing, before each copy `observe` checks, after `observe`, between two identifications, before the account mirror, before each TMDB lookup of the account mirror, before the daily maintenance, and before each title of the maintenance's IMDB backfill and title refresh.
+  The mirror's checkpoint matters on the first tick over an account that already holds hundreds of titles, such as the adoption after a move or setup's first read: it asks TMDB once for each new title, at least 100 ms apart.
+  A mirror that stops ends the tick, once the titles it brought in are on a list, and the next tick adopts the rest (`tasks::record_mirror_owned`, `the_mirror_stops_before_its_next_lookup_once_a_switch_waits`).
+  The longest stage is one copy's check in `observe` (a lookup, a title check and a probe of a few MB, and, for a copy it rejects, the replacement `fail_and_reacquire` fetches: a search, a listing and up to `MAX_ACQUIRE_ATTEMPTS` adds), one identification (one TMDB retry budget during an outage), or one TMDB lookup of the mirror or the maintenance.
+  Three stretches have no checkpoint: the listing itself, the read of the missing account and server ids before it (at most 10 seconds), and `refresh_fileless_infos`, which fetches the files of listed torrents whose cached identification lists no video file.
   A maintenance a waiting switch cut short stays due, so the next tick runs it again rather than the next day (`a_maintenance_a_waiting_move_cuts_short_runs_again_at_the_next_tick`).
 - A reconcile run finishes one title's removal or fetch, and an episode run one episode's fetch: a search, a listing and an add (`monitor_episodes_stops_before_its_next_episode_when_a_move_is_waiting`).
 - An upgrade pass finishes the candidate in hand, whose staging lookups wait up to 15 s and whose wait for a cached copy up to 10 s more, and its probe.
@@ -77,13 +91,15 @@ When the work in hand takes longer than the bound, the switch gives up with noth
 ## Another account's token over an empty library
 
 While the library holds no copy, a token for another account is saved with no confirmation (rule 14), but the save changes the account, so `save_over_empty_library(app, change)` guards it as a move is.
-It runs in a task of its own, as `start` does, so `change` owns what it reads.
-It takes the run gate for writing within `SWITCH_BOUND` (`EmptyLibrarySave::Busy` otherwise), asks `Store::has_owned` under it (`HoldsCopy` when a copy arrived, for the page to ask for a confirmation), then under the saves lock applies `change` to the record as stored now.
-When the record then names another provider or account than it did, the save is a switch as `start` makes it, with the state `next_state` makes, so the old account's leftovers (open staging intents, identifications, removal marks) are forgotten in the same transaction and the releases a move still running waits for are carried over; otherwise it is saved as any other value (`a_token_saved_over_an_empty_library_switches_as_a_move_does`, `a_save_over_an_empty_library_is_a_move_when_a_copy_arrived_and_waits_at_most_the_bound`).
+`holds_copies` says whether the library counts as holding copies there: it holds an owned record, or a stored move still waits for a release (`waiting_hashes`).
+Right after a switch every release waits and the library holds no copy, yet a token for a third account, or for the old one, would carry the waiting releases with it, so it is a move to confirm (`a_save_over_an_empty_library_is_a_move_while_a_move_waits`); the Settings page decides with the same function (`ui.md`), and `Connections::library_in` counts the waiting releases as copies when it lists a new token's account (`connections.md`).
+`save_over_empty_library` runs in a task of its own, as `start` does, so `change` owns what it reads.
+It takes the run gate for writing within `SWITCH_BOUND` (`EmptyLibrarySave::Busy` otherwise), asks `holds_copies` under it (`HoldsCopy` when a copy arrived or a move waits, for the page to ask for a confirmation), then under the saves lock applies `change` to the record as stored now.
+When the record then names another provider or account than it did, the save is a switch as `start` makes it, with the state `next_state` makes, so the old account's leftovers (open staging intents, identifications, removal marks) are forgotten in the same transaction; otherwise it is saved as any other value (`a_token_saved_over_an_empty_library_switches_as_a_move_does`, `a_save_over_an_empty_library_is_a_move_when_a_copy_arrived_and_waits_at_most_the_bound`).
 
 ## Bringing the releases over
 
-The move's state, a `MoveState` of the releases still waiting with how many were brought over and how many given up, is one JSON value under the `ui_settings` key `MOVE_KEY` (`load_state`, `save_state`), every field of it and of `MoveItem` read with its default when it is missing.
+The move's state, a `MoveState` of the releases still waiting with how many were brought over, how many given up and how many copies of several films were left in the old account, is one JSON value under the `ui_settings` key `MOVE_KEY` (`load_state`, `save_state`), every field of it and of `MoveItem` read with its default when it is missing.
 A move therefore goes on after a restart: a new `AppState` over the same store goes on with the releases still waiting (rule 36).
 A row that is read but does not decode counts as no move, so it stops neither watchlist job nor the page, and the next move writes over it; each reading logs one error that names no value of it (`a_move_state_that_does_not_decode_counts_as_no_move`).
 A read that fails is still an error, and ends the run that asked.
@@ -108,19 +124,21 @@ For each waiting release, against what the library holds (rules 32 to 34, `a_run
   One whose title was on no list when the move noted it, and has no leaving time, is asked for: the list maintenance gives such a title to the designated user (`watchlists.md`), so the library keeps it as it did before the move (`a_title_on_no_list_is_asked_for_only_when_it_was_on_none_when_the_move_started`).
 - Any other release is added through the path a fetched copy takes (`AcquisitionEngine::add_release`): the listing read first, so nothing adds a hash already in the account, a staging intent claimed, and a `Pending` copy recorded with the release's request, provenance, episodes and quality, which `observe` checks and settles as any fetched copy (rule 32).
   As after any fetch, a title whose last entry left while the add ran starts leaving; a title that was on no list when the move noted it starts none.
-  An add the account refuses, a 4xx other than 408 and 429 (`ConnectionFailure::Refused`), gives the release up at once, and it is not asked for again (rule 33).
+  An add the account refuses for the release, a 4xx other than 401, 403, 408 and 429 (`ConnectionFailure::Refused`), gives the release up at once, and it is not asked for again (rule 33).
+  A 401 or a 403 is about the token or the account (a subscription that lapsed, a limit of the plan, TorBox's passing `AUTH_ERROR`), so it ends the run with a warning and the release waiting, with no failed add counted, as a busy provider does (`a_refusal_of_the_token_or_the_account_ends_the_run_and_gives_nothing_up`).
   An add that fails with no refusal (a 5xx, a 408, no answer) leaves the release waiting and counts against the run's limit; after `MAX_FAILED_ADDS` (3) such failures the release is given up, so a move always ends (`only_a_refusal_gives_a_release_up_at_once_and_three_failed_adds_give_it_up`).
   An add the provider reports busy or throttled ends the run with the release still waiting.
 
 A release is given up once and leaves the state; its title, if still on a list, is then fetched by the list rules as any listed title the library lacks.
 While a release waits, the reconcile run does not fetch its title and the episode monitor does not fetch its show (`waiting_titles`, `tasks.md`, `the_reconcile_run_fetches_a_given_up_title_and_not_a_waiting_one`).
+The upgrade pass does not visit its title either, since upgrading the copies that have arrived would make the ones still to come redundant (`upgrade.md`, `a_title_whose_release_waits_in_a_move_is_not_visited`).
 A copy is recorded `Pending` with the quality its old record held, since it is the same release with the same files, and `observe` keeps the check's `unverified` mark on it when it records the copy `Verified` (`a_run_brings_over_what_the_new_account_supplies_and_gives_up_the_rest`).
 The state is written back only when the run handled something.
 A write that fails leaves the next run to find the same outcomes again in the store, except that a release the account refused is asked for once more, and a failed add is not counted.
 
 ## The Settings page
 
-`is_shown` says whether a state is a move to show: one with releases waiting, or a finished one that brought something over or gave something up.
+`is_shown` says whether a state is a move to show: one with releases waiting, or a finished one that brought something over, gave something up or left a copy of several films in the old account.
 `dismiss_finished`, under the saves lock, replaces a finished move with one that shows nothing, and leaves a move still running as it is (`only_a_finished_move_is_dismissed`).
 The page's line and its button are `ui.md`'s.
 
@@ -128,6 +146,7 @@ The page's line and its button are `ui.md`'s.
 
 The module logs counts, release hashes and TMDB ids, never a token, an address or an account id.
 A switch logs at info how many releases wait, and each run that handled something how many were brought over, given up and still wait.
+An add the new account refuses with a 401 or a 403 logs a warning with the status and the release's hash.
 
 ## Tests
 

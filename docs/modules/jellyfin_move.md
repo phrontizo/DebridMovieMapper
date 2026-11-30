@@ -64,7 +64,7 @@ A sync run in flight when the move is confirmed holds the gate, so the move wait
 ### The Jellyfin gate
 
 `AppState::jellyfin_gate` is a second `account_move::RunGate` (`account_move.md`), for the Jellyfin server.
-It is held for reading by every run that reads the server and then writes the store, or reads the store and then writes the server: the Jellyfin job's run (`scheduler::jellyfin_job`, from before it takes the client to the list rules' last write, its readings and the writes made from them included), `apply_event` (from its read to its last write) and the users page's link and add of a linked user (`ui.md`).
+It is held for reading by every run that reads the server and then writes the store, or reads the store and then writes the server: the Jellyfin job's run (`scheduler::jellyfin_job`, from before it takes the client to the list rules' last write, its readings and the writes made from them included), `apply_event` (from its read to its last write), the users page's link and add of a linked user, and setup's confirmation, from its watch reading to its store write (`ui.md`).
 The reading a write is made from and the write are under that one hold, and the run takes the client once under it, so no move comes between them and no reading of one server is written through another's client.
 A page that only reads the server's users, such as the users page drawing its link forms or the Settings page testing a connection, does not hold it.
 While a move waits, `RunGate::switch_waiting` is true, and `sync_all` stops at its next user, and its writing before its next item's writes; an event or a link does its one read and write.

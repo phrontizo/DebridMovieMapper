@@ -3825,6 +3825,7 @@ mod tests {
             &prefs(),
             &[(info, meta())],
             crate::now_unix_secs(),
+            &|| false,
         )
         .await;
         assert!(st.get_owned("h1".into()).await.is_none(), "not mirrored");
@@ -6184,7 +6185,15 @@ mod tests {
         );
         eng.observe(&[torrent("tid_h1", "h1", "dead", 0.0)]).await;
         let tmdb = crate::tmdb_client::TmdbClient::offline().await;
-        crate::tasks::record_mirror_owned(&st, &tmdb, &prefs(), &[], crate::now_unix_secs()).await;
+        crate::tasks::record_mirror_owned(
+            &st,
+            &tmdb,
+            &prefs(),
+            &[],
+            crate::now_unix_secs(),
+            &|| false,
+        )
+        .await;
         assert_eq!(*deleted.lock().unwrap(), vec!["tid_h1".to_string()]);
         assert!(
             st.get_owned("h1".into()).await.is_some(),

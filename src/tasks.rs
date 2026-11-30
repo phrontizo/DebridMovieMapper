@@ -320,6 +320,12 @@ struct ScanState {
     /// `Connections::account_changes` when this state was made: a tick that reads another starts
     /// from a fresh state (`run_scan_loop`).
     account_changes: u64,
+    /// The Jellyfin client whose read of the server's id last failed, and when the scan ticks read
+    /// it again through that client ([`record_missing_identity`]).
+    server_id_failed: Option<(
+        Arc<crate::jellyfin_client::JellyfinClient>,
+        tokio::time::Instant,
+    )>,
     /// How many of the next VFS builds fail as a failed build does, without building: a build that
     /// fails cannot be brought about otherwise.
     #[cfg(test)]
@@ -340,6 +346,7 @@ impl ScanState {
             served_names: None,
             names_change_waiting: false,
             account_changes: 0,
+            server_id_failed: None,
             #[cfg(test)]
             failing_builds: 0,
         }
@@ -612,17 +619,28 @@ fn drop_hashes(torrents: Vec<Torrent>, hashes: &std::collections::HashSet<String
 /// Jellyfin server that takes the request and never answers holds the tick back no longer.
 const IDENTITY_READ_BOUND: Duration = Duration::from_secs(10);
 
+/// How long the scan ticks leave the Jellyfin server's id unread after a read of it failed through
+/// the same client ([`record_missing_identity`]).
+const SERVER_ID_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
+
 /// Fill in the identity the settings record lacks (rules 14 and 16 of the settings design).
 /// For each connection that is set and whose id the stored record does not hold, the id is read
 /// through the long-lived client the holder holds (`DebridProvider::account_id`,
 /// `JellyfinClient::server_id`), both at once and within [`IDENTITY_READ_BOUND`], holding no lock;
 /// `AppState::record_identity` then writes it. A record that holds both ids, or a database with no
-/// record, makes no request. A read that fails leaves the id unset for the next tick to try, and is
-/// logged at debug, since it repeats every tick while a provider or server is down. No log line
-/// holds an id. Shutdown ends the reads at once, recording nothing: `false` then, so the tick ends
-/// too.
+/// record, makes no request. A read that fails leaves the id unset for a later tick to try, and is
+/// logged at debug, since it repeats while a provider or server is down. The account's id is read
+/// again at the next tick: when it fails, the tick's listing fails too. The server's is read again
+/// only [`SERVER_ID_RETRY_AFTER`] after a read through the same client failed (`server_failed`,
+/// kept in the scan loop's state), so a Jellyfin server that is down does not add its bound to
+/// every tick; another client, or a fresh state after a restart, is read at once. No log line holds
+/// an id. Shutdown ends the reads at once, recording nothing: `false` then, so the tick ends too.
 async fn record_missing_identity(
     app: &AppState,
+    server_failed: &mut Option<(
+        Arc<crate::jellyfin_client::JellyfinClient>,
+        tokio::time::Instant,
+    )>,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
 ) -> bool {
     let stored = match crate::settings::load(&app.store).await {
@@ -642,10 +660,16 @@ async fn record_missing_identity(
         .jellyfin_server
         .is_none()
         .then(|| app.connections.jellyfin.get())
-        .flatten();
+        .flatten()
+        .filter(|client| {
+            !server_failed.as_ref().is_some_and(|(failed, again)| {
+                Arc::ptr_eq(failed, client) && tokio::time::Instant::now() < *again
+            })
+        });
     if provider.is_none() && jellyfin.is_none() {
         return true;
     }
+    let read_through = jellyfin.clone();
     let account = async {
         let client = provider?;
         match tokio::time::timeout(IDENTITY_READ_BOUND, client.account_id()).await {
@@ -695,6 +719,11 @@ async fn record_missing_identity(
             return false;
         }
     };
+    if let Some(client) = read_through {
+        *server_failed = server
+            .is_none()
+            .then(|| (client, tokio::time::Instant::now() + SERVER_ID_RETRY_AFTER));
+    }
     if account.is_none() && server.is_none() {
         return true;
     }
@@ -726,7 +755,7 @@ async fn scan_tick(
     state: &mut ScanState,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
 ) -> TickEnd {
-    if !record_missing_identity(app, shutdown).await {
+    if !record_missing_identity(app, &mut state.server_id_failed, shutdown).await {
         return TickEnd::Shutdown;
     }
     if !app.connections.ready_to_run() {
@@ -1173,15 +1202,21 @@ async fn scan_tick(
     // track as an owned record (empty provenance — owned + upgradeable, not a protected
     // manual class), so the reconciler sees the user's pre-existing library (no duplicate
     // re-acquire; season-pack episodes count owned). A title it brings into the library goes on
-    // the designated user's list (once setup is finished, and unless it is listed or leaving).
-    let new_titles = record_mirror_owned(
+    // the designated user's list (once setup is finished, and unless it is listed or leaving). It
+    // stops before its next TMDB lookup once a switch waits, and the tick then ends, as at the
+    // other checkpoints, after the titles it did bring in are put on a list; the next tick adopts
+    // the rest.
+    let gate = app.run_gate.clone();
+    let mirror = record_mirror_owned(
         store,
         tmdb_client,
         &config.acquisition.prefs,
         &current_data,
         listing_at,
+        &move || gate.switch_waiting(),
     )
     .await;
+    let new_titles = mirror.new_titles;
     if !new_titles.is_empty() {
         if let Err(e) =
             crate::watchlist::assign_direct_adds(store, &new_titles, crate::now_unix_secs()).await
@@ -1192,6 +1227,10 @@ async fn scan_tick(
                 e
             );
         }
+    }
+    if mirror.stopped {
+        info!("scan: a move to another debrid account is waiting; stopping this run here");
+        return TickEnd::Skipped;
     }
     // The library is read once: listed, everything in the listing tried, and mirrored. The tick
     // holds the run gate, so a switch to another account, which starts the read again, comes
@@ -2063,16 +2102,25 @@ pub(crate) fn multi_feature_hashes<'a>(
 /// tick asked for the listing behind `current_data`, or at most [`MIRROR_REMOVAL_LAG_SECS`]
 /// before it: that listing may predate the delete, or lag it.
 ///
-/// Returns the titles this pass brought into the library, in the order it first recorded each: a
-/// title it wrote a new record for that had no owned record in the pass's snapshot. A title with
-/// several new copies is reported once, and a new copy of a title already owned is not reported.
+/// It asks `stop` before each TMDB lookup. The scan tick passes whether a switch to another debrid
+/// account waits for the run gate, since the first pass over an account that holds hundreds of
+/// titles asks TMDB once for each, at least 100 ms apart. When `stop` says so, the pass records
+/// nothing more and says it stopped ([`MirrorPass::stopped`]); what it recorded stays, and the next
+/// pass adopts the rest.
+///
+/// Returns the titles this pass brought into the library ([`MirrorPass::new_titles`]), in the order
+/// it first recorded each: a title it wrote a new record for that had no owned record in the pass's
+/// snapshot. A title with several new copies is reported once, and a new copy of a title already
+/// owned is not reported.
 pub(crate) async fn record_mirror_owned(
     store: &Store,
     tmdb: &TmdbClient,
     prefs: &crate::config::QualityPrefs,
     current_data: &[(crate::rd_client::TorrentInfo, MediaMetadata)],
     listing_at: u64,
-) -> Vec<(MediaType, u64)> {
+    stop: &(dyn Fn() -> bool + Sync),
+) -> MirrorPass {
+    let mut stopped = false;
     let mut new_titles = Vec::new();
     let now = crate::now_unix_secs();
     // Resolve each title's IMDB id at most once per pass (many torrents can share a tmdb_id).
@@ -2290,8 +2338,13 @@ pub(crate) async fn record_mirror_owned(
         // the rest of the pass (circuit breaker, as identification and the IMDB backfill have) —
         // every remaining new title would otherwise spend the whole TMDB retry budget during an
         // outage. The empty ids are filled by the daily `backfill_missing_imdb_ids`.
-        let imdb_id = match imdb_cache.get(&(media_type.clone(), tmdb_id)) {
-            Some(cached) => cached.clone(),
+        let cached = imdb_cache.get(&(media_type.clone(), tmdb_id)).cloned();
+        if cached.is_none() && !tmdb_unavailable && stop() {
+            stopped = true;
+            break;
+        }
+        let imdb_id = match cached {
+            Some(cached) => cached,
             None if tmdb_unavailable => String::new(),
             None => match tmdb.external_imdb_id(tmdb_id, media_type.clone()).await {
                 Ok(opt) => {
@@ -2365,7 +2418,19 @@ pub(crate) async fn record_mirror_owned(
             recorded
         );
     }
-    new_titles
+    MirrorPass {
+        new_titles,
+        stopped,
+    }
+}
+
+/// What a pass of the account mirror did ([`record_mirror_owned`]).
+#[derive(Debug, Default)]
+pub(crate) struct MirrorPass {
+    /// The titles the pass brought into the library.
+    pub(crate) new_titles: Vec<(MediaType, u64)>,
+    /// Whether the pass stopped before its end because `stop` said so.
+    pub(crate) stopped: bool,
 }
 
 /// The provenance an acquisition records: one `Watchlist` entry per user who lists the title, in
@@ -4718,6 +4783,21 @@ mod tests {
     use super::*;
     use crate::rd_client::Torrent;
 
+    /// A pass of the account mirror that nothing stops ([`super::record_mirror_owned`]): the
+    /// titles it brought into the library. It takes the place of the glob import's function in
+    /// this module's tests, which never stop a pass.
+    async fn record_mirror_owned(
+        store: &Store,
+        tmdb: &TmdbClient,
+        prefs: &crate::config::QualityPrefs,
+        current_data: &[(crate::rd_client::TorrentInfo, MediaMetadata)],
+        listing_at: u64,
+    ) -> Vec<(MediaType, u64)> {
+        super::record_mirror_owned(store, tmdb, prefs, current_data, listing_at, &|| false)
+            .await
+            .new_titles
+    }
+
     fn torrent(id: &str, hash: &str, status: &str) -> Torrent {
         Torrent {
             id: id.to_string(),
@@ -5889,6 +5969,70 @@ mod tests {
         let current = vec![mirror_movie("ddd", 603)];
         record_mirror_owned(&store, &tmdb, &prefs, &current, crate::now_unix_secs()).await;
         assert_eq!(server.hits("/movie/603/external_ids"), 20);
+    }
+
+    /// A2-M1 of the final review: the mirror asks the tick's stop before each TMDB lookup. Once a
+    /// switch to another account waits, it asks TMDB nothing more and records nothing more, and
+    /// says it stopped; the next pass adopts the rest.
+    #[tokio::test]
+    async fn the_mirror_stops_before_its_next_lookup_once_a_switch_waits() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let server = spawn(vec![
+            (
+                "/movie/603/external_ids?api_key=k",
+                Reply::json(r#"{"imdb_id":"tt0000603"}"#),
+            ),
+            (
+                "/movie/604/external_ids?api_key=k",
+                Reply::json(r#"{"imdb_id":"tt0000604"}"#),
+            ),
+            (
+                "/movie/605/external_ids?api_key=k",
+                Reply::json(r#"{"imdb_id":"tt0000605"}"#),
+            ),
+        ])
+        .await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let store = mirror_test_store();
+        let prefs = crate::config::AcquisitionConfig::default().prefs;
+        let current = vec![
+            mirror_movie("aaa", 603),
+            mirror_movie("bbb", 604),
+            mirror_movie("ccc", 605),
+        ];
+
+        let waits = || server.hits("/movie/603/external_ids") > 0;
+        let pass = super::record_mirror_owned(
+            &store,
+            &tmdb,
+            &prefs,
+            &current,
+            crate::now_unix_secs(),
+            &waits,
+        )
+        .await;
+
+        assert!(pass.stopped);
+        assert_eq!(pass.new_titles, [(MediaType::Movie, 603)]);
+        assert_eq!(server.hits("/movie/604/external_ids"), 0);
+        assert_eq!(server.hits("/movie/605/external_ids"), 0);
+        assert!(store.get_owned("aaa".into()).await.is_some());
+        assert!(store.get_owned("bbb".into()).await.is_none());
+
+        let pass = super::record_mirror_owned(
+            &store,
+            &tmdb,
+            &prefs,
+            &current,
+            crate::now_unix_secs(),
+            &|| false,
+        )
+        .await;
+        assert!(!pass.stopped);
+        assert_eq!(
+            pass.new_titles,
+            [(MediaType::Movie, 604), (MediaType::Movie, 605)]
+        );
     }
 
     /// A permanent TMDB answer (a 404 for one title) is no outage: the next title is still looked up.
@@ -15570,7 +15714,8 @@ mod scan_tick_tests {
 
     /// A provider that is down and a Jellyfin server that answers 503 leave both ids unset, and
     /// say so at debug only, since it repeats every tick. The next tick, with both back, records
-    /// them.
+    /// the account's. The server's is read again only [`SERVER_ID_RETRY_AFTER`] after the read
+    /// that failed (A2-M4 of the final review), and then recorded.
     #[tokio::test]
     async fn a_provider_that_is_down_leaves_them_unset_and_tries_again_next_tick() {
         let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
@@ -15603,10 +15748,59 @@ mod scan_tick_tests {
         scan_tick(&app, &mut state, &mut shutdown).await;
         assert_eq!(
             stored_identity(&store).await,
-            identity(Some("acct-back"), Some("srv-back"))
+            identity(Some("acct-back"), None)
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(requests(&server), 1, "the server is not asked again yet");
+
+        // Ten minutes on.
+        let (_, again) = state
+            .server_id_failed
+            .as_mut()
+            .expect("the failure is kept");
+        assert!(*again >= tokio::time::Instant::now() + SERVER_ID_RETRY_AFTER / 2);
+        *again = tokio::time::Instant::now();
+        scan_tick(&app, &mut state, &mut shutdown).await;
+        assert_eq!(
+            stored_identity(&store).await,
+            identity(Some("acct-back"), Some("srv-back"))
+        );
         assert_eq!(requests(&server), 2);
+        assert!(state.server_id_failed.is_none());
+    }
+
+    /// A2-M4 of the final review: after a read of the Jellyfin server's id fails, the scan ticks do
+    /// not read it again for [`SERVER_ID_RETRY_AFTER`], so a server that is down costs no tick its
+    /// bound. A fresh scan state, as after a restart, tries at once, and so does a tick whose
+    /// holder holds another client than the one whose read failed.
+    #[tokio::test]
+    async fn a_failed_read_of_the_server_id_waits_ten_minutes_unless_the_client_changes() {
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let (mock, _) = account_provider(Some("acct-1"));
+        let app = app(store.clone(), Arc::new(mock), None, false).await;
+        let down = serve_fn(|_| Reply::json(503, "{}")).await;
+        with_identity(&app, Identity::default(), Some(&down.base)).await;
+        let mut state = ScanState::new(HashMap::new());
+
+        scan_tick(&app, &mut state, &mut shutdown).await;
+        scan_tick(&app, &mut state, &mut shutdown).await;
+        assert_eq!(requests(&down), 1, "asked once in two ticks");
+
+        let mut restarted = ScanState::new(HashMap::new());
+        scan_tick(&app, &mut restarted, &mut shutdown).await;
+        assert_eq!(requests(&down), 2, "a fresh state tries at once");
+
+        let other = jellyfin_server("srv-2").await;
+        app.connections
+            .jellyfin
+            .set(Some(Arc::new(jellyfin_client(&other.base))));
+        scan_tick(&app, &mut state, &mut shutdown).await;
+        assert_eq!(requests(&other), 1, "another client is asked at once");
+        assert_eq!(
+            stored_identity(&store).await.jellyfin_server.as_deref(),
+            Some("srv-2")
+        );
     }
 
     /// A tick whose record already holds both ids asks neither the provider nor Jellyfin for them.

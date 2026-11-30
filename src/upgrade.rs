@@ -248,6 +248,16 @@ where
             return;
         }
     };
+    // A title whose release a move to another account still asks the new account for is left out,
+    // as the reconcile run and the episode monitor leave it out: upgrading the copies that arrived
+    // would make the ones still to come redundant.
+    let moving = match crate::account_move::waiting_titles(&app.store).await {
+        Ok(moving) => moving,
+        Err(e) => {
+            warn!("upgrade: the state of the account move could not be read ({e}); skipping the pass (cursors unchanged)");
+            return;
+        }
+    };
     // Group owned by tmdb_id (reuse the tasks helper); titles needing attention go first, then the
     // least-recently-checked.
     let groups = crate::tasks::group_owned_by_tmdb(&app.store).await;
@@ -265,6 +275,10 @@ where
         // left as it was, so it is visited soon once it is back on a list.
         if leaving.contains(&(mt.clone(), *tmdb_id)) {
             debug!("upgrade: tmdb {tmdb_id} is on no list and leaving; not upgrading it");
+            continue;
+        }
+        if moving.contains(&(mt.clone(), *tmdb_id)) {
+            debug!("upgrade: tmdb {tmdb_id} has a release that a move still waits for; not upgrading it");
             continue;
         }
         // Eligibility is gated on ONE representative record's status — the lexicographically-first
@@ -7180,6 +7194,49 @@ mod tests {
         assert!(store.get_owned("h500".into()).await.is_none());
         assert_eq!(*deleted.lock().unwrap(), vec!["t-h500".to_string()]);
         // The leaving one is left as it was.
+        assert_eq!(
+            store.get_selection(movie_slot(27205)).await.unwrap().hash,
+            "hold"
+        );
+        assert!(store.get_owned("hold".into()).await.is_some());
+        assert_eq!(
+            store.get_upgrade_checked(&MediaType::Movie, 27205).await,
+            1_000
+        );
+    }
+
+    /// C-M3 of the final review: a title whose release a move to another account still asks the
+    /// new account for is not visited, as the reconcile run and the episode monitor do not fetch
+    /// it: no search, no staging, its copy, selection and cursor untouched, and it takes no budget.
+    /// The other film is upgraded as before.
+    #[tokio::test]
+    async fn a_title_whose_release_waits_in_a_move_is_not_visited() {
+        let (store, app, scraper, deleted) = two_upgradable_films(Some(1)).await;
+        list_movie(&store, 27205).await;
+        list_movie(&store, 500).await;
+        let waiting = crate::account_move::MoveItem {
+            hash: "hmoving".into(),
+            request: store.get_owned("hold".into()).await.unwrap().request,
+            ..Default::default()
+        };
+        crate::account_move::save_state(
+            &store,
+            &crate::account_move::MoveState {
+                waiting: vec![waiting],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        run_upgrade_once(&app).await;
+
+        assert_eq!(scraper.asked(), vec!["tt500".to_string()]);
+        assert_eq!(
+            store.get_selection(movie_slot(500)).await.unwrap().hash,
+            "hnew"
+        );
+        assert_eq!(*deleted.lock().unwrap(), vec!["t-h500".to_string()]);
         assert_eq!(
             store.get_selection(movie_slot(27205)).await.unwrap().hash,
             "hold"

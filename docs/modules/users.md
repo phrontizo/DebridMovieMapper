@@ -83,7 +83,7 @@ The users page holds `AppState::jellyfin_gate` around a link (`ui.md`), so the a
 `relink_by_name(store, jellyfin_users, now)` works out each user's Jellyfin link again for a move to another server (rule 37), `jellyfin_users` being the new server's accounts.
 A user whose stored Jellyfin user name exactly one account answers to, compared as user names are, and whom no other user's name leads to that account, is linked to it under the name the new server gives it and tracked from `now`, as a link through the users page is.
 Any other user who had a link, one with no user name stored included, is left unlinked for an admin to link on the users page, so two users never end up linked to one account (`a_move_links_each_user_again_by_their_jellyfin_user_name`, `a_move_never_links_two_users_to_one_account`).
-Either way the link moved or went, so the credentials version rises and the user's sessions end; a user with no link is not touched.
+When the link moved to another account id or went, the credentials version rises and the user's sessions end; a link made again to an account with the same id raises nothing, and a user with no link is not touched.
 It returns a `Relinked` with the names in the service of those linked and those left unlinked, each sorted without regard to case, and the user records as the move writes them.
 It reads the users and writes nothing: `jellyfin_move::move_to_server` writes the records in its one store transaction (`Store::begin_server_move`), holding the lock every user change holds.
 A move is refused while an admin has no local password (rule 38), so no admin is left with neither a password nor a link; a user who is not an admin and has no password is left unable to sign in until linked again.

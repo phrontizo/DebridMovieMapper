@@ -487,13 +487,13 @@ struct WatchMerged {
     wrote: bool,
 }
 
-/// [`Store::merge_watch`]'s body inside `txn`: apply `updates` to `user_id`'s stored watch state,
-/// title by title, each with `TitleWatch::take_report`, so an item still unwritten takes the merge
-/// of rules 41 and 42 and any other the report. With `server`, the server the updates were read
-/// from, every row of the user is first reckoned against it (`TitleWatch::reckon_against`), the
-/// rows the updates do not cover too, and a title the updates first report is of that server. A
-/// title's row is written only when its state differs from the stored one, and removed when it is
-/// left with no items.
+/// Each title's stored watch state (`None` for no row) and its state once a reading applies, by
+/// row key ([`merged_watch`]).
+type MergedWatch = std::collections::BTreeMap<String, (Option<TitleWatch>, TitleWatch)>;
+
+/// [`Store::merge_watch`]'s body inside `txn`: apply `updates` to `user_id`'s stored watch state
+/// ([`merged_watch`]), then write each title's row only when its state differs from the stored
+/// one, and remove it when it is left with no items.
 fn merge_watch_in(
     txn: &redb::WriteTransaction,
     user_id: &str,
@@ -501,11 +501,58 @@ fn merge_watch_in(
     updates: Vec<WatchUpdate>,
 ) -> Result<WatchMerged, AppError> {
     let mut table = txn.open_table(WATCH_STATE_TABLE).map_err(db_err)?;
-    // Each title's stored state (`None` for no row) and its state once the updates apply.
-    let mut by_title: std::collections::BTreeMap<String, (Option<TitleWatch>, TitleWatch)> =
-        std::collections::BTreeMap::new();
+    let by_title = merged_watch(&table, user_id, server, updates)?;
+    let mut merged = WatchMerged {
+        changed: 0,
+        wrote: false,
+    };
+    for (key, (stored, w)) in &by_title {
+        if !writes_row(stored.as_ref(), w) {
+            continue;
+        }
+        if w.items.is_empty() {
+            table.remove(key.as_str()).map_err(db_err)?;
+        } else {
+            let bytes = serde_json::to_vec(w).map_err(|e| {
+                AppError::Task(format!("watch_state row {key} did not serialise: {e}"))
+            })?;
+            table
+                .insert(key.as_str(), bytes.as_slice())
+                .map_err(db_err)?;
+        }
+        merged.wrote = true;
+        merged.changed += usize::from(stored.as_ref().is_none_or(|s| s.items != w.items));
+    }
+    Ok(merged)
+}
+
+/// Whether a title whose row holds `stored` (`None` for no row) and whose state is `merged` once a
+/// reading applies has its row written or removed: written when the state differs from the stored
+/// one, removed when it is left with no items, and left alone otherwise.
+fn writes_row(stored: Option<&TitleWatch>, merged: &TitleWatch) -> bool {
+    match (stored, merged.items.is_empty()) {
+        (None, true) => false,
+        (Some(_), true) => true,
+        (Some(stored), false) => stored != merged,
+        (None, false) => true,
+    }
+}
+
+/// `updates` applied to `user_id`'s stored watch state in `table`, title by title, each with
+/// `TitleWatch::take_report`, so an item still unwritten takes the merge of rules 41 and 42 and
+/// any other the report, with nothing written. With `server`, the server the updates were read
+/// from, every row of the user is first reckoned against it (`TitleWatch::reckon_against`), the
+/// rows the updates do not cover too, and a title the updates first report is of that server. A
+/// row this build cannot decode is merged over as if absent, and counts as written.
+fn merged_watch(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+    user_id: &str,
+    server: Option<&str>,
+    updates: Vec<WatchUpdate>,
+) -> Result<MergedWatch, AppError> {
+    let mut by_title = MergedWatch::new();
     if let Some(server) = server {
-        for (key, stored) in user_watch_rows(&table, user_id)? {
+        for (key, stored) in user_watch_rows(table, user_id)? {
             if let Some(stored) = stored {
                 let mut reckoned = stored.clone();
                 reckoned.reckon_against(server);
@@ -538,31 +585,7 @@ fn merge_watch_in(
             w.take_report(u.item);
         }
     }
-    let mut merged = WatchMerged {
-        changed: 0,
-        wrote: false,
-    };
-    for (key, (stored, w)) in &by_title {
-        let items_changed = stored.as_ref().is_none_or(|s| s.items != w.items);
-        match (stored, w.items.is_empty()) {
-            (None, true) => continue,
-            (Some(_), true) => {
-                table.remove(key.as_str()).map_err(db_err)?;
-            }
-            (Some(stored), false) if stored == w => continue,
-            _ => {
-                let bytes = serde_json::to_vec(w).map_err(|e| {
-                    AppError::Task(format!("watch_state row {key} did not serialise: {e}"))
-                })?;
-                table
-                    .insert(key.as_str(), bytes.as_slice())
-                    .map_err(db_err)?;
-            }
-        }
-        merged.wrote = true;
-        merged.changed += usize::from(items_changed);
-    }
-    Ok(merged)
+    Ok(by_title)
 }
 
 /// Apply `changes` inside `txn`, as [`Store::apply_list_changes`] describes. Returns the title of
@@ -1459,6 +1482,23 @@ impl Store {
         })
         .await;
         Self::join_or_default("load_all_matches", r)
+    }
+
+    /// Every cached identification, by torrent id, as [`Store::load_all_matches`] reads them,
+    /// except that a read that fails is the error rather than none. A row that does not decode is
+    /// logged by its key and skipped. A move to another debrid account reads it to leave out the
+    /// copies that hold several films (`account_move::plan`), which an unread cache would let
+    /// through.
+    pub async fn try_all_matches(
+        &self,
+    ) -> Result<Vec<(String, (TorrentInfo, MediaMetadata))>, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let txn = db.begin_read().map_err(db_err)?;
+            decoded_rows::<(TorrentInfo, MediaMetadata)>(&txn, MATCHES_TABLE, "matches")
+        })
+        .await;
+        Self::flatten_join_app(result)
     }
 
     /// Whether the identification cache holds any entry. The scan loop keeps the cache through a run
@@ -3125,7 +3165,10 @@ impl Store {
     /// (`TitleWatch::reckon_against`: a row with none recorded is recorded as in step with it, and
     /// one of another server has every item marked unwritten), and a title the reading first
     /// reports is of that server. With `None` (no server known) it is `merge_watch`. Returns how
-    /// many titles' items changed; with nothing written, nothing is committed.
+    /// many titles' items changed. The merge is first worked out in a read transaction, and a
+    /// reading that would write nothing, as one that repeats the store with every row reckoned
+    /// against `server` already, opens no write transaction, which would wait for every other
+    /// writer and hold them up; one that would write is merged again in its write transaction.
     pub async fn merge_reading(
         &self,
         user_id: String,
@@ -3134,6 +3177,17 @@ impl Store {
     ) -> Result<usize, AppError> {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<usize, AppError> {
+            {
+                let txn = db.begin_read().map_err(db_err)?;
+                let table = txn.open_table(WATCH_STATE_TABLE).map_err(db_err)?;
+                let planned = merged_watch(&table, &user_id, server.as_deref(), updates.clone())?;
+                if !planned
+                    .values()
+                    .any(|(stored, merged)| writes_row(stored.as_ref(), merged))
+                {
+                    return Ok(0);
+                }
+            }
             let txn = db.begin_write().map_err(db_err)?;
             let merged = merge_watch_in(&txn, &user_id, server.as_deref(), updates)?;
             // With nothing written the transaction is dropped, which aborts it.
@@ -9834,8 +9888,7 @@ mod account_move_tests {
                 hash: "aaaa".into(),
                 ..MoveItem::default()
             }],
-            brought_over: 0,
-            given_up: 0,
+            ..MoveState::default()
         }
     }
 

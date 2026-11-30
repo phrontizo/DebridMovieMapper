@@ -80,6 +80,43 @@ pub(crate) fn account_move_points(label: &str) -> [String; 6] {
     ]
 }
 
+/// On the confirmation of a move: the `n` copies that hold several films the move leaves in the
+/// present account (`account_move::plan`), and what the admin can do about them. `None` for none.
+pub(crate) fn several_films_to_confirm(n: u32) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some(
+            "The library holds 1 copy that holds several films. The move does not bring it over: \
+             it stays in the present account, and you can add it to the new account by hand, \
+             where the service takes it up as it takes up anything already in an account."
+                .to_string(),
+        ),
+        n => Some(format!(
+            "The library holds {n} copies that each hold several films. The move does not bring \
+             them over: they stay in the present account, and you can add them to the new account \
+             by hand, where the service takes them up as it takes up anything already in an \
+             account."
+        )),
+    }
+}
+
+/// On the move's line of the Settings page: the `n` copies that hold several films the move left
+/// in the old account (`MoveState::several_films_left`). `None` for none.
+pub(crate) fn several_films_left_behind(n: u32) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some(
+            "1 copy that holds several films was not brought over: it stays in the old account, \
+             and you can add it to the new account by hand."
+                .to_string(),
+        ),
+        n => Some(format!(
+            "{n} copies that hold several films were not brought over: they stay in the old \
+             account, and you can add them to the new account by hand."
+        )),
+    }
+}
+
 /// How the service came to call a change a move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Basis {
@@ -570,7 +607,20 @@ pub(super) async fn save_connection(
             };
             show(ctx, status, None, Some(refused)).await
         }
-        Outcome::Move(change) => confirmation(ctx, *change),
+        Outcome::Move(change) => {
+            // A move to another account leaves the copies that hold several films behind, and the
+            // confirmation says how many (`account_move::plan`).
+            let several_films = match change.as_ref() {
+                PendingChange::Account { .. } => {
+                    match crate::account_move::several_films_left_out(&ctx.app.store).await {
+                        Ok(n) => n,
+                        Err(e) => return not_saved(ctx, group, &e),
+                    }
+                }
+                PendingChange::Server { .. } => 0,
+            };
+            confirmation(ctx, *change, several_films)
+        }
         Outcome::Failed(e) => not_saved(ctx, group, &e),
     }
 }
@@ -727,8 +777,9 @@ fn changes_account(stored: &Settings, t: &TestedToken) -> bool {
 
 /// Rule 12 and decision 5 of the page for the token `token` of `kind`, with no lock held: what the
 /// library holds against its account, from its listing when `settings::listing_decides` says the
-/// listing is read and from `Store::has_owned` otherwise, then the account it belongs to. A test
-/// that fails is the outcome to answer with.
+/// listing is read and from `account_move::holds_copies` otherwise, so a release a move still
+/// waits for counts as a copy, then the account it belongs to. A test that fails is the outcome to
+/// answer with.
 async fn test_token(
     app: &AppState,
     stored: &Settings,
@@ -746,7 +797,7 @@ async fn test_token(
             Err(e) => return Err(Outcome::Failed(e)),
         }
     } else {
-        match app.store.has_owned().await {
+        match crate::account_move::holds_copies(&app.store).await {
             Ok(false) => LibraryIn::Empty,
             // `debrid_change` reads no more than that the library holds a copy here; of the two
             // answers this one would be a move.
@@ -987,9 +1038,11 @@ fn decide_jellyfin(
 }
 
 /// The page that asks the admin to confirm `change`, a move: what it is, what it does (rules 30
-/// to 35 for an account, 37 to 43 for a server), a form that sends only the id the change is
-/// held under, and a way back. Nothing has been saved.
-fn confirmation(ctx: &Ctx, change: PendingChange) -> Response<Body> {
+/// to 35 for an account, 37 to 43 for a server), how many copies that hold several films a move to
+/// another account leaves behind (`several_films`) when there are any, a form that sends only the
+/// id the change is held under, and a way back. Nothing has been saved.
+fn confirmation(ctx: &Ctx, change: PendingChange, several_films: u32) -> Response<Body> {
+    let left_behind = several_films_to_confirm(several_films);
     let (heading, lead, points, go, stay) = match &change {
         PendingChange::Account { kind, basis, .. } => {
             let label = provider_label(*kind);
@@ -1035,6 +1088,9 @@ fn confirmation(ctx: &Ctx, change: PendingChange) -> Response<Body> {
                         @for point in &points {
                             li { (point) }
                         }
+                    }
+                    @if let Some(left_behind) = &left_behind {
+                        p.caution { (left_behind) }
                     }
                     form method="post" action=(CONFIRM) {
                         input type="hidden" name="move" value=(id);
@@ -1396,6 +1452,130 @@ mod tests {
             quality: None,
         };
         store.put_owned(hash.to_string(), record).await.unwrap();
+    }
+
+    /// C-M4 of the final review: right after a switch every release waits in the move and the
+    /// library holds no copy. A token for yet another account then asks for a confirmation, as a
+    /// move does while the library holds a copy, and nothing is saved or switched.
+    #[tokio::test]
+    async fn during_a_move_a_token_for_another_account_asks_to_confirm_a_move() {
+        let f = fixture_with(&connected()).await;
+        let _fakes = Fakes::start(&f).await;
+        let moving = crate::account_move::MoveState {
+            waiting: vec![crate::account_move::MoveItem {
+                hash: "aaaa".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        crate::account_move::save_state(&f.store, &moving)
+            .await
+            .unwrap();
+        let before = f.store.raw_ui_setting_row(SETTINGS_KEY);
+        let resp = f
+            .post("/ui/settings/debrid", "provider=torbox&token=tok-other")
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_text(resp).await;
+        assert!(
+            body.contains("<h1>Move the library to another account?</h1>"),
+            "{body}"
+        );
+        assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
+        assert_eq!(f.app.connections.account_changes(), 0);
+    }
+
+    /// Identify the copy `hash` as a release that holds two films, each of feature size.
+    async fn holds_several_films(store: &Store, hash: &str) {
+        let video = |id, name: &str| crate::rd_client::TorrentFile {
+            id,
+            path: format!("/{name}.2001.1080p.mkv"),
+            bytes: 900_000_000,
+            selected: 1,
+        };
+        let info = crate::rd_client::TorrentInfo {
+            id: hash.into(),
+            hash: hash.into(),
+            filename: "Films.1-2".into(),
+            status: "downloaded".into(),
+            files: vec![video(1, "Film.One"), video(2, "Film.Two")],
+            ..Default::default()
+        };
+        let metadata = crate::vfs::MediaMetadata {
+            title: "Film".into(),
+            year: Some("2001".into()),
+            media_type: crate::vfs::MediaType::Movie,
+            external_id: Some("tmdb:1".into()),
+        };
+        store
+            .put_matches(vec![(hash.into(), info, metadata)])
+            .await
+            .unwrap();
+    }
+
+    /// C-I1 of the final review: the confirmation of a move says how many copies that hold
+    /// several films the move leaves in the present account, and that the admin can add them to
+    /// the new account by hand. Once the move is made, its line on the Settings page gives the
+    /// count, in the singular for one. A library with no such copy hears nothing of them on either
+    /// page. Neither page uses the words the pages avoid.
+    #[tokio::test]
+    async fn a_move_says_how_many_copies_of_several_films_it_leaves_out() {
+        let several = "The library holds 2 copies that each hold several films. The move does not \
+                       bring them over: they stay in the present account, and you can add them to \
+                       the new account by hand, where the service takes them up as it takes up \
+                       anything already in an account.";
+        let f = fixture_with(&connected()).await;
+        let _fakes = Fakes::start(&f).await;
+        for hash in ["aaaa", "bbbb"] {
+            own(&f.store, hash).await;
+            holds_several_films(&f.store, hash).await;
+        }
+        own(&f.store, "cccc").await;
+        let resp = f
+            .post("/ui/settings/debrid", "provider=torbox&token=tok-other")
+            .await;
+        let body = body_text(resp).await;
+        assert!(body.contains(several), "{body}");
+        assert_page_wording(&body);
+        let resp = f.post(CONFIRM, &format!("move={}", move_id(&body))).await;
+        assert_eq!(location(&resp), "/ui/settings?saved=debrid");
+        let (_, body) = f.get(location(&resp)).await;
+        assert!(
+            body.contains(
+                "2 copies that hold several films were not brought over: they stay in the old \
+                 account, and you can add them to the new account by hand."
+            ),
+            "{body}"
+        );
+        assert_page_wording(&body);
+        let finished = crate::account_move::MoveState {
+            several_films_left: 1,
+            ..Default::default()
+        };
+        crate::account_move::save_state(&f.store, &finished)
+            .await
+            .unwrap();
+        let (_, body) = f.get("/ui/settings").await;
+        assert!(
+            body.contains(
+                "1 copy that holds several films was not brought over: it stays in the old \
+                 account, and you can add it to the new account by hand."
+            ),
+            "{body}"
+        );
+
+        let f = fixture_with(&connected()).await;
+        let _fakes = Fakes::start(&f).await;
+        own(&f.store, "aaaa").await;
+        let resp = f
+            .post("/ui/settings/debrid", "provider=torbox&token=tok-other")
+            .await;
+        let body = body_text(resp).await;
+        assert!(!body.contains("several films"), "{body}");
+        let resp = f.post(CONFIRM, &format!("move={}", move_id(&body))).await;
+        let (_, body) = f.get(location(&resp)).await;
+        assert!(body.contains(r#"id="move""#), "{body}");
+        assert!(!body.contains("several films"), "{body}");
     }
 
     /// The id the confirmation on `body` sends.

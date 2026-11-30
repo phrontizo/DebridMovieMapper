@@ -914,6 +914,70 @@ pub(crate) mod tests {
         );
     }
 
+    /// C-M5 of the final review: with a server named in the settings record, a reading whose rows
+    /// are all reckoned to that server already, and which changes none, opens no write
+    /// transaction. It does not wait for another writer whose commit is under way, which a write
+    /// transaction would, and it succeeds while every write fails, storing nothing. The first
+    /// reading, which has something to store, does write.
+    #[tokio::test]
+    async fn a_reading_that_changes_nothing_opens_no_write_transaction() {
+        let (store, switch) = crate::store::fail_writes::fail_after_arm_store();
+        let mut record = crate::settings::Settings::default();
+        record.identity.jellyfin_server = Some("aaaa0000aaaa0000aaaa0000aaaa0000".into());
+        crate::settings::save(&store, &record).await.unwrap();
+        let jo = stored_user(&store, "u1", "jf1").await;
+        let server = jellyfin_with(vec![movie_json(45745, true, 0)], false).await;
+        let per_commit = crate::store::fail_writes::syncs_per_commit(&store, &switch).await;
+        assert_eq!(
+            sync_user(&store, &client(&server), &jo, 2000)
+                .await
+                .unwrap(),
+            1,
+            "the first reading stores the played film"
+        );
+
+        switch.hold_commits();
+        let writer = {
+            let store = store.clone();
+            tokio::spawn(async move { store.set_upgrade_checked(&MediaType::Movie, 1, 1).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !switch.commit_held() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("another writer's commit is under way");
+        let repeated = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            sync_user(&store, &client(&server), &jo, 2500),
+        )
+        .await;
+        switch.release_commits();
+        writer.await.unwrap().unwrap();
+        assert_eq!(
+            repeated
+                .expect("the reading does not wait for the writer")
+                .unwrap(),
+            0
+        );
+
+        switch.arm_after(0, per_commit);
+        let repeated = sync_user(&store, &client(&server), &jo, 3000).await;
+        switch.disarm();
+        assert_eq!(repeated.unwrap(), 0, "a reading that changes nothing");
+        let stored = switch
+            .reopen()
+            .get_watch("u1".into(), MediaType::Movie, 45745)
+            .await
+            .unwrap();
+        assert_eq!(
+            stored.server.as_deref(),
+            Some("aaaa0000aaaa0000aaaa0000aaaa0000")
+        );
+        assert!(stored.items[0].played);
+    }
+
     #[tokio::test]
     async fn marking_an_item_unplayed_in_jellyfin_clears_it() {
         let store = Store::in_memory();

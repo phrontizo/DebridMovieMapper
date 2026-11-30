@@ -170,6 +170,17 @@ pub struct MoveState {
     pub waiting: Vec<MoveItem>,
     pub brought_over: u32,
     pub given_up: u32,
+    /// How many copies that hold several films the move left in the old account ([`plan`]).
+    #[serde(default)]
+    pub several_films_left: u32,
+}
+
+/// What [`plan`] makes of the library's copies: the releases a move notes, and how many copies
+/// that hold several films it leaves out.
+#[derive(Debug, Default)]
+pub struct Plan {
+    pub items: Vec<MoveItem>,
+    pub several_films: u32,
 }
 
 /// The title a request names.
@@ -183,10 +194,28 @@ fn title_of(req: &AcquireRequest) -> (MediaType, u64) {
 /// the first episode the copy supplies instead, since `observe` checks a show's copy by the file of
 /// its requested episode; one that supplies none it knows of keeps its request, and [`run_once`]
 /// gives it up.
-pub fn plan(owned: &[(String, OwnedRecord)], leaving: &HashSet<(MediaType, u64)>) -> Vec<MoveItem> {
-    owned
+///
+/// A film's copy whose release holds several films (its lowercased hash in `collections`, from
+/// `tasks::multi_feature_hashes`) is left out and counted ([`Plan::several_films`]): the account
+/// mirror records such a copy as one film's, and the new account's check (`observe`) would reject
+/// it as a pack, delete it there and fetch one film in its place. It stays in the old account. A
+/// show's copy is never left out for it, since a season pack holds several feature-sized files by
+/// nature, and one whose title is leaving is left out as a leaving one and not counted.
+pub fn plan(
+    owned: &[(String, OwnedRecord)],
+    leaving: &HashSet<(MediaType, u64)>,
+    collections: &HashSet<String>,
+) -> Plan {
+    let mut several_films = 0;
+    let items = owned
         .iter()
         .filter(|(_, rec)| !leaving.contains(&title_of(&rec.request)))
+        .filter(|(hash, rec)| {
+            let holds_several = rec.request.kind == crate::scraper::MediaKind::Movie
+                && collections.contains(&hash.to_ascii_lowercase());
+            several_films += u32::from(holds_several);
+            !holds_several
+        })
         .map(|(hash, rec)| {
             let mut request = rec.request.clone();
             if crate::acquire::requests_no_episode(&request) {
@@ -204,7 +233,11 @@ pub fn plan(owned: &[(String, OwnedRecord)], leaving: &HashSet<(MediaType, u64)>
                 ..MoveItem::default()
             }
         })
-        .collect()
+        .collect();
+    Plan {
+        items,
+        several_films,
+    }
 }
 
 /// The stored move, or `None` when there is none. A row that is read but does not decode counts as
@@ -241,6 +274,32 @@ pub async fn waiting_titles(store: &Store) -> Result<HashSet<(MediaType, u64)>, 
         .unwrap_or_default())
 }
 
+/// The releases a stored move still waits for, by lowercased hash, each once. A state that cannot
+/// be read is the error.
+pub async fn waiting_hashes(store: &Store) -> Result<Vec<String>, AppError> {
+    let mut seen = HashSet::new();
+    Ok(load_state(store)
+        .await?
+        .map(|state| {
+            state
+                .waiting
+                .into_iter()
+                .map(|item| item.hash.to_ascii_lowercase())
+                .filter(|hash| !hash.is_empty() && seen.insert(hash.clone()))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Whether the library counts as holding copies where a change of account is decided (rule 14):
+/// it holds an owned record, or a stored move still waits for a release. Right after a switch
+/// every release waits and the library holds no copy, yet a token for a third account, or for the
+/// old one, would carry the waiting releases with it, so it is a move to confirm. A read that
+/// fails is the error.
+pub async fn holds_copies(store: &Store) -> Result<bool, AppError> {
+    Ok(store.has_owned().await? || !waiting_hashes(store).await?.is_empty())
+}
+
 /// Whether `record` already names the provider of `debrid` and the account `account`: then a token
 /// change moves nothing.
 fn names_account(record: &Settings, debrid: &DebridSettings, account: &str) -> bool {
@@ -251,9 +310,11 @@ fn names_account(record: &Settings, debrid: &DebridSettings, account: &str) -> b
 /// What a move starts from (rules 30 and 36): every copy the library holds and every release a move
 /// still running waits for, each once, less those of a leaving title, counted afresh. Each item the
 /// library's copies give records whether its title is on no list now (`MoveItem::on_no_list`); a
-/// release carried over keeps what it recorded when it was first noted. Before first-start setup is
-/// finished it notes nothing: no list exists yet, and setup's library step reads the new account. A
-/// read that fails is the error.
+/// release carried over keeps what it recorded when it was first noted. A film's copy whose release
+/// holds several films, told by the stored identifications, is left out and counted
+/// (`MoveState::several_films_left`, [`plan`]). Before first-start setup is finished it notes
+/// nothing: no list exists yet, and setup's library step reads the new account. A read that fails
+/// is the error.
 async fn next_state(store: &Store) -> Result<MoveState, AppError> {
     if store.try_setup_finished_at().await?.is_none() {
         return Ok(MoveState::default());
@@ -270,7 +331,12 @@ async fn next_state(store: &Store) -> Result<MoveState, AppError> {
         .into_iter()
         .map(|e| (e.media_type, e.tmdb_id))
         .collect();
-    let mut waiting = plan(&owned, &leaving);
+    let matches = store.try_all_matches().await?;
+    let collections = crate::tasks::multi_feature_hashes(matches.iter().map(|(_, (info, _))| info));
+    let Plan {
+        items: mut waiting,
+        several_films,
+    } = plan(&owned, &leaving, &collections);
     for item in &mut waiting {
         item.on_no_list = !listed.contains(&title_of(&item.request));
     }
@@ -285,7 +351,14 @@ async fn next_state(store: &Store) -> Result<MoveState, AppError> {
         waiting,
         brought_over: 0,
         given_up: 0,
+        several_films_left: several_films,
     })
+}
+
+/// How many copies that hold several films a move made now would leave in the present account
+/// ([`plan`], through [`next_state`]), for the confirmation page. A read that fails is the error.
+pub async fn several_films_left_out(store: &Store) -> Result<u32, AppError> {
+    Ok(next_state(store).await?.several_films_left)
 }
 
 /// The switch to the account `record` names, under the run gate's write side and the saves lock
@@ -398,8 +471,8 @@ async fn start_in(app: &AppState, debrid: DebridSettings, account: String) -> Re
 pub enum EmptyLibrarySave<R> {
     /// Saved; when the record names another account now, switched to it as a move does.
     Saved,
-    /// The library holds a copy now, so the change is a move for the admin to confirm, and nothing
-    /// was saved.
+    /// The library holds a copy now, or a move waits for a release ([`holds_copies`]), so the
+    /// change is a move for the admin to confirm, and nothing was saved.
     HoldsCopy,
     /// The runs in flight did not end within [`SWITCH_BOUND`], so nothing was saved.
     Busy,
@@ -410,12 +483,12 @@ pub enum EmptyLibrarySave<R> {
 
 /// Decision 2: the save of a token for another account while the library holds no copy, which
 /// changes the account too and so is guarded as a move is. It takes the run gate for writing
-/// (at most [`SWITCH_BOUND`]), asks `Store::has_owned` under it, then under the saves lock applies
-/// `change` to the record as stored now. When the record then names another provider or account
-/// than it did, the save is a switch ([`switch`]) with the move's state made as [`start`] makes it,
-/// so the old account's records are forgotten in the same transaction and the releases a move still
-/// running waits for are carried over; otherwise it is saved as any other value. It runs in a task
-/// of its own, as [`start`] does.
+/// (at most [`SWITCH_BOUND`]), asks [`holds_copies`] under it (an owned record, or a release a
+/// stored move still waits for, makes it [`EmptyLibrarySave::HoldsCopy`]), then under the saves
+/// lock applies `change` to the record as stored now. When the record then names another provider
+/// or account than it did, the save is a switch ([`switch`]) with the move's state made as
+/// [`start`] makes it, so the old account's records are forgotten in the same transaction;
+/// otherwise it is saved as any other value. It runs in a task of its own, as [`start`] does.
 pub async fn save_over_empty_library<R: Send + 'static>(
     app: &AppState,
     change: impl FnOnce(&mut Settings) -> Result<(), R> + Send + 'static,
@@ -439,7 +512,7 @@ async fn save_in<R>(
     let Some(_switch) = app.run_gate.switch(SWITCH_BOUND).await else {
         return EmptyLibrarySave::Busy;
     };
-    match app.store.has_owned().await {
+    match holds_copies(&app.store).await {
         Ok(false) => {}
         Ok(true) => return EmptyLibrarySave::HoldsCopy,
         Err(e) => return EmptyLibrarySave::NotSaved(Failed(e)),
@@ -466,9 +539,13 @@ async fn save_in<R>(
 }
 
 /// Whether `state` is a move to show on the Settings page: one with releases waiting, or a finished
-/// one that brought something over or gave something up and has not been dismissed.
+/// one that brought something over, gave something up or left a copy of several films in the old
+/// account, and has not been dismissed.
 pub fn is_shown(state: &MoveState) -> bool {
-    !state.waiting.is_empty() || state.brought_over > 0 || state.given_up > 0
+    !state.waiting.is_empty()
+        || state.brought_over > 0
+        || state.given_up > 0
+        || state.several_films_left > 0
 }
 
 /// Dismiss a finished move's line on the Settings page: under the saves lock, which a switch holds
@@ -502,6 +579,10 @@ enum Handled {
     NotYet,
     /// The provider is busy: nothing more is asked for this run.
     Busy,
+    /// The new account refused the add for the token or the account (a 401 or a 403), not for the
+    /// release: nothing more is asked for this run, and the release waits with no failed add
+    /// counted.
+    AccountRefused,
 }
 
 /// What a run reads before it handles a release: what the library holds, by lowercased hash; the
@@ -523,8 +604,10 @@ struct RunReads {
 /// the time of the run); one whose title was on no list then and has no leaving time is asked for.
 /// Any other is added through the path a fetched copy takes (`AcquisitionEngine::add_release`) and
 /// recorded `Pending`, with its request, provenance, episodes and quality. An add the provider
-/// refuses (a 4xx other than 408 and 429) gives the release up; one that fails otherwise is
-/// [`Handled::AddFailed`]. With `may_ask` false, one that would be asked for waits for the next run.
+/// refuses for the release (a 4xx other than 401, 403, 408 and 429) gives the release up; a 401 or
+/// a 403, about the token or the account, ends the run with the release waiting
+/// ([`Handled::AccountRefused`]); one that fails otherwise is [`Handled::AddFailed`]. With
+/// `may_ask` false, one that would be asked for waits for the next run.
 async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool) -> Handled {
     let hash = item.hash.to_ascii_lowercase();
     if let Some(rec) = reads.owned.get(&hash) {
@@ -600,6 +683,20 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
             Handled::Asked
         }
         Added::Failed { busy: true, .. } => Handled::Busy,
+        // A 401 or a 403 is about the token or the account (a subscription that lapsed, a limit of
+        // the plan, TorBox's passing `AUTH_ERROR`), not about this release: the run ends and the
+        // release waits, as for a busy provider.
+        Added::Failed {
+            status:
+                Some(status @ (reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN)),
+            ..
+        } => {
+            warn!(
+                "move: the new account refused an add ({status}), which is about the token or the \
+                 account; {hash} and the rest wait for the next run"
+            );
+            Handled::AccountRefused
+        }
         Added::Failed { status, .. }
             if crate::error::ConnectionFailure::of_status(status)
                 == crate::error::ConnectionFailure::Refused =>
@@ -735,6 +832,11 @@ pub async fn run_once(app: &AppState) -> usize {
                 kept.push(item);
                 break;
             }
+            // `handle` said why at warn.
+            Handled::AccountRefused => {
+                kept.push(item);
+                break;
+            }
         }
     }
     kept.extend(items);
@@ -822,7 +924,7 @@ mod tests {
         ];
         let leaving: HashSet<(MediaType, u64)> = [(MediaType::Movie, 2)].into();
 
-        let items = plan(&owned_records, &leaving);
+        let items = plan(&owned_records, &leaving, &HashSet::new()).items;
 
         let hashes: Vec<&str> = items.iter().map(|i| i.hash.as_str()).collect();
         assert_eq!(hashes, ["aaaa", "bbbb", "dddd", "eeee"]);
@@ -851,6 +953,37 @@ mod tests {
         );
         assert_eq!(pack.provides, [(2, 1), (1, 2), (1, 1)]);
         assert!(pack.provenance.entries.is_empty());
+    }
+
+    /// C-I1 of the final review: a film's copy whose release holds several films (`collections`)
+    /// is left out of the plan and counted, since the new account's check would reject it as a
+    /// pack and replace it with one film. A show's pack among `collections` is noted as any copy
+    /// is, and a copy of several films whose title is leaving is left out as a leaving one, not
+    /// counted.
+    #[test]
+    fn the_plan_leaves_a_copy_of_several_films_out_and_counts_it() {
+        let owned_records = vec![
+            ("COLL".to_string(), owned(MediaKind::Movie, 1, None, &[])),
+            ("film".to_string(), owned(MediaKind::Movie, 2, None, &[])),
+            (
+                "pack".to_string(),
+                owned(MediaKind::Series, 3, None, &[(1, 1), (1, 2)]),
+            ),
+            ("gone".to_string(), owned(MediaKind::Movie, 4, None, &[])),
+        ];
+        let leaving: HashSet<(MediaType, u64)> = [(MediaType::Movie, 4)].into();
+        let collections: HashSet<String> = ["coll", "pack", "gone"].map(String::from).into();
+
+        let planned = plan(&owned_records, &leaving, &collections);
+
+        let hashes: Vec<&str> = planned.items.iter().map(|i| i.hash.as_str()).collect();
+        assert_eq!(hashes, ["film", "pack"]);
+        assert_eq!(planned.several_films, 1);
+        assert_eq!(
+            plan(&owned_records, &leaving, &HashSet::new()).several_films,
+            0,
+            "a library with no copy of several films"
+        );
     }
 
     /// A switch waits for the runs in flight, holds off a run that starts while it waits, and gives
@@ -914,13 +1047,16 @@ mod tests {
             }],
             brought_over: 2,
             given_up: 1,
+            several_films_left: 3,
         };
         save_state(&store, &state).await.unwrap();
         let back = load_state(&store).await.unwrap().unwrap();
         assert_eq!(back.waiting.len(), 1);
         assert_eq!(back.waiting[0].hash, "aaaa");
         assert_eq!((back.brought_over, back.given_up), (2, 1));
+        assert_eq!(back.several_films_left, 3);
 
+        // A state stored before the count of copies of several films reads with none.
         store
             .set_ui_setting(MOVE_KEY, r#"{"waiting":[{}],"given_up":4}"#.into())
             .await
@@ -928,6 +1064,7 @@ mod tests {
         let back = load_state(&store).await.unwrap().unwrap();
         assert_eq!(back.waiting[0].hash, "");
         assert_eq!((back.brought_over, back.given_up), (0, 4));
+        assert_eq!(back.several_films_left, 0);
     }
 
     // ── start ────────────────────────────────────────────────────────────────
@@ -1521,6 +1658,7 @@ mod tests {
                 ],
                 brought_over: 7,
                 given_up: 2,
+                several_films_left: 4,
             },
         )
         .await
@@ -1540,6 +1678,7 @@ mod tests {
             "a copy of a title on no list is noted so; a release carried over keeps its mark"
         );
         assert_eq!((state.brought_over, state.given_up), (0, 0));
+        assert_eq!(state.several_films_left, 0, "counted afresh");
     }
 
     /// The requests `account` has had that start with `head` (such as `POST /torrents/controltorrent`).
@@ -1647,7 +1786,9 @@ mod tests {
     /// move does. A scan tick in flight then ends before the switch; the tick after it starts from
     /// an empty scan state, so a torrent of the new account that has the id of one the old account
     /// listed is asked about afresh, not taken for the old one. The old account's leftovers are
-    /// forgotten and the releases a move still running waits for are carried over.
+    /// forgotten, and a finished move's counts start afresh. (While a move still waits for a
+    /// release, the save is a move to confirm instead: C-M4 of the final review,
+    /// `a_save_over_an_empty_library_is_a_move_while_a_move_waits`.)
     #[tokio::test]
     async fn a_token_saved_over_an_empty_library_switches_as_a_move_does() {
         let store = Store::in_memory();
@@ -1670,11 +1811,9 @@ mod tests {
             ..OldAccount::default()
         });
         let app = app_on(store.clone(), old.clone(), Some(&account)).await;
-        listed(&store, MediaKind::Movie, 3).await;
         save_state(
             &store,
             &MoveState {
-                waiting: vec![film_item("cccc", 3)],
                 brought_over: 4,
                 ..MoveState::default()
             },
@@ -1718,18 +1857,60 @@ mod tests {
         assert_eq!(stored.debrid, new_debrid());
         assert_eq!(stored.identity.debrid_account.as_deref(), Some("acct-new"));
         let state = load_state(&store).await.unwrap().unwrap();
+        assert!(waiting(&store).await.is_empty(), "nothing to bring over");
         assert_eq!(
-            waiting(&store).await,
-            ["cccc"],
-            "the release still waiting is carried over"
+            state.brought_over, 0,
+            "the finished move's count starts afresh"
         );
-        assert_eq!(state.brought_over, 0);
         assert!(
             store.all_staging_intents().await.is_empty(),
             "the leftovers are forgotten"
         );
         assert_eq!(app.connections.account_changes(), 1);
         assert!(old.inner.deleted.lock().unwrap().is_empty());
+    }
+
+    /// C-M4 of the final review: under the gate, a release a stored move still waits for counts as
+    /// a copy the library holds, so the save is a move to confirm and saves nothing. A finished
+    /// move, with nothing waiting, counts as no copy.
+    #[tokio::test]
+    async fn a_save_over_an_empty_library_is_a_move_while_a_move_waits() {
+        let store = Store::in_memory();
+        let app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        let record = store.raw_ui_setting_row(crate::settings::SETTINGS_KEY);
+        save_state(
+            &store,
+            &MoveState {
+                waiting: vec![film_item("aaaa", 1)],
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+        let other_account = |s: &mut Settings| {
+            s.debrid = new_debrid();
+            s.identity.debrid_account = Some("acct-new".into());
+            Ok::<(), ()>(())
+        };
+        assert!(matches!(
+            save_over_empty_library(&app, other_account).await,
+            EmptyLibrarySave::HoldsCopy
+        ));
+        assert_eq!(
+            store.raw_ui_setting_row(crate::settings::SETTINGS_KEY),
+            record
+        );
+        assert!(holds_copies(&store).await.unwrap());
+        save_state(
+            &store,
+            &MoveState {
+                brought_over: 1,
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!holds_copies(&store).await.unwrap());
     }
 
     /// Decision 2: a copy found under the gate turns the save into a move to confirm, saving
@@ -1955,6 +2136,63 @@ mod tests {
             .collect()
     }
 
+    /// C-I1 of the final review, over a whole move: a film's copy whose release holds several
+    /// films is not noted at the switch, and the move's job sends the new account no add for it,
+    /// while a film's copy of one film is asked for. The state counts the copy left out, and its
+    /// title does not wait, so the list rules fetch it as any listed title the library lacks.
+    #[tokio::test]
+    async fn a_move_sends_no_add_for_a_copy_of_several_films_and_counts_it() {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        for id in [1, 2] {
+            listed(&store, MediaKind::Movie, id).await;
+        }
+        for (hash, id) in [("coll", 1), ("film", 2)] {
+            store
+                .put_owned(hash.into(), owned(MediaKind::Movie, id, None, &[]))
+                .await
+                .unwrap();
+        }
+        let mut collection = film_info("coll");
+        collection.files.push(TorrentFile {
+            id: 2,
+            path: "/Film.coll.Part.2.2003.1080p.mkv".into(),
+            bytes: 900_000_000,
+            selected: 1,
+        });
+        assert!(crate::tasks::is_multi_feature_collection(&collection));
+        let metadata = |id| owned(MediaKind::Movie, id, None, &[]).request.metadata;
+        store
+            .put_matches(vec![
+                ("coll".into(), collection, metadata(1)),
+                ("film".into(), film_info("film"), metadata(2)),
+            ])
+            .await
+            .unwrap();
+
+        start(&app, new_debrid(), "acct-new".into()).await.unwrap();
+
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert_eq!(waiting(&store).await, ["film"]);
+        assert_eq!(state.several_films_left, 1);
+        assert!(!waiting_titles(&store)
+            .await
+            .unwrap()
+            .contains(&(MediaType::Movie, 1)));
+        let account = supplying(&["coll", "film"], &[]);
+        let added = account.added.clone();
+        on_new_account(&mut app, account);
+        assert_eq!(run_once(&app).await, 1);
+        assert_eq!(
+            *added.lock().unwrap(),
+            ["film"],
+            "no add for the copy of several films"
+        );
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert_eq!(state.several_films_left, 1, "the count is kept");
+        assert!(store.get_owned("coll".into()).await.is_none());
+    }
+
     /// Minor M3 of the review: the listing is read before the lists. A release the new account
     /// already holds counts as brought over though its title is on no list now, since the account
     /// mirror adopts it; nothing is added.
@@ -2022,7 +2260,9 @@ mod tests {
         let mut pack_item = plan(
             &[("pack".to_string(), pack_record.clone())],
             &HashSet::new(),
+            &HashSet::new(),
         )
+        .items
         .remove(0);
         pack_item.provenance = Provenance { entries: vec![] };
         let film_quality = crate::release::QualitySummary {
@@ -2104,6 +2344,7 @@ mod tests {
                 owned(MediaKind::Movie, 3, None, &[]).request.metadata,
             )],
             crate::now_unix_secs(),
+            &|| false,
         )
         .await;
         let held = store.get_owned("held".into()).await.expect("adopted");
@@ -2268,6 +2509,48 @@ mod tests {
             1 + 3 * MAX_FAILED_ADDS as usize
         );
         assert!(store.all_staging_intents().await.is_empty());
+    }
+
+    /// C-M2 of the final review: a 401 or a 403 on an add is about the token or the account (a
+    /// subscription that lapsed, a limit of the plan, TorBox's passing `AUTH_ERROR`), not about the
+    /// release. It ends the run as a busy provider does: the release waits with no failed add
+    /// counted, nothing after it is asked for, and the next run asks for it again.
+    #[tokio::test]
+    async fn a_refusal_of_the_token_or_the_account_ends_the_run_and_gives_nothing_up() {
+        for status in [401, 403] {
+            let store = Store::in_memory();
+            let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+            for id in 1..=2 {
+                listed(&store, MediaKind::Movie, id).await;
+            }
+            let mut account = supplying(&["after"], &[]);
+            account.add_magnet_status.insert("denied".into(), status);
+            let added = account.added.clone();
+            on_new_account(&mut app, account);
+            save_state(
+                &store,
+                &MoveState {
+                    waiting: vec![film_item("denied", 1), film_item("after", 2)],
+                    ..MoveState::default()
+                },
+            )
+            .await
+            .unwrap();
+
+            run_once(&app).await;
+
+            assert_eq!(*added.lock().unwrap(), ["denied"], "{status}");
+            let state = load_state(&store).await.unwrap().unwrap();
+            assert_eq!(waiting(&store).await, ["denied", "after"], "{status}");
+            assert_eq!(state.given_up, 0, "{status}");
+            assert_eq!(state.waiting[0].failed_adds, 0, "{status}");
+            run_once(&app).await;
+            assert_eq!(
+                *added.lock().unwrap(),
+                ["denied", "denied"],
+                "{status}: asked for again"
+            );
+        }
     }
 
     /// A provider that answers as `inner`, and takes the film `tmdb_id` off Alex's list while the

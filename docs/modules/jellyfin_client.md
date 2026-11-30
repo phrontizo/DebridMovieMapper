@@ -88,7 +88,7 @@ The client logs nothing about a write.
 
 ## Retries
 
-Every read but `server_id`, and the sign-in, retry a transport failure (one while the body is read included), a 429 and any 5xx three times, 2 s apart, so a request is sent at most four times.
+Every read but `server_id` and `server_info`, and the sign-in, retry a transport failure (one while the body is read included), a 429 and any 5xx three times, 2 s apart, so a request is sent at most four times; those two send their one request once.
 Any other status is not retried.
 Each retry is logged at warn level with the request's name (`user list`, `item listing from 2000`, `sign-in` and so on) and the cause, and nothing else about the request, so the password never reaches a log.
 A status that fails the request is an `AppError::UpstreamStatus` that carries the status, whose text is such as "Unexpected upstream response: Jellyfin item listing from 2000: status 500 Internal Server Error", so a connection test can tell a refused key from a server that is down (`a_read_the_server_refuses_carries_its_status`).

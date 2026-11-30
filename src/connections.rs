@@ -612,8 +612,10 @@ pub(crate) fn library_in_listing(
 }
 
 /// What the library holds against the account of `kind`'s `token` ([`library_in_listing`]),
-/// for `settings::debrid_change`. When `Store::has_owned` says the library holds no copy it is
-/// `Empty` at once, with no request. Otherwise the account is listed with a client of its own
+/// for `settings::debrid_change`. A release a stored move still waits for counts as one of the
+/// library's copies (`account_move::waiting_hashes`). When the library holds no copy and no move
+/// waits it is `Empty` at once, with no request. Otherwise the account is listed with a client of
+/// its own
 /// ([`test_client`]), within [`LIBRARY_IN_BOUND`]; an empty listing is listed once more, inside the
 /// same bound, before it is believed, since a provider can answer a spurious empty listing (the
 /// scan loop distrusts one too) and a new account is empty as well. A store read that fails is the
@@ -625,10 +627,11 @@ async fn library_in_with(
     token: &str,
     at: &Endpoints,
 ) -> Result<LibraryIn, AppError> {
-    if !store.has_owned().await? {
+    let waiting = crate::account_move::waiting_hashes(store).await?;
+    if waiting.is_empty() && !store.has_owned().await? {
         return Ok(LibraryIn::Empty);
     }
-    listed_against(store, test_client(kind, token, at)?).await
+    listed_against(store, waiting, test_client(kind, token, at)?).await
 }
 
 /// [`Connections::library_in`] against `base`, a loopback server.
@@ -642,13 +645,16 @@ pub(crate) async fn library_in_at(
     library_in_with(store, kind, token, &Endpoints::at(base)).await
 }
 
-/// [`library_in_listing`] of the owned records against what `client`'s account lists, within
-/// [`LIBRARY_IN_BOUND`], an empty listing being listed once more.
+/// [`library_in_listing`] of the owned records and the releases a move still waits for
+/// (`waiting`) against what `client`'s account lists, within [`LIBRARY_IN_BOUND`], an empty
+/// listing being listed once more.
 async fn listed_against(
     store: &Store,
+    waiting: Vec<String>,
     client: Arc<dyn DebridProvider>,
 ) -> Result<LibraryIn, AppError> {
-    let (owned, unreadable) = store.try_owned_hashes().await?;
+    let (mut owned, unreadable) = store.try_owned_hashes().await?;
+    owned.extend(waiting);
     let listing = within_bound(LIBRARY_IN_BOUND, async {
         let first = client.get_torrents().await?;
         if !first.is_empty() {
@@ -855,8 +861,9 @@ impl Connections {
     }
 
     /// Rule 14's pre-flight ruling, for `settings::debrid_change`: what the library holds against
-    /// the account of `kind`'s `token` (`library_in_listing`). With no owned record it is
-    /// `Empty` at once, with no request; otherwise the account is listed with a client of its own,
+    /// the account of `kind`'s `token` (`library_in_listing`), a release a stored move still waits
+    /// for counting as a copy. With no owned record and no move waiting it is `Empty` at once, with
+    /// no request; otherwise the account is listed with a client of its own,
     /// within [`LIBRARY_IN_BOUND`], an empty listing listed once more before it is believed. A store
     /// read that fails is the store's error, and a listing that fails is an `AppError::Connection`
     /// that says whether the token was refused or the provider could not be reached.
@@ -1753,6 +1760,52 @@ mod tests {
             quality: None,
         };
         store.put_owned(hash.to_string(), record).await.unwrap();
+    }
+
+    /// C-M4 of the final review: right after a switch the library holds no copy and its releases
+    /// wait in the move. Those count as the library's copies: the new token's account is listed
+    /// against them, so an account that holds them is the same account and one that does not is
+    /// another.
+    #[tokio::test]
+    async fn library_in_counts_the_releases_a_move_waits_for_as_copies() {
+        let store = Store::in_memory();
+        let listing = serve_fn(|req| {
+            let body = if req.contains("offset=0") {
+                r#"{"success":true,"data":[
+                    {"id":1,"hash":"AAAA","name":"a","download_finished":true,"files":[]}]}"#
+            } else {
+                r#"{"success":true,"data":[]}"#
+            };
+            Reply::json(200, body)
+        })
+        .await;
+        let item = |hash: &str| crate::account_move::MoveItem {
+            hash: hash.into(),
+            ..Default::default()
+        };
+        let waiting = |hashes: &[&str]| crate::account_move::MoveState {
+            waiting: hashes.iter().map(|h| item(h)).collect(),
+            ..Default::default()
+        };
+        let kind = ProviderKind::TorBox;
+        crate::account_move::save_state(&store, &waiting(&["aaaa"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            library_in_at(&store, kind, TOKEN, &listing.base)
+                .await
+                .unwrap(),
+            LibraryIn::HeldByNewAccount
+        );
+        crate::account_move::save_state(&store, &waiting(&["aaaa", "bbbb"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            library_in_at(&store, kind, TOKEN, &listing.base)
+                .await
+                .unwrap(),
+            LibraryIn::NotHeldByNewAccount
+        );
     }
 
     /// `library_in` lists the new token's account only when the library holds a copy, and rules
