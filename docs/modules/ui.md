@@ -319,25 +319,32 @@ Three switches delete (rule 9): the upgrade engine, which is on while the upgrad
 Each carries a sentence that says what it deletes:
 
 - Beside the upgrade interval: "Every interval, the upgrade engine looks for better releases of the titles in the library. When it finds one, it puts it in place and deletes the copy it replaces, and a copy added to the library directly can be replaced too. It also gathers a show's single episodes into a whole season and deletes the single episodes. It changes a copy only once that copy has not been read for the idle time below."
-- Beside "Remove duplicates": "When the library holds a title more than once, this deletes the extra copies: it keeps the best copy of a film, and for a show the copies that between them hold every episode. A copy added to the library directly can be deleted too. Off, the copies it would delete are only listed in the log."
+- Beside "Remove duplicates": "When the library holds a title more than once, this deletes the extra copies: it keeps the best copy of a film, and for a show the copies that between them hold every episode. A copy added to the library directly can be deleted too. Off, the copies it would delete are only listed in the log, though a second copy of the very same release is deleted either way."
 - Beside "Replace copies above the highest resolution": "When a copy in the library is above the highest resolution, the upgrade engine replaces it with one within the limit and deletes it. A copy with nothing to replace it is kept. Off, a copy above the limit stays as it is."
 
 While a switch is off in the stored record, a tick follows it: "I have read what the upgrade engine deletes.", "I have read what removing duplicates deletes." or "I have read what replacing copies above the highest resolution deletes."
+A page drawn after a refusal reads the record again, so it also draws the tick of each switch the refusal names, which another save may have turned on in between (`ticks_to_draw`).
 A save that turns a switch on, off in the stored record and on in the form, is refused without that switch's tick, with "Tick the box to say you have read what this deletes." beside the tick.
-The upgrades save asks this inside the function `change_settings` applies (`settings::switches_turned_on`), so whether the switch was off is asked of the record the save changes.
+The upgrades save asks this inside the function `change_settings` applies (`settings::unticked`), so whether the switch was off is asked of the record the save changes.
 A save that leaves a switch on, or turns it off, needs no tick.
 
 The fields that can bring a removal forward carry a sentence and no tick (rule 10):
 
 - The highest resolution: "A change can bring a deletion forward. When you raise it, the upgrade engine can replace copies with ones of a higher resolution. When you lower it while copies above the highest resolution are replaced (under upgrades and clean-up), the copies above the new limit are replaced. A copy that is replaced is deleted."
-- Each language: "A change can bring a deletion forward: each copy still being checked is checked against the new language, and one that fails is deleted."
+- The audio language: "A change can bring a deletion forward. Removing duplicates chooses which copy to keep by the audio language, and the upgrade engine which release to adopt, so a copy already in the library can be deleted. Each copy still being checked is also checked against the new language, and one that fails is deleted."
+- The subtitle language: "A change can bring a deletion forward. Each copy still being checked is checked against the new language, and one that fails is deleted. The upgrade engine adopts only a release that passes this check, so after a change it can adopt a release the old language held back, and it deletes the copy that release replaces."
+
+Before those sentences, each language field says what it takes, in the words the form function refuses with (`settings::audio_language_takes`, `settings::subtitle_language_takes`): "Type original for the title's languages, or a language code such as en or eng." and "Type none or off for no subtitle check, or a language code such as en or eng."
+While a language field holds a code the start-up warning would be about (`no`, `na`, or three letters the probe does not know), whether stored or typed, a note beside it in `p.caution` gives the warning's advice (`settings::audio_language_note`), and the field's `aria-describedby` names it; the value is still taken.
+The stall and dead-fetch timeouts say that when the time passes the copy is deleted and another release is fetched in its place.
 - The removal delay: "A title on no list leaves the library this long after its last entry came off. Shortening it brings forward the removal of every title already leaving."
 
 The episode file names carry rule 11's sentence: "Changing it renames every episode file, and a media server then reads the library again. The files are renamed once nothing in the library has been read for the idle time under upgrades and clean-up."
 
 `group_fields(group, values, errors, ticks)` draws one group's fields with no form and no Save around them, so that setup can put them in a form of its own.
 The values come through a lookup by field name, which `stored_values` gives for a record, the messages from `errors`, and a tick only for each switch in `ticks`.
-`.settings` in `app.css` draws each group as a box, indents a tick under its switch, and outlines a refused control in the problem colour.
+`.settings` in `app.css` draws each group as a box, indents a tick under its switch, shows a note in the warning colour, and outlines a refused control in the problem colour.
+`sending_each_form_back_as_the_page_drew_it_changes_nothing` reads each form's controls out of the page, sends them back, and finds the stored record unchanged, so the page, the record and the form functions name every field alike.
 
 ## Jellyfin webhook
 

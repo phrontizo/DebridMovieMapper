@@ -12,11 +12,12 @@ use crate::config::{
     bool_word, episode_names_word, lang_code, parse_cdn_first_read_bytes, parse_cdn_first_read_mb,
     parse_episode_file_names, parse_scan_interval, AcquisitionConfig, AudioReq, Config, EnvOnly,
     JellyfinConfig, Limits, MaxResolution, NotALanguage, SubReq, UpgradeConfig, WatchlistConfig,
-    ACQUIRE_DEAD_TIMEOUT_SECS, AUDIO_ORIGINAL, CDN_FIRST_READ_MB, EPISODE_CHECK_INTERVAL_SECS,
-    EPISODE_FILE_NAMES_WORDS, FETCH_BUDGET_PER_RUN, JELLYFIN_SYNC_INTERVAL_SECS,
-    MAX_ACQUIRE_ATTEMPTS, MAX_RESOLUTION_WORDS, REMOVAL_DELAY_SECS, SCAN_INTERVAL_SECS,
-    STALL_TIMEOUT_SECS, SUBTITLE_NONE_WORDS, UPGRADE_BUDGET_PER_TICK, UPGRADE_IDLE_SECS,
-    UPGRADE_INTERVAL_SECS, UPGRADE_OFF_WORDS, WATCHLIST_SYNC_INTERVAL_SECS,
+    ACQUIRE_DEAD_TIMEOUT_SECS, AUDIO_ORIGINAL, AUDIO_ORIGINAL_MEANS, CDN_FIRST_READ_MB,
+    EPISODE_CHECK_INTERVAL_SECS, EPISODE_FILE_NAMES_WORDS, FETCH_BUDGET_PER_RUN,
+    JELLYFIN_SYNC_INTERVAL_SECS, MAX_ACQUIRE_ATTEMPTS, MAX_RESOLUTION_WORDS, REMOVAL_DELAY_SECS,
+    SCAN_INTERVAL_SECS, STALL_TIMEOUT_SECS, SUBTITLE_NONE_MEANS, SUBTITLE_NONE_WORDS,
+    UPGRADE_BUDGET_PER_TICK, UPGRADE_IDLE_SECS, UPGRADE_INTERVAL_SECS, UPGRADE_OFF_WORDS,
+    WATCHLIST_SYNC_INTERVAL_SECS,
 };
 use crate::error::AppError;
 use crate::provider::{choose_provider, ProviderKind};
@@ -872,19 +873,93 @@ fn either(words: &[&str]) -> String {
     }
 }
 
-/// The words a language field takes besides a code, for its refusals.
+/// How the language fields' sentences speak of a code.
 const LANGUAGE_CODE_EXAMPLE: &str = "a language code such as en or eng";
 
-/// Why a language field refused a value, with `keywords`, the words it takes besides a code.
-fn language_refusal(why: NotALanguage, keywords: &str) -> String {
-    let take = format!("Type {keywords}, or {LANGUAGE_CODE_EXAMPLE}.");
+/// What `audio_language` takes, as the page says it beside the field and in a refusal:
+/// "Type original for the title's languages, or a language code such as en or eng."
+pub fn audio_language_takes() -> String {
+    format!("Type {AUDIO_ORIGINAL} for {AUDIO_ORIGINAL_MEANS}, or {LANGUAGE_CODE_EXAMPLE}.")
+}
+
+/// What `subtitle_language` takes, as the page says it beside the field and in a refusal:
+/// "Type none or off for no subtitle check, or a language code such as en or eng."
+pub fn subtitle_language_takes() -> String {
+    format!(
+        "Type {} for {SUBTITLE_NONE_MEANS}, or {LANGUAGE_CODE_EXAMPLE}.",
+        either(&SUBTITLE_NONE_WORDS)
+    )
+}
+
+/// Why a language field refused a value, with `takes`, the field's sentence of what it takes.
+fn language_refusal(why: NotALanguage, takes: &str) -> String {
     match why {
-        NotALanguage::NotACode => take,
+        NotALanguage::NotACode => takes.to_string(),
         NotALanguage::NoTrack => format!(
-            "No track is tagged with that code, so every release would fail its check. {take}"
+            "No track is tagged with that code, so every release would fail its check. {takes}"
         ),
     }
 }
+
+/// The note beside a language field that holds `value`, when the start-up warning would be about
+/// it (`config::LangCode::advice`): "haw is not a language code this build knows; ...". A keyword,
+/// a blank, a code needing no advice and a value the field refuses have none.
+fn language_note(value: &str, keywords: &[&str], fallback: &str, means: &str) -> Option<String> {
+    let value = value.trim();
+    if keywords.iter().any(|w| value.eq_ignore_ascii_case(w)) {
+        return None;
+    }
+    let code = lang_code(value).ok()?;
+    let advice = code.advice(fallback, means)?;
+    Some(format!("{} is {advice}.", code.code()))
+}
+
+/// The note beside `audio_language` while it holds `value` ([`language_note`]).
+pub fn audio_language_note(value: &str) -> Option<String> {
+    language_note(
+        value,
+        &[AUDIO_ORIGINAL],
+        AUDIO_ORIGINAL,
+        AUDIO_ORIGINAL_MEANS,
+    )
+}
+
+/// The note beside `subtitle_language` while it holds `value` ([`language_note`]). A code that
+/// means no language is refused there, so it has none.
+pub fn subtitle_language_note(value: &str) -> Option<String> {
+    language_note(
+        value,
+        &SUBTITLE_NONE_WORDS,
+        SUBTITLE_NONE_WORDS[0],
+        SUBTITLE_NONE_MEANS,
+    )
+}
+
+/// The largest value a number field's type holds, for the refusal of a number too large for it.
+trait Largest {
+    const LARGEST: Self;
+}
+
+impl Largest for u32 {
+    const LARGEST: Self = u32::MAX;
+}
+
+impl Largest for u64 {
+    const LARGEST: Self = u64::MAX;
+}
+
+impl Largest for usize {
+    const LARGEST: Self = usize::MAX;
+}
+
+/// Whether `text` is a whole number written in digits, whatever its size.
+fn all_digits(text: &str) -> bool {
+    let digits = text.strip_prefix('+').unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The start of the refusal of a whole number too large for the field's type.
+const TOO_LARGE: &str = "That number is too large.";
 
 /// One form's fields, read one at a time, with each refusal kept.
 struct FormFields<'a> {
@@ -909,22 +984,29 @@ impl<'a> FormFields<'a> {
         self.refused.push(FieldError { field, message });
     }
 
-    /// A whole number within `limits`, or their default when blank.
+    /// A whole number within `limits`, or their default when blank. A whole number too large for
+    /// the type is refused with the type's largest value as the upper limit.
     fn number<T>(&mut self, field: &'static str, limits: Limits<T>, unit: Unit) -> T
     where
-        T: std::str::FromStr + Ord + Copy + std::fmt::Display,
+        T: std::str::FromStr + Ord + Copy + std::fmt::Display + Largest,
     {
         let Some(text) = self.text(field) else {
             return limits.default;
         };
+        let noun = unit.noun();
         match text.parse::<T>() {
             Ok(n) if n >= limits.min && limits.max.is_none_or(|max| n <= max) => n,
-            _ => {
-                let range = range_text(limits.min, limits.max);
+            Err(_) if all_digits(&text) => {
+                let range = range_text(limits.min, Some(limits.max.unwrap_or(T::LARGEST)));
                 self.refuse(
                     field,
-                    format!("Type a whole number{}, {range}.", unit.noun()),
+                    format!("{TOO_LARGE} Type a whole number{noun}, {range}."),
                 );
+                limits.default
+            }
+            _ => {
+                let range = range_text(limits.min, limits.max);
+                self.refuse(field, format!("Type a whole number{noun}, {range}."));
                 limits.default
             }
         }
@@ -981,12 +1063,15 @@ pub fn quality_from_form(
         Some(typed) => match lang_code(&typed) {
             Ok(code) => code.code().to_string(),
             Err(why) => {
-                f.refuse("audio_language", language_refusal(why, AUDIO_ORIGINAL));
+                f.refuse(
+                    "audio_language",
+                    language_refusal(why, &audio_language_takes()),
+                );
                 default.audio_language
             }
         },
     };
-    let subtitle_keywords = format!("{} for no subtitle check", either(&SUBTITLE_NONE_WORDS));
+    let subtitle_takes = subtitle_language_takes();
     let subtitle_language = match f.text("subtitle_language") {
         None => default.subtitle_language,
         Some(typed)
@@ -1002,18 +1087,14 @@ pub fn quality_from_form(
                     "subtitle_language",
                     format!(
                         "That code means no language, and no subtitle is tagged with it, so \
-                         every release would fail its check. Type {subtitle_keywords}, or \
-                         {LANGUAGE_CODE_EXAMPLE}."
+                         every release would fail its check. {subtitle_takes}"
                     ),
                 );
                 default.subtitle_language
             }
             Ok(code) => code.code().to_string(),
             Err(why) => {
-                f.refuse(
-                    "subtitle_language",
-                    language_refusal(why, &subtitle_keywords),
-                );
+                f.refuse("subtitle_language", language_refusal(why, &subtitle_takes));
                 default.subtitle_language
             }
         },
@@ -1080,13 +1161,20 @@ pub fn upgrades_from_form(
         }
         Some(typed) => match typed.parse::<u64>() {
             Ok(n) if n == 0 || n >= interval.min => n,
-            _ => {
+            parsed => {
                 let off = either(&[&["0"], &UPGRADE_OFF_WORDS[..]].concat());
-                let range = range_text(interval.min, interval.max);
+                let (start, max) = match parsed {
+                    Err(_) if all_digits(&typed) => (
+                        format!("{TOO_LARGE} "),
+                        Some(interval.max.unwrap_or(u64::LARGEST)),
+                    ),
+                    _ => (String::new(), interval.max),
+                };
+                let range = range_text(interval.min, max);
                 f.refuse(
                     "upgrade_interval_secs",
                     format!(
-                        "Type {off} to turn the upgrade engine off, or a whole number of \
+                        "{start}Type {off} to turn the upgrade engine off, or a whole number of \
                          seconds, {range}."
                     ),
                 );
@@ -1200,6 +1288,20 @@ pub fn switches_turned_on(old: &UpgradeSettings, new: &UpgradeSettings) -> Vec<D
     DeletingSwitch::ALL
         .into_iter()
         .filter(|switch| !switch.is_on(old) && switch.is_on(new))
+        .collect()
+}
+
+/// Rule 9's tick: the switches `new` turns on ([`switches_turned_on`] from `old`, the stored
+/// values) whose tick `ticked` says the admin did not give. A save is refused for each of them,
+/// and goes through when there are none.
+pub fn unticked(
+    old: &UpgradeSettings,
+    new: &UpgradeSettings,
+    ticked: &dyn Fn(DeletingSwitch) -> bool,
+) -> Vec<DeletingSwitch> {
+    switches_turned_on(old, new)
+        .into_iter()
+        .filter(|switch| !ticked(*switch))
         .collect()
 }
 
@@ -2666,16 +2768,17 @@ mod tests {
     }
 
     /// A number field takes its variable's values and refuses the rest: the smallest and the
-    /// largest it takes, one beyond each, a blank (the default), surrounding spaces, and values
-    /// that are not whole numbers, each refused with `message`.
+    /// largest it takes (`(default, smallest, largest)`), one beyond each, a blank (the default),
+    /// surrounding spaces, and values that are not whole numbers, each refused with `message`.
+    /// One beyond the largest is refused with `too_large` when the largest is the most its type
+    /// holds, since that value is a whole number the type cannot hold.
     fn number_field<S: std::fmt::Debug>(
         field: &'static str,
         read: &FormFunction<S>,
         value: &dyn Fn(&S) -> u64,
-        default: u64,
-        smallest: u64,
-        largest: u64,
+        (default, smallest, largest): (u64, u64, u64),
         message: &str,
+        too_large: Option<&str>,
     ) {
         let stores = |typed: Option<&str>| {
             let got =
@@ -2688,8 +2791,15 @@ mod tests {
         assert_eq!(stores(Some(&smallest.to_string())), smallest, "{field}");
         assert_eq!(stores(Some(&format!(" {smallest} "))), smallest, "{field}");
         assert_eq!(stores(Some(&largest.to_string())), largest, "{field}");
+        assert_eq!(
+            refusal(
+                read(&one(field, Some(&(u128::from(largest) + 1).to_string()))),
+                field
+            ),
+            too_large.unwrap_or(message),
+            "{field}: one beyond the largest"
+        );
         let mut refused = vec![
-            (u128::from(largest) + 1).to_string(),
             "abc".to_string(),
             "1.5".to_string(),
             "-1".to_string(),
@@ -2778,7 +2888,7 @@ mod tests {
         for typed in ["english", "xy", "off", "any", "pt-BR", "e1", "none"] {
             assert_eq!(
                 refusal(stores("audio_language", Some(typed)), "audio_language"),
-                "Type original, or a language code such as en or eng.",
+                "Type original for the title's languages, or a language code such as en or eng.",
                 "{typed}"
             );
         }
@@ -2786,7 +2896,7 @@ mod tests {
             assert_eq!(
                 refusal(stores("audio_language", Some(typed)), "audio_language"),
                 "No track is tagged with that code, so every release would fail its check. \
-                 Type original, or a language code such as en or eng.",
+                 Type original for the title's languages, or a language code such as en or eng.",
                 "{typed}"
             );
         }
@@ -2848,19 +2958,23 @@ mod tests {
             "removal_delay_secs",
             &read,
             &|l: &LibrarySettings| l.removal_delay_secs,
-            604_800,
-            0,
-            u64::MAX,
+            (604_800, 0, u64::MAX),
             "Type a whole number of seconds, 0 or more.",
+            Some(
+                "That number is too large. Type a whole number of seconds, from 0 to \
+                 18446744073709551615.",
+            ),
         );
         number_field(
             "fetch_budget_per_run",
             &read,
             &|l: &LibrarySettings| l.fetch_budget_per_run,
-            60,
-            1,
-            usize::MAX as u64,
+            (60, 1, usize::MAX as u64),
             "Type a whole number, 1 or more.",
+            Some(&format!(
+                "That number is too large. Type a whole number, from 1 to {}.",
+                usize::MAX
+            )),
         );
         let names = |typed| {
             library_from_form(&one("episode_file_names", typed))
@@ -2907,16 +3021,7 @@ mod tests {
         ] {
             assert_eq!(interval(typed), kept, "{typed:?}");
         }
-        for typed in [
-            "599",
-            "1",
-            "abc",
-            "-1",
-            "1.5",
-            "on",
-            "disable",
-            "18446744073709551616",
-        ] {
+        for typed in ["599", "1", "abc", "-1", "1.5", "on", "disable"] {
             assert_eq!(
                 refusal(
                     upgrades_from_form(&one("upgrade_interval_secs", Some(typed))),
@@ -2927,6 +3032,15 @@ mod tests {
                 "{typed}"
             );
         }
+
+        assert_eq!(
+            refusal(
+                upgrades_from_form(&one("upgrade_interval_secs", Some("18446744073709551616"))),
+                "upgrade_interval_secs"
+            ),
+            "That number is too large. Type 0, false, no or off to turn the upgrade engine off, \
+             or a whole number of seconds, from 600 to 18446744073709551615."
+        );
 
         let budget = |typed| {
             upgrades_from_form(&one("upgrade_budget_per_tick", typed))
@@ -2958,10 +3072,12 @@ mod tests {
             "upgrade_idle_secs",
             &read,
             &|u: &UpgradeSettings| u.upgrade_idle_secs,
-            300,
-            30,
-            u64::MAX,
+            (300, 30, u64::MAX),
             "Type a whole number of seconds, 30 or more.",
+            Some(
+                "That number is too large. Type a whole number of seconds, from 30 to \
+                 18446744073709551615.",
+            ),
         );
         switch_field("dedup_remove_duplicates", &read, &|u: &UpgradeSettings| {
             u.dedup_remove_duplicates
@@ -3012,29 +3128,37 @@ mod tests {
                 field,
                 &read,
                 &value,
-                default,
-                smallest,
-                u64::MAX,
+                (default, smallest, u64::MAX),
                 &format!("Type a whole number of seconds, {smallest} or more."),
+                Some(&format!(
+                    "That number is too large. Type a whole number of seconds, from {smallest} \
+                     to 18446744073709551615."
+                )),
             );
         }
         number_field(
             "max_acquire_attempts",
             &read,
             &|a: &A| u64::from(a.max_acquire_attempts),
-            5,
-            1,
-            u64::from(u32::MAX),
+            (5, 1, u64::from(u32::MAX)),
             "Type a whole number, 1 or more.",
+            Some("That number is too large. Type a whole number, from 1 to 4294967295."),
         );
         number_field(
             "cdn_first_read_mb",
             &read,
             &|a: &A| a.cdn_first_read_mb,
-            8,
-            2,
-            16,
+            (8, 2, 16),
             "Type a whole number of MB, from 2 to 16.",
+            None,
+        );
+        // The reviewer's case: a number above the smallest that the type cannot hold.
+        assert_eq!(
+            refusal(
+                read(&one("max_acquire_attempts", Some("5000000000"))),
+                "max_acquire_attempts"
+            ),
+            "That number is too large. Type a whole number, from 1 to 4294967295."
         );
         // The brief's examples.
         assert!(refusal(
@@ -3314,6 +3438,93 @@ mod tests {
             let u = one_on(&all_on);
             assert!(switch.is_on(&u) && !switch.is_on(&all_off), "{switch:?}");
             assert_eq!(switches_turned_on(&all_off, &u), vec![switch]);
+        }
+    }
+
+    /// Rule 9's tick: a save is refused for each switch it turns on whose tick is not given, and
+    /// for nothing else.
+    #[test]
+    fn a_switch_turned_on_without_its_tick_is_unticked() {
+        use DeletingSwitch::{RemoveDuplicates, ResolutionDowngrade, UpgradeEngine};
+        let off = UpgradeSettings {
+            upgrade_interval_secs: 0,
+            dedup_remove_duplicates: false,
+            allow_resolution_downgrade: false,
+            ..UpgradeSettings::default()
+        };
+        let on = UpgradeSettings {
+            upgrade_interval_secs: 600,
+            dedup_remove_duplicates: true,
+            allow_resolution_downgrade: true,
+            ..UpgradeSettings::default()
+        };
+        assert_eq!(
+            unticked(&off, &on, &|_| false),
+            vec![UpgradeEngine, RemoveDuplicates, ResolutionDowngrade]
+        );
+        assert_eq!(
+            unticked(&off, &on, &|switch| switch == RemoveDuplicates),
+            vec![UpgradeEngine, ResolutionDowngrade]
+        );
+        assert!(unticked(&off, &on, &|_| true).is_empty());
+        assert!(unticked(&on, &on, &|_| false).is_empty(), "left on");
+        assert!(unticked(&on, &off, &|_| false).is_empty(), "turned off");
+    }
+
+    /// A language code the start-up warning would be about (`no`, `na`, or three letters the
+    /// probe does not know) gets a note beside its field on the page, with the warning's own
+    /// advice; a code it takes silently, a keyword, a blank and a value the field refuses get
+    /// none.
+    #[test]
+    fn a_language_code_the_service_warns_about_carries_the_warnings_advice() {
+        assert_eq!(
+            audio_language_note("haw").as_deref(),
+            Some(
+                "haw is not a language code this build knows; using it as written. If it is \
+                 misspelt, no track matches it and every release is rejected and blacklisted \
+                 for 30 days."
+            )
+        );
+        assert_eq!(
+            audio_language_note(" NO ").as_deref(),
+            Some(
+                "no is Norwegian, so a release with no Norwegian track is rejected. Use \
+                 'original' for the title's languages; to keep Norwegian without this warning, \
+                 write 'nor'."
+            )
+        );
+        assert_eq!(
+            subtitle_language_note("na").as_deref(),
+            Some(
+                "na is Nauruan, so a release with no Nauruan track is rejected. Use 'none' for no \
+                 subtitle check; to keep Nauruan without this warning, write 'nau'."
+            )
+        );
+        for quiet in [
+            "en", "eng", "original", "ORIGINAL", "", " ", "english", "und",
+        ] {
+            assert_eq!(audio_language_note(quiet), None, "{quiet:?}");
+        }
+        for quiet in ["en", "none", "off", "", "xx", "french"] {
+            assert_eq!(subtitle_language_note(quiet), None, "{quiet:?}");
+        }
+        // The advice is the start-up warning's own, after its "NAME 'value' is".
+        for (typed, note) in [
+            ("haw", audio_language_note("haw")),
+            ("no", audio_language_note("no")),
+        ] {
+            let logs = crate::test_log::capture(tracing::Level::WARN, || {
+                AudioReq::parse(Some(typed.to_string()));
+            });
+            let note = note.unwrap();
+            let advice = note
+                .strip_prefix(&format!("{typed} is "))
+                .and_then(|a| a.strip_suffix('.'))
+                .unwrap();
+            assert!(
+                logs.contains(&format!("AUDIO_LANGUAGE '{typed}' is {advice}")),
+                "{logs}"
+            );
         }
     }
 }

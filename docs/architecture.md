@@ -77,7 +77,8 @@ The engine holds the same handle, and its `acquire`, `observe` and `rank_candida
 A save never starts an upgrade pass: the end of the start-up grace is fixed when the upgrade job starts, and after a change that turns the engine on, the first pass comes one interval later, or when the start-up grace ends if that is later.
 The daily prune tick of the scan loop is timed by the clock, so a change of the scan interval does not move it either.
 Each schedule reads its interval before each wait, and a change of the configuration wakes a waiting job: when its interval now reads differently it waits the new one out from that moment, without running early, and otherwise it goes on waiting as it was.
-The WebDAV file system reads `CDN_FIRST_READ_MB` from the handle each time it opens a file, and the web UI reads the handle once per request and draws the whole page from that reading.
+The WebDAV file system reads `CDN_FIRST_READ_MB` from the handle each time it opens a file, and the web UI reads the handle once per request, and every value a page shows from the configuration comes from that reading.
+The Settings page shows the stored record instead, and a title page's answer of what could be fetched is kept for a while under the preferences it was worked out with (`docs/modules/ui.md`).
 `AppState::apply_settings` and `AppState::change_settings` are the ways the configuration changes at run time, together with the connections (`docs/modules/app_state.md`); the Settings page saves through `change_settings`, which changes the record as it is stored when the save runs.
 
 The jobs:

@@ -73,13 +73,18 @@ A checkbox the form does not send is off, since a browser sends nothing for an u
 
 What is stored is the record's form of each value: trimmed, `720`, `4k` and `uhd` as `720p` or `2160p`, a language code lowercased, `original`, `none` and the episode file names in lower case, `off` for the subtitles as `none`, and an off-word for the upgrade interval as 0.
 `to_config` therefore reads every stored value as it is, with nothing clamped or corrected (`every_value_a_form_stores_reads_back_through_to_config_unchanged`).
-A refusal's message gives the accepted range or words and never repeats what was typed, for example "Type a whole number of seconds, 10 or more.", "Type a whole number of MB, from 2 to 16.", "Choose 720p, 720, 1080p, 1080, 2160p, 2160, 4k or uhd.", "Type original, or a language code such as en or eng.", "Type 0, false, no or off to turn the upgrade engine off, or a whole number of seconds, 600 or more." and "Leave it blank for no limit, or type a whole number, from 1 to 4294967295."
+A refusal's message gives the accepted range or words and never repeats what was typed, for example "Type a whole number of seconds, 10 or more.", "Type a whole number of MB, from 2 to 16.", "Choose 720p, 720, 1080p, 1080, 2160p, 2160, 4k or uhd.", "Type original for the title's languages, or a language code such as en or eng.", "Type 0, false, no or off to turn the upgrade engine off, or a whole number of seconds, 600 or more." and "Leave it blank for no limit, or type a whole number, from 1 to 4294967295."
+A whole number too large for the field's type is refused with the type's largest value as the upper limit, as "That number is too large. Type a whole number, from 1 to 4294967295." for `max_acquire_attempts`.
+`audio_language_takes` and `subtitle_language_takes` give the sentence of what each language field takes, built from `config::AUDIO_ORIGINAL`, `config::SUBTITLE_NONE_WORDS` and the phrases saying what they do; the page shows it beside the field, and a refusal of a language repeats it.
+`audio_language_note` and `subtitle_language_note` give the note the page shows beside a language field while it holds a code the start-up warning would be about: `no`, `na` or a 3-letter code the probe does not know.
+The note is "`code` is" followed by the warning's own advice (`config::LangCode::advice`), such as "haw is not a language code this build knows; using it as written. ...", and a keyword, a code taken silently or a value the field refuses has none (`a_language_code_the_service_warns_about_carries_the_warnings_advice`).
 `the_quality_form_takes_what_its_variables_took_and_refuses_the_rest` and the three tests beside it pin, for every field of the four groups, the smallest and the largest value taken, one beyond each, a blank, surrounding spaces and values that are not whole numbers.
 `RESOLUTION_CHOICES` and `EPISODE_NAMES_CHOICES` are the values the record stores for the two fields the page draws as choices.
 
 `DeletingSwitch` names the three switches that delete (rule 9): `UpgradeEngine`, which is on while `upgrade_interval_secs` is not 0, `RemoveDuplicates` and `ResolutionDowngrade`.
 `DeletingSwitch::field` gives the upgrades field that turns each on, and `DeletingSwitch::is_on` says whether it is on in a group.
 `switches_turned_on(old, new)` lists the switches that are off in `old`, the stored values, and on in `new`; a switch left on, or turned off, is not listed (`a_switch_that_deletes_is_turned_on_only_from_off`).
+`unticked(old, new, ticked)` is rule 9's tick: the switches `new` turns on whose tick `ticked` says was not given, for each of which a save is refused (`a_switch_turned_on_without_its_tick_is_unticked`).
 
 ## A change of account or server
 

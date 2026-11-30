@@ -91,9 +91,9 @@ pub(crate) const UPGRADE_INTERVAL_SECS: Limits<u64> = Limits {
     min: 600,
     max: None,
 };
-/// The words `UPGRADE_INTERVAL_SECS` takes for 0, the upgrade engine off: the off-words
-/// [`AcquisitionConfig::parse_bool`] takes, but `0`, which is a number here.
-pub(crate) const UPGRADE_OFF_WORDS: [&str; 3] = ["false", "no", "off"];
+/// The words `UPGRADE_INTERVAL_SECS` takes for 0, the upgrade engine off: the off-words of
+/// [`BOOL_WORDS`] but `0`, which is a number here.
+pub(crate) const UPGRADE_OFF_WORDS: [&str; 3] = [OFF_WORDS[0], OFF_WORDS[2], OFF_WORDS[3]];
 /// What `UPGRADE_BUDGET_PER_TICK` takes when it is set: the titles one pass visits at most
 /// ([`parse_upgrade_budget`]). Unset is no cap.
 pub(crate) const UPGRADE_BUDGET_PER_TICK: std::ops::RangeInclusive<u64> = 1..=u32::MAX as u64;
@@ -272,6 +272,28 @@ impl LangCode {
             LangCode::Misreadable { code, .. } => code,
         }
     }
+
+    /// The advice the start-up warning gives for a value read as this code, to follow "it is",
+    /// or `None` for a code that needs none. `fallback` is the variable's keyword and
+    /// `fallback_means` what it does. The warning ([`parse_lang_code`]) and the Settings page's
+    /// note beside the field (`settings::audio_language_note`) both say this, so the advice is
+    /// written once.
+    pub(crate) fn advice(&self, fallback: &str, fallback_means: &str) -> Option<String> {
+        match self {
+            LangCode::Known(_) => None,
+            LangCode::Misreadable {
+                language, three, ..
+            } => Some(format!(
+                "{language}, so a release with no {language} track is rejected. Use '{fallback}' \
+                 for {fallback_means}; to keep {language} without this warning, write '{three}'"
+            )),
+            LangCode::Unknown(_) => Some(
+                "not a language code this build knows; using it as written. If it is misspelt, \
+                 no track matches it and every release is rejected and blacklisted for 30 days"
+                    .to_string(),
+            ),
+        }
+    }
 }
 
 /// Why [`lang_code`] refused a value.
@@ -342,37 +364,26 @@ fn parse_lang_code(name: &str, v: &str, fallback: &str, fallback_means: &str) ->
             );
             None
         }
-        Ok(LangCode::Misreadable {
-            code,
-            language,
-            three,
-        }) => {
-            warn!(
-                "{name} '{v}' is {language}, so a release with no {language} track is rejected. \
-                 Use '{fallback}' for {fallback_means}; to keep {language} without this warning, \
-                 write '{three}'"
-            );
-            Some(code)
+        Ok(code) => {
+            if let Some(advice) = code.advice(fallback, fallback_means) {
+                warn!("{name} '{v}' is {advice}");
+            }
+            Some(code.code().to_string())
         }
-        Ok(LangCode::Unknown(code)) => {
-            warn!(
-                "{name} '{v}' is not a language code this build knows; using it as written. If \
-                 it is misspelt, no track matches it and every release is rejected and \
-                 blacklisted for 30 days"
-            );
-            Some(code)
-        }
-        Ok(LangCode::Known(code)) => Some(code),
     }
 }
 
 /// The word `AUDIO_LANGUAGE` takes, without regard to case, for the title's own languages
 /// ([`AudioReq::Original`]). The settings record stores it as written here.
 pub(crate) const AUDIO_ORIGINAL: &str = "original";
+/// What [`AUDIO_ORIGINAL`] does, as the warnings and the Settings page say it.
+pub(crate) const AUDIO_ORIGINAL_MEANS: &str = "the title's languages";
 
 /// The words `SUBTITLE_LANGUAGE` takes, without regard to case, for no subtitle check
 /// ([`SubReq::None`]). The settings record stores the first.
 pub(crate) const SUBTITLE_NONE_WORDS: [&str; 2] = ["none", "off"];
+/// What [`SUBTITLE_NONE_WORDS`] do, as the warnings and the Settings page say it.
+pub(crate) const SUBTITLE_NONE_MEANS: &str = "no subtitle check";
 
 impl AudioReq {
     /// `None`/empty/[`AUDIO_ORIGINAL`] → Original; a language code → that language, lowercased
@@ -382,13 +393,8 @@ impl AudioReq {
         match s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
             None => AudioReq::Original,
             Some(v) if v.eq_ignore_ascii_case(AUDIO_ORIGINAL) => AudioReq::Original,
-            Some(v) => parse_lang_code(
-                "AUDIO_LANGUAGE",
-                &v,
-                AUDIO_ORIGINAL,
-                "the title's languages",
-            )
-            .map_or(AudioReq::Original, AudioReq::Lang),
+            Some(v) => parse_lang_code("AUDIO_LANGUAGE", &v, AUDIO_ORIGINAL, AUDIO_ORIGINAL_MEANS)
+                .map_or(AudioReq::Original, AudioReq::Lang),
         }
     }
 }
@@ -418,7 +424,7 @@ impl SubReq {
                 SubReq::None
             }
             Some(v) => {
-                let (fallback, fallback_means) = (SUBTITLE_NONE_WORDS[0], "no subtitle check");
+                let (fallback, fallback_means) = (SUBTITLE_NONE_WORDS[0], SUBTITLE_NONE_MEANS);
                 match parse_lang_code("SUBTITLE_LANGUAGE", &v, fallback, fallback_means) {
                     Some(code) if crate::probe::is_no_language(&code) => {
                         warn!(
@@ -680,11 +686,12 @@ impl Default for AcquisitionConfig {
     }
 }
 
+/// The words a boolean setting takes for off, compared without regard to case.
+const OFF_WORDS: [&str; 4] = ["false", "0", "no", "off"];
+
 /// The words a boolean setting takes for on and for off, compared without regard to case.
-pub(crate) const BOOL_WORDS: [(bool, [&str; 4]); 2] = [
-    (true, ["true", "1", "yes", "on"]),
-    (false, ["false", "0", "no", "off"]),
-];
+pub(crate) const BOOL_WORDS: [(bool, [&str; 4]); 2] =
+    [(true, ["true", "1", "yes", "on"]), (false, OFF_WORDS)];
 
 /// A trimmed value as one of [`BOOL_WORDS`], or `None` when it is none of them.
 pub(crate) fn bool_word(value: &str) -> Option<bool> {
@@ -1285,6 +1292,10 @@ mod tests {
             }
         }
         assert_eq!(bool_word("maybe"), None);
+        // The upgrade interval's off-words are the boolean off-words but `0`, which it reads as
+        // a number.
+        let off: Vec<&str> = OFF_WORDS.into_iter().filter(|w| *w != "0").collect();
+        assert_eq!(UPGRADE_OFF_WORDS.to_vec(), off);
     }
 
     #[test]

@@ -459,6 +459,13 @@ form.row input[type="password"] {
   margin: 0;
 }
 
+/* A note beside a value the service takes, with the warning it logs about it. */
+.settings .field .caution {
+  margin: 0;
+  color: var(--warn);
+  font-size: 0.85rem;
+}
+
 .settings label.check {
   display: flex;
   align-items: flex-start;

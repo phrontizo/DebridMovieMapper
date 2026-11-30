@@ -8,8 +8,8 @@
 //! (`settings::quality_from_form` and its neighbours), which refuses a value outside its
 //! variable's limits (rule 7), then changes the record as it is stored when the save runs
 //! (`AppState::change_settings`), assigning that group only. A save that turns on a switch that
-//! deletes needs that switch's tick, which is asked of the stored record under the same lock
-//! (rule 9). A save that goes through redirects with a notice in the query; one that is refused
+//! deletes needs that switch's tick, which `settings::unticked` asks of the stored record under
+//! the same lock (rule 9). A save that goes through redirects with a notice in the query; one that is refused
 //! answers 400 and draws the page again, with each message beside its field and the form's values
 //! as they were sent, and changes nothing.
 
@@ -17,9 +17,10 @@ use super::{form_error, message, not_found};
 use crate::app_state::SettingsNotChanged;
 use crate::config::bool_word;
 use crate::settings::{
-    advanced_from_form, library_from_form, quality_from_form, switches_turned_on,
-    upgrades_from_form, DeletingSwitch, FieldError, Settings, EPISODE_NAMES_CHOICES,
-    RESOLUTION_CHOICES,
+    advanced_from_form, audio_language_note, audio_language_takes, library_from_form,
+    quality_from_form, subtitle_language_note, subtitle_language_takes, unticked,
+    upgrades_from_form, DeletingSwitch, FieldError, Settings, UpgradeSettings,
+    EPISODE_NAMES_CHOICES, RESOLUTION_CHOICES,
 };
 use crate::ui::html::{layout, Nav};
 use crate::ui::http::{page, read_form, redirect, Form, MAX_FORM_BYTES};
@@ -39,9 +40,16 @@ pub(crate) const RESOLUTION_SENTENCE: &str = "A change can bring a deletion forw
      raise it, the upgrade engine can replace copies with ones of a higher resolution. When you \
      lower it while copies above the highest resolution are replaced (under upgrades and \
      clean-up), the copies above the new limit are replaced. A copy that is replaced is deleted.";
-/// Rule 10, beside each language.
-pub(crate) const LANGUAGE_SENTENCE: &str = "A change can bring a deletion forward: each copy \
-     still being checked is checked against the new language, and one that fails is deleted.";
+/// Rule 10, beside the audio language.
+pub(crate) const AUDIO_SENTENCE: &str = "A change can bring a deletion forward. Removing \
+     duplicates chooses which copy to keep by the audio language, and the upgrade engine which \
+     release to adopt, so a copy already in the library can be deleted. Each copy still being \
+     checked is also checked against the new language, and one that fails is deleted.";
+/// Rule 10, beside the subtitle language.
+pub(crate) const SUBTITLE_SENTENCE: &str = "A change can bring a deletion forward. Each copy \
+     still being checked is checked against the new language, and one that fails is deleted. The \
+     upgrade engine adopts only a release that passes this check, so after a change it can adopt \
+     a release the old language held back, and it deletes the copy that release replaces.";
 /// Rule 10, beside the removal delay.
 pub(crate) const REMOVAL_DELAY_SENTENCE: &str = "A title on no list leaves the library this long \
      after its last entry came off. Shortening it brings forward the removal of every title \
@@ -60,7 +68,8 @@ pub(crate) const UPGRADE_ENGINE_SENTENCE: &str = "Every interval, the upgrade en
 pub(crate) const DEDUP_SENTENCE: &str = "When the library holds a title more than once, this \
      deletes the extra copies: it keeps the best copy of a film, and for a show the copies that \
      between them hold every episode. A copy added to the library directly can be deleted too. \
-     Off, the copies it would delete are only listed in the log.";
+     Off, the copies it would delete are only listed in the log, though a second copy of the very \
+     same release is deleted either way.";
 /// Rule 9, beside the replacing of copies above the resolution limit.
 pub(crate) const DOWNGRADE_SENTENCE: &str = "When a copy in the library is above the highest \
      resolution, the upgrade engine replaces it with one within the limit and deletes it. A copy \
@@ -87,6 +96,13 @@ enum Kind {
     Text,
     /// One of the values listed, as the record stores them.
     Choice(&'static [&'static str]),
+    /// A language, typed. `takes` is the sentence of what the field takes, said before its other
+    /// sentences, and `note` the note beside it while its value is one the start-up warning would
+    /// be about.
+    Language {
+        takes: fn() -> String,
+        note: fn(&str) -> Option<String>,
+    },
     /// A checkbox, sent as `on` when ticked.
     Switch,
 }
@@ -112,20 +128,20 @@ const QUALITY: [Field; 5] = [
     Field {
         name: "audio_language",
         label: "Audio language",
-        kind: Kind::Text,
-        hint: &[
-            "Type original for the title's own languages, or a language code such as en or eng.",
-            LANGUAGE_SENTENCE,
-        ],
+        kind: Kind::Language {
+            takes: audio_language_takes,
+            note: audio_language_note,
+        },
+        hint: &[AUDIO_SENTENCE],
     },
     Field {
         name: "subtitle_language",
         label: "Subtitle language",
-        kind: Kind::Text,
-        hint: &[
-            "Type none for no subtitle check, or a language code such as en or eng.",
-            LANGUAGE_SENTENCE,
-        ],
+        kind: Kind::Language {
+            takes: subtitle_language_takes,
+            note: subtitle_language_note,
+        },
+        hint: &[SUBTITLE_SENTENCE],
     },
     Field {
         name: "prefer_hevc",
@@ -236,8 +252,8 @@ const ADVANCED: [Field; 8] = [
         label: "Stall timeout, in seconds",
         kind: Kind::Number,
         hint: &[
-            "How long a copy being fetched may go without progress before another release is \
-             fetched in its place.",
+            "How long a copy being fetched may go without progress. When the time passes, the \
+             copy is deleted and another release is fetched in its place.",
         ],
     },
     Field {
@@ -245,8 +261,8 @@ const ADVANCED: [Field; 8] = [
         label: "Dead fetch timeout, in seconds",
         kind: Kind::Number,
         hint: &[
-            "How long a copy just added may stay unresolved before another release is fetched \
-             in its place.",
+            "How long a copy just added may stay unresolved. When the time passes, the copy is \
+             deleted and another release is fetched in its place.",
         ],
     },
     Field {
@@ -346,6 +362,19 @@ pub(crate) fn tick_name(switch: DeletingSwitch) -> &'static str {
     }
 }
 
+/// The switches whose tick a page draws: each that is off in `stored`, the record the page reads,
+/// and each whose tick a refusal in `errors` names. A save is refused against the record as it is
+/// under the saves lock and the page then reads it again, so a switch another save turned on in
+/// between still gets the tick its message sits beside.
+fn ticks_to_draw(stored: &UpgradeSettings, errors: &[FieldError]) -> Vec<DeletingSwitch> {
+    DeletingSwitch::ALL
+        .into_iter()
+        .filter(|switch| {
+            !switch.is_on(stored) || errors.iter().any(|e| e.field == tick_name(*switch))
+        })
+        .collect()
+}
+
 /// The tick's label.
 fn tick_label(switch: DeletingSwitch) -> &'static str {
     match switch {
@@ -415,10 +444,11 @@ pub(crate) fn stored_values(s: &Settings) -> HashMap<&'static str, String> {
 
 /// One group's fields, with no form and no Save around them, so that a page can put them in a
 /// form of its own: each field with its label and default, the value `values` gives for it, its
-/// sentences, and the message `errors` holds for it, beside it. A field with a message is marked
-/// `aria-invalid`, and its `aria-describedby` names its sentences and its message. After each
-/// switch in `ticks` that this group holds comes its tick, which says the admin has read what the
-/// switch deletes. Every value is escaped by `maud`.
+/// sentences, the note a language code the service warns about calls for, and the message
+/// `errors` holds for it, beside it. A field with a message is marked `aria-invalid`, and its
+/// `aria-describedby` names its sentences, its note and its message. After each switch in `ticks`
+/// that this group holds comes its tick, which says the admin has read what the switch deletes.
+/// Every value is escaped by `maud`.
 pub(crate) fn group_fields(
     group: Group,
     values: &dyn Fn(&str) -> Option<String>,
@@ -442,9 +472,10 @@ pub(crate) fn group_fields(
     }
 }
 
-/// The ids a control's `aria-describedby` names: its sentences and its message, when it has them.
-fn described_by(hint: Option<&str>, error: Option<&str>) -> Option<String> {
-    let ids: Vec<&str> = hint.into_iter().chain(error).collect();
+/// The ids a control's `aria-describedby` names: those of its sentences, its note and its
+/// message, when it has them.
+fn described_by(ids: &[&Option<String>]) -> Option<String> {
+    let ids: Vec<&str> = ids.iter().filter_map(|id| id.as_deref()).collect();
     (!ids.is_empty()).then(|| ids.join(" "))
 }
 
@@ -455,11 +486,24 @@ fn field_markup(
     error: Option<&str>,
 ) -> Markup {
     let name = field.name;
-    let hint_id = (!field.hint.is_empty()).then(|| format!("{name}-hint"));
-    let error_id = error.map(|_| format!("{name}-error"));
-    let described = described_by(hint_id.as_deref(), error_id.as_deref());
-    let invalid = error.map(|_| "true");
     let value = value.unwrap_or_default();
+    // What the field takes, then its other sentences.
+    let hint: Vec<String> = match field.kind {
+        Kind::Language { takes, .. } => Some(takes()),
+        _ => None,
+    }
+    .into_iter()
+    .chain(field.hint.iter().map(|s| s.to_string()))
+    .collect();
+    let note = match field.kind {
+        Kind::Language { note, .. } => note(&value),
+        _ => None,
+    };
+    let hint_id = (!hint.is_empty()).then(|| format!("{name}-hint"));
+    let note_id = note.as_ref().map(|_| format!("{name}-note"));
+    let error_id = error.map(|_| format!("{name}-error"));
+    let described = described_by(&[&hint_id, &note_id, &error_id]);
+    let invalid = error.map(|_| "true");
     let label = html! {
         label for=(name) {
             (field.label)
@@ -493,7 +537,7 @@ fn field_markup(
                         }
                     }
                 }
-                Kind::Number | Kind::Text => {
+                Kind::Number | Kind::Text | Kind::Language { .. } => {
                     (label)
                     input type="text" id=(name) name=(name) value=(value)
                         inputmode=[matches!(field.kind, Kind::Number).then_some("numeric")]
@@ -501,7 +545,10 @@ fn field_markup(
                 }
             }
             @if let Some(hint_id) = &hint_id {
-                p.hint id=(hint_id) { (field.hint.join(" ")) }
+                p.hint id=(hint_id) { (hint.join(" ")) }
+            }
+            @if let (Some(note), Some(note_id)) = (&note, &note_id) {
+                p.caution id=(note_id) { (note) }
             }
             @if let (Some(error), Some(error_id)) = (error, &error_id) {
                 p.problem id=(error_id) { (error) }
@@ -518,7 +565,8 @@ fn tick_markup(switch: DeletingSwitch, value: Option<String>, error: Option<&str
             label.check {
                 input type="checkbox" id=(name) name=(name) value="on"
                     checked[is_ticked(value.as_deref())]
-                    aria-describedby=[error_id.as_deref()] aria-invalid=[error.map(|_| "true")];
+                    aria-describedby=[error_id.as_deref()]
+                    aria-invalid=[error.map(|_| "true")];
                 " " (tick_label(switch))
             }
             @if let (Some(error), Some(error_id)) = (error, &error_id) {
@@ -578,57 +626,45 @@ async fn save(ctx: &Ctx, group: Group, form: &Form) -> Response<Body> {
     let get = |name: &str| form.get(name).map(str::to_string);
     let app = &ctx.app;
     let result = match group {
-        Group::Quality => match quality_from_form(&get) {
-            Ok(quality) => {
-                app.change_settings(|s| {
-                    s.quality = quality;
-                    Ok(())
-                })
-                .await
-            }
-            Err(errors) => Err(SettingsNotChanged::Refused(errors)),
-        },
-        Group::Library => match library_from_form(&get) {
-            Ok(library) => {
-                app.change_settings(|s| {
-                    s.library = library;
-                    Ok(())
-                })
-                .await
-            }
-            Err(errors) => Err(SettingsNotChanged::Refused(errors)),
-        },
-        Group::Upgrades => match upgrades_from_form(&get) {
-            Ok(upgrades) => {
-                app.change_settings(|s| {
-                    let unticked: Vec<FieldError> = switches_turned_on(&s.upgrades, &upgrades)
-                        .into_iter()
-                        .filter(|switch| !is_ticked(form.get(tick_name(*switch))))
-                        .map(|switch| FieldError {
-                            field: tick_name(switch),
-                            message: TICK_NEEDED.to_string(),
-                        })
-                        .collect();
-                    if !unticked.is_empty() {
-                        return Err(unticked);
-                    }
-                    s.upgrades = upgrades;
-                    Ok(())
-                })
-                .await
-            }
-            Err(errors) => Err(SettingsNotChanged::Refused(errors)),
-        },
-        Group::Advanced => match advanced_from_form(&get) {
-            Ok(advanced) => {
-                app.change_settings(|s| {
-                    s.advanced = advanced;
-                    Ok(())
-                })
-                .await
-            }
-            Err(errors) => Err(SettingsNotChanged::Refused(errors)),
-        },
+        Group::Quality => {
+            change_group(app, quality_from_form(&get), |s, quality| {
+                s.quality = quality;
+                Ok(())
+            })
+            .await
+        }
+        Group::Library => {
+            change_group(app, library_from_form(&get), |s, library| {
+                s.library = library;
+                Ok(())
+            })
+            .await
+        }
+        Group::Upgrades => {
+            change_group(app, upgrades_from_form(&get), |s, upgrades| {
+                let ticked = |switch| is_ticked(form.get(tick_name(switch)));
+                let refused: Vec<FieldError> = unticked(&s.upgrades, &upgrades, &ticked)
+                    .into_iter()
+                    .map(|switch| FieldError {
+                        field: tick_name(switch),
+                        message: TICK_NEEDED.to_string(),
+                    })
+                    .collect();
+                if !refused.is_empty() {
+                    return Err(refused);
+                }
+                s.upgrades = upgrades;
+                Ok(())
+            })
+            .await
+        }
+        Group::Advanced => {
+            change_group(app, advanced_from_form(&get), |s, advanced| {
+                s.advanced = advanced;
+                Ok(())
+            })
+            .await
+        }
     };
     match result {
         Ok(()) => {
@@ -658,6 +694,20 @@ async fn save(ctx: &Ctx, group: Group, form: &Form) -> Response<Body> {
     }
 }
 
+/// Put a group a form function read (`parsed`) into the record as it is stored now, through
+/// `change`, which assigns it and may refuse (`AppState::change_settings`). A form the function
+/// refused saves nothing.
+async fn change_group<T>(
+    app: &crate::app_state::AppState,
+    parsed: Result<T, Vec<FieldError>>,
+    change: impl FnOnce(&mut Settings, T) -> Result<(), Vec<FieldError>>,
+) -> Result<(), SettingsNotChanged<Vec<FieldError>>> {
+    match parsed {
+        Ok(group) => app.change_settings(|s| change(s, group)).await,
+        Err(errors) => Err(SettingsNotChanged::Refused(errors)),
+    }
+}
+
 /// A form that was refused: its group, what it sent, and why.
 struct Refused<'a> {
     group: Group,
@@ -666,8 +716,8 @@ struct Refused<'a> {
 }
 
 /// The page: the stored record's four groups, each a form, or, for `refused`, that group with the
-/// values its form sent and the messages beside them. `notice` says what the last save did. Each
-/// switch that deletes which the stored record has off is drawn with its tick.
+/// values its form sent and the messages beside them. `notice` says what the last save did. A
+/// switch that deletes is drawn with its tick as [`ticks_to_draw`] says.
 async fn show(
     ctx: &Ctx,
     status: StatusCode,
@@ -687,10 +737,8 @@ async fn show(
     };
     let shown = stored_values(&stored);
     let from_record = |name: &str| shown.get(name).cloned();
-    let ticks: Vec<DeletingSwitch> = DeletingSwitch::ALL
-        .into_iter()
-        .filter(|switch| !switch.is_on(&stored.upgrades))
-        .collect();
+    let errors = refused.as_ref().map_or(&[][..], |r| r.errors);
+    let ticks = ticks_to_draw(&stored.upgrades, errors);
     page(
         status,
         layout(
@@ -767,6 +815,80 @@ mod tests {
         s.debrid.token = Some("tb".into());
         s.tmdb.api_key = Some("k".into());
         s
+    }
+
+    /// [`record`] with every value of the four groups other than its default.
+    fn everything_changed() -> Settings {
+        let mut stored = record();
+        stored.quality.max_resolution = "720p".into();
+        stored.quality.audio_language = "fra".into();
+        stored.quality.subtitle_language = "en".into();
+        stored.quality.prefer_hevc = false;
+        stored.quality.prefer_hdr = true;
+        stored.library.removal_delay_secs = 4567;
+        stored.library.fetch_budget_per_run = 11;
+        stored.library.episode_file_names = "original".into();
+        stored.upgrades.upgrade_interval_secs = 0;
+        stored.upgrades.upgrade_budget_per_tick = Some(77);
+        stored.upgrades.upgrade_idle_secs = 45;
+        stored.upgrades.dedup_remove_duplicates = false;
+        stored.upgrades.allow_resolution_downgrade = true;
+        stored.advanced.scan_interval_secs = 123;
+        stored.advanced.watchlist_sync_interval_secs = 601;
+        stored.advanced.episode_check_interval_secs = 3601;
+        stored.advanced.jellyfin_sync_interval_secs = 61;
+        stored.advanced.stall_timeout_secs = 1801;
+        stored.advanced.acquire_dead_timeout_secs = 601;
+        stored.advanced.max_acquire_attempts = 4;
+        stored.advanced.cdn_first_read_mb = 12;
+        let d = Settings::default();
+        assert!(
+            stored.quality != d.quality
+                && stored.library != d.library
+                && stored.upgrades != d.upgrades
+                && stored.advanced != d.advanced
+        );
+        stored
+    }
+
+    /// What the form posting to `action` sends as the page drew it, as a browser sends it: each
+    /// text field with its value, each choice with its chosen option, and each ticked box with its
+    /// value. Read from the page alone, so the names are the page's.
+    fn sent_by(body: &str, action: &str) -> String {
+        let start = body
+            .find(&format!(r#"<form method="post" action="{action}""#))
+            .unwrap_or_else(|| panic!("no form for {action}"));
+        let form = &body[start..start + body[start..].find("</form>").unwrap()];
+        let attr = |tag: &str, name: &str| {
+            let marker = format!(r#" {name}=""#);
+            let at = tag.find(&marker)? + marker.len();
+            Some(tag[at..at + tag[at..].find('"')?].to_string())
+        };
+        let mut sent = form_urlencoded::Serializer::new(String::new());
+        for (at, _) in form.match_indices("<input ") {
+            let tag = &form[at..at + form[at..].find('>').unwrap()];
+            let name = attr(tag, "name").unwrap();
+            let value = attr(tag, "value").unwrap_or_default();
+            let ticked = tag.contains(" checked");
+            if attr(tag, "type").as_deref() != Some("checkbox") || ticked {
+                sent.append_pair(&name, &value);
+            }
+        }
+        for (at, _) in form.match_indices("<select ") {
+            let tag_end = at + form[at..].find('>').unwrap();
+            let name = attr(&form[at..tag_end], "name").unwrap();
+            let close = at + form[at..].find("</select>").unwrap();
+            let chosen = form[tag_end..close]
+                .match_indices("<option ")
+                .map(|(o, _)| {
+                    &form[tag_end + o..tag_end + o + form[tag_end + o..].find('>').unwrap()]
+                })
+                .find(|option| option.contains(" selected"))
+                .and_then(|option| attr(option, "value"))
+                .unwrap_or_else(|| panic!("{name}: nothing chosen"));
+            sent.append_pair(&name, &chosen);
+        }
+        sent.finish()
     }
 
     /// A UI after setup over `stored`, with one user, Alex: an admin signed in with `token`.
@@ -902,30 +1024,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_page_shows_each_groups_stored_values() {
-        let mut stored = record();
-        stored.quality.max_resolution = "720p".into();
-        stored.quality.audio_language = "fra".into();
-        stored.quality.subtitle_language = "en".into();
-        stored.quality.prefer_hevc = false;
-        stored.quality.prefer_hdr = true;
-        stored.library.removal_delay_secs = 4567;
-        stored.library.fetch_budget_per_run = 11;
-        stored.library.episode_file_names = "original".into();
-        stored.upgrades.upgrade_interval_secs = 0;
-        stored.upgrades.upgrade_budget_per_tick = Some(77);
-        stored.upgrades.upgrade_idle_secs = 45;
-        stored.upgrades.dedup_remove_duplicates = false;
-        stored.upgrades.allow_resolution_downgrade = true;
-        stored.advanced.scan_interval_secs = 123;
-        stored.advanced.watchlist_sync_interval_secs = 601;
-        stored.advanced.episode_check_interval_secs = 3601;
-        stored.advanced.jellyfin_sync_interval_secs = 61;
-        stored.advanced.stall_timeout_secs = 1801;
-        stored.advanced.acquire_dead_timeout_secs = 601;
-        stored.advanced.max_acquire_attempts = 4;
-        stored.advanced.cdn_first_read_mb = 12;
-        let f = fixture_with(&stored).await;
-
+        let f = fixture_with(&everything_changed()).await;
         let (status, body) = f.get("/ui/settings").await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("<h1>Settings</h1>"), "{body}");
@@ -998,6 +1097,7 @@ mod tests {
         let f = fixture().await;
         let changed = f.app.config.changed();
         let before = f.stored().await;
+        let provider = f.app.connections.provider.get().expect("a provider client");
 
         let resp = f
             .post(
@@ -1124,6 +1224,8 @@ mod tests {
         // The connections the record held are untouched, and so is the provider client.
         assert_eq!(stored.debrid, record().debrid);
         assert_eq!(stored.tmdb, record().tmdb);
+        let after = f.app.connections.provider.get().expect("a provider client");
+        assert!(Arc::ptr_eq(&after, &provider), "the same provider client");
 
         // The page shows next time what was stored.
         let (_, body) = f.get("/ui/settings").await;
@@ -1197,8 +1299,9 @@ mod tests {
             .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let body = body_text(resp).await;
-        assert!(block(&body, "audio_language")
-            .contains("Type original, or a language code such as en or eng."));
+        assert!(block(&body, "audio_language").contains(
+            "Type original for the title's languages, or a language code such as en or eng."
+        ));
         assert!(control(&body, "prefer_hdr").contains("checked"));
         assert!(!control(&body, "prefer_hevc").contains("checked"));
         assert!(options(&body, "max_resolution").contains(r#"<option value="720p" selected>"#));
@@ -1318,8 +1421,8 @@ mod tests {
         let (_, body) = f.get("/ui/settings").await;
         for (field, sentence) in [
             ("max_resolution", RESOLUTION_SENTENCE),
-            ("audio_language", LANGUAGE_SENTENCE),
-            ("subtitle_language", LANGUAGE_SENTENCE),
+            ("audio_language", AUDIO_SENTENCE),
+            ("subtitle_language", SUBTITLE_SENTENCE),
             ("removal_delay_secs", REMOVAL_DELAY_SENTENCE),
             ("episode_file_names", EPISODE_NAMES_SENTENCE),
             ("upgrade_interval_secs", UPGRADE_ENGINE_SENTENCE),
@@ -1331,6 +1434,29 @@ mod tests {
             assert!(
                 control(&body, field).contains(&format!("{field}-hint")),
                 "{field}: the sentence describes the field"
+            );
+        }
+        // A change of audio language can delete a copy already in the library, through the
+        // removal of duplicates and the upgrade engine; one of subtitle language through the
+        // upgrade engine. Each says so, besides what it does to a copy being checked.
+        assert!(
+            AUDIO_SENTENCE.contains("Removing duplicates")
+                && AUDIO_SENTENCE.contains("upgrade engine")
+                && AUDIO_SENTENCE.contains("already in the library"),
+            "{AUDIO_SENTENCE}"
+        );
+        assert!(
+            SUBTITLE_SENTENCE.contains("upgrade engine")
+                && SUBTITLE_SENTENCE.contains("still being checked"),
+            "{SUBTITLE_SENTENCE}"
+        );
+        // With removing duplicates off, a second copy of the same release still goes.
+        assert!(DEDUP_SENTENCE.contains("same release"), "{DEDUP_SENTENCE}");
+        // The two fetch timeouts say what happens when they pass.
+        for field in ["stall_timeout_secs", "acquire_dead_timeout_secs"] {
+            assert!(
+                block(&body, field).contains("is deleted and another release is fetched"),
+                "{field}"
             );
         }
         let lower = body.to_ascii_lowercase();
@@ -1387,6 +1513,122 @@ mod tests {
         let jo_token = session(&f.store, &jo).await;
         let resp = f.ui.handle(signed(get("/ui/library"), &jo_token)).await;
         assert!(!body_text(resp).await.contains("/ui/settings"));
+    }
+
+    /// Each form sent back as the page drew it, over a record whose every value differs from its
+    /// default, changes nothing: the page's field names, the record's and the form functions' are
+    /// the same, so no save resets a field to its default or turns a box off.
+    #[tokio::test]
+    async fn sending_each_form_back_as_the_page_drew_it_changes_nothing() {
+        let f = fixture_with(&everything_changed()).await;
+        let before = f.store.raw_ui_setting_row(SETTINGS_KEY);
+        let (_, body) = f.get("/ui/settings").await;
+        for group in Group::ALL {
+            let action = format!("{SETTINGS}/{}", group.slug());
+            let sent = sent_by(&body, &action);
+            let resp = f.post(&action, &sent).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{action}: {sent}");
+            assert_eq!(
+                f.store.raw_ui_setting_row(SETTINGS_KEY),
+                before,
+                "{action} sent {sent}"
+            );
+        }
+    }
+
+    /// A language code the start-up warning would be about gets the warning's advice beside its
+    /// field as a note, whether it is stored or typed; it is no refusal, and a code taken
+    /// silently gets none.
+    #[tokio::test]
+    async fn a_language_code_the_service_warns_about_gets_a_note_beside_its_field() {
+        let mut stored = record();
+        stored.quality.audio_language = "haw".into();
+        stored.quality.subtitle_language = "no".into();
+        let f = fixture_with(&stored).await;
+        let (status, body) = f.get("/ui/settings").await;
+        assert_eq!(status, StatusCode::OK);
+        for (field, value) in [("audio_language", "haw"), ("subtitle_language", "no")] {
+            let note = match field {
+                "audio_language" => crate::settings::audio_language_note(value),
+                _ => crate::settings::subtitle_language_note(value),
+            }
+            .unwrap();
+            assert!(
+                block(&body, field).contains(&format!(
+                    r#"<p class="caution" id="{field}-note">{note}</p>"#
+                )),
+                "{field}: {body}"
+            );
+            assert!(control(&body, field).contains(&format!("{field}-note")));
+            assert!(!control(&body, field).contains("aria-invalid"));
+        }
+        // Typed into a form refused for another field.
+        let resp = f
+            .post(
+                "/ui/settings/quality",
+                "max_resolution=8k&audio_language=NA&subtitle_language=en",
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(resp).await;
+        assert!(
+            block(&body, "audio_language").contains("na is Nauruan"),
+            "{body}"
+        );
+        assert!(
+            !block(&body, "subtitle_language").contains("caution"),
+            "{body}"
+        );
+        // Saved, it is kept as the variable kept it.
+        let resp = f
+            .post(
+                "/ui/settings/quality",
+                "max_resolution=1080p&audio_language=NA&subtitle_language=en",
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(f.stored().await.quality.audio_language, "na");
+    }
+
+    /// A refused page draws a tick for each switch off in the record it read, and for each switch
+    /// a refusal names, so a tick's message always has its tick, even after another save turned
+    /// the switch on in between.
+    #[test]
+    fn a_tick_is_drawn_for_each_switch_off_and_each_switch_a_refusal_names() {
+        use DeletingSwitch::{RemoveDuplicates, ResolutionDowngrade, UpgradeEngine};
+        let on = record().upgrades;
+        let mut on = on;
+        on.upgrade_interval_secs = 86_400;
+        on.dedup_remove_duplicates = true;
+        on.allow_resolution_downgrade = true;
+        assert!(ticks_to_draw(&on, &[]).is_empty());
+        let named = [FieldError {
+            field: tick_name(RemoveDuplicates),
+            message: TICK_NEEDED.to_string(),
+        }];
+        assert_eq!(ticks_to_draw(&on, &named), vec![RemoveDuplicates]);
+        let mut off = on.clone();
+        off.upgrade_interval_secs = 0;
+        off.allow_resolution_downgrade = false;
+        assert_eq!(
+            ticks_to_draw(&off, &[]),
+            vec![UpgradeEngine, ResolutionDowngrade]
+        );
+        assert_eq!(
+            ticks_to_draw(&off, &named),
+            vec![UpgradeEngine, RemoveDuplicates, ResolutionDowngrade]
+        );
+        let out = group_fields(
+            Group::Upgrades,
+            &|_| None,
+            &named,
+            &ticks_to_draw(&on, &named),
+        )
+        .into_string();
+        assert!(
+            block(&out, tick_name(RemoveDuplicates)).contains(TICK_NEEDED),
+            "{out}"
+        );
     }
 
     /// `group_fields` draws one group's fields, with no form and no button around them, so setup
