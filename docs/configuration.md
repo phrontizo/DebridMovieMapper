@@ -14,7 +14,7 @@ Both provider tokens set, or a `SCRAPER_PROXY_URL` that is not http(s), stops th
 From then on the record is the only source, and changing one of these variables in the environment changes nothing.
 Start-up logs one warning naming each of them that the environment sets to a value the record does not hold, compared as its parser reads it (`4k` is the same as `2160p`).
 A record that cannot be read stops start-up, and the record is left as it is.
-The record holds the tokens and keys as text, so a copy of `metadata.db` carries them.
+The record holds the provider token, the TMDB and Jellyfin keys, the release search address, which can hold the token, and the proxy address, which can hold a password, all as text, so a copy of `metadata.db` carries them.
 
 After the first start, an admin changes the record on the Settings page, one group at a time, and first-start setup's connections and settings screens change it in the same way (`docs/modules/ui.md`).
 A field takes what its variable takes, with the same limits and words, and refuses with the reason beside it what the variable's parser would clamp or replace (rule 7 of the settings design, `docs/modules/settings.md`).
@@ -53,7 +53,7 @@ The Settings page does not hold them, and the environment's value is the one use
 ## Kept in the settings record
 
 The groups below are the Settings page's, in its order, and each value is kept in the form its variable takes (`docs/modules/settings.md`).
-When the seed reads a value from the environment, a value below a minimum is raised to it without a warning, and an unparseable value falls back to the default with a warning in the log; the page refuses either.
+When the seed reads a value from the environment, a value below a minimum is raised to it without a warning, a value above a maximum (only `SCRAPER_MIN_INTERVAL_MS` and `CDN_FIRST_READ_MB` have one) is lowered to it in the same way, and an unparseable value falls back to the default with a warning in the log, except that `DEDUP_REMOVE_DUPLICATES` then falls back to `false`; the page refuses all of these.
 The full descriptions are in the README's table.
 
 ### Provider and release search
@@ -71,7 +71,8 @@ The full descriptions are in the README's table.
   A stored address that is not an http(s) address with a host (`scraper::check_search_address`) leaves the release search off at start, with the warning "The stored release search cannot be used (…), so no release search is set until it is changed", whose reason never holds the address (`Connections::new`, `docs/modules/connections.md`).
   The Settings page refuses such an address, typed or kept, so the admin changes or clears it there.
 - `SCRAPER_PROXY_URL` (default: unset) — route ONLY the scraper's traffic through an HTTP(S) proxy; CDN/TMDB/provider stay direct.
-  A non-http(s) scheme stops the start that seeds the record, and the Settings page refuses one.
+  A non-http(s) scheme stops the start that seeds the record, with "SCRAPER_PROXY_URL must be an http(s) proxy URL like http://[user:pass@]host:port (socks is not supported)", which names no part of the address, and the Settings page refuses one.
+  A stored one leaves the release search off at start, with the warning the address above gets.
 - `SCRAPER_MIN_INTERVAL_MS` (default: 1000, clamped 100–60000) — minimum spacing between scraper requests.
   Torrentio sends no rate-limit headers and answered 429 once ~80–100 requests arrived within a minute (the hourly episode check can scrape 100–200 episodes back to back), so every scrape is paced through the scraper's own `AdaptiveRateLimiter`; a 429 doubles the interval (honouring `Retry-After`) and is retried, up to 3 requests per scrape, before surfacing as the retriable error.
   Lower it for a self-hosted addon.

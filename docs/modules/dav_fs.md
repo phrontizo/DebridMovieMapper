@@ -16,5 +16,4 @@ The file system reads that window from the configuration (`with_config`, a `Conf
 Without `with_config` the window is `BUFFER_SIZE`.
 
 An instant repair a read starts holds the run gate for reading, since it re-adds by hash and can delete: `RepairManager::try_instant_repair` takes the gate itself, inside its 30 s bound (`repair.md`), so it waits while a switch to another debrid account holds the gate, never straddles one, and still answers the read within the bound (`an_instant_repair_waits_for_a_switch_to_another_account`, `account_move.md`).
-The resolve of the repaired copy that follows writes nothing, and runs without the gate.
 The resolve of the repaired copy that follows writes nothing and goes on without the gate, and a read itself never takes it.

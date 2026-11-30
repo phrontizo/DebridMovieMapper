@@ -11,10 +11,10 @@ Each user's watchlist decides what the library holds: a listed title is fetched,
 ## Commands
 
 ```bash
-# Run locally; these seed a first start. .env is loaded through dotenvy and an exported value wins, even a blank one.
+# Run locally; these seed only a new database. .env is loaded through dotenvy and an exported value wins, even a blank one.
 RD_API_TOKEN=<token> TMDB_API_KEY=<key> cargo run
 # Smoke run: a test account, a scratch database and the upgrade engine off.
-RD_API_TOKEN= TORBOX_API_KEY=<test-account-key> TMDB_API_KEY=<key> DB_PATH=target/smoke.db UPGRADE_INTERVAL_SECS=0 cargo run
+rm -f target/smoke.db && RD_API_TOKEN= TORBOX_API_KEY=<test-account-key> TMDB_API_KEY=<key> DB_PATH=target/smoke.db UPGRADE_INTERVAL_SECS=0 cargo run
 
 cargo test                       # unit tests, no API tokens needed
 cargo test --lib -- --ignored    # live TMDB identification tests, read-only, TMDB_API_KEY only
@@ -33,13 +33,7 @@ Never run `cargo test -- --ignored` across all binaries. The ignored tests call 
 
 Only `DB_PATH`, `PORT`, `RUST_LOG`, `UI_ALLOWED_HOSTS` and the two reset variables stay in the environment. The rest live in a record (`settings.rs`) that the Settings page edits and the environment seeds only into a database without one; an unreadable record stops start-up. Setup asks for the provider token and TMDB key, and the jobs needing a missing one do nothing.
 
-By area:
-
-- Service: `SCAN_INTERVAL_SECS`, `DB_PATH`, `PORT`, `CDN_FIRST_READ_MB`, `EPISODE_FILE_NAMES`, `RUST_LOG`
-- Jellyfin: `JELLYFIN_URL`, `JELLYFIN_API_KEY`, `JELLYFIN_RCLONE_MOUNT_PATH`
-- Acquisition: `MAX_RESOLUTION`, `AUDIO_LANGUAGE`, `SUBTITLE_LANGUAGE`, `PREFER_HEVC`, `PREFER_HDR`, `STALL_TIMEOUT_SECS`, `MAX_ACQUIRE_ATTEMPTS`, `ACQUIRE_DEAD_TIMEOUT_SECS`, `SCRAPER_ADDON_URL`, `SCRAPER_PROXY_URL`, `SCRAPER_MIN_INTERVAL_MS`
-- Watchlists and the UI: `WATCHLIST_SYNC_INTERVAL_SECS`, `EPISODE_CHECK_INTERVAL_SECS`, `REMOVAL_DELAY_SECS`, `FETCH_BUDGET_PER_RUN`, `JELLYFIN_SYNC_INTERVAL_SECS`, `UI_ALLOWED_HOSTS`, and `RESET_PASSWORD_USER` with `RESET_PASSWORD` (a lost admin password)
-- Upgrades and cleanup: `UPGRADE_INTERVAL_SECS`, `UPGRADE_BUDGET_PER_TICK`, `UPGRADE_IDLE_SECS`, `DEDUP_REMOVE_DUPLICATES`, `ALLOW_RESOLUTION_DOWNGRADE`
+`docs/configuration.md` lists every setting. `RESET_PASSWORD_USER` with `RESET_PASSWORD` resets a lost admin password.
 
 `ALLOW_RESOLUTION_DOWNGRADE` defaults to a dry run that only logs, and `DEDUP_REMOVE_DUPLICATES` to on. The upgrade engine is on by default and deletes the copies it replaces, user-added torrents included; `UPGRADE_INTERVAL_SECS=0` turns it off.
 
@@ -53,6 +47,7 @@ The crate is a binary (`main.rs`) and a library (`mapper.rs` is the lib root). `
 - Reconcile job (`watchlist::maintain_lists`, then `reconcile_wanted`, every `WATCHLIST_SYNC_INTERVAL_SECS`) and episode monitor (`monitor_episodes`, every `EPISODE_CHECK_INTERVAL_SECS`); a UI add runs both at once.
 - Jellyfin watch sync (`scheduler::jellyfin_job`, every `JELLYFIN_SYNC_INTERVAL_SECS`), only when Jellyfin is configured.
 - Upgrade job (`upgrade::run_upgrade_once`, every `UPGRADE_INTERVAL_SECS`). It re-scores owned titles, stages better cached releases, swaps the `selection` and prunes the copies they replace, and consolidates per-episode torrents into full-season packs.
+- Account move job (`account_move::run_once`, every 15 minutes): brings a move's releases into the new debrid account.
 
 On a WebDAV read, `dav_fs.rs` resolves the file's `FileLocator` to a CDN URL (`provider.resolve_url`) and proxies the bytes through a read-ahead buffer. When the resolve returns `AppError::Unavailable`, or the CDN keeps answering 5xx, a synchronous instant repair (`repair.rs`, bounded to 30 s) re-adds the torrent by hash. Only those two fail over to repair: a 401/403 or a 429 on resolve fails the read.
 
@@ -81,7 +76,7 @@ The modules, by area (`docs/architecture.md` has a table of what each holds):
 - `docs/design/watchlists.md`: the list rules, watch state, users, first-start setup and the tables.
 - `docs/design/account-mirror.md`: how pre-existing torrents become owned records, and what may remove them.
 - `docs/design/database.md`: which open failures recreate the database and which fail startup.
-- `docs/superpowers/`: the design and the plan of the watchlists web UI (stage 1). The design's "Stages" section records what was agreed for the later stages. Earlier specs and plans are in git history.
+- `docs/superpowers/`: designs and plans of the watchlists web UI, whose "Stages" section records later stages, and of the Settings page, whose numbered rules the code cites; older ones are in git history.
 
 ## Rules that hold across modules
 
@@ -94,6 +89,7 @@ The modules, by area (`docs/architecture.md` has a table of what each holds):
 - The watchlist rule: a title is kept while any user lists it, and one whose last entry left is removed `REMOVAL_DELAY_SECS` later, whoever added its copies. A title with no leaving time is never removed, and going back on a list cancels the removal. A film with a multi-film copy is exempt, and so is any title while a copy of it in the provider listing is not yet identified. A list read that fails (`Store::list_snapshot`), or an owned-records read that fails, ends the reconcile run before it removes anything.
 - The setup gate: until `Store::setup_finished_at` is set, the list rules, both watchlist jobs, the upgrade pass, dedup removals, the same-hash duplicate deletion, every new fetch and `observe`'s reap of a dead `Verified` copy stay off. Only work already begun still deletes: `observe` settles `Pending` copies (one it rejects is deleted, not replaced), and the staging sweep deletes torrents added and never recorded.
 - Fetches are paced: a reconcile or episode run starts at most `FETCH_BUDGET_PER_RUN` searches, UI-added titles first, and a search that found nothing waits a day, then a week.
+- Runs that list the debrid account then write or delete hold `AppState::run_gate` for reading, new jobs too; `jellyfin_gate` does the same for Jellyfin.
 - Episode codes are parsed in one place, `vfs::parse_se_all`, so the VFS and the engine agree on which file supplies which episode.
 - Logs never carry a token, the token-bearing scraper URL or a CDN URL.
 

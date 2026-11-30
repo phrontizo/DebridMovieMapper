@@ -662,11 +662,18 @@ mod tests {
         let _ = caller.await;
         switch.release_commits();
 
-        let stored = crate::settings::load(&store).await.unwrap().unwrap();
-        assert!(
-            !stored.upgrades.dedup_remove_duplicates,
-            "the record is saved"
-        );
+        // The released commit ends on the blocking pool, so the record is read until it shows.
+        let stored = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let stored = crate::settings::load(&store).await.unwrap().unwrap();
+                if !stored.upgrades.dedup_remove_duplicates {
+                    return stored;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the record is saved");
         until("the service runs on the stored record", || {
             runs_on(&app, &stored, &provider, "tok1")
         })

@@ -25,7 +25,7 @@ Each module has a page under `docs/modules/`, named after it.
 |--------|---------|
 | `main.rs` | Start-up (`.env` loading, the settings record's load or seed), the accept loop (connection limit, keepalive, `/ui` routing), `--healthcheck`, shutdown |
 | `config.rs` | `Config`, `EnvOnly` and the parsers every setting is read with, `WatchlistConfig`, `load_dotenv` |
-| `settings.rs` | The settings record: its seed from the environment, load and save, and `to_config` |
+| `settings.rs` | The settings record: its seed from the environment, load and save, `to_config`, the Settings page's form functions, and the decisions whether a new connection is the same account or server or a move (`debrid_change`, `jellyfin_change`) |
 | `app_state.rs` | `AppState`: the shared handles the jobs carry; `AppState::build` for start-up and `change_settings`, the save of the settings record |
 | `connections.rs` | The provider, TMDB, Jellyfin and release search connections, each in a holder whose client can be replaced or absent |
 | `scheduler.rs` | `periodic` / `periodic_after`, and `run`, which spawns the jobs |
@@ -175,7 +175,7 @@ Some tables can be rebuilt: `matches` (the TMDB identification cache), `blacklis
 The rest are authoritative and exist nowhere else: `owned_hashes` (provenance, `provides`, quality), `authoritative_ids`, `selection`, `users`, `watchlist`, `list_left`, `leaving`, `watch_state`, `ui_settings` (the settings record, the setup draft, the designated user and the webhook secret) and the time setup finished in `meta`.
 `trakt_tokens` and `wanted` hold what a Trakt setup stored, which only setup's import reads and confirming setup empties (`docs/design/database.md`).
 Deleting the file loses the users, the watchlists, the leaving times, the watch state, the provenance and the settings, which the next start seeds from the environment again.
-The settings record holds the tokens and keys as text, so a copy of the file carries them (`docs/design/database.md`).
+The settings record holds the provider token, the TMDB and Jellyfin keys, the release search address, which can hold the token, and the proxy address, which can hold a password, all as text, so a copy of the file carries them (`docs/design/database.md`).
 Every copy is re-adopted as an empty-provenance mirror record, and setup runs again, so the service fetches and removes nothing until an admin has finished it.
 Managed selections fall back to the VFS default.
 All `redb` access goes through `store.rs` (the `Store` type); modules never open transactions inline.

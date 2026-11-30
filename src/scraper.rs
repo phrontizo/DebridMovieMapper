@@ -23,8 +23,11 @@ pub enum MediaKind {
 ///
 /// Only http(s) proxy schemes are supported (no `socks` reqwest feature is enabled). The scheme is
 /// validated here rather than relying on `reqwest::Proxy::all`, which is lenient enough to accept a
-/// malformed value at construction and only fail at request time — we want a misconfigured proxy to
-/// fail FAST at startup with a clear message, not silently fail every scrape later.
+/// malformed value at construction and only fail at request time, so a misconfigured proxy is
+/// refused at once with a clear message rather than failing every scrape later. Where that refusal
+/// lands depends on the caller: it stops only the start that seeds the settings record
+/// (`Settings::seed`); a stored one leaves the release search off, with a warning
+/// (`Connections::new`); and a save refuses it (`Connections::build`).
 pub fn build_http_client(proxy_url: Option<&str>) -> Result<reqwest::Client, AppError> {
     let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30));
     if let Some(url) = proxy_url {

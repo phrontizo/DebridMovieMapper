@@ -789,8 +789,9 @@ impl AcquisitionConfig {
     }
 }
 
-/// Upgrade-engine configuration (SP3). Held by `Config`. The job is spawned only when
-/// `interval_secs > 0` (default 86_400 = daily; set `UPGRADE_INTERVAL_SECS=0` to disable).
+/// Upgrade-engine configuration (SP3). Held by `Config`. The job is always spawned, and runs a pass
+/// only while `interval_secs > 0` (default 86_400 = daily; `UPGRADE_INTERVAL_SECS=0` turns the
+/// engine off), reading the interval again before each wait.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpgradeConfig {
     pub interval_secs: u64,

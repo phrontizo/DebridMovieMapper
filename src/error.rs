@@ -50,9 +50,13 @@ pub enum AppError {
     #[error("{0}")]
     SettingsRecord(String),
 
-    /// A move to another debrid account found the library busy: the runs in flight did not end
-    /// within `account_move::SWITCH_BOUND`, so nothing was changed (`account_move::start`).
-    #[error("the library stayed busy, so the account was not changed")]
+    /// A move to another debrid account (`account_move::start`) or Jellyfin server
+    /// (`jellyfin_move::move_to_server`) found its gate busy: the runs in flight did not end within
+    /// `account_move::SWITCH_BOUND`, so nothing was changed. Every caller matches it and says which
+    /// move it was in words of its own.
+    #[error(
+        "the runs in flight did not end in time, so the move was not made and nothing changed"
+    )]
     LibraryBusy,
 }
 
