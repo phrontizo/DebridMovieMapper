@@ -232,7 +232,7 @@ The inputs most likely to bite, each pinned by a test in the task named:
 
 **Files:**
 - Create: `src/account_move.rs`, `docs/modules/account_move.md`
-- Modify: `src/store.rs`, `src/acquire.rs`, `src/scheduler.rs`, `src/tasks.rs`, `src/app_state.rs`, `src/ui/pages/settings.rs`, `src/mapper.rs`, `docs/modules/ui.md`, `docs/modules/store.md`, `docs/modules/scheduler.md`, `docs/design/account-mirror.md`, `docs/architecture.md`
+- Modify: `src/store.rs`, `src/acquire.rs`, `src/scheduler.rs`, `src/tasks.rs`, `src/app_state.rs`, `src/ui/pages/settings.rs`, `src/ui/pages/settings/connections.rs`, `src/mapper.rs`, `docs/modules/ui.md`, `docs/modules/store.md`, `docs/modules/scheduler.md`, `docs/design/account-mirror.md`, `docs/architecture.md`
 - Read first: the spec's rules 30 to 36; `docs/design/account-mirror.md`; how instant repair adds a release by its hash (`src/reacquire.rs`) and how `acquire` records a `Pending` copy that `observe` settles (`docs/modules/acquire.md`).
 
 **Interfaces:**
@@ -260,7 +260,7 @@ The inputs most likely to bite, each pinned by a test in the task named:
 ### Task 9: A new Jellyfin server gets the watch state
 
 **Files:**
-- Modify: `src/jellyfin_client.rs`, `src/jellyfin_sync.rs`, `src/watch_state.rs`, `src/store.rs`, `src/users.rs`, `src/ui/pages/settings.rs`, `src/ui/pages/users.rs`, `docs/modules/jellyfin_client.md`, `docs/modules/jellyfin_sync.md`, `docs/modules/watch_state.md`, `docs/modules/users.md`, `docs/modules/ui.md`, `docs/design/watchlists.md`
+- Modify: `src/jellyfin_client.rs`, `src/jellyfin_sync.rs`, `src/watch_state.rs`, `src/store.rs`, `src/users.rs`, `src/ui/pages/settings.rs`, `src/ui/pages/settings/connections.rs`, `src/ui/pages/users.rs`, `docs/modules/jellyfin_client.md`, `docs/modules/jellyfin_sync.md`, `docs/modules/watch_state.md`, `docs/modules/users.md`, `docs/modules/ui.md`, `docs/design/watchlists.md`
 - Read first: the spec's rules 37 to 44; `docs/design/watchlists.md`, "Watch state"; `docs/modules/jellyfin_sync.md`.
 
 **Interfaces:**

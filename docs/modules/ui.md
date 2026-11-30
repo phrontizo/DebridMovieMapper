@@ -276,6 +276,7 @@ First-start setup shows the same table as its finished titles screen (see "First
 ## Settings
 
 `pages/settings.rs` serves the admin's Settings page, which edits every group of the settings record (`settings.md`): first the three connections, the provider with its token and the release search, the TMDB key and Jellyfin, then quality, the library, upgrades and clean-up, and the advanced values.
+The connections' saves, the confirmation of a move and `PendingMoves` are in `pages/settings/connections.rs`, with their tests; the field tables and the drawing of the page stay in `pages/settings.rs`.
 Every route answers 403 ("Admins only") to a signed-in user who is not an admin, judged from the user record read for the request, as the users page does, and without a session a GET is redirected to sign-in and a POST answers 401.
 
 | Route | What it does |
