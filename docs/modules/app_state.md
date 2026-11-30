@@ -28,7 +28,8 @@ Only the TMDB or the CDN client failing to build, which no stored value can caus
 `dav_handler()` gives the WebDAV handler over the state: a `dav_fs::DebridFileSystem` over the provider holder, the VFS, the repair manager, the CDN client and the read tracker, which reads `CDN_FIRST_READ_MB` from the configuration at each open, with the 2 MB read buffer.
 The repair manager is built with the state's run gate (`RepairManager::with_run_gate`), which an instant repair holds while it runs.
 
-`change_settings(change)` is how the settings record is saved, for every caller but the two switches to another debrid account or Jellyfin server: each form of the Settings page and setup's connections and settings screens (`ui.md`).
+`change_settings(change)` is how each form of the Settings page and of setup's connections and settings screens saves the settings record (`ui.md`).
+Two other kinds of write save it, each in a task of its own that holds the saves lock from its read of the record to the end of its write: a switch to another debrid account or Jellyfin server (below), and `record_identity` (below).
 It changes the record as it is stored when the save runs, so a caller changes only the part it means to.
 It takes the saves lock (`Connections::lock_saves`), whose hold is owned, then hands the hold to a task of its own (`account_move::in_own_task`).
 In that task it loads the stored record afresh (`stored_settings`), hands it to `change`, and saves the result (`put_settings`).
@@ -50,9 +51,10 @@ A save that goes through replaces only the clients whose values changed, the new
 It is a plain function and cannot await a read of its own.
 A request in flight finishes on the client it started with, and a job's run in progress keeps the configuration it started with.
 
-`record_identity(account, server)` fills in the identity the settings record lacks from what a scan tick read (`tasks.md`): each id comes with the client it was read from.
+`record_identity(account, server)` fills in the identity the settings record lacks from what a scan tick read (`tasks.md`), or what the Settings page's Jellyfin save or setup read of the present server (`ui.md`): each id comes with the client it was read from.
 It takes the saves lock only when it is free (`Connections::try_lock_saves`): while a save holds it, it records nothing and the next tick tries again, so a tick never waits on a save (`record_identity_records_nothing_while_a_save_holds_the_lock`).
-Under the lock it loads the stored record afresh, so a save made since the tick's read keeps its changes, and fills in only a field that is unset.
+It hands the hold to a task of its own (`account_move::in_own_task`), as `change_settings` does, which goes on to its end when its caller is dropped: a request the browser drops while the identity's write commits leaves the identity written, and a save sent meanwhile waits for the write and is handed the record with the identity in (`a_caller_dropped_while_the_identity_commits_leaves_it_whole_and_a_save_waits_for_it`).
+In that task it loads the stored record afresh, so a save made since the read keeps its changes, and fills in only a field that is unset.
 It writes an id only while the holder still holds the client the id came from, compared with `Arc::ptr_eq`: a save that replaced the client since the read could have named another account or server, and the next tick reads the new client.
 A stored id is never replaced here, whatever the read gave.
 It saves the record when it filled anything, swaps no client and sets no configuration, so it wakes no job, and a database with no record gets none (`record_identity_fills_in_only_what_the_record_lacks`).

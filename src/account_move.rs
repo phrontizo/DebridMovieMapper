@@ -434,12 +434,13 @@ pub(crate) fn stopped_part_way(what: &str) -> String {
 }
 
 /// Run `work` in a task of its own and wait for its answer: `what` is a save of the settings
-/// record (`AppState::change_settings`) or a switch to another debrid account or Jellyfin server.
-/// The task goes on to its end when its caller is dropped, so the work is not cut short by the
-/// request that asked for it: a switch still waiting for its gate goes on, since the admin asked
-/// for it, and is made or given up within [`SWITCH_BOUND`]; work already writing finishes the swap
-/// and the rest. The task logs through the caller's subscriber. `None` when the task panicked,
-/// which is logged at error with `what`.
+/// record (`AppState::change_settings`), a record of a connection's identity
+/// (`AppState::record_identity`), a dismissal of a finished move ([`dismiss_finished`]) or a switch
+/// to another debrid account or Jellyfin server. The task goes on to its end when its caller is
+/// dropped, so the work is not cut short by the request that asked for it: a switch still waiting
+/// for its gate goes on, since the admin asked for it, and is made or given up within
+/// [`SWITCH_BOUND`]; work already writing finishes the swap and the rest. The task logs through
+/// the caller's subscriber. `None` when the task panicked, which is logged at error with `what`.
 pub(crate) async fn in_own_task<T: Send + 'static>(
     what: &'static str,
     work: impl std::future::Future<Output = T> + Send + 'static,
@@ -573,18 +574,30 @@ pub fn is_shown(state: &MoveState) -> bool {
         || state.several_films_left > 0
 }
 
+/// What a dismissal is, for [`in_own_task`] and [`stopped_part_way`].
+const MOVE_DISMISSAL: &str = "dismissal of a finished move";
+
 /// Dismiss a finished move's line on the Settings page: under the saves lock, which a switch holds
 /// while it writes a new move, a stored move with nothing waiting is replaced by one that shows
-/// nothing. A move still running is left as it is. Returns whether a move was dismissed.
+/// nothing. A move still running is left as it is. Returns whether a move was dismissed. It takes
+/// the lock, then reads and writes in a task of its own that owns the hold ([`in_own_task`]), so a
+/// request dropped while the write commits leaves the move dismissed and the lock held to the end
+/// of the write. A caller dropped while it waits for the lock dismisses nothing.
 pub async fn dismiss_finished(app: &AppState) -> Result<bool, AppError> {
-    let _saves = app.connections.lock_saves().await;
-    match load_state(&app.store).await? {
-        Some(state) if state.waiting.is_empty() && is_shown(&state) => {
-            save_state(&app.store, &MoveState::default()).await?;
-            Ok(true)
+    let saves = app.connections.lock_saves().await;
+    let store = app.store.clone();
+    in_own_task(MOVE_DISMISSAL, async move {
+        let _saves = saves;
+        match load_state(&store).await? {
+            Some(state) if state.waiting.is_empty() && is_shown(&state) => {
+                save_state(&store, &MoveState::default()).await?;
+                Ok(true)
+            }
+            _ => Ok(false),
         }
-        _ => Ok(false),
-    }
+    })
+    .await
+    .unwrap_or_else(|| Err(AppError::Task(stopped_part_way(MOVE_DISMISSAL))))
 }
 
 /// What [`run_once`] did with one waiting release.
@@ -1104,11 +1117,10 @@ mod tests {
     use crate::watchlist::EntryOrigin;
     use std::sync::Arc;
 
-    /// [`super::start`] confirmed against the provider group the record holds now, as a
-    /// confirmation sent with no save in between is. It takes the place of the glob import's
-    /// function in these tests; the test of a confirmation after another save calls the other
-    /// directly.
-    async fn start(
+    /// [`start`] confirmed against the provider group the record holds now, as a confirmation sent
+    /// with no save in between is. The test of a confirmation after another save calls [`start`]
+    /// itself.
+    async fn start_against_stored(
         app: &AppState,
         debrid: DebridSettings,
         account: String,
@@ -1375,7 +1387,9 @@ mod tests {
         let scan_woken = app.scan_nudge.subscribe();
         let changes = app.connections.account_changes();
 
-        start(&app, new_debrid(), "acct-new".into()).await.unwrap();
+        start_against_stored(&app, new_debrid(), "acct-new".into())
+            .await
+            .unwrap();
 
         assert!(
             !store.has_owned().await.unwrap(),
@@ -1438,7 +1452,9 @@ mod tests {
             .unwrap();
         let changes = app.connections.account_changes();
 
-        start(&app, new_debrid(), "acct-old".into()).await.unwrap();
+        start_against_stored(&app, new_debrid(), "acct-old".into())
+            .await
+            .unwrap();
 
         assert!(store.get_owned("aaaa".into()).await.is_some());
         assert!(load_state(&store).await.unwrap().is_none());
@@ -1465,7 +1481,9 @@ mod tests {
             .await
             .unwrap();
 
-        start(&app, new_debrid(), "acct-new".into()).await.unwrap();
+        start_against_stored(&app, new_debrid(), "acct-new".into())
+            .await
+            .unwrap();
 
         assert!(!store.has_owned().await.unwrap());
         let state = load_state(&store).await.unwrap().unwrap();
@@ -1560,7 +1578,7 @@ mod tests {
         let run = app.run_gate.run().await;
 
         let started = tokio::time::Instant::now();
-        let e = start(&app, new_debrid(), "acct-new".into())
+        let e = start_against_stored(&app, new_debrid(), "acct-new".into())
             .await
             .unwrap_err();
 
@@ -1601,7 +1619,9 @@ mod tests {
         let run = app.run_gate.run().await;
         let caller = {
             let app = app.clone();
-            tokio::spawn(async move { start(&app, new_debrid(), "acct-new".into()).await })
+            tokio::spawn(async move {
+                start_against_stored(&app, new_debrid(), "acct-new".into()).await
+            })
         };
         until("the switch waits for the gate", || {
             app.run_gate.switch_waiting()
@@ -1632,7 +1652,9 @@ mod tests {
         switch.hold_commits();
         let caller = {
             let app = app.clone();
-            tokio::spawn(async move { start(&app, new_debrid(), "acct-new".into()).await })
+            tokio::spawn(async move {
+                start_against_stored(&app, new_debrid(), "acct-new".into()).await
+            })
         };
         until("the switch's transaction is committing", || {
             switch.commit_held()
@@ -1663,7 +1685,9 @@ mod tests {
         let config = app.config.get();
         let mut unusable = new_debrid();
         unusable.scraper_proxy_url = Some("socks5://user:pa55word@proxy:1080".into());
-        let e = start(&app, unusable, "acct-new".into()).await.unwrap_err();
+        let e = start_against_stored(&app, unusable, "acct-new".into())
+            .await
+            .unwrap_err();
         assert!(!e.to_string().contains("pa55word"), "{e}");
         unchanged(&app, &before, &config).await;
 
@@ -1677,7 +1701,9 @@ mod tests {
         let config = app.config.get();
         let per_commit = crate::store::fail_writes::syncs_per_commit(&store, &switch).await;
         switch.arm_after(0, per_commit);
-        assert!(start(&app, new_debrid(), "acct-new".into()).await.is_err());
+        assert!(start_against_stored(&app, new_debrid(), "acct-new".into())
+            .await
+            .is_err());
         switch.disarm();
         assert!(Arc::ptr_eq(
             &app.connections.provider.get().unwrap(),
@@ -1738,7 +1764,9 @@ mod tests {
         .await
         .unwrap();
 
-        start(&app, new_debrid(), "acct-new".into()).await.unwrap();
+        start_against_stored(&app, new_debrid(), "acct-new".into())
+            .await
+            .unwrap();
 
         let state = load_state(&store).await.unwrap().unwrap();
         let noted: Vec<(&str, bool)> = state
@@ -1820,7 +1848,9 @@ mod tests {
 
         let moving = {
             let app = app.clone();
-            tokio::spawn(async move { start(&app, new_debrid(), "acct-new".into()).await })
+            tokio::spawn(async move {
+                start_against_stored(&app, new_debrid(), "acct-new".into()).await
+            })
         };
         until("the move waits for the tick", || {
             app.run_gate.switch_waiting()
@@ -2073,6 +2103,57 @@ mod tests {
         assert!(!is_shown(&load_state(&store).await.unwrap().unwrap()));
     }
 
+    /// R3 of the residual review: a dismissal is one unit that outlives its caller and holds the
+    /// saves lock from its read of the move to the end of its write. A caller dropped while the
+    /// write commits, as `POST /ui/settings/move-seen` is when the browser drops the request,
+    /// leaves the move dismissed once the commit ends, and a save sent meanwhile waits for it and
+    /// is then made.
+    #[tokio::test]
+    async fn a_dismissal_dropped_while_it_commits_is_made_whole_and_a_save_waits_for_it() {
+        let (store, switch) = crate::store::fail_writes::fail_after_arm_store();
+        let app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        let finished = MoveState {
+            brought_over: 2,
+            ..MoveState::default()
+        };
+        save_state(&store, &finished).await.unwrap();
+
+        switch.hold_commits();
+        let caller = {
+            let app = app.clone();
+            tokio::spawn(async move { dismiss_finished(&app).await })
+        };
+        until("the dismissal is committing", || switch.commit_held()).await;
+        caller.abort();
+        let _ = caller.await;
+        // Observed while the commit is held, and asserted once it is let go: a test that fails
+        // with a commit held would wait for it for ever.
+        let lock_held = app.connections.try_lock_saves().is_none();
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let save = {
+            let (app, changed) = (app.clone(), changed.clone());
+            tokio::spawn(async move {
+                app.change_settings(move |s| {
+                    changed.store(true, Ordering::SeqCst);
+                    s.library.removal_delay_secs = 1;
+                    Ok::<(), ()>(())
+                })
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let waited = !changed.load(Ordering::SeqCst) && !save.is_finished();
+        switch.release_commits();
+        assert!(lock_held, "the dismissal still holds the saves lock");
+        assert!(waited, "the save waits for the dismissal");
+        save.await.unwrap().unwrap();
+
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert!(!is_shown(&state), "the move is dismissed");
+        let stored = crate::settings::load(&store).await.unwrap().unwrap();
+        assert_eq!(stored.library.removal_delay_secs, 1, "the save is made");
+    }
+
     /// Decision 2 and rule 31: once a move has switched, the old account's client gets no call
     /// from any job of the service, the scan, the reconcile run, the episode monitor, the upgrade
     /// pass and the move's own runs, so nothing in the old account is deleted. Each of them lists
@@ -2096,7 +2177,9 @@ mod tests {
             "a call through the holder reaches the old account"
         );
 
-        start(&app, new_debrid(), "acct-new".into()).await.unwrap();
+        start_against_stored(&app, new_debrid(), "acct-new".into())
+            .await
+            .unwrap();
         let (stop, shutdown) = tokio::sync::watch::channel(false);
         let jobs = tokio::spawn(crate::scheduler::run(app.clone(), shutdown));
         until(
@@ -2244,7 +2327,9 @@ mod tests {
             .await
             .unwrap();
 
-        start(&app, new_debrid(), "acct-new".into()).await.unwrap();
+        start_against_stored(&app, new_debrid(), "acct-new".into())
+            .await
+            .unwrap();
 
         let state = load_state(&store).await.unwrap().unwrap();
         assert_eq!(waiting(&store).await, ["film"]);
@@ -2717,7 +2802,9 @@ mod tests {
                 .await
                 .unwrap();
         }
-        start(&app, new_debrid(), "acct-new".into()).await.unwrap();
+        start_against_stored(&app, new_debrid(), "acct-new".into())
+            .await
+            .unwrap();
         let state = load_state(&store).await.unwrap().unwrap();
         let on_no_list: Vec<bool> = state.waiting.iter().map(|i| i.on_no_list).collect();
         assert_eq!(

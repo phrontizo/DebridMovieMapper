@@ -17,6 +17,9 @@ use tracing::{debug, info};
 /// What a save of the settings record is, in [`crate::account_move::in_own_task`]'s error line.
 const SETTINGS_SAVE: &str = "save of the settings";
 
+/// What [`AppState::record_identity`]'s write is, in the same error line.
+const IDENTITY_RECORD: &str = "record of a connection's identity";
+
 /// Why [`AppState::change_settings`] saved nothing.
 #[derive(Debug)]
 pub enum SettingsNotChanged<R> {
@@ -351,25 +354,47 @@ impl AppState {
         self.repair_manager.forget_account().await;
     }
 
-    /// Fill in the identity the settings record lacks from what a scan tick read: `account`, the
-    /// debrid account's id with the provider client it was read from, and `server`, the Jellyfin
-    /// server's id with the Jellyfin client it was read from. It takes the saves lock
-    /// (`Connections::try_lock_saves`) only when it is free: while a save holds it, nothing is
-    /// recorded and the next tick tries again, so a tick never waits on a save. Under the lock it
-    /// loads the stored record afresh, and fills in only a field that is unset and whose client its
-    /// holder still holds: one a save replaced since the read could belong to another account or
-    /// server, so the next tick reads it again. A stored identity is never replaced here. It saves
-    /// the record when it filled anything, swaps no client and sets no configuration, so it wakes
-    /// no job. A database with no record gets none. Nothing it logs holds an id.
+    /// Fill in the identity the settings record lacks from what a scan tick, the Settings page's
+    /// Jellyfin save or setup read: `account`, the debrid account's id with the provider client it
+    /// was read from, and `server`, the Jellyfin server's id with the Jellyfin client it was read
+    /// from. It takes the saves lock (`Connections::try_lock_saves`) only when it is free: while a
+    /// save holds it, nothing is recorded and the next tick tries again, so a tick never waits on a
+    /// save. It hands the hold to a task of its own, as [`Self::change_settings`] does, so a caller
+    /// dropped while the record's write commits leaves the write made and the lock held to its
+    /// end. In that task it loads the stored record afresh, and fills in only a field that is unset
+    /// and whose client its holder still holds: one a save replaced since the read could belong to
+    /// another account or server, so the next tick reads it again. A stored identity is never
+    /// replaced here. It saves the record when it filled anything, swaps no client and sets no
+    /// configuration, so it wakes no job. A database with no record gets none. Nothing it logs
+    /// holds an id. A task that panicked is an `AppError::Task`.
     pub(crate) async fn record_identity(
         &self,
         account: Option<(Arc<dyn DebridProvider>, String)>,
         server: Option<(Arc<crate::jellyfin_client::JellyfinClient>, String)>,
     ) -> Result<(), AppError> {
-        let Some(_one_at_a_time) = self.connections.try_lock_saves() else {
+        let Some(saves) = self.connections.try_lock_saves() else {
             debug!("A save is under way, so the identity read is recorded at the next scan");
             return Ok(());
         };
+        let app = self.clone();
+        crate::account_move::in_own_task(IDENTITY_RECORD, async move {
+            app.record_identity_in(&saves, account, server).await
+        })
+        .await
+        .unwrap_or_else(|| {
+            Err(AppError::Task(crate::account_move::stopped_part_way(
+                IDENTITY_RECORD,
+            )))
+        })
+    }
+
+    /// [`Self::record_identity`]'s work, in its own task, under the saves lock (`_saves`).
+    async fn record_identity_in(
+        &self,
+        _saves: &SavesGuard,
+        account: Option<(Arc<dyn DebridProvider>, String)>,
+        server: Option<(Arc<crate::jellyfin_client::JellyfinClient>, String)>,
+    ) -> Result<(), AppError> {
         let Some(mut record) = crate::settings::load(&self.store).await? else {
             return Ok(());
         };
@@ -735,6 +760,65 @@ mod tests {
         assert_eq!(stored.advanced.scan_interval_secs, 120);
         assert!(runs_on(&app, &stored, &provider, "tok1"));
         assert!(app.config.get().acquisition.prefs.prefer_hdr);
+    }
+
+    /// R3 of the residual review: `record_identity` is one unit that outlives its caller and holds
+    /// the saves lock from its read of the record to the end of its write. A caller dropped while
+    /// the identity's write commits, as the Settings page's Jellyfin save or setup's confirmation
+    /// is when the browser drops the request, leaves the identity written once the commit ends.
+    /// A save sent meanwhile waits for it and is handed the record with the identity in, so
+    /// neither write is lost.
+    #[tokio::test]
+    async fn a_caller_dropped_while_the_identity_commits_leaves_it_whole_and_a_save_waits_for_it() {
+        let (store, switch) = crate::store::fail_writes::fail_after_arm_store();
+        let old = settings("tok1", Some("http://jellyfin-a:8096"));
+        crate::settings::save(&store, &old).await.unwrap();
+        let app = AppState::build(store.clone(), &old, env()).unwrap();
+        let (provider, _, jellyfin) = clients(&app);
+
+        switch.hold_commits();
+        let caller = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                app.record_identity(
+                    Some((provider, "acct-3".into())),
+                    Some((jellyfin, "srv-3".into())),
+                )
+                .await
+            })
+        };
+        until("the identity's write is committing", || {
+            switch.commit_held()
+        })
+        .await;
+        caller.abort();
+        let _ = caller.await;
+        // Observed while the commit is held, and asserted once it is let go: a test that fails
+        // with a commit held would wait for it for ever.
+        let lock_held = app.connections.try_lock_saves().is_none();
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let save = {
+            let (app, changed) = (app.clone(), changed.clone());
+            tokio::spawn(async move {
+                app.change_settings(move |s| {
+                    changed.store(true, Ordering::SeqCst);
+                    s.library.removal_delay_secs = 1;
+                    Ok::<(), ()>(())
+                })
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let waited = !changed.load(Ordering::SeqCst) && !save.is_finished();
+        switch.release_commits();
+        assert!(lock_held, "the write still holds the saves lock");
+        assert!(waited, "the save waits for the identity's write");
+        save.await.unwrap().unwrap();
+
+        let stored = crate::settings::load(&store).await.unwrap().unwrap();
+        assert_eq!(stored.identity.debrid_account.as_deref(), Some("acct-3"));
+        assert_eq!(stored.identity.jellyfin_server.as_deref(), Some("srv-3"));
+        assert_eq!(stored.library.removal_delay_secs, 1, "the save is kept");
     }
 
     /// A save made after a scan tick recorded the identity keeps it.

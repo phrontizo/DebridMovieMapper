@@ -28,8 +28,8 @@ It takes these steps in order:
 No request is sent while either lock is held: the token was tested when the form was sent, and Jellyfin is told what went from a task of its own.
 
 `start` does all of this in a task of its own (`in_own_task`), so a request that the browser or a proxy drops leaves the switch either not made or made in whole.
-`in_own_task` takes what the work is, which its error line names: a switch to another debrid account or Jellyfin server, or a save of the settings record.
-The move to another Jellyfin server runs in it too (`jellyfin_move::move_to_server`, `jellyfin_move.md`), and so does every other save of the record (`AppState::change_settings`, `app_state.md`).
+`in_own_task` takes what the work is, which its error line names: a switch to another debrid account or Jellyfin server, a save of the settings record, a record of a connection's identity, or a dismissal of a finished move.
+The move to another Jellyfin server runs in it too (`jellyfin_move::move_to_server`, `jellyfin_move.md`), and so do every other write of the record (`AppState::change_settings` and `AppState::record_identity`, `app_state.md`) and `dismiss_finished` (below).
 The task logs through its caller's subscriber, so what a switch logs goes where its request's lines go.
 When the request goes while its switch still waits for the gate, the switch carries on, since the admin asked for it, and is made or given up within the bound; a switch already writing finishes the swap and the rest (`a_caller_dropped_while_its_switch_waits_leaves_the_switch_whole`, `a_caller_dropped_while_the_transaction_commits_leaves_the_switch_whole`).
 A task that panics answers as a save that failed, and the panic is logged at error.
@@ -142,6 +142,7 @@ A write that fails leaves the next run to find the same outcomes again in the st
 
 `is_shown` says whether a state is a move to show: one with releases waiting, or a finished one that brought something over, gave something up or left a copy of several films in the old account.
 `dismiss_finished`, under the saves lock, replaces a finished move with one that shows nothing, and leaves a move still running as it is (`only_a_finished_move_is_dismissed`).
+It takes the lock and hands the hold to a task of its own (`in_own_task`), which reads the move and writes it, so a request the browser drops while the write commits still leaves the move dismissed, and a save or a switch sent meanwhile waits for the write (`a_dismissal_dropped_while_it_commits_is_made_whole_and_a_save_waits_for_it`).
 The page's line and its button are `ui.md`'s.
 
 ## Logging

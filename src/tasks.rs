@@ -2327,12 +2327,8 @@ pub(crate) async fn record_mirror_owned(
                 .collect(),
             MediaKind::Movie => Vec::new(),
         };
-        if kind == MediaKind::Movie && is_multi_feature_collection(info) {
-            info!(
-                "mirror: {} ({}) holds several films; recorded as tmdb {}'s copy, never deduped or upgraded",
-                hash, metadata.title, tmdb_id
-            );
-        }
+        // Said once the copy is recorded, so a pass that stops before it says nothing of it.
+        let several_films = kind == MediaKind::Movie && is_multi_feature_collection(info);
         // Best-effort IMDB resolution (cached per title) so the upgrade engine can re-scrape it.
         // Cache a DEFINITIVE answer (a real id, a confirmed "no IMDB id", or a permanent 4xx). A
         // TRANSIENT failure is not cached: it records "" for this torrent and stops TMDB lookups for
@@ -2405,6 +2401,12 @@ pub(crate) async fn record_mirror_owned(
         match store.put_owned_if_absent(hash.clone(), rec).await {
             Ok(true) => {
                 recorded += 1;
+                if several_films {
+                    info!(
+                        "mirror: {} ({}) holds several films; recorded as tmdb {}'s copy, never deduped or upgraded",
+                        hash, metadata.title, tmdb_id
+                    );
+                }
                 if known_titles.insert((media_type.clone(), tmdb_id)) {
                     new_titles.push((media_type, tmdb_id));
                 }
@@ -4784,10 +4786,9 @@ mod tests {
     use super::*;
     use crate::rd_client::Torrent;
 
-    /// A pass of the account mirror that nothing stops ([`super::record_mirror_owned`]): the
-    /// titles it brought into the library. It takes the place of the glob import's function in
-    /// this module's tests, which never stop a pass.
-    async fn record_mirror_owned(
+    /// A pass of the account mirror that nothing stops ([`record_mirror_owned`]): the titles it
+    /// brought into the library, for this module's tests that never stop a pass.
+    async fn mirror_pass_new_titles(
         store: &Store,
         tmdb: &TmdbClient,
         prefs: &crate::config::QualityPrefs,
@@ -5455,7 +5456,7 @@ mod tests {
         )];
         let tmdb = TmdbClient::offline().await; // never called: the hash is already owned
         let prefs = crate::config::AcquisitionConfig::default().prefs;
-        record_mirror_owned(&store, &tmdb, &prefs, &data, crate::now_unix_secs()).await;
+        mirror_pass_new_titles(&store, &tmdb, &prefs, &data, crate::now_unix_secs()).await;
         let q = store
             .get_owned("mir".into())
             .await
@@ -5524,7 +5525,7 @@ mod tests {
         ];
         let tmdb = TmdbClient::offline().await;
         let prefs = crate::config::AcquisitionConfig::default().prefs;
-        record_mirror_owned(&store, &tmdb, &prefs, &data, crate::now_unix_secs()).await;
+        mirror_pass_new_titles(&store, &tmdb, &prefs, &data, crate::now_unix_secs()).await;
         for h in ["film", "pack", "old"] {
             assert!(
                 store.get_owned(h.into()).await.is_none(),
@@ -5613,7 +5614,7 @@ mod tests {
             .collect();
         let tmdb = TmdbClient::offline().await; // never called: every hash is already owned
         let prefs = crate::config::AcquisitionConfig::default().prefs;
-        record_mirror_owned(&store, &tmdb, &prefs, &data, crate::now_unix_secs()).await;
+        mirror_pass_new_titles(&store, &tmdb, &prefs, &data, crate::now_unix_secs()).await;
         let provides = |h: &str| {
             let store = store.clone();
             let h = h.to_string();
@@ -5663,7 +5664,7 @@ mod tests {
         };
         let tmdb = TmdbClient::offline().await; // never called: the hash is already owned
         let prefs = crate::config::AcquisitionConfig::default().prefs;
-        record_mirror_owned(
+        mirror_pass_new_titles(
             &store,
             &tmdb,
             &prefs,
@@ -5878,7 +5879,7 @@ mod tests {
         let prefs = crate::config::AcquisitionConfig::default().prefs;
         let owned = [mirror_movie("old3", 3), mirror_movie("m2", 2)];
         assert_eq!(
-            record_mirror_owned(&store, &tmdb, &prefs, &owned, crate::now_unix_secs()).await,
+            mirror_pass_new_titles(&store, &tmdb, &prefs, &owned, crate::now_unix_secs()).await,
             vec![(MediaType::Movie, 3), (MediaType::Movie, 2)]
         );
 
@@ -5890,7 +5891,7 @@ mod tests {
             mirror_movie("old3", 3),
         ];
         let new =
-            record_mirror_owned(&store, &tmdb, &prefs, &current, crate::now_unix_secs()).await;
+            mirror_pass_new_titles(&store, &tmdb, &prefs, &current, crate::now_unix_secs()).await;
 
         assert_eq!(new, vec![(MediaType::Movie, 1), (MediaType::Show, 2)]);
         for hash in ["a1", "b1", "s2", "new3"] {
@@ -5919,9 +5920,14 @@ mod tests {
                 .mark_hashes_removed(vec!["AAA".into()], 500)
                 .await
                 .unwrap();
-            let new =
-                record_mirror_owned(&store, &tmdb, &prefs, &[mirror_movie("aaa", 1)], listing_at)
-                    .await;
+            let new = mirror_pass_new_titles(
+                &store,
+                &tmdb,
+                &prefs,
+                &[mirror_movie("aaa", 1)],
+                listing_at,
+            )
+            .await;
             assert_eq!(
                 store.get_owned("aaa".into()).await.is_some(),
                 adopted,
@@ -5953,7 +5959,7 @@ mod tests {
             mirror_movie("ccc", 604),
         ];
 
-        record_mirror_owned(&store, &tmdb, &prefs, &current, crate::now_unix_secs()).await;
+        mirror_pass_new_titles(&store, &tmdb, &prefs, &current, crate::now_unix_secs()).await;
 
         assert_eq!(
             server.hits("/movie/603/external_ids"),
@@ -5968,7 +5974,7 @@ mod tests {
 
         // The failure was not cached: the next pass asks again (and fills a newly mirrored copy).
         let current = vec![mirror_movie("ddd", 603)];
-        record_mirror_owned(&store, &tmdb, &prefs, &current, crate::now_unix_secs()).await;
+        mirror_pass_new_titles(&store, &tmdb, &prefs, &current, crate::now_unix_secs()).await;
         assert_eq!(server.hits("/movie/603/external_ids"), 20);
     }
 
@@ -6036,6 +6042,69 @@ mod tests {
         );
     }
 
+    /// R5 of the residual review: the line that says a copy holds several films and was recorded as
+    /// one film's copy is logged only for a copy the pass records. A pass that stops before it logs
+    /// no such line, and the pass that records it logs the line once.
+    #[tokio::test]
+    async fn the_mirror_logs_a_copy_of_several_films_only_once_it_records_it() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let server = spawn(vec![(
+            "/movie/610/external_ids?api_key=k",
+            Reply::json(r#"{"imdb_id":"tt0000610"}"#),
+        )])
+        .await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let store = mirror_test_store();
+        let prefs = crate::config::AcquisitionConfig::default().prefs;
+        let (mut info, metadata) = mirror_movie("ccc", 610);
+        info.files = ["Film.One.1999.mkv", "Film.Two.2001.mkv"]
+            .into_iter()
+            .zip(0u32..)
+            .map(|(path, id)| crate::rd_client::TorrentFile {
+                id,
+                path: path.into(),
+                bytes: crate::acquire::FEATURE_MIN_BYTES,
+                selected: 1,
+            })
+            .collect();
+        assert!(is_multi_feature_collection(&info));
+        let current = vec![(info, metadata)];
+        let line = "holds several films";
+
+        let (pass, logs) = crate::test_log::capture_async(
+            tracing::Level::INFO,
+            super::record_mirror_owned(
+                &store,
+                &tmdb,
+                &prefs,
+                &current,
+                crate::now_unix_secs(),
+                &|| true,
+            ),
+        )
+        .await;
+        assert!(pass.stopped);
+        assert!(store.get_owned("ccc".into()).await.is_none());
+        assert!(!logs.contains(line), "a copy not recorded: {logs}");
+
+        let (pass, logs) = crate::test_log::capture_async(
+            tracing::Level::INFO,
+            super::record_mirror_owned(
+                &store,
+                &tmdb,
+                &prefs,
+                &current,
+                crate::now_unix_secs(),
+                &|| false,
+            ),
+        )
+        .await;
+        assert!(!pass.stopped);
+        assert!(store.get_owned("ccc".into()).await.is_some());
+        assert_eq!(logs.matches(line).count(), 1, "{logs}");
+        assert!(logs.contains("recorded as tmdb 610's copy"), "{logs}");
+    }
+
     /// A permanent TMDB answer (a 404 for one title) is no outage: the next title is still looked up.
     #[tokio::test]
     async fn a_permanent_imdb_lookup_failure_does_not_stop_the_mirror_asking_tmdb() {
@@ -6049,7 +6118,7 @@ mod tests {
         let store = mirror_test_store();
         let prefs = crate::config::AcquisitionConfig::default().prefs;
         let current = vec![mirror_movie("aaa", 605), mirror_movie("bbb", 606)];
-        record_mirror_owned(&store, &tmdb, &prefs, &current, crate::now_unix_secs()).await;
+        mirror_pass_new_titles(&store, &tmdb, &prefs, &current, crate::now_unix_secs()).await;
         assert_eq!(
             store.get_owned("aaa".into()).await.unwrap().request.imdb_id,
             ""
@@ -6086,7 +6155,7 @@ mod tests {
             mirror_movie("ddd", 604),
         ];
 
-        record_mirror_owned(&store, &tmdb, &prefs, &current, crate::now_unix_secs()).await;
+        mirror_pass_new_titles(&store, &tmdb, &prefs, &current, crate::now_unix_secs()).await;
 
         assert_eq!(server.hits("/movie/603/external_ids"), 1);
         assert_eq!(server.hits("/movie/604/external_ids"), 1);
@@ -6384,7 +6453,7 @@ mod tests {
         );
 
         let prefs = crate::config::AcquisitionConfig::default().prefs;
-        record_mirror_owned(
+        mirror_pass_new_titles(
             &store,
             &tmdb,
             &prefs,
@@ -6462,7 +6531,7 @@ mod tests {
             },
         );
         let prefs = crate::config::AcquisitionConfig::default().prefs;
-        record_mirror_owned(&store, &tmdb, &prefs, &[rejected], crate::now_unix_secs()).await;
+        mirror_pass_new_titles(&store, &tmdb, &prefs, &[rejected], crate::now_unix_secs()).await;
         assert!(
             store.get_owned("badhash".into()).await.is_none(),
             "a blacklisted (engine-rejected) hash must never be re-adopted as a mirror copy"
@@ -6533,7 +6602,7 @@ mod tests {
 
         let prefs = crate::config::AcquisitionConfig::default().prefs;
         // No present torrents — the reaper runs over the owned table regardless of current_data.
-        record_mirror_owned(&store, &tmdb, &prefs, &[], crate::now_unix_secs()).await;
+        mirror_pass_new_titles(&store, &tmdb, &prefs, &[], crate::now_unix_secs()).await;
 
         assert!(
             store.get_owned("phantom".into()).await.is_none(),
@@ -6595,7 +6664,7 @@ mod tests {
             .unwrap();
 
         let prefs = crate::config::AcquisitionConfig::default().prefs;
-        record_mirror_owned(&store, &tmdb, &prefs, &[], crate::now_unix_secs()).await;
+        mirror_pass_new_titles(&store, &tmdb, &prefs, &[], crate::now_unix_secs()).await;
 
         assert!(store.get_owned("staged".into()).await.is_some());
         assert!(store.get_owned("pending".into()).await.is_some());
@@ -6644,7 +6713,7 @@ mod tests {
             "observe keeps the record when the delete fails"
         );
         let prefs = crate::config::AcquisitionConfig::default().prefs;
-        record_mirror_owned(&store, &tmdb, &prefs, &[], crate::now_unix_secs()).await;
+        mirror_pass_new_titles(&store, &tmdb, &prefs, &[], crate::now_unix_secs()).await;
         assert!(
             store.get_owned("hdead".into()).await.is_some(),
             "the dead copy is left to observe's delete retry"
@@ -6662,7 +6731,7 @@ mod tests {
             .await
             .unwrap();
         let prefs = crate::config::AcquisitionConfig::default().prefs;
-        record_mirror_owned(
+        mirror_pass_new_titles(
             &store,
             &tmdb,
             &prefs,

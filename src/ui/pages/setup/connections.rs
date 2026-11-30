@@ -54,17 +54,20 @@ pub(crate) const SETTINGS_DEFAULTS: &str = "The upgrade engine and the removal o
      on. Going on from this screen says you have read what each of them deletes, as the sentences \
      below say.";
 
-/// Rule 27 on the settings screen, said of the two switches going on stands for that are on in
-/// `upgrades`, the record the screen shows: none when neither is on, so the sentence is true of the
-/// switches drawn below it.
-pub(crate) fn settings_defaults(
-    upgrades: &crate::settings::UpgradeSettings,
-) -> Option<&'static str> {
-    let on = |switch: DeletingSwitch| switch.is_on(upgrades);
-    match (
-        on(DeletingSwitch::UpgradeEngine),
-        on(DeletingSwitch::RemoveDuplicates),
-    ) {
+/// Rule 27 on the settings screen, said of the two switches going on stands for as the screen draws
+/// them from `values`, the lookup their fields are drawn from: the record's on a first draw, the
+/// form's when a refused form is drawn again. The upgrade engine counts as on unless
+/// `upgrades_from_form` reads its interval as off, and the removal of duplicates while its box is
+/// ticked. None when neither is on, so the sentence is true of the switches drawn below it.
+pub(crate) fn settings_defaults(values: &dyn Fn(&str) -> Option<String>) -> Option<&'static str> {
+    let interval = DeletingSwitch::UpgradeEngine.field();
+    let interval_only = |name: &str| (name == interval).then(|| values(name)).flatten();
+    let engine_off = matches!(
+        upgrades_from_form(&interval_only),
+        Ok(upgrades) if !DeletingSwitch::UpgradeEngine.is_on(&upgrades)
+    );
+    let dedup = is_ticked(values(DeletingSwitch::RemoveDuplicates.field()).as_deref());
+    match (!engine_off, dedup) {
         (true, true) => Some(SETTINGS_DEFAULTS),
         (true, false) => Some(
             "The upgrade engine is on. Going on from this screen says you have read what it \
@@ -539,8 +542,10 @@ fn changes_to_mark(connection: Connection, form: &Form, stored: &Settings) -> Ch
 /// duplicates draw no tick, since going on stands for it; the resolution downgrade draws its tick
 /// while it is off, as on the page. It ends with the moved variables the environment sets
 /// (`AppState::env_moved`), by name. With `problems`, the form as it was sent and why it was
-/// refused. With `stale`, the screen is drawn as the record holds it now, under [`STALE_FORM`],
-/// since the form sent was drawn before another save of one of its groups.
+/// refused, and the sentence above the groups says what is true of the switches as that form drew
+/// them ([`settings_defaults`]). With `stale`, the screen is drawn as the record holds it now,
+/// under [`STALE_FORM`], since the form sent was drawn before another save of one of its groups or
+/// left out a group's fingerprint.
 pub(super) async fn settings_screen(
     ui: &UiService,
     s: &Setup,
@@ -571,7 +576,7 @@ pub(super) async fn settings_screen(
         html! {
             h2 { "Settings" }
             p { (SETTINGS_INTRO) }
-            @if let Some(defaults) = settings_defaults(&stored.upgrades) {
+            @if let Some(defaults) = settings_defaults(&values) {
                 p { (defaults) }
             }
             @if problems.is_some() {
@@ -609,9 +614,10 @@ pub(super) async fn settings_screen(
 /// page's form functions and saved to the record in one save (`AppState::change_settings`), which
 /// assigns those groups only. A value outside its limits refuses the form, and a switch that
 /// deletes which the form turns on needs its tick (`settings::unticked`), except the two that
-/// going on stands for. Either refusal saves nothing. Once saved, the screen is marked sent and
-/// accepted. The setup gate holds back the upgrade pass, the removals and every fetch until the
-/// confirmation, whatever the switches say.
+/// going on stands for. Either refusal saves nothing, and so does a form one of whose groups was
+/// saved since it was drawn, or that left out a group's fingerprint ([`drawn_stale`], 409). Once
+/// saved, the screen is marked sent and accepted. The setup gate holds back the upgrade pass, the
+/// removals and every fetch until the confirmation, whatever the switches say.
 pub(super) async fn post_settings(ui: &UiService, mut s: Setup, form: &Form) -> Response<Body> {
     if !s.reached(SetupStep::Confirm) {
         return redirect(SETUP);
@@ -1756,6 +1762,109 @@ mod tests {
         let resp = f.ui.handle(post("/ui/setup/settings", &fresh)).await;
         assert_eq!(location(&resp), "/ui/setup");
         assert_eq!(record_of(&f.store).await.library.removal_delay_secs, 60);
+    }
+
+    /// R2 of the residual review, on setup's settings screen: a form that leaves out one group's
+    /// fingerprint is refused as a form drawn before another save is, with 409, saves nothing and
+    /// draws the screen with each group's fingerprint as the record holds it now; the screen's own
+    /// form sent again goes through.
+    #[tokio::test]
+    async fn a_settings_screen_with_no_fingerprint_saves_nothing() {
+        use crate::ui::pages::settings::fingerprint;
+        let record = seeded();
+        let f = before_setup(None).await;
+        crate::settings::save(&f.store, &record).await.unwrap();
+        let mut d = draft(vec![admin()]);
+        d.settings_done = false;
+        put_draft(&f.store, &d).await;
+        let drawn = settings_form(&record, &[("removal_delay_secs", "60")]);
+        let mut bare = form_urlencoded::Serializer::new(String::new());
+        for (name, value) in form_urlencoded::parse(drawn.as_bytes()) {
+            if name != "library_drawn" {
+                bare.append_pair(&name, &value);
+            }
+        }
+        let bare = bare.finish();
+        assert!(!bare.contains("library_drawn"), "{bare}");
+
+        let resp = f.ui.handle(post("/ui/setup/settings", &bare)).await;
+
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = body_text(resp).await;
+        assert!(body.contains(STALE_FORM), "{body}");
+        for group in SETTINGS_GROUPS {
+            let name = drawn_field(group).unwrap();
+            let now = fingerprint(group, &record).unwrap();
+            assert!(
+                body.contains(&format!(r#"name="{name}" value="{now}""#)),
+                "{name}: {body}"
+            );
+        }
+        assert_eq!(record_of(&f.store).await, record);
+        assert!(!stored_draft(&f.store).await.settings_done);
+
+        let resp = f.ui.handle(post("/ui/setup/settings", &drawn)).await;
+        assert_eq!(location(&resp), "/ui/setup");
+        assert_eq!(record_of(&f.store).await.library.removal_delay_secs, 60);
+    }
+
+    /// R1 of the residual review: a form refused for one field is drawn again with the values it
+    /// sent, and the sentence above the groups is said of the switches as they are drawn, so a
+    /// form that turned one of the two off names only the one still on.
+    #[tokio::test]
+    async fn a_refused_settings_screen_says_the_sentence_of_the_switches_it_draws_again() {
+        let record = seeded();
+        assert!(
+            record.upgrades.upgrade_interval_secs != 0 && record.upgrades.dedup_remove_duplicates
+        );
+        let f = before_setup(None).await;
+        crate::settings::save(&f.store, &record).await.unwrap();
+        let mut d = draft(vec![admin()]);
+        d.settings_done = false;
+        put_draft(&f.store, &d).await;
+        let engine_on = "The upgrade engine is on. Going on from this screen says you have read \
+                         what it deletes, as the sentence below says.";
+        let dedup_on = "The removal of duplicates is on. Going on from this screen says you have \
+                        read what it deletes, as the sentence below says.";
+        let refused = settings_form(&record, &[("removal_delay_secs", "soon")]);
+        let dedup_off = refused.replace("&dedup_remove_duplicates=on", "");
+        assert!(
+            !dedup_off.contains("dedup_remove_duplicates"),
+            "{dedup_off}"
+        );
+        let engine_off = settings_form(
+            &record,
+            &[
+                ("removal_delay_secs", "soon"),
+                ("upgrade_interval_secs", "0"),
+            ],
+        );
+        for (form, still_on, gone) in [
+            (dedup_off, engine_on, dedup_on),
+            (engine_off, dedup_on, engine_on),
+        ] {
+            let resp = f.ui.handle(post("/ui/setup/settings", &form)).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{form}");
+            let body = body_text(resp).await;
+            assert!(
+                field_block(&body, "removal_delay_secs").contains(r#"class="problem""#),
+                "{body}"
+            );
+            assert!(body.contains(still_on), "{still_on}: {body}");
+            assert!(!body.contains(gone), "{gone}: {body}");
+            assert!(!body.contains(SETTINGS_DEFAULTS), "{body}");
+            if still_on == engine_on {
+                let tag = field_block(&body, "dedup_remove_duplicates");
+                assert!(!tag.contains(" checked"), "the box is drawn off: {tag}");
+            } else {
+                let tag = field_block(&body, "upgrade_interval_secs");
+                assert!(
+                    tag.contains(r#"value="0""#),
+                    "the engine is drawn off: {tag}"
+                );
+            }
+            assert_eq!(record_of(&f.store).await, record);
+        }
     }
 
     /// Rule 27 and decision 5 of Task 10: going on from the settings screen stands for the ticks of

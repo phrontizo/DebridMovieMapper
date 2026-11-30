@@ -729,9 +729,11 @@ pub(crate) fn fingerprint(group: Group, s: &Settings) -> Option<String> {
 
 /// Whether a form of value group `group` that carried the fingerprint `drawn` was drawn from
 /// another state of the group than the record `s` holds now, asked under the saves lock. A form
-/// that carries none, as one built by hand or drawn by a build before this one, is not checked.
+/// that carries none, as one built by hand or left open from a build before the fingerprint, is
+/// refused as such a form is, since nothing shows which state it was drawn from. A connection's
+/// group has no fingerprint, and its forms keep their own check.
 pub(crate) fn drawn_stale(group: Group, drawn: Option<&str>, s: &Settings) -> bool {
-    drawn.is_some_and(|drawn| Some(drawn) != fingerprint(group, s).as_deref())
+    drawn != fingerprint(group, s).as_deref()
 }
 
 /// Whether a checkbox's value is a ticked box.
@@ -1089,9 +1091,9 @@ fn notice(query: Option<&str>) -> Option<String> {
 /// `POST /ui/settings/{group}` for a group that is not a connection: read the group from the form
 /// and put it in the record as it is stored now. The upgrades group's change also refuses a switch
 /// that deletes which it turns on, off in the stored record and on in the form, without its tick.
-/// A form drawn before another save of its group ([`drawn_stale`]) saves nothing: the page answers
-/// 409 with [`STALE_FORM`] above the group as it is now, so a save never puts back what another
-/// changed.
+/// A form drawn before another save of its group, or one that carries no fingerprint
+/// ([`drawn_stale`]), saves nothing: the page answers 409 with [`STALE_FORM`] above the group as
+/// it is now, so a save never puts back what another changed.
 async fn save(ctx: &Ctx, values: Values, form: &Form) -> Response<Body> {
     let get = |name: &str| form.get(name).map(str::to_string);
     let app = &ctx.app;
@@ -1190,7 +1192,7 @@ async fn save(ctx: &Ctx, values: Values, form: &Form) -> Response<Body> {
 }
 
 /// Above a value group's form that was drawn before another save of the group (B-M7 of the final
-/// review), drawn again as the group is now.
+/// review), or that carried no fingerprint, drawn again as the group is now.
 pub(crate) const STALE_FORM: &str = "These settings were changed after this form was drawn, \
      from another tab or by another admin, so nothing was saved. They are shown as they are now: \
      look at them again and save once more.";
@@ -1199,7 +1201,8 @@ pub(crate) const STALE_FORM: &str = "These settings were changed after this form
 pub(crate) enum GroupRefusal {
     /// Values the form refused, each beside its field (400).
     Fields(Vec<FieldError>),
-    /// The form was drawn before another save of its group ([`drawn_stale`], 409).
+    /// The form was drawn before another save of its group, or carried no fingerprint
+    /// ([`drawn_stale`], 409).
     Stale,
 }
 
@@ -1223,7 +1226,8 @@ fn not_saved(ctx: &Ctx, group: Group, e: &AppError) -> Response<Body> {
 /// stored now, through `change`, which assigns it and may refuse (`AppState::change_settings`).
 /// Under the saves lock the group's fingerprint is worked out again from the record, and a form
 /// whose `drawn` fingerprint differs from it was drawn before another save of the group, so it
-/// saves nothing ([`GroupRefusal::Stale`]). A form the function refused saves nothing either.
+/// saves nothing ([`GroupRefusal::Stale`]); so does a form with none. A form the function refused
+/// saves nothing either.
 async fn change_group<T: Send + 'static>(
     app: &crate::app_state::AppState,
     group: Group,
@@ -1561,6 +1565,29 @@ mod tests {
             self.ui.handle(signed(post(path, form), &self.token)).await
         }
 
+        /// Post `form` to a value group's `action` as a browser sends it from the page drawn now:
+        /// with the fingerprint that the page's form for `action` carries in its hidden field
+        /// ([`drawn_field`]), read from the page.
+        pub(super) async fn post_as_drawn(
+            &self,
+            action: &str,
+            form: &str,
+        ) -> hyper::Response<Body> {
+            let (_, page) = self.get(SETTINGS).await;
+            let name = action
+                .strip_prefix(&format!("{SETTINGS}/"))
+                .and_then(Group::from_slug)
+                .and_then(drawn_field)
+                .unwrap_or_else(|| panic!("{action} is no value group's form"));
+            let drawn = form_urlencoded::parse(sent_by(&page, action).as_bytes())
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_else(|| panic!("the page's {action} form carries no {name}"));
+            let mut sent = form_urlencoded::Serializer::new(form.to_string());
+            sent.append_pair(name, &drawn);
+            self.post(action, &sent.finish()).await
+        }
+
         pub(super) async fn stored(&self) -> Settings {
             crate::settings::load(&self.store).await.unwrap().unwrap()
         }
@@ -1750,7 +1777,7 @@ mod tests {
         let provider = f.app.connections.provider.get().expect("a provider client");
 
         let resp = f
-            .post(
+            .post_as_drawn(
                 "/ui/settings/quality",
                 "max_resolution=2160p&audio_language=ENG&subtitle_language=en&prefer_hdr=on",
             )
@@ -1793,7 +1820,7 @@ mod tests {
         );
 
         let resp = f
-            .post(
+            .post_as_drawn(
                 "/ui/settings/library",
                 "removal_delay_secs=3600&fetch_budget_per_run=10&episode_file_names=original",
             )
@@ -1817,7 +1844,7 @@ mod tests {
         ));
 
         let resp = f
-            .post(
+            .post_as_drawn(
                 "/ui/settings/upgrades",
                 "upgrade_interval_secs=3600&upgrade_budget_per_tick=40&upgrade_idle_secs=600\
                  &dedup_remove_duplicates=on",
@@ -1840,7 +1867,7 @@ mod tests {
         ));
 
         let resp = f
-            .post(
+            .post_as_drawn(
                 "/ui/settings/advanced",
                 "scan_interval_secs=120&watchlist_sync_interval_secs=600\
                  &episode_check_interval_secs=7200&jellyfin_sync_interval_secs=120\
@@ -1895,7 +1922,7 @@ mod tests {
         let changed = f.app.config.changed();
 
         let resp = f
-            .post(
+            .post_as_drawn(
                 "/ui/settings/advanced",
                 "scan_interval_secs=9&watchlist_sync_interval_secs=1234\
                  &episode_check_interval_secs=7200&jellyfin_sync_interval_secs=120\
@@ -1942,7 +1969,7 @@ mod tests {
 
         // A refused quality form keeps its boxes as they were sent, and its other values.
         let resp = f
-            .post(
+            .post_as_drawn(
                 "/ui/settings/quality",
                 "max_resolution=720p&audio_language=english&subtitle_language=en&prefer_hdr=on",
             )
@@ -1995,7 +2022,7 @@ mod tests {
             let before = f.store.raw_ui_setting_row(SETTINGS_KEY);
             let config = f.app.config.get();
 
-            let resp = f.post("/ui/settings/upgrades", &form).await;
+            let resp = f.post_as_drawn("/ui/settings/upgrades", &form).await;
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{switch:?}");
             let body = body_text(resp).await;
             assert!(
@@ -2019,7 +2046,7 @@ mod tests {
             );
             assert!(Arc::ptr_eq(&f.app.config.get(), &config), "{switch:?}");
 
-            let resp = f.post("/ui/settings/upgrades", &ticked).await;
+            let resp = f.post_as_drawn("/ui/settings/upgrades", &ticked).await;
             assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{switch:?}");
             assert!(switch.is_on(&f.stored().await.upgrades), "{switch:?}");
             let config = f.app.config.get();
@@ -2043,7 +2070,7 @@ mod tests {
         on.upgrades.allow_resolution_downgrade = true;
         let f = fixture_with(&on).await;
         let resp = f
-            .post(
+            .post_as_drawn(
                 "/ui/settings/upgrades",
                 &upgrades_form("3600", true, true, &[]),
             )
@@ -2051,7 +2078,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         assert_eq!(f.stored().await.upgrades.upgrade_interval_secs, 3600);
         let resp = f
-            .post(
+            .post_as_drawn(
                 "/ui/settings/upgrades",
                 &upgrades_form("off", false, false, &[]),
             )
@@ -2146,7 +2173,7 @@ mod tests {
         );
 
         let resp = f
-            .post(
+            .post_as_drawn(
                 "/ui/settings/quality",
                 "audio_language=%3Cscript%3Ex%3C%2Fscript%3E&max_resolution=1080p",
             )
@@ -2242,7 +2269,7 @@ mod tests {
         }
         // Typed into a form refused for another field.
         let resp = f
-            .post(
+            .post_as_drawn(
                 "/ui/settings/quality",
                 "max_resolution=8k&audio_language=NA&subtitle_language=en",
             )
@@ -2259,7 +2286,7 @@ mod tests {
         );
         // Saved, it is kept as the variable kept it.
         let resp = f
-            .post(
+            .post_as_drawn(
                 "/ui/settings/quality",
                 "max_resolution=1080p&audio_language=NA&subtitle_language=en",
             )
@@ -2454,11 +2481,72 @@ mod tests {
         sent.finish()
     }
 
+    /// `form`, a sent form, without the field `name`.
+    fn without(form: &str, name: &str) -> String {
+        let mut sent = form_urlencoded::Serializer::new(String::new());
+        for (n, v) in form_urlencoded::parse(form.as_bytes()).filter(|(n, _)| n != name) {
+            sent.append_pair(&n, &v);
+        }
+        sent.finish()
+    }
+
+    /// R2 of the residual review: a value group's form that carries no fingerprint, as one built by
+    /// hand or left open from a build before the fingerprint, is refused as a form drawn before
+    /// another save of its group is. Nothing is saved, the page answers 409 with the sentence that
+    /// says so, and the group is drawn as it is now with its fingerprint, so the page's own form
+    /// sent again goes through. A fingerprint sent empty is refused the same way.
+    #[tokio::test]
+    async fn a_form_with_no_fingerprint_saves_nothing() {
+        let f = fixture().await;
+        for (group, field, value, fingerprint_sent) in [
+            ("library", "removal_delay_secs", "60", None),
+            ("quality", "max_resolution", "720p", None),
+            ("advanced", "scan_interval_secs", "120", Some("")),
+        ] {
+            let action = format!("/ui/settings/{group}");
+            let name = format!("{group}_drawn");
+            let (_, page) = f.get("/ui/settings").await;
+            let drawn = with_value(&sent_by(&page, &action), field, value);
+            let sent = match fingerprint_sent {
+                None => without(&drawn, &name),
+                Some(sent) => with_value(&drawn, &name, sent),
+            };
+            let carried = form_urlencoded::parse(sent.as_bytes())
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| v.into_owned());
+            assert_eq!(carried.as_deref(), fingerprint_sent, "{sent}");
+            let before = f.store.raw_ui_setting_row(SETTINGS_KEY);
+            let config = f.app.config.get();
+
+            let resp = f.post(&action, &sent).await;
+
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "{group}");
+            let body = body_text(resp).await;
+            assert!(body.contains(STALE_FORM), "{group}: {body}");
+            assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before, "{group}");
+            assert!(Arc::ptr_eq(&f.app.config.get(), &config), "{group}");
+            let stored = f.stored().await;
+            let now = Group::from_slug(group)
+                .and_then(|g| fingerprint(g, &stored))
+                .unwrap();
+            let again = sent_by(&body, &action);
+            assert!(
+                again.contains(&format!("{name}={now}")),
+                "{group}: the group is drawn with its fingerprint: {again}"
+            );
+
+            let resp = f.post(&action, &with_value(&again, field, value)).await;
+            assert_eq!(location(&resp), format!("/ui/settings?saved={group}"));
+            assert_eq!(stored_values(&f.stored().await)[field], value, "{group}");
+        }
+    }
+
     /// B-M7 of the final review: each value group's form carries the fingerprint of the group as
     /// it was drawn. A library form and a quality form drawn before another save of their group
     /// (from another tab) are refused with 409 and save nothing, and the page draws the group as it
     /// is now under the sentence that says so. A form drawn after the other save goes through, and
-    /// a save of one group leaves another group's form good.
+    /// a save of one group leaves another group's form good: a quality form drawn before a library
+    /// save and sent after it is saved, so the fingerprint is the group's and not the record's.
     #[tokio::test]
     async fn a_form_drawn_before_another_save_of_its_group_saves_nothing() {
         let f = fixture().await;
@@ -2498,6 +2586,31 @@ mod tests {
                 "{group}: the form drawn after the other save went through"
             );
         }
+
+        // R8 of the residual review: a form of one group, drawn before a save of another group
+        // and sent after it, is saved.
+        let f = fixture().await;
+        let (_, page) = f.get("/ui/settings").await;
+        let library = with_value(
+            &sent_by(&page, "/ui/settings/library"),
+            "removal_delay_secs",
+            "120",
+        );
+        let resp = f.post("/ui/settings/library", &library).await;
+        assert_eq!(location(&resp), "/ui/settings?saved=library");
+        let quality = with_value(
+            &sent_by(&page, "/ui/settings/quality"),
+            "max_resolution",
+            "720p",
+        );
+        let resp = f.post("/ui/settings/quality", &quality).await;
+        assert_eq!(location(&resp), "/ui/settings?saved=quality");
+        let stored = f.stored().await;
+        assert_eq!(stored.quality.max_resolution, "720p");
+        assert_eq!(
+            stored.library.removal_delay_secs, 120,
+            "the library save is kept"
+        );
     }
 
     /// A2-I1 of the final review: a group form's POST that the browser drops while the record's
