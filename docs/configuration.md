@@ -51,7 +51,7 @@ The first start writes the record whatever it lacks, so after a start that lacke
   Because the default is `canonical`, upgrading a deployment from a version without it renames its episode files once; set `EPISODE_FILE_NAMES=original` before upgrading to keep the old names.
   The database records the naming the VFS last served (`Store::served_episode_names`, a `meta` key; none recorded reads as original names), and a restart pre-populates the VFS in it (`tasks::prepopulate_vfs`).
   A change of naming is applied by the first scan that finds the library idle (`ReadActivity::all_idle` under `UPGRADE_IDLE_SECS`, its start-up grace included), so a file being played keeps its name (`tasks::tick_episode_names`).
-  That scan diffs every renamed folder and tells Jellyfin, then records the new naming.
+  That scan diffs every renamed folder, records the new naming, and then tells Jellyfin which folders changed.
   A tree that holds no file has nothing to rename and takes the configured naming at once.
 - `RUST_LOG` (default: `info`) — log verbosity via a `tracing-subscriber` `EnvFilter` directive (the `env-filter` feature is enabled).
   Unset → `info` (unchanged behaviour); a malformed directive falls back to `info` rather than crashing startup.

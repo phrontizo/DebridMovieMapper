@@ -313,9 +313,11 @@ impl ScanState {
     }
 }
 
-/// The episode naming a scan tick builds the tree in (rule 21 of the settings design). The tick
-/// decides it once, after it takes its configuration snapshot, and every VFS update of the tick
-/// uses it. It is the configured `EPISODE_FILE_NAMES`, unless the tree is served in the other
+/// The episode naming a scan tick builds the tree in (rule 21 of the settings design). The tick's
+/// first VFS update decides it ([`update_tick_vfs`]), so the idle check comes right before the
+/// build that would rename, after the listing, `observe`, the sweeps and the identifications; every
+/// later update of the tick uses the same answer, and a tick that ends before any build decides
+/// nothing. It is the configured `EPISODE_FILE_NAMES`, unless the tree is served in the other
 /// naming (`ScanState::served_names`) while the library is not idle: a renamed file is pulled out
 /// from under its player, so the tick keeps the names served. Idle is judged as dedup's removals
 /// and the selection repoint judge it, `ReadActivity::all_idle` under the snapshot's
@@ -329,6 +331,7 @@ async fn tick_episode_names(
     state: &mut ScanState,
     config: &crate::config::Config,
 ) -> crate::vfs::EpisodeNames {
+    use crate::settings::episode_names_text;
     let configured = config.episode_file_names;
     let Some(served) = state.served_names else {
         return configured;
@@ -336,8 +339,9 @@ async fn tick_episode_names(
     if served == configured {
         if std::mem::take(&mut state.names_change_waiting) {
             info!(
-                "scan: the episode file names are back to {configured:?}, the names the library \
-                 is served with; the change that was waiting is dropped and nothing is renamed"
+                "scan: the episode file names are back to {}, the names the library is served \
+                 with; the change that was waiting is dropped and nothing is renamed",
+                episode_names_text(configured)
             );
         }
         return configured;
@@ -349,8 +353,10 @@ async fn tick_episode_names(
     }
     if !std::mem::replace(&mut state.names_change_waiting, true) {
         info!(
-            "scan: a change of episode file names to {configured:?} is waiting for the library to \
-             be idle; the files keep their {served:?} names until then"
+            "scan: a change of episode file names to {} is waiting for the library to be idle; \
+             the files keep their {} names until then",
+            episode_names_text(configured),
+            episode_names_text(served)
         );
     }
     served
@@ -364,16 +370,22 @@ fn holds_no_file(node: &crate::vfs::VfsNode) -> bool {
     }
 }
 
-/// [`update_vfs`] for a scan tick, in the tick's naming `names` ([`tick_episode_names`]). Once the
-/// tree is built in it, `names` is the naming served, and a build that changes the naming served
-/// logs at info that the change has been applied. A build that fails leaves the naming served as
-/// it was, as it leaves the tree.
+/// [`update_vfs`] for a scan tick, in the tick's naming. `tick_names` holds it once decided: the
+/// tick's first build decides it ([`tick_episode_names`] under `config`, the tick's snapshot) and
+/// every later build of the tick reuses it. Once the tree is built in it, that naming is the naming
+/// served, and a build that changes the naming served logs at info that the change has been
+/// applied. A build that fails leaves the naming served as it was, as it leaves the tree.
 async fn update_tick_vfs(
     app: &AppState,
     state: &mut ScanState,
+    config: &crate::config::Config,
+    tick_names: &mut Option<crate::vfs::EpisodeNames>,
     current_data: &[(crate::rd_client::TorrentInfo, MediaMetadata)],
-    names: crate::vfs::EpisodeNames,
 ) {
+    let names = match *tick_names {
+        Some(names) => names,
+        None => *tick_names.insert(tick_episode_names(app, state, config).await),
+    };
     let built = update_vfs(
         &app.vfs,
         current_data,
@@ -387,7 +399,10 @@ async fn update_tick_vfs(
         return;
     }
     if state.served_names.is_some_and(|served| served != names) {
-        info!("scan: the change of episode file names to {names:?} has been applied");
+        info!(
+            "scan: the change of episode file names to {} has been applied",
+            crate::settings::episode_names_text(names)
+        );
         state.names_change_waiting = false;
     }
     state.served_names = Some(names);
@@ -647,7 +662,8 @@ async fn record_missing_identity(
 /// ends `Shutdown` if shutdown comes while it reads. Then,
 /// while no provider or no TMDB key is set, the tick does nothing more and is `Skipped`
 /// (`Connections::ready_to_run`, which logs the change once). Otherwise it takes its configuration
-/// snapshot and decides the one episode naming its VFS updates build in ([`tick_episode_names`]).
+/// snapshot, and its first VFS update decides the one episode naming every update of the tick
+/// builds in ([`tick_episode_names`]).
 async fn scan_tick(
     app: &AppState,
     state: &mut ScanState,
@@ -669,8 +685,9 @@ async fn scan_tick(
     } = app;
     // The tick's configuration: a change made while it runs applies from the next tick.
     let config = app.config.get();
-    // The one episode naming every VFS update of this tick builds the tree in.
-    let names = tick_episode_names(app, state, &config).await;
+    // The one episode naming every VFS update of this tick builds the tree in, decided by the
+    // first of them (`update_tick_vfs`), right before the build that would rename.
+    let mut names = None;
     let is_prune_tick = state
         .last_prune_at
         .is_none_or(|at| at.elapsed() >= PRUNE_EVERY);
@@ -1001,7 +1018,7 @@ async fn scan_tick(
                 if !pending_db_writes.is_empty() {
                     flush_db_writes(store, &mut pending_db_writes).await;
                 }
-                update_tick_vfs(app, state, &current_data, names).await;
+                update_tick_vfs(app, state, &config, &mut names, &current_data).await;
                 return TickEnd::Shutdown;
             }
         } {
@@ -1048,11 +1065,11 @@ async fn scan_tick(
                     "Progress: {}/{} new torrents identified",
                     processed_new, new_total
                 );
-                update_tick_vfs(app, state, &current_data, names).await;
+                update_tick_vfs(app, state, &config, &mut names, &current_data).await;
             }
         }
     } else {
-        update_tick_vfs(app, state, &current_data, names).await;
+        update_tick_vfs(app, state, &config, &mut names, &current_data).await;
     }
 
     // Account-mirror: record every identified present torrent the engine doesn't already
@@ -13342,11 +13359,20 @@ mod scan_tick_tests {
         )]))
     }
 
+    /// An admin's save of `UPGRADE_IDLE_SECS` as `secs`. The page's minimum is not enforced here, so
+    /// `0` makes every read already old enough: the idle window passing, under the same tracker.
+    fn save_idle_window(app: &AppState, secs: u64) {
+        let mut config = (*app.config.get()).clone();
+        config.upgrade.idle_secs = secs;
+        app.config.set(config);
+    }
+
     /// Rule 21 of the settings design: a change of episode file names waits while anything in the
-    /// library is being read, since renaming a file pulls it out from under its player. While a
-    /// player reads episode 1, every tick keeps the names the tree is served in and the database
-    /// keeps recording them. The tick that identifies a new episode builds it under those names
-    /// too. The wait is logged once.
+    /// library is being read, since renaming a file pulls it out from under its player. The player
+    /// here reads a film, which the change renames nothing of: the check is library-wide, as for
+    /// dedup's removals. While it reads, every tick keeps the names the tree is served in and the
+    /// database keeps recording them. The tick that identifies a new episode builds it under those
+    /// names too. The wait is logged once, with the naming as the setting writes it.
     #[tokio::test]
     async fn a_changed_naming_waits_while_an_episode_is_being_read() {
         use crate::vfs::EpisodeNames::{Canonical, Original};
@@ -13358,31 +13384,35 @@ mod scan_tick_tests {
             .put_authoritative("h2".into(), some_show())
             .await
             .unwrap();
+        let film = info("t3", "h3", &[("Film.2001.1080p.BluRay.mkv", 1)]);
         let provider: Arc<dyn DebridProvider> = Arc::new(ListingSeq {
             inner: MockProvider {
-                torrents: vec![listed("t1", "h1"), listed("t2", "h2")],
+                torrents: vec![listed("t1", "h1"), listed("t2", "h2"), listed("t3", "h3")],
                 torrent_info_by_id: HashMap::from([("t2".to_string(), show_episode(2))]),
                 ..Default::default()
             },
             listings: Mutex::new(VecDeque::from([
-                Ok(vec![listed("t1", "h1")]),
-                Ok(vec![listed("t1", "h1")]),
+                Ok(vec![listed("t1", "h1"), listed("t3", "h3")]),
+                Ok(vec![listed("t1", "h1"), listed("t3", "h3")]),
             ])),
         });
         let app = app(store.clone(), provider, None, false).await;
         let mut state = knows_episode_1();
+        state
+            .seen_torrents
+            .insert("t3".into(), (film, movie_meta(3)));
         done(scan_tick(&app, &mut state, &mut shutdown).await);
         assert_eq!(served_season_01(&app).await, season_01(Canonical, &[1]));
 
         save_episode_names(&app, Original);
         let (_, logs) = crate::test_log::capture_async(tracing::Level::INFO, async {
             for episodes in [&[1][..], &[1, 2], &[1, 2]] {
-                app.read_activity.touch("h1").await;
+                app.read_activity.touch("h3").await;
                 done(scan_tick(&app, &mut state, &mut shutdown).await);
                 assert_eq!(
                     served_season_01(&app).await,
                     season_01(Canonical, episodes),
-                    "the tree keeps its names while episode 1 is read"
+                    "the tree keeps its names while the film is read"
                 );
             }
         })
@@ -13394,12 +13424,18 @@ mod scan_tick_tests {
             1,
             "{logs}"
         );
+        assert!(
+            logs.contains("a change of episode file names to original is waiting"),
+            "{logs}"
+        );
         assert!(!logs.contains("has been applied"), "{logs}");
     }
 
     /// The first tick that finds the library idle applies the change: the tree serves the episode
     /// files under the new names, and the database records that naming, so a restart pre-populates
-    /// in it. The change is logged as applied once.
+    /// in it. The change is logged as applied once. The library becomes idle by the window the
+    /// tick's configuration holds: the same read that held the change back is old enough once
+    /// `UPGRADE_IDLE_SECS` is saved as 0.
     #[tokio::test]
     async fn a_changed_naming_is_applied_by_the_first_tick_that_finds_the_library_idle() {
         use crate::vfs::EpisodeNames::{Canonical, Original};
@@ -13409,7 +13445,7 @@ mod scan_tick_tests {
             torrents: vec![listed("t1", "h1")],
             ..Default::default()
         });
-        let mut app = app(store.clone(), provider, None, false).await;
+        let app = app(store.clone(), provider, None, false).await;
         let mut state = knows_episode_1();
         done(scan_tick(&app, &mut state, &mut shutdown).await);
         save_episode_names(&app, Original);
@@ -13422,7 +13458,7 @@ mod scan_tick_tests {
         );
 
         // The player stops, and a whole idle window passes with nothing read.
-        app.read_activity = Arc::new(crate::read_activity::ReadActivity::without_startup_grace());
+        save_idle_window(&app, 0);
         let (_, logs) = crate::test_log::capture_async(tracing::Level::INFO, async {
             done(scan_tick(&app, &mut state, &mut shutdown).await);
             assert_eq!(served_season_01(&app).await, season_01(Original, &[1]));
@@ -13671,6 +13707,193 @@ mod scan_tick_tests {
         assert!(matches!(end, TickEnd::Shutdown));
         assert_eq!(served_season_01(&app).await, season_01(Canonical, &[1]));
         assert_eq!(store.served_episode_names().await, Some(Canonical));
+    }
+
+    /// A provider that answers as `inner` and, the next time it is listed, records a read of a
+    /// hash on a tracker (`read`): a player that starts while a scan tick lists the account, after
+    /// the tick has started and before it builds the tree.
+    struct ReadsDuringListing {
+        inner: MockProvider,
+        read: Mutex<Option<(Arc<crate::read_activity::ReadActivity>, &'static str)>>,
+    }
+    impl std::fmt::Debug for ReadsDuringListing {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("ReadsDuringListing")
+        }
+    }
+    #[async_trait::async_trait]
+    impl DebridProvider for ReadsDuringListing {
+        fn name(&self) -> &'static str {
+            "reads-during-listing"
+        }
+        async fn get_torrents(&self) -> Result<Vec<Torrent>, reqwest::Error> {
+            let read = self.read.lock().unwrap().take();
+            if let Some((activity, hash)) = read {
+                activity.touch(hash).await;
+            }
+            self.inner.get_torrents().await
+        }
+        async fn get_torrent_info(&self, id: &str) -> Result<TorrentInfo, reqwest::Error> {
+            self.inner.get_torrent_info(id).await
+        }
+        async fn add_magnet(
+            &self,
+            magnet: &str,
+        ) -> Result<crate::rd_client::AddMagnetResponse, reqwest::Error> {
+            self.inner.add_magnet(magnet).await
+        }
+        async fn select_files(&self, t: &str, f: &str) -> Result<(), reqwest::Error> {
+            self.inner.select_files(t, f).await
+        }
+        async fn delete_torrent(&self, id: &str) -> Result<(), reqwest::Error> {
+            self.inner.delete_torrent(id).await
+        }
+        async fn resolve_url(
+            &self,
+            l: &crate::provider::FileLocator,
+        ) -> Result<String, crate::error::AppError> {
+            self.inner.resolve_url(l).await
+        }
+        async fn invalidate(&self, l: &crate::provider::FileLocator) {
+            self.inner.invalidate(l).await
+        }
+    }
+
+    /// The tick checks for an idle library right before its first build, the one that would
+    /// rename, not when it starts: the listing, `observe`, the sweeps and the identifications come
+    /// in between. A player that starts while the tick lists the account keeps the names served
+    /// for that tick.
+    #[tokio::test]
+    async fn a_read_that_begins_while_a_tick_lists_the_account_keeps_the_old_names() {
+        use crate::vfs::EpisodeNames::{Canonical, Original};
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let store = Store::in_memory();
+        let provider = Arc::new(ReadsDuringListing {
+            inner: MockProvider {
+                torrents: vec![listed("t1", "h1")],
+                ..Default::default()
+            },
+            read: Mutex::new(None),
+        });
+        let app = app(store.clone(), provider.clone(), None, false).await;
+        let mut state = knows_episode_1();
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        save_episode_names(&app, Original);
+        assert!(
+            app.read_activity
+                .all_idle(Duration::from_secs(app.config.get().upgrade.idle_secs))
+                .await,
+            "the library is idle when the next tick starts"
+        );
+
+        *provider.read.lock().unwrap() = Some((app.read_activity.clone(), "h1"));
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert!(
+            provider.read.lock().unwrap().is_none(),
+            "the read began while the tick listed the account"
+        );
+        assert_eq!(served_season_01(&app).await, season_01(Canonical, &[1]));
+        assert_eq!(store.served_episode_names().await, Some(Canonical));
+    }
+
+    /// A tick that ends before any build decides no naming and logs nothing about it: here its
+    /// listing fails while a change waits and a player reads. The next tick, which builds, logs the
+    /// wait once.
+    #[tokio::test]
+    async fn a_tick_that_ends_before_any_build_decides_no_naming() {
+        use crate::vfs::EpisodeNames::{Canonical, Original};
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let provider: Arc<dyn DebridProvider> = Arc::new(ListingSeq {
+            inner: MockProvider {
+                torrents: vec![listed("t1", "h1")],
+                ..Default::default()
+            },
+            listings: Mutex::new(VecDeque::from([Ok(vec![listed("t1", "h1")]), Err(())])),
+        });
+        let app = app(Store::in_memory(), provider, None, false).await;
+        let mut state = knows_episode_1();
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        save_episode_names(&app, Original);
+        app.read_activity.touch("h1").await;
+
+        let (end, failed) = crate::test_log::capture_async(
+            tracing::Level::INFO,
+            scan_tick(&app, &mut state, &mut shutdown),
+        )
+        .await;
+        assert!(matches!(end, TickEnd::Skipped));
+        assert!(!failed.contains("episode file names"), "{failed}");
+
+        let (end, built) = crate::test_log::capture_async(
+            tracing::Level::INFO,
+            scan_tick(&app, &mut state, &mut shutdown),
+        )
+        .await;
+        done(end);
+        assert_eq!(served_season_01(&app).await, season_01(Canonical, &[1]));
+        assert_eq!(
+            built
+                .matches("is waiting for the library to be idle")
+                .count(),
+            1,
+            "{built}"
+        );
+    }
+
+    /// The tick that applies a change of episode file names tells Jellyfin once, with the season
+    /// folder whose files it renamed. The notification goes out from a task of its own after
+    /// `jellyfin_client::NOTIFICATION_DELAY`, which the paused clock runs through.
+    #[tokio::test(start_paused = true)]
+    async fn the_tick_that_applies_a_changed_naming_tells_jellyfin_once_with_the_renamed_folder() {
+        use crate::vfs::EpisodeNames::Original;
+        let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: vec![listed("t1", "h1")],
+            ..Default::default()
+        });
+        let app = app(Store::in_memory(), provider, None, false).await;
+        let mut state = knows_episode_1();
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        save_episode_names(&app, Original);
+        app.read_activity.touch("h1").await;
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+
+        let jellyfin =
+            crate::test_loopback::serve(Vec::new(), Some(crate::test_loopback::Step::status(200)))
+                .await;
+        let client = crate::jellyfin_client::JellyfinClient::new(
+            jellyfin.base.clone(),
+            "key".into(),
+            "/media".into(),
+        )
+        .unwrap();
+        app.connections.jellyfin.set(Some(Arc::new(client)));
+        save_idle_window(&app, 0);
+        done(scan_tick(&app, &mut state, &mut shutdown).await);
+        assert_eq!(served_season_01(&app).await, season_01(Original, &[1]));
+
+        let sent = || jellyfin.requests.lock().unwrap().clone();
+        let started = std::time::Instant::now();
+        while sent().is_empty() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "Jellyfin was never told"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Long enough for any retry or a second notification: none comes.
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        let sent = sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let body: serde_json::Value =
+            serde_json::from_str(sent[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"Updates": [{
+                "Path": "/media/Shows/Some Show [tmdbid-5]/Season 01",
+                "UpdateType": "Modified",
+            }]})
+        );
     }
 
     /// A wholesale-empty listing while torrents are known is trusted only once it has been seen

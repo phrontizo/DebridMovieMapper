@@ -354,7 +354,7 @@ fn subtitle_text(subtitle: &SubReq) -> String {
 }
 
 /// The text `EPISODE_FILE_NAMES` takes for a naming.
-fn episode_names_text(names: EpisodeNames) -> &'static str {
+pub(crate) fn episode_names_text(names: EpisodeNames) -> &'static str {
     match names {
         EpisodeNames::Canonical => "canonical",
         EpisodeNames::Original => "original",
