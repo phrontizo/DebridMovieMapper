@@ -24,7 +24,7 @@ use crate::watchlist::{
     EntryOrigin, ListEntry,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use tracing::info;
+use tracing::{info, warn};
 
 /// The `ui_settings` key the draft is kept under.
 pub const SETUP_DRAFT: &str = "setup_draft";
@@ -125,6 +125,26 @@ pub struct SetupDraft {
     /// the settings record still names. Never shown or logged.
     #[serde(default)]
     pub jellyfin_server: Option<String>,
+    /// The changes a save of the connections screen is making that the draft must follow, stored
+    /// before each is made and cleared by the store that follows it ([`Changing`]).
+    #[serde(default)]
+    pub changing: Changing,
+    /// Whether a change of the Jellyfin connection took links away since the users step was last
+    /// sent, which the users step says until it is sent again.
+    #[serde(default)]
+    pub links_taken: bool,
+}
+
+/// The changes a save of the connections screen is making that the draft must follow: a switch to
+/// another debrid account (`account`), after which the answers about the old library go, and a
+/// change to another Jellyfin server or a clear (`server`), after which the links go. A draft
+/// loaded with either set, by something that knows no save is in flight, belongs to a save that
+/// was cut short ([`SetupDraft::finish_interrupted`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Changing {
+    pub account: bool,
+    pub server: bool,
 }
 
 impl std::fmt::Debug for SetupDraft {
@@ -142,6 +162,8 @@ impl std::fmt::Debug for SetupDraft {
                 "jellyfin_server",
                 &self.jellyfin_server.as_ref().map(|_| "<redacted>"),
             )
+            .field("changing", &self.changing)
+            .field("links_taken", &self.links_taken)
             .finish()
     }
 }
@@ -189,18 +211,20 @@ impl SetupDraft {
     }
 
     /// The draft once the Jellyfin connection changed to the server `server`, or was cleared
-    /// (`None`), while setup is open (decision 3 of Task 10). Every link the draft held was to an
-    /// account of the old server, so every link goes, and a user other than the first left with
-    /// neither a password nor a link goes too ([`Self::remove_user`]); the first user, the admin,
-    /// always has a password. A draft that held a link then goes back to the users step, and its
-    /// finished titles screen is due again. The draft names `server` as the server its links are
-    /// made on. True when the draft held a link.
+    /// (`None`), while setup is open (decision 3 of Task 10). The draft names `server` as the
+    /// server its links are made on, whether or not it held a link. Every link the draft held was
+    /// to an account of the old server, so every link goes, and a user other than the first left
+    /// with neither a password nor a link goes too ([`Self::remove_user`]); the first user, the
+    /// admin, always has a password. A draft that held a link then goes back to the users step,
+    /// its finished titles screen is due again, and `links_taken` is set, so the users step says so.
+    /// True when the draft held a link.
     pub fn jellyfin_changed(&mut self, server: Option<String>) -> bool {
         let linked = self.users.iter().any(|u| u.jellyfin.is_some());
         self.jellyfin_server = server;
         if !linked {
             return false;
         }
+        self.links_taken = true;
         for user in &mut self.users {
             user.jellyfin = None;
         }
@@ -221,10 +245,58 @@ impl SetupDraft {
         true
     }
 
+    /// Finish what a save of the connections screen that was cut short left marked in `changing`,
+    /// for a caller that knows no save is in flight: the change of the draft that save would have
+    /// made once its switch or move was made, [`Self::library_changed`] for an account and
+    /// [`Self::jellyfin_changed`] with no server for a Jellyfin server, and only that one. It is
+    /// right whether or not the switch itself was made: at worst the admin passes a step again.
+    /// The mark is cleared. True when a mark was set, so the draft is to be stored.
+    pub fn finish_interrupted(&mut self) -> bool {
+        let Changing { account, server } = std::mem::take(&mut self.changing);
+        if account {
+            self.library_changed();
+        }
+        if server {
+            self.jellyfin_changed(None);
+        }
+        account || server
+    }
+
     /// Whether every user a row names is in the draft. A row that names anyone else is ignored,
     /// and its title takes its suggestion.
     fn row_is_valid(&self, row: &RowChoice) -> bool {
         row.lists.iter().all(|id| self.user(id).is_some())
+    }
+}
+
+/// At the start of the process, when no save can be in flight, finish a change the stored draft
+/// marks as under way (`SetupDraft::finish_interrupted`), which a stop or a panic cut short, and
+/// store the draft again with a fresh revision. A draft with no mark, one that does not decode,
+/// and a database with no draft are left as they are; a failure to store is logged at warn, and
+/// the setup page's next form finishes the change instead. Nothing logged holds the draft.
+pub async fn finish_interrupted_change(store: &Store) {
+    let Some(text) = store.ui_setting(SETUP_DRAFT).await else {
+        return;
+    };
+    let Ok(mut draft) = serde_json::from_str::<SetupDraft>(&text) else {
+        return;
+    };
+    if !draft.finish_interrupted() {
+        return;
+    }
+    draft.revision = crate::auth::random_hex(8);
+    let stored = match serde_json::to_string(&draft) {
+        Ok(text) => store.set_ui_setting(SETUP_DRAFT, text).await,
+        Err(e) => Err(AppError::Task(format!(
+            "the setup draft did not serialise: {e}"
+        ))),
+    };
+    match stored {
+        Ok(()) => info!(
+            "Setup's draft followed a change of connection that a stop cut short; the step it \
+             changed comes again"
+        ),
+        Err(e) => warn!("Setup's draft could not follow a change a stop cut short: {e}"),
     }
 }
 
@@ -2409,5 +2481,109 @@ mod tests {
         // Nobody linked needs no Jellyfin.
         let d = draft(vec![admin()]);
         assert!(read_watch(None, &d, &[], 1000).await.unwrap().is_empty());
+    }
+
+    /// A draft at the confirmation, as a save of the connections screen leaves it just before a
+    /// change it marked: Sam linked to `jf-sam` on `srv-a`, Jo linked only, Kim with a password
+    /// only, a row for movie 1 and the finished titles screen sent.
+    fn marked(changing: Changing) -> SetupDraft {
+        let mut sam = admin();
+        sam.jellyfin = Some(("jf-sam".into(), "sam".into()));
+        let mut jo = user("b1b1b1b1b1b1b1b1", "Jo");
+        jo.password_hash = None;
+        jo.jellyfin = Some(("jf-jo".into(), "jo".into()));
+        let mut d = draft(vec![sam, jo, user("c2c2c2c2c2c2c2c2", "Kim")]);
+        d.rows
+            .insert(key(MediaType::Movie, 1), row(&[ADMIN], false));
+        d.finished_submitted = true;
+        d.jellyfin_server = Some("srv-a".into());
+        d.changing = changing;
+        d
+    }
+
+    /// Finding 2 of Task 10's review: a draft whose save was cut short while it switched the
+    /// debrid account drops its answers about the old library and goes back to the library step;
+    /// one cut short while it changed the Jellyfin server takes every link away, with the user who
+    /// had nothing else, and goes back to the users step, saying so there. Both, both. Either way
+    /// the mark is cleared, and a draft with no mark is left as it is.
+    #[test]
+    fn a_draft_a_save_left_marked_finishes_the_change_it_marked() {
+        let account = Changing {
+            account: true,
+            server: false,
+        };
+        let mut d = marked(account);
+        assert!(d.finish_interrupted());
+        assert_eq!(d.changing, Changing::default());
+        assert!(d.rows.is_empty() && !d.finished_submitted);
+        assert_eq!(d.step, SetupStep::Library);
+        assert_eq!(d.users.len(), 3, "the links are the old server's still");
+        assert!(d.users[0].jellyfin.is_some());
+
+        let server = Changing {
+            account: false,
+            server: true,
+        };
+        let mut d = marked(server);
+        assert!(d.finish_interrupted());
+        assert_eq!(d.changing, Changing::default());
+        let names: Vec<&str> = d.users.iter().map(|u| u.name.as_str()).collect();
+        assert_eq!(names, ["Sam", "Kim"]);
+        assert!(d.users.iter().all(|u| u.jellyfin.is_none()));
+        assert_eq!(d.step, SetupStep::Users);
+        assert!(d.links_taken && !d.finished_submitted);
+        assert_eq!(d.jellyfin_server, None);
+        assert_eq!(
+            d.rows.get(&key(MediaType::Movie, 1)),
+            Some(&row(&[ADMIN], false)),
+            "the rows are the account's, which stays"
+        );
+
+        let mut d = marked(Changing {
+            account: true,
+            server: true,
+        });
+        assert!(d.finish_interrupted());
+        assert!(d.rows.is_empty() && d.users.iter().all(|u| u.jellyfin.is_none()));
+        assert_eq!(d.step, SetupStep::Users);
+
+        let untouched = marked(Changing::default());
+        let mut d = untouched.clone();
+        assert!(!d.finish_interrupted());
+        assert_eq!(d, untouched);
+    }
+
+    /// Finding 2 of Task 10's review: at the start of the process no save is in flight, so a draft
+    /// stored with a mark is finished and stored again with the mark cleared; a draft with none,
+    /// and a database with no draft, are left as they are.
+    #[tokio::test]
+    async fn the_start_of_the_process_finishes_a_change_a_stop_cut_short() {
+        let store = Store::in_memory();
+        finish_interrupted_change(&store).await;
+        assert_eq!(store.ui_setting(SETUP_DRAFT).await, None);
+
+        let untouched = marked(Changing::default());
+        store
+            .set_ui_setting(SETUP_DRAFT, serde_json::to_string(&untouched).unwrap())
+            .await
+            .unwrap();
+        let before = store.raw_ui_setting_row(SETUP_DRAFT);
+        finish_interrupted_change(&store).await;
+        assert_eq!(store.raw_ui_setting_row(SETUP_DRAFT), before);
+
+        let cut_short = marked(Changing {
+            account: true,
+            server: false,
+        });
+        store
+            .set_ui_setting(SETUP_DRAFT, serde_json::to_string(&cut_short).unwrap())
+            .await
+            .unwrap();
+        finish_interrupted_change(&store).await;
+        let stored: SetupDraft =
+            serde_json::from_str(&store.ui_setting(SETUP_DRAFT).await.unwrap()).unwrap();
+        assert_eq!(stored.changing, Changing::default());
+        assert!(stored.rows.is_empty());
+        assert_eq!(stored.step, SetupStep::Library);
     }
 }

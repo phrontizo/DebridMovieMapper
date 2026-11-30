@@ -304,7 +304,8 @@ The steps are (rule 24 of the settings design):
 
 1. The admin: a name and a password, and optionally a Jellyfin link.
 2. The connections: the provider and its token with the release search, the TMDB key, and Jellyfin, which is optional.
-   Each is saved as the Settings page saves it, tested first, and a value the environment set is filled in already.
+   Each is saved as the Settings page saves it, and a value the environment set is filled in already.
+   The token, the TMDB key and Jellyfin are tested before they are saved; the release search address and its proxy are checked for their form only.
    Going on with nothing typed tests the stored token and key once, and going on needs a provider and a TMDB key the service can use.
    The screen says that anyone who can reach it can enter these until setup is finished (rule 26).
    With no user stored there is no confirmation: a token for another account, or another Jellyfin server, is saved at once.
@@ -320,7 +321,8 @@ The steps are (rule 24 of the settings design):
 7. The settings: the quality, library, upgrade and clean-up, and advanced values, in one form with one save.
    The upgrade engine and the removal of duplicates are on, and going on stands for the tick that says the admin has read what each deletes (rule 27); the resolution downgrade needs its tick when it is turned on.
    The screen ends with the moved environment variables that are set, by name, and says they are no longer needed (rule 28).
-   The setup gate holds back whatever these switches allow until the confirmation.
+   Until the confirmation the setup gate holds back the upgrade pass, dedup's removals and every fetch, whatever these switches say.
+   The selection repoint, which reads the resolution downgrade switch, is not behind the gate; it deletes nothing.
 8. The confirmation: how many titles go on a list, how many leave and on what date, and how many movies and episodes the service will start fetching.
    Nothing is written until this step is confirmed, and it is written in one transaction (`Store::commit_setup`).
 

@@ -26,12 +26,12 @@ use crate::auth::{hash_password_limited, random_hex, MIN_PASSWORD_CHARS};
 use crate::config::Config;
 use crate::error::AppError;
 use crate::settings::{
-    advanced_from_form, library_from_form, quality_from_form, unticked, upgrades_from_form,
-    DeletingSwitch, FieldError, Settings,
+    advanced_from_form, debrid_from_form, jellyfin_from_form, library_from_form, quality_from_form,
+    unticked, upgrades_from_form, DeletingSwitch, FieldError, JellyfinForm, Settings,
 };
 use crate::setup::{
-    self, DraftUser, Known, LibraryRow, RowChoice, SetupDraft, SetupStep, SetupSummary, SetupWatch,
-    SETUP_DRAFT,
+    self, Changing, DraftUser, Known, LibraryRow, RowChoice, SetupDraft, SetupStep, SetupSummary,
+    SetupWatch, SETUP_DRAFT,
 };
 use crate::store::{title_key, Store, WantedRecord};
 use crate::ui::html::{layout, Nav};
@@ -58,7 +58,7 @@ const MAX_DRAFT_USERS: usize = 50;
 /// The setup page, which shows the step the draft is on.
 const SETUP: &str = "/ui/setup";
 
-/// The connections screen, which a GET shows once the admin is in the draft.
+/// The connections screen, which a GET shows once the draft is past the admin step.
 const CONNECTIONS: &str = "/ui/setup/connections";
 
 /// The settings screen, which a GET shows once the draft has reached the confirmation.
@@ -111,6 +111,11 @@ pub(crate) const NO_LONGER_NEEDED: &str = "These environment variables are set, 
 pub(crate) const UNLINKED: &str = "The Jellyfin connection changed, so every link to a Jellyfin \
      account was taken away, and a user with no password of their own was taken out of setup. \
      Link the users again here.";
+
+/// What a confirmation answers when it cannot tell which Jellyfin server is in use: the settings
+/// could not be read, or the record names none and Jellyfin did not answer.
+pub(crate) const SERVER_UNKNOWN: &str = "The settings or Jellyfin could not be read, so setup was \
+     not finished and nothing was changed. Try again in a moment.";
 
 /// What a confirmation answers when the Jellyfin server changed after the draft's users were
 /// linked to it.
@@ -316,7 +321,13 @@ async fn store_draft(store: &Store, draft: &SetupDraft) -> Result<(), AppError> 
         revision: random_hex(8),
         ..draft.clone()
     };
-    match serde_json::to_string(&draft) {
+    store_draft_as_is(store, &draft).await
+}
+
+/// Store `draft` as it is, its revision included: for the mark a save of the connections screen
+/// stores before a change, and for the draft as it was when that change was not made.
+async fn store_draft_as_is(store: &Store, draft: &SetupDraft) -> Result<(), AppError> {
+    match serde_json::to_string(draft) {
         Ok(text) => store.set_ui_setting(SETUP_DRAFT, text).await,
         Err(e) => Err(AppError::Task(format!(
             "the setup draft did not serialise: {e}"
@@ -354,11 +365,14 @@ where
         if ![SETUP, CONNECTIONS, SETTINGS].contains(&path.as_str()) {
             return redirect(SETUP);
         }
-        let query = req.uri().query().unwrap_or_default().to_string();
-        let s = match Setup::load(ui, config).await {
+        let mut s = match Setup::load(ui, config).await {
             Ok(s) => s,
             Err(e) => return library_unreadable(&e),
         };
+        // A GET takes no lock, so it cannot tell a mark a save in flight stored from one a save
+        // cut short left: it shows the screen the draft will be on once the change is finished,
+        // and writes nothing.
+        s.draft.finish_interrupted();
         return match path.as_str() {
             CONNECTIONS if s.step() != SetupStep::Admin => {
                 connections_screen(ui, &s, StatusCode::OK, None).await
@@ -366,7 +380,7 @@ where
             SETTINGS if s.reached(SetupStep::Confirm) => {
                 settings_screen(ui, &s, StatusCode::OK, None).await
             }
-            SETUP => show(ui, &s, now, &query).await,
+            SETUP => show(ui, &s, now).await,
             _ => redirect(SETUP),
         };
     }
@@ -394,6 +408,16 @@ where
         Ok(s) => s,
         Err(e) => return library_unreadable(&e),
     };
+    // The save of the connections screen holds the draft lock from start to end, so a mark this
+    // form finds was left by a save a panic cut short: the change is finished before this form
+    // does its own work (finding 2 of Task 10's review).
+    if s.draft.finish_interrupted() {
+        info!("Setup's draft followed a change of connection a save left unfinished");
+        s.draft.revision = random_hex(8);
+        if let Err(e) = store_draft_as_is(&ui.app.store, &s.draft).await {
+            return draft_not_stored(&e);
+        }
+    }
     match path.as_str() {
         "/ui/setup/admin" => post_admin(ui, s, &form).await,
         CONNECTIONS => post_connections(ui, s, form, now, draft_lock).await,
@@ -415,6 +439,8 @@ where
                 return redirect(SETUP);
             }
             s.draft.step = s.next(SetupStep::Users);
+            // The step is sent, so its line about links taken away has been read.
+            s.draft.links_taken = false;
             save(ui, &s.draft).await
         }
         "/ui/setup/trakt" => post_trakt(ui, s, &form).await,
@@ -442,9 +468,9 @@ where
 /// `GET /ui/setup`: the screen the draft is on, in the order of rule 24. Until the connections
 /// screen is accepted, every step after the admin's shows it; at `Confirm` the finished titles
 /// screen comes first while it is due, then the settings screen until it is accepted, then the
-/// confirmation. `query` is the request's query: `unlinked=1` after a change of the Jellyfin
-/// connection took the draft's links away.
-async fn show(ui: &UiService, s: &Setup, now: u64, query: &str) -> Response<Body> {
+/// confirmation. The users step says that links were taken away while the draft's `links_taken`
+/// says so.
+async fn show(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
     let step = s.step();
     if step != SetupStep::Admin && !s.draft.connections_done {
         return connections_screen(ui, s, StatusCode::OK, None).await;
@@ -454,12 +480,7 @@ async fn show(ui: &UiService, s: &Setup, now: u64, query: &str) -> Response<Body
             let name = s.draft.users.first().map_or("", |u| u.name.as_str());
             admin_page(ui, s, name, None).await
         }
-        SetupStep::Users => {
-            let unlinked = Form::parse(query.as_bytes())
-                .ok()
-                .is_some_and(|q| q.get("unlinked") == Some("1"));
-            users_page(ui, s, "", None, unlinked.then_some(UNLINKED)).await
-        }
+        SetupStep::Users => users_page(ui, s, "", None).await,
         SetupStep::Trakt => trakt_page(s),
         SetupStep::Library => library_page(ui, s, now).await,
         SetupStep::Confirm => {
@@ -549,7 +570,7 @@ async fn post_add_user(ui: &UiService, mut s: Setup, form: &Form) -> Response<Bo
     let name = form.get("name").unwrap_or_default();
     if s.draft.users.len() >= MAX_DRAFT_USERS {
         let text = format!("Setup adds at most {MAX_DRAFT_USERS} users.");
-        return users_page(ui, &s, name, Some(text), None).await;
+        return users_page(ui, &s, name, Some(text)).await;
     }
     let role = match form.get("role") {
         Some("admin") => Role::Admin,
@@ -558,7 +579,7 @@ async fn post_add_user(ui: &UiService, mut s: Setup, form: &Form) -> Response<Bo
     let password = form.get("password").filter(|p| !p.is_empty());
     let link = match chosen_link(ui.app.jellyfin_client.get().as_deref(), form).await {
         Ok(link) => link,
-        Err(text) => return users_page(ui, &s, name, Some(text.into()), None).await,
+        Err(text) => return users_page(ui, &s, name, Some(text.into())).await,
     };
     let new = NewUser {
         name: name.to_string(),
@@ -567,7 +588,7 @@ async fn post_add_user(ui: &UiService, mut s: Setup, form: &Form) -> Response<Bo
         jellyfin: link.clone(),
     };
     if let Err(e) = validate_new(&s.others(None), &new) {
-        return users_page(ui, &s, name, Some(user_error_message(&e).into()), None).await;
+        return users_page(ui, &s, name, Some(user_error_message(&e).into())).await;
     }
     let password_hash = match password {
         Some(p) => match hash(p).await {
@@ -590,42 +611,71 @@ async fn post_add_user(ui: &UiService, mut s: Setup, form: &Form) -> Response<Bo
     save(ui, &s.draft).await
 }
 
-/// The id of the Jellyfin server a link made now is made on: the one the settings record names,
-/// or, while it names none, the one the held client reads, which is then recorded
-/// (`AppState::record_identity`). `None` when neither can be had. The id is never shown or logged.
-async fn present_server(app: &AppState) -> Option<String> {
-    match crate::settings::load(&app.store).await {
-        Ok(Some(record)) if record.identity.jellyfin_server.is_some() => {
-            return record.identity.jellyfin_server;
-        }
-        Ok(_) => {}
+/// Which Jellyfin server the service uses, as setup can tell it ([`server_in_use`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ServerInUse {
+    /// The server whose id this is. Never shown or logged.
+    Server(String),
+    /// The settings hold no Jellyfin connection.
+    NoServer,
+    /// The settings could not be read, or they name no server and Jellyfin did not answer.
+    Unknown,
+}
+
+/// Which Jellyfin server the service uses: none while the settings record holds no Jellyfin
+/// connection; otherwise the server the record names, or, while it names none, the one the held
+/// client reads, which is then recorded (`AppState::record_identity`). A record that cannot be read,
+/// and a server that does not answer while the record names none, are `Unknown`.
+async fn server_in_use(app: &AppState) -> ServerInUse {
+    let record = match crate::settings::load(&app.store).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return ServerInUse::Unknown,
         Err(e) => {
             warn!("Setup could not read which Jellyfin server the settings name: {e}");
-            return None;
+            return ServerInUse::Unknown;
         }
+    };
+    if record.jellyfin.connection().is_none() {
+        return ServerInUse::NoServer;
     }
-    let (client, id) = app.connections.present_server_id().await?;
+    if let Some(id) = record.identity.jellyfin_server {
+        return ServerInUse::Server(id);
+    }
+    let Some((client, id)) = app.connections.present_server_id().await else {
+        return ServerInUse::Unknown;
+    };
     if let Err(e) = app.record_identity(None, Some((client, id.clone()))).await {
         warn!("Which Jellyfin server the address names could not be recorded: {e}");
     }
-    Some(id)
+    ServerInUse::Server(id)
 }
 
-/// Whether the Jellyfin server the draft's links were made on is still the one the service uses:
-/// the one the settings record names, or the held client's while it names none. True for a draft
-/// with no link, and for one that names no server, as a draft written before the draft kept it
-/// does: its links were made on the server set then, and every change of server since took them
-/// away.
-async fn links_hold(app: &AppState, draft: &SetupDraft) -> bool {
+/// The id of the Jellyfin server a link made now is made on ([`server_in_use`]), or `None` when it
+/// cannot be told.
+async fn present_server(app: &AppState) -> Option<String> {
+    match server_in_use(app).await {
+        ServerInUse::Server(id) => Some(id),
+        ServerInUse::NoServer | ServerInUse::Unknown => None,
+    }
+}
+
+/// Whether the Jellyfin server the draft's links were made on is still the one the service uses
+/// ([`server_in_use`]). True for a draft with no link, and for one that names no server, as a draft
+/// written before the draft kept it does: its links were made on the server set then, and every
+/// change of server since took them away. False only for another server, or for none. `Err` when
+/// the server in use cannot be told: that is no change of server, and changes nothing.
+async fn links_hold(app: &AppState, draft: &SetupDraft) -> Result<bool, ()> {
     let Some(made_on) = draft.jellyfin_server.as_deref() else {
-        return true;
+        return Ok(true);
     };
     if draft.users.iter().all(|u| u.jellyfin.is_none()) {
-        return true;
+        return Ok(true);
     }
-    present_server(app)
-        .await
-        .is_some_and(|now| crate::jellyfin_client::same_id(&now, made_on))
+    match server_in_use(app).await {
+        ServerInUse::Server(now) => Ok(crate::jellyfin_client::same_id(&now, made_on)),
+        ServerInUse::NoServer => Ok(false),
+        ServerInUse::Unknown => Err(()),
+    }
 }
 
 /// `POST /ui/setup/trakt`: each stored Trakt name given to a draft user, or skipped. A name
@@ -778,7 +828,17 @@ async fn post_confirm(ui: &UiService, mut s: Setup, form: &Form, now: u64) -> Re
         return redirect(SETUP);
     }
     let _reading = ui.app.jellyfin_gate.run().await;
-    if !links_hold(&ui.app, &s.draft).await {
+    let hold = links_hold(&ui.app, &s.draft).await;
+    if hold.is_err() {
+        info!("Setup was not finished: which Jellyfin server is in use could not be told");
+        return message(
+            StatusCode::SERVICE_UNAVAILABLE,
+            None,
+            "Setup not finished",
+            html! { (SERVER_UNKNOWN) " " a href=(SETUP) { "Try again." } },
+        );
+    }
+    if hold == Ok(false) {
         info!("Setup was not finished: the Jellyfin server changed after the users were linked");
         s.draft.jellyfin_changed(None);
         *ui.setup_watch.lock().await = None;
@@ -966,15 +1026,16 @@ async fn admin_page(
     )
 }
 
-/// The users step. `name` is the name typed into the add form, `problem` why it was refused, and
-/// `notice` a line to show above the table.
+/// The users step. `name` is the name typed into the add form, and `problem` why it was refused.
+/// While the draft's `links_taken` is set, a line above the table says that links were taken away
+/// ([`UNLINKED`]).
 async fn users_page(
     ui: &UiService,
     s: &Setup,
     name: &str,
     problem: Option<String>,
-    notice: Option<&str>,
 ) -> Response<Body> {
+    let notice = s.draft.links_taken.then_some(UNLINKED);
     let users = jellyfin_users(ui.app.jellyfin_client.get().as_deref()).await;
     let status = if problem.is_some() {
         StatusCode::BAD_REQUEST
@@ -1500,8 +1561,12 @@ async fn confirm_page(
                 li { (fetching_text(&summary)) }
             }
             p {
-                "Nothing is written until you finish setup. Afterwards, sign in with the admin's "
-                "name and password."
+                "The users, their lists and what they have watched are written only when you "
+                "finish setup. Afterwards, sign in with the admin's name and password."
+            }
+            p {
+                "Before you finish, you can look at the " a href=(CONNECTIONS) { "connections" }
+                " or the " a href=(SETTINGS) { "settings" } " again."
             }
             form method="post" action="/ui/setup/confirm" {
                 input type="hidden" name="revision" value=(s.draft.revision);
@@ -1722,21 +1787,29 @@ async fn make_move(app: &AppState, change: PendingChange, now: u64) -> Outcome {
 /// The draft follows what was saved. After a switch to another debrid account
 /// (`Connections::account_changes` moved), the answers about the old library go
 /// (`SetupDraft::library_changed`). After a change to another Jellyfin server, or a clear, the
-/// links go (`SetupDraft::jellyfin_changed`), and the admin is sent to the users step with a line
-/// that says so.
+/// links go (`SetupDraft::jellyfin_changed`), and the users step says so until it is sent.
+/// Before a group's save that may make either change, and before a move is made, the change is
+/// marked in the draft and the draft stored as it is ([`changes_to_mark`],
+/// `SetupDraft::changing`); the mark goes with the store that follows, so a save a stop or a panic
+/// cuts short leaves it for the next start or the next setup form to finish
+/// (`SetupDraft::finish_interrupted`). A draft whose content changed is stored with a fresh
+/// revision; one that only carried a mark, because the change was not made, is stored as it was,
+/// its revision included.
 ///
 /// When nothing was refused, the provider token and the TMDB key that no save tested here are
 /// tested once each, as typed ones are ([`test_stored`]), and going on then needs a provider and
 /// a TMDB key the service can use (`Connections::ready`). Going on marks the screen sent and
-/// accepted, and wakes the scan (`AppState::scan_nudge`) when the save made the service ready or
-/// the first read of the library is not done.
+/// accepted. The scan is woken (`AppState::scan_nudge`) when this request's save made the service
+/// ready or switched the account, and not otherwise.
 async fn save_connections(ui: &UiService, mut s: Setup, form: &Form, now: u64) -> Response<Body> {
     let app = &ui.app;
     let was_ready = app.connections.ready();
+    let switches = app.connections.account_changes();
     let before = match stored_record(&app.store).await {
         Ok(record) => record,
         Err(e) => return settings_unread(&e),
     };
+    let original = s.draft.clone();
     let mut problems = Problems {
         sent: form,
         errors: Vec::new(),
@@ -1744,6 +1817,8 @@ async fn save_connections(ui: &UiService, mut s: Setup, form: &Form, now: u64) -
     };
     let mut status = StatusCode::OK;
     let mut unlinked = false;
+    // Whether a mark was stored, so the store at the end clears it.
+    let mut marked = false;
     // The answer to give, once the draft is stored, when a read or a save failed.
     let mut failed: Option<Response<Body>> = None;
     for connection in Connection::ALL {
@@ -1755,13 +1830,42 @@ async fn save_connections(ui: &UiService, mut s: Setup, form: &Form, now: u64) -
                 break;
             }
         };
+        let mark = changes_to_mark(connection, form, &stored);
+        if mark != Changing::default() {
+            s.draft.changing = mark;
+            if let Err(e) = store_draft_as_is(&app.store, &s.draft).await {
+                failed = Some(draft_not_stored(&e));
+                break;
+            }
+            marked = true;
+        }
         let accounts = app.connections.account_changes();
         let outcome = match connection_outcome(app, Saver::Setup, connection, form, &stored).await {
             Outcome::Move(change) => {
-                let server = match change.as_ref() {
-                    PendingChange::Server { server, .. } => Some(server.clone()),
-                    PendingChange::Account { .. } => None,
+                let (mark, server) = match change.as_ref() {
+                    PendingChange::Server { server, .. } => (
+                        Changing {
+                            account: false,
+                            server: true,
+                        },
+                        Some(server.clone()),
+                    ),
+                    PendingChange::Account { .. } => (
+                        Changing {
+                            account: true,
+                            server: false,
+                        },
+                        None,
+                    ),
                 };
+                if s.draft.changing != mark {
+                    s.draft.changing = mark;
+                    if let Err(e) = store_draft_as_is(&app.store, &s.draft).await {
+                        failed = Some(draft_not_stored(&e));
+                        break;
+                    }
+                    marked = true;
+                }
                 let outcome = make_move(app, *change, now).await;
                 if let (Outcome::Saved { .. }, Some(server)) = (&outcome, server) {
                     unlinked |= s.draft.jellyfin_changed(Some(server));
@@ -1773,6 +1877,8 @@ async fn save_connections(ui: &UiService, mut s: Setup, form: &Form, now: u64) -
         if app.connections.account_changes() != accounts {
             s.draft.library_changed();
         }
+        // The change is made or not made, and the draft follows it.
+        s.draft.changing = Changing::default();
         match outcome {
             Outcome::Saved { cleared } => {
                 info!("{} saved the {} settings", Saver::Setup.who(), group.slug());
@@ -1829,17 +1935,12 @@ async fn save_connections(ui: &UiService, mut s: Setup, form: &Form, now: u64) -
             if !untested {
                 continue;
             }
-            if let Err(Outcome::Refused {
-                status: refused,
-                errors,
-                alert,
-            }) = test_stored(app, connection, &after).await
-            {
-                status = status.max(refused);
-                problems.errors.extend(errors);
+            if let Err(refusal) = test_stored(app, connection, &after).await {
+                status = status.max(refusal.status);
+                problems.errors.extend(refusal.errors);
                 problems
                     .alerts
-                    .extend(alert.map(|alert| (connection.group(), alert)));
+                    .extend(refusal.alert.map(|alert| (connection.group(), alert)));
             }
         }
         if !refused(&problems) && !app.connections.ready() {
@@ -1858,15 +1959,24 @@ async fn save_connections(ui: &UiService, mut s: Setup, form: &Form, now: u64) -
             }
         }
     }
+    // A failure that broke off the loop leaves no change under way: a save or a move that failed
+    // was not made.
+    s.draft.changing = Changing::default();
     let going_on = failed.is_none() && !refused(&problems);
     if going_on {
         s.draft.connections_done = true;
     }
-    // Stored whether or not the screen goes on: a switch made above changed what the draft holds.
-    if s.draft != load_draft(&app.store).await {
-        if let Err(e) = store_draft(&app.store, &s.draft).await {
-            return draft_not_stored(&e);
-        }
+    // Stored whether or not the screen goes on: a switch made above changed what the draft holds,
+    // and a mark stored above goes with this store.
+    let stored = if s.draft != original {
+        store_draft(&app.store, &s.draft).await
+    } else if marked {
+        store_draft_as_is(&app.store, &original).await
+    } else {
+        Ok(())
+    };
+    if let Err(e) = stored {
+        return draft_not_stored(&e);
     }
     if unlinked {
         *ui.setup_watch.lock().await = None;
@@ -1877,13 +1987,38 @@ async fn save_connections(ui: &UiService, mut s: Setup, form: &Form, now: u64) -
     if !going_on {
         return connections_screen(ui, &s, status, Some(&problems)).await;
     }
-    if (!was_ready && app.connections.ready()) || !app.first_scan.is_done() {
+    let made_ready = !was_ready && app.connections.ready();
+    if made_ready || app.connections.account_changes() != switches {
         app.scan_nudge.send_modify(|n| *n = n.wrapping_add(1));
     }
-    if unlinked {
-        redirect(&format!("{SETUP}?unlinked=1"))
-    } else {
-        redirect(SETUP)
+    redirect(SETUP)
+}
+
+/// The changes the save of `connection`'s group from `form` may make that the draft must follow,
+/// as the form functions read the form against the record `stored`, marked before the save
+/// (finding 2 of Task 10's review): a provider and token other than the stored ones may switch
+/// the account, inside the save when the library holds no copy (`account_move::save_over_empty_library`);
+/// a clear of a Jellyfin connection takes the links away. A move the save hands back is marked
+/// when it is handed back, before it is made. At worst a mark stands for a change the save did
+/// not make, which only makes the admin pass a step again should the save be cut short.
+fn changes_to_mark(connection: Connection, form: &Form, stored: &Settings) -> Changing {
+    let get = |name: &str| form.get(name).map(str::to_string);
+    match connection {
+        Connection::Debrid => Changing {
+            account: debrid_from_form(&get)
+                .ok()
+                .and_then(|parsed| parsed.apply(&stored.debrid).ok())
+                .is_some_and(|new| {
+                    new.connection().is_some() && new.connection() != stored.debrid.connection()
+                }),
+            server: false,
+        },
+        Connection::Tmdb => Changing::default(),
+        Connection::Jellyfin => Changing {
+            account: false,
+            server: stored.jellyfin.connection().is_some()
+                && jellyfin_from_form(&get) == Ok(JellyfinForm::Clear),
+        },
     }
 }
 
@@ -4018,6 +4153,216 @@ mod tests {
         holds_none("the log", &logs);
     }
 
+    /// Every secret and id the tests of a switch and a move look for: the five stored secrets, the
+    /// ones typed, and the account and server ids.
+    const SECRETS: [&str; 13] = [
+        "tok-st0red",
+        "addon-st0red",
+        "pr0xy-st0red",
+        "tmdb-st0red",
+        "jf-st0red",
+        "tok-other",
+        "addon-typ3d",
+        "jf-typ3d",
+        "7340001",
+        "7340002",
+        "srv-1d-a",
+        "srv-1d-b",
+        "srv-1d-z",
+    ];
+
+    /// Fail when `text`, what `what` gave, holds any of [`SECRETS`].
+    fn holds_no_secret(what: &str, text: &str) {
+        for secret in SECRETS {
+            assert!(!text.contains(secret), "{what}: {secret}: {text}");
+        }
+    }
+
+    /// Fail when the answer `resp`, its body or the address it leads to, holds any of [`SECRETS`].
+    async fn answer_holds_no_secret(what: &str, resp: hyper::Response<Body>) {
+        if let Some(to) = resp.headers().get("location") {
+            holds_no_secret(what, to.to_str().unwrap());
+        }
+        holds_no_secret(what, &body_text(resp).await);
+    }
+
+    /// A UI before setup at the confirmation, every screen sent, over a record that holds every
+    /// stored secret and both ids: TorBox's `tok-st0red` of account 7340001, a release search
+    /// address and a proxy, the TMDB key `tmdb-st0red`, and Jellyfin at `server` (`srv-1d-a`)
+    /// under the key `jf-st0red`. The library holds a copy of movie 1, Sam is linked to `jf-sam` on
+    /// `server`, and the provider's and TMDB's tests go to fakes.
+    async fn holding_secrets(server: &Loopback) -> (BeforeSetup, Fakes, Settings) {
+        let mut record = with_jellyfin(seeded(), server, "srv-1d-a");
+        record.debrid.token = Some("tok-st0red".into());
+        record.debrid.scraper_addon_url =
+            Some("https://addon.example/torbox=addon-st0red/manifest.json".into());
+        record.debrid.scraper_proxy_url = Some("http://user:pr0xy-st0red@proxy.lan:3128".into());
+        record.tmdb.api_key = Some("tmdb-st0red".into());
+        record.jellyfin.api_key = Some("jf-st0red".into());
+        record.identity.debrid_account = Some("7340001".into());
+        let f = before_setup(None).await;
+        crate::settings::save(&f.store, &record).await.unwrap();
+        f.app
+            .connections
+            .jellyfin
+            .set(Some(jellyfin_client(server, "jf-st0red")));
+        let fakes = Fakes::start(&f, &[]).await;
+        own(&f.store, MediaType::Movie, 1).await;
+        let mut d = sam_linked_on("srv-1d-a");
+        d.revision = String::new();
+        put_draft(&f.store, &d).await;
+        (f, fakes, record)
+    }
+
+    /// The typed values that switch [`holding_secrets`]' library to account 7340002.
+    const OTHER_ACCOUNT: [(&str, &str); 3] = [
+        ("provider", "torbox"),
+        ("token", "tok-other"),
+        (
+            "scraper_addon_url",
+            "https://addon.example/torbox=addon-typ3d/manifest.json",
+        ),
+    ];
+
+    /// Finding 4 of Task 10's review: neither a switch to another account, nor a move to another
+    /// Jellyfin server, nor the users step after it, nor a confirmation refused because the links
+    /// were made on another server, shows a secret or an id, and nothing `account_move` and
+    /// `jellyfin_move` log while setup makes them holds one either.
+    #[tokio::test]
+    async fn no_response_or_log_line_of_a_switch_or_a_move_holds_a_secret() {
+        let server = jellyfin_server("srv-1d-a", "10.10.3").await;
+        let other = jellyfin_server("srv-1d-b", "10.10.3").await;
+        let (f, _fakes, record) = holding_secrets(&server).await;
+        let (_, logs) = crate::test_log::capture_async(tracing::Level::TRACE, async {
+            // Links made on a server the record does not name.
+            let mut d = stored_draft(&f.store).await;
+            d.jellyfin_server = Some("srv-1d-z".into());
+            put_draft(&f.store, &d).await;
+            let resp = f.ui.handle(post("/ui/setup/confirm", "")).await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT);
+            answer_holds_no_secret("the confirmation refused", resp).await;
+
+            // A switch to another account, Sam linked on the record's server again.
+            put_draft(&f.store, &sam_linked_on("srv-1d-a")).await;
+            let resp =
+                f.ui.handle(post(
+                    "/ui/setup/connections",
+                    &connections_form(&record, &OTHER_ACCOUNT),
+                ))
+                .await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            answer_holds_no_secret("the switch", resp).await;
+            assert_eq!(
+                record_of(&f.store).await.identity.debrid_account.as_deref(),
+                Some("7340002")
+            );
+            answer_holds_no_secret(
+                "the library after the switch",
+                f.ui.handle(get("/ui/setup")).await,
+            )
+            .await;
+
+            // A move to another Jellyfin server, and the users step that follows it.
+            let switched = record_of(&f.store).await;
+            let resp =
+                f.ui.handle(post(
+                    "/ui/setup/connections",
+                    &connections_form(
+                        &switched,
+                        &[
+                            ("jellyfin_url", &other.base),
+                            ("jellyfin_api_key", "jf-typ3d"),
+                        ],
+                    ),
+                ))
+                .await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            answer_holds_no_secret("the move", resp).await;
+            assert_eq!(
+                record_of(&f.store)
+                    .await
+                    .identity
+                    .jellyfin_server
+                    .as_deref(),
+                Some("srv-1d-b")
+            );
+            let resp = f.ui.handle(get("/ui/setup")).await;
+            let body = body_text(resp).await;
+            assert!(body.contains(UNLINKED), "{body}");
+            holds_no_secret("the users step after the move", &body);
+        })
+        .await;
+        assert!(
+            logs.contains("moved to another debrid account"),
+            "account_move's lines are captured: {logs}"
+        );
+        assert!(
+            logs.contains("moved to another Jellyfin server"),
+            "jellyfin_move's lines are captured: {logs}"
+        );
+        holds_no_secret("the log", &logs);
+    }
+
+    /// A switch to another account (`server_move` false) or a move to another Jellyfin server
+    /// (true) over [`holding_secrets`] that finds its gate held past the bound: its 503 page and
+    /// what is logged meanwhile hold no secret and no id. The clock is paused once the change
+    /// waits, after the tests of what was typed.
+    async fn a_busy_change_holds_no_secret(server_move: bool) {
+        let server = jellyfin_server("srv-1d-a", "10.10.3").await;
+        let other = jellyfin_server("srv-1d-b", "10.10.3").await;
+        let (f, _fakes, record) = holding_secrets(&server).await;
+        let gate = if server_move {
+            f.app.jellyfin_gate.clone()
+        } else {
+            f.app.run_gate.clone()
+        };
+        let form = if server_move {
+            connections_form(
+                &record,
+                &[
+                    ("jellyfin_url", &other.base),
+                    ("jellyfin_api_key", "jf-typ3d"),
+                ],
+            )
+        } else {
+            connections_form(&record, &OTHER_ACCOUNT)
+        };
+        let held = gate.run().await;
+        let ((resp, ()), logs) = crate::test_log::capture_async(tracing::Level::TRACE, async {
+            let sent = f.ui.handle(post("/ui/setup/connections", &form));
+            let pause = async {
+                until("the change waits", || gate.switch_waiting()).await;
+                tokio::time::pause();
+            };
+            tokio::join!(sent, pause)
+        })
+        .await;
+        drop(held);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_text(resp).await;
+        let sentence = if server_move {
+            SETUP_SYNC_BUSY
+        } else {
+            SETUP_LIBRARY_BUSY
+        };
+        assert!(body.contains(sentence), "{body}");
+        holds_no_secret("the busy page", &body);
+        assert!(logs.contains("busy for 45s"), "the wait is logged: {logs}");
+        holds_no_secret("the log", &logs);
+    }
+
+    /// Finding 4 of Task 10's review: the busy page of a switch to another account.
+    #[tokio::test]
+    async fn the_busy_page_of_a_switch_holds_no_secret() {
+        a_busy_change_holds_no_secret(false).await;
+    }
+
+    /// Finding 4 of Task 10's review: the busy page of a move to another Jellyfin server.
+    #[tokio::test]
+    async fn the_busy_page_of_a_move_holds_no_secret() {
+        a_busy_change_holds_no_secret(true).await;
+    }
+
     /// Decision 7 of Task 10: changing only a field that decides where a request goes, with every
     /// secret field blank, sends no stored secret to the new place. A new Jellyfin address needs
     /// the key typed again, and the new server gets no request; a new release search address is
@@ -4157,6 +4502,10 @@ mod tests {
             f.app.run_gate.switch_waiting()
         })
         .await;
+        assert!(
+            stored_draft(&f.store).await.changing.account,
+            "the switch is marked in the draft before it is made"
+        );
         request.abort();
         let _ = request.await;
         drop(run);
@@ -4359,6 +4708,10 @@ mod tests {
                 f.app.jellyfin_gate.switch_waiting()
             })
             .await;
+            assert!(
+                stored_draft(&f.store).await.changing.server,
+                "the move is marked in the draft before it is made"
+            );
             tokio::time::pause();
         };
         let (resp, ()) = tokio::join!(sent, pause);
@@ -4539,6 +4892,255 @@ mod tests {
         assert!(d.users[0].jellyfin.is_none());
         assert_eq!(d.step, SetupStep::Users);
         assert!(server.heads().iter().all(|h| !h.contains("userId=jf-sam")));
+    }
+
+    /// Finding 1 of Task 10's review: a confirmation that cannot tell which Jellyfin server is in
+    /// use writes nothing, answers 503, and leaves the draft exactly as it was, its links, its users,
+    /// their rows and its step included: first while the record names no server and Jellyfin does
+    /// not answer, then while the settings cannot be read.
+    #[tokio::test]
+    async fn a_confirmation_that_cannot_tell_the_jellyfin_server_keeps_the_draft_as_it_was() {
+        let jo = "b1b1b1b1b1b1b1b1";
+        let linked = || {
+            let mut d = sam_linked_on("srv-a");
+            let mut jo_user = user(jo, "Jo");
+            jo_user.password_hash = None;
+            jo_user.jellyfin = Some(("jf-jo".into(), "jo".into()));
+            d.users.push(jo_user);
+            d.rows
+                .insert(title_key(&MediaType::Movie, 1), lists(&[jo], false));
+            d
+        };
+        // Nothing listens on port 9.
+        let down = "http://127.0.0.1:9";
+        let f = before_setup(Some(down)).await;
+        let mut record = seeded();
+        record.jellyfin.url = Some(down.into());
+        record.jellyfin.api_key = Some("test-key".into());
+        record.jellyfin.rclone_mount_path = Some("/media".into());
+        crate::settings::save(&f.store, &record).await.unwrap();
+        let unreadable = before_setup(None).await;
+        unreadable
+            .store
+            .set_ui_setting(crate::settings::SETTINGS_KEY, "not settings".into())
+            .await
+            .unwrap();
+        for (what, f) in [("Jellyfin down", f), ("settings unreadable", unreadable)] {
+            own(&f.store, MediaType::Movie, 1).await;
+            put_draft(&f.store, &linked()).await;
+            let before = f.store.raw_ui_setting_row(SETUP_DRAFT);
+            let resp = f.ui.handle(post("/ui/setup/confirm", "revision=r1")).await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{what}");
+            let body = body_text(resp).await;
+            assert!(body.contains(SERVER_UNKNOWN), "{what}: {body}");
+            assert!(!body.contains(SERVER_CHANGED), "{what}: {body}");
+            assert_eq!(f.store.raw_ui_setting_row(SETUP_DRAFT), before, "{what}");
+            assert_eq!(stored_draft(&f.store).await, linked(), "{what}");
+            assert_eq!(f.store.setup_finished_at().await, None, "{what}");
+            assert!(f.store.all_users().await.is_empty(), "{what}");
+        }
+    }
+
+    /// Finding 2 of Task 10's review: a draft a save of the connections screen left marked, as a
+    /// stop or a panic cut that save short, is finished by the next setup form once it holds the
+    /// draft lock, before that form's own work, and stored. A GET takes no lock, so it shows the
+    /// screen the draft will be on and writes nothing.
+    #[tokio::test]
+    async fn a_change_a_save_cut_short_is_finished_by_the_next_form_and_shown_by_a_get() {
+        let f = before_setup(Some(&jellyfin_server("srv-a", "10.10.3").await.base)).await;
+        crate::settings::save(&f.store, &seeded()).await.unwrap();
+        own(&f.store, MediaType::Movie, 1).await;
+
+        // Cut short while it switched the account: the library step comes again.
+        let mut d = draft(vec![admin()]);
+        d.rows.insert(title_key(&MediaType::Movie, 1), no_list());
+        d.finished_submitted = true;
+        d.changing = crate::setup::Changing {
+            account: true,
+            server: false,
+        };
+        put_draft(&f.store, &d).await;
+        let before = f.store.raw_ui_setting_row(SETUP_DRAFT);
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains(&current(4, "Existing library")), "{body}");
+        assert_eq!(
+            f.store.raw_ui_setting_row(SETUP_DRAFT),
+            before,
+            "a GET writes nothing"
+        );
+        // The finished titles screen's form, which the finished draft no longer reaches.
+        let resp = f.ui.handle(post("/ui/setup/finished", "")).await;
+        assert_eq!(location(&resp), "/ui/setup");
+        let after = stored_draft(&f.store).await;
+        assert_eq!(after.changing, crate::setup::Changing::default());
+        assert!(after.rows.is_empty() && !after.finished_submitted);
+        assert_eq!(after.step, SetupStep::Library);
+
+        // Cut short while it changed the Jellyfin server: the links go, and the users step comes
+        // again and says so.
+        let mut d = sam_linked_on("srv-a");
+        d.changing = crate::setup::Changing {
+            account: false,
+            server: true,
+        };
+        put_draft(&f.store, &d).await;
+        let before = f.store.raw_ui_setting_row(SETUP_DRAFT);
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains(&current(3, "Users")), "{body}");
+        assert!(body.contains(UNLINKED), "{body}");
+        assert_eq!(
+            f.store.raw_ui_setting_row(SETUP_DRAFT),
+            before,
+            "a GET writes nothing"
+        );
+        let resp = f.ui.handle(post("/ui/setup/confirm", "revision=r1")).await;
+        assert_eq!(location(&resp), "/ui/setup");
+        let after = stored_draft(&f.store).await;
+        assert_eq!(after.changing, crate::setup::Changing::default());
+        assert!(after.users[0].jellyfin.is_none() && after.links_taken);
+        assert_eq!(after.step, SetupStep::Users);
+        assert_eq!(f.store.setup_finished_at().await, None);
+    }
+
+    /// Finding 5 of Task 10's review: the users step says that links were taken away the first
+    /// time it is shown after a change of server took them, though the form that changed the
+    /// server was refused for another group and the next one went on; once the users step is sent
+    /// it says it no more.
+    #[tokio::test]
+    async fn the_users_step_says_links_were_taken_away_however_the_screen_went_on() {
+        let old = jellyfin_server("srv-a", "10.10.3").await;
+        let new = jellyfin_server("srv-b", "10.10.3").await;
+        let record = with_jellyfin(seeded(), &old, "srv-a");
+        let (f, _fakes) = at_connections(&record, &[]).await;
+        f.app
+            .connections
+            .jellyfin
+            .set(Some(jellyfin_client(&old, "jf-key")));
+        let mut d = stored_draft(&f.store).await;
+        d.users[0].jellyfin = Some(("jf-sam".into(), "sam".into()));
+        d.jellyfin_server = Some("srv-a".into());
+        put_draft(&f.store, &d).await;
+
+        let resp =
+            f.ui.handle(post(
+                "/ui/setup/connections",
+                &connections_form(
+                    &record,
+                    &[
+                        ("jellyfin_url", &new.base),
+                        ("jellyfin_api_key", "jf-new"),
+                        ("tmdb_api_key", "key-unkn0wn"),
+                    ],
+                ),
+            ))
+            .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "the TMDB key is refused"
+        );
+        assert!(stored_draft(&f.store).await.users[0].jellyfin.is_none());
+        let moved = record_of(&f.store).await;
+        let resp =
+            f.ui.handle(post(
+                "/ui/setup/connections",
+                &connections_form(&moved, &[]),
+            ))
+            .await;
+        assert_eq!(led_to(resp).await, "/ui/setup");
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains(&current(3, "Users")), "{body}");
+        assert!(body.contains(UNLINKED), "{body}");
+
+        f.ui.handle(post("/ui/setup/users/done", "")).await;
+        f.ui.handle(post("/ui/setup/back", "")).await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains(&current(3, "Users")), "{body}");
+        assert!(!body.contains(UNLINKED), "said once: {body}");
+    }
+
+    /// Finding 6 of Task 10's review: the confirmation links to the connections and the settings
+    /// screens, and each, sent again from there, leads back to the confirmation with nothing else in
+    /// the draft changed.
+    #[tokio::test]
+    async fn the_confirmation_links_back_to_both_screens_and_each_leads_back_to_it() {
+        let f = before_setup(None).await;
+        crate::settings::save(&f.store, &seeded()).await.unwrap();
+        let _fakes = Fakes::start(&f, &[]).await;
+        own(&f.store, MediaType::Movie, 1).await;
+        let mut d = draft(vec![admin()]);
+        d.finished_submitted = true;
+        put_draft(&f.store, &d).await;
+        let but_the_revision = |mut draft: SetupDraft| {
+            draft.revision = String::new();
+            draft
+        };
+
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains(&current(7, "Confirm")), "{body}");
+        for path in [CONNECTIONS, SETTINGS] {
+            assert!(
+                body.contains(&format!(r#"href="{path}""#)),
+                "{path}: {body}"
+            );
+        }
+        for (path, form) in [
+            (CONNECTIONS, connections_form(&seeded(), &[])),
+            (SETTINGS, settings_form(&seeded(), &[])),
+        ] {
+            let body = body_text(f.ui.handle(get(path)).await).await;
+            assert!(body.contains(&format!(r#"action="{path}""#)), "{body}");
+            let resp = f.ui.handle(post(path, &form)).await;
+            assert_eq!(led_to(resp).await, "/ui/setup", "{path}");
+            let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+            assert!(body.contains(&current(7, "Confirm")), "{path}: {body}");
+            assert_eq!(
+                but_the_revision(stored_draft(&f.store).await),
+                but_the_revision(d.clone()),
+                "{path}"
+            );
+        }
+    }
+
+    /// Finding 7 of Task 10's review: going on from the connections screen wakes the scan only for
+    /// a reason, the service made ready or the account switched; with nothing changed it wakes
+    /// none, though the first read is not done.
+    #[tokio::test]
+    async fn going_on_with_nothing_changed_wakes_no_scan() {
+        let (f, _fakes) = at_connections(&seeded(), &[]).await;
+        f.app.first_scan.done.store(false, Ordering::SeqCst);
+        let scan = f.app.scan_nudge.subscribe();
+        let resp =
+            f.ui.handle(post(
+                "/ui/setup/connections",
+                &connections_form(&seeded(), &[]),
+            ))
+            .await;
+        assert_eq!(led_to(resp).await, "/ui/setup");
+        assert!(!scan.has_changed().unwrap(), "nothing changed");
+    }
+
+    /// Finding 7 of Task 10's review: while the settings are not yet accepted, the finished titles
+    /// screen says on its button that it leads to the settings screen, and does.
+    #[tokio::test]
+    async fn the_finished_titles_screen_leads_to_the_settings_screen() {
+        let (_jellyfin, f) = sam_finished_movie_1().await;
+        crate::settings::save(&f.store, &seeded()).await.unwrap();
+        let mut d = stored_draft(&f.store).await;
+        d.settings_done = false;
+        put_draft(&f.store, &d).await;
+        f.ui.handle(post(
+            "/ui/setup/library",
+            &format!("{}&action=next", table_as_drawn()),
+        ))
+        .await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains(&current(5, "Finished titles")), "{body}");
+        assert!(body.contains(">Next: settings</button>"), "{body}");
+        f.ui.handle(post("/ui/setup/finished", "")).await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains(&current(6, "Settings")), "{body}");
+        assert!(body.contains(r#"action="/ui/setup/settings""#), "{body}");
     }
 
     /// Rule 25: before the first read of the library is done, the library step says how far it
@@ -4794,31 +5396,104 @@ mod tests {
         assert_eq!(f.store.ui_setting(SETUP_DRAFT).await, None);
     }
 
-    /// The setup gate holds whatever the settings screen turns on: with the upgrade engine, the
-    /// removal of duplicates and the resolution downgrade on, the upgrade pass does nothing, and a
-    /// scan tick deletes no duplicate and fetches nothing, until the confirmation.
+    /// Run the scan loop over `app` until `done` holds, then stop it.
+    async fn scan_until(app: &AppState, what: &str, done: impl Fn() -> bool) {
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let scan = tokio::spawn(crate::tasks::run_scan_loop(app.clone(), shutdown));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+        stop.send(true).unwrap();
+        let _ = scan.await;
+    }
+
+    /// The setup gate holds whatever the settings screen turns on. With the connections ready and
+    /// the upgrade engine, the removal of duplicates and the resolution downgrade turned on through
+    /// the screen: the upgrade pass lists nothing; a reconcile run, whose one list holds a film the
+    /// library lacks, fetches nothing, puts nothing on a list and sets no leaving time; and a scan
+    /// tick over two identified copies of one film adds nothing and deletes neither copy nor its
+    /// record. Once setup is finished, the next tick deletes the worse copy, so the gate is what
+    /// held it back.
     #[tokio::test]
     async fn the_setup_gate_holds_whatever_the_settings_screen_turns_on() {
         use crate::provider::MockProvider;
+        use crate::rd_client::{Torrent, TorrentFile, TorrentInfo};
+        use crate::setup::test_support::{mirror, owned};
         let store = Store::in_memory();
+        // Two copies of film 1, at 1080p and at 720p, each identified as it and owned.
+        let mut files = HashMap::new();
+        let mut torrents = Vec::new();
+        for (n, resolution) in [(1u32, 1080u16), (2, 720)] {
+            let (id, hash) = (format!("t{n}"), format!("h{n}"));
+            let mut rec = owned(MediaType::Movie, 1, mirror());
+            rec.quality = Some(crate::release::QualitySummary {
+                cached: true,
+                source_tier: 6_000,
+                resolution,
+                score: 1,
+                unverified: false,
+            });
+            store
+                .put_authoritative(hash.clone(), rec.request.metadata.clone())
+                .await
+                .unwrap();
+            store.put_owned(hash.clone(), rec).await.unwrap();
+            let file = format!("Owned.1.2001.{resolution}p.BluRay.mkv");
+            files.insert(
+                id.clone(),
+                TorrentInfo {
+                    id: id.clone(),
+                    hash: hash.clone(),
+                    filename: file.clone(),
+                    status: "downloaded".into(),
+                    files: vec![TorrentFile {
+                        id: 1,
+                        path: format!("/{file}"),
+                        bytes: 4_000_000_000,
+                        selected: 1,
+                    }],
+                    ..Default::default()
+                },
+            );
+            torrents.push(Torrent {
+                id,
+                hash,
+                status: "downloaded".into(),
+                ..Default::default()
+            });
+        }
+        // A user lists film 10, which the library lacks.
+        crate::tasks::test_support::list(
+            &store,
+            "u1",
+            MediaType::Movie,
+            10,
+            crate::watchlist::EntryOrigin::Ui,
+            5,
+        )
+        .await;
+        let entries = store.all_list_entries().await;
         let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let added = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let listings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let twice = |id: &str| crate::rd_client::Torrent {
-            id: id.into(),
-            hash: "aaaa".into(),
-            status: "downloaded".into(),
-            ..Default::default()
-        };
         let provider: Arc<dyn crate::provider::DebridProvider> = Arc::new(MockProvider {
-            torrents: vec![twice("t1"), twice("t2")],
+            torrents,
+            torrent_info_by_id: files,
             deleted: deleted.clone(),
-            added: Default::default(),
+            added: added.clone(),
             get_torrents_calls: listings.clone(),
             ..Default::default()
         });
         let app =
             crate::tasks::test_support::app_before_setup(store.clone(), provider, None, false)
                 .await;
+        let scraper = Arc::new(crate::scraper::MockScraper::default());
+        app.connections.scraper.set(Some(scraper.clone()));
+        assert!(app.connections.ready());
         let ui = UiService::new(app.clone());
         crate::settings::save(&store, &seeded()).await.unwrap();
         let mut d = draft(vec![admin()]);
@@ -4844,22 +5519,40 @@ mod tests {
         assert!(config.allow_resolution_downgrade);
 
         crate::upgrade::run_upgrade_once(&app).await;
-        assert_eq!(listings.load(Ordering::SeqCst), 0, "no upgrade pass");
+        assert_eq!(
+            listings.load(Ordering::SeqCst),
+            0,
+            "the upgrade pass lists nothing"
+        );
 
-        let (stop, shutdown) = tokio::sync::watch::channel(false);
-        let scan = tokio::spawn(crate::tasks::run_scan_loop(app.clone(), shutdown));
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while !app.first_scan.is_done() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("a scan tick ran");
-        stop.send(true).unwrap();
-        let _ = scan.await;
-        tokio::task::yield_now().await;
-        assert!(deleted.lock().unwrap().is_empty(), "no removal");
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let namer = crate::scheduler::TitleNamer::new(shutdown);
+        crate::scheduler::reconcile_job(&app, &namer, crate::now_unix_secs()).await;
+        assert_eq!(scraper.call_count(), 0, "the reconcile run fetches nothing");
+        assert_eq!(store.all_list_entries().await, entries, "nothing on a list");
+        assert!(store.all_leaving().await.is_empty(), "no leaving time");
+
+        scan_until(&app, "a scan tick ran", || app.first_scan.is_done()).await;
+        assert!(
+            added.lock().unwrap().is_empty(),
+            "no add reaches the provider"
+        );
+        assert!(deleted.lock().unwrap().is_empty(), "no copy is deleted");
+        for hash in ["h1", "h2"] {
+            assert!(store.get_owned(hash.into()).await.is_some(), "{hash}");
+        }
+        assert_eq!(scraper.call_count(), 0, "the scan fetches nothing");
+        assert_eq!(store.all_list_entries().await, entries);
+        assert!(store.all_leaving().await.is_empty());
         assert_eq!(store.setup_finished_at().await, None);
         assert!(stored_draft(&store).await.settings_done);
+
+        crate::tasks::test_support::finish_setup(&store).await;
+        scan_until(&app, "the worse copy is deleted after setup", || {
+            deleted.lock().unwrap().contains(&"t2".to_string())
+        })
+        .await;
+        assert!(store.get_owned("h2".into()).await.is_none());
+        assert!(store.get_owned("h1".into()).await.is_some());
     }
 }

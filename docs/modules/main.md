@@ -19,6 +19,7 @@ A settings record that cannot be read, or a seed that cannot be written, prints 
 The configuration is behind a `config::ConfigHandle`, which the acquisition engine, the `AppState` and the WebDAV file system (`DebridFileSystem::with_config`) share, and each reads it through the handle.
 The listen port is read from it once, when the listener binds.
 Once the state is built, and before the UI or the scheduler starts, it applies the password reset with `users::reset_password_from_settings`, which logs its outcome at warn and never stops start-up (`users.md`).
+Then, while no save of setup's connections screen can be in flight, it finishes in the setup draft a change of connection a stop cut short (`setup::finish_interrupted_change`, `setup.md`), which never stops start-up either.
 The WebDAV handler is `AppState::dav_handler`.
 The accept loop is `serve(listener, max_connections, max_rejecters, handler, shutdown)`.
 It holds the connection semaphore, the 503 rejecter (capped by `MAX_REJECTERS`) and the keepalive setup.

@@ -99,7 +99,7 @@ They never call `users::add_user` or the Jellyfin sync, and they create no sessi
 A UI service started again over the same store shows the step the draft is on.
 
 `GET /ui/setup` shows the screen the draft is on.
-`GET /ui/setup/connections` shows the connections screen once the admin is in the draft, and `GET /ui/setup/settings` the settings screen once the draft has reached the confirmation; before then, and for any other setup path, a GET redirects to `/ui/setup`.
+`GET /ui/setup/connections` shows the connections screen once the draft is past the admin step, and `GET /ui/setup/settings` the settings screen once the draft has reached the confirmation; before then, and for any other setup path, a GET redirects to `/ui/setup`.
 The screens are, in order (rule 24), the admin, the connections, the other users, the stored Trakt lists, the titles already in the library, the finished titles, the settings, and the confirmation.
 The connections, finished titles and settings screens are no `SetupStep` (`setup.md`): until `connections_done` is set every step after the admin's shows the connections screen, and at `Confirm` the finished titles screen comes first while it is due, then the settings screen until `settings_done` is set.
 The Trakt step is shown only when Trakt names are stored.
@@ -113,7 +113,7 @@ No step after the admin's is reached until the connections screen is accepted (`
 | Route | What it does |
 |---|---|
 | `POST /ui/setup/admin` | The first user: an admin with a name, a password of at least `MIN_PASSWORD_CHARS` characters and an optional Jellyfin link. Sent again, it replaces the first user and keeps its id. Goes on to the connections screen, or to the users step once the connections are accepted. |
-| `POST /ui/setup/connections` | Saves the provider and release search, the TMDB key and Jellyfin, and goes on once the service has a provider and a TMDB key it can use (below). Open once the admin is in the draft. |
+| `POST /ui/setup/connections` | Saves the provider and release search, the TMDB key and Jellyfin, and goes on once the service has a provider and a TMDB key it can use (below). Open once the draft is past the admin step. |
 | `POST /ui/setup/users/add` | Another user, with a role, a password, a link, or both. The draft holds at most 50 users. |
 | `POST /ui/setup/users/remove` | Removes a user other than the first (`SetupDraft::remove_user`). |
 | `POST /ui/setup/users/done` | Goes on to the Trakt step, or to the library step when no Trakt lists are stored. |
@@ -171,12 +171,21 @@ A switch that finds its gate busy past `account_move::SWITCH_BOUND` saves nothin
 
 The whole save runs in a task of its own that holds the setup draft lock, so a request dropped at any moment leaves a switch and the draft's change for it both made or both not made.
 After a switch to another debrid account (`Connections::account_changes` moved), the draft drops its answers about the old library (`SetupDraft::library_changed`), and the first read of the library starts again (`AppState::account_changed`).
-After a change to another Jellyfin server, or a clear, the draft's links go (`SetupDraft::jellyfin_changed`), the held watch reading is dropped, and the save leads to `/ui/setup?unlinked=1`, where the users step says "The Jellyfin connection changed, so every link to a Jellyfin account was taken away, and a user with no password of their own was taken out of setup. Link the users again here."
+After a change to another Jellyfin server, or a clear, the draft's links go (`SetupDraft::jellyfin_changed`), the held watch reading is dropped, and the draft's `links_taken` is set: the users step then says "The Jellyfin connection changed, so every link to a Jellyfin account was taken away, and a user with no password of their own was taken out of setup. Link the users again here." each time it is shown, whatever the screen did meanwhile, until `POST /ui/setup/users/done` clears it.
+
+A stop or a panic in the middle of the save is covered as well (finding 2 of Task 10's review).
+Before a group's save that may switch the account (a provider and token other than the stored ones) or take the links away (a clear of a Jellyfin connection), and before a move is made, the save marks the change in the draft (`SetupDraft::changing`) and stores the draft as it is.
+The mark goes with the store that follows: with the draft's own change when the change was made, or with the draft exactly as it was, its revision included, when the library or the sync stayed busy.
+A draft found with the mark still set belongs to a save that was cut short, and only two places can tell that no save is in flight: the start of the process (`setup::finish_interrupted_change`, `main.md`), and a setup POST once it holds the draft lock, since the save's task holds that lock from start to end.
+Both finish the draft change the cut-short save would have made, and only that one (`SetupDraft::finish_interrupted`): the account's, the server's, or both, whether or not the switch itself was made, then clear the mark and store the draft.
+A GET takes no lock and writes nothing, so it cannot tell a save in flight from one cut short: for a draft with the mark set it shows the screen the draft will be on once the change is finished, the library step or the users step.
 
 When nothing was refused, the provider token and the TMDB key that no save in the request tested are tested once each, with no lock held, as typed ones are (`test_stored`, decision 2 of Task 10), and a failure shows the page's sentence beside the field, or above the group for a service that could not be reached.
 Going on then needs a provider and a TMDB key the service can use (`Connections::ready`); one missing says "Choose a provider and type its token: setup cannot go on without one." or "Type a TMDB key: setup cannot go on without one." beside its field.
 A refused form is drawn again with the values sent, never a secret, the messages beside their fields, and "Setup cannot go on yet. The message beside each marked field, or above its group, says why. A connection that was not refused is saved." above the form, with 400, 409 or 503 as the page answers.
-Going on marks `connections_done` and wakes the scan (`AppState::scan_nudge`) when the save made the service ready or the first read of the library is not done.
+Going on marks `connections_done`, and wakes the scan (`AppState::scan_nudge`) when this request's save made the service ready or switched the account, and not otherwise.
+The test of a stored token and key on going on runs after acceptance too, since the library step sends the admin back here when the provider cannot be read.
+`test_stored` answers a `TestRefusal`, which can only be a refused or unreachable test, so no other error passes for a test that passed.
 
 No response of setup holds a provider token, a TMDB key, a Jellyfin key, a proxy address or a release search address, typed or stored, nor an account or server id.
 Changing only a field that decides where a request goes sends no stored secret there: a new Jellyfin address needs the key typed again (`JellyfinForm::apply`), a new proxy needs a stored release search address that is not https typed again, another provider needs its token typed, and a new release search address is checked for form only and searches with no stored token.
@@ -199,16 +208,20 @@ The screen ends with the moved variables the environment sets (`AppState::env_mo
 `POST /ui/setup/settings` reads the four groups with the page's form functions and saves them to the record in one `AppState::change_settings`.
 A value outside its limits, or a switch that deletes turned on without its tick (`settings::unticked`, with the upgrade engine's and the removal of duplicates' ticks counted as given), refuses the form with 400, the messages beside their fields and "Nothing on this screen was saved. The message beside each marked field says why.", and saves nothing.
 A save marks `settings_done`.
-The setup gate holds back the upgrade pass, the removals and every fetch until the confirmation, whatever the switches say.
+The setup gate holds back the upgrade pass, the removals and every fetch until the confirmation, whatever the switches say (`the_setup_gate_holds_whatever_the_settings_screen_turns_on`).
+The selection repoint, which reads the resolution downgrade switch, is not behind the gate; it deletes nothing.
 
 ### The confirmation
 
 The confirmation page says how many titles go on a list, how many leave and on what date (UTC, as "6 December 2026"), and how many movies and episodes will be fetched (`setup::summarise`).
+It says "The users, their lists and what they have watched are written only when you finish setup. Afterwards, sign in with the admin's name and password." and "Before you finish, you can look at the connections or the settings again.", which links to `/ui/setup/connections` and `/ui/setup/settings`; either screen, sent again from there, leads back to the confirmation.
 Its form carries the draft's `revision`, which changes on every save of the draft.
 `POST /ui/setup/confirm` holds the Jellyfin gate for reading (`AppState::jellyfin_gate`) from its watch reading to its store write, so a change to another Jellyfin server waits for it.
-Under the gate it checks that the server the draft's links were made on (`SetupDraft::jellyfin_server`) is the one the settings record names, or the held client reads while the record names none; a draft with no link, or one that names no server, passes.
-When it is another server, the links go (`SetupDraft::jellyfin_changed`), the draft goes back to the users step, nothing is written, and the answer is 409: "The Jellyfin server changed after the users were linked, so setup was not finished and nothing was written. The links were taken away: link the users again."
-A link made on the admin or users step records the server as the record names it, or as the held client reads it, which is then recorded (`present_server`).
+Under the gate it checks that the server the draft's links were made on (`SetupDraft::jellyfin_server`) is still the server in use: none while the settings record holds no Jellyfin connection, else the one the record names, or the one the held client reads while the record names none (`server_in_use`).
+A draft with no link, or one that names no server, passes.
+When the server in use is another, or none, the links go (`SetupDraft::jellyfin_changed`), the draft goes back to the users step, nothing is written, and the answer is 409: "The Jellyfin server changed after the users were linked, so setup was not finished and nothing was written. The links were taken away: link the users again."
+When it cannot be told, because the settings could not be read, or because the record names no server and Jellyfin did not answer, nothing changes, the draft included, and the answer is 503: "The settings or Jellyfin could not be read, so setup was not finished and nothing was changed. Try again in a moment."
+A link made on the admin or users step records the server in use, which is then recorded in the settings when the held client read it (`present_server`).
 A confirmation whose `revision` is not the draft's, because the choices changed after the summary was drawn (from another tab, say), writes nothing and answers 409 with the summary as it is now and "The choices have changed since this page was shown. Check the summary again."
 After a confirmation that wrote, the page nudges the reconcile job and the episode monitor (`AppState::reconcile_nudge`), drops the held watch reading and redirects to `/ui/library`, which asks for sign-in.
 

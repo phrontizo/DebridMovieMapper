@@ -18,6 +18,9 @@ A draft stored before the field existed reads it as `false`.
 A draft stored before they existed reads both as `false`, so an admin who was part-way through setup when the service was upgraded lands on the connections screen and keeps the rest of the draft.
 `jellyfin_server` is the id of the Jellyfin server the draft's links were made on, which the confirmation checks the settings record still names.
 It is never shown or logged, and the draft's `Debug` says only whether it is set.
+`changing` (a `Changing`: `account`, `server`) marks a change the connections screen's save is making that the draft must follow; the save stores it before the change and clears it with the store that follows (`ui.md`).
+`links_taken` says that a change of the Jellyfin connection took links away since the users step was last sent, and the users step says so while it is set.
+A draft stored before these fields existed reads them as unset.
 A `DraftUser` has a 16-hex-character id, a name, a role, an Argon2id hash when the user has a password, and an optional Jellyfin link as (Jellyfin id, user name).
 Its `Debug` prints the hash as `<redacted>`.
 The first user is the admin.
@@ -32,9 +35,14 @@ A row that names a user the draft does not have is ignored, both in the table an
 
 Two changes made on the connections screen while setup is open change the draft too.
 `SetupDraft::library_changed`, after a switch to another debrid account, drops `rows` and `finished_submitted`, and a draft past the library step goes back to it, since the answers were about the old account's titles.
-`SetupDraft::jellyfin_changed(server)`, after a change to another Jellyfin server or a clear, takes every link out of the draft, because each was to an account of the old server.
+`SetupDraft::jellyfin_changed(server)`, after a change to another Jellyfin server or a clear, names `server` as the server the draft's links are made on, whether or not the draft held a link, and takes every link out of the draft, because each was to an account of the old server.
 A user other than the first who is then left with neither a password nor a link is taken out with `remove_user`; the first user is the admin and always has a password.
-A draft that held a link goes back to the users step, its finished titles screen is due again, and it names `server` as the server its links are made on.
+A draft that held a link goes back to the users step, its finished titles screen is due again, and `links_taken` is set.
+
+`SetupDraft::finish_interrupted` finishes what a save cut short left marked in `changing`, for a caller that knows no save is in flight: `library_changed` for an account, `jellyfin_changed(None)` for a server, and only those, whether or not the switch itself was made, since at worst the admin passes a step again.
+It clears the mark and says whether one was set.
+`finish_interrupted_change(store)` runs it at the start of the process, before the UI answers (`main.md`): a stored draft with a mark is finished and stored again with a fresh revision, and a draft with none, one that does not decode, or none at all is left as it is.
+A setup POST runs it too, once it holds the draft lock (`ui.md`).
 
 ## Suggestions
 

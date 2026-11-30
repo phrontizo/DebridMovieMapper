@@ -393,38 +393,67 @@ impl Outcome {
         }
     }
 
+    /// A failed test of the connection `tested`, as an outcome ([`TestRefusal::of`]).
+    fn test_failed(tested: Tested, failure: ConnectionFailure) -> Self {
+        TestRefusal::of(tested, failure).into()
+    }
+}
+
+/// A test of a connection that failed, as the page says it: the messages beside fields, the
+/// sentence above the form, and the status. It can be nothing else, so a caller that tests a
+/// connection cannot take another error for a pass.
+pub(crate) struct TestRefusal {
+    pub(crate) status: StatusCode,
+    pub(crate) errors: Vec<FieldError>,
+    pub(crate) alert: Option<String>,
+}
+
+impl From<TestRefusal> for Outcome {
+    fn from(refusal: TestRefusal) -> Self {
+        Outcome::Refused {
+            status: refusal.status,
+            errors: refusal.errors,
+            alert: refusal.alert,
+        }
+    }
+}
+
+impl TestRefusal {
     /// A failed test of the connection `tested` (decision 8 of the page): a value refused is said
     /// beside its field, or above Jellyfin's form, whose address and key are refused together
     /// (400); a service that could not be reached is said above the form (503). Neither sentence
     /// quotes an error, a token, a key or an address, and each names its connection.
-    fn test_failed(tested: Tested, failure: ConnectionFailure) -> Self {
+    fn of(tested: Tested, failure: ConnectionFailure) -> Self {
         info!(
             "A {} connection test failed: {failure}",
             tested.connection().group().slug()
         );
-        let alert = |status, sentence: String| Outcome::Refused {
+        let alert = |status, sentence: String| TestRefusal {
             status,
             errors: Vec::new(),
             alert: Some(sentence),
         };
+        let beside = |field, message| TestRefusal {
+            status: StatusCode::BAD_REQUEST,
+            errors: vec![FieldError { field, message }],
+            alert: None,
+        };
         let unreachable = StatusCode::SERVICE_UNAVAILABLE;
         match (failure, tested) {
-            (ConnectionFailure::Refused, Tested::Provider(kind)) => {
-                Outcome::refused(vec![FieldError {
-                    field: "token",
-                    message: format!(
-                        "That token cannot be used with {}, so nothing was saved. Check that it \
-                         was copied in full.",
-                        provider_label(kind)
-                    ),
-                }])
-            }
-            (ConnectionFailure::Refused, Tested::Tmdb) => Outcome::refused(vec![FieldError {
-                field: "tmdb_api_key",
-                message: "That key cannot be used with TMDB, so nothing was saved. Check that it \
-                          was copied in full."
+            (ConnectionFailure::Refused, Tested::Provider(kind)) => beside(
+                "token",
+                format!(
+                    "That token cannot be used with {}, so nothing was saved. Check that it was \
+                     copied in full.",
+                    provider_label(kind)
+                ),
+            ),
+            (ConnectionFailure::Refused, Tested::Tmdb) => beside(
+                "tmdb_api_key",
+                "That key cannot be used with TMDB, so nothing was saved. Check that it was \
+                 copied in full."
                     .to_string(),
-            }]),
+            ),
             (ConnectionFailure::Refused, Tested::Jellyfin) => alert(
                 StatusCode::BAD_REQUEST,
                 "That address and key cannot be used with Jellyfin, so nothing was saved. Check \
@@ -568,13 +597,13 @@ pub(crate) async fn connection_outcome(
 
 /// Decision 2 of Task 10: test what the record `stored` holds for `connection` once, with no lock
 /// held, as a typed value is tested: the provider token, or the TMDB key. `Ok` with nothing stored
-/// to test, and for Jellyfin, which setup can go on without. A test that fails is the outcome to
+/// to test, and for Jellyfin, which setup can go on without. A test that fails is the refusal to
 /// answer with, which says what the page says of a typed value.
 pub(crate) async fn test_stored(
     app: &AppState,
     connection: Connection,
     stored: &Settings,
-) -> Result<(), Outcome> {
+) -> Result<(), TestRefusal> {
     match connection {
         Connection::Debrid => {
             let Some((kind, token)) = stored.debrid.connection() else {
@@ -584,7 +613,7 @@ pub(crate) async fn test_stored(
                 .test_debrid(kind, &token)
                 .await
                 .map(|_| ())
-                .map_err(|failure| Outcome::test_failed(Tested::Provider(kind), failure))
+                .map_err(|failure| TestRefusal::of(Tested::Provider(kind), failure))
         }
         Connection::Tmdb => {
             let Some(key) = stored
@@ -598,7 +627,7 @@ pub(crate) async fn test_stored(
             app.connections
                 .test_tmdb(key)
                 .await
-                .map_err(|failure| Outcome::test_failed(Tested::Tmdb, failure))
+                .map_err(|failure| TestRefusal::of(Tested::Tmdb, failure))
         }
         Connection::Jellyfin => Ok(()),
     }

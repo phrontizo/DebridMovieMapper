@@ -299,7 +299,7 @@ The steps are:
 7. The settings: quality, the library, upgrades and clean-up, and the advanced values. The screen ends with the environment variables that are set and no longer needed.
 8. The confirmation: how many titles go on a list, how many leave and on what date, and how many movies and episodes the service will start fetching.
 
-The connections and the settings are saved when you send their screens. Nothing else is written until you confirm, and the confirmation writes everything in one step.
+The connections and the settings are saved when you send their screens, and a token for another account makes the service forget the copies of the old one. While setup waits, the service also reads the library and records the titles it finds. The users, their lists and your choices are written only when you confirm, in one step.
 A half-finished setup survives a restart.
 Until you confirm, the service fetches nothing and removes nothing, except for two things that only finish what an earlier build began.
 It still checks the copies that build was fetching, and deletes one that fails its checks without fetching another in its place.

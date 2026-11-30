@@ -328,13 +328,14 @@ pub(crate) fn switch_stopped(what: &str) -> String {
 /// own and wait for its answer. The task goes on to its end when its caller is dropped, so a switch
 /// is not cut short by the request that asked for it: a switch still waiting for its gate goes on,
 /// since the admin asked for it, and is made or given up within [`SWITCH_BOUND`]; one already
-/// writing finishes the swap and the rest. `None` when the task panicked, which is logged at error
-/// with `what`.
+/// writing finishes the swap and the rest. The task logs through the caller's subscriber. `None`
+/// when the task panicked, which is logged at error with `what`.
 pub(crate) async fn in_own_task<T: Send + 'static>(
     what: &'static str,
     work: impl std::future::Future<Output = T> + Send + 'static,
 ) -> Option<T> {
-    match tokio::spawn(work).await {
+    use tracing::instrument::WithSubscriber;
+    match tokio::spawn(work.with_current_subscriber()).await {
         Ok(answer) => Some(answer),
         Err(e) => {
             tracing::error!(

@@ -26,6 +26,7 @@ No request is sent while either lock is held: the token was tested when the form
 
 `start` does all of this in a task of its own (`in_own_task`), so a request that the browser or a proxy drops leaves the switch either not made or made in whole.
 `in_own_task` takes what the switch is to, a debrid account or a Jellyfin server, which its error line names, and the move to another Jellyfin server runs in it too (`jellyfin_move::move_to_server`, `jellyfin_move.md`).
+The task logs through its caller's subscriber, so what a switch logs goes where its request's lines go.
 When the request goes while its switch still waits for the gate, the switch carries on, since the admin asked for it, and is made or given up within the bound; a switch already writing finishes the swap and the rest (`a_caller_dropped_while_its_switch_waits_leaves_the_switch_whole`, `a_caller_dropped_while_the_transaction_commits_leaves_the_switch_whole`).
 A task that panics answers as a save that failed, and the panic is logged at error.
 

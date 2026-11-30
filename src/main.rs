@@ -437,6 +437,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await;
     }
 
+    // No save of setup's connections screen is in flight yet, so a change a stop cut short is
+    // finished in the setup draft before the UI answers.
+    debridmoviemapper::setup::finish_interrupted_change(&store).await;
+
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let scheduler_handle = tokio::spawn(debridmoviemapper::scheduler::run(
         app_state.clone(),
