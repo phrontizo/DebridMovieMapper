@@ -370,7 +370,9 @@ The navigation has Library, My watchlist, Search and, for an admin, Users, Finis
   A token for another debrid account, or for the other provider, moves the library there once you confirm it.
   The service then forgets the copies in the present account and deletes nothing there, and asks the new account for the same releases, about 40 an hour.
   A release the new account cannot supply (it refuses the add, fails it three times, or the copy fails its check) is given up, and a title still on a list is searched for again; the page says how many were brought over, how many given up and how many still wait.
-  A refusal that is about the token or the account rather than the release (a 401 or 403, such as a lapsed subscription) gives nothing up: the move waits and asks again at its next run, about 15 minutes later.
+  An add refused with a 401 or 403 can be about the token or the account (such as a lapsed subscription) or about the release, so the next add decides.
+  A second 401 or 403 in the same run, before another add has decided the first, gives nothing up: the move waits and asks again at its next run, about 15 minutes later.
+  An add the account takes, or refuses for its own release, means the first refusal was about the release, and it counts as one of that release's three failed adds; so does a 401 or 403 when no other release needs an add.
   A copy that holds several films is not brought over, since the new account's check would replace it with one film: it stays in the present account, the confirmation and the page say how many there are, and you can add them to the new account by hand, where the service takes them up as it does anything already in an account.
   While a move waits for releases, a token for yet another account asks for a confirmation too.
   When the library stays busy for 45 seconds, nothing is moved or saved and the page asks you to save again.

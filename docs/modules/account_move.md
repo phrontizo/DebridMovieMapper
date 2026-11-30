@@ -127,9 +127,19 @@ For each waiting release, against what the library holds (rules 32 to 34, `a_run
 - Any other release is added through the path a fetched copy takes (`AcquisitionEngine::add_release`): the listing read first, so nothing adds a hash already in the account, a staging intent claimed, and a `Pending` copy recorded with the release's request, provenance, episodes and quality, which `observe` checks and settles as any fetched copy (rule 32).
   As after any fetch, a title whose last entry left while the add ran starts leaving; a title that was on no list when the move noted it starts none.
   An add the account refuses for the release, a 4xx other than 401, 403, 408 and 429 (`ConnectionFailure::Refused`), gives the release up at once, and it is not asked for again (rule 33).
-  A 401 or a 403 is about the token or the account (a subscription that lapsed, a limit of the plan, TorBox's passing `AUTH_ERROR`), so it ends the run with a warning and the release waiting, with no failed add counted, as a busy provider does (`a_refusal_of_the_token_or_the_account_ends_the_run_and_gives_nothing_up`).
   An add that fails with no refusal (a 5xx, a 408, no answer) leaves the release waiting and counts against the run's limit; after `MAX_FAILED_ADDS` (3) such failures the release is given up, so a move always ends (`only_a_refusal_gives_a_release_up_at_once_and_three_failed_adds_give_it_up`).
   An add the provider reports busy or throttled ends the run with the release still waiting.
+
+A 401 or a 403 can be about the token or the account (a subscription that lapsed, a limit of the plan, TorBox's passing `AUTH_ERROR`) or about the release, and one answer does not say which.
+The run therefore sets the release aside, undecided and in its place, and goes on; the refused add counts against the run's limit, as any add does.
+An add made after it that the account takes, or refuses for its own release, says the account takes adds and judges releases, so the refusal was about the release: each release set aside before that add counts one failed add, and waits, or is given up at its `MAX_FAILED_ADDS`th (`a_refusal_then_an_add_taken_counts_a_failed_add_and_the_run_goes_on`, `a_refusal_then_a_refusal_of_the_next_release_counts_a_failed_add`).
+An add the account takes but whose record the store does not write decides the same way, since the account took it.
+A second 401 or 403 while a release is set aside is the token or the account: the run ends with a warning, nothing is counted against either release, and both wait for the next run (`a_refusal_of_the_token_or_the_account_ends_the_run_and_gives_nothing_up`).
+When the run has gone through every waiting release and no other one needs an add, each being settled or asked for and waiting for its check, there is nothing to compare with, and each release still set aside counts one failed add (`the_last_release_refused_with_a_403_is_given_up_after_three_runs`).
+A release set aside stays undecided, with nothing counted, when the run stops early, for a busy provider or for a switch that waits, and when another release still needs an add: one past the run's limit, one whose add could not start, or one whose add failed with no refusal, which says nothing of the account (`a_refusal_at_the_runs_limit_is_decided_by_the_next_run`, `a_refusal_then_an_add_that_fails_leaves_it_undecided`).
+An account that refuses every add therefore gives up none of the releases while two or more need an add, and the move waits for the token or the account to be put right.
+A release that the account refuses while it takes other adds is given up at its `MAX_FAILED_ADDS`th refusal, so it never holds the move up (`a_release_refused_with_a_403_in_three_runs_is_given_up_and_the_move_goes_on`).
+The one release left needing an add is given up the same way, whatever the refusals were about, since nothing is left to compare it with.
 
 A release is given up once and leaves the state; its title, if still on a list, is then fetched by the list rules as any listed title the library lacks.
 While a release waits, the reconcile run does not fetch its title and the episode monitor does not fetch its show (`waiting_titles`, `tasks.md`, `the_reconcile_run_fetches_a_given_up_title_and_not_a_waiting_one`).
@@ -149,7 +159,9 @@ The page's line and its button are `ui.md`'s.
 
 The module logs counts, release hashes and TMDB ids, never a token, an address or an account id.
 A switch logs at info how many releases wait, and each run that handled something how many were brought over, given up and still wait.
-An add the new account refuses with a 401 or a 403 logs a warning with the status and the release's hash.
+A 401 or a 403 counted against its release logs one line at info with the release's hash, the status and its count of failed adds out of `MAX_FAILED_ADDS`, adding "given up" at the last.
+A second 401 or 403 while a release is set aside logs one warning that the new account refused two adds in a row, which is about the token or the account, and that the rest waits for the next run.
+A refusal set aside logs only at debug.
 
 ## Tests
 
