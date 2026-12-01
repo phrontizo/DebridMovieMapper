@@ -874,23 +874,29 @@ The browser suite loads the pages in Chromium, Firefox and WebKit, so it also ch
 Its specs are in `ui-tests/`, and `browser.rs`, a test-only module (`#[cfg(test)] mod browser`), serves the pages they load; `docs/development.md` says how to run it.
 
 `browser.rs` holds one ignored test, `the_pages_work_in_real_browsers`, which builds the suite's Docker image and runs Playwright in it against a control endpoint on loopback.
-A spec file asks that endpoint for a fresh scenario before its first test in each worker, with `POST /scenario/household` or `POST /scenario/setup`, so it starts from a known state whatever ran before it and in whichever browser.
-The answer is JSON: the scenario's address, the users with their passwords, a session for the admin and one for a member, and each title's page and name.
-Each scenario is the real `UiService` on a loopback port of its own, over an in-memory store built in code as the page tests build theirs (`test_support::before_setup_on`).
-Every outside service is a stub on loopback, so a scenario reads nothing from the environment or `.env` and sends nothing to TMDB, a debrid service, Jellyfin or Trakt.
+A spec file asks that endpoint for a fresh scenario before its first test in each worker, with `POST /scenario/household`, `POST /scenario/setup` or `POST /scenario/setup-reading`, so it starts from a known state whatever ran before it and in whichever browser.
+The answer is JSON that always holds the scenario's address.
+For the household it also holds the users with their passwords, a session for the admin and one for a member, each title's page and name, and the three searches; for setup, the stored Trakt name and the film its finished titles screen offers.
+Each scenario is the real `UiService` on a loopback port of its own, over an in-memory store built in code with the page tests' helpers, and a state built as the service builds its own: the configuration from the stored settings record, and one set of clients in `Connections` that the pages and the engine share.
+Every outside service is a stub on loopback: TMDB and its image host; the release search, which the stored record names as the release search's address and as its proxy; and the debrid service and TMDB that a connection's test reaches.
+Every provider client and every release search client a save builds is sent to the stubs too (`Connections::send_to`, `Connections::send_search_to`, `connections.md`), so no client of a fixture can reach an outside service, whatever a spec saves or clears.
+A scenario reads nothing from the environment or `.env`.
+`every_client_of_a_scenario_sends_to_loopback_only` checks where each client sends, before and after each save a spec can make without typing an address, the release search's address and proxy cleared among them.
 The browsers ask for `127.0.0.1`, an IP literal, which the `Host` check always accepts, so the scenarios set no `UI_ALLOWED_HOSTS`.
 A path outside `/ui` answers 404 there.
 
 The `household` scenario has setup finished and three users: the admin Alex and the members Jo and James, two names with one initial.
 Its library holds a film all three list; one Alex took off their list yesterday, which is on no list and leaving; one Jo listed that the library does not hold yet; one a search has not found; one Alex keeps forever; a copy that holds three films; an item DMM could not identify; a film with a very long name, one with no poster and one whose poster answers 404.
-It also holds an ended show Alex has watched to the end, which is a row of the Finished titles page; a show under way with 6 of its 12 aired episodes watched; a running show whose next season has a day; and a show whose one copy is still downloading, at 42%.
+It also holds an ended show Alex had watched to the end before setup put it on Alex's list, as setup writes such an entry, counting from setup, so it stays there and is a row of the Finished titles page; a show under way with 6 of its 12 aired episodes watched; a running show whose next season has a day; and a show whose one copy is still downloading, at 42%.
+Each copy the debrid service lists has its files: one for a film, one for each episode of a show, three for the copy of three films.
 Alex's watchlist has an entry in "Left your list in the last 7 days".
 The stub of TMDB finds five titles for "harbour", none for "zzzz", and refuses "fail" with a 401, which the client does not retry.
 It answers the details of the titles the library does not hold, and its image host draws every poster as a plain coloured rectangle, a PNG the module writes itself, and answers 404 for `missing.jpg`.
-The release search offers one 1080p release for any title, so a title's availability box has an answer.
-The `setup` scenario is a database in which setup has not started: the settings record an environment with the stubs' TorBox token and TMDB key would seed, three films in the library with the first read done, and a stored Trakt name, `sam`, whose lists hold two of the films, one of them watched.
+The release search stub finds one 1080p release for any title, so a title's availability box has an answer.
+The stored record names the account the stub says the token belongs to, as setup leaves it.
+The `setup` scenario is a database in which setup has not started: the settings record an environment with the stubs' connections would seed, three films in the library with the first read done, and a stored Trakt name, `sam`, whose lists hold two of the films, one of them watched.
 Walked with its suggestions, setup shows each of its eight screens, and the finished titles screen offers that one film.
-The connections screen's tests of the token and the key go to a stub (`Connections::send_to`).
+The `setup-reading` scenario is the same at the library step while the first read of the library runs, 342 of 1,210 checked.
 `browser.rs` also has ordinary tests, which check in-process that the scenarios hold what the specs rely on.
 
 The specs check, in each of the four projects, that:
@@ -901,7 +907,7 @@ The specs check, in each of the four projects, that:
 - the Grid and Rows switch changes the view, and the choice survives a reload;
 - a title's page fills its "What is available to download" box from the fragment route;
 - a poster whose address fails becomes the plain block with the title's name, on a title's page and on a card;
-- a second press of a submit button sends no second request;
+- a second press of a submit button, while the first form is held on its way, sends no second request, and without `app.js` the same two presses send it twice;
 - with JavaScript off the pages load, a form posts and redirects, the view switch is absent and the availability link works as a plain link;
 - setup can be walked from its first screen to "Finish setup", after which its admin signs in;
 - a Settings save the page refuses marks the refused field and says why beside it.
@@ -910,6 +916,7 @@ The pages keep the policy they send.
 Playwright's own scripts and axe run through each browser's debugging protocol, which the policy does not govern, so no spec loosens it.
 A violation is caught with the `securitypolicyviolation` event, from a script Playwright adds to each document, and one spec sets a violation off on purpose to show it is caught.
 
-The specs for findings 1, 2, 3, 4, 9, 10 and 11 of the audit of 30 November 2026 measure what the audit could only work out from the stylesheet: the contrast of the text, the edges of the controls, the size of touch targets on a phone, the names behind the listers' initials, the focus outline of a refused Settings field, what a phone shows of a title's page on its first screen, and the pages that scroll sideways at 320 and 360 pixels.
-Each is marked as expected to fail, and keeps what it measured in `target/ui-tests/measure/`.
-A screenshot spec saves every page of both scenarios in each project, in light and in dark.
+The specs for findings 1, 2, 3, 4, 9, 10 and 11 of the audit of 30 November 2026 measure what the audit could only work out from the stylesheet: the contrast of the text, the edges of the controls, the size of touch targets on a phone, the names behind the listers' initials, the focus outline of a refused Settings field, what a phone shows of a title's page on its first screen, and, at 320 and 360 pixels, the pages that scroll sideways and the controls a box that scrolls on its own hides.
+Each keeps what it measured in `target/ui-tests/measure/`, checks that it measured something, and only then marks itself as expected to fail.
+A screenshot spec saves every page of the scenarios in each project, in light and in dark.
+The specs that go through every page take setup's library step during the first read without its `Refresh` header, so it does not load again under a measurement.

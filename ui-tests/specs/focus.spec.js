@@ -1,6 +1,7 @@
 // Finding 9 of the audit: on the Settings page, a refused field that takes focus from the keyboard
-// shows an outline at least 2 pixels wide in the accent colour. Expected to fail until the task
-// that mends it removes the mark.
+// shows an outline at least 2 pixels wide in the accent colour. The spec keeps what it measured
+// and only then marks itself as expected to fail, until the task that mends the finding removes
+// the mark.
 import { test, expect } from '@playwright/test';
 import { keep } from '../lib/measure.js';
 import { at, scenario, signIn } from '../lib/scenario.js';
@@ -14,7 +15,7 @@ function rgb(text) {
   return text.trim();
 }
 
-test.fail('finding 9: a refused Settings field focused from the keyboard has a 2 pixel outline in the accent colour', async ({ page, context }, testInfo) => {
+test('finding 9: a refused Settings field focused from the keyboard has a 2 pixel outline in the accent colour', async ({ page, context }, testInfo) => {
   await signIn(context, s, 'admin');
   await page.goto(at(s, '/ui/settings'));
   await page.getByLabel('Library scan interval, in seconds').fill('9');
@@ -43,8 +44,9 @@ test.fail('finding 9: a refused Settings field focused from the keyboard has a 2
     });
   }
   await keep(testInfo, 'finding-9', measured);
+  for (const m of Object.values(measured)) expect(m.focusVisible).toBe(true);
+  test.fail(true, 'finding 9');
   for (const m of Object.values(measured)) {
-    expect(m.focusVisible).toBe(true);
     expect(m.outlineStyle).not.toBe('none');
     expect(parseFloat(m.outlineWidth)).toBeGreaterThanOrEqual(2);
     expect(m.outlineColor).toBe(rgb(m.accent));

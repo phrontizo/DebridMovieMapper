@@ -343,7 +343,7 @@ impl Replacement {
         let search = if inputs.search == built.search {
             Change::Keep
         } else {
-            Change::Put(search_client(&inputs.search)?)
+            Change::Put(at.search(&inputs.search)?)
         };
         let jellyfin = if inputs.jellyfin == built.jellyfin {
             Change::Keep
@@ -360,10 +360,11 @@ impl Replacement {
     }
 }
 
-/// Where the clients this module builds for the provider and for TMDB's key test send their
-/// requests: the provider's and TMDB's own addresses. A test points them at loopback servers
-/// instead (`Connections::send_to`), so that no test of the Settings page reaches a real
-/// provider or TMDB; outside the tests it holds nothing.
+/// Where the clients this module builds for the provider, for TMDB's key test and for the
+/// release search send their requests: the addresses the settings give. A test points them at
+/// loopback servers instead (`Connections::send_to`, `Connections::send_search_to`), so that no
+/// test of the Settings page, and no fixture of the browser suite, reaches a real provider, TMDB
+/// or release search; outside the tests it holds nothing.
 #[derive(Clone, Default)]
 pub(crate) struct Endpoints {
     /// The base address a test's provider clients send to, in place of the provider's.
@@ -372,16 +373,35 @@ pub(crate) struct Endpoints {
     /// The base address a test's TMDB key check sends to, in place of TMDB's.
     #[cfg(test)]
     tmdb: Option<String>,
+    /// The base address a test's release search clients send to, in place of the one the
+    /// settings give (`scraper::search_base_url`), whose proxy and interval they keep.
+    #[cfg(test)]
+    search: Option<String>,
 }
 
 impl Endpoints {
-    /// Every client sent to `base`, a loopback server.
+    /// Every client sent to `base`, a loopback server, but the release search.
     #[cfg(test)]
     fn at(base: &str) -> Self {
         Self {
             debrid: Some(base.to_string()),
             tmdb: Some(base.to_string()),
+            search: None,
         }
+    }
+
+    /// The release search `search` describes, or none ([`search_client`]). In a test whose
+    /// release search is sent to a loopback server, the client is built at that server's address
+    /// instead, with the proxy and the interval `search` gives.
+    fn search(&self, search: &Option<SearchInputs>) -> Result<Option<Arc<dyn Scraper>>, AppError> {
+        #[cfg(test)]
+        if let (Some(base_url), Some(inputs)) = (&self.search, search) {
+            return search_client(&Some(SearchInputs {
+                base_url: base_url.clone(),
+                ..inputs.clone()
+            }));
+        }
+        search_client(search)
     }
 
     /// The provider client for `kind` and `token`. A token no HTTP header can carry is the error,
@@ -830,13 +850,23 @@ impl Connections {
     /// in place of the provider's and TMDB's own addresses.
     #[cfg(test)]
     pub(crate) fn send_to(&self, debrid: Option<&str>, tmdb: Option<&str>) {
-        *self
+        let mut endpoints = self
             .endpoints
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Endpoints {
-            debrid: debrid.map(str::to_string),
-            tmdb: tmdb.map(str::to_string),
-        };
+            .unwrap_or_else(PoisonError::into_inner);
+        endpoints.debrid = debrid.map(str::to_string);
+        endpoints.tmdb = tmdb.map(str::to_string);
+    }
+
+    /// From now on, build every release search client a save builds at the loopback server at
+    /// `search`, in place of the address the settings give, with the proxy and the interval they
+    /// give.
+    #[cfg(test)]
+    pub(crate) fn send_search_to(&self, search: Option<&str>) {
+        self.endpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .search = search.map(str::to_string);
     }
 
     /// Rule 12 for the provider token: read the account the token of `kind` belongs to, with a
@@ -2158,5 +2188,130 @@ mod tests {
         );
         assert!(same(&c.provider.get(), &Some(provider)));
         assert!(c.ready());
+    }
+
+    /// The release search inputs of each kind: none set; an address the settings give; the
+    /// address cleared, so Torrentio's own for the token; a proxy beside an address; and an
+    /// address no client can be built from.
+    fn search_inputs() -> Vec<Option<SearchInputs>> {
+        let at = |base_url: String, proxy: Option<&str>| {
+            Some(SearchInputs {
+                base_url,
+                proxy: proxy.map(str::to_string),
+                min_interval_ms: 1_000,
+            })
+        };
+        let torrentio =
+            crate::scraper::search_base_url(None, Some((ProviderKind::TorBox, TOKEN))).unwrap();
+        vec![
+            None,
+            at("https://addon.example".into(), None),
+            at(torrentio, None),
+            at(
+                "https://addon.example".into(),
+                Some("http://proxy.lan:3128"),
+            ),
+            at("ftp://addon.example".into(), None),
+        ]
+    }
+
+    /// With no release search sent elsewhere, `Endpoints::search` builds the client
+    /// `search_client` builds, for every kind of input. The addresses are compared, never shown:
+    /// Torrentio's holds the token.
+    #[test]
+    fn without_a_redirect_the_release_search_is_the_one_its_inputs_give() {
+        for (i, inputs) in search_inputs().into_iter().enumerate() {
+            match (Endpoints::default().search(&inputs), search_client(&inputs)) {
+                (Ok(ours), Ok(theirs)) => {
+                    let (ours, theirs) = (
+                        ours.and_then(|c| c.base_url()),
+                        theirs.and_then(|c| c.base_url()),
+                    );
+                    assert!(ours == theirs, "input {i}: the clients' addresses differ");
+                }
+                (Err(_), Err(_)) => {}
+                _ => panic!("input {i}: one built a client and the other refused"),
+            }
+        }
+    }
+
+    /// With the release search sent to a loopback server, `Endpoints::search` builds its client
+    /// at that server for every input that asks for one, also when the address was cleared, and
+    /// keeps what the inputs ask for: the proxy, which every request goes through, and the
+    /// interval between two searches.
+    #[tokio::test]
+    async fn a_redirected_release_search_keeps_its_proxy_and_its_interval() {
+        let answer = || Reply::json(200, r#"{"streams":[]}"#);
+        let (stub, proxy) = (
+            serve_fn(move |_| answer()).await,
+            serve_fn(move |_| answer()).await,
+        );
+        let at = Endpoints {
+            search: Some(stub.base.clone()),
+            ..Endpoints::default()
+        };
+        for (i, inputs) in search_inputs().into_iter().enumerate().take(4) {
+            let built = at.search(&inputs).unwrap();
+            match inputs {
+                None => assert!(built.is_none(), "input {i}"),
+                Some(_) => assert!(
+                    built.and_then(|c| c.base_url()).as_deref() == Some(stub.base.as_str()),
+                    "input {i}: the client is not at the loopback server"
+                ),
+            }
+        }
+
+        let torrentio =
+            crate::scraper::search_base_url(None, Some((ProviderKind::TorBox, TOKEN))).unwrap();
+        let client = at
+            .search(&Some(SearchInputs {
+                base_url: torrentio,
+                proxy: Some(proxy.base.clone()),
+                min_interval_ms: 400,
+            }))
+            .unwrap()
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        for imdb in ["tt0000001", "tt0000002"] {
+            client
+                .find(imdb, MediaKind::Movie, None, None)
+                .await
+                .unwrap();
+        }
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_millis(400) && took < Duration::from_millis(1_000),
+            "the second search waited {took:?}, not the 400 ms asked for"
+        );
+        assert!(stub.heads().is_empty(), "a search went round the proxy");
+        let through = proxy.heads();
+        assert_eq!(through.len(), 2);
+        for (head, imdb) in through.iter().zip(["tt0000001", "tt0000002"]) {
+            let line = format!("GET {}/stream/movie/{imdb}.json ", stub.base);
+            assert!(head.starts_with(&line), "{head}");
+        }
+    }
+
+    /// `send_search_to` sends the release search a save builds to the loopback server, and a later
+    /// `send_to` keeps it there.
+    #[tokio::test]
+    async fn send_search_to_sends_every_release_search_a_save_builds_to_loopback() {
+        let c = Connections::with_clients(
+            &config("tb", None),
+            None,
+            Arc::new(TmdbClient::offline().await),
+            None,
+            None,
+        );
+        c.send_search_to(Some("http://127.0.0.1:9"));
+        c.send_to(Some("http://127.0.0.1:9"), Some("http://127.0.0.1:9"));
+        let mut cleared = config("tb", None);
+        cleared.acquisition.scraper_addon_url = None;
+        cleared.acquisition.scraper_min_interval_ms = 1_234;
+        c.apply(&cleared).unwrap();
+        assert!(
+            c.scraper.base_url().as_deref() == Some("http://127.0.0.1:9"),
+            "the release search is not at the loopback server"
+        );
     }
 }

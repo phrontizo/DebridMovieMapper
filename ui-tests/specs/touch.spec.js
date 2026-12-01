@@ -1,6 +1,7 @@
 // Finding 3 of the audit: on a phone every control is at least 44 CSS pixels high, and two buttons
-// on one card are at least 8 pixels apart. Expected to fail until the task that mends it removes
-// the mark.
+// on one card, or in one line of a title page's box, are at least 8 pixels apart. The spec keeps
+// what it measured, checks that it measured every kind of control, and only then marks itself as
+// expected to fail, until the task that mends the finding removes the mark.
 import { test, expect } from '@playwright/test';
 import { targetSizes } from '../lib/inpage.js';
 import { keep } from '../lib/measure.js';
@@ -12,17 +13,23 @@ const s = scenario(test, 'household');
 const TALL = 44;
 const APART = 8;
 
-test.fail('finding 3: on a phone every control is 44 pixels high and two buttons on a card are 8 apart', async ({ page, context, isMobile }, testInfo) => {
+test('finding 3: on a phone every control is 44 pixels high and two buttons side by side are 8 apart', async ({ page, context, isMobile }, testInfo) => {
   test.skip(!isMobile, 'measured on the two phone projects');
   test.setTimeout(SURVEY_TIMEOUT);
   const short = [];
   const close = [];
-  let measured = 0;
+  const measured = {};
+  const gapsMeasured = {};
   await surveyEveryPage(page, context, s, async (name) => {
     const { found, gaps } = await page.evaluate(targetSizes);
-    measured += found.length;
-    for (const target of found.filter((t) => t.height < TALL)) short.push({ page: name, ...target, under: Math.round((TALL - target.height) * 10) / 10 });
-    for (const gap of gaps.filter((g) => g.gap < APART)) close.push({ page: name, ...gap });
+    for (const target of found) {
+      measured[target.kind] = (measured[target.kind] ?? 0) + 1;
+      if (target.height < TALL) short.push({ page: name, ...target, under: Math.round((TALL - target.height) * 10) / 10 });
+    }
+    for (const gap of gaps) {
+      gapsMeasured[gap.where] = (gapsMeasured[gap.where] ?? 0) + 1;
+      if (gap.gap < APART) close.push({ page: name, ...gap });
+    }
   });
   // One line for each kind of control, size and name, with the pages it is on.
   const lines = new Map();
@@ -39,8 +46,30 @@ test.fail('finding 3: on a phone every control is 44 pixels high and two buttons
     k.lowest = Math.min(k.lowest, t.height);
     k.highest = Math.max(k.highest, t.height);
   }
-  const gaps = [...new Set(close.map((c) => c.gap))].sort((a, b) => a - b);
-  await keep(testInfo, 'finding-3', { measured, byKind, short: [...lines.values()], cardGaps: gaps, close });
+  const gapSizes = {};
+  for (const c of close) (gapSizes[c.where] ??= new Set()).add(c.gap);
+  await keep(testInfo, 'finding-3', {
+    measured,
+    gapsMeasured,
+    byKind,
+    short: [...lines.values()],
+    gaps: Object.fromEntries(Object.entries(gapSizes).map(([k, v]) => [k, [...v].sort((a, b) => a - b)])),
+    close,
+  });
+  for (const kind of [
+    'button',
+    'navigation link',
+    'filter pill',
+    'view switch',
+    'select',
+    'text box',
+    'checkbox label',
+    'standalone link',
+  ]) {
+    expect(measured[kind] ?? 0, kind).toBeGreaterThan(0);
+  }
+  for (const where of ['card', 'box']) expect(gapsMeasured[where] ?? 0, `gaps on a ${where}`).toBeGreaterThan(0);
+  test.fail(true, 'finding 3');
   expect(short).toEqual([]);
   expect(close).toEqual([]);
 });

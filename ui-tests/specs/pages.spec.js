@@ -4,6 +4,7 @@
 import { test, expect } from '@playwright/test';
 import { BROKEN_POSTER, POLICY, householdPages, signInPage } from '../lib/pages.js';
 import { at, scenario, signIn } from '../lib/scenario.js';
+import { loadImages } from '../lib/survey.js';
 import { watchPage } from '../lib/watch.js';
 
 const s = scenario(test, 'household');
@@ -22,6 +23,8 @@ async function loadsCleanly(page, path) {
   const resp = await page.goto(at(s, path));
   expect(resp.status()).toBe(200);
   expect(resp.headers()['content-security-policy']).toBe(POLICY);
+  // Every poster, also one below the fold that would load only once scrolled to.
+  await loadImages(page);
   await page.waitForLoadState('networkidle');
 
   const css = await page.locator('link[rel="stylesheet"]').getAttribute('href');

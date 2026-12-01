@@ -3,25 +3,34 @@
 //! The suite runs Playwright in its Docker image and loads the pages in Chromium, Firefox and
 //! WebKit. The pages it loads are served from here: each scenario is the real [`UiService`] on a
 //! loopback port, over an in-memory store built in code as the page tests build theirs, with every
-//! outside service a stub on loopback. Nothing here reads the environment or `.env`, holds a real
-//! token, or sends a request to TMDB, a debrid service, Jellyfin or Trakt.
+//! outside service a stub on loopback: TMDB and its image host, the release search, and the
+//! debrid service and TMDB that a connection's test reaches. Every client a save builds goes to the
+//! stubs as well (`Connections::send_to`, `Connections::send_search_to`), so no client of a
+//! fixture can reach an outside service, whatever a spec saves; nothing here reads the environment
+//! or `.env`, or holds a real token. `every_client_of_a_scenario_sends_to_loopback_only` checks
+//! where each client sends, before and after each save a spec can make.
 //!
 //! The specs ask the control endpoint for a fresh scenario, once for each spec file in each
 //! worker, so each file starts from a known state whatever ran before it and in whichever
-//! browser: `POST /scenario/household` or `POST /scenario/setup` starts one and answers its
-//! address and what the specs need to know of it, as JSON.
+//! browser: `POST /scenario/household`, `POST /scenario/setup` or `POST /scenario/setup-reading`
+//! starts one and answers its address and what the specs need to know of it, as JSON.
 
 use crate::acquire::{AcquisitionEngine, HttpProber, TmdbTitleValidator};
-use crate::release::{QualitySummary, RawCandidate};
-use crate::scraper::{MediaKind, MockScraper};
+use crate::app_state::{AppState, FirstScan};
+use crate::config::{ConfigHandle, EnvOnly};
+use crate::connections::Connections;
+use crate::provider::{DebridProvider, MockProvider};
+use crate::release::QualitySummary;
+use crate::scraper::{MediaKind, Scraper, TorrentioScraper};
 use crate::settings::Settings;
+use crate::setup::SetupStep;
 use crate::store::{
     movie_slot, AcquireRequest, OwnedRecord, OwnedStatus, Provenance, ProvenanceEntry, Store,
     WantedRecord, WantedSources, WatchedState,
 };
 use crate::titles::{utc_date, TitleRecord, TITLE_DETAILS_VERSION};
 use crate::tmdb_client::{LastSeason, NextEpisode, ShowStatus, TmdbClient};
-use crate::ui::test_support::{before_setup_on, person, session};
+use crate::ui::test_support::{person, put_draft, session};
 use crate::ui::{is_ui_path, UiService};
 use crate::users::{Role, UserRecord};
 use crate::vfs::{MediaMetadata, MediaType};
@@ -37,15 +46,20 @@ use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
-/// The tag the suite's image is built under.
+/// The tag the suite's image is built under. The run uses the image's id, so two checkouts that
+/// build at once each run their own specs.
 const IMAGE: &str = "dmm-ui-tests";
 
 /// A day, in seconds.
 const DAY: u64 = 86_400;
+
+/// The account the debrid service stub says every `tb…` token belongs to.
+const ACCOUNT: &str = "7340001";
 
 // ── loopback servers ─────────────────────────────────────────────────────────
 
@@ -77,6 +91,37 @@ where
         }
     });
     base
+}
+
+/// A stub of an outside service on loopback: its address, and the target (path and query) of
+/// each request it was sent, so a test can see who reached it.
+#[derive(Clone)]
+struct Stub {
+    base: String,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl Stub {
+    /// Start a stub that answers with `handler`.
+    async fn start<H, F>(handler: H) -> Stub
+    where
+        H: Fn(Request<Incoming>) -> F + Clone + Send + Sync + 'static,
+        F: Future<Output = Response<Full<Bytes>>> + Send + 'static,
+    {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let base = serve(move |req: Request<Incoming>| {
+            log.lock().unwrap().push(req.uri().to_string());
+            handler(req)
+        })
+        .await;
+        Stub { base, seen }
+    }
+
+    /// The targets of the requests sent so far.
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
 }
 
 /// An answer of `status` with `body` as `content_type`.
@@ -129,7 +174,7 @@ fn png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
     let mut header = Vec::with_capacity(13);
     header.extend_from_slice(&width.to_be_bytes());
     header.extend_from_slice(&height.to_be_bytes());
-    // 8 bits a channel, RGB, deflate, no filter method beyond the standard, no interlace.
+    // 8 bits a channel, RGB, deflate, the standard filters, no interlace.
     header.extend_from_slice(&[8, 2, 0, 0, 0]);
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
     for (kind, data) in [(b"IHDR", header), (b"IDAT", zlib), (b"IEND", Vec::new())] {
@@ -183,8 +228,8 @@ const POSTER_COLOURS: [[u8; 3]; 8] = [
 
 /// The stub of TMDB's image host: every poster a plain rectangle in a colour its file name picks,
 /// and `missing.jpg` a 404, as a poster whose address fails.
-async fn image_host() -> String {
-    serve(|req: Request<Incoming>| async move {
+async fn image_host() -> Stub {
+    Stub::start(|req: Request<Incoming>| async move {
         let file = req
             .uri()
             .path()
@@ -306,13 +351,19 @@ fn imdb_of(id: u64) -> String {
     format!("tt{id:07}")
 }
 
+/// The keys TMDB gives a film's or a show's name and first date, as its results and details
+/// carry them.
+fn name_and_date_keys(media_type: &MediaType) -> (&'static str, &'static str) {
+    match media_type {
+        MediaType::Movie => ("title", "release_date"),
+        MediaType::Show => ("name", "first_air_date"),
+    }
+}
+
 /// What TMDB answers for `known`'s details: the movie or show, with its external ids and videos
 /// appended, as `TmdbClient::title_card` and `TmdbClient::details` read them.
 fn details_of(known: &Known) -> Value {
-    let (name_key, date_key) = match known.media_type {
-        MediaType::Movie => ("title", "release_date"),
-        MediaType::Show => ("name", "first_air_date"),
-    };
+    let (name_key, date_key) = name_and_date_keys(&known.media_type);
     let mut body = json!({
         "id": known.id,
         name_key: known.name,
@@ -337,14 +388,29 @@ fn details_of(known: &Known) -> Value {
 /// found, one for [`SEARCH_FAILING`] is refused with a 401 (a client error, which the client does
 /// not retry), and any other finds nothing. The details of a title the library does not hold come
 /// from [`KNOWN`]; anything else answers 404, which a page reads as TMDB having no newer record.
-async fn tmdb_stub() -> String {
-    serve(|req: Request<Incoming>| async move {
+/// The key check (`/authentication`) passes a key that starts with `k`, as the fixtures' do.
+async fn tmdb_stub() -> Stub {
+    Stub::start(|req: Request<Incoming>| async move {
         let path = req.uri().path().to_string();
         let query = query_of(&req);
-        let searched = query
-            .iter()
-            .find(|(k, _)| k == "query")
-            .map(|(_, v)| v.to_lowercase());
+        let value = |name: &str| {
+            query
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        };
+        if path == "/authentication" {
+            return match value("api_key") {
+                Some(key) if key.starts_with('k') => {
+                    json_reply(StatusCode::OK, &json!({"success": true, "status_code": 1}))
+                }
+                _ => json_reply(
+                    StatusCode::UNAUTHORIZED,
+                    &json!({"status_code": 7, "status_message": "Invalid API key"}),
+                ),
+            };
+        }
+        let searched = value("query").map(|q| q.to_lowercase());
         let search = match path.as_str() {
             "/search/movie" => Some(MediaType::Movie),
             "/search/tv" => Some(MediaType::Show),
@@ -357,6 +423,7 @@ async fn tmdb_stub() -> String {
                     &json!({"status_code": 7, "status_message": "Invalid API key"}),
                 );
             }
+            let (name_key, date_key) = name_and_date_keys(&media_type);
             let results: Vec<Value> = KNOWN
                 .iter()
                 .filter(|k| k.found && k.media_type == media_type)
@@ -364,8 +431,8 @@ async fn tmdb_stub() -> String {
                 .map(|k| {
                     json!({
                         "id": k.id,
-                        "title": k.name,
-                        "release_date": format!("{}-04-12", k.year),
+                        name_key: k.name,
+                        date_key: format!("{}-04-12", k.year),
                         "poster_path": k.poster,
                         "overview": format!("What happens in {}.", k.name),
                         "popularity": k.popularity,
@@ -395,56 +462,199 @@ async fn tmdb_stub() -> String {
     .await
 }
 
-/// The stub a connection's test reaches in setup: TorBox, which takes the token `tb` (the
-/// settings record's) and lists an empty account, and TMDB, which takes the key `k`.
-async fn connection_stub() -> String {
-    serve(|req: Request<Incoming>| async move {
-        let bearer = req
+// ── the debrid service and the release search ──────────────────────────────────
+
+/// The stub of TorBox that a token's test and a new provider client reach: a token that starts
+/// with `tb` belongs to the account [`ACCOUNT`], which holds nothing, and any other is refused.
+async fn torbox_stub() -> Stub {
+    Stub::start(|req: Request<Incoming>| async move {
+        let ours = req
             .headers()
             .get(hyper::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            == Some("Bearer tb");
+            .is_some_and(|v| v.starts_with("Bearer tb"));
         let path = req.uri().path().to_string();
-        let key = query_of(&req)
-            .into_iter()
-            .any(|(k, v)| k == "api_key" && v == "k");
-        match path.as_str() {
-            "/authentication" if key => {
-                json_reply(StatusCode::OK, &json!({"success": true, "status_code": 1}))
-            }
-            "/user/me" if bearer => json_reply(
-                StatusCode::OK,
-                &json!({"success": true, "data": {"id": 7_340_001}}),
-            ),
-            p if bearer && p.starts_with("/torrents/mylist") => {
-                json_reply(StatusCode::OK, &json!({"success": true, "data": []}))
-            }
-            _ if path == "/authentication" || !bearer => json_reply(
+        if !ours {
+            return json_reply(
                 StatusCode::UNAUTHORIZED,
                 &json!({"success": false, "error": "BAD_TOKEN", "detail": "", "data": null}),
+            );
+        }
+        match path.as_str() {
+            "/user/me" => json_reply(
+                StatusCode::OK,
+                &json!({"success": true, "data": {"id": ACCOUNT.parse::<u64>().unwrap()}}),
             ),
+            p if p.starts_with("/torrents/mylist") => {
+                json_reply(StatusCode::OK, &json!({"success": true, "data": []}))
+            }
             _ => json_reply(StatusCode::NOT_FOUND, &json!({})),
         }
     })
     .await
 }
 
-// ── the scenarios ────────────────────────────────────────────────────────────
-
-/// A scenario: the UI to serve, and what the specs need to know of it.
-struct Scenario {
-    ui: UiService,
-    json: Value,
+/// The release a search finds for any title: one 1080p WEB-DL.
+fn release_stream() -> Value {
+    json!({
+        "name": "Torrentio\n1080p",
+        "title": "Some.Title.2021.1080p.WEB-DL.x264\nRD+",
+        "infoHash": "c".repeat(40),
+        "fileIdx": 0,
+        "behaviorHints": {"filename": "Some.Title.2021.1080p.WEB-DL.x264.mkv"},
+    })
 }
 
-/// The settings record an environment with the stubs' token and key seeds: TorBox's token `tb`
-/// and the TMDB key `k`, every other value at its default.
-fn seeded() -> Settings {
+/// The stub of the release search: an addon whose every search finds [`release_stream`]. The
+/// scenarios' settings record names it as the release search address and as its proxy, which it
+/// answers as well: a request for the stub sent through it as a proxy carries the stub's address
+/// in full, and its path is the same. Every client a save builds is sent here too
+/// (`Connections::send_search_to`), so a save that clears the address or the proxy still
+/// searches here.
+async fn search_stub() -> Stub {
+    Stub::start(|req: Request<Incoming>| async move {
+        let path = req.uri().path();
+        if path.starts_with("/stream/") && path.ends_with(".json") {
+            json_reply(StatusCode::OK, &json!({"streams": [release_stream()]}))
+        } else if path == "/manifest.json" {
+            json_reply(
+                StatusCode::OK,
+                &json!({"id": "stub", "resources": ["stream"]}),
+            )
+        } else {
+            json_reply(StatusCode::NOT_FOUND, &json!({}))
+        }
+    })
+    .await
+}
+
+// ── the app ──────────────────────────────────────────────────────────────────
+
+/// The stubs a scenario's clients send to.
+#[derive(Clone)]
+struct Stubs {
+    tmdb: Stub,
+    images: Stub,
+    torbox: Stub,
+    search: Stub,
+}
+
+impl Stubs {
+    async fn start() -> Stubs {
+        Stubs {
+            tmdb: tmdb_stub().await,
+            images: image_host().await,
+            torbox: torbox_stub().await,
+            search: search_stub().await,
+        }
+    }
+}
+
+/// The settings record an environment with the stubs' connections seeds: TorBox's token `tb`, the
+/// TMDB key `k`, and the release search stub as the release search's address and its proxy, every
+/// other value at its default.
+fn seeded(stubs: &Stubs) -> Settings {
     let mut s = Settings::default();
     s.debrid.provider = Some("torbox".into());
     s.debrid.token = Some("tb".into());
+    s.debrid.scraper_addon_url = Some(format!("{}/manifest.json", stubs.search.base));
+    s.debrid.scraper_proxy_url = Some(stubs.search.base.clone());
     s.tmdb.api_key = Some("k".into());
     s
+}
+
+/// The environment-only values of a scenario: none set.
+fn no_environment() -> EnvOnly {
+    EnvOnly::from_parts(None, None, None, None, None)
+}
+
+/// The service's state over `store` with `settings` stored, built as the service builds it: the
+/// configuration from the record, and one set of clients, held in `Connections`, that the jobs, the
+/// engine and the pages share. The provider is a `MockProvider` for account [`ACCOUNT`]; TMDB, its
+/// image host and the release search are the stubs. A connection's test, every provider client and
+/// every release search client a save builds go to the stubs too (`Connections::send_to`,
+/// `Connections::send_search_to`), so no save, whatever it keeps or clears, gives the scenario a
+/// client that reaches past loopback. Setup is left as `settings` and the store say, and the first
+/// read of the library is done.
+async fn fixture_app(store: Store, settings: &Settings, stubs: &Stubs) -> AppState {
+    crate::settings::save(&store, settings).await.unwrap();
+    let env = no_environment();
+    let config = ConfigHandle::new(settings.to_config(&env));
+    let built = config.get();
+    let tmdb = Arc::new(
+        TmdbClient::with_base_url(
+            built.tmdb_api_key.clone().unwrap_or_default(),
+            stubs.tmdb.base.clone(),
+        )
+        .unwrap()
+        .with_image_base(stubs.images.base.clone()),
+    );
+    let mock = MockProvider::default();
+    *mock.account_id.lock().unwrap() = Some(ACCOUNT.to_string());
+    let search = TorrentioScraper::from_base_url(
+        stubs.search.base.clone(),
+        crate::scraper::build_http_client(built.acquisition.scraper_proxy_url.as_deref()).unwrap(),
+    )
+    .with_min_interval(std::time::Duration::from_millis(
+        built.acquisition.scraper_min_interval_ms,
+    ));
+    let connections = Arc::new(Connections::with_clients(
+        &built,
+        Some(Arc::new(mock)),
+        tmdb.clone(),
+        Some(Arc::new(search)),
+        None,
+    ));
+    connections.send_to(Some(&stubs.torbox.base), Some(&stubs.tmdb.base));
+    connections.send_search_to(Some(&stubs.search.base));
+    let provider: Arc<dyn DebridProvider> = connections.provider.clone();
+    let scraper: Arc<dyn Scraper> = connections.scraper.clone();
+    let engine = Arc::new(AcquisitionEngine::new(
+        provider.clone(),
+        scraper.clone(),
+        Arc::new(TmdbTitleValidator { tmdb: tmdb.clone() }),
+        Arc::new(HttpProber {
+            http: reqwest::Client::new(),
+        }),
+        store.clone(),
+        config.clone(),
+    ));
+    let first_scan = Arc::new(FirstScan::default());
+    first_scan.done.store(true, Ordering::SeqCst);
+    AppState {
+        provider: provider.clone(),
+        tmdb_client: tmdb,
+        vfs: Arc::new(tokio::sync::RwLock::new(crate::vfs::DebridVfs::new())),
+        store,
+        repair_manager: Arc::new(crate::repair::RepairManager::new(provider)),
+        config,
+        jellyfin_client: connections.jellyfin.clone(),
+        connections,
+        env: Arc::new(env),
+        http_client: reqwest::Client::new(),
+        scraper,
+        engine,
+        read_activity: Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
+        reconcile_nudge: tokio::sync::watch::channel(0).0,
+        scan_nudge: tokio::sync::watch::channel(0).0,
+        run_gate: Arc::new(crate::account_move::RunGate::default()),
+        jellyfin_gate: Arc::new(crate::account_move::RunGate::default()),
+        jellyfin_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        first_scan,
+        env_moved: Arc::from([]),
+    }
+}
+
+// ── the scenarios ────────────────────────────────────────────────────────────
+
+/// A scenario: the UI to serve, the state under it, its stored settings and stubs, and what the
+/// specs need to know of it.
+struct Scenario {
+    ui: UiService,
+    app: AppState,
+    settings: Settings,
+    stubs: Stubs,
+    json: Value,
 }
 
 /// A title record fetched at `now` with this build's details, so no page asks TMDB for it again.
@@ -488,10 +698,21 @@ fn hash_of(title: &(MediaType, u64)) -> String {
     format!("{:040x}", show + title.1)
 }
 
+/// A video file of a copy, selected, of `bytes`.
+fn video(id: u32, path: String, bytes: u64) -> crate::rd_client::TorrentFile {
+    crate::rd_client::TorrentFile {
+        id,
+        path,
+        bytes,
+        selected: 1,
+    }
+}
+
 /// One copy of a title, and whether the debrid service lists it.
 struct Copy {
     status: OwnedStatus,
     provides: Vec<(u32, u32)>,
+    /// Its files; with none given, one film file, or one file for each episode it provides.
     files: Vec<crate::rd_client::TorrentFile>,
     listed: bool,
     provenance: Vec<ProvenanceEntry>,
@@ -513,11 +734,29 @@ impl Copy {
 /// Put `copy` of `title`, known as `name`, in the library.
 async fn hold(store: &Store, title: (MediaType, u64), name: &str, copy: Copy, now: u64) {
     let hash = hash_of(&title);
+    let release = format!("{}.1080p.BluRay.x264", name.replace(' ', "."));
     let meta = MediaMetadata {
         title: name.into(),
         year: None,
         media_type: title.0.clone(),
         external_id: Some(format!("tmdb:{}", title.1)),
+    };
+    let files = if !copy.files.is_empty() {
+        copy.files
+    } else if title.0 == MediaType::Movie {
+        vec![video(1, format!("/{release}.mkv"), 8_000_000_000)]
+    } else {
+        (1..)
+            .zip(&copy.provides)
+            .map(|(id, (s, e))| {
+                let file = name.replace(' ', ".");
+                video(
+                    id,
+                    format!("/{file}.S{s:02}E{e:02}.1080p.BluRay.x264.mkv"),
+                    1_500_000_000,
+                )
+            })
+            .collect()
     };
     let rec = OwnedRecord {
         request: AcquireRequest {
@@ -546,9 +785,11 @@ async fn hold(store: &Store, title: (MediaType, u64), name: &str, copy: Copy, no
         let info = crate::rd_client::TorrentInfo {
             id: format!("id-{hash}"),
             hash: hash.clone(),
-            filename: format!("{}.1080p.BluRay.x264", name.replace(' ', ".")),
+            filename: release,
+            bytes: files.iter().map(|f| f.bytes).sum(),
             status: "downloaded".into(),
-            files: copy.files,
+            progress: 100.0,
+            files,
             ..Default::default()
         };
         store
@@ -615,46 +856,18 @@ fn title_json(title: &(MediaType, u64), name: &str) -> Value {
 
 /// The household: setup is finished, and three users, the admin Alex and the members Jo and
 /// James, whose names start with the same letter (finding 4 of the audit), share a library that
-/// holds every state a card or a title's page can be in. TMDB, its image host and the release
-/// search are stubs: a search for "harbour" finds several titles, one for "zzzz" none, and one for
-/// "fail" fails; every poster is a plain coloured rectangle, and `missing.jpg` answers 404.
+/// holds every state a card or a title's page can be in. A search for "harbour" finds several
+/// titles, one for "zzzz" none, and one for "fail" fails; every poster is a plain coloured
+/// rectangle, and `missing.jpg` answers 404; the release search finds one 1080p release for any
+/// title. The settings record names the account the stub's token belongs to, as setup leaves it.
 async fn household() -> Scenario {
     let now = crate::now_unix_secs();
-    let f = before_setup_on(Store::in_memory(), None).await;
-    crate::tasks::test_support::finish_setup(&f.store).await;
-    crate::settings::save(&f.store, &seeded()).await.unwrap();
-    let store = f.store.clone();
-    let mut app = f.app.clone();
-    let (tmdb, images) = (tmdb_stub().await, image_host().await);
-    app.tmdb_client = Arc::new(
-        TmdbClient::with_base_url("k".into(), tmdb)
-            .unwrap()
-            .with_image_base(images),
-    );
-    // What the release search offers for any title: one 1080p release.
-    let scraper = Arc::new(MockScraper {
-        candidates: vec![RawCandidate {
-            name: "Torrentio\n1080p".into(),
-            description: "Some.Title.2021.1080p.WEB-DL.x264\nRD+".into(),
-            info_hash: "c".repeat(40),
-            file_idx: Some(0),
-            file_name: Some("Some.Title.2021.1080p.WEB-DL.x264.mkv".into()),
-        }],
-        ..Default::default()
-    });
-    app.engine = Arc::new(AcquisitionEngine::new(
-        app.provider.clone(),
-        scraper.clone(),
-        Arc::new(TmdbTitleValidator {
-            tmdb: app.tmdb_client.clone(),
-        }),
-        Arc::new(HttpProber {
-            http: reqwest::Client::new(),
-        }),
-        store.clone(),
-        app.config.clone(),
-    ));
-    app.scraper = scraper;
+    let store = Store::in_memory();
+    crate::tasks::test_support::finish_setup(&store).await;
+    let stubs = Stubs::start().await;
+    let mut settings = seeded(&stubs);
+    settings.identity.debrid_account = Some(ACCOUNT.to_string());
+    let app = fixture_app(store.clone(), &settings, &stubs).await;
 
     let alex = person(&store, "Alex", Role::Admin).await;
     let jo = person(&store, "Jo", Role::User).await;
@@ -666,21 +879,17 @@ async fn household() -> Scenario {
         let store = store.clone();
         async move { store.put_title(title.0, title.1, rec).await.unwrap() }
     };
+    let film = |id: u64, name: &'static str, year: &'static str, poster: Option<&'static str>| {
+        put(
+            movie(id),
+            record(name, year, poster, Some(imdb_of(id)), now),
+        )
+    };
     let mut titles = serde_json::Map::new();
 
     // A film the library holds that all three list.
     let listed = movie(101);
-    put(
-        listed.clone(),
-        record(
-            "The Quiet Harbour",
-            "2019",
-            Some("/quiet-harbour.png"),
-            Some(imdb_of(101)),
-            now,
-        ),
-    )
-    .await;
+    film(101, "The Quiet Harbour", "2019", Some("/quiet-harbour.png")).await;
     hold(
         &store,
         listed.clone(),
@@ -705,17 +914,7 @@ async fn household() -> Scenario {
     // One the library holds that Alex took off their list yesterday, so it is on no list and
     // leaving, and is in Alex's "Left your list in the last 7 days".
     let leaving = movie(102);
-    put(
-        leaving.clone(),
-        record(
-            "Northern Lights",
-            "2016",
-            Some("/northern-lights.png"),
-            Some(imdb_of(102)),
-            now,
-        ),
-    )
-    .await;
+    film(102, "Northern Lights", "2016", Some("/northern-lights.png")).await;
     hold(
         &store,
         leaving.clone(),
@@ -741,33 +940,13 @@ async fn household() -> Scenario {
 
     // One Jo listed that the library does not hold yet, so it is fetched at the next run.
     let fetching = movie(103);
-    put(
-        fetching.clone(),
-        record(
-            "Paper Kites",
-            "2021",
-            Some("/paper-kites.png"),
-            Some(imdb_of(103)),
-            now,
-        ),
-    )
-    .await;
+    film(103, "Paper Kites", "2021", Some("/paper-kites.png")).await;
     list(&store, &jo, &fetching, EntryOrigin::Ui, false, ago(2)).await;
     titles.insert("fetching".into(), title_json(&fetching, "Paper Kites"));
 
     // One a search has not found yet.
     let not_found = movie(104);
-    put(
-        not_found.clone(),
-        record(
-            "Lost Signal",
-            "2003",
-            Some("/lost-signal.png"),
-            Some(imdb_of(104)),
-            now,
-        ),
-    )
-    .await;
+    film(104, "Lost Signal", "2003", Some("/lost-signal.png")).await;
     list(&store, &alex, &not_found, EntryOrigin::Ui, false, ago(6)).await;
     store
         .record_fetch_miss(movie_slot(104), ago(1))
@@ -777,39 +956,26 @@ async fn household() -> Scenario {
 
     // One Alex keeps forever.
     let kept = movie(105);
-    put(
-        kept.clone(),
-        record(
-            "Evergreen",
-            "2012",
-            Some("/evergreen.png"),
-            Some(imdb_of(105)),
-            now,
-        ),
-    )
-    .await;
+    film(105, "Evergreen", "2012", Some("/evergreen.png")).await;
     hold(&store, kept.clone(), "Evergreen", Copy::held(), now).await;
     list(&store, &alex, &kept, EntryOrigin::Ui, true, ago(40)).await;
     titles.insert("kept".into(), title_json(&kept, "Evergreen"));
 
     // A copy that holds several films, on no list.
     let collection = movie(106);
-    put(
-        collection.clone(),
-        record(
-            "The Lighthouse Trilogy",
-            "2001",
-            Some("/lighthouse-trilogy.png"),
-            Some(imdb_of(106)),
-            now,
-        ),
+    film(
+        106,
+        "The Lighthouse Trilogy",
+        "2001",
+        Some("/lighthouse-trilogy.png"),
     )
     .await;
-    let feature = |id, part: &str| crate::rd_client::TorrentFile {
-        id,
-        path: format!("/Lighthouse.{part}.2001.1080p.BluRay.x264.mkv"),
-        bytes: 1_500_000_000,
-        selected: 1,
+    let feature = |id, part: &str| {
+        video(
+            id,
+            format!("/Lighthouse.{part}.2001.1080p.BluRay.x264.mkv"),
+            1_500_000_000,
+        )
     };
     hold(
         &store,
@@ -828,15 +994,18 @@ async fn household() -> Scenario {
     );
 
     // An item DMM could not identify.
-    let unmatched_hash = "e".repeat(40);
+    let home_video = video(1, "/Holiday.Video.2019.mkv".into(), 900_000_000);
     store
         .put_matches(vec![(
             "id-unmatched".into(),
             crate::rd_client::TorrentInfo {
                 id: "id-unmatched".into(),
-                hash: unmatched_hash,
+                hash: "e".repeat(40),
                 filename: "Holiday.Video.2019.mkv".into(),
+                bytes: home_video.bytes,
                 status: "downloaded".into(),
+                progress: 100.0,
+                files: vec![home_video],
                 ..Default::default()
             },
             MediaMetadata {
@@ -853,41 +1022,17 @@ async fn household() -> Scenario {
     let long_name = movie(107);
     let long = "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every \
                 Single Evening of Their Lives";
-    put(
-        long_name.clone(),
-        record(
-            long,
-            "2017",
-            Some("/long-chronicle.png"),
-            Some(imdb_of(107)),
-            now,
-        ),
-    )
-    .await;
+    film(107, long, "2017", Some("/long-chronicle.png")).await;
     hold(&store, long_name.clone(), long, Copy::held(), now).await;
     list(&store, &james, &long_name, EntryOrigin::Ui, false, ago(4)).await;
     titles.insert("long_name".into(), title_json(&long_name, long));
     let no_poster = movie(108);
-    put(
-        no_poster.clone(),
-        record("Small Hours", "2020", None, Some(imdb_of(108)), now),
-    )
-    .await;
+    film(108, "Small Hours", "2020", None).await;
     hold(&store, no_poster.clone(), "Small Hours", Copy::held(), now).await;
     list(&store, &jo, &no_poster, EntryOrigin::Ui, false, ago(8)).await;
     titles.insert("no_poster".into(), title_json(&no_poster, "Small Hours"));
     let broken_poster = movie(109);
-    put(
-        broken_poster.clone(),
-        record(
-            "Static",
-            "2018",
-            Some("/missing.jpg"),
-            Some(imdb_of(109)),
-            now,
-        ),
-    )
-    .await;
+    film(109, "Static", "2018", Some("/missing.jpg")).await;
     hold(&store, broken_poster.clone(), "Static", Copy::held(), now).await;
     list(
         &store,
@@ -900,7 +1045,9 @@ async fn household() -> Scenario {
     .await;
     titles.insert("broken_poster".into(), title_json(&broken_poster, "Static"));
 
-    // A show that has ended, which Alex has watched to the end: a row of the Finished titles page.
+    // A show that has ended, which Alex had watched to the end before setup put it on Alex's list:
+    // the entry counts from setup, as setup writes one for a finished title, so the episode
+    // monitor leaves it, and the Finished titles page offers it.
     let ended = show(201);
     let all_ten = episodes(&[(1, 5), (2, 5)]);
     put(
@@ -935,8 +1082,21 @@ async fn household() -> Scenario {
         now,
     )
     .await;
-    list(&store, &alex, &ended, EntryOrigin::Setup, false, ago(30)).await;
-    watched(&store, &alex, &ended, &all_ten, ago(5)).await;
+    watched(&store, &alex, &ended, &all_ten, ago(40)).await;
+    store
+        .apply_list_changes(
+            vec![ListChange::Add(new_entry(
+                &alex.id,
+                ended.0.clone(),
+                ended.1,
+                EntryOrigin::Setup,
+                ago(30),
+                true,
+            ))],
+            ago(30),
+        )
+        .await
+        .unwrap();
     titles.insert("ended".into(), title_json(&ended, "Harbour Lights"));
 
     // A show under way: 12 of its 16 episodes have aired, Alex has watched 6, and the next airs in
@@ -1095,28 +1255,31 @@ async fn household() -> Scenario {
         "broken_poster": "/ui/posters/w342/missing.jpg",
     });
     Scenario {
-        ui: UiService::new(app),
+        ui: UiService::new(app.clone()),
+        app,
+        settings,
+        stubs,
         json,
     }
 }
 
 /// A database in which setup has not started, so that every setup screen can be walked: the
-/// settings record an environment with the stubs' token and key seeds, the first read of the
+/// settings record an environment with the stubs' connections seeds, the first read of the
 /// library done, three films in the library, and a stored Trakt name, `sam`, whose lists hold two
 /// of them, one watched. Walked with its suggestions, the finished titles screen offers that one.
 async fn setup() -> Scenario {
-    let f = before_setup_on(Store::in_memory(), None).await;
-    crate::settings::save(&f.store, &seeded()).await.unwrap();
-    let stub = connection_stub().await;
-    f.app.connections.send_to(Some(&stub), Some(&stub));
+    let store = Store::in_memory();
+    let stubs = Stubs::start().await;
+    let settings = seeded(&stubs);
+    let app = fixture_app(store.clone(), &settings, &stubs).await;
     let now = crate::now_unix_secs();
     for (id, name, year) in [
         (1, "Northern Lights", "2016"),
         (2, "Paper Kites", "2021"),
         (3, "Evergreen", "2012"),
     ] {
-        crate::setup::test_support::own(&f.store, MediaType::Movie, id).await;
-        f.store
+        crate::setup::test_support::own(&store, MediaType::Movie, id).await;
+        store
             .put_title(
                 MediaType::Movie,
                 id,
@@ -1125,7 +1288,7 @@ async fn setup() -> Scenario {
             .await
             .unwrap();
     }
-    f.store
+    store
         .put_trakt_tokens(
             "sam-trakt".into(),
             crate::setup::test_support::tokens("sam"),
@@ -1133,7 +1296,7 @@ async fn setup() -> Scenario {
         .await
         .unwrap();
     for (id, watched) in [(1, true), (2, false)] {
-        f.store
+        store
             .put_wanted(WantedRecord {
                 user: "sam-trakt".into(),
                 tmdb_id: id,
@@ -1150,9 +1313,28 @@ async fn setup() -> Scenario {
             .unwrap();
     }
     Scenario {
-        ui: f.ui,
+        ui: UiService::new(app.clone()),
+        app,
+        settings,
+        stubs,
         json: json!({"trakt": "sam", "finished": "Northern Lights"}),
     }
+}
+
+/// [`setup`] at the library step while the first read of the library runs, which is the step's
+/// screen until the read is done: the admin Sam is in the draft, the connections are accepted, and
+/// the read has checked 342 of 1,210.
+async fn setup_reading() -> Scenario {
+    let s = setup().await;
+    let mut draft = crate::setup::test_support::draft(vec![crate::setup::test_support::admin()]);
+    draft.step = SetupStep::Library;
+    draft.settings_done = false;
+    put_draft(&s.app.store, &draft).await;
+    let read = &s.app.first_scan;
+    read.done.store(false, Ordering::SeqCst);
+    read.checked.store(342, Ordering::SeqCst);
+    read.total.store(1210, Ordering::SeqCst);
+    s
 }
 
 // ── the control endpoint and the run ────────────────────────────────────────
@@ -1163,6 +1345,7 @@ async fn start(name: &str) -> Option<Value> {
     let scenario = match name {
         "household" => household().await,
         "setup" => setup().await,
+        "setup-reading" => setup_reading().await,
         _ => return None,
     };
     let ui = scenario.ui;
@@ -1204,36 +1387,113 @@ async fn control() -> String {
     .await
 }
 
-/// Fail with one sentence unless the Docker daemon answers.
+/// Fail with one sentence unless the `docker` program runs and its daemon answers.
 fn docker_answers() {
-    let answered = Command::new("docker")
+    match Command::new("docker")
         .args(["version", "--format", "{{.Server.Version}}"])
         .output()
-        .is_ok_and(|out| out.status.success());
-    assert!(
-        answered,
-        "The browser suite runs in Docker, and the Docker daemon did not answer `docker version`."
-    );
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => panic!(
+            "The browser suite runs in Docker, and there is no `docker` program on the PATH."
+        ),
+        Err(e) => {
+            panic!("The browser suite runs in Docker, and `docker` could not be started: {e}")
+        }
+        Ok(out) if !out.status.success() => panic!(
+            "The browser suite runs in Docker, and the Docker daemon did not answer \
+             `docker version` ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Ok(_) => {}
+    }
 }
 
 /// What `id` prints with `flag`: the invoking user's id (`-u`) or group (`-g`).
 fn id(flag: &str) -> String {
-    let out = Command::new("id").arg(flag).output().expect("`id` runs");
+    let out = Command::new("id")
+        .arg(flag)
+        .output()
+        .unwrap_or_else(|e| panic!("`id {flag}` could not be started: {e}"));
+    assert!(out.status.success(), "`id {flag}` failed ({})", out.status);
     String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// Build the suite's image from `suite` and run it on the host's network as `user`, with the
+/// control endpoint at `control` and `out` mounted for what it writes. `Err` says, in one
+/// sentence with the exit status, which step failed; Docker's and Playwright's own output is
+/// passed through above it.
+fn run_suite(
+    suite: &Path,
+    out: &Path,
+    control: &str,
+    user: &str,
+    args: &[String],
+) -> Result<(), String> {
+    let id_file = out.join("image-id");
+    let built = Command::new("docker")
+        .args(["build", "--tag", IMAGE, "--iidfile"])
+        .arg(&id_file)
+        .arg(suite)
+        .status()
+        .map_err(|e| format!("`docker build` could not be started: {e}"))?;
+    if !built.success() {
+        return Err(format!(
+            "The suite's image did not build from {} ({built}); Docker's output is above.",
+            suite.display()
+        ));
+    }
+    let image = std::fs::read_to_string(&id_file)
+        .map_err(|e| format!("The image id `docker build` wrote could not be read: {e}"))?;
+    let ran = Command::new("docker")
+        .args([
+            "run",
+            "--rm",
+            "--init",
+            "--shm-size=1g",
+            "--network",
+            "host",
+        ])
+        .args(["--user", user])
+        .args(["--env", "HOME=/tmp", "--env", "DMM_OUT=/out"])
+        .args(["--env", &format!("DMM_CONTROL={control}")])
+        .arg("--volume")
+        .arg(format!("{}:/out", out.display()))
+        .arg(image.trim())
+        .args(["./node_modules/.bin/playwright", "test"])
+        .args(args)
+        .status()
+        .map_err(|e| format!("`docker run` could not be started: {e}"))?;
+    match ran.code() {
+        Some(0) => Ok(()),
+        // Docker's own: its daemon failed, or the command in the image could not run.
+        Some(code @ 125..=127) => Err(format!(
+            "`docker run` could not run the suite (exit status {code}); Docker's message is above."
+        )),
+        Some(code) => Err(format!(
+            "The browser suite failed (exit status {code}); its report is \
+             target/ui-tests/report/index.html."
+        )),
+        None => Err(format!("`docker run` was stopped ({ran}).")),
+    }
 }
 
 /// Run the browser suite: build its image from `ui-tests/`, and run it on the host's network as
 /// the invoking user, with the control endpoint's address. What it writes goes to
-/// `target/ui-tests/`. `UI_TESTS_ARGS` holds arguments for `playwright test`, such as
-/// `--project=firefox lists.spec.js`, to run part of the suite while working.
+/// `target/ui-tests/`. `UI_TESTS_ARGS` holds arguments for `playwright test`, split at spaces with
+/// no quotes read, such as `--project=firefox lists.spec.js`, to run part of the suite while
+/// working.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "runs Playwright in Docker: cargo test --lib ui::browser -- --ignored --show-output"]
 async fn the_pages_work_in_real_browsers() {
     docker_answers();
+    let user = format!("{}:{}", id("-u"), id("-g"));
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let out = root.join("target").join("ui-tests");
-    // Screenshots of pages a run no longer takes must not linger from an earlier one.
-    let _ = std::fs::remove_dir_all(out.join("shots"));
+    // Screenshots and measurements a run no longer takes must not linger from an earlier one.
+    for earlier in ["shots", "measure"] {
+        let _ = std::fs::remove_dir_all(out.join(earlier));
+    }
     std::fs::create_dir_all(&out).unwrap();
     let control = control().await;
     let args: Vec<String> = std::env::var("UI_TESTS_ARGS")
@@ -1242,41 +1502,18 @@ async fn the_pages_work_in_real_browsers() {
         .map(str::to_string)
         .collect();
     let suite = root.join("ui-tests");
-    let status = tokio::task::spawn_blocking(move || {
-        let built = Command::new("docker")
-            .args(["build", "--quiet", "--tag", IMAGE])
-            .arg(&suite)
-            .status()
-            .expect("docker runs");
-        assert!(
-            built.success(),
-            "The suite's image did not build from {}.",
-            suite.display()
-        );
-        Command::new("docker")
-            .args(["run", "--rm", "--init", "--ipc=host", "--network", "host"])
-            .args(["--user", &format!("{}:{}", id("-u"), id("-g"))])
-            .args(["--env", "HOME=/tmp", "--env", "DMM_OUT=/out"])
-            .args(["--env", &format!("DMM_CONTROL={control}")])
-            .arg("--volume")
-            .arg(format!("{}:/out", out.display()))
-            .arg(IMAGE)
-            .args(["./node_modules/.bin/playwright", "test"])
-            .args(&args)
-            .status()
-            .expect("docker runs")
-    })
-    .await
-    .unwrap();
-    assert!(
-        status.success(),
-        "The browser suite failed; its report is in target/ui-tests/report."
-    );
+    let outcome =
+        tokio::task::spawn_blocking(move || run_suite(&suite, &out, &control, &user, &args))
+            .await
+            .expect("the thread that runs Docker finished");
+    if let Err(why) = outcome {
+        panic!("{why}");
+    }
 }
 
-#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::ProviderKind;
     use crate::ui::test_support::{body_text, get, signed};
 
     async fn page_of(s: &Scenario, who: &str, path: &str) -> String {
@@ -1382,8 +1619,43 @@ mod tests {
         );
     }
 
-    /// The fragment route answers what the scraper stub offers, and a poster comes from the stub
-    /// image host while one whose address fails answers 404.
+    /// The ended show is in a state that lasts: its entry counts from setup, after the plays, so
+    /// the rule the episode monitor applies does not take it off, while the Finished titles page,
+    /// which reads the whole history, offers it.
+    #[tokio::test]
+    async fn the_ended_show_stays_on_its_list_and_is_offered_as_finished() {
+        let s = household().await;
+        let store = &s.app.store;
+        let alex = &s.json["users"]["admin"]["name"];
+        let user = store
+            .all_users()
+            .await
+            .into_iter()
+            .find(|u| u.name == alex.as_str().unwrap())
+            .unwrap();
+        let entry = store
+            .all_list_entries()
+            .await
+            .into_iter()
+            .find(|e| e.user_id == user.id && e.tmdb_id == 201)
+            .unwrap();
+        let watch = store.get_watch(user.id.clone(), MediaType::Show, 201).await;
+        let record = store.get_title(MediaType::Show, 201).await;
+        assert!(entry.counts_from.is_some());
+        assert!(!crate::watchlist::show_probably_finished_from(
+            watch.as_ref(),
+            entry.counts_from,
+            record.as_ref()
+        ));
+        assert!(crate::users::finished_by_history(
+            watch.as_ref(),
+            &MediaType::Show,
+            record.as_ref()
+        ));
+    }
+
+    /// The fragment route answers what the release search stub offers, and a poster comes from the
+    /// stub image host while one whose address fails answers 404.
     #[tokio::test]
     async fn the_household_answers_availability_and_posters_from_its_stubs() {
         let s = household().await;
@@ -1396,6 +1668,15 @@ mod tests {
         assert!(
             fragment.starts_with(r#"<p class="availability">Available now"#),
             "{fragment}"
+        );
+        assert!(
+            s.stubs
+                .search
+                .seen()
+                .iter()
+                .any(|t| t.contains("/stream/movie/tt0000103")),
+            "{:?}",
+            s.stubs.search.seen()
         );
         let token = s.json["users"]["admin"]["session"].as_str().unwrap();
         let poster =
@@ -1410,9 +1691,10 @@ mod tests {
     }
 
     /// Setup has not started: the first screen is the admin's, the Trakt step is listed, and the
-    /// library holds titles for the library step to show.
+    /// library holds titles for the library step to show. The reading variant shows the library
+    /// step while the first read runs.
     #[tokio::test]
-    async fn the_setup_scenario_starts_at_the_admin_step() {
+    async fn the_setup_scenarios_start_where_the_walk_and_the_reading_screen_need() {
         let s = setup().await;
         let resp = s.ui.handle(get("/ui/setup")).await;
         assert_eq!(resp.status(), hyper::StatusCode::OK);
@@ -1423,14 +1705,150 @@ mod tests {
         );
         assert!(body.contains("Trakt lists"), "{body}");
         assert_eq!(s.json["trakt"], "sam");
+
+        let s = setup_reading().await;
+        let resp = s.ui.handle(get("/ui/setup")).await;
+        assert_eq!(resp.status(), hyper::StatusCode::OK);
+        assert!(resp.headers().contains_key("refresh"));
+        let body = body_text(resp).await;
+        assert!(
+            body.contains("The library is being read for the first time: 342 of 1,210 checked."),
+            "{body}"
+        );
+    }
+
+    /// Whether `address` is on this machine's loopback.
+    fn on_loopback(address: &str) -> bool {
+        reqwest::Url::parse(address)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .is_some_and(|host| host == "127.0.0.1")
+    }
+
+    /// A search through the release search the scenario holds now reaches the release search
+    /// stub, straight or with the stub as its proxy, and finds the stub's release.
+    async fn searches_the_stub(s: &Scenario, save: &str) {
+        let asked = s.stubs.search.seen().len();
+        let found = s
+            .app
+            .scraper
+            .find("tt0000101", MediaKind::Movie, None, None)
+            .await
+            .unwrap_or_else(|_| panic!("{save}: the search failed"));
+        assert_eq!(found.len(), 1, "{save}");
+        assert_eq!(s.stubs.search.seen().len(), asked + 1, "{save}");
+    }
+
+    /// Every client of a scenario sends its requests to a stub on loopback, and so does every
+    /// client each save the pages can make without an address typed builds: TMDB and its image
+    /// host, the tests of a token and of a key, the provider client a new token builds, and the
+    /// release search, as stored, rebuilt, or with its address, its proxy or both cleared.
+    #[tokio::test]
+    async fn every_client_of_a_scenario_sends_to_loopback_only() {
+        for s in [household().await, setup().await] {
+            let app = &s.app;
+            assert!(on_loopback(
+                s.settings.debrid.scraper_addon_url.as_deref().unwrap()
+            ));
+            assert!(on_loopback(
+                s.settings.debrid.scraper_proxy_url.as_deref().unwrap()
+            ));
+            searches_the_stub(&s, "as stored").await;
+            assert!(Arc::ptr_eq(&app.tmdb_client, &app.connections.tmdb));
+            app.tmdb_client.check_key().await.unwrap();
+            assert!(s
+                .stubs
+                .tmdb
+                .seen()
+                .contains(&"/authentication?api_key=k".to_string()));
+            app.tmdb_client.poster("w342", "any.png").await.unwrap();
+            assert_eq!(s.stubs.images.seen(), ["/w342/any.png"]);
+            assert_eq!(
+                app.connections
+                    .test_debrid(ProviderKind::TorBox, "tb2")
+                    .await
+                    .unwrap(),
+                ACCOUNT
+            );
+            app.connections.test_tmdb("k2").await.unwrap();
+            assert!(s
+                .stubs
+                .tmdb
+                .seen()
+                .contains(&"/authentication?api_key=k2".to_string()));
+            let stored = app.scraper.base_url().unwrap();
+            assert!(on_loopback(&stored), "{stored}");
+
+            type Change = fn(&mut Settings);
+            let saves: [(&str, Change); 6] = [
+                ("another token", |s| s.debrid.token = Some("tb2".into())),
+                ("another interval", |s| {
+                    s.debrid.scraper_min_interval_ms = 1_200
+                }),
+                ("another TMDB key", |s| s.tmdb.api_key = Some("k2".into())),
+                ("the proxy cleared", |s| s.debrid.scraper_proxy_url = None),
+                ("the release search address cleared", |s| {
+                    s.debrid.scraper_addon_url = None
+                }),
+                ("the address and the proxy cleared", |s| {
+                    s.debrid.scraper_addon_url = None;
+                    s.debrid.scraper_proxy_url = None;
+                }),
+            ];
+            for (save, change) in saves {
+                let mut settings = s.settings.clone();
+                change(&mut settings);
+                app.connections
+                    .apply(&settings.to_config(&no_environment()))
+                    .unwrap();
+                let search = app
+                    .scraper
+                    .base_url()
+                    .unwrap_or_else(|| panic!("{save}: no release search"));
+                assert!(
+                    on_loopback(&search),
+                    "{save}: the release search left loopback"
+                );
+                searches_the_stub(&s, save).await;
+                let asked = s.stubs.torbox.seen().len();
+                assert_eq!(app.provider.account_id().await.unwrap(), ACCOUNT, "{save}");
+                if settings.debrid.token != s.settings.debrid.token {
+                    assert_eq!(s.stubs.torbox.seen().len(), asked + 1, "{save}");
+                }
+                app.connections
+                    .apply(&s.settings.to_config(&no_environment()))
+                    .unwrap();
+            }
+        }
     }
 
     /// A poster is a PNG: the signature, then chunks that each end with their CRC, the last of
-    /// them IEND, whose CRC is fixed.
+    /// them IEND, whose CRC is fixed; image data past one stored deflate block takes a second
+    /// block, and the zlib stream ends with the Adler-32 of the data.
     #[test]
     fn a_poster_is_a_png() {
+        assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
         let image = png(4, 6, [10, 20, 30]);
         assert!(image.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(image.ends_with(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]));
+
+        // 200 rows of 1 + 200 * 3 bytes: 120,200 bytes, past the 65,535 of one stored block.
+        let image = png(200, 200, [1, 2, 3]);
+        let idat = 8 + 25;
+        let len = u32::from_be_bytes(image[idat..idat + 4].try_into().unwrap()) as usize;
+        assert_eq!(&image[idat + 4..idat + 8], b"IDAT");
+        let zlib = &image[idat + 8..idat + 8 + len];
+        let raw_len = 200 * (1 + 200 * 3);
+        assert_eq!(len, 2 + (5 + 65_535) + (5 + raw_len - 65_535) + 4);
+        assert_eq!(zlib[2], 0, "the first block is not the last");
+        assert_eq!(&zlib[3..5], &65_535u16.to_le_bytes());
+        let second = 2 + 5 + 65_535;
+        assert_eq!(zlib[second], 1, "the second block is the last");
+        let rest = u16::try_from(raw_len - 65_535).unwrap();
+        assert_eq!(&zlib[second + 1..second + 3], &rest.to_le_bytes());
+        let row: Vec<u8> = std::iter::once(0)
+            .chain([1u8, 2, 3].iter().copied().cycle().take(600))
+            .collect();
+        assert_eq!(&zlib[len - 4..], &adler32(&row.repeat(200)).to_be_bytes());
     }
 }

@@ -245,17 +245,21 @@ Every live test binary loads `.env` through `common::load_env` / `common::token`
 ## Browser suite
 
 `cargo test --lib ui::browser -- --ignored --show-output` loads the web UI's pages in real browsers.
-It needs Docker and nothing else: Node, Playwright and the browsers live in an image, and none of them lands on the host or in the repository's tree.
-The ignored test `ui::browser::the_pages_work_in_real_browsers` first checks that the Docker daemon answers, and fails with one sentence when it does not.
-It then serves the pages from fixtures on loopback, builds the image `dmm-ui-tests` from `ui-tests/`, and runs it with `--network host` as the invoking user, so the browsers reach the fixtures at `127.0.0.1` and everything the run writes belongs to that user.
-The container's output passes through, and the test fails when the container does.
+It needs Docker on Linux and nothing else: Node, Playwright and the browsers live in an image, and none of them lands on the host or in the repository's tree.
+The image runs with `--network host`, which reaches the host's loopback only on Linux.
+The first run needs the network, to pull the base image (2.3 GB) and the two npm packages; later runs build from Docker's cache in seconds.
+The ignored test `ui::browser::the_pages_work_in_real_browsers` first checks that the `docker` program runs and its daemon answers, and fails with one sentence when either does not.
+It then serves the pages from fixtures on loopback, builds the image from `ui-tests/`, tagged `dmm-ui-tests`, and runs it by the id the build wrote to `target/ui-tests/image-id`, so two checkouts that run the suite at once each run their own specs.
+The container runs with `--network host`, `--shm-size=1g` for Chromium, and as the invoking user, so the browsers reach the fixtures at `127.0.0.1` and everything the run writes belongs to that user.
+The output of Docker and of Playwright passes through, and the test fails with one sentence that names the step and its exit status: the build, Docker starting the container (exit status 125 to 127), or the suite.
+The image stays in Docker's store: `docker image rm dmm-ui-tests` removes the last build, and `docker image prune` the earlier ones it left untagged.
 `docs/modules/ui.md` describes the fixtures and what the specs check.
 
 `ui-tests/` holds the `Dockerfile`, `package.json` and its lock, `playwright.config.js`, the shared helpers in `lib/` and the specs in `specs/`, all plain JavaScript modules with no build step.
-The image is built from `mcr.microsoft.com/playwright:v1.65.1-noble`, and `package.json` pins `@playwright/test` to the same release, 1.65.1, beside `@axe-core/playwright` 4.14.1, which `npm ci --ignore-scripts` installs while the image builds.
-To move to a newer Playwright, change the image's tag and the version in `package.json` together, then write the lock again inside the new image: `docker run --rm -v "$PWD/ui-tests":/w -w /w --user "$(id -u):$(id -g)" -e HOME=/tmp mcr.microsoft.com/playwright:<tag> npm install --package-lock-only --ignore-scripts`.
+The image is built from `mcr.microsoft.com/playwright:v1.65.1-noble`, pinned by its digest as well, and `package.json` pins `@playwright/test` to the same release, 1.65.1, beside `@axe-core/playwright` 4.14.1, which `npm ci --ignore-scripts` installs while the image builds.
+To move to a newer Playwright, change the image's tag and digest and the version in `package.json` together, then write the lock again inside the new image: `docker run --rm -v "$PWD/ui-tests":/w -w /w --user "$(id -u):$(id -g)" -e HOME=/tmp mcr.microsoft.com/playwright:<tag> npm install --package-lock-only --ignore-scripts`.
+`docker image inspect mcr.microsoft.com/playwright:<tag> --format '{{json .RepoDigests}}'` gives the digest of an image pulled by its tag.
 The root `.dockerignore` leaves `ui-tests/` out of the product's build context, and the product's `Dockerfile` copies nothing from it.
-The image is built again on each run; with the base image and the npm layer in Docker's cache that takes seconds.
 
 Every spec runs in four projects.
 `chromium` and `firefox` are desktops at 1280 by 800.
@@ -264,23 +268,28 @@ It is the nearest thing to Safari on an iPhone, but it is WebKit's Linux build, 
 `android` is Chromium with Playwright's Pixel 10 profile, the newest Pixel profile of this release: an Android phone's screen size, pixel density, touch input and user agent.
 It is Chrome's engine on Linux and not an Android device: there is no on-screen keyboard, no Android system font and no Android browser toolbar.
 On both phone projects text takes the image's fonts, so a measured height can be a pixel or two off a real phone's.
+WebKit also paints a select with a fill of its own that its computed style does not give, so on `iphone` the fill finding 2's spec reads for a select is not what is on screen; a select's edge there is its border, which it reads as on the other projects.
 
 Everything the run writes goes under `target/ui-tests/` on the host.
 `report/index.html` is Playwright's HTML report, with a trace and a screenshot of each test that failed; open it in a browser.
 `results.json` holds the same in JSON, with the error of every test, also of one that failed as it was expected to.
 `results/` holds the traces and the screenshots of failed tests that the report links.
-`measure/<finding>-<project>.json` holds what the specs of the audit's findings measured: the failing colour pairs with their ratios, the controls under 44 pixels, the pages that scroll sideways and by how much.
-`shots/<project>/<light|dark>/<page>.png` is a full-length screenshot of every page of both scenarios, in light and in dark, for people to look at with any image viewer; nothing compares them with anything.
-Each run first deletes the screenshots the last run took.
+`measure/<finding>-<project>.json` holds what the specs of the audit's findings measured: the failing colour pairs with their ratios, the controls under 44 pixels, the pages that scroll sideways and by how much, and the controls a scrolling box hides.
+`shots/<project>/<light|dark>/<page>.png` is a full-length screenshot of every page of the scenarios, in light and in dark, for people to look at with any image viewer; nothing compares them with anything.
+`image-id` is the id of the image the run built.
+Each run first deletes the screenshots and the measurements the last run left.
 
 To run part of the suite while working, put Playwright's arguments in `UI_TESTS_ARGS`.
-`UI_TESTS_ARGS='--project=firefox lists.spec.js' cargo test --lib ui::browser -- --ignored --show-output` runs one spec in one browser, and `--grep '<part of a title>'` picks tests by name.
+The value is split at spaces and no quotes are read, so each argument must hold no space.
+`UI_TESTS_ARGS='--project=firefox lists.spec.js' cargo test --lib ui::browser -- --ignored --show-output` runs one spec in one browser, `UI_TESTS_ARGS=--project=iphone` one browser, and `UI_TESTS_ARGS=--grep=second.press` the tests whose title matches a regular expression, with a dot where the title has a space.
 The whole suite runs in about three minutes on a machine of eight cores, six browsers at a time; a machine of four cores, like a CI runner, runs two at a time.
+Playwright stops a run that takes more than twenty minutes.
 
-The specs of the audit's findings 1, 2, 3, 4, 9, 10 and 11 are marked with Playwright's `test.fail()` and carry the finding's number in their title.
+The specs of the audit's findings 1, 2, 3, 4, 9, 10 and 11 carry the finding's number in their title.
+Each keeps what it measured, checks that it measured something, and only then marks itself with Playwright's `test.fail()` as expected to fail, so anything that goes wrong before its final assertion, such as a page that does not load, fails the run.
 Each is expected to fail until the task that mends its finding removes the mark, and one that passes while marked fails the run.
 
-The `browsers` job in `.github/workflows/ci.yml` runs the suite on every push and pull request and keeps `target/ui-tests/` as the run's `ui-tests` artifact.
+The `browsers` job in `.github/workflows/ci.yml` runs the suite on every push to `main` and `v2` and on every pull request into either, stops after 30 minutes, and keeps `target/ui-tests/` for seven days as the run's `ui-tests` artifact.
 `build-and-push` does not wait for it.
 
 ## THIRD-PARTY-NOTICES

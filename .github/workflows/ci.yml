@@ -81,6 +81,7 @@ jobs:
   browsers:
     needs: lint
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -101,6 +102,7 @@ jobs:
           name: ui-tests
           path: target/ui-tests/
           if-no-files-found: ignore
+          retention-days: 7
 
   # Builds on the oldest supported compiler, the Dockerfile's rust:<version>-slim image, so a pull
   # request fails here rather than in the post-merge Docker build when it locks a dependency that

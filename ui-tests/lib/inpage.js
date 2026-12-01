@@ -5,13 +5,18 @@
  * The edge of every visible text box, select and button against what is behind it, with the
  * ratio worked out from the computed colours by the WCAG formula. A button whose own fill stands
  * out by 3 to 1 is a filled button, its fill being its edge; any other is a plain button, whose
- * edge is its border.
+ * edge is its border. `ratio` is unrounded, for the comparison with 3; `shown` is rounded.
+ *
+ * WebKit paints a select with a fill of its own, which its computed background does not give, so
+ * on the `iphone` project a select's `fill` here is not what is on screen. The border, which is
+ * the select's edge against the page in every engine, is computed the same way in all four.
  */
 export function controlEdges() {
   const parse = (text) => {
-    const m = /rgba?\(([^)]+)\)/.exec(text ?? '');
-    if (!m) return null;
+    const m = /^rgba?\(([^)]+)\)$/.exec((text ?? '').trim());
+    if (!m) throw new Error(`a colour this measurement does not read: ${text}`);
     const v = m[1].split(/[\s,/]+/).filter(Boolean).map(Number);
+    if (v.length < 3 || v.some(Number.isNaN)) throw new Error(`a colour this measurement does not read: ${text}`);
     return [v[0], v[1], v[2], v.length > 3 ? v[3] : 1];
   };
   const over = (top, under) => [0, 1, 2].map((i) => top[i] * top[3] + under[i] * (1 - top[3])).concat(1);
@@ -20,7 +25,7 @@ export function controlEdges() {
     return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
   };
   const luminance = (c) => 0.2126 * linear(c[0]) + 0.7152 * linear(c[1]) + 0.0722 * linear(c[2]);
-  const ratio = (a, b) => {
+  const contrast = (a, b) => {
     const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
     return (hi + 0.05) / (lo + 0.05);
   };
@@ -31,7 +36,7 @@ export function controlEdges() {
     let colour = [255, 255, 255, 1];
     for (const a of chain) {
       const bg = parse(getComputedStyle(a).backgroundColor);
-      if (bg && bg[3] > 0) colour = over(bg, colour);
+      if (bg[3] > 0) colour = over(bg, colour);
     }
     return colour;
   };
@@ -44,16 +49,17 @@ export function controlEdges() {
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 60);
-  const controls = document.querySelectorAll(
-    'input[type="text"], input[type="password"], input[type="search"], select, button',
-  );
+  const notText = ['hidden', 'checkbox', 'radio', 'submit', 'button', 'reset', 'image', 'file', 'range', 'color'];
+  const textBox = `input${notText.map((t) => `:not([type="${t}"])`).join('')}, textarea`;
+  const controls = document.querySelectorAll(`${textBox}, select, button`);
   return [...controls].filter(visible).map((el) => {
     const cs = getComputedStyle(el);
     const back = behind(el);
-    const fill = over(parse(cs.backgroundColor) ?? [0, 0, 0, 0], back);
+    const fill = over(parse(cs.backgroundColor), back);
     const bordered = cs.borderTopStyle !== 'none' && parseFloat(cs.borderTopWidth) > 0;
-    const border = bordered ? over(parse(cs.borderTopColor) ?? [0, 0, 0, 0], fill) : fill;
-    const fillRatio = ratio(fill, back);
+    const border = bordered ? over(parse(cs.borderTopColor), fill) : fill;
+    const fillRatio = contrast(fill, back);
+    const ratio = Math.max(contrast(border, back), fillRatio);
     const kind =
       el.tagName === 'BUTTON' ? (fillRatio >= 3 ? 'filled button' : 'plain button') : el.tagName === 'SELECT' ? 'select' : 'text box';
     return {
@@ -62,16 +68,18 @@ export function controlEdges() {
       border: hex(border),
       fill: hex(fill),
       behind: hex(back),
-      ratio: Math.round(Math.max(ratio(border, back), fillRatio) * 100) / 100,
+      ratio,
+      shown: Math.round(ratio * 100) / 100,
     };
   });
 }
 
 /**
  * The size of every control finding 3 of the audit is about: buttons (the view switch's apart),
- * the main navigation's links, the filter pills, selects, text boxes, and the label of each
- * checkbox, or the checkbox itself when it has none. Links inside a sentence are not measured.
- * Also the gap between each two buttons next to each other on one card.
+ * the main navigation's links, the filter pills, selects, text boxes, the label of each checkbox
+ * (or the checkbox itself when it has none), and every other link that stands alone, outside a
+ * sentence. Also the gap between each two buttons next to each other on one card, and in one line
+ * of a title page's box.
  */
 export function targetSizes() {
   const visible = (el) => {
@@ -89,28 +97,41 @@ export function targetSizes() {
     const r = el.getBoundingClientRect();
     found.push({ kind, name: nameOf(el), height: Math.round(r.height * 10) / 10, width: Math.round(r.width * 10) / 10 });
   };
+  const notText = ['hidden', 'checkbox', 'radio', 'submit', 'button', 'reset', 'image', 'file', 'range', 'color'];
+  const textBox = `input${notText.map((t) => `:not([type="${t}"])`).join('')}, textarea`;
   document.querySelectorAll('button').forEach((el) => add(el.closest('.view-switch') ? 'view switch' : 'button', el));
   document.querySelectorAll('header nav a').forEach((el) => add('navigation link', el));
   document.querySelectorAll('a.pill').forEach((el) => add('filter pill', el));
   document.querySelectorAll('select').forEach((el) => add('select', el));
-  document
-    .querySelectorAll('input[type="text"], input[type="password"], input[type="search"], textarea')
-    .forEach((el) => add('text box', el));
+  document.querySelectorAll(textBox).forEach((el) => add('text box', el));
   document.querySelectorAll('input[type="checkbox"]').forEach((box) => {
     const label = box.closest('label') ?? (box.id ? document.querySelector(`label[for="${CSS.escape(box.id)}"]`) : null);
     if (label) add('checkbox label', label);
     else add('checkbox with no label', box);
   });
+  // A link stands alone when nothing else in its block is a word: the footer's About, a table's
+  // Remove, "Check what is available", a card's name beside its year. A link in a sentence is not
+  // measured.
+  const block = 'p, li, td, th, h1, h2, h3, h4, h5, h6, dd, dt, label, footer, nav, section, article, div';
+  document.querySelectorAll('a[href]').forEach((a) => {
+    if (a.closest('header nav') || a.classList.contains('pill')) return;
+    if (a.getAttribute('aria-hidden') === 'true') return;
+    const around = a.parentElement?.closest(block);
+    const rest = (around?.textContent ?? '').replace(a.textContent, '');
+    if (!/\p{L}/u.test(rest)) add('standalone link', a);
+  });
   const gaps = [];
-  document.querySelectorAll('.titles .card').forEach((card) => {
-    const boxes = [...card.querySelectorAll('button')].filter(visible).map((b) => b.getBoundingClientRect());
+  const between = (where, holder, name) => {
+    const boxes = [...holder.querySelectorAll('button')].filter(visible).map((b) => b.getBoundingClientRect());
     for (let i = 1; i < boxes.length; i++) {
       const [a, b] = [boxes[i - 1], boxes[i]];
       const dx = Math.max(0, b.left - a.right, a.left - b.right);
       const dy = Math.max(0, b.top - a.bottom, a.top - b.bottom);
-      gaps.push({ card: nameOf(card.querySelector('.name') ?? card), gap: Math.round(Math.hypot(dx, dy) * 10) / 10 });
+      gaps.push({ where, name, gap: Math.round(Math.hypot(dx, dy) * 10) / 10 });
     }
-  });
+  };
+  document.querySelectorAll('.titles .card').forEach((card) => between('card', card, nameOf(card.querySelector('.name') ?? card)));
+  document.querySelectorAll('.box li').forEach((line) => between('box', line, nameOf(line).slice(0, 40)));
   return { found, gaps };
 }
 
@@ -141,4 +162,48 @@ export function sidewaysScroll() {
     .filter((el) => ['auto', 'scroll'].includes(getComputedStyle(el).overflowX) && el.scrollWidth > el.clientWidth)
     .map((el) => ({ element: describe(el), by: el.scrollWidth - el.clientWidth, shows: el.clientWidth }));
   return { overflow: root.scrollWidth - width, width, past, scrollers };
+}
+
+/**
+ * Every control that a container scrolling on its own hides, in part or whole, at the scroll it
+ * shows when the page loads: a button, a link, a select, a text box or a checkbox that reaches
+ * past the box's left or right edge. Also how many such boxes the page has, whether or not they
+ * hide anything.
+ */
+export function hiddenControls() {
+  const visible = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility === 'visible';
+  };
+  const describe = (el) =>
+    el.tagName.toLowerCase() + (el.id ? `#${el.id}` : '') + [...el.classList].map((c) => `.${c}`).join('');
+  const nameOf = (el) =>
+    (el.getAttribute('aria-label') || el.labels?.[0]?.textContent || el.textContent || el.getAttribute('name') || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 60);
+  const boxes = [...document.body.querySelectorAll('*')].filter(
+    (el) => ['auto', 'scroll'].includes(getComputedStyle(el).overflowX) && visible(el),
+  );
+  const hidden = [];
+  for (const box of boxes) {
+    const edge = box.getBoundingClientRect();
+    const left = edge.left + box.clientLeft;
+    const right = left + box.clientWidth;
+    for (const control of box.querySelectorAll('button, a[href], select, input:not([type="hidden"]), textarea')) {
+      if (!visible(control)) continue;
+      const r = control.getBoundingClientRect();
+      const by = Math.max(0, r.right - right, left - r.left);
+      if (by > 0.5) {
+        hidden.push({
+          box: describe(box),
+          control: control.tagName.toLowerCase() + (control.type ? `[${control.type}]` : ''),
+          name: nameOf(control),
+          by: Math.round(by),
+          size: Math.round(r.width),
+        });
+      }
+    }
+  }
+  return { boxes: boxes.length, hidden };
 }

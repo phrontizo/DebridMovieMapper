@@ -1,6 +1,8 @@
 // Findings 1 and 2 of the audit, which it could only work out from the stylesheet: the contrast
 // of text, and of the edges of the controls, on every page of both scenarios, in light and in dark.
-// Each is expected to fail until the task that mends its finding removes the mark.
+// Each spec keeps what it measured, checks that it measured something, and only then marks itself
+// as expected to fail, so anything that goes wrong before its final assertion fails the run. The
+// task that mends a finding removes its mark.
 import { test, expect } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { controlEdges } from '../lib/inpage.js';
@@ -23,20 +25,23 @@ function grouped(items, key) {
   return [...groups.values()].map(({ page, ...rest }) => rest);
 }
 
-test.fail('finding 1: axe finds no colour contrast violation on any page, in light and in dark', async ({ page, context }, testInfo) => {
+test('finding 1: axe finds no colour contrast violation on any page, in light and in dark', async ({ page, context }, testInfo) => {
   test.setTimeout(SURVEY_TIMEOUT);
   const violations = [];
   const incomplete = [];
-  await surveyEveryPage(page, context, s, async (name) => {
+  const checked = {};
+  const visited = await surveyEveryPage(page, context, s, async (name) => {
     await loadImages(page);
     for (const scheme of ['light', 'dark']) {
       await theme(page, scheme);
       const results = await new AxeBuilder({ page }).withRules(['color-contrast']).analyze();
+      const nodes = (list) => list.flatMap((rule) => rule.nodes);
+      checked[`${name} ${scheme}`] = [results.passes, results.violations, results.incomplete].flatMap(nodes).length;
       for (const [list, into] of [
         [results.violations, violations],
         [results.incomplete, incomplete],
       ]) {
-        for (const node of list.flatMap((rule) => rule.nodes)) {
+        for (const node of nodes(list)) {
           const d = node.any[0]?.data ?? {};
           into.push({
             page: name,
@@ -67,12 +72,17 @@ test.fail('finding 1: axe finds no colour contrast violation on any page, in lig
       count,
       pages,
     })),
+    checked,
     violations,
   });
+  // Every page, in each theme, had text for axe to check.
+  expect(Object.keys(checked)).toHaveLength(visited.length * 2);
+  for (const [where, count] of Object.entries(checked)) expect(count, where).toBeGreaterThan(0);
+  test.fail(true, 'finding 1');
   expect(violations).toEqual([]);
 });
 
-test.fail('finding 2: the edge of every text box, select and plain button has 3 to 1 against what is behind it, in light and in dark', async ({ page, context }, testInfo) => {
+test('finding 2: the edge of every text box, select and plain button has 3 to 1 against what is behind it, in light and in dark', async ({ page, context }, testInfo) => {
   test.setTimeout(SURVEY_TIMEOUT);
   const edges = [];
   await surveyEveryPage(page, context, s, async (name) => {
@@ -83,12 +93,18 @@ test.fail('finding 2: the edge of every text box, select and plain button has 3 
     await theme(page, 'light');
   });
   const faint = edges.filter((e) => e.kind !== 'filled button' && e.ratio < 3);
+  const measured = {};
+  for (const e of edges) measured[e.kind] = (measured[e.kind] ?? 0) + 1;
   await keep(testInfo, 'finding-2', {
     pairs: grouped(faint, (e) => `${e.scheme} ${e.kind} ${e.border} ${e.fill} ${e.behind}`).map(
-      ({ name, ...pair }) => ({ ...pair, example: name }),
+      ({ name, ratio, ...pair }) => ({ ...pair, example: name }),
     ),
-    measured: edges.length,
+    measured,
     faint,
   });
+  for (const kind of ['text box', 'select', 'plain button', 'filled button']) {
+    expect(measured[kind] ?? 0, kind).toBeGreaterThan(0);
+  }
+  test.fail(true, 'finding 2');
   expect(faint).toEqual([]);
 });

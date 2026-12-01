@@ -1,6 +1,7 @@
 // Finding 4 of the audit: in grid view, the name of each person who lists a title is in the card's
-// text that assistive technology reads, and can be read without a pointer. Expected to fail until
-// the task that mends it removes the mark.
+// text that assistive technology reads, and can be read without a pointer. The spec keeps what it
+// measured and only then marks itself as expected to fail, until the task that mends the finding
+// removes the mark.
 //
 // What assistive technology reads of a card is taken from Playwright's snapshot of its
 // accessibility tree, which leaves out what is not shown, such as the reason line the grid hides,
@@ -13,7 +14,7 @@ const s = scenario(test, 'household');
 
 const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-test.fail('finding 4: in grid view each lister is named in what assistive technology reads of the card', async ({ page, context }, testInfo) => {
+test('finding 4: in grid view each lister is named in what assistive technology reads of the card', async ({ page, context }, testInfo) => {
   const unnamed = [];
   let checked = 0;
   for (const who of ['admin', 'member']) {
@@ -31,7 +32,18 @@ test.fail('finding 4: in grid view each lister is named in what assistive techno
           const named = new RegExp(`\\b${escape(name)}\\b`).test(read);
           // The viewer's own entry is told as "your list", which says whose it is as well.
           const yours = name === viewer && /\byour list\b/i.test(read);
-          if (!named && !yours) unnamed.push({ viewer, page: path, title, lister: name, read: read.split('\n').filter((l) => !l.includes('/url:')).join(' ') });
+          if (!named && !yours) {
+            unnamed.push({
+              viewer,
+              page: path,
+              title,
+              lister: name,
+              read: read
+                .split('\n')
+                .filter((l) => !l.includes('/url:'))
+                .join(' '),
+            });
+          }
         }
       }
     }
@@ -44,5 +56,6 @@ test.fail('finding 4: in grid view each lister is named in what assistive techno
     cards: unnamed,
   });
   expect(checked).toBeGreaterThan(0);
+  test.fail(true, 'finding 4');
   expect(unnamed).toEqual([]);
 });

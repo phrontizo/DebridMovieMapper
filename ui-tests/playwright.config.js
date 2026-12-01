@@ -18,6 +18,8 @@ export default defineConfig({
   fullyParallel: true,
   forbidOnly: true,
   retries: 0,
+  // The whole run, which takes about three minutes here, may take no more than twenty.
+  globalTimeout: 20 * 60_000,
   workers,
   // The JSON report keeps the error of every test, also of one that failed as it was expected to.
   reporter: [

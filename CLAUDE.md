@@ -68,7 +68,7 @@ The modules, by area (`docs/architecture.md` has a table of what each holds):
 - `docs/modules/<module>.md`: one page per source module listed above.
 - `docs/architecture.md`: the module table, the jobs, the repair path, playback and persistence in full.
 - `docs/configuration.md`: each variable's default, limits, parser and fallback. The README table is the user-facing version.
-- `docs/development.md`: the annotated commands, the `.env` rules, running this checkout under compose, what a release tag publishes, each live test binary, the supplementary test files, the toolchain pins, the advisory audit workflow and the notices check.
+- `docs/development.md`: the annotated commands, the `.env` rules, running this checkout under compose, what a release tag publishes, each live test binary, the browser suite, the supplementary test files, the toolchain pins, the advisory audit workflow and the notices check.
 - `docs/design/providers.md`: the provider abstraction, TorBox specifics, `FileLocator`, rate limiting and retry budgets.
 - `docs/design/repair.md`: instant repair, and when a broken torrent is hidden.
 - `docs/design/identification.md`: how file names become TMDB matches, and TMDB outages.

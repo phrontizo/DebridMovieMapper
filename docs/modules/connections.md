@@ -113,7 +113,11 @@ It answers `None` with no client, or when the server does not answer in time.
 ## For tests
 
 For tests, `Connections::with_clients` builds connections over given clients, recorded as built from a given configuration, and the test apps build theirs with it.
-A provider client and a TMDB key test are built through `Endpoints`, which sends them to the provider's and TMDB's own addresses and holds nothing outside the tests.
-In a test, `Connections::send_to(debrid, tmdb)` points them at loopback servers instead: the tests of a token, of its account's listing and of a TMDB key, and the provider client a save puts in place, so that no test of the Settings page reaches a real provider or TMDB (`connections_sent_to_a_loopback_build_and_test_there`).
+A provider client, a TMDB key test and the release search a save builds are built through `Endpoints`, which sends them to the addresses the settings give and holds nothing outside the tests.
+In a test, `Connections::send_to(debrid, tmdb)` points the first two at loopback servers instead: the tests of a token, of its account's listing and of a TMDB key, and the provider client a save puts in place, so that no test of the Settings page reaches a real provider or TMDB (`connections_sent_to_a_loopback_build_and_test_there`).
+`Connections::send_search_to(search)` does the same for the release search: from then on, every release search client a save builds (`Endpoints::search`, called by `Replacement::new`) is built at that loopback server, with the proxy and the interval the save gives, also when the save cleared the address, which would otherwise make it Torrentio's own address with the token in it.
+The browser suite's fixtures call both, so that no client of a fixture can reach an outside service whatever a spec saves (`ui.md`).
+The field and the redirect exist only in tests: outside them `Endpoints::search` is `search_client`, which builds the client at the address the settings give (`without_a_redirect_the_release_search_is_the_one_its_inputs_give`, `a_redirected_release_search_keeps_its_proxy_and_its_interval`, `send_search_to_sends_every_release_search_a_save_builds_to_loopback`).
+Neither the redirect nor its tests puts a release search address in a message, since one can hold the token.
 `test_debrid_at`, `test_tmdb_at` and `library_in_at` run the same tests against one loopback server; `test_jellyfin` takes its base address already, so a test points it at a loopback server directly.
 The holders' `refused_calls`, `TmdbClient::refused_requests` and `Connections::ready_checks` count, in tests only, the calls that found no client and the readiness checks, so a test can show that no job asked a connection anything.
