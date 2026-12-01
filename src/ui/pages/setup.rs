@@ -1422,16 +1422,18 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
                                         @if let Some(year) = &row.year { " · " (year) }
                                         @if row.media_type == MediaType::Movie { " · film" } @else { " · show" }
                                     }
-                                    td.dim { (known_text(s, row)) }
+                                    td.dim data-label="What DMM knows" { (known_text(s, row)) }
+                                    // A tick's name says the title and the list, which a box
+                                    // for each title shows no column head for; the words beside
+                                    // it are for the eye, and a screen reader skips them.
                                     @for u in &s.draft.users {
-                                        @let list = format!("On {}'s list", u.name);
                                         td {
                                             label.cell {
                                                 input type="checkbox" name="on"
                                                     value=(format!("{key}.{}", u.id))
                                                     checked[row.choice.lists.contains(&u.id)]
-                                                    aria-label=(list);
-                                                span.stacked { (list) }
+                                                    aria-label=(format!("{}: on {}'s list", row.title, u.name));
+                                                span.stacked aria-hidden="true" { "On " (u.name) "'s list" }
                                             }
                                         }
                                     }
@@ -1439,8 +1441,8 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
                                         label.cell {
                                             input type="checkbox" name="keep" value=(key)
                                                 checked[row.choice.keep_forever]
-                                                aria-label="Keep forever";
-                                            span.stacked { "Keep forever" }
+                                                aria-label=(format!("{}: keep forever", row.title));
+                                            span.stacked aria-hidden="true" { "Keep forever" }
                                         }
                                     }
                                     td {
@@ -3270,10 +3272,10 @@ mod tests {
 
     /// Findings 11, 3 and 22 on setup's screens. Under 40 rem the users table and the library
     /// table are a block for each user or title (`stack`): each cell of a user's block names its
-    /// column, and each tick of a title's block sits in a label that fills its cell and has words
-    /// of its own for the narrow screen, while its name stays the one it has in the wide table. The
-    /// connections and settings screens wrap each group's fields in the class whose rules the
-    /// Settings page's fields follow.
+    /// column, and so does a title's "What DMM knows"; each tick of a title's block sits in a label
+    /// that fills its cell, with words of its own for the eye on the narrow screen and a name that
+    /// says the title and the list. The connections and settings screens wrap each group's fields
+    /// in the class whose rules the Settings page's fields follow.
     #[tokio::test]
     async fn setups_tables_stack_into_labelled_blocks_and_its_fields_share_the_settings_class() {
         let f = before_setup(None).await;
@@ -3321,15 +3323,41 @@ mod tests {
         );
         let draft = stored_draft(&f.store).await;
         let (sam, robin) = (&draft.users[0].id, &draft.users[1].id);
+        // The title as the row's first cell names it.
+        let title =
+            regex::Regex::new(r#"<td><input type="hidden" name="row" value="m\.1">([^<·]+) · "#)
+                .unwrap()
+                .captures(&body)
+                .unwrap_or_else(|| panic!("no row for m.1: {body}"))[1]
+                .to_string();
+        // What DMM knows sits under its column's name in a title's block.
+        assert!(
+            body.contains(r#"<td class="dim" data-label="What DMM knows">"#),
+            "{body}"
+        );
+        // Each tick's name says the title and the list, since a block has no column head to say
+        // either; its visible words are for the eye, and a screen reader skips them.
         for (value, name, words) in [
-            (format!("m.1.{sam}"), "On Sam's list", "On Sam's list"),
-            (format!("m.1.{robin}"), "On Robin's list", "On Robin's list"),
-            ("m.1".to_string(), "Keep forever", "Keep forever"),
+            (
+                format!("m.1.{sam}"),
+                format!("{title}: on Sam's list"),
+                "On Sam's list",
+            ),
+            (
+                format!("m.1.{robin}"),
+                format!("{title}: on Robin's list"),
+                "On Robin's list",
+            ),
+            (
+                "m.1".to_string(),
+                format!("{title}: keep forever"),
+                "Keep forever",
+            ),
         ] {
             let tick = regex::Regex::new(&format!(
-                r#"<td><label class="cell"><input type="checkbox" name="(on|keep)" value="{}"(?: checked)? aria-label="{}"><span class="stacked">{}</span></label></td>"#,
+                r#"<td><label class="cell"><input type="checkbox" name="(on|keep)" value="{}"(?: checked)? aria-label="{}"><span class="stacked" aria-hidden="true">{}</span></label></td>"#,
                 regex::escape(&value),
-                regex::escape(name),
+                regex::escape(&name),
                 regex::escape(words),
             ))
             .unwrap();

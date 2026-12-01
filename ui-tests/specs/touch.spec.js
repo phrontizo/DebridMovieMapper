@@ -22,12 +22,15 @@ test('finding 3: on a phone every control is 44 pixels high and two buttons side
   const gapsMeasured = {};
   const lowest = {};
   const closest = {};
+  // A filter as narrow as it is high would be a circle, the shape the pages keep for an initial.
+  const round = [];
   await surveyEveryPage(page, context, s, async (name) => {
     const { found, gaps } = await page.evaluate(targetSizes);
     for (const target of found) {
       measured[target.kind] = (measured[target.kind] ?? 0) + 1;
       lowest[target.kind] = Math.min(lowest[target.kind] ?? Infinity, target.height);
       if (target.height < TALL) short.push({ page: name, ...target, under: Math.round((TALL - target.height) * 10) / 10 });
+      if (target.kind === 'filter pill' && target.width < TALL) round.push({ page: name, ...target });
     }
     for (const gap of gaps) {
       gapsMeasured[gap.where] = (gapsMeasured[gap.where] ?? 0) + 1;
@@ -61,6 +64,7 @@ test('finding 3: on a phone every control is 44 pixels high and two buttons side
     short: [...lines.values()],
     gaps: Object.fromEntries(Object.entries(gapSizes).map(([k, v]) => [k, [...v].sort((a, b) => a - b)])),
     close,
+    round,
   });
   for (const kind of [
     'button',
@@ -77,6 +81,7 @@ test('finding 3: on a phone every control is 44 pixels high and two buttons side
   for (const where of ['card', 'box']) expect(gapsMeasured[where] ?? 0, `gaps on a ${where}`).toBeGreaterThan(0);
   expect(short).toEqual([]);
   expect(close).toEqual([]);
+  expect(round).toEqual([]);
 });
 
 // With a mouse on a wide screen the controls may be smaller, but nothing that can be pressed is
@@ -95,6 +100,7 @@ test('finding 3: with a fine pointer at a desktop width nothing that can be pres
   const short = [];
   const close = [];
   const measured = {};
+  const gapsMeasured = {};
   const lowest = {};
   const closest = {};
   await surveyEveryPage(page, context, s, async (name) => {
@@ -105,14 +111,16 @@ test('finding 3: with a fine pointer at a desktop width nothing that can be pres
       if (target.height < TALL_FINE) short.push({ page: name, ...target });
     }
     for (const gap of gaps) {
+      gapsMeasured[gap.where] = (gapsMeasured[gap.where] ?? 0) + 1;
       closest[gap.where] = Math.min(closest[gap.where] ?? Infinity, gap.gap);
       if (gap.gap < APART) close.push({ page: name, ...gap });
     }
   });
-  await keep(testInfo, 'finding-3-desktop', { measured, lowest, closest, short, close });
+  await keep(testInfo, 'finding-3-desktop', { measured, gapsMeasured, lowest, closest, short, close });
   for (const kind of ['button', 'navigation link', 'filter pill', 'view switch', 'select', 'text box', 'checkbox label', 'standalone link']) {
     expect(measured[kind] ?? 0, kind).toBeGreaterThan(0);
   }
+  for (const where of ['card', 'box']) expect(gapsMeasured[where] ?? 0, `gaps on a ${where}`).toBeGreaterThan(0);
   expect(short).toEqual([]);
   expect(close).toEqual([]);
 });

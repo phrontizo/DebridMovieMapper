@@ -152,7 +152,9 @@ When Jellyfin is not configured, or its list cannot be read, the forms offer no 
 
 The library step's table shows each title with its year and type ("film" or "show"), what is known about it under the heading "What DMM knows" ("On Sam's Trakt list", "Sam is partway through", "Nobody has started it", or "Jo has finished it" for a title everyone who started it has finished, naming those users, whose lists it is suggested for), a tick per draft user, "Keep forever", and "No list: leaves" for a title on no list, in the caution colour that marks leaving everywhere.
 Each row posts `row=<m|s>.<id>`, each tick `on=<m|s>.<id>.<user id>` and each "Keep forever" `keep=<m|s>.<id>`.
-Each tick sits in a label that fills its cell (`label.cell`) and is named "On Sam's list" or "Keep forever"; the label also holds those words in `span.stacked`, which shows only where the table is a box for each title, since its head is not shown there.
+Each tick sits in a label that fills its cell (`label.cell`) and is named for its title and its list, "Evergreen: on Sam's list" or "Evergreen: keep forever", since a box for each title shows no column head to say either.
+The label also holds the words "On Sam's list" or "Keep forever" in `span.stacked`, which shows only where the table is a box for each title and which a screen reader skips (`aria-hidden`), since the name already says them.
+In a title's box the cell "What DMM knows" shows that name above it, as a user's cells do.
 A row that comes to its suggestion is dropped from the draft, so it keeps following the suggestion; any other row is stored.
 A row ticked for a user the draft no longer has, from a table drawn before that user was removed, is left as it was, so it cannot come to no list that way.
 "Put everything with no list on mine" puts each row on no list on the admin's list.
@@ -180,6 +182,7 @@ It says what the connections are for, and `SETUP_OPEN`: "Until setup is finished
 It says what the connections are for, in `CONNECTIONS_INTRO`, which names the two that going on tests: "DMM reads the library from Real-Debrid or TorBox and names each title through TMDB, so setup needs a token for the one and a key for the other. Jellyfin is optional. If the environment set the debrid service's token or the TMDB key, its field says Set. Leave it empty to test the one that is set."
 A secret field is drawn empty and says "Set" or "Not set", and a stored connection no client could be built from carries the page's note above its group (`unusable`).
 Its fields look as the Settings page's do, since `group_fields` puts them in the same `div.setting-fields` (under "Settings" below): a field 20 rem wide at most, the "Set" badge framed, a caution note in the caution colour, and a refused field outlined in the problem colour; `SETUP_OPEN` and the notes above a group are in the caution colour too.
+On setup's screens a group's fields are 44 rem wide at most, the width of a section of the Settings page, so a hint's lines are no longer than there.
 Drawing the screen sends no request, at any step and also when a refused form is drawn again inside the save that holds the draft lock.
 Its button names the screen it goes on to: "Next: users", "Next: Trakt lists" or "Next: existing library" for the step the draft is on.
 At `Confirm`, with the finished titles screen already sent, it is "Next: settings" or "Next: confirm".
@@ -300,7 +303,7 @@ Removing or demoting the only admin with a password says "The last admin cannot 
 Password fields are `type="password"` with `autocomplete="new-password"`, and a password is never put back into a form, a redirect or a log line.
 
 The table shows each user's name, role, whether a local password is set ("Has one" or "None", so the status is not taken for the "Set password" button beside it), the linked Jellyfin account and the size of their watchlist, next to the forms that change them.
-Under 40 rem it is a box for each user (`stack`, under "Page frame" below), headed by the user's name, with each form stacked under the name of its column ("Role", "Own password", "Jellyfin account", "Watchlist"), which each cell carries in `data-label`, and "Remove" last.
+Under 40 rem it is a box for each user (`stack`, under "Page frame" below), headed by the user's name, with each cell under the name of its column, which it carries in `data-label`: the forms under "Role", "Own password" and "Jellyfin account", stacked, then the size of the watchlist under "Watchlist", and "Remove" last.
 Every button on the page is plain, the rows' and "Add user" among them.
 The label "Give them to" stays level with its select, though the row stretches its controls to one height.
 Setup's users step shows the password the same way.
@@ -496,6 +499,7 @@ The values come through a lookup by field name, which `stored_values` gives for 
 A secret's field shows no value whatever `values` gives, so neither a stored nor a typed secret reaches the page.
 `place` is `Place::Page` or `Place::Setup`; in setup the three fields whose sentences speak of a confirmation or of signing in say what setup does instead (`hint_in`): the token that another account's token is saved at once and the library is then read from that account, Jellyfin's address that another server is saved at once and every link to a Jellyfin account is taken away, and the clear box that the links are taken away.
 `.setting-fields` in `app.css` spaces the fields, keeps a text box or a select to 20 rem, indents a tick under its switch, frames whether a secret is set, and gives a refused control an edge and an outline in the problem colour.
+A switch's or a tick's box stands level with the first line of its words, also when they wrap, and the words of a refused one are in the problem colour, since a checkbox has no edge to mark.
 That outline gives way to the focus ring when the control has the keyboard's focus (`:not(:focus-visible)`), so a refused field the keyboard reaches shows the two-pixel ring in the accent that every control shows, its edge still in the problem colour (finding 9).
 `.caution` gives a note of caution its colour and size wherever it stands: beside a field, above a group, on setup's connections screen and on a confirmation page.
 `.settings` draws each group of the Settings page as a box and spaces the list on a confirmation page.
@@ -645,7 +649,8 @@ Listed titles then show as "Fetching", and a collection that has a leaving time 
 The viewer's watch state is read with a failure signal (`Store::watch_of_user`), which a row of theirs that does not decode sets off too, so a state that was not read is never taken for one with nothing watched.
 A copy is available when it is checked (`Verified`) and the provider listing still holds it, which the persisted identifications show.
 `model::reason_text` writes the sentence for each status, and the first name in a card's `lister_names` is the viewer's when they list the title.
-It is the one line of a card that names who lists the title, so a title being fetched, or not found yet, says whose list it is on too: "On your list and Jo's, fetching", "On Jo's list, not found yet. DMM keeps looking." (finding 4 of the audit).
+It is the one line of a card that names who lists the title, so a title being fetched, or not found yet, says whose list it is on too: "On your list and Jo's, being fetched", "On Jo's list, not found yet. DMM keeps looking." (finding 4 of the audit).
+The title does not fetch, so the line says "being fetched"; the ribbon says "Fetching", DMM at work.
 The card's best copy is the one `release::quality_rank` ranks highest, as dedup and the selection pass rank it.
 `short_date` writes a date such as "3 Dec" in the server's local time.
 
@@ -659,7 +664,7 @@ The grid shows the reason, small and dimmed as in the rows, since it names who l
 The initials repeat the names at a glance: each is a letter in a circle with no `title`, in a line marked `aria-hidden="true"`, so a screen reader reads the names once, in the reason.
 A ribbon takes its state's colour, the same everywhere: "Kept" the good colour, "Leaving 3 Dec" the caution colour, "Not found yet" the problem colour and "Fetching" the accent, while "Collection", "Unmatched" and "Not in the library" state a plain fact and are neutral.
 The poster of a title the viewer lists has a one-pixel outline in the accent, two pixels off the poster so that a band of the page lies between them, in the library and the search results; My watchlist, whose page is a `.watchlist`, draws none, since every card there is the viewer's.
-It is half as wide as the focus ring, so a poster is not taken for the thing that has the focus, and the name stands 0.5 rem below the poster, so its focus ring does not meet the outline.
+It is half as wide as the focus ring, so a poster is not taken for the thing that has the focus, and the name stands 0.75 rem below the poster, so its focus ring keeps at least 0.25 rem, a step of the spacing scale, from the outline.
 A card of a title the viewer lists has two more lines, straight under the name: the viewer's progress (`Card::progress`, below), and for a show that has not ended, what is coming (`Card::coming`).
 A card of a title the viewer does not list has neither, so a card never shows anyone else's progress, and neither has any card when the viewer's watch state was not read.
 A card's name links to the title's page (`html::title_path`); an unmatched item's name is plain text.
@@ -925,7 +930,8 @@ A signed-in page is handed a `Ctx`: the `AppState`, the request's reading of the
 Every colour is a token at its top, defined once for the light theme and once for the dark one, and no rule below the tokens names a colour of its own.
 The radii, the spacing steps and the text sizes are tokens there too, defined once for both themes; below the tokens every radius is a radius token, 0, or `50%` for an initial's circle, every margin, padding, gap and inset a spacing step, 0 or `auto`, and every text size a step of the type scale, but for a form control, which takes the size of the text around it.
 The least height of what can be pressed is one of two target tokens: `--target-mouse`, 2 rem (32 pixels), and `--target-thumb`, 2.75 rem (44 pixels), which `@media (pointer: coarse), (max-width: 40rem)` gives on a narrow screen or under a finger (finding 3 of the audit).
-They hold for a button, a text box, a select, a navigation link, a filter, the view switch, the label of a tick in a table (`label.cell`) or among a setting's fields, and each link that stands alone outside a sentence: a card's name, a table's link (the users table's Remove, a finished title's name), the link beside a button in `.actions`, a paragraph that is one link (`p.alone`), the availability link, the trailer, the TMDB logo on the About page, and the footer's About.
+They hold for a button, a text box, a select, a navigation link, a filter, the view switch, the label of a tick in a table (`label.cell`) or among a setting's fields, and each link that stands alone outside a sentence: a card's name, a table's link (the users table's Remove, a finished title's name), the link beside a button in `.actions`, a paragraph that is one link (`p.alone`: the way back on the page that confirms a move and on the page a move to another Jellyfin server ends on, and setup's "Try again" and "Check the connections."), the availability link, the trailer, the TMDB logo on the About page, and the footer's About.
+Under that media query a filter's sides are 1 rem, a step wider, so that "All" stays wider than it is high.
 Each such link is an `inline-flex` box with its words in the middle, which a least height reaches; the size comes from that and from padding, never from a larger text.
 Two buttons on a card or in a line of a title's box stand 0.5 rem apart, and so do the rows the admin's navigation wraps into.
 A width, a height and a line height are written where they are used, and `DESIGN.md`, under Decisions, says what each token marks and why.
@@ -1013,7 +1019,9 @@ The specs check, in each of the four projects, that:
 - a Settings save the page refuses marks the refused field and says why beside it;
 - in light and in dark, the outline of the viewer's own titles in the library is one pixel wide, stands two pixels off the poster in the accent, and My watchlist draws none;
 - in light and in dark, the page of each title that carries a ribbon (leaving, not found yet, kept, fetching, and the collection) carries on its poster the ribbon its card carries, with the same words, fill and colour of its words;
-- the search box and its button are one height, and so are the controls of a users row whose top and bottom overlap, which share a line; on a desktop at least one users row has two such controls;
+- the search box and its button are one height, and so are the controls of a row form on the users page whose top and bottom overlap, which share a line; on a desktop, in each user's row of the table, every form with a select or a text box has it on one line with its button;
+- a focused card name's ring stands at least 0.25 rem off the outline of the poster above it, in light and in dark;
+- a tick the Settings page refuses has its words in the problem colour, with the keyboard's focus and without it, and on a phone every switch's box is level with the first line of its words;
 - the label "Give them to" on the users page has its words level with its select's, within 2 pixels;
 - a ticked box is in the text colour, in light and in dark;
 - the sentence of the move confirmation about copies of several films is in the caution colour.
@@ -1025,13 +1033,14 @@ A violation is caught with the `securitypolicyviolation` event, from a script Pl
 The specs for findings 1, 2, 3, 4, 9, 10, 11 and 22 of the audit of 30 November 2026 measure what the audit could only work out from the stylesheet: the contrast of the text, the edges of the controls, the size of touch targets, the names behind the listers' initials, the focus outline of a refused Settings field, what a phone shows of a title's page on its first screen, at 320 and 360 pixels the pages that scroll sideways and the controls a box hides, and the fields of setup's connections screen.
 Each keeps what it measured in `target/ui-tests/measure/` and checks that it measured something before its final assertion, and every one of them passes.
 Findings 1 and 2: axe finds no contrast violation, and every text box, select and plain button has an edge of 3 to 1, on every page the survey visits, in light and in dark; finding 2's file keeps the lowest ratio of each kind of control in each theme.
-Finding 3: on the two phones every button, navigation link, filter, view switch control, select, text box, tick's label and link that stands alone is at least 44 pixels high on every page the survey visits; on the two desktops, whose pointer is fine, each is at least 32; and in every project two buttons on a card or in a line of a title's box are at least 8 pixels apart.
+Finding 3: on the two phones every button, navigation link, filter, view switch control, select, text box, tick's label and link that stands alone is at least 44 pixels high on every page the survey visits, and every filter at least 44 wide; on the two desktops, whose pointer is fine, each is at least 32; and in every project two buttons on a card or in a line of a title's box are at least 8 pixels apart, with gaps of both kinds measured.
 Each file keeps the lowest height of each kind and the closest two buttons.
 Finding 4: in grid view, on the library, My watchlist and the search results, as the admin and as a member, each user the household says lists a title is named in what assistive technology reads of its card, the viewer as "your list", and the card has one initial for each, hidden from assistive technology and with no `title`.
 Finding 9: a refused Settings field that the keyboard reaches has a two-pixel outline in the accent, in light and in dark.
 Finding 10: on the two phones the name and the add button of every title the admin does not list, the one with a very long name among them, are on the first screen, and on the page of each title that carries a ribbon the poster is at most 8 rem wide, with the ribbon inside it and none of its words cut off.
 Finding 11, at 320 and 360 pixels: no page scrolls sideways; no box that scrolls or clips sideways (`overflow-x` of `auto`, `scroll`, `hidden` or `clip`) hides a control past its edge, among the controls checked inside such boxes, which must be some; and on the users page and setup's users and library steps every table row is a block, every control in `main` can be reached without scrolling sideways, every cell with a select or a text box shows its column's name, and every tick's label has words.
-Finding 22: on setup's connections screen the API token's field is at most 20 rem wide, as on the Settings page, and no wider than there on a desktop, its "Set" badge has a one-pixel frame, the note at the top is in the caution colour, and a field the screen refuses has an edge and a one-pixel outline in the problem colour.
+Finding 22: on setup's connections screen the API token's field is at most 20 rem wide, as on the Settings page, and no wider than there on a desktop, a group's fields are no wider than a section of the Settings page, its "Set" badge has a one-pixel frame, the note at the top is in the caution colour, and a field the screen refuses has an edge and a one-pixel outline in the problem colour.
+The household configures no Jellyfin, so the users page's Jellyfin column, its link forms and "Clear password", which a user with a password and a Jellyfin link gets, are drawn in no browser; the unit tests of `pages/users.rs` check their markup.
 The spec for finding 13 checks that no page, in light or in dark, has more than one filled button, and that sign-in, Search, a title's page the admin does not list, setup's admin step and the two confirmation pages each have theirs.
 A screenshot spec saves every page of the scenarios in each project, in light and in dark.
 The specs that go through every page visit them in one tab (`ui-tests/lib/survey.js`): the sign-in page, every page of the household as its admin, the page an unknown address answers, the page that confirms removing Jo, reached by its link on the users page, and the one that confirms a move, reached by saving `tbmove-another`, then the two pages a member sees differently, every setup screen, and setup's library step during the first read.

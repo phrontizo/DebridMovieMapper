@@ -1347,7 +1347,7 @@ fn moved_page(ctx: &Ctx, relinked: &crate::users::Relinked) -> Response<Body> {
                         ul { @for name in &relinked.unlinked { li { (name) } } }
                         p { "Link them on the " a href="/ui/users" { "users page" } "." }
                     }
-                    p { a href=(SETTINGS) { "Back to the settings." } }
+                    p.alone { a href=(SETTINGS) { "Back to the settings." } }
                 }
             },
         ),
@@ -2721,6 +2721,14 @@ mod tests {
             "{body}"
         );
         assert!(body.contains(r#"href="/ui/users""#), "{body}");
+        // The way back stands alone, so it is a paragraph that is one link, which the stylesheet
+        // gives a target's height (finding 3).
+        assert!(
+            body.contains(
+                r#"<p class="alone"><a href="/ui/settings">Back to the settings.</a></p>"#
+            ),
+            "{body}"
+        );
         for hidden in [
             "jf-new",
             "99999999",

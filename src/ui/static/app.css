@@ -1,6 +1,6 @@
 /* The web UI's stylesheet. The pages allow no inline styles, so every rule lives here. Every
-   colour, corner, space and text size is a token below; DESIGN.md, under Decisions, says why each
-   is what it is and what may join them. */
+   colour, corner, space, text size and target's height is a token below; DESIGN.md, under
+   Decisions, says why each is what it is and what may join them. */
 
 :root {
   color-scheme: light dark;
@@ -8,10 +8,11 @@
   /* The neutrals: paper and ink. */
   --bg: #fbf9f5; /* the page, and the words on any filled colour */
   --bg-bar: #f2eee7; /* the navigation bar, a notice, the pressed view, an initial */
-  --text: #24201b; /* what is read */
+  --text: #24201b; /* what is read, a ticked box, and a filter's edge under the pointer */
   --text-dim: #655d53; /* what is secondary, and a ribbon that states a plain fact */
   --border: #e2dcd2; /* a table's rules and a box's edge */
-  /* The edge of a text box, a select, a plain button, the view switch or a filter. */
+  /* The edge of a text box, a select, a plain button, the view switch or a filter, and the band
+     at the edge of a table that scrolls sideways. */
   --border-control: #8a8277;
   --poster-bg: #e2dbd0; /* a poster with no image */
 
@@ -41,8 +42,12 @@
   --space-7: 3rem;
 
   /* Text sizes. */
-  --size-mark: 0.75rem; /* a ribbon, a badge, an initial, a card's buttons */
-  --size-small: 0.875rem; /* secondary lines, labels, tables, filters */
+  /* A ribbon, a badge, an initial, and the small buttons of a card, of a box on a title's page and
+     of the titles that left a list. */
+  --size-mark: 0.75rem;
+  /* Secondary lines, labels, tables, filters, a card's name and progress, the name on a poster
+     with no image, the view switch, setup's steps, the footer, and `code`. */
+  --size-small: 0.875rem;
   --size-body: 1rem; /* body text, and a box's heading */
   --size-heading: 1.125rem; /* a section's heading */
   --size-page: 1.5rem; /* a page's heading */
@@ -471,7 +476,9 @@ form.search input[type="search"] {
 
 /* A table too wide for its box scrolls inside it. A band in the controls' edge colour stays at the
    box's right edge while the table moves, and the table's own end covers it once it is scrolled
-   there, or when the table fits, so the band shows only while there is more to see. */
+   there, or when the table fits, so the band shows only while there is more to see. Both layers
+   are flat colour: each is a `linear-gradient()` from one colour to the same, since CSS sizes and
+   places a layer of colour no other way. */
 .scroll {
   overflow-x: auto;
   background:
@@ -602,7 +609,7 @@ form.row label {
   align-self: center;
 }
 
-/* Setup's settings screen names variables. */
+/* Setup's settings screen names variables, and the users page gives the webhook's address. */
 code {
   font-size: var(--size-small);
 }
@@ -645,8 +652,10 @@ code {
 }
 
 /* On setup's screens, which draw no box round a group, its fields keep a paragraph's space from
-   what follows them. */
+   what follows them, and the width of a section of the Settings page, so a hint's lines are no
+   longer there. */
 .setup .setting-fields {
+  max-width: 44rem;
   margin-bottom: var(--space-4);
 }
 
@@ -708,10 +717,29 @@ code {
   margin-bottom: var(--space-2);
 }
 
+/* A switch or a tick: its box level with the first line of its words, also when they wrap, and a
+   line of words in the middle of the target's height. */
 .setting-fields label.check {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: var(--space-2);
+  padding: var(--space-1) 0;
+}
+
+.setting-fields label.check input {
+  margin-top: var(--space-1);
+}
+
+@media (pointer: coarse), (max-width: 40rem) {
+  .setting-fields label.check {
+    padding: var(--space-3) 0;
+  }
+}
+
+/* A refused tick has no edge to mark, so its words take the problem colour, with the keyboard's
+   focus or without it. */
+.setting-fields label.check:has(> [aria-invalid="true"]) {
+  color: var(--problem);
 }
 
 /* The tick that says the admin has read what the switch above it deletes. */
@@ -753,6 +781,14 @@ code {
   color: var(--text-dim);
   font-size: var(--size-small);
   text-decoration: none;
+}
+
+/* Under a thumb a filter is 44 pixels high, so its sides are a step wider, and the shortest, "All",
+   stays a pill, wider than it is high, and not a circle, which the pages keep for an initial. */
+@media (pointer: coarse), (max-width: 40rem) {
+  .pill {
+    padding: var(--space-1) var(--space-4);
+  }
 }
 
 .pill:hover {
@@ -933,8 +969,8 @@ code {
 }
 
 /* The grid: posters with the name, the viewer's progress, the reason, which names who lists the
-   title, and their initials below; a copy's quality is left to the rows. The name stands off the
-   poster, so that its focus ring does not meet the poster's outline. */
+   title, and their initials below; a copy's quality is left to the rows. The name stands far
+   enough off the poster that its focus ring keeps a step of the scale from the poster's outline. */
 .titles.grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr));
@@ -942,7 +978,7 @@ code {
 }
 
 .titles.grid .info {
-  margin-top: var(--space-2);
+  margin-top: var(--space-3);
 }
 
 .titles.grid .detail {

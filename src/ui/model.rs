@@ -119,7 +119,8 @@ pub(crate) fn reason_text(
             who_lists(lister_names, viewer_is_lister)
         ),
         CardStatus::Leaving { on } => format!("Leaving on {}", short_date(*on)),
-        CardStatus::Fetching => whose("fetching"),
+        // The title does not fetch: DMM fetches it, as the ribbon "Fetching" says.
+        CardStatus::Fetching => whose("being fetched"),
         CardStatus::NotFoundYet => whose("not found yet. DMM keeps looking."),
         CardStatus::Collection => "Collection: several films in one, so it stays".to_string(),
         CardStatus::Unmatched => "Unmatched: DMM could not identify this".to_string(),
@@ -1017,13 +1018,15 @@ mod tests {
         );
         // A title being fetched, or not found yet, is on a list, and the line says whose, since
         // it is the one line of a card that names who lists the title (finding 4).
+        // The title does not fetch, so the line says it is being fetched; the ribbon keeps
+        // "Fetching", DMM at work.
         assert_eq!(
             reason_text(&CardStatus::Fetching, &n(&["Sam", "Jo"]), true),
-            "On your list and Jo's, fetching"
+            "On your list and Jo's, being fetched"
         );
         assert_eq!(
             reason_text(&CardStatus::Fetching, &n(&["Jo"]), false),
-            "On Jo's list, fetching"
+            "On Jo's list, being fetched"
         );
         assert_eq!(
             reason_text(&CardStatus::NotFoundYet, &n(&["Sam"]), true),
@@ -1033,8 +1036,11 @@ mod tests {
             reason_text(&CardStatus::NotFoundYet, &n(&["Alex", "Jo"]), false),
             "On Alex's and Jo's lists, not found yet. DMM keeps looking."
         );
-        // With no name to give, the line says what it said before.
-        assert_eq!(reason_text(&CardStatus::Fetching, &[], false), "Fetching");
+        // With no name to give, the line says only that.
+        assert_eq!(
+            reason_text(&CardStatus::Fetching, &[], false),
+            "Being fetched"
+        );
         assert_eq!(
             reason_text(&CardStatus::NotFoundYet, &[], false),
             "Not found yet. DMM keeps looking."
@@ -1625,7 +1631,7 @@ mod tests {
         assert_eq!(bravo.status, CardStatus::Fetching);
         assert!(bravo.on_my_list);
         assert_eq!(bravo.lister_names, ["Sam"]);
-        assert_eq!(bravo.reason, "On your list, fetching");
+        assert_eq!(bravo.reason, "On your list, being fetched");
         let unmatched = cards.iter().find(|c| c.title_ref.is_none()).unwrap();
         assert_eq!(unmatched.status, CardStatus::Unmatched);
         assert_eq!(unmatched.title, "Some Unknown Thing");

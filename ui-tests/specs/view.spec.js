@@ -22,7 +22,9 @@ test('the view switch changes the view and the choice survives a reload', async 
   await expect(titles).not.toHaveClass(/\bgrid\b/);
   await expect(view.getByRole('button', { name: 'Rows' })).toHaveAttribute('aria-pressed', 'true');
   await expect(view.getByRole('button', { name: 'Grid' })).toHaveAttribute('aria-pressed', 'false');
-  // The quality of a copy, hidden in the grid, is written out in rows.
+  // The rows write out the reason line, as the grid does, and the quality of a copy, which the
+  // grid hides.
+  await expect(page.locator('.titles .reason').first()).toBeVisible();
   await expect(page.locator('.titles .detail').first()).toBeVisible();
 
   await page.reload();

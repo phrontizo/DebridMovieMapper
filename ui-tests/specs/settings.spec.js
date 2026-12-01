@@ -24,3 +24,66 @@ test('a refused save marks the refused field and says why beside it', async ({ p
   // The fields the save did not refuse are not marked.
   await expect(page.getByLabel('Watchlist interval, in seconds')).not.toHaveAttribute('aria-invalid', 'true');
 });
+
+/** The value of the token `name` as the page computes a colour, `rgb(r, g, b)`. */
+async function token(page, name) {
+  return page.evaluate((name) => {
+    const probe = document.createElement('span');
+    probe.style.setProperty('color', `var(${name})`);
+    document.body.append(probe);
+    const colour = getComputedStyle(probe).color;
+    probe.remove();
+    return colour;
+  }, name);
+}
+
+test("a refused tick's words are in the problem colour, with the keyboard's focus and without it", async ({ page, context }) => {
+  await signIn(context, s, 'admin');
+  await page.goto(at(s, '/ui/settings'));
+  // A switch that deletes, turned on without the tick that says what it deletes was read.
+  await page.getByLabel('Replace copies above the highest resolution').check();
+  await page.getByRole('button', { name: 'Save upgrades and clean-up' }).click();
+  const tick = page.getByLabel('I have read what replacing copies above the highest resolution deletes.');
+  await expect(tick).toHaveAttribute('aria-invalid', 'true');
+  const label = page.locator('label.check').filter({ has: tick });
+  const other = page.locator('label.check').filter({ has: page.getByLabel('Prefer HDR') });
+  for (const scheme of ['light', 'dark']) {
+    await page.emulateMedia({ colorScheme: scheme });
+    const problem = await token(page, '--problem');
+    await page.locator('h1').click();
+    expect(await label.evaluate((l) => getComputedStyle(l).color), scheme).toBe(problem);
+    // A tick the save did not refuse keeps the text colour.
+    expect(await other.evaluate((l) => getComputedStyle(l).color), scheme).toBe(await token(page, '--text'));
+    await tick.focus();
+    await page.keyboard.press('Shift+Tab');
+    await page.keyboard.press('Tab');
+    await expect(tick).toBeFocused();
+    expect(await tick.evaluate((t) => t.matches(':focus-visible')), scheme).toBe(true);
+    expect(await label.evaluate((l) => getComputedStyle(l).color), `${scheme}, focused`).toBe(problem);
+  }
+});
+
+test("a switch's box is level with the first line of its label, on a phone too", async ({ page, context }) => {
+  await signIn(context, s, 'admin');
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.goto(at(s, '/ui/settings'));
+  const placed = await page.locator('.setting-fields label.check').evaluateAll((labels) =>
+    labels.map((label) => {
+      const box = label.querySelector('input').getBoundingClientRect();
+      const words = document.createRange();
+      words.setStart(label.querySelector('input').nextSibling, 0);
+      words.setEndAfter(label.lastChild);
+      const first = words.getClientRects()[0];
+      const middle = first.top + first.height / 2;
+      return {
+        label: label.textContent.trim().slice(0, 40),
+        lines: Math.round(words.getBoundingClientRect().height / first.height),
+        level: box.top <= middle && middle <= box.bottom,
+      };
+    }),
+  );
+  expect(placed.length).toBeGreaterThan(0);
+  // Some label wraps at this width, so the check reaches a box beside two lines.
+  expect(placed.some((p) => p.lines > 1), JSON.stringify(placed)).toBe(true);
+  for (const p of placed) expect(p.level, JSON.stringify(p)).toBe(true);
+});

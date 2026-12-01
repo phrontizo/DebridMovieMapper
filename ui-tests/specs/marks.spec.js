@@ -101,17 +101,55 @@ test("a row's text box or select and the button beside it are one height", async
   expect(search[0]).toHaveLength(2);
   expect(search[0][0]).toBe(search[0][1]);
   await page.goto(at(s, '/ui/users'));
+  // Every row form of the page, "Give them to" among them, lines up.
   const rows = page.locator('form.row');
   expect(await rows.count()).toBeGreaterThan(0);
-  let pairs = 0;
   for (const row of await rows.all()) {
     for (const line of await groups(row)) {
-      if (line.length > 1) pairs += 1;
       for (const one of line) expect(one, JSON.stringify(line)).toBe(line[0]);
     }
   }
-  // On a desktop every users row has its control and its button side by side.
-  if (!isMobile) expect(pairs).toBeGreaterThan(0);
+  // Each user's row of the table, one for each user of the household: on a desktop each of its
+  // forms that has a select or a text box has it side by side with its button, one height.
+  const users = page.locator('table.list tbody tr');
+  expect(await users.count()).toBe(Object.keys(s.users).length);
+  for (const user of await users.all()) {
+    const name = (await user.locator('td').first().innerText()).trim();
+    let pairs = 0;
+    for (const form of await user.locator('form.row').all()) {
+      const control = (await form.locator('input:not([type="hidden"]), select').count()) > 0;
+      const lines = await groups(form);
+      const paired = lines.some((line) => line.length > 1);
+      if (paired) pairs += 1;
+      if (!isMobile && control) expect(paired, `${name}: ${JSON.stringify(lines)}`).toBe(true);
+    }
+    if (!isMobile) expect(pairs, name).toBeGreaterThan(0);
+  }
+});
+
+test("a focused card name's ring stands a step of the scale off the outline of the poster above it", async ({ page, context }) => {
+  await signIn(context, s, 'admin');
+  for (const scheme of ['light', 'dark']) {
+    await theme(page, scheme);
+    await page.goto(at(s, '/ui/library'));
+    const name = page.locator('.titles .card.mine .name a').first();
+    // Focus from the keyboard: to the element before it, then Tab onto the name.
+    await name.focus();
+    await page.keyboard.press('Shift+Tab');
+    await page.keyboard.press('Tab');
+    await expect(name).toBeFocused();
+    const gap = await name.evaluate((a) => {
+      const ring = getComputedStyle(a);
+      const top = a.getBoundingClientRect().top - parseFloat(ring.outlineOffset) - parseFloat(ring.outlineWidth);
+      const poster = a.closest('.card').querySelector('.poster');
+      const line = getComputedStyle(poster);
+      const bottom = poster.getBoundingClientRect().bottom + parseFloat(line.outlineOffset) + parseFloat(line.outlineWidth);
+      const step = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--space-1')) * 16;
+      return { between: top - bottom, step, focusVisible: a.matches(':focus-visible') };
+    });
+    expect(gap.focusVisible, scheme).toBe(true);
+    expect(gap.between, `${scheme}: ${JSON.stringify(gap)}`).toBeGreaterThanOrEqual(gap.step);
+  }
 });
 
 test("a label in a row has its words level with its control's", async ({ page, context }) => {

@@ -1104,6 +1104,7 @@ mod tests {
                 "button.deletes",
                 r#".setting-fields [aria-invalid="true"]"#,
                 r#".setting-fields [aria-invalid="true"]:not(:focus-visible)"#,
+                r#".setting-fields label.check:has(> [aria-invalid="true"])"#,
             ])
         );
         assert_eq!(
@@ -1500,8 +1501,183 @@ mod tests {
             .contains(&("color", "var(--caution)")));
     }
 
-    /// Setup's settings screen names variables in `code`, which takes a step of the type scale
-    /// like any other text, not the browser's own size.
+    /// Round 1, K-M6: a refused tick has no edge a border could mark, so the label of a refused
+    /// switch or tick is in the problem colour, with the keyboard's focus or without it.
+    #[test]
+    fn a_refused_ticks_label_is_in_the_problem_colour() {
+        let rules = css_rules(crate::ui::APP_CSS);
+        assert_eq!(
+            css_rule(
+                &rules,
+                r#".setting-fields label.check:has(> [aria-invalid="true"])"#
+            )
+            .declarations(),
+            [("color", "var(--problem)")]
+        );
+    }
+
+    /// Round 1, K-M9: a switch's box stands level with the first line of its label, also when the
+    /// label wraps, and a one-line label sits in the middle of its target's height. On setup's
+    /// screens, which draw no box round a group, the fields keep the Settings page's width, so a
+    /// hint's lines are as long there as on the Settings page.
+    #[test]
+    fn a_switchs_box_is_level_with_its_first_line_and_setups_fields_keep_the_settings_width() {
+        let rules = css_rules(crate::ui::APP_CSS);
+        let check = css_rule(&rules, ".setting-fields label.check");
+        assert!(
+            check
+                .declarations()
+                .contains(&("align-items", "flex-start")),
+            "{}",
+            check.body
+        );
+        assert!(
+            check
+                .declarations()
+                .contains(&("padding", "var(--space-1) 0")),
+            "{}",
+            check.body
+        );
+        assert_eq!(
+            css_rule(&rules, ".setting-fields label.check input").declarations(),
+            [("margin-top", "var(--space-1)")]
+        );
+        let thumb: Vec<&CssRule> = rules
+            .iter()
+            .filter(|r| r.at == THUMB && r.selector_list() == ".setting-fields label.check")
+            .collect();
+        assert_eq!(thumb.len(), 1);
+        assert_eq!(thumb[0].declarations(), [("padding", "var(--space-3) 0")]);
+        let settings = css_rule(&rules, ".settings section");
+        assert!(settings.declarations().contains(&("max-width", "44rem")));
+        assert!(css_rule(&rules, ".setup .setting-fields")
+            .declarations()
+            .contains(&("max-width", "44rem")));
+    }
+
+    /// Round 1, K-M7: under a thumb a filter's side padding is a step larger, so that the
+    /// shortest, "All", is at least as wide as it is high and stays a pill, not a circle, which
+    /// the pages keep for an initial.
+    #[test]
+    fn under_a_thumb_a_filter_is_wider_than_it_is_high() {
+        let rules = css_rules(crate::ui::APP_CSS);
+        assert!(css_rule(&rules, ".pill")
+            .declarations()
+            .contains(&("padding", "var(--space-1) var(--space-3)")));
+        let thumb: Vec<&CssRule> = rules
+            .iter()
+            .filter(|r| r.at == THUMB && r.selector_list() == ".pill")
+            .collect();
+        assert_eq!(thumb.len(), 1);
+        assert_eq!(
+            thumb[0].declarations(),
+            [("padding", "var(--space-1) var(--space-4)")]
+        );
+    }
+
+    /// The gradients `value` holds whose stops are not all one colour: every `linear-gradient`,
+    /// `radial-gradient` or `conic-gradient`, with its arguments, unless they are one value
+    /// repeated.
+    fn gradients_with_a_change(value: &str) -> Vec<String> {
+        let gradient =
+            regex::Regex::new(r"(?:repeating-)?(?:linear|radial|conic)-gradient\(").unwrap();
+        let mut found = Vec::new();
+        for m in gradient.find_iter(value) {
+            // The arguments, to the parenthesis that closes the gradient.
+            let mut depth = 1;
+            let start = m.end();
+            let mut end = start;
+            for (i, c) in value[start..].char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    end = start + i;
+                    break;
+                }
+            }
+            let args = &value[start..end];
+            let mut stops: Vec<String> = Vec::new();
+            let (mut depth, mut part) = (0, String::new());
+            for c in args.chars() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                if c == ',' && depth == 0 {
+                    stops.push(part.trim().to_string());
+                    part.clear();
+                } else {
+                    part.push(c);
+                }
+            }
+            stops.push(part.trim().to_string());
+            if stops.iter().any(|s| s != &stops[0]) {
+                found.push(format!("{}{args})", m.as_str()));
+            }
+        }
+        found
+    }
+
+    /// The reader of gradients finds one that changes colour, and passes one that does not.
+    #[test]
+    fn the_reader_of_gradients_finds_one_that_changes_colour() {
+        for value in [
+            "linear-gradient(var(--bg), var(--text))",
+            "linear-gradient(to left, var(--bg) 2px, transparent 2px) right / 2rem 100%",
+            "radial-gradient(circle, var(--accent), var(--bg))",
+            "repeating-linear-gradient(var(--bg), var(--bg) 1px, var(--text) 1px)",
+        ] {
+            assert!(!gradients_with_a_change(value).is_empty(), "{value}");
+        }
+        for value in [
+            "linear-gradient(var(--bg), var(--bg)) right / var(--space-2) 100% no-repeat local",
+            "var(--bg)",
+            "none",
+        ] {
+            assert_eq!(
+                gradients_with_a_change(value),
+                Vec::<String>::new(),
+                "{value}"
+            );
+        }
+    }
+
+    /// Round 1, K-M4: `DESIGN.md` says nothing has a shadow, a gradient or a glow. No rule sets a
+    /// shadow, a drop shadow or a blur, and every gradient is flat: one colour, written as a
+    /// gradient only because CSS sizes a layer of colour no other way, as the band of a table
+    /// that scrolls is.
+    #[test]
+    fn nothing_has_a_shadow_and_every_gradient_is_flat() {
+        for rule in outside_tokens() {
+            for (property, value) in rule.declarations() {
+                assert!(
+                    !property.ends_with("shadow"),
+                    "{} sets {property}",
+                    rule.selectors
+                );
+                assert!(
+                    !(property.contains("filter")
+                        && (value.contains("shadow") || value.contains("blur"))),
+                    "{} sets {property} to {value}",
+                    rule.selectors
+                );
+                assert_eq!(
+                    gradients_with_a_change(value),
+                    Vec::<String>::new(),
+                    "{} sets {property}",
+                    rule.selectors
+                );
+            }
+        }
+    }
+
+    /// Setup's settings screen names variables in `code`, and the users page gives the webhook's
+    /// address in it; it takes a step of the type scale like any other text, not the browser's own
+    /// size.
     #[test]
     fn code_is_on_the_type_scale() {
         let rules = css_rules(crate::ui::APP_CSS);

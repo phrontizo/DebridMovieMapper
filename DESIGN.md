@@ -74,7 +74,7 @@ No value is GitHub's, Trakt's or any other product's palette.
 - `--border-control` is the edge of a text box, a select, a plain button, the view switch and a filter, at 3 to 1 or more against the page and the bar, so that a person with low vision can find each control; it also draws the band at the right edge of a table that scrolls sideways, since that band says the table can be moved.
 - `--poster-bg` is a poster that has no image, with the title's name on it in `--text`.
 - `--accent`, a deep petrol between blue and green and nearer blue, marks a link, the current page and the current filter, the focus ring, the outline of the viewer's own titles, a screen's one main action, and "Fetching", and since it reads as a link in both themes and sits far from red, amber and green, it is never taken for a state.
-- `--problem`, a red, marks what a person may have to act on: "Not found yet", a refusal and a refused field, a failure to read another service (such as "Search got no answer from TMDB." or "Your progress could not be read just now."), and a button that confirms a deletion.
+- `--problem`, a red, marks what a person may have to act on: "Not found yet", a refusal, a refused field and the words of a refused tick, a failure to read another service (such as "Search got no answer from TMDB." or "Your progress could not be read just now."), and a button that confirms a deletion.
 - `--caution`, an amber, marks "Leaving", setup's "No list: leaves" and a note of caution beside a setting, on setup's connections screen or on the page that confirms a move: something goes unless someone acts.
 - `--good`, a green, marks "Kept forever" and a notice that says what the person did was done.
 
@@ -82,6 +82,8 @@ Each state has one colour everywhere, so that a family member can learn what a c
 "Fetching" is DMM at work, so it takes the accent; a plain fact ("Collection", "Unmatched", "Not in the library") is neutral.
 The outline of the viewer's own titles stands two pixels off the poster, so that it is read against the page and not against the poster, and My watchlist draws none, since every card there is the viewer's.
 It is one pixel wide, half the focus ring's two, so that a person tabbing through a page does not take a poster for the thing that has the focus.
+A card's name stands 0.75 rem below its poster, so that a focused name's ring keeps at least a step of the spacing scale from that outline and the two do not read as one thick line.
+A refused tick has no edge a colour could mark, so its words take the problem colour, with the keyboard's focus or without it.
 A ticked box is in `--text` and not in the accent: a table can hold dozens of ticks, and the accent would then be on the screen dozens of times.
 Each state colour reaches 4.5 to 1 as text on the page, so the same pair holds on a ribbon or a filled button, where the words are in `--bg`.
 A screen has at most one filled button, where the eye lands first: Sign in, Search on the search page, the add button on the page of a title the viewer does not list, the button that takes a setup step forward, and the confirming button of a confirmation page, in the problem colour when it deletes.
@@ -100,6 +102,7 @@ The radius grows with the size of the thing, so its shape says what kind of thin
 A full pill (`--radius-pill`) is only for a filter, which can be pressed, and a circle is only for a person's initial, so each of the two shapes means one thing.
 Setup's step markers are plain numbered text in a row, the current step in the strong weight and a finished one with its tick, since they cannot be pressed and must not look as if they could.
 Nothing has a shadow, a gradient or a glow, so nothing on the pages seems to float.
+The band at the edge of a table that scrolls is flat colour, written as `linear-gradient()` from one colour to the same only because CSS sizes and places a layer of colour no other way; a test holds every gradient in the stylesheet to one colour and finds no shadow.
 
 ### Spacing
 
@@ -117,13 +120,15 @@ Everything that can be pressed has a least height, in one of two tokens:
 The two hold for a button, a text box, a select, a navigation link, a filter, the view switch, the label of a tick, and a link that stands alone outside a sentence, such as a card's name, the users table's Remove or the footer's About.
 A target gets its height from that least height and its padding, never from a larger text, so the type scale stays as it is.
 Two buttons side by side on a card or in a line of a box stand 0.5 rem apart (`--space-2`), 8 pixels, and so do the rows the admin's navigation wraps into, so that a thumb presses one and not both.
+Under a thumb a filter's sides are a step wider, 1 rem, so that the shortest, "All", is wider than it is high and stays a pill, not a circle, which is an initial's shape.
+A switch's or a tick's box stands level with the first line of its words, also when they wrap, and a single line sits in the middle of the target's height.
 
 ### Type
 
 The type scale has six steps, one for each role the pages have:
 
 - 0.75 rem (`--size-mark`): a ribbon, a badge, an initial, and the small buttons of a card, of a box on a title's page and of the titles that left a list.
-- 0.875 rem (`--size-small`): secondary lines, labels, tables, filters, a card's name, the view switch, setup's steps, the footer, and the name of a variable in `code`.
+- 0.875 rem (`--size-small`): secondary lines, labels, tables, filters, a card's name and its progress line, the name on a card's poster with no image, the view switch, setup's steps, the footer, and `code`, which holds a variable's name on setup's settings screen and the webhook's address on the users page.
 - 1 rem (`--size-body`): the body, and a box's heading.
 - 1.125 rem (`--size-heading`): a section's heading.
 - 1.5 rem (`--size-page`): a page's heading.
@@ -141,7 +146,12 @@ The content security policy lets no font come from another host, a font served f
 ### Layout
 
 - A card in the grid shows the line that says who lists the title and why, small and dimmed as in the rows, so that a family member reads "On Jo's list" and never has to guess which J a circle means; the initials repeat it at a glance and are hidden from a screen reader.
-- On a screen under 36 rem, a title's page puts its name across the width, then a poster 7 rem wide beside the lines about the title and the add button, then the overview, so that the name, those lines and the button are on the first screen of a phone, a very long name included. The poster keeps its ribbon, which wraps inside it.
+- On a screen under 36 rem, a title's page puts its name across the width, then a poster 7 rem wide beside the lines about the title and the add button, then the overview, so that the name, those lines and the button are on the first screen of a phone, a very long name included.
+  The poster keeps its ribbon, which wraps inside it.
+- On a wider screen the poster stands at the left, and the name, the lines about the title, the add button and the overview follow one another at its right.
+  The add button comes under the status line and before the overview, as on a phone, so that the order of the page is the order on the screen at every width and a keyboard meets the add button before the trailer's link.
 - Under 40 rem, the users table and setup's tables of users and of titles are a box for each user or title, each cell on a line of its own under its column's name, and each tick with its own words, so that no form or tick hides past the edge of a phone.
 - A table that still scrolls sideways shows a band in `--border-control` at its right edge, which stays put while the table moves and which the table's own end covers when it is scrolled there or fits, so the band shows only while there is more to see.
+  The band is flat colour (see Shape).
 - On a desktop, an admin's "Add to the list of" is one row: its label, a select as wide as the longest name, and its button.
+- On setup's screens a group's fields are as wide as a section of the Settings page, 44 rem, so a hint's lines are no longer there than on the Settings page.
