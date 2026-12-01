@@ -347,24 +347,12 @@ button:active:not([aria-disabled="true"]) {
   color: var(--text);
 }
 
-/* A button whose form waits on another service holds its own words and the words it shows while
-   it waits, one over the other, so it is as wide and as high whichever it shows and nothing beside
-   it moves; the words it does not show are hidden (app.js). While it waits it cannot be pressed,
-   and the pointer says the page is at work. */
-.waits {
-  display: inline-grid;
-}
-
-.waits > * {
-  grid-area: 1 / 1;
-}
-
-.waits > [aria-hidden="true"] {
-  visibility: hidden;
-}
-
+/* A button whose form waits on another service cannot be pressed until the answer comes (app.js),
+   and the pointer over it says the page is at work. It keeps the width its waiting words need: in a
+   row that holds its line for the wait, the control beside it gives way instead. */
 button[aria-disabled="true"] {
   cursor: progress;
+  flex-shrink: 0;
 }
 
 /* The sign-in card, centred on the page. */
@@ -478,14 +466,20 @@ form.search label {
   font-size: var(--size-small);
 }
 
-/* The box starts at 12 rem and gives way to its button, which holds room for the words it shows
-   while the search waits, so on a phone of 360 pixels the two still share a line: a text box's own
-   least width would otherwise beat its basis and push the button under it. */
+/* The box starts at 12 rem and gives way to its button, which grows to hold "Searching…" while the
+   search waits, so the two still share a line: a text box's own least width would otherwise beat
+   its basis and push the button under it. */
 form.search input[type="search"] {
   flex: 1 1 12rem;
   width: auto;
   min-width: 0;
   max-width: 28rem;
+}
+
+/* While the search waits, the box gives way from nothing, so the button's longer words never push
+   the button under it on a narrow screen. */
+form.search[aria-busy="true"] input[type="search"] {
+  flex-basis: 0;
 }
 
 .actions {
@@ -634,9 +628,15 @@ form.row input[type="password"] {
 }
 
 /* The choice of a user's Jellyfin account is as wide as its longest name up to a greatest width,
-   so that a long name does not widen the users table past the width at which it is a table. */
+   and the name of the account a user is linked to, above it, breaks anywhere, so that a long name
+   does not widen the users table past the width at which it is a table. Setup's users table draws
+   that name the same way. */
 form.row select[name="jellyfin"] {
   max-width: 12rem;
+}
+
+td[data-label="Jellyfin account"] {
+  overflow-wrap: anywhere;
 }
 
 /* A label in a row keeps its words level with its control's, though the row stretches. */
@@ -1283,6 +1283,16 @@ code {
 
 .box .add-for select {
   width: auto;
+}
+
+/* While the add waits, the row holds its line (app.js) and the select gives way to the button's
+   longer words; the label keeps its words on one line. */
+.box .add-for[aria-busy="true"] select {
+  min-width: 0;
+}
+
+.box .add-for[aria-busy="true"] label {
+  flex-shrink: 0;
 }
 
 .availability {

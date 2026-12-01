@@ -81,7 +81,9 @@ jobs:
   browsers:
     needs: lint
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The suite's own bound is 45 minutes (ui-tests/playwright.config.js); the test binary and the
+    # suite's image are built first.
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:

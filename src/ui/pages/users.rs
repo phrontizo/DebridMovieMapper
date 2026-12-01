@@ -674,8 +674,9 @@ fn link_form(u: &UserRecord, base: &str, list: &[crate::jellyfin_client::Jellyfi
     let current = u.jellyfin_user_id.as_deref();
     let listed = current.is_some_and(|id| list.iter().any(|j| j.id == id));
     html! {
-        // A link reads the account's watch state from Jellyfin (finding 6).
-        form.row method="post" action=(format!("{base}/link")) data-busy="Linking…" {
+        // A link reads the account's watch state from Jellyfin (finding 6); "Saving…" is true also
+        // of "Not linked", which reads nothing.
+        form.row method="post" action=(format!("{base}/link")) data-busy="Saving…" {
             select name="jellyfin" aria-label=(format!("Jellyfin account of {}", u.name)) {
                 option value="" { "Not linked" }
                 @if let (Some(id), false) = (current, listed) {
@@ -852,7 +853,8 @@ mod tests {
 
     /// Finding 6: where Jellyfin lists its accounts, adding a user reads them and the new user's
     /// watch state, and "Link" reads an account's, so those forms carry the words their buttons
-    /// show while they wait. Without Jellyfin, or while its list cannot be read, the add form
+    /// show while they wait; "Link" says "Saving…", which is true also of a choice of "Not linked",
+    /// which reads nothing (round 1, W-M4). Without Jellyfin, or while its list cannot be read, the add form
     /// offers no account and waits on nothing; no other form of the page waits, the remove page's
     /// neither.
     #[tokio::test]
@@ -884,7 +886,7 @@ mod tests {
             for (action, said) in words {
                 let want = match action.as_str() {
                     "/ui/users/add" if waits => Some("Adding…"),
-                    a if a.ends_with("/link") => Some("Linking…"),
+                    a if a.ends_with("/link") => Some("Saving…"),
                     _ => None,
                 };
                 assert_eq!(said.as_deref(), want, "{action} with {jellyfin:?}");

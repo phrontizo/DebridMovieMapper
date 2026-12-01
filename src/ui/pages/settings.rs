@@ -550,10 +550,12 @@ impl Group {
         }
     }
 
-    /// What the group's Save says while the save waits (finding 6): a connection's save tests the
-    /// connection first (rule 12), and a save of values waits on nothing, so says nothing.
+    /// What the group's Save says while the save waits (finding 6): a connection's save can test the
+    /// connection first (rule 12), and "Saving…" is true also of one that tests nothing, as a save of
+    /// the release search alone, a TMDB key left as it is or a Jellyfin connection cleared. A save
+    /// of values waits on nothing, so says nothing.
     fn busy(self) -> Option<&'static str> {
-        matches!(self.saves(), Saves::Connection(_)).then_some("Testing and saving…")
+        matches!(self.saves(), Saves::Connection(_)).then_some("Saving…")
     }
 
     /// What a save of the group is: a connection's, tested before it is saved (rule 12), or a save
@@ -1595,17 +1597,18 @@ mod tests {
         fixture_with(&record()).await
     }
 
-    /// Finding 6: a save of a connection tests it before it saves (rule 12), so the form of each
-    /// connection carries the words its button shows while it waits; a save of values waits on
-    /// nothing and carries none, and nor does signing out.
+    /// Finding 6: a save of a connection can test it before it saves (rule 12), so the form of each
+    /// connection carries the words its button shows while it waits, "Saving…", which is true also
+    /// of a save that tests nothing (round 1, W-I2); a save of values waits on nothing and carries
+    /// none, and nor does signing out.
     #[tokio::test]
-    async fn a_connections_save_says_it_is_testing_and_a_save_of_values_says_nothing() {
+    async fn a_connections_save_says_it_is_saving_and_a_save_of_values_says_nothing() {
         let f = fixture_with(&everything_changed()).await;
         let (_, body) = f.get(SETTINGS).await;
         let mut want = vec![("/ui/signout".to_string(), None)];
         for group in Group::ALL {
-            let words = matches!(group.saves(), Saves::Connection(_))
-                .then(|| "Testing and saving…".to_string());
+            let words =
+                matches!(group.saves(), Saves::Connection(_)).then(|| "Saving…".to_string());
             want.push((format!("{SETTINGS}/{}", group.slug()), words));
         }
         assert_eq!(busy_words(&body), want);
@@ -2099,7 +2102,7 @@ mod tests {
             "{body}"
         );
         assert!(
-            body.contains(r#"<form method="post" action="/ui/settings/tmdb" data-busy="Testing and saving…"><div class="setting-fields"><div class="field">"#),
+            body.contains(r#"<form method="post" action="/ui/settings/tmdb" data-busy="Saving…"><div class="setting-fields"><div class="field">"#),
             "{body}"
         );
         assert!(

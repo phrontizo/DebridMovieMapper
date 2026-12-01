@@ -274,13 +274,16 @@ In the Playwright image that face is WenQuanYi Zen Hei, which has no bold face, 
 `ui-tests/fonts.conf`, which the image copies to `/etc/fonts/local.conf`, puts Liberation Sans, already in the image, first for sans-serif; it needs no package and changes the image only, never the pages.
 On a real device each browser draws the device's own face, so a measured height or width can be a pixel or two off a real phone's or desktop's.
 WebKit also paints a select with a fill of its own that its computed style does not give, so on `iphone` the fill finding 2's spec reads for a select is not what is on screen; a select's edge there is its border, which it reads as on the other projects.
+`app.js` listens for touches with a listener that does nothing, because Safari on an iPhone has shown a button's pressed state (`:active`) only on a page that does; no project can check that, since none is Safari on an iPhone, and no one has checked it on a device for these pages.
 
 Everything the run writes goes under `target/ui-tests/` on the host.
 `report/index.html` is Playwright's HTML report, with a trace and a screenshot of each test that failed; open it in a browser.
 `results.json` holds the same in JSON, with the error of every test, also of one that failed as it was expected to.
 `results/` holds the traces and the screenshots of failed tests that the report links.
-`measure/<finding>-<project>.json` holds what the specs of the audit's findings measured: the failing colour pairs with their ratios, the nodes axe checked and those it could not by its reason, in each theme, and the lowest edge of each kind of control, the lowest height of each kind of control and the controls under 44 pixels on a phone or 32 on a desktop, the closest two buttons, what a phone shows of a title's page and how wide its poster is, the pages that scroll sideways and by how much, the controls a box that scrolls or clips sideways hides, the controls of the tables drawn as blocks that cannot be reached, how wide a window the users table needs, the fields of setup's connections screen, each page's filled buttons, how a button that waits looks and whether the page came back from the back-forward cache, the forms that wait on each page, and how a button held down looks (`pressed-<project>.json`).
+`measure/<finding>-<project>.json` holds what the specs of the audit's findings measured: the failing colour pairs with their ratios, the nodes axe checked and those it could not by its reason, in each theme, and the lowest edge of each kind of control, the lowest height of each kind of control and the controls under 44 pixels on a phone or 32 on a desktop, the closest two buttons, what a phone shows of a title's page and how wide its poster is, the pages that scroll sideways and by how much, the controls a box that scrolls or clips sideways hides, the controls of the tables drawn as blocks that cannot be reached, how wide a window the users table needs, the fields of setup's connections screen, each page's filled buttons, how a button that waits looks and whether the page came back from the back-forward cache, the presses of setup's two-button form and of a title's add made before its page loaded, how many forms of each kind that waits were seen and any form on neither of the spec's lists, how much each waiting button grew at each width and where its edge moved or its row wrapped, each such button's width at rest with the script and without it, what the availability line showed while it waited, when it was answered and when each kind of failure put its link back (`finding-7` and `finding-7-failures`), which pages showed a footer link and where it led (`finding-8` and `finding-8-signed-in`), and how a button held down looks (`pressed-<project>.json`).
 `shots/<project>/<light|dark>/<page>.png` is a full-length screenshot of every page of the scenarios, in light and in dark, and on the two desktops `<page>-768.png` and `<page>-1024.png` are the two users pages, the Finished titles page and setup's library step at those widths; `users-jellyfin-linking.png` is the window of the users page with Jellyfin while "Link" waits.
+That screenshot is taken on a page of its own, which the spec does not watch for violations of the content security policy: in WebKit, Playwright's screenshot adds a `<style>` element to the page, which the policy refuses, and the watch would report that refusal as the page's.
+Every press the spec measures is made on a page it watches.
 They are for people to look at with any image viewer, and nothing compares them with anything.
 `image-id` is the id of the image the run built.
 Each run first deletes the screenshots and the measurements the last run left.
@@ -288,14 +291,15 @@ Each run first deletes the screenshots and the measurements the last run left.
 To run part of the suite while working, put Playwright's arguments in `UI_TESTS_ARGS`.
 The value is split at spaces and no quotes are read, so each argument must hold no space.
 `UI_TESTS_ARGS='--project=firefox lists.spec.js' cargo test --lib ui::browser -- --ignored --show-output` runs one spec in one browser, `UI_TESTS_ARGS=--project=iphone` one browser, and `UI_TESTS_ARGS=--grep=second.press` the tests whose title matches a regular expression, with a dot where the title has a space.
-The whole suite runs in about five minutes on a machine of eight cores, six browsers at a time; a machine of four cores, like a CI runner, runs two at a time.
-Playwright stops a run that takes more than twenty minutes.
+The whole suite runs in about six and a half minutes on a machine of eight cores, six browsers at a time, and its 440 tests add up to about 36 minutes (2,188 seconds on 1 December 2026, the sum of each test's `duration` in `results.json`).
+A machine of four cores, like a hosted CI runner, runs two at a time, so at this machine's speed it needs at least half that sum, about 18 minutes.
+Playwright stops a run that takes more than 45 minutes, which leaves room for a runner's cores to be about two and a half times slower than this machine's.
 
 The specs of the audit's findings 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 13 and 22 carry the finding's number in their title.
 Each keeps what it measured and checks that it measured something before its final assertion.
 Every one of those findings is mended, and no spec is marked as expected to fail.
 
-The `browsers` job in `.github/workflows/ci.yml` runs the suite on every push to `main` and `v2` and on every pull request into either, stops after 30 minutes, and keeps `target/ui-tests/` for seven days as the run's `ui-tests` artifact.
+The `browsers` job in `.github/workflows/ci.yml` runs the suite on every push to `main` and `v2` and on every pull request into either, stops after 60 minutes, which leaves the suite its 45 and the rest to building the test binary and the suite's image, and keeps `target/ui-tests/` for seven days as the run's `ui-tests` artifact.
 `build-and-push` does not wait for it.
 
 ## THIRD-PARTY-NOTICES

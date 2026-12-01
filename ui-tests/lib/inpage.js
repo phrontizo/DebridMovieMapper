@@ -157,7 +157,109 @@ export function buttonLook(target) {
     transform: cs.transform,
     disabled: el.getAttribute('aria-disabled'),
     formBusy: el.form?.getAttribute('aria-busy') ?? null,
+    // The least width set on the button itself, by app.js while its form waits.
+    ownMinWidth: el.style.minWidth,
   };
+}
+
+/**
+ * How each submit button of a form that waits (`data-busy`) changes while it waits. Each is
+ * pressed with `requestSubmit` while the page cancels the sending, so that app.js shows the
+ * waiting state with no navigation, and then the page is sent the event a restore from the
+ * back-forward cache sends (`pageshow` with `persisted`). For each visible button: its own words,
+ * the words it shows while it waits, its box at rest, while it waits and after the restore, whether
+ * something at its left can give way to it (a text box or a select on its line, or the column of a
+ * table it stands in), the least width and the row's wrapping left on the page after the restore,
+ * and the controls and words of the form's parent block whose line changed while it waited. A field
+ * the form requires is filled for the press and emptied again; a form that still would not be sent
+ * is reported, not pressed.
+ */
+export function waitingGrowth() {
+  const boxOf = (el) => {
+    const r = el.getBoundingClientRect();
+    return { left: r.left, top: r.top, width: r.width, height: r.height };
+  };
+  const wordsOf = (el) => el.textContent.replace(/\s+/g, ' ').trim();
+  const visible = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility === 'visible';
+  };
+  const describe = (el) =>
+    el.tagName.toLowerCase() + [...el.classList].map((c) => `.${c}`).join('') + (el.textContent ? ` "${wordsOf(el).slice(0, 30)}"` : '');
+  const cancel = (event) => event.preventDefault();
+  window.addEventListener('submit', cancel);
+  const found = [];
+  try {
+    for (const form of document.querySelectorAll('form[data-busy]')) {
+      const buttons = [...form.elements].filter((el) => el.tagName === 'BUTTON' && el.type === 'submit' && visible(el));
+      for (const button of buttons) {
+        const action = form.getAttribute('action');
+        const filled = [];
+        for (const field of form.querySelectorAll('input[required], select[required]')) {
+          if (!field.value) {
+            field.value = field.type === 'password' ? 'password1' : 'x';
+            filled.push(field);
+          }
+        }
+        if (!form.checkValidity()) {
+          found.push({ action, own: wordsOf(button), skipped: 'the form would not be sent' });
+          for (const field of filled) field.value = '';
+          continue;
+        }
+        // The lines of what lies around the button: each control and each element that holds words
+        // directly, in the block that holds the form, but the button's own words.
+        const holder = form.parentElement;
+        const around = [...holder.querySelectorAll('*')].filter(
+          (el) =>
+            !button.contains(el) &&
+            visible(el) &&
+            (['BUTTON', 'SELECT', 'INPUT', 'A', 'LABEL'].includes(el.tagName) ||
+              [...el.childNodes].some((n) => n.nodeType === Node.TEXT_NODE && n.textContent.trim())),
+        );
+        const before = around.map((el) => Math.round(el.getBoundingClientRect().top));
+        const own = wordsOf(button);
+        const rest = boxOf(button);
+        // Whether something at the button's left can give way to it: a text box or a select on its
+        // line, or the column of a table it stands in.
+        const givesWay =
+          !!button.closest('td') ||
+          [...form.querySelectorAll('select, input:not([type="hidden"]):not([type="checkbox"])')].some((control) => {
+            const r = control.getBoundingClientRect();
+            return r.width > 0 && r.right <= rest.left + 1 && r.top < rest.top + rest.height && r.bottom > rest.top;
+          });
+        form.requestSubmit(button);
+        const waiting = boxOf(button);
+        const shown = wordsOf(button);
+        const moved = around
+          .map((el, i) => ({ el, was: before[i], now: Math.round(el.getBoundingClientRect().top) }))
+          .filter(({ el, was, now }) => el.isConnected && Math.abs(now - was) > 1)
+          .map(({ el, was, now }) => ({ element: describe(el), by: now - was }));
+        window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+        const restored = boxOf(button);
+        found.push({
+          action,
+          own,
+          busy: form.dataset.busy,
+          shown,
+          restoredWords: wordsOf(button),
+          rest,
+          waiting,
+          restored,
+          growth: Math.round((waiting.width - rest.width) * 10) / 10,
+          givesWay,
+          leftOwnMinWidth: button.style.minWidth,
+          leftFormWrap: form.style.flexWrap,
+          formBusyAfter: form.getAttribute('aria-busy'),
+          disabledAfter: button.getAttribute('aria-disabled'),
+          moved,
+        });
+        for (const field of filled) field.value = '';
+      }
+    }
+  } finally {
+    window.removeEventListener('submit', cancel);
+  }
+  return found;
 }
 
 /**

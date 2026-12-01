@@ -21,34 +21,36 @@ async function answer(page, method, path, send) {
 }
 
 test('every form that waits on another service posts and redirects, in the household', async ({ page }) => {
-  const admin = s.users.admin;
-  await page.goto(at(s, '/ui/signin'));
+  // A household of its own, since the test changes lists and settings the file's other tests share.
+  const h = await start('household');
+  const admin = h.users.admin;
+  await page.goto(at(h, '/ui/signin'));
   await page.getByLabel('Name').fill(admin.name);
   await page.getByLabel('Password').fill(admin.password);
   const signedIn = await answer(page, 'POST', '/ui/signin', () => page.getByRole('button', { name: 'Sign in' }).click());
   expect(signedIn).toEqual({ status: 303, location: '/ui/watchlist' });
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('My watchlist');
 
-  await page.goto(at(s, '/ui/search'));
-  await page.getByLabel('Search for a film or show').fill(s.searches.several);
+  await page.goto(at(h, '/ui/search'));
+  await page.getByLabel('Search for a film or show').fill(h.searches.several);
   const searched = await answer(page, 'GET', '/ui/search', () => page.getByRole('button', { name: 'Search' }).click());
   expect(searched.status).toBe(200);
   await expect(page.locator('.titles .card').first()).toBeVisible();
 
-  await page.goto(at(s, '/ui/watchlist'));
+  await page.goto(at(h, '/ui/watchlist'));
   const putBack = await answer(page, 'POST', '/ui/list/add', () =>
     page.locator('.left').getByRole('button', { name: 'Put back' }).first().click(),
   );
   expect(putBack).toEqual({ status: 303, location: '/ui/watchlist' });
 
   // "Add to the list of" on the page of a title Alex alone lists.
-  await page.goto(at(s, s.titles.kept.path));
+  await page.goto(at(h, h.titles.kept.path));
   const addedFor = await answer(page, 'POST', '/ui/list/add', () =>
     page.locator('form.add-for').getByRole('button', { name: 'Add' }).click(),
   );
-  expect(addedFor).toEqual({ status: 303, location: s.titles.kept.path });
+  expect(addedFor).toEqual({ status: 303, location: h.titles.kept.path });
 
-  await page.goto(at(s, '/ui/settings'));
+  await page.goto(at(h, '/ui/settings'));
   await page.getByLabel('TMDB API key').fill('k-typed');
   const tmdb = await answer(page, 'POST', '/ui/settings/tmdb', () => page.getByRole('button', { name: 'Save TMDB key' }).click());
   expect(tmdb.status).toBe(303);
@@ -76,7 +78,8 @@ test('every form that waits on another service posts and redirects, with Jellyfi
 
   // A user with a Jellyfin account and no password of their own.
   await page.getByLabel('Name', { exact: true }).fill('Robin');
-  await page.getByLabel('Jellyfin account (optional)').selectOption({ label: jf.jellyfin.longest });
+  // An account nobody is linked to, whose name is no user's.
+  await page.getByLabel('Jellyfin account (optional)').selectOption({ label: jf.jellyfin.free });
   const added = await answer(page, 'POST', '/ui/users/add', () => page.getByRole('button', { name: 'Add user' }).click());
   expect(added.status).toBe(303);
   expect(added.location).toMatch(/^\/ui\/users\b/);
@@ -124,11 +127,17 @@ test('every setup form that waits on another service posts and redirects', async
   await walkSetup(page, setup, async () => {}, 'setup-library');
   const form = page.locator('form[action="/ui/setup/library"]');
   await form.getByRole('button', { name: 'Put everything with no list on mine' }).click();
-  await expect(page.locator('[aria-current="step"]')).toHaveText(/^\d+ Existing library$/);
+  const marker = page.locator('[aria-current="step"]');
+  await expect(marker).toHaveText(/^\d+ Existing library$/);
   await form.getByRole('button', { name: /^Next: / }).click();
-  // The screens that follow, each sent with its own button, up to the end of setup.
+  await expect(marker).not.toHaveText(/^\d+ Existing library$/);
+  // The screens that follow, each sent with its own button, up to the end of setup. Each press is
+  // followed to the next screen before the page is looked at again: a click does not wait for the
+  // page it leads to, so the screen it left could still be there.
   for (let step = 0; step < 3 && (await page.getByRole('button', { name: 'Finish setup' }).count()) === 0; step++) {
+    const here = (await marker.textContent()).trim();
     await page.locator('main form').filter({ has: page.locator('button.primary') }).getByRole('button', { name: /^Next: / }).click();
+    await expect(marker).not.toHaveText(here);
   }
   const finished = await answer(page, 'POST', '/ui/setup/confirm', () => page.getByRole('button', { name: 'Finish setup' }).click());
   expect(finished).toEqual({ status: 303, location: '/ui/library' });

@@ -5,13 +5,17 @@
 // double click on "Sign in" does not count as two attempts.
 //
 // A form that waits on another service says so while it waits. Its `data-busy` holds the words the
-// pressed button shows meanwhile, such as "Linking…"; this script holds no sentence of its own, and
-// a form without the attribute only ignores the second press. While such a form is on its way it is
-// marked busy for assistive technology, and its buttons are marked as ones that cannot be pressed
-// (`aria-disabled`): a button made `disabled` before the browser collects the form's data would
-// leave its name and value out of the request. Each of its buttons holds those words from the
-// start, hidden, in the same place as its own (`.waits` in app.css), so that it is as wide and as
-// high whichever it shows, and nothing beside it moves.
+// pressed button shows meanwhile, such as "Searching…"; this script holds no sentence of its own,
+// and a form without the attribute only ignores the second press. While such a form is on its way
+// it is marked busy for assistive technology, and its buttons are marked as ones that cannot be
+// pressed (`aria-disabled`): a button made `disabled` before the browser collects the form's data
+// would leave its name and value out of the request. At rest a button is as wide as its own words
+// need. At the press its least width and height become the ones it has, set as properties of its
+// style, which the content security policy allows from this script, where it refuses a `style`
+// attribute; so it never shrinks, and grows by the difference for as long as it waits when its
+// waiting words are longer. A row whose controls all stand on the button's line holds that line
+// while it waits, and the control beside the button gives way (app.css); a row already on two
+// lines is left as it is. Its own words are kept aside and put back.
 (function () {
   function buttonsOf(form) {
     return Array.prototype.filter.call(form.elements, function (el) {
@@ -19,35 +23,50 @@
     });
   }
 
-  // Give `button` its own words and `words`, one over the other, the second hidden.
-  function makeRoom(button, words) {
-    if (button.querySelector(".waits")) {
-      return;
+  // Whether `form` lays its controls out in a row, all of them on the line of the box `line`.
+  function oneRow(form, line) {
+    var style = getComputedStyle(form);
+    if (style.display.indexOf("flex") === -1 || style.flexDirection.indexOf("row") !== 0) {
+      return false;
     }
-    var own = document.createElement("span");
-    while (button.firstChild) {
-      own.appendChild(button.firstChild);
-    }
-    var waiting = document.createElement("span");
-    waiting.textContent = words;
-    waiting.setAttribute("aria-hidden", "true");
-    var both = document.createElement("span");
-    both.className = "waits";
-    both.appendChild(own);
-    both.appendChild(waiting);
-    button.appendChild(both);
+    return Array.prototype.every.call(form.children, function (child) {
+      var box = child.getBoundingClientRect();
+      return (box.width === 0 && box.height === 0) || (box.top < line.bottom && box.bottom > line.top);
+    });
   }
 
-  // Show `button`'s words for waiting, or its own; the other stays in place, hidden.
-  function showWords(button, waiting) {
-    var both = button.querySelector(".waits");
-    if (!both) {
+  // The words of each button that shows its waiting words, kept to be put back.
+  var own = new WeakMap();
+
+  function showWaiting(button, words) {
+    if (own.has(button)) {
       return;
     }
-    var shown = waiting ? both.lastElementChild : both.firstElementChild;
-    var hidden = waiting ? both.firstElementChild : both.lastElementChild;
-    shown.removeAttribute("aria-hidden");
-    hidden.setAttribute("aria-hidden", "true");
+    var box = button.getBoundingClientRect();
+    button.style.minWidth = box.width + "px";
+    button.style.minHeight = box.height + "px";
+    if (button.form && oneRow(button.form, box)) {
+      button.form.style.flexWrap = "nowrap";
+    }
+    own.set(button, Array.prototype.slice.call(button.childNodes));
+    button.textContent = words;
+  }
+
+  function showOwn(button) {
+    var nodes = own.get(button);
+    if (!nodes) {
+      return;
+    }
+    button.textContent = "";
+    nodes.forEach(function (node) {
+      button.appendChild(node);
+    });
+    button.style.removeProperty("min-width");
+    button.style.removeProperty("min-height");
+    if (button.form) {
+      button.form.style.removeProperty("flex-wrap");
+    }
+    own.delete(button);
   }
 
   document.addEventListener("submit", function (event) {
@@ -64,34 +83,30 @@
     buttonsOf(form).forEach(function (button) {
       button.setAttribute("aria-disabled", "true");
       if (button === event.submitter) {
-        showWords(button, true);
+        showWaiting(button, form.dataset.busy);
       }
     });
   });
 
-  // A page the browser restores from its back-forward cache has its buttons as they were before
-  // the press, and can be sent again.
-  window.addEventListener("pageshow", function () {
+  // A page the browser brings back from its back-forward cache has its forms as they were before
+  // the press, and can be sent again. The `pageshow` of a page's own first load changes nothing,
+  // so a press made before it goes on waiting.
+  window.addEventListener("pageshow", function (event) {
+    if (!event.persisted) {
+      return;
+    }
     document.querySelectorAll("form[data-sent]").forEach(function (form) {
       delete form.dataset.sent;
       form.removeAttribute("aria-busy");
       buttonsOf(form).forEach(function (button) {
         button.removeAttribute("aria-disabled");
-        showWords(button, false);
+        showOwn(button);
       });
     });
   });
 
-  document.addEventListener("DOMContentLoaded", function () {
-    document.querySelectorAll("form[data-busy]").forEach(function (form) {
-      buttonsOf(form).forEach(function (button) {
-        makeRoom(button, form.dataset.busy);
-      });
-    });
-  });
-
-  // Safari on an iPhone shows a button's pressed state (`:active`) only on a page that listens
-  // for touches.
+  // Safari on an iPhone has shown a button's pressed state (`:active`) only on a page that listens
+  // for touches; the browser suite cannot check that.
   document.addEventListener("touchstart", function () {}, { passive: true });
 })();
 

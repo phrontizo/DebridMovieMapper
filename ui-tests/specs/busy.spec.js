@@ -1,10 +1,13 @@
 // Finding 6 of the audit: a form that waits on another service says so while it waits. The button
-// pressed shows the words its form carries (`data-busy`), keeps its size, its edge and the contrast
-// of its words, and cannot be pressed again; the form is marked busy for assistive technology; the
-// request carries the pressed button's name and value; and a page the browser's history brings back
-// has its buttons as they were. Then every form of every page the survey visits is held to the
-// list of forms that wait, and every button has a plain pressed state. Each spec keeps what it
-// measured before its final assertion.
+// pressed shows the words its form carries (`data-busy`) and cannot be pressed again; at rest it is
+// as wide as its own words need, and while it waits it keeps at least that width, its height and
+// its line, and grows by the difference when its waiting words are longer, its left edge moving
+// only where a text box, a select or a table's column at its left gives way; the form is marked
+// busy for assistive technology; the request carries the pressed button's name and value; and only
+// a page the browser brings back from its back-forward cache has its buttons put back. Then every
+// form of every page the survey visits is held to two lists, the forms that wait and the forms that
+// do not, every waiting button is measured at every width of the suite, and every button has a
+// plain pressed state. Each spec keeps what it measured before its final assertion.
 //
 // While a navigation the suite holds is on its way, Chromium answers nothing from the page, not an
 // evaluation, a change of theme nor a screenshot; Firefox and WebKit answer all three. So a press
@@ -12,11 +15,13 @@
 // message ([`recordOnSend`]); and the look of the waiting state in each theme, and the screenshots,
 // come from a press whose sending the spec cancels once app.js has handled it ([`cancelNextSend`]).
 import { test, expect } from '@playwright/test';
-import { buttonLook } from '../lib/inpage.js';
+import { buttonLook, waitingGrowth } from '../lib/inpage.js';
 import { keep, shotPath } from '../lib/measure.js';
+import { BROKEN_POSTER } from '../lib/pages.js';
 import { at, signIn, start } from '../lib/scenario.js';
 import { SURVEY_TIMEOUT, surveyEveryPage, theme } from '../lib/survey.js';
 import { walkSetup } from '../lib/setup.js';
+import { watchPage } from '../lib/watch.js';
 
 /**
  * Hold every request to `pattern` at the browser until `release` is called, and keep the body of
@@ -56,10 +61,31 @@ async function press(page, button, box = null) {
 
 /**
  * Make [`buttonLook`] callable from inside every page `page` loads from now on, as
- * `window.dmmButtonLook`. An init script runs outside the page's content security policy.
+ * `window.dmmButtonLook`, and report in a console message the button each click lands on, by its
+ * value or its words. An init script runs outside the page's content security policy.
  */
 async function lookFromInside(page) {
   await page.addInitScript({ content: `window.dmmButtonLook = ${buttonLook.toString()};` });
+  await page.addInitScript(() => {
+    document.addEventListener(
+      'click',
+      (event) => {
+        const button = event.target.closest?.('button');
+        console.log(`dmm-click:${button ? button.value || button.textContent.trim() : event.target.tagName}`);
+      },
+      true,
+    );
+  });
+}
+
+/** The buttons the clicks on `page` landed on, as [`lookFromInside`] reports them. */
+function clicksOn(page) {
+  const clicks = [];
+  page.on('console', (message) => {
+    const text = message.text();
+    if (text.startsWith('dmm-click:')) clicks.push(text.slice('dmm-click:'.length));
+  });
+  return clicks;
 }
 
 /**
@@ -99,55 +125,100 @@ async function cancelNextSend(page) {
   });
 }
 
+/** Send `page` the event a page shown again sends: from the back-forward cache with `persisted`. */
+async function pageshow(page, persisted) {
+  await page.evaluate((persisted) => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted })), persisted);
+}
+
+/** The top of each of `selectors`' elements in the page, rounded, to see whether one changes line. */
+async function linesOf(page, selectors) {
+  return page.evaluate(
+    (selectors) => selectors.map((s) => Math.round(document.querySelector(s).getBoundingClientRect().top + window.scrollY)),
+    selectors,
+  );
+}
+
 /** The least height of what can be pressed, in this project. */
 const target = (isMobile) => (isMobile ? 44 : 32);
 
-test('finding 6: "Link" says it is linking while Jellyfin answers, keeps its size, and is sent once', async ({ page, context, isMobile }, testInfo) => {
+test('finding 6: "Link" says it is saving while Jellyfin answers, grows by its words, and is sent once', async ({ page, context, isMobile }, testInfo) => {
   const s = await start('household-jellyfin');
   await signIn(context, s, 'admin');
-  await lookFromInside(page);
   const member = s.users.member.name;
   const account = s.jellyfin.accounts[member];
   const select = page.getByLabel(`Jellyfin account of ${member}`);
   const form = page.locator('form.row').filter({ has: select });
   const button = form.locator('button');
 
-  // The look of the waiting state in each theme, on a press whose sending is cancelled.
+  // At rest the button is as wide as without the script, which keeps no room for its waiting words.
+  const plain = await context.newPage();
+  await plain.route('**/ui/static/app.js*', (route) => route.abort());
+  await plain.goto(at(s, '/ui/users'));
+  const withoutScript = await plain.getByLabel(`Jellyfin account of ${member}`).locator('xpath=..').locator('button').evaluate(buttonLook);
+  await plain.close();
+
+  // The screenshots of the waiting state, on a page of their own: in WebKit Playwright's screenshot
+  // adds a style element of its own, which the page's policy refuses, and the watch below would
+  // take that for the page's fault.
+  const shots = await context.newPage();
+  await shots.goto(at(s, '/ui/users'));
+  await shots.getByLabel(`Jellyfin account of ${member}`).selectOption({ label: account });
+  await cancelNextSend(shots);
+  await press(shots, shots.getByLabel(`Jellyfin account of ${member}`).locator('xpath=..').locator('button'));
+  await expect(shots.locator('form[aria-busy="true"]')).toHaveCount(1);
+  for (const scheme of ['light', 'dark']) {
+    await theme(shots, scheme);
+    // The window, where the press left the button.
+    await shots.screenshot({ path: shotPath(testInfo, scheme, 'users-jellyfin-linking') });
+  }
+  await shots.close();
+
+  // Every press below is made under the watch for violations of the content security policy: the
+  // script sets the button's least width and height as properties of its style.
+  const problems = await watchPage(page);
+  await lookFromInside(page);
   await page.goto(at(s, '/ui/users'));
   await select.selectOption({ label: account });
+  const action = await form.getAttribute('action');
+  const selector = `form[action="${action}"] button`;
+  const row = [`form[action="${action}"] select`, selector];
   const rest = await button.evaluate(buttonLook);
+  const restLines = await linesOf(page, row);
+
+  // The look of the waiting state in each theme, on a press whose sending is cancelled.
   await cancelNextSend(page);
   await press(page, button);
   await expect(form).toHaveAttribute('aria-busy', 'true');
-  await expect(form.getByRole('button', { name: 'Linking…' })).toBeVisible();
+  await expect(form.getByRole('button', { name: 'Saving…' })).toBeVisible();
   const busy = {};
   for (const scheme of ['light', 'dark']) {
     await theme(page, scheme);
     busy[scheme] = await button.evaluate(buttonLook);
-    // The window, where the press left the button.
-    await page.screenshot({ path: shotPath(testInfo, scheme, 'users-jellyfin-linking') });
   }
   await theme(page, 'light');
+  const busyLines = await linesOf(page, row);
+  // The page's own `pageshow`, as at the end of its first load, leaves the form waiting.
+  await pageshow(page, false);
+  const afterFirstShow = await button.evaluate(buttonLook);
   // A page the browser brings back from its back-forward cache shows its buttons as before the
-  // press. Not every engine keeps such a page, so the event it sends is sent here as well.
-  await page.evaluate(() => window.dispatchEvent(new Event('pageshow')));
+  // press, and its form can be sent again. Not every engine keeps such a page, so the event it
+  // sends is sent here.
+  await pageshow(page, true);
   const shownAgain = await button.evaluate(buttonLook);
 
-  // The press that is sent, measured as it is sent; a second press while it is on its way sends
-  // nothing.
-  await page.goto(at(s, '/ui/users'));
-  await select.selectOption({ label: account });
-  // A mark on the page as it is now, which a page the history restores still has.
+  // That press, which is sent, is measured as it is sent; a second press while it is on its way
+  // sends nothing.
   await page.evaluate(() => {
+    // A mark on the page as it is now, which a page the history restores still has.
     window.dmmBeforePress = true;
   });
-  const selector = `form[action="${await form.getAttribute('action')}"] button`;
   const recorded = await recordOnSend(page, { link: selector });
   const held = await hold(page, '**/ui/users/*/link');
   const box = await press(page, button);
   await held.first;
   const sending = (await recorded.looks).link;
   await press(page, button, box);
+  await expect.poll(() => held.sent.length, { timeout: 2_000 }).toBe(2).catch(() => {});
   held.release();
   await expect(page.getByRole('status')).toHaveText(new RegExp(`^${member} is linked to Jellyfin\\.`));
   await page.unroute('**/ui/users/*/link');
@@ -163,51 +234,103 @@ test('finding 6: "Link" says it is linking while Jellyfin answers, keeps its siz
   again.release();
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Users');
 
-  await keep(testInfo, 'finding-6', { rest, busy, sending, shownAgain, back, restoredFromCache: restored, sent: held.sent });
-  for (const [where, look] of Object.entries({ ...busy, sending })) {
-    expect(look.words, where).toBe('Linking…');
+  await keep(testInfo, 'finding-6', {
+    withoutScript,
+    rest,
+    busy,
+    afterFirstShow,
+    sending,
+    shownAgain,
+    back,
+    lines: { rest: restLines, busy: busyLines },
+    restoredFromCache: restored,
+    sent: held.sent,
+    problems,
+  });
+  // No engine refused the least width set from the script, nor anything else.
+  expect(problems).toEqual([]);
+  expect(rest.width).toBeCloseTo(withoutScript.width, 1);
+  expect(rest.words).toBe('Link');
+  expect(rest.ownMinWidth).toBe('');
+  for (const [where, look] of Object.entries({ ...busy, afterFirstShow, sending })) {
+    expect(look.words, where).toBe('Saving…');
     expect(look.disabled, where).toBe('true');
     expect(look.formBusy, where).toBe('true');
-    // Nothing beside it moves: the same box, in the same place.
-    expect(look.width, where).toBeCloseTo(rest.width, 1);
+    // It keeps its height and grows to fit its waiting words. The select at its left, and the
+    // table's column it stands in, can give way: its left edge moves only leftward, by no more than
+    // it grew.
+    expect(look.width, where).toBeGreaterThanOrEqual(rest.width - 0.5);
     expect(look.height, where).toBeCloseTo(rest.height, 1);
-    expect(look.left, where).toBeCloseTo(rest.left, 1);
+    expect(look.left, where).toBeLessThanOrEqual(rest.left + 0.5);
+    expect(rest.left - look.left, where).toBeLessThanOrEqual(look.width - rest.width + 0.5);
     expect(look.height, where).toBeGreaterThanOrEqual(target(isMobile));
     expect(look.wordsRatio, where).toBeGreaterThanOrEqual(4.5);
     expect(look.edgeRatio, where).toBeGreaterThanOrEqual(3);
     expect(look.transform, where).toBe('none');
   }
+  // Nothing in the row went to another line.
+  expect(busyLines).toEqual(restLines);
   expect(held.sent).toHaveLength(1);
   expect(held.sent[0]).toContain(`jellyfin=jf-${account}`);
   for (const look of [shownAgain, back]) {
     expect(look.words).toBe('Link');
     expect(look.disabled).toBeNull();
     expect(look.formBusy).toBeNull();
+    expect(look.ownMinWidth).toBe('');
     expect(look.width).toBeCloseTo(rest.width, 1);
   }
   expect(again.sent).toHaveLength(1);
 });
 
-test('finding 6: of two submit buttons the one pressed says it is saving, and the request carries its value', async ({ page }, testInfo) => {
+/**
+ * Walk setup to its library step and make the window tall enough to hold both buttons of its
+ * form, so that a press of either lands on it while the page waits; returns the two buttons, their
+ * selectors and their boxes, each checked to be where its press lands.
+ */
+async function atTheLibraryStep(page) {
   const s = await start('setup');
-  await lookFromInside(page);
   await walkSetup(page, s, async () => {}, 'setup-library');
+  const size = page.viewportSize();
+  await page.setViewportSize({ width: size.width, height: 1600 });
+  await page.evaluate(() => window.scrollTo(0, 0));
   const form = 'form[action="/ui/setup/library"]';
   const selectors = { mine: `${form} button[value="mine"]`, next: `${form} button[value="next"]` };
   const mine = page.locator(selectors.mine);
   const next = page.locator(selectors.next);
+  const boxes = { mine: await mine.boundingBox(), next: await next.boundingBox() };
+  const landing = await page.evaluate(
+    ([boxes, selectors]) =>
+      Object.fromEntries(
+        Object.entries(boxes).map(([key, b]) => [
+          key,
+          document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2)?.closest('button') === document.querySelector(selectors[key]),
+        ]),
+      ),
+    [boxes, selectors],
+  );
+  return { mine, next, selectors, boxes, landing };
+}
+
+test('finding 6: of two submit buttons the one pressed says it is saving, and the request carries its value', async ({ page }, testInfo) => {
+  await lookFromInside(page);
+  const clicks = clicksOn(page);
+  const { mine, next, selectors, boxes, landing } = await atTheLibraryStep(page);
+  // Only the presses below count, not the walk's.
+  clicks.length = 0;
   await expect(mine).toHaveAccessibleName('Put everything with no list on mine');
   await expect(next).toHaveAccessibleName('Next: finished titles');
   const rest = { mine: await mine.evaluate(buttonLook), next: await next.evaluate(buttonLook) };
-  const nextBox = await next.boundingBox();
 
   const recorded = await recordOnSend(page, selectors);
   const held = await hold(page, '**/ui/setup/library');
-  await press(page, mine);
+  await press(page, mine, boxes.mine);
   await held.first;
   const busy = await recorded.looks;
   // The other button cannot be pressed either: a press of it sends nothing.
-  await press(page, next, nextBox);
+  await press(page, next, boxes.next);
+  await expect.poll(() => clicks.length).toBe(2);
+  await expect.poll(() => held.sent.length, { timeout: 2_000 }).toBe(2).catch(() => {});
+  const pressed = [...clicks];
   held.release();
   await expect(page.locator('[aria-current="step"]')).toHaveText(/^\d+ Existing library$/);
   await page.unroute('**/ui/setup/library');
@@ -220,7 +343,10 @@ test('finding 6: of two submit buttons the one pressed says it is saving, and th
   after.release();
   await expect(page.locator('[aria-current="step"]')).toHaveText(/^\d+ Finished titles$/);
 
-  await keep(testInfo, 'finding-6-two-buttons', { rest, busy, nextBusy, sent: [...held.sent, ...after.sent] });
+  await keep(testInfo, 'finding-6-two-buttons', { landing, pressed, rest, busy, nextBusy, sent: [...held.sent, ...after.sent] });
+  // Each press landed on the button it was meant for.
+  expect(landing).toEqual({ mine: true, next: true });
+  expect(pressed).toEqual(['mine', 'next']);
   expect(held.sent).toHaveLength(1);
   expect(held.sent[0]).toMatch(/(^|&)action=mine(&|$)/);
   expect(after.sent).toHaveLength(1);
@@ -231,41 +357,129 @@ test('finding 6: of two submit buttons the one pressed says it is saving, and th
   for (const key of ['mine', 'next']) {
     expect(busy[key].disabled, key).toBe('true');
     expect(busy[key].formBusy, key).toBe('true');
-    expect(busy[key].width, key).toBeCloseTo(rest[key].width, 1);
+    expect(busy[key].width, key).toBeGreaterThanOrEqual(rest[key].width - 0.5);
     expect(busy[key].height, key).toBeCloseTo(rest[key].height, 1);
     expect(busy[key].left, key).toBeCloseTo(rest[key].left, 1);
+    expect(busy[key].top, key).toBeCloseTo(rest[key].top, 1);
   }
   expect(nextBusy.words).toBe('Saving…');
-  expect(nextBusy.width).toBeCloseTo(rest.next.width, 1);
+  expect(nextBusy.width).toBeGreaterThanOrEqual(rest.next.width - 0.5);
+});
+
+test('without the script, the two presses of a two-button form send it twice', async ({ page }) => {
+  await page.route('**/ui/static/app.js*', (route) => route.abort());
+  await lookFromInside(page);
+  const clicks = clicksOn(page);
+  const { mine, next, boxes, landing } = await atTheLibraryStep(page);
+  clicks.length = 0;
+  const held = await hold(page, '**/ui/setup/library');
+  await press(page, mine, boxes.mine);
+  await held.first;
+  await press(page, next, boxes.next);
+  await expect.poll(() => held.sent.length).toBe(2);
+  await expect.poll(() => clicks.length).toBe(2);
+  const pressed = [...clicks];
+  held.release();
+  await expect(page.locator('[aria-current="step"]')).toBeVisible();
+  expect(landing).toEqual({ mine: true, next: true });
+  expect(pressed).toEqual(['mine', 'next']);
+  expect(held.sent[0]).toMatch(/(^|&)action=mine(&|$)/);
+  expect(held.sent[1]).toMatch(/(^|&)action=next(&|$)/);
+});
+
+// Once a press has sent its form, no engine of the suite fires the page's own `load`, nor the
+// `pageshow` that follows it: Firefox and WebKit stop the page's loading, and Chromium loads the
+// image it was waiting for but fires neither event. So the press made here before `load` is one whose
+// sending is cancelled once app.js has handled it, and the page goes on to load.
+test('finding 6: a press made before the page has loaded still waits once it has, and a second press sends nothing', async ({ page, context }, testInfo) => {
+  const s = await start('household');
+  await signIn(context, s, 'admin');
+  await lookFromInside(page);
+  const button = '.title-page .buttons button';
+  // What the page shows each time it is shown, from inside it.
+  const shows = [];
+  page.on('console', (message) => {
+    const text = message.text();
+    if (text.startsWith('dmm-shown:')) shows.push(JSON.parse(text.slice('dmm-shown:'.length)));
+  });
+  await page.addInitScript((button) => {
+    window.addEventListener('pageshow', (event) => {
+      // Looked at once app.js has handled the event too.
+      setTimeout(() => {
+        const look = document.querySelector(button) ? window.dmmButtonLook(button) : null;
+        console.log(`dmm-shown:${JSON.stringify({ persisted: event.persisted, look })}`);
+      }, 0);
+    });
+  }, button);
+  // The poster holds the page's `load`, and so its `pageshow`, until it is let go.
+  const poster = await hold(page, '**/ui/posters/**');
+  await page.goto(at(s, s.titles.leaving.path), { waitUntil: 'domcontentloaded' });
+  await poster.first;
+  await cancelNextSend(page);
+  const box = await press(page, page.locator(button));
+  const pressed = await page.evaluate((b) => window.dmmButtonLook(b), button);
+  poster.release();
+  await expect.poll(() => shows.length, { timeout: 15_000 }).toBeGreaterThan(0);
+  // A second press after the page has loaded sends nothing: the spec gives a request two seconds to
+  // arrive.
+  const add = await hold(page, '**/ui/list/add');
+  await press(page, null, box);
+  await expect.poll(() => add.sent.length, { timeout: 2_000 }).toBe(1).catch(() => {});
+  const sent = [...add.sent];
+  add.release();
+  await keep(testInfo, 'finding-6-before-load', { pressed, shows, sent });
+  expect(pressed.words).toBe('Adding…');
+  expect(shows).toHaveLength(1);
+  expect(shows[0].persisted).toBe(false);
+  expect(shows[0].look.words).toBe('Adding…');
+  expect(shows[0].look.disabled).toBe('true');
+  expect(shows[0].look.formBusy).toBe('true');
+  expect(sent).toEqual([]);
 });
 
 /**
- * The words a form shows while it waits, as `docs/modules/ui.md` lists the forms that wait on
- * another service, or `null` for a form that does not. A form's words are the same whichever of its
- * buttons is pressed.
+ * Every form the pages draw, on one of two lists: those that wait on another service, each with
+ * the words its pressed button shows, and those that do not, each with the reason. A form is known
+ * by its method, its address and, where the address alone does not tell, whether it offers a
+ * Jellyfin account. A form on neither list fails the spec, so a new form cannot be left off.
  */
-function waitsWith(form) {
-  const { method, action, jellyfin, labels } = form;
-  if (method === 'GET') return action === '/ui/search' ? 'Searching…' : null;
-  if (action === '/ui/signin') return 'Signing in…';
-  if (action === '/ui/list/add') return labels.includes('Put back') ? 'Putting back…' : 'Adding…';
-  if (/^\/ui\/settings\/(debrid|tmdb|jellyfin)$/.test(action)) return 'Testing and saving…';
-  if (action === '/ui/settings/confirm') return 'Moving…';
-  // Adding a user waits on Jellyfin only where a Jellyfin account can be chosen.
-  if (action === '/ui/users/add') return jellyfin ? 'Adding…' : null;
-  if (/^\/ui\/users\/[0-9a-f]{16}\/link$/.test(action)) return 'Linking…';
-  if (action === '/ui/setup/admin') return jellyfin ? 'Saving…' : null;
-  if (action === '/ui/setup/users/add') return jellyfin ? 'Adding…' : null;
-  if (action === '/ui/setup/connections') return 'Testing the connections…';
-  if (action === '/ui/setup/library' || action === '/ui/setup/finished') return 'Saving…';
-  if (action === '/ui/setup/confirm') return 'Finishing setup…';
-  return null;
-}
+const WAITS = [
+  ['GET', /^\/ui\/search$/, null, 'Searching…'],
+  ['POST', /^\/ui\/signin$/, null, 'Signing in…'],
+  ['POST', /^\/ui\/list\/add$/, (f) => !f.labels.includes('Put back'), 'Adding…'],
+  ['POST', /^\/ui\/list\/add$/, (f) => f.labels.includes('Put back'), 'Putting back…'],
+  ['POST', /^\/ui\/settings\/(debrid|tmdb|jellyfin)$/, null, 'Saving…'],
+  ['POST', /^\/ui\/settings\/confirm$/, null, 'Moving…'],
+  ['POST', /^\/ui\/users\/add$/, (f) => f.jellyfin, 'Adding…'],
+  ['POST', /^\/ui\/users\/[0-9a-f]{16}\/link$/, null, 'Saving…'],
+  ['POST', /^\/ui\/setup\/admin$/, (f) => f.jellyfin, 'Saving…'],
+  ['POST', /^\/ui\/setup\/users\/add$/, (f) => f.jellyfin, 'Adding…'],
+  ['POST', /^\/ui\/setup\/connections$/, null, 'Testing the connections…'],
+  ['POST', /^\/ui\/setup\/(library|finished)$/, null, 'Saving…'],
+  ['POST', /^\/ui\/setup\/confirm$/, null, 'Finishing setup…'],
+];
+const WAITS_ON_NOTHING = [
+  ['POST', /^\/ui\/signout$/, null, 'removes the session'],
+  ['POST', /^\/ui\/list\/(keep|remove)$/, null, 'a change of a list in the store'],
+  ['POST', /^\/ui\/settings\/(quality|library|upgrades|advanced)$/, null, 'a save of values, tested by nothing'],
+  ['POST', /^\/ui\/settings\/move-seen$/, null, 'dismisses a line'],
+  ['POST', /^\/ui\/users\/add$/, (f) => !f.jellyfin, 'no Jellyfin account to read'],
+  ['POST', /^\/ui\/users\/direct-add$/, null, 'a setting in the store'],
+  ['POST', /^\/ui\/users\/[0-9a-f]{16}\/(role|password|remove)$/, null, 'a change of a user in the store'],
+  ['POST', /^\/ui\/finished$/, null, 'reads and changes the store'],
+  ['POST', /^\/ui\/setup\/admin$/, (f) => !f.jellyfin, 'no Jellyfin account to read'],
+  ['POST', /^\/ui\/setup\/users\/add$/, (f) => !f.jellyfin, 'no Jellyfin account to read'],
+  ['POST', /^\/ui\/setup\/(back|users\/remove|users\/done|trakt|settings)$/, null, 'a change of the draft'],
+];
 
-test('finding 6: every form that waits on another service carries its words, and no other form does', async ({ page, context }, testInfo) => {
+const listed = (list, form) =>
+  list.filter(([method, path, when]) => method === form.method && path.test(form.action) && (!when || when(form)));
+
+test('finding 6: every form is on one of two lists, and carries the words its list gives', async ({ page, context }, testInfo) => {
   test.setTimeout(SURVEY_TIMEOUT);
   const household = await start('household');
   const wrong = [];
+  const unknown = [];
   const seen = {};
   await surveyEveryPage(page, context, household, async (name) => {
     // A form's `action` is read from its attribute: a button named "action", as setup's library
@@ -276,42 +490,191 @@ test('finding 6: every form that waits on another service carries its words, and
         action: new URL(f.getAttribute('action') ?? '', location.href).pathname,
         busy: f.getAttribute('data-busy'),
         jellyfin: !!f.querySelector('select[name="jellyfin"]'),
-        labels: [...f.querySelectorAll('button')].map((b) => {
-          const copy = b.cloneNode(true);
-          copy.querySelectorAll('[aria-hidden="true"]').forEach((n) => n.remove());
-          return copy.textContent.trim();
-        }),
+        labels: [...f.querySelectorAll('button')].map((b) => b.textContent.trim()),
       })),
     );
     for (const form of forms) {
-      const want = waitsWith(form);
-      const rule = `${form.method} ${form.action.replace(/[0-9a-f]{16}/, '{id}')}${want ? ` ${want}` : ''}`;
+      const waits = listed(WAITS, form);
+      const not = listed(WAITS_ON_NOTHING, form);
+      if (waits.length + not.length !== 1) {
+        unknown.push({ page: name, ...form, on: waits.length + not.length });
+        continue;
+      }
+      const [method, , , said] = waits[0] ?? not[0];
+      const want = waits.length ? said : null;
+      const rule = `${method} ${form.action.replace(/[0-9a-f]{16}/, '{id}')}: ${waits.length ? said : `none (${said})`}`;
       seen[rule] = (seen[rule] ?? 0) + 1;
       if (form.busy !== want) wrong.push({ page: name, ...form, want });
     }
   });
-  await keep(testInfo, 'finding-6-forms', { seen, wrong });
+  await keep(testInfo, 'finding-6-forms', { seen, wrong, unknown });
   // The forms that wait which the survey draws: every one but setup's two that wait only with
   // Jellyfin, which the setup scenario does not have.
-  for (const rule of [
-    'GET /ui/search Searching…',
-    'POST /ui/signin Signing in…',
-    'POST /ui/list/add Adding…',
-    'POST /ui/list/add Putting back…',
-    'POST /ui/settings/debrid Testing and saving…',
-    'POST /ui/settings/tmdb Testing and saving…',
-    'POST /ui/settings/jellyfin Testing and saving…',
-    'POST /ui/settings/confirm Moving…',
-    'POST /ui/users/add Adding…',
-    'POST /ui/users/{id}/link Linking…',
-    'POST /ui/setup/connections Testing the connections…',
-    'POST /ui/setup/library Saving…',
-    'POST /ui/setup/finished Saving…',
-    'POST /ui/setup/confirm Finishing setup…',
-  ]) {
-    expect(seen[rule] ?? 0, rule).toBeGreaterThan(0);
-  }
+  const waitingSeen = Object.keys(seen).filter((rule) => !rule.includes(': none ('));
+  expect(waitingSeen).toHaveLength(14);
+  expect(unknown).toEqual([]);
   expect(wrong).toEqual([]);
+});
+
+const WIDTHS = [320, 360, 480, 600, 768, 769, 900, 1024];
+
+/**
+ * The rows that wrap for the wait, by the button's own words and the width, in every project: the
+ * button stands in running text, where a wrap is how text wraps. `docs/modules/ui.md` lists them.
+ */
+const WRAPS = [['Put back', 360]];
+
+const wraps = (m) => WRAPS.some(([own, width]) => own === m.own && width === m.width);
+
+/**
+ * What the ruling holds a waiting button to, broken in `m`: the words it shows and gets back, the
+ * same height and no narrower than at rest; its line and the lines around it, but in a row listed in
+ * [`WRAPS`]; the same left edge, unless something at its left can give way, when the edge moves
+ * only leftward and by no more than the button grew; and after the restore, its width, no least
+ * width, no wrapping set, no busy or disabled mark.
+ */
+function breaks(m) {
+  const broken = [];
+  if (m.shown !== m.busy) broken.push('the waiting words');
+  if (m.restoredWords !== m.own) broken.push('its own words back');
+  if (Math.abs(m.waiting.height - m.rest.height) > 0.5) broken.push('the same height');
+  if (m.waiting.width < m.rest.width - 0.5) broken.push('no narrower');
+  if (!wraps(m)) {
+    if (Math.abs(m.waiting.top - m.rest.top) > 0.5 || m.moved.length) broken.push('the same lines');
+    const moved = m.waiting.left - m.rest.left;
+    if (m.givesWay ? moved > 0.5 || -moved > m.waiting.width - m.rest.width + 0.5 : Math.abs(moved) > 0.5) {
+      broken.push('the left edge');
+    }
+  }
+  if (Math.abs(m.restored.width - m.rest.width) > 0.5) broken.push('its width back');
+  if (m.leftOwnMinWidth !== '' || m.leftFormWrap !== '') broken.push('no style left');
+  if (m.formBusyAfter !== null || m.disabledAfter !== null) broken.push('no mark left');
+  return broken;
+}
+
+test('finding 6: at every width each waiting button keeps its height, its line and its edge as the rules allow, with no policy refused', async ({ page, context }, testInfo) => {
+  test.setTimeout(SURVEY_TIMEOUT);
+  const household = await start('household');
+  const problems = await watchPage(page, { allow: [BROKEN_POSTER] });
+  const size = page.viewportSize();
+  const measured = [];
+  await surveyEveryPage(page, context, household, async (name) => {
+    for (const width of WIDTHS) {
+      await page.setViewportSize({ width, height: size.height });
+      for (const m of await page.evaluate(waitingGrowth)) measured.push({ page: name, width, ...m });
+    }
+    await page.setViewportSize(size);
+  });
+  const pressed = measured.filter((m) => !m.skipped);
+  const broken = pressed
+    .map((m) => ({ page: m.page, width: m.width, own: m.own, breaks: breaks(m), rest: m.rest, waiting: m.waiting, moved: m.moved }))
+    .filter((m) => m.breaks.length);
+  // Each button that grows, by how much at each width, where its edge moved and where its row
+  // wrapped.
+  const grows = {};
+  for (const m of pressed.filter((m) => m.growth > 0.5)) {
+    const key = `${m.own} → ${m.busy}`;
+    const g = (grows[key] ??= { pages: [], widths: {}, edge: {}, wraps: [] });
+    if (!g.pages.includes(m.page)) g.pages.push(m.page);
+    g.widths[m.width] = m.growth;
+    const edge = Math.round((m.waiting.left - m.rest.left) * 10) / 10;
+    if (edge) g.edge[m.width] = edge;
+    if (Math.abs(m.waiting.top - m.rest.top) > 0.5 || m.moved.length) {
+      if (!g.wraps.some((w) => w.width === m.width)) g.wraps.push({ page: m.page, width: m.width });
+    }
+  }
+  const listedSeen = WRAPS.map(([own, width]) => pressed.some((m) => m.own === own && m.width === width));
+  const policy = problems.filter((p) => p.startsWith('policy violation'));
+  await keep(testInfo, 'finding-6-growth', {
+    pressed: pressed.length,
+    skipped: measured.filter((m) => m.skipped),
+    grows,
+    broken,
+    policy,
+  });
+  expect(pressed.length).toBeGreaterThan(0);
+  expect(listedSeen.every(Boolean)).toBe(true);
+  expect(policy).toEqual([]);
+  expect(broken).toEqual([]);
+});
+
+/**
+ * The words a button of `own` would have held room for at `ab8d144`, where the Settings page's
+ * connection saves said "Testing and saving…" and "Link" said "Linking…".
+ */
+const OLD_WORDS = { 'Save debrid service and release search': 'Testing and saving…', 'Save TMDB key': 'Testing and saving…', 'Save Jellyfin': 'Testing and saving…', Link: 'Linking…' };
+
+/**
+ * On the pages that hold the buttons whose waiting words are longer than their own: each such
+ * button's width at rest with the script and without it, the width the room for the waiting words
+ * gave it at `ab8d144`, worked out from its padding, its edge and the width of those words in its
+ * face, and its width while it waits.
+ */
+function restWidths(oldWords) {
+  const canvas = document.createElement('canvas').getContext('2d');
+  return [...document.querySelectorAll('form[data-busy]')].flatMap((form) =>
+    [...form.elements]
+      .filter((el) => el.tagName === 'BUTTON' && el.type === 'submit' && el.getBoundingClientRect().width > 0)
+      .map((button) => {
+        const cs = getComputedStyle(button);
+        canvas.font = cs.font;
+        const own = button.textContent.trim();
+        const frame = ['paddingLeft', 'paddingRight', 'borderLeftWidth', 'borderRightWidth'].reduce((sum, p) => sum + parseFloat(cs[p]), 0);
+        const width = button.getBoundingClientRect().width;
+        const roomFor = (words) => Math.max(width, frame + canvas.measureText(words).width);
+        return {
+          action: form.getAttribute('action').replace(/[0-9a-f]{16}/, '{id}'),
+          own,
+          busy: form.dataset.busy,
+          width,
+          then: roomFor(oldWords[own] ?? form.dataset.busy),
+          waiting: roomFor(form.dataset.busy),
+        };
+      }),
+  );
+}
+
+test('finding 6: at rest a waiting button is as wide as without the script', async ({ page, context }, testInfo) => {
+  test.setTimeout(SURVEY_TIMEOUT);
+  const withJellyfin = await start('household-jellyfin');
+  // The pages, in the household with Jellyfin, which has every page of the household too.
+  const pages = [
+    `/ui/search?q=${withJellyfin.searches.several}`,
+    '/ui/users',
+    withJellyfin.titles.leaving.path,
+    '/ui/watchlist',
+    '/ui/settings',
+  ];
+  await signIn(context, withJellyfin, 'admin');
+  // A second page of the same context, whose script never loads.
+  const plainPage = await context.newPage();
+  await plainPage.route('**/ui/static/app.js*', (route) => route.abort());
+  const found = [];
+  const add = (where, script, none) => {
+    script.forEach((b, i) => found.push({ page: where, ...b, withoutScript: none[i]?.width ?? null }));
+  };
+  for (const path of pages) {
+    await page.goto(at(withJellyfin, path));
+    await plainPage.goto(at(withJellyfin, path));
+    add(path, await page.evaluate(restWidths, OLD_WORDS), await plainPage.evaluate(restWidths, OLD_WORDS));
+  }
+  // Setup's connections screen and its confirmation, walked with the script and without it.
+  for (const name of ['setup-connections', 'setup-confirm']) {
+    const looks = [];
+    for (const p of [page, plainPage]) {
+      await p.context().clearCookies();
+      await walkSetup(p, await start('setup'), async () => {}, name);
+      looks.push(await p.evaluate(restWidths, OLD_WORDS));
+    }
+    add(name, looks[0], looks[1]);
+  }
+  await plainPage.close();
+  const longer = found.filter((b) => b.then > b.width + 0.5);
+  const differ = found.filter((b) => b.withoutScript === null || Math.abs(b.width - b.withoutScript) > 0.5);
+  await keep(testInfo, 'finding-6-rest-widths', { longer, differ, found });
+  expect(found.length).toBeGreaterThan(0);
+  expect(longer.length).toBeGreaterThan(0);
+  expect(differ).toEqual([]);
 });
 
 /** The value of the token `name` as the page computes a colour, as `buttonLook` writes it. */

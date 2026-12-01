@@ -68,7 +68,7 @@ No value is GitHub's, Trakt's or any other product's palette.
 
 - `--bg` is the page, and the words on any filled colour, so a ribbon or a filled button needs no colour of its own for its text.
 - `--bg-bar` is the navigation bar, a notice, the pressed view, a button held down and an initial's circle: one step off the page, so a band reads as a band.
-  A button held down takes it with its words in `--text`, filled or plain, so a press shows on every button, nothing moves, and the words keep their contrast.
+  A button held down takes it with its words in `--text`, filled or plain, so a press shows on every button that can be pressed, nothing moves, and the words keep their contrast.
 - `--text` is everything a person reads, at well over 4.5 to 1 in both themes, a ticked box, and the edge of a filter under the pointer.
 - `--text-dim` is what is secondary (a year, a card's reason, a hint, a table's head) and the ribbon of a plain fact, so a neutral ribbon reads as no state.
 - `--border` is a table's rules and the edge of a box, a notice or a badge; it is faint, since a box groups things and cannot be pressed.
@@ -155,7 +155,7 @@ The content security policy lets no font come from another host, a font served f
 - Under 48 rem, the users table and setup's tables of users and of titles are a box for each user or title, each cell on a line of its own under its column's name, and each tick with its own words, so that no form or tick hides past the edge of the screen.
   The widest of them is the users table with its Jellyfin column.
   In the browser suite, with the household's three users and the Jellyfin stub's accounts, the longest name thirty characters, it needed a window of 755 pixels as a table in Chromium and 746 in Firefox, so 48 rem leaves it room.
-  The select that links a user to a Jellyfin account is at most 12 rem wide, so a longer name cannot widen the table further.
+  The select that links a user to a Jellyfin account is at most 12 rem wide, and the name of the account a user is linked to, drawn as words above it, breaks anywhere, so a longer name cannot widen the table further.
   The size of a control keeps its own rule, so on a desktop window between 40 and 48 rem wide the boxes hold a mouse's controls, and under 40 rem a thumb's.
 - In the browser suite, with the scenarios' users and names, no table scrolls inside its box at any width from 320 to 1024 pixels: a table that would is drawn as blocks up to the width at which it fits, and the Finished titles and Trakt tables fit at 320.
   Setup's table of titles grows by about 50 pixels with each user, so with more than about ten users it scrolls inside its box above 48 rem.

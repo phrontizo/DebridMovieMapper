@@ -561,17 +561,22 @@ async fn search_stub() -> Stub {
 /// Jellyfin names, as a save of the connection leaves it.
 const JELLYFIN_SERVER: &str = "jf-stub-server";
 
-/// A Jellyfin account name of thirty characters, the longest the stub lists, which the select that
-/// links a user to an account must hold without widening the users table past its breakpoint.
-const LONG_JELLYFIN_NAME: &str = "living-room-television-account";
+/// A Jellyfin account name of thirty characters, the longest the stub lists, which James is linked
+/// to: the select that links a user to an account, and the linked name drawn as words above it,
+/// must hold it without widening the users table past its breakpoint.
+/// It has no hyphen or space, so a line cannot break inside it where the page does not allow it,
+/// and its capitals make it wider than the select's greatest width.
+const LONG_JELLYFIN_NAME: &str = "FamilyLivingRoomTelevision2026";
 
 /// The accounts the Jellyfin stub lists, as its id and its name: one for each user of the
-/// household, and one with a long name.
-const JELLYFIN_ACCOUNTS: [(&str, &str); 4] = [
+/// household, one with a long name, and `guest`, whose name is no user's, so that a new user can be
+/// linked to it.
+const JELLYFIN_ACCOUNTS: [(&str, &str); 5] = [
     ("jf-alex", "alex"),
     ("jf-jo", "jo"),
     ("jf-james", "james"),
     ("jf-long", LONG_JELLYFIN_NAME),
+    ("jf-guest", "guest"),
 ];
 
 /// How long the Jellyfin stub takes over each page of an item listing, which a link reads twice
@@ -959,10 +964,10 @@ async fn household() -> Scenario {
 /// The [`household`] with Jellyfin: its settings record names the Jellyfin stub and the server
 /// the stub says it is, as a save of the connection leaves them, so the users page draws its
 /// Jellyfin column, a link form in each row, the Jellyfin account in the form that adds a user,
-/// and the webhook's address. James has a password of his own and is linked to the account
-/// `james`, so his row offers "Clear password"; Alex and Jo are linked to none. The stub lists an
-/// account for each of them and one whose name is thirty characters long, and takes its time over
-/// the reading a link takes.
+/// and the webhook's address. James has a password of his own and is linked to the account whose
+/// name is thirty characters long, so his row offers "Clear password" and draws that name as words
+/// above his select; Alex and Jo are linked to none. The stub lists an account for each of them and
+/// that one, and takes its time over the reading a link takes.
 async fn household_jellyfin() -> Scenario {
     household_of(true).await
 }
@@ -990,7 +995,7 @@ async fn household_of(jellyfin: bool) -> Scenario {
         crate::users::link_jellyfin(
             &store,
             &james.id,
-            Some(("jf-james".into(), "james".into())),
+            Some(("jf-long".into(), LONG_JELLYFIN_NAME.into())),
             now,
         )
         .await
@@ -1475,11 +1480,13 @@ async fn household_of(jellyfin: bool) -> Scenario {
         "another_account_token": ANOTHER_ACCOUNT_TOKEN,
     });
     if jellyfin {
-        // The account each user can be linked to, by the user's name, and the longest name.
+        // The account named for each user, by the user's name, who is linked to what, the longest
+        // name, and an account a new user can be linked to.
         json["jellyfin"] = json!({
             "accounts": {"Alex": "alex", "Jo": "jo", "James": "james"},
-            "linked": {"James": "james"},
+            "linked": {"James": LONG_JELLYFIN_NAME},
             "longest": LONG_JELLYFIN_NAME,
+            "free": "guest",
         });
     }
     Scenario {

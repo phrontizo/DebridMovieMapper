@@ -5,8 +5,8 @@
 // The third, at a phone's widths: the users pages, setup's users table and setup's library step
 // draw a block for each user or title, in which every control can be reached and every form and
 // tick is labelled. The fourth measures how wide a window the users table with its Jellyfin column
-// needs, with a Jellyfin name of thirty characters, and that it fits just above the width at which
-// it stops being drawn as blocks.
+// needs, with a Jellyfin name of thirty characters among the choices and linked to a user, and that
+// it fits just above the width at which it stops being drawn as blocks.
 import { test, expect } from '@playwright/test';
 import { hiddenControls, reachableControls, sidewaysScroll } from '../lib/inpage.js';
 import { keep } from '../lib/measure.js';
@@ -149,7 +149,25 @@ function usersTable() {
   const selects = [...table.querySelectorAll('select[aria-label^="Jellyfin account of"]')].map((select) => ({
     width: select.getBoundingClientRect().width,
     maxWidth: getComputedStyle(select).maxWidth,
+    options: [...select.options].map((o) => o.textContent.trim()),
   }));
+  // The name of the account each user is linked to, drawn as words above the select, and the
+  // least width those words can take in their cell, from a copy of them laid out as narrow as the
+  // cell's rules let them break.
+  const linked = [...table.querySelectorAll('td[data-label="Jellyfin account"]')].map((cell) => {
+    const name = [...cell.childNodes]
+      .filter((n) => n.nodeType === Node.TEXT_NODE)
+      .map((n) => n.textContent.trim())
+      .join('');
+    const probe = document.createElement('span');
+    probe.textContent = name;
+    probe.style.setProperty('display', 'inline-block');
+    probe.style.setProperty('width', 'min-content');
+    cell.append(probe);
+    const narrowest = probe.getBoundingClientRect().width;
+    probe.remove();
+    return { name, narrowest };
+  });
   const shown = table.getBoundingClientRect().width;
   // Measured at its narrowest, where a cell's form may wrap its button under its control, and at
   // its widest, every form on one line; then put back as it was.
@@ -161,7 +179,7 @@ function usersTable() {
   };
   const narrowest = at('min-content');
   const widest = at('max-content');
-  return { room, shown, narrowest, widest, scrolls: box.scrollWidth > box.clientWidth, rows, selects };
+  return { room, shown, narrowest, widest, scrolls: box.scrollWidth > box.clientWidth, rows, selects, linked };
 }
 
 test('finding 11: the users table with its Jellyfin column fits as a table just above 48 rem, with a Jellyfin name of thirty characters', async ({ page, context }, testInfo) => {
@@ -199,11 +217,17 @@ test('finding 11: the users table with its Jellyfin column fits as a table just 
     expect(m.scrolls, name).toBe(false);
     expect(m.window, name).toBeLessThanOrEqual(769);
   }
-  // A long Jellyfin name widens no select past its greatest width.
-  const selects = measured['users-jellyfin 1024'].selects;
-  expect(selects.length).toBeGreaterThan(0);
-  for (const select of selects) {
+  // The thirty-character name is among each select's choices, and widens no select past its
+  // greatest width; it is also the name of a linked account, drawn as words that can break anywhere,
+  // so they cannot widen the column past the select either.
+  const jf = measured['users-jellyfin 1024'];
+  expect(jf.selects.length).toBeGreaterThan(0);
+  for (const select of jf.selects) {
+    expect(select.options).toContain(measured.longest);
     expect(select.maxWidth).not.toBe('none');
     expect(select.width).toBeLessThanOrEqual(parseFloat(select.maxWidth) + 0.5);
   }
+  const linked = jf.linked.find((l) => l.name === measured.longest);
+  expect(linked).toBeTruthy();
+  expect(linked.narrowest).toBeLessThanOrEqual(parseFloat(jf.selects[0].maxWidth));
 });

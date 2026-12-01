@@ -309,7 +309,7 @@ The label "Give them to" stays level with its select, though the row stretches i
 Setup's users step shows the password the same way.
 The Jellyfin column and the link forms appear only when Jellyfin is configured.
 The link forms offer the accounts `JellyfinClient::users` returns, read for the request.
-A link form's select is as wide as its longest name, up to 12 rem, so a long Jellyfin name cannot widen the table past the width at which it is a table (under "Page frame" below).
+A link form's select is as wide as its longest name, up to 12 rem, and the name of the account a user is linked to, drawn above it, breaks anywhere (`overflow-wrap: anywhere` on the cell), so a long Jellyfin name cannot widen the table past the width at which it is a table (under "Page frame" below).
 "Link", and "Add user" where a Jellyfin account can be chosen, wait on Jellyfin and say so while they wait (under "Forms that wait" below).
 When that list cannot be read, the page says so and offers no link form.
 A link to an account the list no longer has stays chosen in its form, so sending the form unchanged does not unlink.
@@ -851,7 +851,8 @@ No line shows a hash or a file name.
 
 For a title the library does not hold, that box is replaced by "What is available to download".
 Its line holds a link to `?check=1`, with `aria-live="polite"` and, in `data-checking`, the words "Checking what can be downloaded…" (finding 7 of the audit).
-`app.js` puts those words in the line in place of the link and marks the line busy (`aria-busy`), fetches the fragment route, puts the sentence into the line with `textContent`, and then takes the busy mark off, so that a screen reader announces the line once, when the answer is in, and not as the page is first drawn.
+`app.js` puts those words in the line in place of the link and marks the line busy (`aria-busy`), fetches the fragment route, puts the sentence into the line with `textContent`, and then takes the busy mark off.
+The markup asks assistive technology to announce the line when it changes (`aria-live="polite"`), and the busy mark asks it to wait until the answer is in rather than announce the words the script puts there as the page is first drawn; what a screen reader then says is beyond what a spec can see.
 The fragment is one `<p class="availability">` holding one sentence of plain text, and the script takes only the text between its tags, so nothing fetched is parsed as markup.
 A failed fetch, an answer that is not such a fragment, or a redirect such as the one to sign-in after the session has ended puts the link back.
 Without the script, the line keeps the link, and the page then checks while it renders.
@@ -878,7 +879,8 @@ A check logs its failures at debug; TMDB and scraper errors carry no URL.
 `pages/search.rs` serves `GET /ui/search?q=...`.
 The query is trimmed and cut to 100 characters, and the form shows it back, escaped by `maud`.
 The form has the class `search`, by which `app.css` puts the label, "Search for a film or show", on its own line and the box and its button side by side.
-The box starts at 12 rem, grows to 28 rem at most, and gives way to its button down to those 12 rem (`min-width: 0`), so on a phone of 360 pixels the two share a line although the button holds room for "Searching…" (under "Forms that wait" below).
+The box starts at 12 rem, grows to 28 rem at most, and gives way to its button below those 12 rem (`min-width: 0`).
+While a search waits, the box starts from nothing (`flex-basis: 0` under the form's `aria-busy`), so the button, grown to hold "Searching…", stays on the box's line at every width the suite measures and the box takes the rest (under "Forms that wait" below).
 An empty query shows only the form and asks TMDB nothing.
 The page reads the library first, so a failed read answers 503 with "The library could not be read. Try again." and no TMDB request is made.
 It then searches movies and shows, merges the two sets by `popularity`, highest first, and shows the first 20 through `title_list`.
@@ -934,18 +936,27 @@ These forms carry them:
 | Sign in | Jellyfin, for a linked user's password | "Signing in…" |
 | "Add to my list", on a card or a title's page, and an admin's "Add" to another user's list | TMDB, for the title's details | "Adding…" |
 | "Put back", on My watchlist | TMDB, for the title's details | "Putting back…" |
-| The Settings page's debrid service and release search, TMDB and Jellyfin saves | the test of the connection (rule 12) | "Testing and saving…" |
+| The Settings page's debrid service and release search, TMDB and Jellyfin saves | the test of the connection (rule 12), when the save makes one | "Saving…" |
 | The confirmation of a move to another account or server | the library, for up to 45 seconds, or Jellyfin | "Moving…" |
 | The users page's "Add user", where a Jellyfin account can be chosen | Jellyfin's accounts and the new user's watch state | "Adding…" |
-| The users page's "Link" | Jellyfin's accounts and the account's watch state | "Linking…" |
+| The users page's "Link", also of "Not linked" | Jellyfin's accounts and the account's watch state | "Saving…" |
 | Setup's admin step, where a Jellyfin account can be chosen | Jellyfin's accounts | "Saving…" |
 | Setup's users step's "Add user", where a Jellyfin account can be chosen | Jellyfin's accounts | "Adding…" |
 | Setup's connections screen | the tests of the connections | "Testing the connections…" |
 | Setup's library step, both of its buttons, and its finished titles screen | a watch reading from Jellyfin and TMDB | "Saving…" |
 | Setup's confirmation, "Finish setup" | a watch reading, and which Jellyfin server is in use | "Finishing setup…" |
 
+"Saving…" is true also of a Settings save that tests nothing, such as a save of the release search alone, and of a choice of "Not linked", which reads nothing from Jellyfin.
 No other form carries them, since none of these waits on anything outside DMM: signing out, keeping and removing a list entry, the Settings page's saves of values and its "Dismiss", the users page's role, password, "Clear password", "Give them to" and remove forms, setup's "Back", Trakt step, users step's "Remove" and going on, and settings screen, and the Finished titles page.
 "Add user" with no Jellyfin, or while its list cannot be read, offers no account, and so waits on nothing.
+
+While a button waits it shows those words at the height it had and at least as wide; "Page frame" below says how.
+Seven buttons have waiting words longer than their own, and each grows by the same amount at every width and in every project, to within a tenth of a pixel: Search by 37 pixels, an admin's "Add" to another user's list by 28, "Link" by 31, "Put back" by 31, the users page's "Add user" by 2, setup's "Next: users" by 102 and "Finish setup" by 37.
+The others keep their width.
+Where nothing at a button's left can give way, its left edge stays where it was; where something can, the edge moves left by no more than the button grew.
+The search box gives way by 37 pixels at 320, 360 and 480 pixels wide and by 10 at 600; "Add"'s select at 320, by 27 in Firefox and 5 in WebKit; a users row's select at 320, by 29; and above 48 rem, where the users table is a table, its Jellyfin column starts earlier, as the table shares its spare width among its columns again: "Link" moves left by 1 to 5 pixels at 769, 10 to 16 at 900 and 19 to 20 at 1024, and the Role and Own password columns move left by less, in every row.
+One row still wraps for the wait, in all four projects: "Put back" on My watchlist at 360 pixels, which stands in a line of running text and goes to the next line as a word would.
+The browser suite measures each of these at 320, 360, 480, 600, 768, 769, 900 and 1024 pixels.
 
 ## Page frame
 
@@ -973,8 +984,9 @@ In the search form, in a users row and in a title page's "Add to the list of", t
 There each cell is a line of its own, the first, a name, in the strong weight, and a cell that names its column in `data-label` shows that name above it; the table's head is not shown, and an empty cell neither.
 The breakpoint is the users table's.
 The browser suite measures it at its narrowest, where a cell's form may wrap its button under its control (finding 11's fourth spec): with the household's three users it needs a window of 555 pixels as a table in Chromium (522 of table), and with the Jellyfin column, the Jellyfin stub's accounts and a name of thirty characters among them, 755 (722 of table), and 746 in Firefox, so 48 rem (768 pixels) leaves it room.
-With every form on one line, the table with the Jellyfin column needs 1,095.
-The select that links a user to a Jellyfin account (`form.row select[name="jellyfin"]`) is at most 12 rem wide; as wide as that thirty-character name, it made the table need 787, past the breakpoint.
+With every form on one line, the table with the Jellyfin column needs a window of 1,062 in Chromium and 1,053 in Firefox.
+The select that links a user to a Jellyfin account (`form.row select[name="jellyfin"]`) is at most 12 rem wide; before it had that greatest width, a select as wide as an earlier thirty-character name, `living-room-television-account`, made the table need 787, past the breakpoint.
+The linked name above it can be drawn 12 pixels wide, a character to a line, so it widens the column no further than the select does.
 Setup's users table needs about 355 pixels and its library table about 310 with two users, and some 50 more for each user after them, so with more than about ten users the library table scrolls inside its box above 48 rem.
 The Finished titles table (about 190 pixels of table) and setup's Trakt table (about 160) fit at 320 and are never blocks.
 So, with the scenarios' users and names, no table scrolls inside its box at any width from 320 to 1024 pixels, and `.scroll` is a plain box with nothing drawn on it, left as a net for a table such as setup's with many users.
@@ -987,12 +999,19 @@ The Settings, users and Finished titles pages draw the notice that follows a cha
 Setup's notice that the Jellyfin links were taken away and the Settings page's line about a move are plain too.
 `app.js` also switches the title list between its views, loads what is available on a title's page (under "A title's page" above), and stops a form being sent twice, so a double click on "Sign in" counts as one attempt.
 A form that waits on another service (under "Forms that wait" above) says so while it waits (finding 6 of the audit).
-When the page loads, each of such a form's submit buttons gets its own words and the form's `data-busy` words in a `span.waits`, one over the other in one cell of a grid, the second hidden (`aria-hidden`, and `visibility: hidden` in `app.css`), so the button is as wide and as high whichever it shows and nothing beside it moves.
+At rest a button is as wide as its own words need, and the page holds no room for its waiting words.
 When the form is sent, the script marks it `aria-busy="true"`, marks each of its submit buttons `aria-disabled="true"`, and shows the busy words on the button that was pressed (`event.submitter`); a press of any of them is then ignored.
+Before it changes the words, it sets the pressed button's least width and height to the ones it has (`style.minWidth` and `style.minHeight`, properties the content security policy allows a script to set, where it refuses a `style` attribute), so the button keeps its height, never shrinks, and grows by as much as its waiting words are longer.
+Seven buttons have waiting words longer than their own; "Forms that wait" above says by how much each grows, and which rows still wrap.
+A form laid out as a row whose controls all stand on the button's line (`display: flex`) keeps that line while it waits: the script sets its `flex-wrap` to `nowrap`, a waiting button does not shrink (`flex-shrink: 0`), and the control beside it gives way.
+The search box starts from nothing while its form is busy (`flex-basis: 0`), and an admin's "Add to the list of" lets its select shrink below its words (`min-width: 0`) and keeps its label on one line; a users row's select already gives way down to 8 rem.
+A row already on two lines at rest is left as it is.
 It does not make a button `disabled`, since a button disabled before the browser collects the form's data leaves its name and value out of the request, as the value `mine` or `next` of setup's library step.
 The script holds no sentence of its own, and a form without `data-busy` only ignores the second press.
-A page the browser shows again from its back-forward cache (`pageshow`) has its forms as before the press: no busy mark, no disabled mark, each button's own words, and each form can be sent again.
-The script also listens for touches, with a listener that does nothing, since Safari on an iPhone shows `:active` only on a page that does.
+A page the browser brings back from its back-forward cache (a `pageshow` whose `persisted` is true) has its forms as before the press: no busy mark, no disabled mark, each button's own words, least width and height and the row's wrapping as they were, and each form can be sent again.
+A `pageshow` that is not from the cache changes nothing, so a press made before the page's own `pageshow` keeps waiting and a second press still sends nothing.
+In none of the four projects does a page fire its `load` or a `pageshow` once one of its forms has been sent, so no real press reaches that case; the browser suite sends such a `pageshow` itself, so that a later change cannot open it either.
+The script also listens for touches, with a listener that does nothing, since Safari on an iPhone has shown `:active` only on a page that does; the browser suite cannot check that (under "Browser suite" in `docs/development.md`).
 Every page works without the script.
 
 The pages keep to the words of `DESIGN.md` (Wording).
@@ -1046,8 +1065,9 @@ The release search stub finds one 1080p release for any title, so a title's avai
 The stored record names the account the stub says the token belongs to, as setup leaves it.
 One token, `tbmove-another` (`another_account_token` in the scenario's JSON), belongs to another account, so a save of it, with the release search address cleared, asks to confirm a move of the library; only the spec with JavaScript off confirms it, in a household of its own.
 The `household-jellyfin` scenario is the household with a Jellyfin stub on loopback, whose address, key, library folder and server id the stored settings record holds, as a save of the connection leaves them, so the users page draws its Jellyfin column, a link form in each row, the Jellyfin account in the form that adds a user, and the webhook's address, from a stored secret.
-James has a password of his own and is linked to the account `james`, so his row offers "Clear password"; Alex and Jo are linked to none.
-The stub lists an account for each of them and one whose name, `living-room-television-account`, is thirty characters long, answers its id and version 10.10.7, refuses every sign-in, and takes a second over each page of an item listing, so a link, which reads two, waits as it waits on a real server.
+James has a password of his own and is linked to the account whose name, `FamilyLivingRoomTelevision2026`, is thirty characters long, so his row offers "Clear password" and draws that name above his select; Alex and Jo are linked to none.
+The name has no hyphen or space, so a line can break inside it only where the page allows, and its capitals make it wider than the select's greatest width.
+The stub lists an account for each of the three, that one and `guest`, which is no user's name, so a new user can be linked to it; it answers its id and version 10.10.7, refuses every sign-in, and takes a second over each page of an item listing, so a link, which reads two, waits as it waits on a real server.
 The `setup` scenario is a database in which setup has not started: the settings record an environment with the stubs' connections would seed, three films in the library with the first read done, and a stored Trakt name, `sam`, whose lists hold two of the films, one of them watched.
 Walked with its suggestions, setup shows each of its eight screens, and the finished titles screen offers that one film.
 The `setup-reading` scenario is the same at the library step while the first read of the library runs, 342 of 1,210 checked.
@@ -1062,14 +1082,17 @@ The specs check, in each of the four projects, that:
 - a library card of a title the viewer lists shows the viewer's progress in the grid, first under the name and in the name's colour, and a card of a title they do not list shows nobody's;
 - the card of the title the admin keeps and has not started reads "Not started" in the library, where My watchlist leaves that to its group's heading;
 - the Grid and Rows switch changes the view, on every list of the page, the admin's watchlist's four among them, and the choice survives a reload; the grid shows a card's reason and hides its quality, which the rows show;
-- a title's page fills its "What is available to download" box from the fragment route; while the request is held the line reads "Checking what can be downloaded…", is `aria-live="polite"` and busy, and shows no link, the answer then takes its place and the busy mark goes, and a request that fails, or one answered with 500, puts the link back (finding 7);
+- a title's page fills its "What is available to download" box from the fragment route; while the request is held the line reads "Checking what can be downloaded…", is `aria-live="polite"` and busy, and shows no link, the answer then takes its place and the busy mark goes, and a request that fails, one answered with 500, one redirected to sign-in because the session ended, and one answered with something that is not the fragment each put the link back (finding 7);
 - on a desktop, an admin's "Add to the list of" is one line: the label, a select narrower than half its box, and the button, one height with the select;
 - a poster whose address fails becomes the plain block with the title's name, on a title's page and on a card;
 - a second press of a submit button, while the first form is held on its way, sends no second request, and without `app.js` the same two presses send it twice;
-- "Link", in the household with Jellyfin, shows "Linking…" while it waits, marked as one that cannot be pressed in a form marked busy, as wide, as high and in the same place as before, at least as high as its target, with words of 4.5 to 1 and an edge of 3 to 1 in light and in dark; a second press sends nothing; the request carries the account chosen; a `pageshow` puts the button's own words back; and back in the history the button reads "Link" and sends again (finding 6);
-- on setup's library step, of the form's two submit buttons the one pressed shows "Saving…" and the other keeps its words, both marked and unmoved, a press of the other sends nothing, and the request carries `action=mine` or `action=next`, whichever was pressed (finding 6);
-- on every page the survey visits, each form the list under "Forms that wait" names carries its words in `data-busy`, every other form carries none, and every kind of form that waits, but setup's two that wait only with Jellyfin, was seen (finding 6);
-- every button, a filled one, a plain one and the view switch, held down takes `--bg-bar` with its words in `--text`, keeps 4.5 to 1 for its words and 3 to 1 for its edge, and moves nothing, in light and in dark;
+- "Link", in the household with Jellyfin, is as wide at rest as without the script, and while it waits shows "Saving…", marked as one that cannot be pressed in a form marked busy, as high as before and no narrower, its left edge moved only leftward and by no more than it grew, nothing in its row on another line, at least as high as its target, with words of 4.5 to 1 and an edge of 3 to 1 in light and in dark, and with no violation of the content security policy; a `pageshow` whose `persisted` is false leaves it waiting and one whose `persisted` is true puts its own words and width back; a second press sends nothing; the request carries the account chosen; and back in the history the button reads "Link" and sends again (finding 6);
+- on setup's library step, each of the form's two submit buttons is where a press at its middle lands; the one pressed shows "Saving…" and the other keeps its words, both marked and unmoved, a press of the other sends nothing, and the request carries `action=mine` or `action=next`, whichever was pressed; without the script the same two presses send the form twice, once with each value (finding 6);
+- a press of a title page's add, made before the page's `load`, still shows "Adding…" once the page has loaded and fired its one `pageshow`, whose `persisted` is false, and a second press then sends nothing (finding 6);
+- on every page the survey visits, each form is on one of two lists in the spec, the forms that wait, with their words, and the forms that wait on nothing; each carries in `data-busy` what its list says, a form on neither list fails, and every kind of form that waits, but setup's two that wait only with Jellyfin, was seen (finding 6);
+- on every page the survey visits, at 320, 360, 480, 600, 768, 769, 900 and 1024 pixels, a press of each button whose form waits, cancelled once `app.js` has handled it, shows the form's words at the button's height and no narrower; its left edge stays where it was, or, where a text box, a select or a table's column at its left can give way, moves only leftward and by no more than the button grew; nothing in the form's block goes to another line, but in the rows listed as wrapping for the wait (under "Forms that wait" above); a `pageshow` from the back-forward cache then leaves no busy mark, no least width and no wrapping of its own; and the content security policy refuses nothing (finding 6);
+- on the pages that hold them, each button whose waiting words are longer than its own is as wide at rest as without the script (finding 6);
+- every button that can be pressed, a filled one, a plain one and the view switch, held down takes `--bg-bar` with its words in `--text`, keeps 4.5 to 1 for its words and 3 to 1 for its edge, and moves nothing, in light and in dark;
 - the sign-in page, a setup screen and the page a GET of the webhook's address answers to nobody have no footer link, and a signed-in user's footer links to the About page (finding 8);
 - with JavaScript off the pages load, a form posts and redirects, the view switch is absent and the availability link works as a plain link, and every form that waits posts and redirects as before: sign-in, a search, "Put back", "Add to the list of", the TMDB and the debrid service saves, the confirmation of a move, "Link", "Add user" with a Jellyfin account and no password, the Jellyfin save, and setup's connections, library (both buttons), finished titles and confirmation forms;
 - setup can be walked from its first screen to "Finish setup", after which its admin signs in;
@@ -1089,7 +1112,8 @@ A violation is caught with the `securitypolicyviolation` event, from a script Pl
 
 While a navigation the suite holds is on its way, Chromium answers nothing from the page, not an evaluation, a change of theme nor a screenshot, where Firefox and WebKit answer all three.
 So finding 6's specs measure a press that is sent from inside the page, with a function an init script puts there, and report it in a console message; and they take the look of the waiting state in each theme, and its screenshots, `users-jellyfin-linking.png`, from a press whose sending the spec cancels once `app.js` has handled it.
-None of the four projects brought the users page back from its back-forward cache after a link: each loaded it again, as the pages' `Cache-Control: no-store` allows, so the spec sends a `pageshow` itself to check what a page brought back from the cache shows.
+The screenshots are taken on a second page of their own, which no spec watches for violations of the policy: in WebKit, Playwright's screenshot adds a `<style>` element to the page, which the policy refuses, and the watch would report that as the page's fault.
+None of the four projects brought the users page back from its back-forward cache after a link: each loaded it again, as the pages' `Cache-Control: no-store` allows, so the spec sends a `pageshow` itself, with `persisted` true, to check what a page brought back from the cache shows, and with `persisted` false to check that the page's own `pageshow` leaves a waiting form waiting.
 
 The specs for findings 1, 2, 3, 4, 9, 10, 11 and 22 of the audit of 30 November 2026 measure what the audit could only work out from the stylesheet: the contrast of the text, the edges of the controls, the size of touch targets, the names behind the listers' initials, the focus outline of a refused Settings field, what a phone shows of a title's page on its first screen, at widths from 320 to 1024 pixels the pages and the tables that scroll sideways and the controls a box hides, and the fields of setup's connections screen.
 Each keeps what it measured in `target/ui-tests/measure/` and checks that it measured something before its final assertion, and every one of them passes.
@@ -1103,7 +1127,7 @@ Finding 4: in grid view, on the library, My watchlist and the search results, as
 Finding 9: a refused Settings field that the keyboard reaches has a two-pixel outline in the accent, in light and in dark.
 Finding 10: on the two phones the name and the add button of every title the admin does not list, the one with a very long name among them, are on the first screen, and on the page of each title that carries a ribbon the poster is at most 8 rem wide, with the ribbon inside it and none of its words cut off.
 Finding 11, at 320, 360, 480, 600, 768, 769, 900 and 1024 pixels, 769 being the first width at which the tables drawn as blocks are tables again: no page scrolls sideways and no table scrolls inside its box; no box that scrolls or clips sideways (`overflow-x` of `auto`, `scroll`, `hidden` or `clip`) hides a control past its edge, among the controls checked inside such boxes, which must be some; and at 320 and 360, on the users pages with and without Jellyfin and setup's users and library steps every table row is a block, every control in `main` can be reached without scrolling sideways, every cell with a select or a text box shows its column's name, and every tick's label has words.
-On the two desktops, finding 11's fourth spec measures the users table with and without the Jellyfin column at 769 and 1024 pixels: at 769 each row is a table's row and the table does not scroll inside its box, the window it needs at its narrowest is no wider than 769, and each select that links a Jellyfin account, though a name on it has thirty characters, is no wider than its greatest width; its file keeps the table's narrowest and widest widths and the windows they need (under "Page frame" above).
+On the two desktops, finding 11's fourth spec measures the users table with and without the Jellyfin column at 769 and 1024 pixels: at 769 each row is a table's row and the table does not scroll inside its box, the window it needs at its narrowest is no wider than 769, each select that links a Jellyfin account offers the thirty-character name and is no wider than its greatest width, and James's linked name, drawn above his select, can be drawn no wider than that; its file keeps the table's narrowest and widest widths and the windows they need (under "Page frame" above).
 Finding 22: on setup's connections screen the API token's field is at most 20 rem wide, as on the Settings page, and no wider than there on a desktop, a group's fields are no wider than a section of the Settings page, its "Set" badge has a one-pixel frame, the note at the top is in the caution colour, and a field the screen refuses has an edge and a one-pixel outline in the problem colour.
 The users page of the household with Jellyfin is among the pages the survey visits, so its Jellyfin column, its link forms, "Clear password" and the Jellyfin account of the form that adds a user are measured with every other page.
 The spec for finding 13 checks that no page, in light or in dark, has more than one filled button, and that sign-in, Search, a title's page the admin does not list, setup's admin step and the two confirmation pages each have theirs.
