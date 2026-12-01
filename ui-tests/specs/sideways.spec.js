@@ -1,9 +1,10 @@
-// Finding 11 of the audit, at 320 and at 360 pixels wide. The first spec: no page scrolls
-// sideways, which setup's users and Trakt tables, each in a box that scrolls on its own, mend. The
-// second: no box that scrolls or clips sideways hides a control, as the users page's table did.
-// Each keeps what it measured and checks that it measured something. The third: the users page,
-// setup's users table and setup's library step draw a block for each user or title, in which
-// every control can be reached and every form and tick is labelled.
+// Finding 11 of the audit, at the widths of a phone, a tablet and a small laptop. The first spec:
+// no page scrolls sideways, and no table scrolls inside its box, since a table too wide for its
+// width is drawn as blocks. The second: no box that scrolls or clips sideways hides a control, as
+// the users page's table did. Each keeps what it measured and checks that it measured something.
+// The third, at a phone's widths: the users page, setup's users table and setup's library step draw
+// a block for each user or title, in which every control can be reached and every form and tick
+// is labelled.
 import { test, expect } from '@playwright/test';
 import { hiddenControls, reachableControls, sidewaysScroll } from '../lib/inpage.js';
 import { keep } from '../lib/measure.js';
@@ -13,9 +14,10 @@ import { walkSetup } from '../lib/setup.js';
 
 const s = scenario(test, 'household');
 
-const WIDTHS = [320, 360];
+const WIDTHS = [320, 360, 480, 600, 768, 900, 1024];
+const PHONES = [320, 360];
 
-test('finding 11: at 320 and 360 pixels wide no page scrolls sideways', async ({ page, context }, testInfo) => {
+test('finding 11: at every width from 320 to 1024 pixels no page scrolls sideways and no table scrolls in its box', async ({ page, context }, testInfo) => {
   test.setTimeout(SURVEY_TIMEOUT);
   const size = page.viewportSize();
   const wide = [];
@@ -34,9 +36,10 @@ test('finding 11: at 320 and 360 pixels wide no page scrolls sideways', async ({
   await keep(testInfo, 'finding-11', { measured, pages: wide, scrollingBoxes: boxes });
   expect(measured).toBeGreaterThan(0);
   expect(wide).toEqual([]);
+  expect(boxes).toEqual([]);
 });
 
-test('finding 11: at 320 and 360 pixels wide no box that scrolls or clips sideways hides a control', async ({ page, context }, testInfo) => {
+test('finding 11: at every width from 320 to 1024 pixels no box that scrolls or clips sideways hides a control', async ({ page, context }, testInfo) => {
   test.setTimeout(SURVEY_TIMEOUT);
   const size = page.viewportSize();
   const hidden = [];
@@ -91,7 +94,7 @@ test('finding 11: under 40 rem the users page and setup draw a block for each us
   const unlabelled = [];
   const measured = {};
   const check = async (name, stacked) => {
-    for (const width of WIDTHS) {
+    for (const width of PHONES) {
       await page.setViewportSize({ width, height: size.height });
       const controls = await page.evaluate(reachableControls);
       measured[`${name} ${width}`] = controls.length;

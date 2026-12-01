@@ -1,5 +1,6 @@
 // Findings 1 and 2 of the audit, which it could only work out from the stylesheet: the contrast
 // of text, and of the edges of the controls, on every page of both scenarios, in light and in dark.
+// A text axe could not check fails finding 1's spec as a text that fails the contrast does.
 // Then finding 13: no page has more than one filled button. Each spec keeps what it measured and
 // checks that it measured something before its final assertion.
 import { test, expect } from '@playwright/test';
@@ -24,18 +25,32 @@ function grouped(items, key) {
   return [...groups.values()].map(({ page, ...rest }) => rest);
 }
 
-test('finding 1: axe finds no colour contrast violation on any page, in light and in dark', async ({ page, context }, testInfo) => {
+// A node axe reports as incomplete is one whose contrast it could not work out, so nothing has
+// checked it. The spec fails on such a node unless axe's reason for it is here, with a sentence that
+// says why axe cannot check a node of that kind and what checks it instead. The list is empty: every
+// text of every page is checked.
+const LET_THROUGH = {};
+
+test('finding 1: axe finds no colour contrast violation on any page, in light and in dark, and checks every text', async ({ page, context }, testInfo) => {
   test.setTimeout(SURVEY_TIMEOUT);
   const violations = [];
   const incomplete = [];
   const checked = {};
+  // Nodes checked and nodes incomplete by axe's reason, in each theme.
+  const counts = { light: { checked: 0, incomplete: {} }, dark: { checked: 0, incomplete: {} } };
   const visited = await surveyEveryPage(page, context, s, async (name) => {
     await loadImages(page);
     for (const scheme of ['light', 'dark']) {
       await theme(page, scheme);
       const results = await new AxeBuilder({ page }).withRules(['color-contrast']).analyze();
       const nodes = (list) => list.flatMap((rule) => rule.nodes);
-      checked[`${name} ${scheme}`] = [results.passes, results.violations, results.incomplete].flatMap(nodes).length;
+      // A node axe could not check does not count as checked.
+      checked[`${name} ${scheme}`] = [results.passes, results.violations].flatMap(nodes).length;
+      counts[scheme].checked += checked[`${name} ${scheme}`];
+      for (const node of nodes(results.incomplete)) {
+        const why = node.any[0]?.data?.messageKey ?? 'no reason given';
+        counts[scheme].incomplete[why] = (counts[scheme].incomplete[why] ?? 0) + 1;
+      }
       for (const [list, into] of [
         [results.violations, violations],
         [results.incomplete, incomplete],
@@ -53,7 +68,7 @@ test('finding 1: axe finds no colour contrast violation on any page, in light an
             needed: d.expectedContrastRatio,
             fontSize: d.fontSize,
             fontWeight: d.fontWeight,
-            why: d.messageKey,
+            why: d.messageKey ?? 'no reason given',
           });
         }
       }
@@ -71,6 +86,7 @@ test('finding 1: axe finds no colour contrast violation on any page, in light an
       count,
       pages,
     })),
+    counts,
     checked,
     violations,
   });
@@ -78,6 +94,11 @@ test('finding 1: axe finds no colour contrast violation on any page, in light an
   expect(Object.keys(checked)).toHaveLength(visited.length * 2);
   for (const [where, count] of Object.entries(checked)) expect(count, where).toBeGreaterThan(0);
   expect(violations).toEqual([]);
+  const notChecked = grouped(
+    incomplete.filter((node) => !Object.hasOwn(LET_THROUGH, node.why)),
+    (v) => `${v.scheme} ${v.why} ${v.element}`,
+  ).map(({ why, element, scheme, count, pages }) => ({ why, element, scheme, count, pages }));
+  expect(notChecked).toEqual([]);
 });
 
 test('finding 2: the edge of every text box, select and plain button has 3 to 1 against what is behind it, in light and in dark', async ({ page, context }, testInfo) => {

@@ -495,8 +495,8 @@ async fn list_page(
                     @if matches!(jellyfin, JellyfinUsers::Unreadable) {
                         p.problem { (JELLYFIN_UNREADABLE) }
                     }
-                    // Under 40 rem the table is a block for each user (`stack`), each cell under the
-                    // name of its column, so that no form hides past the edge of a phone.
+                    // Under 48 rem the table is a block for each user (`stack`), each cell under the
+                    // name of its column, so that no form hides past the edge of the screen.
                     div.scroll {
                         table.list.stack {
                             thead {
@@ -1648,6 +1648,16 @@ mod tests {
             cell(&u),
             r#"<td data-label="Own password">Has one<form class="row" method="post" "#
         );
+        // A user with a password of their own and a Jellyfin link can have the password cleared:
+        // a row form of its own, with one plain button, that sends `clear`.
+        let clear = r#"<form class="row" method="post" action="/ui/users/a1a1a1a1a1a1a1a1/password"><input type="hidden" name="clear" value="1"><button type="submit">Clear password</button></form></td>"#;
+        let row = user_row(&u, &u, Some(0), &JellyfinUsers::NotConfigured).into_string();
+        assert!(row.contains(clear), "{row}");
+        let mut unlinked = u.clone();
+        unlinked.jellyfin_user_id = None;
+        let row =
+            user_row(&unlinked, &unlinked, Some(0), &JellyfinUsers::NotConfigured).into_string();
+        assert!(!row.contains("Clear password"), "{row}");
         u.password_hash = None;
         assert_eq!(
             cell(&u),
@@ -1655,7 +1665,7 @@ mod tests {
         );
     }
 
-    /// Finding 11: under 40 rem the users table is a block for each user (`stack`), in which each
+    /// Finding 11: under 48 rem the users table is a block for each user (`stack`), in which each
     /// cell but the name and the way to remove names its column, so that each form is labelled
     /// where the table's head is not shown.
     #[tokio::test]

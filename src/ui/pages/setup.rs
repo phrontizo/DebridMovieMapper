@@ -1034,9 +1034,9 @@ async fn users_page(
                 "Add everyone who will use the library. Each user needs a password of their own, "
                 "a Jellyfin account, or both."
             }
-            // The table scrolls on its own, so a narrow phone does not scroll the page sideways,
-            // and under 40 rem it is a block for each user (`stack`), each cell under the name of
-            // its column, so that nothing hides past the edge of a phone.
+            // The table sits in a box of its own, so it could never widen the page, and under
+            // 48 rem it is a block for each user (`stack`), each cell under the name of its
+            // column, so that nothing hides past the edge of the screen.
             div.scroll {
                 table.list.stack {
                     thead {
@@ -1171,6 +1171,20 @@ fn and_list(names: &[String]) -> String {
         [] => String::new(),
         [one] => one.clone(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// A title as the library step's table names it: "Evergreen · 2012 · film", the year left out when
+/// it is not known.
+fn row_name(row: &LibraryRow) -> String {
+    let kind = if row.media_type == MediaType::Movie {
+        "film"
+    } else {
+        "show"
+    };
+    match &row.year {
+        Some(year) => format!("{} · {year} · {kind}", row.title),
+        None => format!("{} · {kind}", row.title),
     }
 }
 
@@ -1398,7 +1412,7 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
                         "Put everything with no list on mine"
                     }
                 }
-                // Under 40 rem the table is a block for each title (`stack`). Each tick sits in a
+                // Under 48 rem the table is a block for each title (`stack`). Each tick sits in a
                 // label that fills its cell, and its words, which the table's head says on a wide
                 // screen, show in the block.
                 div.scroll {
@@ -1415,24 +1429,25 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
                         tbody {
                             @for row in &rows {
                                 @let key = title_value(&row.media_type, row.tmdb_id);
+                                @let named = row_name(row);
                                 tr {
                                     td {
                                         input type="hidden" name="row" value=(key);
-                                        (row.title)
-                                        @if let Some(year) = &row.year { " · " (year) }
-                                        @if row.media_type == MediaType::Movie { " · film" } @else { " · show" }
+                                        (named)
                                     }
                                     td.dim data-label="What DMM knows" { (known_text(s, row)) }
-                                    // A tick's name says the title and the list, which a box
-                                    // for each title shows no column head for; the words beside
-                                    // it are for the eye, and a screen reader skips them.
+                                    // A tick's name says the title as the first cell names it, with
+                                    // its year and kind, so two titles of one name have ticks of two
+                                    // names, and then the list, which a box for each title shows no
+                                    // column head for; the words beside it are for the eye, and a
+                                    // screen reader skips them.
                                     @for u in &s.draft.users {
                                         td {
                                             label.cell {
                                                 input type="checkbox" name="on"
                                                     value=(format!("{key}.{}", u.id))
                                                     checked[row.choice.lists.contains(&u.id)]
-                                                    aria-label=(format!("{}: on {}'s list", row.title, u.name));
+                                                    aria-label=(format!("{named}: on {}'s list", u.name));
                                                 span.stacked aria-hidden="true" { "On " (u.name) "'s list" }
                                             }
                                         }
@@ -1441,7 +1456,7 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
                                         label.cell {
                                             input type="checkbox" name="keep" value=(key)
                                                 checked[row.choice.keep_forever]
-                                                aria-label=(format!("{}: keep forever", row.title));
+                                                aria-label=(format!("{named}: keep forever"));
                                             span.stacked aria-hidden="true" { "Keep forever" }
                                         }
                                     }
@@ -3210,8 +3225,8 @@ mod tests {
         );
         // "Add user" and "Back" are plain.
         forward(&body, "Next: existing library");
-        // The users table scrolls on its own, so a narrow phone does not scroll the page sideways
-        // (finding 11); under 40 rem it is a block for each user.
+        // The users table sits in a box of its own, so it never widens the page (finding 11);
+        // under 48 rem it is a block for each user.
         assert!(
             body.contains(
                 r#"<div class="scroll"><table class="list stack"><thead><tr><th>Name</th>"#
@@ -3270,12 +3285,12 @@ mod tests {
         assert!(f.store.setup_finished_at().await.is_some());
     }
 
-    /// Findings 11, 3 and 22 on setup's screens. Under 40 rem the users table and the library
+    /// Findings 11, 3 and 22 on setup's screens. Under 48 rem the users table and the library
     /// table are a block for each user or title (`stack`): each cell of a user's block names its
     /// column, and so does a title's "What DMM knows"; each tick of a title's block sits in a label
     /// that fills its cell, with words of its own for the eye on the narrow screen and a name that
-    /// says the title and the list. The connections and settings screens wrap each group's fields
-    /// in the class whose rules the Settings page's fields follow.
+    /// says the title, its year and kind, and the list. The connections and settings screens wrap
+    /// each group's fields in the class whose rules the Settings page's fields follow.
     #[tokio::test]
     async fn setups_tables_stack_into_labelled_blocks_and_its_fields_share_the_settings_class() {
         let f = before_setup(None).await;
@@ -3323,13 +3338,15 @@ mod tests {
         );
         let draft = stored_draft(&f.store).await;
         let (sam, robin) = (&draft.users[0].id, &draft.users[1].id);
-        // The title as the row's first cell names it.
+        // The title as the row's first cell names it, with its year and whether it is a film or
+        // a show, so two titles of one name have ticks of two names.
         let title =
-            regex::Regex::new(r#"<td><input type="hidden" name="row" value="m\.1">([^<·]+) · "#)
+            regex::Regex::new(r#"<td><input type="hidden" name="row" value="m\.1">([^<]+)</td>"#)
                 .unwrap()
                 .captures(&body)
                 .unwrap_or_else(|| panic!("no row for m.1: {body}"))[1]
                 .to_string();
+        assert!(title.ends_with(" · film"), "{title}");
         // What DMM knows sits under its column's name in a title's block.
         assert!(
             body.contains(r#"<td class="dim" data-label="What DMM knows">"#),

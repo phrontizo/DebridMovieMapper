@@ -71,7 +71,7 @@ No value is GitHub's, Trakt's or any other product's palette.
 - `--text` is everything a person reads, at well over 4.5 to 1 in both themes, a ticked box, and the edge of a filter under the pointer.
 - `--text-dim` is what is secondary (a year, a card's reason, a hint, a table's head) and the ribbon of a plain fact, so a neutral ribbon reads as no state.
 - `--border` is a table's rules and the edge of a box, a notice or a badge; it is faint, since a box groups things and cannot be pressed.
-- `--border-control` is the edge of a text box, a select, a plain button, the view switch and a filter, at 3 to 1 or more against the page and the bar, so that a person with low vision can find each control; it also draws the band at the right edge of a table that scrolls sideways, since that band says the table can be moved.
+- `--border-control` is the edge of a text box, a select, a plain button, the view switch and a filter, at 3 to 1 or more against the page and the bar, so that a person with low vision can find each control.
 - `--poster-bg` is a poster that has no image, with the title's name on it in `--text`.
 - `--accent`, a deep petrol between blue and green and nearer blue, marks a link, the current page and the current filter, the focus ring, the outline of the viewer's own titles, a screen's one main action, and "Fetching", and since it reads as a link in both themes and sits far from red, amber and green, it is never taken for a state.
 - `--problem`, a red, marks what a person may have to act on: "Not found yet", a refusal, a refused field and the words of a refused tick, a failure to read another service (such as "Search got no answer from TMDB." or "Your progress could not be read just now."), and a button that confirms a deletion.
@@ -102,7 +102,7 @@ The radius grows with the size of the thing, so its shape says what kind of thin
 A full pill (`--radius-pill`) is only for a filter, which can be pressed, and a circle is only for a person's initial, so each of the two shapes means one thing.
 Setup's step markers are plain numbered text in a row, the current step in the strong weight and a finished one with its tick, since they cannot be pressed and must not look as if they could.
 Nothing has a shadow, a gradient or a glow, so nothing on the pages seems to float.
-The band at the edge of a table that scrolls is flat colour, written as `linear-gradient()` from one colour to the same only because CSS sizes and places a layer of colour no other way; a test holds every gradient in the stylesheet to one colour and finds no shadow.
+A test finds no gradient and no shadow in the stylesheet, not even a gradient of one colour, since axe cannot work out the contrast of text that lies over one.
 
 ### Spacing
 
@@ -121,7 +121,8 @@ The two hold for a button, a text box, a select, a navigation link, a filter, th
 A target gets its height from that least height and its padding, never from a larger text, so the type scale stays as it is.
 Two buttons side by side on a card or in a line of a box stand 0.5 rem apart (`--space-2`), 8 pixels, and so do the rows the admin's navigation wraps into, so that a thumb presses one and not both.
 Under a thumb a filter's sides are a step wider, 1 rem, so that the shortest, "All", is wider than it is high and stays a pill, not a circle, which is an initial's shape.
-A switch's or a tick's box stands level with the first line of its words, also when they wrap, and a single line sits in the middle of the target's height.
+A switch's or a tick's box on the Settings page and on setup's screens stands level with the first line of its words, also when they wrap; under a thumb a single line of words sits in the middle of its 44 pixels, and with a mouse a pixel and a half above the middle of its 32.
+A tick in a table, whose label fills its cell, has its box in the middle of the cell's height.
 
 ### Type
 
@@ -150,8 +151,9 @@ The content security policy lets no font come from another host, a font served f
   The poster keeps its ribbon, which wraps inside it.
 - On a wider screen the poster stands at the left, and the name, the lines about the title, the add button and the overview follow one another at its right.
   The add button comes under the status line and before the overview, as on a phone, so that the order of the page is the order on the screen at every width and a keyboard meets the add button before the trailer's link.
-- Under 40 rem, the users table and setup's tables of users and of titles are a box for each user or title, each cell on a line of its own under its column's name, and each tick with its own words, so that no form or tick hides past the edge of a phone.
-- A table that still scrolls sideways shows a band in `--border-control` at its right edge, which stays put while the table moves and which the table's own end covers when it is scrolled there or fits, so the band shows only while there is more to see.
-  The band is flat colour (see Shape).
+- Under 48 rem, the users table and setup's tables of users and of titles are a box for each user or title, each cell on a line of its own under its column's name, and each tick with its own words, so that no form or tick hides past the edge of the screen.
+  The widest of them, the users table with its Jellyfin column, needs about 690 pixels of window as a table, so 48 rem leaves it room; the size of a control keeps its own rule, so on a desktop window the boxes hold a mouse's controls.
+- No table scrolls inside its box at any width from 320 to 1024 pixels: a table that would is drawn as blocks up to the width at which it fits, and the Finished titles and Trakt tables fit at 320.
+  A table's box (`.scroll`) stays as a net for a table wider than anyone foresaw, with nothing drawn on it.
 - On a desktop, an admin's "Add to the list of" is one row: its label, a select as wide as the longest name, and its button.
-- On setup's screens a group's fields are as wide as a section of the Settings page, 44 rem, so a hint's lines are no longer there than on the Settings page.
+- On setup's screens a group's fields are as wide as a section of the Settings page, 44 rem, so a hint's lines are about as long as there: the section's own padding leaves its fields 670 pixels against setup's 704.

@@ -11,8 +11,7 @@
   --text: #24201b; /* what is read, a ticked box, and a filter's edge under the pointer */
   --text-dim: #655d53; /* what is secondary, and a ribbon that states a plain fact */
   --border: #e2dcd2; /* a table's rules and a box's edge */
-  /* The edge of a text box, a select, a plain button, the view switch or a filter, and the band
-     at the edge of a table that scrolls sideways. */
+  /* The edge of a text box, a select, a plain button, the view switch or a filter. */
   --border-control: #8a8277;
   --poster-bg: #e2dbd0; /* a poster with no image */
 
@@ -474,16 +473,11 @@ form.search input[type="search"] {
   font-size: var(--size-small);
 }
 
-/* A table too wide for its box scrolls inside it. A band in the controls' edge colour stays at the
-   box's right edge while the table moves, and the table's own end covers it once it is scrolled
-   there, or when the table fits, so the band shows only while there is more to see. Both layers
-   are flat colour: each is a `linear-gradient()` from one colour to the same, since CSS sizes and
-   places a layer of colour no other way. */
+/* A table's box: a table wider than anyone foresaw scrolls inside it rather than widening the page.
+   No table of the pages needs it at any width from a phone's to a laptop's, since a table too wide
+   for the width is drawn as blocks (below). */
 .scroll {
   overflow-x: auto;
-  background:
-    linear-gradient(var(--bg), var(--bg)) right / var(--space-2) 100% no-repeat local,
-    linear-gradient(var(--border-control), var(--border-control)) right / var(--space-1) 100% no-repeat scroll;
 }
 
 table.list {
@@ -506,10 +500,13 @@ table.list td {
   vertical-align: middle;
 }
 
-/* Under 40 rem a table of users, or setup's table of titles, is a box for each row: each cell on a
+/* Under 48 rem a table of users, or setup's table of titles, is a box for each row: each cell on a
    line of its own, under the name of its column where it has one (`data-label`), so that nothing
-   hides past the edge of a phone. The first cell, a user's or a title's name, heads the box. */
-@media (max-width: 40rem) {
+   hides past the edge of the screen. The first cell, a user's or a title's name, heads the box.
+   The widest of these tables, the users page's with its Jellyfin column, needs about 690 pixels
+   of window as a table, so 48 rem leaves it room. The size of a control keeps its own rule: on a
+   desktop window under 48 rem the boxes hold controls of a mouse's size. */
+@media (max-width: 48rem) {
   table.stack,
   table.stack tbody,
   table.stack tr,
@@ -652,8 +649,8 @@ code {
 }
 
 /* On setup's screens, which draw no box round a group, its fields keep a paragraph's space from
-   what follows them, and the width of a section of the Settings page, so a hint's lines are no
-   longer there. */
+   what follows them, and the width of a section of the Settings page, so a hint's lines are about
+   as long as there. */
 .setup .setting-fields {
   max-width: 44rem;
   margin-bottom: var(--space-4);

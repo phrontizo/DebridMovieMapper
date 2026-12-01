@@ -1141,7 +1141,7 @@ mod tests {
 
     /// Finding 2: the edge of a control, a text box, a select, a plain button, the view switch or
     /// a filter, has a token of its own, which reaches 3 to 1 where the faint border of a table
-    /// rule or a box does not; so does the band that says a table scrolls sideways (finding 11).
+    /// rule or a box does not.
     #[test]
     fn a_controls_edge_has_a_token_of_its_own() {
         assert_eq!(
@@ -1151,7 +1151,6 @@ mod tests {
                 "button",
                 ".view-switch button",
                 ".pill",
-                ".scroll",
             ])
         );
         for faint in ["table.list th", "table.list td", ".box", ".notice", ".left"] {
@@ -1517,9 +1516,10 @@ mod tests {
     }
 
     /// Round 1, K-M9: a switch's box stands level with the first line of its label, also when the
-    /// label wraps, and a one-line label sits in the middle of its target's height. On setup's
-    /// screens, which draw no box round a group, the fields keep the Settings page's width, so a
-    /// hint's lines are as long there as on the Settings page.
+    /// label wraps; under a thumb a one-line label sits in the middle of its 44 pixels, and with a
+    /// mouse near it. On setup's screens, which draw no box round a group, the fields are as wide
+    /// as a section of the Settings page, so a hint's lines are about as long as there: 704 pixels
+    /// against the section's 670 inside its padding.
     #[test]
     fn a_switchs_box_is_level_with_its_first_line_and_setups_fields_keep_the_settings_width() {
         let rules = css_rules(crate::ui::APP_CSS);
@@ -1575,83 +1575,12 @@ mod tests {
         );
     }
 
-    /// The gradients `value` holds whose stops are not all one colour: every `linear-gradient`,
-    /// `radial-gradient` or `conic-gradient`, with its arguments, unless they are one value
-    /// repeated.
-    fn gradients_with_a_change(value: &str) -> Vec<String> {
-        let gradient =
-            regex::Regex::new(r"(?:repeating-)?(?:linear|radial|conic)-gradient\(").unwrap();
-        let mut found = Vec::new();
-        for m in gradient.find_iter(value) {
-            // The arguments, to the parenthesis that closes the gradient.
-            let mut depth = 1;
-            let start = m.end();
-            let mut end = start;
-            for (i, c) in value[start..].char_indices() {
-                match c {
-                    '(' => depth += 1,
-                    ')' => depth -= 1,
-                    _ => {}
-                }
-                if depth == 0 {
-                    end = start + i;
-                    break;
-                }
-            }
-            let args = &value[start..end];
-            let mut stops: Vec<String> = Vec::new();
-            let (mut depth, mut part) = (0, String::new());
-            for c in args.chars() {
-                match c {
-                    '(' => depth += 1,
-                    ')' => depth -= 1,
-                    _ => {}
-                }
-                if c == ',' && depth == 0 {
-                    stops.push(part.trim().to_string());
-                    part.clear();
-                } else {
-                    part.push(c);
-                }
-            }
-            stops.push(part.trim().to_string());
-            if stops.iter().any(|s| s != &stops[0]) {
-                found.push(format!("{}{args})", m.as_str()));
-            }
-        }
-        found
-    }
-
-    /// The reader of gradients finds one that changes colour, and passes one that does not.
+    /// Round 2: `DESIGN.md` says nothing has a shadow, a gradient or a glow, and the stylesheet
+    /// holds none: no rule sets a shadow, a drop shadow or a blur, and no value draws a gradient of
+    /// any kind, not even one of a single colour, which axe cannot read text over.
     #[test]
-    fn the_reader_of_gradients_finds_one_that_changes_colour() {
-        for value in [
-            "linear-gradient(var(--bg), var(--text))",
-            "linear-gradient(to left, var(--bg) 2px, transparent 2px) right / 2rem 100%",
-            "radial-gradient(circle, var(--accent), var(--bg))",
-            "repeating-linear-gradient(var(--bg), var(--bg) 1px, var(--text) 1px)",
-        ] {
-            assert!(!gradients_with_a_change(value).is_empty(), "{value}");
-        }
-        for value in [
-            "linear-gradient(var(--bg), var(--bg)) right / var(--space-2) 100% no-repeat local",
-            "var(--bg)",
-            "none",
-        ] {
-            assert_eq!(
-                gradients_with_a_change(value),
-                Vec::<String>::new(),
-                "{value}"
-            );
-        }
-    }
-
-    /// Round 1, K-M4: `DESIGN.md` says nothing has a shadow, a gradient or a glow. No rule sets a
-    /// shadow, a drop shadow or a blur, and every gradient is flat: one colour, written as a
-    /// gradient only because CSS sizes a layer of colour no other way, as the band of a table
-    /// that scrolls is.
-    #[test]
-    fn nothing_has_a_shadow_and_every_gradient_is_flat() {
+    fn the_stylesheet_has_no_gradient_and_no_shadow() {
+        let gradient = regex::Regex::new(r"(?i)gradient\(").unwrap();
         for rule in outside_tokens() {
             for (property, value) in rule.declarations() {
                 assert!(
@@ -1665,14 +1594,14 @@ mod tests {
                     "{} sets {property} to {value}",
                     rule.selectors
                 );
-                assert_eq!(
-                    gradients_with_a_change(value),
-                    Vec::<String>::new(),
-                    "{} sets {property}",
+                assert!(
+                    !gradient.is_match(value),
+                    "{} sets {property} to {value}",
                     rule.selectors
                 );
             }
         }
+        assert!(!gradient.is_match(crate::ui::APP_CSS));
     }
 
     /// Setup's settings screen names variables in `code`, and the users page gives the webhook's
@@ -1687,26 +1616,25 @@ mod tests {
         );
     }
 
-    /// Finding 11: a table that still scrolls sideways shows that it does by a band of the
-    /// control's edge colour at the right of its box, which stays put while the table moves and
-    /// which the table's own end covers once it is scrolled there, or when it fits.
+    /// Round 2, finding 11: `.scroll` is a plain wrapper, a net for a table wider than anyone
+    /// foresaw, with nothing drawn on it. No table needs it at the widths the suite measures: a
+    /// table of users or of titles (`stack`) is drawn as blocks under 48 rem, above the widest of
+    /// them, the users table with its Jellyfin column, and the blocks' rules sit in that one query.
     #[test]
-    fn a_table_that_scrolls_shows_a_band_at_its_edge_until_its_end() {
+    fn a_table_that_could_scroll_is_drawn_as_blocks_up_to_the_width_at_which_it_fits() {
         let rules = css_rules(crate::ui::APP_CSS);
-        let scroll = css_rule(&rules, ".scroll");
-        assert!(scroll.declarations().contains(&("overflow-x", "auto")));
-        let background = scroll
-            .declarations()
-            .into_iter()
-            .find(|(p, _)| *p == "background")
-            .map(|(_, v)| v.split_whitespace().collect::<Vec<_>>().join(" "))
-            .unwrap_or_default();
         assert_eq!(
-            background,
-            "linear-gradient(var(--bg), var(--bg)) right / var(--space-2) 100% no-repeat local, \
-             linear-gradient(var(--border-control), var(--border-control)) right / var(--space-1) \
-             100% no-repeat scroll"
+            css_rule(&rules, ".scroll").declarations(),
+            [("overflow-x", "auto")]
         );
+        let blocks: Vec<&CssRule> = rules
+            .iter()
+            .filter(|r| r.selectors.contains("table.stack"))
+            .collect();
+        assert!(!blocks.is_empty());
+        for rule in blocks {
+            assert_eq!(rule.at, "@media (max-width: 48rem)", "{}", rule.selectors);
+        }
     }
 
     /// The viewer's progress is the card's main fact: in the text colour, where the lines of

@@ -108,10 +108,7 @@ pub(crate) fn reason_text(
     lister_names: &[String],
     viewer_is_lister: bool,
 ) -> String {
-    let whose = |then: &str| match lister_names {
-        [] => then[..1].to_uppercase() + &then[1..],
-        _ => format!("{}, {then}", who_lists(lister_names, viewer_is_lister)),
-    };
+    let whose = |then: &str| whose_then(lister_names, viewer_is_lister, then);
     match status {
         CardStatus::Listed => who_lists(lister_names, viewer_is_lister),
         CardStatus::Kept => format!(
@@ -119,13 +116,37 @@ pub(crate) fn reason_text(
             who_lists(lister_names, viewer_is_lister)
         ),
         CardStatus::Leaving { on } => format!("Leaving on {}", short_date(*on)),
-        // The title does not fetch: DMM fetches it, as the ribbon "Fetching" says.
+        // The title does not fetch: DMM fetches it, as the ribbon "Fetching" says. A card whose
+        // title has no copy yet says it waits instead ([`card_reason`]).
         CardStatus::Fetching => whose("being fetched"),
         CardStatus::NotFoundYet => whose("not found yet. DMM keeps looking."),
         CardStatus::Collection => "Collection: several films in one, so it stays".to_string(),
         CardStatus::Unmatched => "Unmatched: DMM could not identify this".to_string(),
         CardStatus::NotInLibrary => "Not in the library".to_string(),
     }
+}
+
+/// Whose list a title is on, then `then`: "On your list and Jo's, `then`", or `then` alone, with a
+/// capital, when there is no name to give.
+fn whose_then(lister_names: &[String], viewer_is_lister: bool, then: &str) -> String {
+    match lister_names {
+        [] => then[..1].to_uppercase() + &then[1..],
+        _ => format!("{}, {then}", who_lists(lister_names, viewer_is_lister)),
+    }
+}
+
+/// The reason of a card from its facts: [`reason_text`] of its status, but for a listed title the
+/// library holds no copy of yet, which is waiting for DMM's next run, not being fetched.
+fn card_reason(
+    status: &CardStatus,
+    facts: &TitleFacts,
+    lister_names: &[String],
+    viewer_is_lister: bool,
+) -> String {
+    if *status == CardStatus::Fetching && !facts.in_library {
+        return whose_then(lister_names, viewer_is_lister, "waiting to be fetched");
+    }
+    reason_text(status, lister_names, viewer_is_lister)
 }
 
 /// The name a page gives a title whose name is known neither from its title record nor from a
@@ -705,7 +726,7 @@ impl Library {
         }
         lister_names.extend(others.into_iter().cloned());
         let status = status_of(&t.facts, self.removal_delay_secs);
-        let reason = reason_text(&status, &lister_names, on_my_list);
+        let reason = card_reason(&status, &t.facts, &lister_names, on_my_list);
         // Only the viewer's own progress, and only on a title they list. When their watch state
         // was not read, a card says neither how far they have got nor what is coming.
         let record = self.records.get(&t.key);
@@ -1585,6 +1606,27 @@ mod tests {
             .unwrap_or_else(|| panic!("no card for {id}"))
     }
 
+    /// Round 2: a listed title with no copy yet waits for DMM's next run, and only one whose copy
+    /// is still coming in is being fetched. The card tells them apart by whether the library holds
+    /// a copy, with no read of its own. Both carry the ribbon "Fetching".
+    #[tokio::test]
+    async fn a_listed_title_with_no_copy_waits_and_one_with_a_copy_coming_is_being_fetched() {
+        let l = lib().await;
+        let sam = person(&l.store, "Sam").await;
+        list(&l.store, &sam, MediaType::Movie, 2, false).await;
+        l.store
+            .put_owned(hash(6), record(MediaType::Movie, 6, OwnedStatus::Pending))
+            .await
+            .unwrap();
+        list(&l.store, &sam, MediaType::Movie, 6, false).await;
+        let cards = library_for(&l, &sam).await.cards();
+        let (waiting, coming) = (by_id(&cards, 2), by_id(&cards, 6));
+        assert_eq!(waiting.status, CardStatus::Fetching);
+        assert_eq!(waiting.reason, "On your list, waiting to be fetched");
+        assert_eq!(coming.status, CardStatus::Fetching);
+        assert_eq!(coming.reason, "On your list, being fetched");
+    }
+
     #[tokio::test]
     async fn the_library_includes_listed_titles_that_are_not_owned_yet_and_unmatched_torrents() {
         let l = lib().await;
@@ -1631,7 +1673,8 @@ mod tests {
         assert_eq!(bravo.status, CardStatus::Fetching);
         assert!(bravo.on_my_list);
         assert_eq!(bravo.lister_names, ["Sam"]);
-        assert_eq!(bravo.reason, "On your list, being fetched");
+        // Listed with no copy yet: nothing is being fetched, the title waits for DMM's next run.
+        assert_eq!(bravo.reason, "On your list, waiting to be fetched");
         let unmatched = cards.iter().find(|c| c.title_ref.is_none()).unwrap();
         assert_eq!(unmatched.status, CardStatus::Unmatched);
         assert_eq!(unmatched.title, "Some Unknown Thing");
