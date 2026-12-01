@@ -309,6 +309,8 @@ The label "Give them to" stays level with its select, though the row stretches i
 Setup's users step shows the password the same way.
 The Jellyfin column and the link forms appear only when Jellyfin is configured.
 The link forms offer the accounts `JellyfinClient::users` returns, read for the request.
+A link form's select is as wide as its longest name, up to 12 rem, so a long Jellyfin name cannot widen the table past the width at which it is a table (under "Page frame" below).
+"Link", and "Add user" where a Jellyfin account can be chosen, wait on Jellyfin and say so while they wait (under "Forms that wait" below).
 When that list cannot be read, the page says so and offers no link form.
 A link to an account the list no longer has stays chosen in its form, so sending the form unchanged does not unlink.
 
@@ -354,7 +356,7 @@ It shows the full URL of the webhook, built from the scheme and `Host` of the re
 It says to add a Generic destination with that URL and to tick the notification types Playback Stop and User Data Saved, as the README does.
 Under it, one sentence says the address must be one Jellyfin can reach DMM by, with a host name DMM accepts: an IP address, a single-label name, or a name listed in `UI_ALLOWED_HOSTS`.
 First-start setup stores the secret, so only a read that fails, a row that does not decode or a row that is empty or missing leaves none.
-The store logs a read that fails and a row that does not decode at error, and nothing in the UI writes the secret again.
+The store logs a read that fails and a row that does not decode at error, with the setting's key, `webhook_secret`, and nothing of the row (`Store::ui_setting`), and nothing in the UI writes the secret again.
 The section then says why it shows no URL, what the admin can do, and what is left when a reload does not help: "The webhook has no address, because the secret that first-start setup stored for it could not be read. Reload this page to read it again. If a reload does not help, the secret is missing or damaged, and no page here can make a new one; a damaged one leaves an error in the log. Without the webhook, DMM learns what was watched at each read of Jellyfin."
 Only an admin sees the page, and like every UI page it carries `Cache-Control: no-store`, so the browser does not keep the secret.
 `.users .webhook` in `app.css` lets the long URL wrap on a narrow screen.
@@ -848,10 +850,11 @@ A copy the engine has no figure for, such as one the provider already held or on
 No line shows a hash or a file name.
 
 For a title the library does not hold, that box is replaced by "What is available to download".
-`app.js` fetches the fragment route and puts the sentence into the box with `textContent`.
+Its line holds a link to `?check=1`, with `aria-live="polite"` and, in `data-checking`, the words "Checking what can be downloaded…" (finding 7 of the audit).
+`app.js` puts those words in the line in place of the link and marks the line busy (`aria-busy`), fetches the fragment route, puts the sentence into the line with `textContent`, and then takes the busy mark off, so that a screen reader announces the line once, when the answer is in, and not as the page is first drawn.
 The fragment is one `<p class="availability">` holding one sentence of plain text, and the script takes only the text between its tags, so nothing fetched is parsed as markup.
-A failed fetch, or a redirect such as the one to sign-in after the session has ended, leaves the box as it was.
-Without the script, the box has a link to `?check=1`, and the page then checks while it renders.
+A failed fetch, an answer that is not such a fragment, or a redirect such as the one to sign-in after the session has ended puts the link back.
+Without the script, the line keeps the link, and the page then checks while it renders.
 The sentences are "Available now, up to 4K Remux" (the quality label of the best candidate), "Nothing available yet", "This title cannot be fetched: its details are incomplete" (for a title with no IMDB id), and "Could not check just now", the same for a movie and a show.
 When the best candidate's label is "Unknown quality", the first sentence is "Available now" alone.
 A title on a list that no search has missed (its card's status is `Fetching`), and whose record holds an IMDB id, has a second line under the sentence, "It is on a list, so DMM looks for it at its next run.", which the script leaves as it is.
@@ -875,6 +878,7 @@ A check logs its failures at debug; TMDB and scraper errors carry no URL.
 `pages/search.rs` serves `GET /ui/search?q=...`.
 The query is trimmed and cut to 100 characters, and the form shows it back, escaped by `maud`.
 The form has the class `search`, by which `app.css` puts the label, "Search for a film or show", on its own line and the box and its button side by side.
+The box starts at 12 rem, grows to 28 rem at most, and gives way to its button down to those 12 rem (`min-width: 0`), so on a phone of 360 pixels the two share a line although the button holds room for "Searching…" (under "Forms that wait" below).
 An empty query shows only the form and asks TMDB nothing.
 The page reads the library first, so a failed read answers 503 with "The library could not be read. Try again." and no TMDB request is made.
 It then searches movies and shows, merges the two sets by `popularity`, highest first, and shows the first 20 through `title_list`.
@@ -899,7 +903,7 @@ The file's one style rule is written as a `fill` attribute, because the policy t
 It opens with the full name once, "DebridMovieMapper (DMM) serves the films and shows kept at the debrid service as a library for a media server, and keeps that library by its users' watchlists.", and says DMM after that.
 The page also gives the version, names the other services the UI's data passes through, as "DMM works with Real-Debrid or TorBox as the debrid service, finds releases through a Torrentio addon, and can read watch state from Jellyfin. Trailers open on YouTube.", with a line that none of them is affiliated with the service, and says where the licence texts of the compiled-in libraries are (`THIRD-PARTY-NOTICES`).
 None of those other services asks for attribution in the API documents and terms that could be read in November 2026; TorBox's terms page could not be read.
-The footer of every page links here, so the notice no longer stands on each page.
+The footer of every page drawn for a signed-in user links here, so the notice no longer stands on each page; a page drawn for nobody has no footer (under "Page frame" below).
 
 ## Forms
 
@@ -918,12 +922,38 @@ Sign-in's leads back to the sign-in page, "Back to sign-in.".
 A list route's leads to the form's `back`, "Back to the page you came from.", when `safe_back` accepts it, and otherwise to the watchlist, "Go to your watchlist.", as it does when the form itself could not be read.
 `http::cookie` returns a cookie's value from the first pair that names it, across every `Cookie` header.
 
+### Forms that wait
+
+A form whose request waits on another service carries, in `data-busy`, the words its pressed button shows while it waits (finding 6 of the audit), and `app.js` shows them (under "Page frame" below).
+The words are written where the form is drawn, and the wording checker reads them with the page's text.
+These forms carry them:
+
+| Form | What it waits on | Words |
+|---|---|---|
+| Search (`GET /ui/search`) | TMDB | "Searching…" |
+| Sign in | Jellyfin, for a linked user's password | "Signing in…" |
+| "Add to my list", on a card or a title's page, and an admin's "Add" to another user's list | TMDB, for the title's details | "Adding…" |
+| "Put back", on My watchlist | TMDB, for the title's details | "Putting back…" |
+| The Settings page's debrid service and release search, TMDB and Jellyfin saves | the test of the connection (rule 12) | "Testing and saving…" |
+| The confirmation of a move to another account or server | the library, for up to 45 seconds, or Jellyfin | "Moving…" |
+| The users page's "Add user", where a Jellyfin account can be chosen | Jellyfin's accounts and the new user's watch state | "Adding…" |
+| The users page's "Link" | Jellyfin's accounts and the account's watch state | "Linking…" |
+| Setup's admin step, where a Jellyfin account can be chosen | Jellyfin's accounts | "Saving…" |
+| Setup's users step's "Add user", where a Jellyfin account can be chosen | Jellyfin's accounts | "Adding…" |
+| Setup's connections screen | the tests of the connections | "Testing the connections…" |
+| Setup's library step, both of its buttons, and its finished titles screen | a watch reading from Jellyfin and TMDB | "Saving…" |
+| Setup's confirmation, "Finish setup" | a watch reading, and which Jellyfin server is in use | "Finishing setup…" |
+
+No other form carries them, since none of these waits on anything outside DMM: signing out, keeping and removing a list entry, the Settings page's saves of values and its "Dismiss", the users page's role, password, "Clear password", "Give them to" and remove forms, setup's "Back", Trakt step, users step's "Remove" and going on, and settings screen, and the Finished titles page.
+"Add user" with no Jellyfin, or while its list cannot be read, offers no account, and so waits on nothing.
+
 ## Page frame
 
-`html::layout(title, user, active, body)` renders a whole page: the stylesheet and the deferred script, the navigation, `body` in `<main>`, and a footer that links to the About page.
+`html::layout(title, user, active, body)` renders a whole page: the stylesheet and the deferred script, the navigation, `body` in `<main>`, and, for a signed-in user, a footer that links to the About page.
 With a signed-in user the navigation lists My watchlist first, then Library and Search, plus Users, Finished titles and Settings for an admin, then the user's name and a Sign out button.
 The entry for `active` is marked `aria-current="page"`.
-A page without a user, such as sign-in, has no navigation.
+A page without a user, such as sign-in, a setup screen or an error page drawn with no session, has no navigation and no footer, since the About page needs a session and would lead back to sign-in or to setup (finding 8 of the audit).
+No page is drawn for a user before setup is finished, so the footer's link only ever leads to the About page.
 `maud` escapes every value, and no page passes anything from a request, a user name or a title through `PreEscaped`.
 A signed-in page is handed a `Ctx`: the `AppState`, the request's reading of the configuration (`config`), the user, the request's time, the scheme and host the browser used (`origin`), the poster cache and the availability checks.
 
@@ -941,16 +971,28 @@ A ticked box is in ink (`accent-color: var(--text)`), so a table of ticks puts n
 In the search form, in a users row and in a title page's "Add to the list of", the text box or select and its button stretch to the height of the line they share, so they line up, and a label in such a row keeps its words level with its control's; on a phone a users row's button can wrap under its select.
 `table.stack` marks a table that is a box for each row under 48 rem: the users page's and setup's users and library tables.
 There each cell is a line of its own, the first, a name, in the strong weight, and a cell that names its column in `data-label` shows that name above it; the table's head is not shown, and an empty cell neither.
-The breakpoint is the users table's: with the household's users it needs a window of about 554 pixels as a table (522 of table), and with a Jellyfin column about 690 (658 of table), so 48 rem (768 pixels) leaves it room; setup's users table needs about 355 and its library table about 310 with two users, and some 50 more for each user after them.
+The breakpoint is the users table's.
+The browser suite measures it at its narrowest, where a cell's form may wrap its button under its control (finding 11's fourth spec): with the household's three users it needs a window of 555 pixels as a table in Chromium (522 of table), and with the Jellyfin column, the Jellyfin stub's accounts and a name of thirty characters among them, 755 (722 of table), and 746 in Firefox, so 48 rem (768 pixels) leaves it room.
+With every form on one line, the table with the Jellyfin column needs 1,095.
+The select that links a user to a Jellyfin account (`form.row select[name="jellyfin"]`) is at most 12 rem wide; as wide as that thirty-character name, it made the table need 787, past the breakpoint.
+Setup's users table needs about 355 pixels and its library table about 310 with two users, and some 50 more for each user after them, so with more than about ten users the library table scrolls inside its box above 48 rem.
 The Finished titles table (about 190 pixels of table) and setup's Trakt table (about 160) fit at 320 and are never blocks.
-So no table scrolls inside its box at any width from 320 to 1024 pixels, and `.scroll` is a plain box with nothing drawn on it, left as a net for a table wider than anyone foresaw.
-The size of a control keeps its own rule: on a desktop window under 48 rem the boxes hold controls of 32 pixels.
+So, with the scenarios' users and names, no table scrolls inside its box at any width from 320 to 1024 pixels, and `.scroll` is a plain box with nothing drawn on it, left as a net for a table such as setup's with many users.
+The size of a control keeps its own rule: on a desktop window between 40 and 48 rem wide the boxes hold controls of 32 pixels, and under 40 rem of 44.
 The stylesheet has no gradient and no shadow (`the_stylesheet_has_no_gradient_and_no_shadow`).
 `code` takes the small step of the type scale.
 A button is plain unless it is a screen's one main action, class `primary`, filled with the accent (Sign in, Search, the add of a title's page, the button that takes a setup step forward, and the confirmation of a move), or the confirmation of something that deletes, class `deletes`, filled with the problem colour (removing a user).
+A button held down (`button:active`) takes `--bg-bar` with its words in `--text`, filled or plain, and nothing moves; a button marked as one that cannot be pressed (`aria-disabled="true"`) shows no press, and the pointer over it is `progress`.
 The Settings, users and Finished titles pages draw the notice that follows a change with `html::Notice`: one that says what the person did was done has the class `good` and an edge in the good colour, and any other is plain.
 Setup's notice that the Jellyfin links were taken away and the Settings page's line about a move are plain too.
-`app.js` also switches the title list between its views, loads what is available on a title's page, and stops a form being sent twice, so a double click on "Sign in" counts as one attempt, and lets a page restored from the back-forward cache send it again.
+`app.js` also switches the title list between its views, loads what is available on a title's page (under "A title's page" above), and stops a form being sent twice, so a double click on "Sign in" counts as one attempt.
+A form that waits on another service (under "Forms that wait" above) says so while it waits (finding 6 of the audit).
+When the page loads, each of such a form's submit buttons gets its own words and the form's `data-busy` words in a `span.waits`, one over the other in one cell of a grid, the second hidden (`aria-hidden`, and `visibility: hidden` in `app.css`), so the button is as wide and as high whichever it shows and nothing beside it moves.
+When the form is sent, the script marks it `aria-busy="true"`, marks each of its submit buttons `aria-disabled="true"`, and shows the busy words on the button that was pressed (`event.submitter`); a press of any of them is then ignored.
+It does not make a button `disabled`, since a button disabled before the browser collects the form's data leaves its name and value out of the request, as the value `mine` or `next` of setup's library step.
+The script holds no sentence of its own, and a form without `data-busy` only ignores the second press.
+A page the browser shows again from its back-forward cache (`pageshow`) has its forms as before the press: no busy mark, no disabled mark, each button's own words, and each form can be sent again.
+The script also listens for touches, with a listener that does nothing, since Safari on an iPhone shows `:active` only on a page that does.
 Every page works without the script.
 
 The pages keep to the words of `DESIGN.md` (Wording).
@@ -964,7 +1006,7 @@ They say "debrid" only in "the debrid service", name a title whose name is not k
 The Settings page, setup's connections screen and the About page may name Real-Debrid and TorBox, and the About page also Torrentio, where it credits what DMM works with.
 The Settings page also says "token" and "account", since those are what the admin types; the users page speaks of Jellyfin accounts in the same way.
 The library, watchlist, title, finished titles and setup library pages say "account" nowhere.
-`html::wording::assert_wording` checks these rules on what a person reads of a page: its text, and the `title`, `alt`, `aria-label` and `placeholder` of its elements, with addresses, classes and form values left out.
+`html::wording::assert_wording` checks these rules on what a person reads of a page: its text, the `title`, `alt`, `aria-label` and `placeholder` of its elements, and the words `app.js` shows from a form's `data-busy` and a line's `data-checking`, with addresses, classes and form values left out.
 It refuses "provider" in any form, accepts "debrid" only in "debrid service", with "the" before it or without, as a heading or a label has it, and refuses TorBox and Real-Debrid on every page that is given no names.
 It lets a page use no name that is, or holds, one of the words it refuses.
 `assert_wording_naming` takes the names a page may use: `SETTINGS_NAMES` (Real-Debrid and TorBox) for the Settings page and setup's connections screen, and `ABOUT_NAMES` (DebridMovieMapper, Real-Debrid, TorBox and Torrentio) for the About page.
@@ -977,16 +1019,18 @@ The browser suite loads the pages in Chromium, Firefox and WebKit, so it also ch
 Its specs are in `ui-tests/`, and `browser.rs`, a test-only module (`#[cfg(test)] mod browser`), serves the pages they load; `docs/development.md` says how to run it.
 
 `browser.rs` holds one ignored test, `the_pages_work_in_real_browsers`, which builds the suite's Docker image and runs Playwright in it against a control endpoint on loopback.
-A spec file asks that endpoint for a fresh scenario before its first test in each worker, with `POST /scenario/household`, `POST /scenario/setup` or `POST /scenario/setup-reading`, so it starts from a known state whatever ran before it and in whichever browser.
+A spec file asks that endpoint for a fresh scenario before its first test in each worker, with `POST /scenario/household`, `POST /scenario/household-jellyfin`, `POST /scenario/setup` or `POST /scenario/setup-reading`, so it starts from a known state whatever ran before it and in whichever browser.
 The answer is JSON that always holds the scenario's address.
-For the household it also holds the users with their passwords, a session for the admin and one for a member, each title's page and name and the names of the users who list it, and the three searches; for setup, the stored Trakt name and the film its finished titles screen offers.
+For the household it also holds the users with their passwords, a session for the admin and one for a member, each title's page and name and the names of the users who list it, and the three searches; for the household with Jellyfin also the Jellyfin account each user can be linked to, who is linked, and the longest account name; for setup, the stored Trakt name and the film its finished titles screen offers.
 Each scenario is the real `UiService` on a loopback port of its own, over an in-memory store built in code with the page tests' helpers, and a state built as the service builds its own: the configuration from the stored settings record, and one set of clients in `Connections` that the pages and the engine share.
-Every outside service is a stub on loopback: TMDB and its image host; the release search, which the stored record names as the release search's address and as its proxy; and the debrid service and TMDB that a connection's test reaches.
+Every outside service is a stub on loopback: TMDB and its image host; the release search, which the stored record names as the release search's address and as its proxy; Jellyfin, which only the household with Jellyfin names; and the debrid service and TMDB that a connection's test reaches.
 Every provider client and every release search client a save builds is sent to the stubs too (`Connections::send_to`, `Connections::send_search_to`, `connections.md`), so no save a spec makes without typing an address gives a fixture a client that reaches an outside service.
 A save that types an address, Jellyfin's or the release search's proxy, reaches what was typed.
 A scenario reads nothing from the environment or `.env`.
-`every_client_of_a_scenario_sends_to_loopback_only` first reads where each client would send, with `Connections::redirects` and `TmdbClient::addresses`, both test-only, and fails before any request is sent when one is not on loopback, naming the client and never its address.
-It then sends each a request, and checks again after each save a spec can make without typing an address: another token, a switch to Real-Debrid with a token typed, another interval, another TMDB key, and the release search's address, its proxy or both cleared.
+`every_client_of_a_scenario_sends_to_loopback_only` covers the household, setup and the household with Jellyfin.
+It first reads where each client would send, with `Connections::redirects`, `TmdbClient::addresses` and `JellyfinClient::address`, all test-only, and fails before any request is sent when one is not on loopback, naming the client and never its address.
+It then sends each a request, the test of the Jellyfin connection as it is stored among them, and checks again after each save a spec can make without typing an address: another token, a switch to Real-Debrid with a token typed, another interval, another TMDB key, and the release search's address, its proxy or both cleared.
+A scenario without Jellyfin has no Jellyfin client, and its Jellyfin stub is sent nothing.
 The debrid service stub answers Real-Debrid's account read for a token that starts with `rd`, as it answers TorBox's for one that starts with `tb`.
 The browsers ask for `127.0.0.1`, an IP literal, which the `Host` check always accepts, so the scenarios set no `UI_ALLOWED_HOSTS`.
 A path outside `/ui` answers 404 there.
@@ -1000,7 +1044,10 @@ The stub of TMDB finds five titles for "harbour", none for "zzzz", and refuses "
 It answers the details of the titles the library does not hold, and its image host draws every poster as a plain coloured rectangle, a PNG the module writes itself, and answers 404 for `missing.jpg`.
 The release search stub finds one 1080p release for any title, so a title's availability box has an answer.
 The stored record names the account the stub says the token belongs to, as setup leaves it.
-One token, `tbmove-another` (`another_account_token` in the scenario's JSON), belongs to another account, so a save of it, with the release search address cleared, asks to confirm a move of the library; no spec confirms it.
+One token, `tbmove-another` (`another_account_token` in the scenario's JSON), belongs to another account, so a save of it, with the release search address cleared, asks to confirm a move of the library; only the spec with JavaScript off confirms it, in a household of its own.
+The `household-jellyfin` scenario is the household with a Jellyfin stub on loopback, whose address, key, library folder and server id the stored settings record holds, as a save of the connection leaves them, so the users page draws its Jellyfin column, a link form in each row, the Jellyfin account in the form that adds a user, and the webhook's address, from a stored secret.
+James has a password of his own and is linked to the account `james`, so his row offers "Clear password"; Alex and Jo are linked to none.
+The stub lists an account for each of them and one whose name, `living-room-television-account`, is thirty characters long, answers its id and version 10.10.7, refuses every sign-in, and takes a second over each page of an item listing, so a link, which reads two, waits as it waits on a real server.
 The `setup` scenario is a database in which setup has not started: the settings record an environment with the stubs' connections would seed, three films in the library with the first read done, and a stored Trakt name, `sam`, whose lists hold two of the films, one of them watched.
 Walked with its suggestions, setup shows each of its eight screens, and the finished titles screen offers that one film.
 The `setup-reading` scenario is the same at the library step while the first read of the library runs, 342 of 1,210 checked.
@@ -1008,18 +1055,23 @@ The `setup-reading` scenario is the same at the library step while the first rea
 
 The specs check, in each of the four projects, that:
 
-- every page of the household, as the admin and as a member, loads with status 200 and the content security policy above, with no console error, no refused request and no violation of the policy, and with the stylesheet and the script from their fingerprinted addresses;
+- every page of the household, as the admin and as a member, and the users page of the household with Jellyfin load with status 200 and the content security policy above, with no console error, no refused request and no violation of the policy, and with the stylesheet and the script from their fingerprinted addresses;
 - a wrong password is refused, the right one leads to the user's own watchlist, whose link comes first in the navigation, or to the page asked for, and signing out leads back to sign-in;
 - a search finds titles, a title added is on My watchlist, removed it is under "Left your list in the last 7 days", and "Put back" returns it;
 - the admin's watchlist shows its four groups in order, each with its titles in alphabetical order, in the grid and in the rows, with no progress line on a card under "Not started";
 - a library card of a title the viewer lists shows the viewer's progress in the grid, first under the name and in the name's colour, and a card of a title they do not list shows nobody's;
 - the card of the title the admin keeps and has not started reads "Not started" in the library, where My watchlist leaves that to its group's heading;
 - the Grid and Rows switch changes the view, on every list of the page, the admin's watchlist's four among them, and the choice survives a reload; the grid shows a card's reason and hides its quality, which the rows show;
-- a title's page fills its "What is available to download" box from the fragment route;
+- a title's page fills its "What is available to download" box from the fragment route; while the request is held the line reads "Checking what can be downloaded…", is `aria-live="polite"` and busy, and shows no link, the answer then takes its place and the busy mark goes, and a request that fails, or one answered with 500, puts the link back (finding 7);
 - on a desktop, an admin's "Add to the list of" is one line: the label, a select narrower than half its box, and the button, one height with the select;
 - a poster whose address fails becomes the plain block with the title's name, on a title's page and on a card;
 - a second press of a submit button, while the first form is held on its way, sends no second request, and without `app.js` the same two presses send it twice;
-- with JavaScript off the pages load, a form posts and redirects, the view switch is absent and the availability link works as a plain link;
+- "Link", in the household with Jellyfin, shows "Linking…" while it waits, marked as one that cannot be pressed in a form marked busy, as wide, as high and in the same place as before, at least as high as its target, with words of 4.5 to 1 and an edge of 3 to 1 in light and in dark; a second press sends nothing; the request carries the account chosen; a `pageshow` puts the button's own words back; and back in the history the button reads "Link" and sends again (finding 6);
+- on setup's library step, of the form's two submit buttons the one pressed shows "Saving…" and the other keeps its words, both marked and unmoved, a press of the other sends nothing, and the request carries `action=mine` or `action=next`, whichever was pressed (finding 6);
+- on every page the survey visits, each form the list under "Forms that wait" names carries its words in `data-busy`, every other form carries none, and every kind of form that waits, but setup's two that wait only with Jellyfin, was seen (finding 6);
+- every button, a filled one, a plain one and the view switch, held down takes `--bg-bar` with its words in `--text`, keeps 4.5 to 1 for its words and 3 to 1 for its edge, and moves nothing, in light and in dark;
+- the sign-in page, a setup screen and the page a GET of the webhook's address answers to nobody have no footer link, and a signed-in user's footer links to the About page (finding 8);
+- with JavaScript off the pages load, a form posts and redirects, the view switch is absent and the availability link works as a plain link, and every form that waits posts and redirects as before: sign-in, a search, "Put back", "Add to the list of", the TMDB and the debrid service saves, the confirmation of a move, "Link", "Add user" with a Jellyfin account and no password, the Jellyfin save, and setup's connections, library (both buttons), finished titles and confirmation forms;
 - setup can be walked from its first screen to "Finish setup", after which its admin signs in;
 - a Settings save the page refuses marks the refused field and says why beside it;
 - in light and in dark, the outline of the viewer's own titles in the library is one pixel wide, stands two pixels off the poster in the accent, and My watchlist draws none;
@@ -1035,20 +1087,26 @@ The pages keep the policy they send.
 Playwright's own scripts and axe run through each browser's debugging protocol, which the policy does not govern, so no spec loosens it.
 A violation is caught with the `securitypolicyviolation` event, from a script Playwright adds to each document, and one spec sets a violation off on purpose to show it is caught.
 
+While a navigation the suite holds is on its way, Chromium answers nothing from the page, not an evaluation, a change of theme nor a screenshot, where Firefox and WebKit answer all three.
+So finding 6's specs measure a press that is sent from inside the page, with a function an init script puts there, and report it in a console message; and they take the look of the waiting state in each theme, and its screenshots, `users-jellyfin-linking.png`, from a press whose sending the spec cancels once `app.js` has handled it.
+None of the four projects brought the users page back from its back-forward cache after a link: each loaded it again, as the pages' `Cache-Control: no-store` allows, so the spec sends a `pageshow` itself to check what a page brought back from the cache shows.
+
 The specs for findings 1, 2, 3, 4, 9, 10, 11 and 22 of the audit of 30 November 2026 measure what the audit could only work out from the stylesheet: the contrast of the text, the edges of the controls, the size of touch targets, the names behind the listers' initials, the focus outline of a refused Settings field, what a phone shows of a title's page on its first screen, at widths from 320 to 1024 pixels the pages and the tables that scroll sideways and the controls a box hides, and the fields of setup's connections screen.
 Each keeps what it measured in `target/ui-tests/measure/` and checks that it measured something before its final assertion, and every one of them passes.
 Findings 1 and 2: axe finds no contrast violation, and every text box, select and plain button has an edge of 3 to 1, on every page the survey visits, in light and in dark; finding 2's file keeps the lowest ratio of each kind of control in each theme.
+Finding 2's measurement reads the colour behind a control from `background-color` alone, so it fails on a `background-image` other than `none` on the control or anything around it, as it fails on a colour it cannot read.
 A node axe reports as incomplete, whose contrast it could not work out, fails finding 1's spec too, unless its reason is on the spec's list of reasons it lets through, each with a sentence that says why axe cannot check such a node and what checks it; the list is empty.
 Finding 1's file keeps, for each theme, the nodes axe checked and the nodes it left incomplete by reason.
 Finding 3: on the two phones every button, navigation link, filter, view switch control, select, text box, tick's label and link that stands alone is at least 44 pixels high on every page the survey visits, and every filter at least 44 wide; on the two desktops, whose pointer is fine, each is at least 32; and in every project two buttons on a card or in a line of a title's box are at least 8 pixels apart, with gaps of both kinds measured.
 Each file keeps the lowest height of each kind and the closest two buttons.
-Finding 4: in grid view, on the library, My watchlist and the search results, as the admin and as a member, each user the household says lists a title is named in what assistive technology reads of its card, the viewer as "your list", and the card has one initial for each, hidden from assistive technology and with no `title`.
+Finding 4: in grid view, on the library, My watchlist and the search results, as the admin and as a member, each user the household says lists a title is named in what assistive technology reads of its card, the viewer as "your list", and the card has one initial for each, hidden from assistive technology and with no `title`; every title and lister the household gives is checked on some card.
 Finding 9: a refused Settings field that the keyboard reaches has a two-pixel outline in the accent, in light and in dark.
 Finding 10: on the two phones the name and the add button of every title the admin does not list, the one with a very long name among them, are on the first screen, and on the page of each title that carries a ribbon the poster is at most 8 rem wide, with the ribbon inside it and none of its words cut off.
-Finding 11, at 320, 360, 480, 600, 768, 900 and 1024 pixels: no page scrolls sideways and no table scrolls inside its box; no box that scrolls or clips sideways (`overflow-x` of `auto`, `scroll`, `hidden` or `clip`) hides a control past its edge, among the controls checked inside such boxes, which must be some; and at 320 and 360, on the users page and setup's users and library steps every table row is a block, every control in `main` can be reached without scrolling sideways, every cell with a select or a text box shows its column's name, and every tick's label has words.
+Finding 11, at 320, 360, 480, 600, 768, 769, 900 and 1024 pixels, 769 being the first width at which the tables drawn as blocks are tables again: no page scrolls sideways and no table scrolls inside its box; no box that scrolls or clips sideways (`overflow-x` of `auto`, `scroll`, `hidden` or `clip`) hides a control past its edge, among the controls checked inside such boxes, which must be some; and at 320 and 360, on the users pages with and without Jellyfin and setup's users and library steps every table row is a block, every control in `main` can be reached without scrolling sideways, every cell with a select or a text box shows its column's name, and every tick's label has words.
+On the two desktops, finding 11's fourth spec measures the users table with and without the Jellyfin column at 769 and 1024 pixels: at 769 each row is a table's row and the table does not scroll inside its box, the window it needs at its narrowest is no wider than 769, and each select that links a Jellyfin account, though a name on it has thirty characters, is no wider than its greatest width; its file keeps the table's narrowest and widest widths and the windows they need (under "Page frame" above).
 Finding 22: on setup's connections screen the API token's field is at most 20 rem wide, as on the Settings page, and no wider than there on a desktop, a group's fields are no wider than a section of the Settings page, its "Set" badge has a one-pixel frame, the note at the top is in the caution colour, and a field the screen refuses has an edge and a one-pixel outline in the problem colour.
-The household configures no Jellyfin, so the users page's Jellyfin column, its link forms and "Clear password", which a user with a password and a Jellyfin link gets, are drawn in no browser; the unit tests of `pages/users.rs` check their markup.
+The users page of the household with Jellyfin is among the pages the survey visits, so its Jellyfin column, its link forms, "Clear password" and the Jellyfin account of the form that adds a user are measured with every other page.
 The spec for finding 13 checks that no page, in light or in dark, has more than one filled button, and that sign-in, Search, a title's page the admin does not list, setup's admin step and the two confirmation pages each have theirs.
-A screenshot spec saves every page of the scenarios in each project, in light and in dark, and on the two desktops the users page, the Finished titles page and setup's library step also at 768 and 1024 pixels.
-The specs that go through every page visit them in one tab (`ui-tests/lib/survey.js`): the sign-in page, every page of the household as its admin, the page an unknown address answers, the page that confirms removing Jo, reached by its link on the users page, and the one that confirms a move, reached by saving `tbmove-another`, then the two pages a member sees differently, every setup screen, and setup's library step during the first read.
+A screenshot spec saves every page of the scenarios in each project, in light and in dark, and on the two desktops the two users pages, the Finished titles page and setup's library step also at 768 and 1024 pixels.
+The specs that go through every page visit them in one tab (`ui-tests/lib/survey.js`): the sign-in page, every page of the household as its admin, the page an unknown address answers, the page that confirms removing Jo, reached by its link on the users page, and the one that confirms a move, reached by saving `tbmove-another`, then the users page of a fresh household with Jellyfin as its admin, the two pages a member of the household sees differently, every setup screen, and setup's library step during the first read.
 They take that last page without its `Refresh` header, so it does not load again under a measurement.

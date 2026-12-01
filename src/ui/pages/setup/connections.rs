@@ -189,7 +189,8 @@ pub(super) async fn connections_screen(
             @if problems.is_some() {
                 p.problem role="alert" { (CONNECTIONS_REFUSED) }
             }
-            form method="post" action=(CONNECTIONS) {
+            // Going on tests the connections (finding 6).
+            form method="post" action=(CONNECTIONS) data-busy="Testing the connections…" {
                 @for connection in Connection::ALL {
                     @let group = connection.group();
                     @let heading = format!("{}-heading", group.slug());
@@ -1026,9 +1027,9 @@ mod tests {
     }
 
     /// What the connections screen is for, in sentences that read at the first go (finding 29),
-    /// with DMM as the program. Its button names the screen it goes on to (finding 30): the users
-    /// step on the way, and, sent again from the confirmation, the screen that comes next then,
-    /// the settings screen until it is accepted and the confirmation after.
+    /// with DMM as the program and only the two connections that going on tests named; the label
+    /// of the debrid service's field; and the button, which names the users step it goes on to
+    /// (finding 30).
     #[tokio::test]
     async fn the_connections_screen_says_what_it_is_for_and_where_it_goes_on_to() {
         let (f, _fakes) = at_connections(&seeded(), &[]).await;

@@ -518,7 +518,10 @@ async fn list_page(
                         }
                     }
                     h2 { "Add a user" }
-                    form.fields method="post" action="/ui/users/add" {
+                    // Where a Jellyfin account can be chosen, adding a user reads Jellyfin's
+                    // accounts and the new user's watch state (finding 6).
+                    form.fields method="post" action="/ui/users/add"
+                        data-busy=[matches!(jellyfin, JellyfinUsers::Listed(_)).then_some("Adding…")] {
                         label for="name" { "Name" }
                         input #name type="text" name="name" value=(typed) maxlength="40" required;
                         label for="role" { "Role" }
@@ -671,7 +674,8 @@ fn link_form(u: &UserRecord, base: &str, list: &[crate::jellyfin_client::Jellyfi
     let current = u.jellyfin_user_id.as_deref();
     let listed = current.is_some_and(|id| list.iter().any(|j| j.id == id));
     html! {
-        form.row method="post" action=(format!("{base}/link")) {
+        // A link reads the account's watch state from Jellyfin (finding 6).
+        form.row method="post" action=(format!("{base}/link")) data-busy="Linking…" {
             select name="jellyfin" aria-label=(format!("Jellyfin account of {}", u.name)) {
                 option value="" { "Not linked" }
                 @if let (Some(id), false) = (current, listed) {
@@ -843,6 +847,53 @@ mod tests {
 
         async fn post(&self, path: &str, form: &str) -> hyper::Response<dav_server::body::Body> {
             self.ui.handle(signed(post(path, form), &self.token)).await
+        }
+    }
+
+    /// Finding 6: where Jellyfin lists its accounts, adding a user reads them and the new user's
+    /// watch state, and "Link" reads an account's, so those forms carry the words their buttons
+    /// show while they wait. Without Jellyfin, or while its list cannot be read, the add form
+    /// offers no account and waits on nothing; no other form of the page waits, the remove page's
+    /// neither.
+    #[tokio::test]
+    async fn the_forms_that_wait_on_jellyfin_say_so_and_no_other_does() {
+        let listed = serve_fn(|req| {
+            if req
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .starts_with("GET /Users ")
+            {
+                return Reply::json(200, r#"[{"Name":"jo","Id":"jf-jo"}]"#);
+            }
+            Reply::json(404, "{}")
+        })
+        .await;
+        let unreadable = serve_fn(|_| Reply::json(404, "{}")).await;
+        for (jellyfin, waits) in [
+            (Some(listed.base.as_str()), true),
+            (Some(unreadable.base.as_str()), false),
+            (None, false),
+        ] {
+            let f = fixture(jellyfin).await;
+            let jo = person(&f.store, "Jo", Role::User).await;
+            let (_, body) = f.get("/ui/users").await;
+            let words = busy_words(&body);
+            let links = words.iter().filter(|(a, _)| a.ends_with("/link")).count();
+            assert_eq!(links, if waits { 2 } else { 0 }, "{body}");
+            for (action, said) in words {
+                let want = match action.as_str() {
+                    "/ui/users/add" if waits => Some("Adding…"),
+                    a if a.ends_with("/link") => Some("Linking…"),
+                    _ => None,
+                };
+                assert_eq!(said.as_deref(), want, "{action} with {jellyfin:?}");
+            }
+            assert_wording(&body);
+            let (_, body) = f.get(&format!("/ui/users/{}/remove", jo.id)).await;
+            for (action, said) in busy_words(&body) {
+                assert_eq!(said, None, "{action}");
+            }
         }
     }
 

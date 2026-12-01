@@ -67,7 +67,8 @@ The neutrals are warm: paper and ink in the light theme, and a dim room in the d
 No value is GitHub's, Trakt's or any other product's palette.
 
 - `--bg` is the page, and the words on any filled colour, so a ribbon or a filled button needs no colour of its own for its text.
-- `--bg-bar` is the navigation bar, a notice, the pressed view and an initial's circle: one step off the page, so a band reads as a band.
+- `--bg-bar` is the navigation bar, a notice, the pressed view, a button held down and an initial's circle: one step off the page, so a band reads as a band.
+  A button held down takes it with its words in `--text`, filled or plain, so a press shows on every button, nothing moves, and the words keep their contrast.
 - `--text` is everything a person reads, at well over 4.5 to 1 in both themes, a ticked box, and the edge of a filter under the pointer.
 - `--text-dim` is what is secondary (a year, a card's reason, a hint, a table's head) and the ribbon of a plain fact, so a neutral ribbon reads as no state.
 - `--border` is a table's rules and the edge of a box, a notice or a badge; it is faint, since a box groups things and cannot be pressed.
@@ -121,7 +122,7 @@ The two hold for a button, a text box, a select, a navigation link, a filter, th
 A target gets its height from that least height and its padding, never from a larger text, so the type scale stays as it is.
 Two buttons side by side on a card or in a line of a box stand 0.5 rem apart (`--space-2`), 8 pixels, and so do the rows the admin's navigation wraps into, so that a thumb presses one and not both.
 Under a thumb a filter's sides are a step wider, 1 rem, so that the shortest, "All", is wider than it is high and stays a pill, not a circle, which is an initial's shape.
-A switch's or a tick's box on the Settings page and on setup's screens stands level with the first line of its words, also when they wrap; under a thumb a single line of words sits in the middle of its 44 pixels, and with a mouse a pixel and a half above the middle of its 32.
+A switch's or a tick's box on the Settings page and on setup's screens stands level with the first line of its words, also when they wrap; under a thumb a single line of words sits in the middle of its 45 pixels, and with a mouse a pixel and a half above the middle of its 32.
 A tick in a table, whose label fills its cell, has its box in the middle of the cell's height.
 
 ### Type
@@ -152,8 +153,12 @@ The content security policy lets no font come from another host, a font served f
 - On a wider screen the poster stands at the left, and the name, the lines about the title, the add button and the overview follow one another at its right.
   The add button comes under the status line and before the overview, as on a phone, so that the order of the page is the order on the screen at every width and a keyboard meets the add button before the trailer's link.
 - Under 48 rem, the users table and setup's tables of users and of titles are a box for each user or title, each cell on a line of its own under its column's name, and each tick with its own words, so that no form or tick hides past the edge of the screen.
-  The widest of them, the users table with its Jellyfin column, needs about 690 pixels of window as a table, so 48 rem leaves it room; the size of a control keeps its own rule, so on a desktop window the boxes hold a mouse's controls.
-- No table scrolls inside its box at any width from 320 to 1024 pixels: a table that would is drawn as blocks up to the width at which it fits, and the Finished titles and Trakt tables fit at 320.
-  A table's box (`.scroll`) stays as a net for a table wider than anyone foresaw, with nothing drawn on it.
+  The widest of them is the users table with its Jellyfin column.
+  In the browser suite, with the household's three users and the Jellyfin stub's accounts, the longest name thirty characters, it needed a window of 755 pixels as a table in Chromium and 746 in Firefox, so 48 rem leaves it room.
+  The select that links a user to a Jellyfin account is at most 12 rem wide, so a longer name cannot widen the table further.
+  The size of a control keeps its own rule, so on a desktop window between 40 and 48 rem wide the boxes hold a mouse's controls, and under 40 rem a thumb's.
+- In the browser suite, with the scenarios' users and names, no table scrolls inside its box at any width from 320 to 1024 pixels: a table that would is drawn as blocks up to the width at which it fits, and the Finished titles and Trakt tables fit at 320.
+  Setup's table of titles grows by about 50 pixels with each user, so with more than about ten users it scrolls inside its box above 48 rem.
+  A table's box (`.scroll`) stays as a net for such a table, with nothing drawn on it.
 - On a desktop, an admin's "Add to the list of" is one row: its label, a select as wide as the longest name, and its button.
 - On setup's screens a group's fields are as wide as a section of the Settings page, 44 rem, so a hint's lines are about as long as there: the section's own padding leaves its fields 670 pixels against setup's 704.

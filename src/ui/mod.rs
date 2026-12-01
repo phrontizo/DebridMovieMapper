@@ -736,6 +736,41 @@ pub(crate) mod test_support {
         .await
     }
 
+    /// Each form `body` draws, in order, as its `action` and the words its pressed button shows
+    /// while the form waits (`data-busy`), or `None` for a form that has none.
+    pub(crate) fn busy_words(body: &str) -> Vec<(String, Option<String>)> {
+        let form = regex::Regex::new(r"<form\b[^>]*>").unwrap();
+        let attribute = |tag: &str, name: &str| {
+            regex::Regex::new(&format!(r#"\s{name}="([^"]*)""#))
+                .unwrap()
+                .captures(tag)
+                .map(|c| c[1].to_string())
+        };
+        form.find_iter(body)
+            .map(|tag| {
+                let tag = tag.as_str();
+                (
+                    attribute(tag, "action").unwrap_or_default(),
+                    attribute(tag, "data-busy"),
+                )
+            })
+            .collect()
+    }
+
+    /// The words the form with `action` in `body` shows while it waits, failing when `body` draws
+    /// no such form or draws it more than once with different words.
+    #[track_caller]
+    pub(crate) fn busy_words_of(body: &str, action: &str) -> Option<String> {
+        let mut words: Vec<Option<String>> = busy_words(body)
+            .into_iter()
+            .filter(|(a, _)| a == action)
+            .map(|(_, w)| w)
+            .collect();
+        words.dedup();
+        assert_eq!(words.len(), 1, "the forms to {action} in {body}");
+        words.remove(0)
+    }
+
     /// The value of the hidden `revision` field on a page, or "" when it has none.
     pub(crate) fn revision_on(body: &str) -> String {
         let marker = "name=\"revision\" value=\"";
@@ -1882,7 +1917,8 @@ mod tests {
         assert!(page.contains(&css), "{css} in {page}");
         assert!(page.contains(&js), "{js} in {page}");
 
-        // Users is for admins only, and a page without a user has no navigation.
+        // Users is for admins only, and a page without a user has no navigation, and no footer
+        // link either, since the About page needs a session (finding 8).
         let page = layout(
             "Library",
             Some(&user("Jo", Role::User)),
@@ -1891,10 +1927,67 @@ mod tests {
         )
         .into_string();
         assert!(!page.contains("href=\"/ui/users\""));
+        assert!(page.contains(r#"<footer><p><a href="/ui/about">About</a></p></footer>"#));
         let page = layout("Sign in", None, Nav::None, maud::html! {}).into_string();
         assert!(!page.contains("href=\"/ui/library\""));
         assert!(!page.contains("/ui/signout"));
-        assert!(page.contains(r#"<a href="/ui/about">About</a>"#));
+        assert!(!page.contains("/ui/about"), "{page}");
+        assert!(!page.contains("<footer"), "{page}");
+    }
+
+    /// Finding 6: signing in can wait on Jellyfin, so its form carries the words its button shows
+    /// while it waits; signing out waits on nothing and carries none.
+    #[tokio::test]
+    async fn signing_in_says_what_it_waits_for_and_signing_out_says_nothing() {
+        let f = fixture(None).await;
+        let body = body_text(f.ui.handle(get("/ui/signin")).await).await;
+        assert_eq!(
+            busy_words(&body),
+            [("/ui/signin".to_string(), Some("Signing in…".to_string()))]
+        );
+        let token = sign_in_sam(&f.ui).await;
+        let resp = f.ui.handle(with_session(get("/ui/about"), &token)).await;
+        let body = body_text(resp).await;
+        assert_eq!(busy_words(&body), [("/ui/signout".to_string(), None)]);
+    }
+
+    /// Finding 8: the footer links to the About page only on a page drawn for a signed-in user,
+    /// which only a finished setup serves, and the link leads there. A page drawn for nobody, the
+    /// sign-in page, a setup screen or an error page with no session, has no footer link.
+    #[tokio::test]
+    async fn the_footer_links_to_about_only_for_a_signed_in_user() {
+        let footer = |body: &str| body.contains(r#"<a href="/ui/about">About</a>"#);
+        let setup = before_setup(None).await;
+        let resp = setup.ui.handle(get("/ui/setup")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_text(resp).await;
+        assert!(body.contains("First-start setup"), "{body}");
+        assert!(!footer(&body), "a setup screen: {body}");
+        let resp = setup.ui.handle(post("/ui/setup/no-such-form", "")).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body = body_text(resp).await;
+        assert!(body.contains("<h1>Not found</h1>"), "{body}");
+        assert!(!footer(&body), "an unknown setup form: {body}");
+
+        let f = fixture(Some("http://127.0.0.1:9")).await;
+        for (what, req) in [
+            ("the sign-in page", get("/ui/signin")),
+            (
+                "the webhook's address read with a GET",
+                get("/ui/api/jellyfin/webhook/x"),
+            ),
+        ] {
+            let resp = f.ui.handle(req).await;
+            let body = body_text(resp).await;
+            assert!(body.contains("<h1>"), "{what}: {body}");
+            assert!(!footer(&body), "{what}: {body}");
+        }
+        let token = sign_in_sam(&f.ui).await;
+        for path in ["/ui/library", "/ui/about", "/ui/no-such-page"] {
+            let resp = f.ui.handle(with_session(get(path), &token)).await;
+            let body = body_text(resp).await;
+            assert!(footer(&body), "{path}: {body}");
+        }
     }
 
     // ── first-start setup ─────────────────────────────────────────────────────

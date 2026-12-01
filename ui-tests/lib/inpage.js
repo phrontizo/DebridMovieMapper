@@ -30,11 +30,19 @@ export function controlEdges() {
     return (hi + 0.05) / (lo + 0.05);
   };
   const hex = (c) => `#${c.slice(0, 3).map((v) => Math.round(v).toString(16).padStart(2, '0')).join('')}`;
+  // A colour is read from `background-color` only, so a gradient or an image under a control, which
+  // that does not give, would be measured against the colour beneath it: it fails the measurement
+  // instead, as a colour this cannot read does.
+  const plain = (el) => {
+    const image = getComputedStyle(el).backgroundImage;
+    if (image && image !== 'none') throw new Error(`a background image this measurement does not read: ${image}`);
+  };
   const behind = (el) => {
     const chain = [];
     for (let a = el.parentElement; a; a = a.parentElement) chain.unshift(a);
     let colour = [255, 255, 255, 1];
     for (const a of chain) {
+      plain(a);
       const bg = parse(getComputedStyle(a).backgroundColor);
       if (bg[3] > 0) colour = over(bg, colour);
     }
@@ -44,8 +52,14 @@ export function controlEdges() {
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility === 'visible';
   };
+  // The words a control shows: a button that waits holds the words it does not show, hidden.
+  const shown = (el) => {
+    const copy = el.cloneNode(true);
+    copy.querySelectorAll('[aria-hidden="true"]').forEach((n) => n.remove());
+    return copy.textContent;
+  };
   const nameOf = (el) =>
-    (el.getAttribute('aria-label') || el.labels?.[0]?.textContent || el.textContent || el.name || '')
+    (el.getAttribute('aria-label') || el.labels?.[0]?.textContent || shown(el) || el.name || '')
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 60);
@@ -53,6 +67,7 @@ export function controlEdges() {
   const textBox = `input${notText.map((t) => `:not([type="${t}"])`).join('')}, textarea`;
   const controls = document.querySelectorAll(`${textBox}, select, button`);
   return [...controls].filter(visible).map((el) => {
+    plain(el);
     const cs = getComputedStyle(el);
     const back = behind(el);
     const fill = over(parse(cs.backgroundColor), back);
@@ -75,6 +90,77 @@ export function controlEdges() {
 }
 
 /**
+ * How one button looks, for a state the survey does not see, such as a button that waits or one
+ * held down: the words it shows, its box, the contrast of its words against its fill and of its
+ * edge against what is behind it, worked out as `controlEdges` works them out, whether it is moved,
+ * whether it is marked as one that cannot be pressed, and whether its form is marked busy. Handed
+ * to `locator.evaluate`, which passes the button, or to `page.evaluate` with a selector for it,
+ * which works while the page waits for a navigation that a locator would wait for.
+ */
+export function buttonLook(target) {
+  const el = typeof target === 'string' ? document.querySelector(target) : target;
+  if (!el) throw new Error(`no button for ${target}`);
+  const parse = (text) => {
+    const m = /^rgba?\(([^)]+)\)$/.exec((text ?? '').trim());
+    if (!m) throw new Error(`a colour this measurement does not read: ${text}`);
+    const v = m[1].split(/[\s,/]+/).filter(Boolean).map(Number);
+    if (v.length < 3 || v.some(Number.isNaN)) throw new Error(`a colour this measurement does not read: ${text}`);
+    return [v[0], v[1], v[2], v.length > 3 ? v[3] : 1];
+  };
+  const over = (top, under) => [0, 1, 2].map((i) => top[i] * top[3] + under[i] * (1 - top[3])).concat(1);
+  const linear = (c) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  const luminance = (c) => 0.2126 * linear(c[0]) + 0.7152 * linear(c[1]) + 0.0722 * linear(c[2]);
+  const contrast = (a, b) => {
+    const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+    return (hi + 0.05) / (lo + 0.05);
+  };
+  const hex = (c) => `#${c.slice(0, 3).map((v) => Math.round(v).toString(16).padStart(2, '0')).join('')}`;
+  const plain = (a) => {
+    const image = getComputedStyle(a).backgroundImage;
+    if (image && image !== 'none') throw new Error(`a background image this measurement does not read: ${image}`);
+  };
+  const chain = [];
+  for (let a = el.parentElement; a; a = a.parentElement) chain.unshift(a);
+  let back = [255, 255, 255, 1];
+  for (const a of chain) {
+    plain(a);
+    const bg = parse(getComputedStyle(a).backgroundColor);
+    if (bg[3] > 0) back = over(bg, back);
+  }
+  plain(el);
+  const cs = getComputedStyle(el);
+  const fill = over(parse(cs.backgroundColor), back);
+  const bordered = cs.borderTopStyle !== 'none' && parseFloat(cs.borderTopWidth) > 0;
+  const border = bordered ? over(parse(cs.borderTopColor), fill) : fill;
+  // The words are in the colour of the element that holds them, which a button's spans inherit.
+  const shownWords = [...el.querySelectorAll('*')].find(
+    (n) => n.children.length === 0 && n.textContent.trim() && getComputedStyle(n).visibility === 'visible',
+  );
+  const words = over(parse(getComputedStyle(shownWords ?? el).color), fill);
+  const copy = el.cloneNode(true);
+  copy.querySelectorAll('[aria-hidden="true"]').forEach((n) => n.remove());
+  const r = el.getBoundingClientRect();
+  return {
+    words: copy.textContent.replace(/\s+/g, ' ').trim(),
+    width: r.width,
+    height: r.height,
+    left: r.left,
+    top: r.top,
+    fill: hex(fill),
+    ink: hex(words),
+    behind: hex(back),
+    wordsRatio: contrast(words, fill),
+    edgeRatio: Math.max(contrast(border, back), contrast(fill, back)),
+    transform: cs.transform,
+    disabled: el.getAttribute('aria-disabled'),
+    formBusy: el.form?.getAttribute('aria-busy') ?? null,
+  };
+}
+
+/**
  * The size of every control finding 3 of the audit is about: buttons (the view switch's apart),
  * the main navigation's links, the filter pills, selects, text boxes, the label of each checkbox
  * (or the checkbox itself when it has none), and every other link that stands alone, outside a
@@ -86,8 +172,14 @@ export function targetSizes() {
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility === 'visible';
   };
+  // The words a control shows: a button that waits holds the words it does not show, hidden.
+  const shown = (el) => {
+    const copy = el.cloneNode(true);
+    copy.querySelectorAll('[aria-hidden="true"]').forEach((n) => n.remove());
+    return copy.textContent;
+  };
   const nameOf = (el) =>
-    (el.getAttribute('aria-label') || el.labels?.[0]?.textContent || el.textContent || el.getAttribute('name') || '')
+    (el.getAttribute('aria-label') || el.labels?.[0]?.textContent || shown(el) || el.getAttribute('name') || '')
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 60);
@@ -179,8 +271,14 @@ export function hiddenControls() {
   };
   const describe = (el) =>
     el.tagName.toLowerCase() + (el.id ? `#${el.id}` : '') + [...el.classList].map((c) => `.${c}`).join('');
+  // The words a control shows: a button that waits holds the words it does not show, hidden.
+  const shown = (el) => {
+    const copy = el.cloneNode(true);
+    copy.querySelectorAll('[aria-hidden="true"]').forEach((n) => n.remove());
+    return copy.textContent;
+  };
   const nameOf = (el) =>
-    (el.getAttribute('aria-label') || el.labels?.[0]?.textContent || el.textContent || el.getAttribute('name') || '')
+    (el.getAttribute('aria-label') || el.labels?.[0]?.textContent || shown(el) || el.getAttribute('name') || '')
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 60);
@@ -224,8 +322,14 @@ export function reachableControls() {
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility === 'visible';
   };
+  // The words a control shows: a button that waits holds the words it does not show, hidden.
+  const shown = (el) => {
+    const copy = el.cloneNode(true);
+    copy.querySelectorAll('[aria-hidden="true"]').forEach((n) => n.remove());
+    return copy.textContent;
+  };
   const nameOf = (el) =>
-    (el.getAttribute('aria-label') || el.labels?.[0]?.textContent || el.textContent || el.getAttribute('name') || '')
+    (el.getAttribute('aria-label') || el.labels?.[0]?.textContent || shown(el) || el.getAttribute('name') || '')
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 60);

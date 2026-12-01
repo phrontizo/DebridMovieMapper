@@ -2,9 +2,11 @@
 // no page scrolls sideways, and no table scrolls inside its box, since a table too wide for its
 // width is drawn as blocks. The second: no box that scrolls or clips sideways hides a control, as
 // the users page's table did. Each keeps what it measured and checks that it measured something.
-// The third, at a phone's widths: the users page, setup's users table and setup's library step draw
-// a block for each user or title, in which every control can be reached and every form and tick
-// is labelled.
+// The third, at a phone's widths: the users pages, setup's users table and setup's library step
+// draw a block for each user or title, in which every control can be reached and every form and
+// tick is labelled. The fourth measures how wide a window the users table with its Jellyfin column
+// needs, with a Jellyfin name of thirty characters, and that it fits just above the width at which
+// it stops being drawn as blocks.
 import { test, expect } from '@playwright/test';
 import { hiddenControls, reachableControls, sidewaysScroll } from '../lib/inpage.js';
 import { keep } from '../lib/measure.js';
@@ -14,7 +16,8 @@ import { walkSetup } from '../lib/setup.js';
 
 const s = scenario(test, 'household');
 
-const WIDTHS = [320, 360, 480, 600, 768, 900, 1024];
+// 769 is the first width above 48 rem, where the tables drawn as blocks are tables again.
+const WIDTHS = [320, 360, 480, 600, 768, 769, 900, 1024];
 const PHONES = [320, 360];
 
 test('finding 11: at every width from 320 to 1024 pixels no page scrolls sideways and no table scrolls in its box', async ({ page, context }, testInfo) => {
@@ -87,7 +90,7 @@ function tableBlocks() {
   }));
 }
 
-test('finding 11: under 40 rem the users page and setup draw a block for each user or title, with every control reachable and labelled', async ({ page, context }, testInfo) => {
+test('finding 11: at 320 and 360 pixels the users pages and setup draw a block for each user or title, with every control reachable and labelled', async ({ page, context }, testInfo) => {
   test.setTimeout(SURVEY_TIMEOUT);
   const size = page.viewportSize();
   const unreached = [];
@@ -116,12 +119,91 @@ test('finding 11: under 40 rem the users page and setup draw a block for each us
   await signIn(context, s, 'admin');
   await page.goto(at(s, '/ui/users'));
   await check('users', true);
+  // With Jellyfin each row has a Jellyfin account cell, which holds a link form.
+  const withJellyfin = await start('household-jellyfin');
+  await context.clearCookies();
+  await signIn(context, withJellyfin, 'admin');
+  await page.goto(at(withJellyfin, '/ui/users'));
+  await check('users-jellyfin', true);
   await walkSetup(page, await start('setup'), async (name) => {
     if (name === 'setup-users' || name === 'setup-library') await check(name, true);
   });
   await keep(testInfo, 'finding-11-blocks', { measured, unreached, unlabelled });
-  expect(Object.keys(measured)).toHaveLength(6);
+  expect(Object.keys(measured)).toHaveLength(8);
   for (const n of Object.values(measured)) expect(n).toBeGreaterThan(0);
   expect(unreached).toEqual([]);
   expect(unlabelled).toEqual([]);
+});
+
+/**
+ * How wide the users table on the page is as a table, at its narrowest: the width it takes when
+ * it is made as narrow as its words and controls allow, and the room its box has at this width.
+ * Also whether each row is drawn as a table's row, and how wide each select that links a user to
+ * a Jellyfin account is, with its greatest width.
+ */
+function usersTable() {
+  const table = document.querySelector('main table.list');
+  const box = table.closest('.scroll');
+  const room = box.clientWidth;
+  const rows = [...table.querySelectorAll('tbody tr')].map((row) => getComputedStyle(row).display);
+  const selects = [...table.querySelectorAll('select[aria-label^="Jellyfin account of"]')].map((select) => ({
+    width: select.getBoundingClientRect().width,
+    maxWidth: getComputedStyle(select).maxWidth,
+  }));
+  const shown = table.getBoundingClientRect().width;
+  // Measured at its narrowest, where a cell's form may wrap its button under its control, and at
+  // its widest, every form on one line; then put back as it was.
+  const at = (width) => {
+    table.style.setProperty('width', width);
+    const r = table.getBoundingClientRect().width;
+    table.style.removeProperty('width');
+    return r;
+  };
+  const narrowest = at('min-content');
+  const widest = at('max-content');
+  return { room, shown, narrowest, widest, scrolls: box.scrollWidth > box.clientWidth, rows, selects };
+}
+
+test('finding 11: the users table with its Jellyfin column fits as a table just above 48 rem, with a Jellyfin name of thirty characters', async ({ page, context }, testInfo) => {
+  test.skip(testInfo.project.name !== 'chromium' && testInfo.project.name !== 'firefox', 'measured at desktop widths');
+  const size = page.viewportSize();
+  const measured = {};
+  for (const [name, scenarioName] of [
+    ['users', 'household'],
+    ['users-jellyfin', 'household-jellyfin'],
+  ]) {
+    const there = await start(scenarioName);
+    await context.clearCookies();
+    await signIn(context, there, 'admin');
+    await page.goto(at(there, '/ui/users'));
+    for (const width of [769, 1024]) {
+      await page.setViewportSize({ width, height: size.height });
+      const m = await page.evaluate(usersTable);
+      // The window the table needs, at its narrowest and with every form on one line: the table,
+      // and what the page around its box takes.
+      measured[`${name} ${width}`] = {
+        ...m,
+        window: Math.ceil(m.narrowest + width - m.room),
+        windowOneLine: Math.ceil(m.widest + width - m.room),
+      };
+    }
+    if (name === 'users-jellyfin') measured.longest = there.jellyfin.longest;
+  }
+  await page.setViewportSize(size);
+  await keep(testInfo, 'finding-11-users-table', measured);
+  expect(measured.longest).toHaveLength(30);
+  for (const name of ['users', 'users-jellyfin']) {
+    const m = measured[`${name} 769`];
+    expect(m.rows.length, name).toBeGreaterThan(0);
+    for (const display of m.rows) expect(display, name).toBe('table-row');
+    expect(m.scrolls, name).toBe(false);
+    expect(m.window, name).toBeLessThanOrEqual(769);
+  }
+  // A long Jellyfin name widens no select past its greatest width.
+  const selects = measured['users-jellyfin 1024'].selects;
+  expect(selects.length).toBeGreaterThan(0);
+  for (const select of selects) {
+    expect(select.maxWidth).not.toBe('none');
+    expect(select.width).toBeLessThanOrEqual(parseFloat(select.maxWidth) + 0.5);
+  }
 });

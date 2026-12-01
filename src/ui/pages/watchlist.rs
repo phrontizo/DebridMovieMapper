@@ -420,7 +420,7 @@ pub(crate) async fn handle(ctx: Ctx) -> Response<Body> {
                                         " " (line.why) " " (line.fate)
                                         @if line.put_back {
                                             " "
-                                            (list_form("/ui/list/add", &line.title, &[], WATCHLIST, "Put back", false))
+                                            (list_form("/ui/list/add", &line.title, &[], WATCHLIST, "Put back", false, Some("Putting back…")))
                                         }
                                     }
                                 }
@@ -1415,13 +1415,19 @@ mod tests {
             .find(|li| li.contains(name))
     }
 
-    /// Whether `html` holds a "Put back" form for movie or show `id`.
+    /// Whether `html` holds a "Put back" form for movie or show `id`. It asks TMDB for the title
+    /// first, so it carries the words its button shows while it waits (finding 6).
     fn puts_back(html: &str, media: &str, id: u64) -> bool {
         html.contains(r#"action="/ui/list/add""#)
             && html.contains(&format!(r#"name="media_type" value="{media}""#))
             && html.contains(&format!(r#"name="tmdb_id" value="{id}""#))
             && html.contains(r#"name="back" value="/ui/watchlist""#)
             && html.contains(">Put back</button>")
+            && crate::ui::test_support::busy_words(html)
+                == [(
+                    "/ui/list/add".to_string(),
+                    Some("Putting back…".to_string()),
+                )]
     }
 
     /// Put a title on `user`'s list as `origin`, added at 10.

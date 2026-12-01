@@ -14,7 +14,7 @@ use crate::store::{ListSnapshot, OwnedRecord, OwnedStatus, ProvenanceEntry};
 use crate::tasks::{build_acquire_request, group_owned, group_owned_by_tmdb, RecordCoverage};
 use crate::titles::{ensure_title_for_page, TitleRecord};
 use crate::tmdb_client::{is_youtube_key, ShowStatus};
-use crate::ui::html::{layout, list_form, ribbon_mark, title_path, Nav};
+use crate::ui::html::{layout, list_form, ribbon_mark, title_path, Nav, ADDING};
 use crate::ui::http::{media_code, page, safe_back, Form};
 use crate::ui::model::{
     is_poster_file, load_library, next_episode_text, possessives, progress_text, reason_text,
@@ -43,6 +43,10 @@ const KEEP_UNKNOWN: Duration = Duration::from_secs(60);
 
 /// The most titles the answers are kept for.
 const KEPT_TITLES: usize = 500;
+
+/// What the line of "What is available to download" says while the page's script asks what is
+/// available, in place of the link that checks without the script (finding 7).
+const CHECKING: &str = "Checking what can be downloaded…";
 
 /// What could be fetched for a title the library does not hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -713,7 +717,7 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
                         p.status { (status) }
                         @if !on_my_list {
                             div.buttons {
-                                (list_form("/ui/list/add", &title, &[], back, "Add to my list", true))
+                                (list_form("/ui/list/add", &title, &[], back, "Add to my list", true, Some(ADDING)))
                             }
                         }
                     }
@@ -742,12 +746,12 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
                                 @if let Some((user_id, kept)) = &line.controls {
                                     " "
                                     @if *kept {
-                                        (list_form("/ui/list/keep", &title, &[("keep", "0"), ("user_id", user_id)], back, "Stop keeping", false))
+                                        (list_form("/ui/list/keep", &title, &[("keep", "0"), ("user_id", user_id)], back, "Stop keeping", false, None))
                                     } @else {
-                                        (list_form("/ui/list/keep", &title, &[("keep", "1"), ("user_id", user_id)], back, "Keep forever", false))
+                                        (list_form("/ui/list/keep", &title, &[("keep", "1"), ("user_id", user_id)], back, "Keep forever", false, None))
                                     }
                                     " "
-                                    (list_form("/ui/list/remove", &title, &[("user_id", user_id)], back, "Remove", false))
+                                    (list_form("/ui/list/remove", &title, &[("user_id", user_id)], back, "Remove", false, None))
                                 }
                             }
                         }
@@ -759,7 +763,7 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
                         }
                     }
                     @if !add_for.is_empty() {
-                        form.inline.add-for method="post" action="/ui/list/add" {
+                        form.inline.add-for method="post" action="/ui/list/add" data-busy=(ADDING) {
                             input type="hidden" name="media_type" value=(media_code(&title.0));
                             input type="hidden" name="tmdb_id" value=(title.1);
                             input type="hidden" name="back" value=(back);
@@ -791,7 +795,9 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
                         @if let Some(answer) = &answer {
                             (answer_markup(answer))
                         } @else {
-                            p.availability {
+                            // `app.js` shows the words of `data-checking` while it asks, then the
+                            // answer, which a screen reader hears once it is in.
+                            p.availability aria-live="polite" data-checking=(CHECKING) {
                                 a href=(format!("{path}?check=1")) { "Check what is available" }
                             }
                         }
@@ -1649,6 +1655,14 @@ mod tests {
             )),
             "{body}"
         );
+        // Finding 7: the line the script fills holds the words it shows while the check runs, and
+        // is announced when it changes.
+        assert!(
+            body.contains(
+                r#"<p class="availability" aria-live="polite" data-checking="Checking what can be downloaded…"><a href="/ui/title/m/1?check=1">"#
+            ),
+            "{body}"
+        );
         reads_as_a_page_should(&body);
         let (_, body) = r.page("/ui/title/m/1?check=1").await;
         assert!(
@@ -1909,6 +1923,18 @@ mod tests {
         // where the controls of the other lists are plain (finding 13).
         assert!(body.contains(">Add to my list</button>"), "{body}");
         assert_eq!(filled_buttons(&body), ["Add to my list"], "{body}");
+        // Finding 6: both adds ask TMDB for the title first, so their forms carry the words their
+        // buttons show while they wait; the forms that keep or remove wait on nothing.
+        let words = busy_words(&body);
+        assert_eq!(
+            words.iter().filter(|(a, _)| a == "/ui/list/add").count(),
+            2,
+            "{words:?}"
+        );
+        for (action, said) in words {
+            let want = (action == "/ui/list/add").then(|| "Adding…".to_string());
+            assert_eq!(said, want, "{action}");
+        }
 
         // The form Alex is shown removes Jo's entry.
         let resp =
@@ -2932,7 +2958,7 @@ mod tests {
         };
         assert!(at(r#"<div class="poster"#) < at(r#"<div class="about"><p class="kind">"#));
         assert!(
-            article.contains(r#"</p><div class="buttons"><form class="inline" method="post" action="/ui/list/add">"#),
+            article.contains(r#"</p><div class="buttons"><form class="inline" method="post" action="/ui/list/add" data-busy="Adding…">"#),
             "the add button closes the lines about the title: {article}"
         );
         assert!(

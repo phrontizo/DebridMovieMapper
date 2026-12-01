@@ -340,6 +340,33 @@ button.deletes {
   color: var(--bg);
 }
 
+/* A button held down takes the band of the pressed view, its words in ink, filled or plain, and
+   nothing moves. A button that cannot be pressed shows no press. */
+button:active:not([aria-disabled="true"]) {
+  background: var(--bg-bar);
+  color: var(--text);
+}
+
+/* A button whose form waits on another service holds its own words and the words it shows while
+   it waits, one over the other, so it is as wide and as high whichever it shows and nothing beside
+   it moves; the words it does not show are hidden (app.js). While it waits it cannot be pressed,
+   and the pointer says the page is at work. */
+.waits {
+  display: inline-grid;
+}
+
+.waits > * {
+  grid-area: 1 / 1;
+}
+
+.waits > [aria-hidden="true"] {
+  visibility: hidden;
+}
+
+button[aria-disabled="true"] {
+  cursor: progress;
+}
+
 /* The sign-in card, centred on the page. */
 
 .signin {
@@ -451,9 +478,13 @@ form.search label {
   font-size: var(--size-small);
 }
 
+/* The box starts at 12 rem and gives way to its button, which holds room for the words it shows
+   while the search waits, so on a phone of 360 pixels the two still share a line: a text box's own
+   least width would otherwise beat its basis and push the button under it. */
 form.search input[type="search"] {
   flex: 1 1 12rem;
   width: auto;
+  min-width: 0;
   max-width: 28rem;
 }
 
@@ -503,9 +534,10 @@ table.list td {
 /* Under 48 rem a table of users, or setup's table of titles, is a box for each row: each cell on a
    line of its own, under the name of its column where it has one (`data-label`), so that nothing
    hides past the edge of the screen. The first cell, a user's or a title's name, heads the box.
-   The widest of these tables, the users page's with its Jellyfin column, needs about 690 pixels
-   of window as a table, so 48 rem leaves it room. The size of a control keeps its own rule: on a
-   desktop window under 48 rem the boxes hold controls of a mouse's size. */
+   The widest of these tables, the users page's with its Jellyfin column, needed a window of 755
+   pixels as a table in the browser suite, with the household's three users and a Jellyfin name
+   of thirty characters, so 48 rem leaves it room. The size of a control keeps its own rule: on a
+   desktop window between 40 and 48 rem the boxes hold controls of a mouse's size. */
 @media (max-width: 48rem) {
   table.stack,
   table.stack tbody,
@@ -599,6 +631,12 @@ form.row select,
 form.row input[type="password"] {
   width: auto;
   min-width: 8rem;
+}
+
+/* The choice of a user's Jellyfin account is as wide as its longest name up to a greatest width,
+   so that a long name does not widen the users table past the width at which it is a table. */
+form.row select[name="jellyfin"] {
+  max-width: 12rem;
 }
 
 /* A label in a row keeps its words level with its control's, though the row stretches. */

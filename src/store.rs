@@ -3890,9 +3890,15 @@ impl Store {
         Self::flatten_join(result)
     }
 
+    /// The value stored under `key`, or `None` when there is none. A read that fails, or a row that
+    /// does not decode, reads as none too, and is logged at error with the setting's key and never
+    /// with anything of the row, which can hold a secret such as the webhook's.
     pub async fn ui_setting(&self, key: &'static str) -> Option<String> {
-        self.get_json(UI_SETTINGS_TABLE, key.to_string(), "ui_setting")
+        self.try_ui_setting(key)
             .await
+            .inspect_err(|e| error!("The ui setting {key} could not be read: {e}"))
+            .ok()
+            .flatten()
     }
 
     pub async fn set_ui_setting(&self, key: &'static str, value: String) -> Result<(), AppError> {
@@ -8322,6 +8328,29 @@ mod tests {
         assert_eq!(st.ui_setting("theme").await, None);
         st.set_ui_setting("theme", "dark".into()).await.unwrap();
         assert_eq!(st.ui_setting("theme").await.as_deref(), Some("dark"));
+    }
+
+    /// A `ui_settings` row that does not decode reads as none, and the error it leaves in the log
+    /// names the setting's key, so an admin told that a damaged webhook secret leaves an error can
+    /// find it, and holds nothing of the row, which can be a secret.
+    #[tokio::test]
+    async fn a_damaged_ui_setting_is_logged_by_its_key_and_never_its_content() {
+        let key = crate::jellyfin_sync::WEBHOOK_SECRET;
+        for (row, content) in [
+            (&b"987654321"[..], "987654321"),
+            (b"true", "true"),
+            (br#"["s3cr3t"]"#, "s3cr3t"),
+            (br#"{"s3cr3t": 1}"#, "s3cr3t"),
+            (b"s3cr3t", "s3cr3t"),
+        ] {
+            let st = Store::in_memory();
+            st.put_raw_ui_setting_row(key, row);
+            let (value, logs) =
+                crate::test_log::capture_async(tracing::Level::ERROR, st.ui_setting(key)).await;
+            assert_eq!(value, None, "{content}");
+            assert!(logs.contains(key), "{content}: {logs}");
+            assert!(!logs.contains(content), "{content}: {logs}");
+        }
     }
 
     #[tokio::test]

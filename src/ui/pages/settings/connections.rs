@@ -1096,7 +1096,8 @@ fn confirmation(ctx: &Ctx, change: PendingChange, several_films: u32) -> Respons
                     @if let Some(left_behind) = &left_behind {
                         p.caution { (left_behind) }
                     }
-                    form method="post" action=(CONFIRM) {
+                    // Confirming can wait on the library or on Jellyfin (finding 6).
+                    form method="post" action=(CONFIRM) data-busy="Moving…" {
                         input type="hidden" name="move" value=(id);
                         button.primary type="submit" { (go) }
                     }
@@ -1635,6 +1636,9 @@ mod tests {
             "{body}"
         );
         assert_eq!(filled_buttons(&body), ["Move the library"], "{body}");
+        // Finding 6: confirming can wait on the library for 45 seconds, or on Jellyfin, so the form
+        // carries the words its button shows meanwhile.
+        assert_eq!(busy_words_of(&body, CONFIRM).as_deref(), Some("Moving…"));
         assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
         assert_eq!(f.app.connections.account_changes(), 0);
     }

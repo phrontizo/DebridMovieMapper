@@ -400,7 +400,9 @@ The navigation has My watchlist, Library, Search and, for an admin, Users, Finis
   When the server refuses three writes in a row, DMM stops writing until the next sync and logs a warning that says so.
   An item the new server does not hold yet is written once it appears there, and until an item is written, the new server reporting it unplayed does not clear what DMM holds.
   A played mark is never undone on either server, and of two resume positions the later one wins.
-- About, linked from the foot of every page, gives the version and the credits: TMDB's logo and notice, the other services the UI relies on, and where the licences of the built-in libraries are.
+- About, linked from the foot of every page once you are signed in, gives the version and the credits: TMDB's logo and notice, the other services the UI relies on, and where the licences of the built-in libraries are.
+- A button whose form waits on another service says what it is doing until the answer comes, such as "Linking…" while Jellyfin is read or "Testing and saving…" while a Settings save tests a token, and a second press sends nothing.
+  A title's page says "Checking what can be downloaded…" while it asks.
 
 A title shows one status: on a list, kept forever, leaving on a date, fetching, not found yet, collection or unmatched.
 "Not found yet" means the title is on a list and the last search found no usable copy; DMM tries again a day later, then weekly.

@@ -15,6 +15,7 @@
 
 use super::{
     chosen_link, finished, form_error, jellyfin_field, jellyfin_users, message, user_error_message,
+    JellyfinUsers,
 };
 use crate::app_state::AppState;
 use crate::auth::{hash_password_limited, random_hex, MIN_PASSWORD_CHARS};
@@ -984,7 +985,10 @@ async fn admin_page(
                 "outage cannot lock everyone out."
             }
             (problem_line(problem.as_ref().map(|(_, text)| text.as_str())))
-            form.fields method="post" action="/ui/setup/admin" {
+            // Where a Jellyfin account can be chosen, the step reads Jellyfin's accounts again
+            // (finding 6).
+            form.fields method="post" action="/ui/setup/admin"
+                data-busy=[matches!(users, JellyfinUsers::Listed(_)).then_some("Saving…")] {
                 label for="name" { "Name" }
                 input #name type="text" name="name" value=(name) maxlength="40"
                     autocomplete="username" required autofocus;
@@ -1069,7 +1073,10 @@ async fn users_page(
             }
             h3 { "Add a user" }
             (problem_line(problem.as_deref()))
-            form.fields method="post" action="/ui/setup/users/add" {
+            // Where a Jellyfin account can be chosen, adding a user reads Jellyfin's accounts
+            // again (finding 6).
+            form.fields method="post" action="/ui/setup/users/add"
+                data-busy=[matches!(users, JellyfinUsers::Listed(_)).then_some("Adding…")] {
                 label for="name" { "Name" }
                 input #name type="text" name="name" value=(name) maxlength="40" required;
                 label for="role" { "Role" }
@@ -1406,7 +1413,8 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
                 "Each one needs a watchlist, or " (leaves_after(delay)) ". The suggestion comes "
                 "from what each person has watched. Nothing is removed until you finish setup."
             }
-            form method="post" action="/ui/setup/library" {
+            // Either button can take a watch reading from Jellyfin and TMDB (finding 6).
+            form method="post" action="/ui/setup/library" data-busy="Saving…" {
                 div.actions {
                     button type="submit" name="action" value="mine" {
                         "Put everything with no list on mine"
@@ -1555,7 +1563,8 @@ async fn finished_page(ui: &UiService, s: &Setup, now: u64) -> Option<Response<B
         html! {
             h2 { "Finished titles" }
             p { (finished::INTRO) }
-            form method="post" action="/ui/setup/finished" {
+            // Going on can take a watch reading from Jellyfin and TMDB (finding 6).
+            form method="post" action="/ui/setup/finished" data-busy="Saving…" {
                 // Title pages are not open until setup is finished, so the titles are not linked.
                 (finished::table(&rows, false))
                 p.hint {
@@ -1618,7 +1627,8 @@ async fn confirm_page(
                 "Before you finish, you can look at the " a href=(CONNECTIONS) { "connections" }
                 " or the " a href=(SETTINGS) { "settings" } " again."
             }
-            form method="post" action="/ui/setup/confirm" {
+            // Finishing takes a watch reading and asks which Jellyfin server is in use (finding 6).
+            form method="post" action="/ui/setup/confirm" data-busy="Finishing setup…" {
                 input type="hidden" name="revision" value=(s.draft.revision);
                 button.primary type="submit" { "Finish setup" }
             }
@@ -1650,6 +1660,77 @@ mod tests {
         RowChoice {
             lists: ids.iter().map(|s| s.to_string()).collect(),
             keep_forever,
+        }
+    }
+
+    /// The words a setup form shows while it waits, as finding 6 gives them: the connections
+    /// screen tests the connections; the library step and the finished titles screen can take a
+    /// watch reading from Jellyfin and TMDB; the confirmation takes one too; and where Jellyfin
+    /// lists its accounts, the admin's step and the users step's add read them.
+    fn setup_words(action: &str, jellyfin: bool) -> Option<&'static str> {
+        match action {
+            "/ui/setup/admin" if jellyfin => Some("Saving…"),
+            "/ui/setup/users/add" if jellyfin => Some("Adding…"),
+            "/ui/setup/connections" => Some("Testing the connections…"),
+            "/ui/setup/library" | "/ui/setup/finished" => Some("Saving…"),
+            "/ui/setup/confirm" => Some("Finishing setup…"),
+            _ => None,
+        }
+    }
+
+    /// Finding 6: each setup screen's forms that can wait on another service carry the words
+    /// their buttons show while they wait ([`setup_words`]), with Jellyfin and without it; going
+    /// back, removing a user, going on from the users step, the Trakt step and the settings screen
+    /// wait on nothing and carry none.
+    #[tokio::test]
+    async fn the_setup_forms_that_wait_say_what_they_wait_for() {
+        let jellyfin = fake_jellyfin(false).await;
+        for with in [Some(jellyfin.base.as_str()), None] {
+            let f = before_setup(with).await;
+            crate::settings::save(&f.store, &crate::settings::Settings::default())
+                .await
+                .unwrap();
+            own(&f.store, MediaType::Movie, 1).await;
+            f.store
+                .put_trakt_tokens("sam-trakt".into(), tokens("sam"))
+                .await
+                .unwrap();
+            let mut drafts = vec![("/ui/setup/admin", None)];
+            let mut d = draft(vec![admin(), user("b1b1b1b1b1b1b1b1", "Jo")]);
+            d.step = SetupStep::Users;
+            d.connections_done = false;
+            drafts.push(("/ui/setup/connections", Some(d.clone())));
+            d.connections_done = true;
+            drafts.push(("/ui/setup/users/add", Some(d.clone())));
+            d.step = SetupStep::Trakt;
+            drafts.push(("/ui/setup/trakt", Some(d.clone())));
+            d.step = SetupStep::Library;
+            drafts.push(("/ui/setup/library", Some(d.clone())));
+            d.step = SetupStep::Confirm;
+            d.settings_done = false;
+            drafts.push(("/ui/setup/settings", Some(d.clone())));
+            d.settings_done = true;
+            drafts.push(("/ui/setup/confirm", Some(d.clone())));
+            for (main, draft) in drafts {
+                if let Some(draft) = &draft {
+                    put_draft(&f.store, draft).await;
+                }
+                let body = body_text(f.ui.handle(get(SETUP)).await).await;
+                let words = busy_words(&body);
+                assert!(words.iter().any(|(a, _)| a == main), "{main}: {body}");
+                for (action, said) in words {
+                    assert_eq!(
+                        said.as_deref(),
+                        setup_words(&action, with.is_some()),
+                        "{action} on the screen of {main}, with Jellyfin: {}",
+                        with.is_some()
+                    );
+                }
+                crate::ui::html::wording::assert_wording_naming(
+                    &body,
+                    crate::ui::html::wording::SETTINGS_NAMES,
+                );
+            }
         }
     }
 
@@ -2056,7 +2137,7 @@ mod tests {
         for part in [
             "<h2>Finished titles</h2>",
             crate::ui::pages::finished::INTRO,
-            r#"<form method="post" action="/ui/setup/finished">"#,
+            r#"<form method="post" action="/ui/setup/finished" data-busy="Saving…">"#,
             r#"<input type="checkbox" name="title" value="m.1" checked"#,
             "Owned 1 (2001)",
             "<td>Film</td>",

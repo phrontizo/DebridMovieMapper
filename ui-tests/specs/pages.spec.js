@@ -1,9 +1,10 @@
-// Every page of the household loads cleanly, for the admin and for a member: status 200, no
-// console error, no refused request, no violation of the content security policy, and the
-// stylesheet and the script loaded from their fingerprinted addresses.
+// Every page of the household loads cleanly, for the admin and for a member, and so does the users
+// page of the household with Jellyfin: status 200, no console error, no refused request, no
+// violation of the content security policy, and the stylesheet and the script loaded from their
+// fingerprinted addresses.
 import { test, expect } from '@playwright/test';
 import { BROKEN_POSTER, POLICY, householdPages, signInPage } from '../lib/pages.js';
-import { at, scenario, signIn } from '../lib/scenario.js';
+import { at, scenario, signIn, start } from '../lib/scenario.js';
 import { loadImages } from '../lib/survey.js';
 import { watchPage } from '../lib/watch.js';
 
@@ -12,15 +13,15 @@ const s = scenario(test, 'household');
 const STYLESHEET = /^\/ui\/static\/app\.css\?v=[0-9a-f]{16}$/;
 const SCRIPT = /^\/ui\/static\/app\.js\?v=[0-9a-f]{16}$/;
 
-/** Load `path` in a fresh page and check all of the above. */
-async function loadsCleanly(page, path) {
+/** Load `path` of scenario `there`, the household by default, in a fresh page and check all of the above. */
+async function loadsCleanly(page, path, there = s) {
   const problems = await watchPage(page, { allow: [BROKEN_POSTER] });
   const assets = new Map();
   page.on('response', (resp) => {
     const url = new URL(resp.url());
     if (url.pathname.startsWith('/ui/static/')) assets.set(url.pathname + url.search, resp);
   });
-  const resp = await page.goto(at(s, path));
+  const resp = await page.goto(at(there, path));
   expect(resp.status()).toBe(200);
   expect(resp.headers()['content-security-policy']).toBe(POLICY);
   // Every poster, also one below the fold that would load only once scrolled to.
@@ -56,6 +57,12 @@ for (const who of ['admin', 'member']) {
 
 test('the sign-in page loads cleanly for someone signed out', async ({ page }) => {
   await loadsCleanly(page, signInPage.path(s));
+});
+
+test('the users page with Jellyfin loads cleanly for the admin', async ({ page, context }) => {
+  const withJellyfin = await start('household-jellyfin');
+  await signIn(context, withJellyfin, 'admin');
+  await loadsCleanly(page, '/ui/users', withJellyfin);
 });
 
 // The check above sees a violation only if the event reaches it, so this one makes a violation

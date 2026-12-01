@@ -11,7 +11,7 @@ import { SURVEY_TIMEOUT, loadImages, surveyEveryPage, theme } from '../lib/surve
 const s = scenario(test, 'household');
 
 // The pages whose table is drawn as blocks up to a width, or could need to be.
-const TABLES = ['users', 'finished', 'setup-library'];
+const TABLES = ['users', 'users-jellyfin', 'finished', 'setup-library'];
 const WIDTHS = [768, 1024];
 
 test('every page in light and in dark', async ({ page, context, isMobile }, testInfo) => {

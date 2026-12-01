@@ -1,8 +1,8 @@
 // Every page of the scenarios, one after another in one tab: the sign-in page signed out, every
 // page of the household as its admin, the page an unknown address answers, the two confirmation
-// pages, the two pages a member sees differently, every setup screen of a fresh setup scenario, and
-// setup's library step while the first read of the library runs. The specs that measure the whole
-// UI and the screenshots use it.
+// pages, the users page of the household with Jellyfin, the two pages a member sees differently,
+// every setup screen of a fresh setup scenario, and setup's library step while the first read of
+// the library runs. The specs that measure the whole UI and the screenshots use it.
 import { householdPages, notFoundPage, signInPage } from './pages.js';
 import { at, signIn, start } from './scenario.js';
 import { walkSetup } from './setup.js';
@@ -16,8 +16,9 @@ export const SURVEY_TIMEOUT = 600_000;
 /**
  * Load every page in `page`, call `visit(name)` on each, and return the names, in order: the
  * household's pages as the admin sees them, the page that confirms removing the member and the one
- * that confirms a move to another account, then the two a member sees differently, their
- * watchlist and a title's page with no admin's controls, then setup's screens.
+ * that confirms a move to another account, the users page of a fresh household with Jellyfin, as
+ * its admin sees it, then the two a member sees differently, their watchlist and a title's page
+ * with no admin's controls, then setup's screens.
  *
  * Setup's library step during the first read asks the browser to load it again every five
  * seconds (a `Refresh` header). The survey takes that page without the header, so it cannot load
@@ -51,6 +52,14 @@ export async function surveyEveryPage(page, context, household, visit) {
   await page.getByRole('button', { name: 'Save debrid service and release search' }).click();
   await page.getByRole('heading', { level: 1, name: 'Move the library to another account?' }).waitFor();
   await shown('settings-move');
+  // The users page draws its Jellyfin column, its link forms, "Clear password" and the Jellyfin
+  // account of a new user only with Jellyfin. Every scenario's cookie is for 127.0.0.1, so the
+  // household's member signs in again after it.
+  const withJellyfin = await start('household-jellyfin');
+  await context.clearCookies();
+  await signIn(context, withJellyfin, 'admin');
+  await page.goto(at(withJellyfin, '/ui/users'));
+  await shown('users-jellyfin');
   await context.clearCookies();
   await signIn(context, household, 'member');
   for (const [name, path] of [

@@ -20,6 +20,9 @@ test('finding 4: in grid view each lister is named in what assistive technology 
   const unnamed = [];
   const circles = [];
   let checked = 0;
+  // Each title and lister the household gives, and each one checked on some card.
+  const given = Object.values(s.titles).flatMap((t) => t.listers.map((name) => `${t.name}: ${name}`));
+  const seen = new Set();
   for (const who of ['admin', 'member']) {
     await context.clearCookies();
     await signIn(context, s, who);
@@ -46,6 +49,7 @@ test('finding 4: in grid view each lister is named in what assistive technology 
         const read = await card.ariaSnapshot();
         for (const name of listers) {
           checked += 1;
+          seen.add(`${title.name}: ${name}`);
           const named = new RegExp(`\\b${escape(name)}\\b`).test(read);
           // The viewer's own entry is told as "your list", which says whose it is as well.
           const yours = name === viewer && /\byour list\b/i.test(read);
@@ -72,8 +76,11 @@ test('finding 4: in grid view each lister is named in what assistive technology 
     unnamedOthers: unnamed.filter((u) => u.lister !== u.viewer).length,
     cards: unnamed,
     circles,
+    given,
   });
-  expect(checked).toBeGreaterThan(0);
+  // Every lister of every title the household gives was checked on some card.
+  expect(given.length).toBeGreaterThan(0);
+  expect([...seen].sort()).toEqual([...given].sort());
   expect(unnamed).toEqual([]);
   expect(circles).toEqual([]);
 });

@@ -1,5 +1,5 @@
-//! The frame every UI page shares: the head, the navigation bar and the footer, which links to
-//! the About page.
+//! The frame every UI page shares: the head, the navigation bar and, for a signed-in user, the
+//! footer, which links to the About page.
 
 use crate::ui::http::{media_code, safe_back};
 use crate::ui::model::{is_poster_file, short_date, Card, CardStatus};
@@ -21,8 +21,11 @@ pub(crate) enum Nav {
 
 /// A whole page around `body`. With a signed-in `user`, the page opens with the navigation, the
 /// user's own watchlist first and then the library (Users, Finished titles and Settings for an
-/// admin only), the user's name and a sign-out button. Every value is escaped by `maud`. The page
-/// links the stylesheet and the script of its own build, by the fingerprint of their content
+/// admin only), the user's name and a sign-out button, and ends with a footer that links to the
+/// About page. A page drawn for nobody (sign-in, a setup screen, an error page with no session)
+/// has neither, since the About page needs a session and leads elsewhere without one; and no page
+/// is drawn for a user before setup is finished. Every value is escaped by `maud`. The page links
+/// the stylesheet and the script of its own build, by the fingerprint of their content
 /// (`ui::app_css_href`).
 pub(crate) fn layout(title: &str, user: Option<&UserRecord>, active: Nav, body: Markup) -> Markup {
     html! {
@@ -58,7 +61,9 @@ pub(crate) fn layout(title: &str, user: Option<&UserRecord>, active: Nav, body: 
                 }
                 main { (body) }
                 // The credits TMDB's terms ask for are on the About page.
-                footer { p { a href="/ui/about" { "About" } } }
+                @if user.is_some() {
+                    footer { p { a href="/ui/about" { "About" } } }
+                }
             }
         }
     }
@@ -155,10 +160,16 @@ impl maud::Render for Notice {
     }
 }
 
+/// What the button of an add to a list says while the add waits: it asks TMDB for the title's
+/// details first ([`list_form`]). Keeping and removing wait on nothing.
+pub(crate) const ADDING: &str = "Adding…";
+
 /// A form that posts one change of a list for `title` to `action` (one of the `/ui/list/`
 /// routes), carrying the title, the `extra` fields (a `keep`, or the `user_id` of the list an admin
 /// changes), and `back` as the way back. `back` must already have passed `safe_back`. With
-/// `primary` its button is the screen's one filled button; otherwise it is plain.
+/// `primary` its button is the screen's one filled button; otherwise it is plain. `busy` is what
+/// the pressed button says while the change waits on another service (`data-busy`, which `app.js`
+/// shows), for a change that does.
 pub(crate) fn list_form(
     action: &str,
     title: &(MediaType, u64),
@@ -166,9 +177,10 @@ pub(crate) fn list_form(
     back: &str,
     label: &str,
     primary: bool,
+    busy: Option<&str>,
 ) -> Markup {
     html! {
-        form.inline method="post" action=(action) {
+        form.inline method="post" action=(action) data-busy=[busy] {
             input type="hidden" name="media_type" value=(media_code(&title.0));
             input type="hidden" name="tmdb_id" value=(title.1);
             @for (name, value) in extra {
@@ -194,14 +206,14 @@ fn card_buttons(card: &Card, back: &str) -> Markup {
     html! {
         div.buttons {
             @if !card.on_my_list {
-                (list_form("/ui/list/add", title, &[], back, "Add to my list", false))
+                (list_form("/ui/list/add", title, &[], back, "Add to my list", false, Some(ADDING)))
             } @else {
                 @if card.kept_by_me {
-                    (list_form("/ui/list/keep", title, &[("keep", "0")], back, "Stop keeping", false))
+                    (list_form("/ui/list/keep", title, &[("keep", "0")], back, "Stop keeping", false, None))
                 } @else {
-                    (list_form("/ui/list/keep", title, &[("keep", "1")], back, "Keep forever", false))
+                    (list_form("/ui/list/keep", title, &[("keep", "1")], back, "Keep forever", false, None))
                 }
-                (list_form("/ui/list/remove", title, &[], back, "Remove", false))
+                (list_form("/ui/list/remove", title, &[], back, "Remove", false, None))
             }
         }
     }
@@ -310,11 +322,15 @@ pub(crate) fn title_list(cards: &[Card], back: &str) -> Markup {
 pub(crate) mod wording {
     use regex::Regex;
 
-    /// What a person reads of `body`: the text between its tags, and the `title`, `alt`,
-    /// `aria-label` and `placeholder` of its elements. The markup, and every other attribute such
-    /// as an address, a class or a form value, is left out.
+    /// What a person reads of `body`: the text between its tags, the `title`, `alt`, `aria-label`
+    /// and `placeholder` of its elements, and the words `app.js` shows from a form's `data-busy`
+    /// and a line's `data-checking`. The markup, and every other attribute such as an address, a
+    /// class or a form value, is left out.
     pub(crate) fn readable(body: &str) -> String {
-        let read_aloud = Regex::new(r#"\s(?:title|alt|aria-label|placeholder)="([^"]*)""#).unwrap();
+        let read_aloud = Regex::new(
+            r#"\s(?:title|alt|aria-label|placeholder|data-busy|data-checking)="([^"]*)""#,
+        )
+        .unwrap();
         let tags = Regex::new(r"<[^>]*>").unwrap();
         let mut parts: Vec<String> = read_aloud
             .captures_iter(body)
@@ -419,9 +435,18 @@ pub(crate) mod wording {
             </form><p>The debrid service could not be read. DMM tries again.</p>
             <h2 id="debrid-heading">Debrid service</h2>"#;
         assert_eq!(breaks(page), Vec::<String>::new());
-        // What a person reads of an element's own label counts.
+        // What a person reads of an element's own label counts, and so do the words the script
+        // shows in a button while its form waits, or in a line while it loads (finding 6 and 7).
         assert_eq!(breaks(r#"<span title="Movie">M</span>"#).len(), 1);
         assert_eq!(breaks(r#"<img alt="The service">"#).len(), 1);
+        assert_eq!(
+            breaks(r#"<form data-busy="Asking the provider…"></form>"#).len(),
+            1
+        );
+        assert_eq!(
+            breaks(r#"<p data-checking="Checking the torrents…"></p>"#).len(),
+            1
+        );
     }
 
     /// A name that holds one of the words passes only on a page given leave to use it.
@@ -524,6 +549,29 @@ mod tests {
         let out = title_list(&[card("Alpha", None)], "/ui/watchlist").into_string();
         assert!(!out.contains(r#"class="progress""#), "{out}");
         assert!(!out.contains(r#"class="coming""#), "{out}");
+    }
+
+    /// Finding 6: a card's "Add to my list" asks TMDB for the title first, so its form carries
+    /// the words its button shows while it waits. "Keep forever", "Stop keeping" and "Remove"
+    /// wait on nothing and carry none.
+    #[test]
+    fn only_a_cards_add_says_what_it_waits_for() {
+        let words =
+            |c: Card| crate::ui::test_support::busy_words(&title_list(&[c], "/").into_string());
+        let mut add = card("Alpha", None);
+        add.on_my_list = false;
+        add.kept_by_me = false;
+        assert_eq!(
+            words(add),
+            [("/ui/list/add".to_string(), Some("Adding…".to_string()))]
+        );
+        assert_eq!(
+            words(card("Alpha", None)),
+            [
+                ("/ui/list/keep".to_string(), None),
+                ("/ui/list/remove".to_string(), None)
+            ]
+        );
     }
 
     /// The forms in `out`, each from its opening tag to its closing one.
@@ -637,6 +685,7 @@ mod tests {
             "/ui/library",
             "Add to my list",
             true,
+            Some(ADDING),
         );
         assert!(main
             .into_string()
@@ -648,6 +697,7 @@ mod tests {
             "/ui/library",
             "Remove",
             false,
+            None,
         );
         assert!(other
             .into_string()

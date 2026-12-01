@@ -1,4 +1,5 @@
-// A title's page fills its "What is available to download" box from the fragment route, an admin's
+// A title's page fills its "What is available to download" box from the fragment route, says so
+// while the check runs and puts the link back when it fails (finding 7 of the audit), an admin's
 // "Add to the list of" sits in one line with its button, and a poster whose address fails becomes
 // the plain block with the title's name.
 import { test, expect } from '@playwright/test';
@@ -6,6 +7,65 @@ import { BROKEN_POSTER } from '../lib/pages.js';
 import { at, scenario, signIn } from '../lib/scenario.js';
 
 const s = scenario(test, 'household');
+
+/** The box of a title's page that says what is available to download. */
+const availableBox = (page) =>
+  page.locator('section').filter({ has: page.getByRole('heading', { name: 'What is available to download' }) });
+
+test('finding 7: while the check runs the line says so, and the answer takes its place', async ({ page, context }) => {
+  await signIn(context, s, 'member');
+  let arrived;
+  const first = new Promise((done) => {
+    arrived = done;
+  });
+  let release;
+  const released = new Promise((done) => {
+    release = done;
+  });
+  await page.route('**/availability', async (route) => {
+    arrived();
+    await released;
+    await route.continue();
+  });
+  await page.goto(at(s, s.titles.fetching.path));
+  await first;
+  const line = availableBox(page).locator('.availability');
+  await expect(line).toHaveText('Checking what can be downloaded…');
+  // A screen reader hears the line when it changes, once the answer is in: the line is busy until
+  // then.
+  await expect(line).toHaveAttribute('aria-live', 'polite');
+  await expect(line).toHaveAttribute('aria-busy', 'true');
+  await expect(availableBox(page).getByRole('link', { name: 'Check what is available' })).toHaveCount(0);
+  release();
+  await expect(line).toHaveText(/^Available now/);
+  await expect(line).not.toHaveAttribute('aria-busy', /.*/);
+  await expect(line).toHaveAttribute('aria-live', 'polite');
+});
+
+test('finding 7: a check that fails puts the link back', async ({ page, context }) => {
+  await signIn(context, s, 'member');
+  // A request that never reaches the service, and one the service answers with an error.
+  for (const fail of [(route) => route.abort(), (route) => route.fulfill({ status: 500, body: '' })]) {
+    let release;
+    const released = new Promise((done) => {
+      release = done;
+    });
+    await page.route('**/availability', async (route) => {
+      await released;
+      await fail(route);
+    });
+    await page.goto(at(s, s.titles.fetching.path));
+    const line = availableBox(page).locator('.availability');
+    await expect(line).toHaveText('Checking what can be downloaded…');
+    release();
+    const link = line.getByRole('link', { name: 'Check what is available' });
+    await expect(link).toBeVisible();
+    await expect(link).toHaveAttribute('href', `${s.titles.fetching.path}?check=1`);
+    await expect(line).toHaveText('Check what is available');
+    await expect(line).not.toHaveAttribute('aria-busy', /.*/);
+    await page.unroute('**/availability');
+  }
+});
 
 test('the availability box is filled from the fragment route', async ({ page, context }) => {
   await signIn(context, s, 'member');

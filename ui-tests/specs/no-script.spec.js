@@ -1,11 +1,143 @@
-// With JavaScript off: the pages load, a form posts and redirects, the Grid and Rows switch is
+// With JavaScript off: the pages load, a form posts and redirects, every form that waits on another
+// service (finding 6 of the audit) posts and redirects as before, the Grid and Rows switch is
 // absent, and the availability link works as a plain link.
 import { test, expect } from '@playwright/test';
-import { at, scenario, signIn } from '../lib/scenario.js';
+import { at, scenario, signIn, start } from '../lib/scenario.js';
+import { walkSetup } from '../lib/setup.js';
 
 const s = scenario(test, 'household');
 
 test.use({ javaScriptEnabled: false });
+
+/**
+ * What the request `send` makes to `path` with `method` is answered with: its status and where it
+ * leads.
+ */
+async function answer(page, method, path, send) {
+  const answered = page.waitForResponse((r) => r.request().method() === method && new URL(r.url()).pathname === path);
+  await send();
+  const resp = await answered;
+  return { status: resp.status(), location: resp.headers().location ?? null };
+}
+
+test('every form that waits on another service posts and redirects, in the household', async ({ page }) => {
+  const admin = s.users.admin;
+  await page.goto(at(s, '/ui/signin'));
+  await page.getByLabel('Name').fill(admin.name);
+  await page.getByLabel('Password').fill(admin.password);
+  const signedIn = await answer(page, 'POST', '/ui/signin', () => page.getByRole('button', { name: 'Sign in' }).click());
+  expect(signedIn).toEqual({ status: 303, location: '/ui/watchlist' });
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('My watchlist');
+
+  await page.goto(at(s, '/ui/search'));
+  await page.getByLabel('Search for a film or show').fill(s.searches.several);
+  const searched = await answer(page, 'GET', '/ui/search', () => page.getByRole('button', { name: 'Search' }).click());
+  expect(searched.status).toBe(200);
+  await expect(page.locator('.titles .card').first()).toBeVisible();
+
+  await page.goto(at(s, '/ui/watchlist'));
+  const putBack = await answer(page, 'POST', '/ui/list/add', () =>
+    page.locator('.left').getByRole('button', { name: 'Put back' }).first().click(),
+  );
+  expect(putBack).toEqual({ status: 303, location: '/ui/watchlist' });
+
+  // "Add to the list of" on the page of a title Alex alone lists.
+  await page.goto(at(s, s.titles.kept.path));
+  const addedFor = await answer(page, 'POST', '/ui/list/add', () =>
+    page.locator('form.add-for').getByRole('button', { name: 'Add' }).click(),
+  );
+  expect(addedFor).toEqual({ status: 303, location: s.titles.kept.path });
+
+  await page.goto(at(s, '/ui/settings'));
+  await page.getByLabel('TMDB API key').fill('k-typed');
+  const tmdb = await answer(page, 'POST', '/ui/settings/tmdb', () => page.getByRole('button', { name: 'Save TMDB key' }).click());
+  expect(tmdb.status).toBe(303);
+  expect(tmdb.location).toMatch(/^\/ui\/settings\b/);
+  await page.getByLabel('Time between release searches, in milliseconds').fill('1500');
+  const debrid = await answer(page, 'POST', '/ui/settings/debrid', () =>
+    page.getByRole('button', { name: 'Save debrid service and release search' }).click(),
+  );
+  expect(debrid.status).toBe(303);
+  expect(debrid.location).toMatch(/^\/ui\/settings\b/);
+});
+
+test('every form that waits on another service posts and redirects, with Jellyfin', async ({ page, context }) => {
+  const jf = await start('household-jellyfin');
+  await signIn(context, jf, 'admin');
+  await page.goto(at(jf, '/ui/users'));
+  const member = jf.users.member.name;
+  await page.getByLabel(`Jellyfin account of ${member}`).selectOption({ label: jf.jellyfin.accounts[member] });
+  const linked = await answer(page, 'POST', `/ui/users/${await linkTarget(page, member)}/link`, () =>
+    page.locator('form.row').filter({ has: page.getByLabel(`Jellyfin account of ${member}`) }).getByRole('button', { name: 'Link' }).click(),
+  );
+  expect(linked.status).toBe(303);
+  expect(linked.location).toMatch(/^\/ui\/users\?linked=/);
+  await expect(page.getByRole('status')).toHaveText(new RegExp(`^${member} is linked to Jellyfin\\.`));
+
+  // A user with a Jellyfin account and no password of their own.
+  await page.getByLabel('Name', { exact: true }).fill('Robin');
+  await page.getByLabel('Jellyfin account (optional)').selectOption({ label: jf.jellyfin.longest });
+  const added = await answer(page, 'POST', '/ui/users/add', () => page.getByRole('button', { name: 'Add user' }).click());
+  expect(added.status).toBe(303);
+  expect(added.location).toMatch(/^\/ui\/users\b/);
+  await expect(page.getByRole('cell', { name: 'Robin', exact: true })).toBeVisible();
+
+  await page.goto(at(jf, '/ui/settings'));
+  await page.getByLabel('Library folder in Jellyfin').fill('/media/library');
+  const saved = await answer(page, 'POST', '/ui/settings/jellyfin', () => page.getByRole('button', { name: 'Save Jellyfin' }).click());
+  expect(saved.status).toBe(303);
+  expect(saved.location).toMatch(/^\/ui\/settings\b/);
+});
+
+/** The id of the user `name`, from the address of their row's link form. */
+async function linkTarget(page, name) {
+  const action = await page
+    .locator('form.row')
+    .filter({ has: page.getByLabel(`Jellyfin account of ${name}`) })
+    .getAttribute('action');
+  return action.split('/')[3];
+}
+
+test('the confirmation of a move posts and redirects', async ({ page, context }) => {
+  const h = await start('household');
+  await signIn(context, h, 'admin');
+  await page.goto(at(h, '/ui/settings'));
+  await page.getByLabel('API token').fill(h.another_account_token);
+  // The stored release search address can hold the old token, so a new token needs it cleared.
+  await page.getByLabel('Clear the release search address').check();
+  await page.getByRole('button', { name: 'Save debrid service and release search' }).click();
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Move the library to another account?');
+  const moved = await answer(page, 'POST', '/ui/settings/confirm', () => page.getByRole('button', { name: 'Move the library' }).click());
+  expect(moved.status).toBe(303);
+  expect(moved.location).toMatch(/^\/ui\/settings\b/);
+});
+
+test('every setup form that waits on another service posts and redirects', async ({ page }) => {
+  const setup = await start('setup');
+  const posts = [];
+  page.on('response', (r) => {
+    const url = new URL(r.url());
+    if (r.request().method() === 'POST' && url.pathname.startsWith('/ui/setup/')) {
+      posts.push({ path: url.pathname, status: r.status() });
+    }
+  });
+  await walkSetup(page, setup, async () => {}, 'setup-library');
+  const form = page.locator('form[action="/ui/setup/library"]');
+  await form.getByRole('button', { name: 'Put everything with no list on mine' }).click();
+  await expect(page.locator('[aria-current="step"]')).toHaveText(/^\d+ Existing library$/);
+  await form.getByRole('button', { name: /^Next: / }).click();
+  // The screens that follow, each sent with its own button, up to the end of setup.
+  for (let step = 0; step < 3 && (await page.getByRole('button', { name: 'Finish setup' }).count()) === 0; step++) {
+    await page.locator('main form').filter({ has: page.locator('button.primary') }).getByRole('button', { name: /^Next: / }).click();
+  }
+  const finished = await answer(page, 'POST', '/ui/setup/confirm', () => page.getByRole('button', { name: 'Finish setup' }).click());
+  expect(finished).toEqual({ status: 303, location: '/ui/library' });
+  const sent = new Set(posts.map((p) => p.path));
+  for (const path of ['/ui/setup/connections', '/ui/setup/library', '/ui/setup/finished', '/ui/setup/confirm']) {
+    expect(sent.has(path), path).toBe(true);
+  }
+  for (const p of posts) expect(p.status, p.path).toBe(303);
+});
 
 test('the pages load and the switch that needs the script is absent', async ({ page, context }) => {
   await signIn(context, s, 'admin');

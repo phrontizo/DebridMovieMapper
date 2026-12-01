@@ -295,6 +295,13 @@ impl JellyfinClient {
             }
         }
     }
+
+    /// Where this client sends its requests: the server's address. A test reads it before it
+    /// sends anything.
+    #[cfg(test)]
+    pub(crate) fn address(&self) -> &str {
+        &self.url
+    }
 }
 
 /// The first Jellyfin version with the route the two writes use, `POST /UserItems/{itemId}/UserData`

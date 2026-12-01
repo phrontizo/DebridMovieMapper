@@ -130,7 +130,8 @@ fn card_for(hit: &Hit, library: &Library) -> Card {
 
 fn form(query: &str) -> Markup {
     html! {
-        form method="get" action="/ui/search" role="search" class="search" {
+        // A search asks TMDB, so the button says so while it waits (finding 6).
+        form method="get" action="/ui/search" role="search" class="search" data-busy="Searching…" {
             label for="q" { "Search for a film or show" }
             input #q type="search" name="q" value=(query) maxlength="100" autofocus;
             button.primary type="submit" { "Search" }
@@ -314,8 +315,12 @@ mod tests {
                 body.contains(r#"<form method="get" action="/ui/search""#),
                 "{body}"
             );
-            // The class the stylesheet lays the label, the box and the button out by.
-            assert!(body.contains(r#"role="search" class="search">"#), "{body}");
+            // The class the stylesheet lays the label, the box and the button out by, and the words
+            // the button shows while the search waits on TMDB (finding 6).
+            assert!(
+                body.contains(r#"role="search" class="search" data-busy="Searching…">"#),
+                "{body}"
+            );
             assert!(
                 body.contains(r#"<label for="q">Search for a film or show</label>"#),
                 "{body}"
@@ -488,6 +493,22 @@ mod tests {
             "{form}"
         );
         assert_eq!(filled_buttons(&body), ["Search"], "{body}");
+    }
+
+    /// Finding 6: a search waits on TMDB, and so does a result's add, which asks TMDB for the
+    /// title first, so each form carries the words its button shows while it waits.
+    #[tokio::test]
+    async fn the_search_and_a_results_add_say_what_they_wait_for() {
+        let f = fixture(fake_tmdb(Some(MOVIE), Some(r#"{"results":[]}"#)).await).await;
+        let (_, body) = f.get("/ui/search?q=movie").await;
+        assert_eq!(
+            busy_words_of(&body, "/ui/search").as_deref(),
+            Some("Searching…")
+        );
+        assert_eq!(
+            busy_words_of(&body, "/ui/list/add").as_deref(),
+            Some("Adding…")
+        );
     }
 
     #[tokio::test]

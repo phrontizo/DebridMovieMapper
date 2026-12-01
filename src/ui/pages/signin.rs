@@ -42,7 +42,8 @@ fn form_page(
                     @if let Some(message) = message {
                         p.problem role="alert" { (message) }
                     }
-                    form method="post" action="/ui/signin" {
+                    // Signing in can wait on Jellyfin to check a password (finding 6).
+                    form method="post" action="/ui/signin" data-busy="Signing in…" {
                         @if let Some(next) = next {
                             input type="hidden" name="next" value=(next);
                         }
