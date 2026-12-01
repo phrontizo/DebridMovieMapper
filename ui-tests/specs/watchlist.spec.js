@@ -1,7 +1,8 @@
 // Findings 16 and 17 of the audit. My watchlist is in four groups, in order, each in alphabetical
-// order inside, in the grid and in the rows. A library card of a title the viewer lists shows the
-// viewer's progress in the grid, in the text colour, as the first line under the name; a card of
-// a title they do not list shows nobody's.
+// order inside, in the grid and in the rows, and a card there has no progress line that would
+// only repeat its group's heading. A library card of a title the viewer lists shows the viewer's
+// progress in the grid, in the text colour, as the first line under the name; a card of a title
+// they do not list shows nobody's.
 import { test, expect } from '@playwright/test';
 import { at, scenario, signIn } from '../lib/scenario.js';
 
@@ -42,10 +43,18 @@ test("the admin's watchlist is in its four groups, in order, in the grid and in 
   await expect(headings).toHaveText(shown);
   expect(await groupsOf(page)).toEqual(want);
   for (const list of await page.locator('.titles').all()) await expect(list).toHaveClass(/\bgrid\b/);
-  // Every card of the list says how far the admin has got.
-  for (const [, keys] of GROUPS) {
-    for (const key of keys) await expect(card(page, key).locator('.progress')).toBeVisible();
+  // A card says how far the admin has got, unless its line would only repeat its group's heading,
+  // as every line under "Not started" would.
+  for (const [heading, keys] of GROUPS) {
+    for (const key of keys) {
+      await expect(card(page, key)).toHaveCount(1);
+      const line = card(page, key).locator('.progress');
+      if (heading === 'Not started') await expect(line).toHaveCount(0);
+      else await expect(line).toBeVisible();
+    }
   }
+  await expect(card(page, 'partway').locator('.progress')).toHaveText('Partway through');
+  await expect(card(page, 'up_to_date').locator('.progress')).toHaveText('9 of 9 watched');
 
   // In the rows the groups stand as they were.
   await page.getByRole('group', { name: 'View' }).getByRole('button', { name: 'Rows' }).click();
@@ -79,6 +88,7 @@ test('a library card of a title the viewer lists shows their progress in the gri
   expect(lines.progress).toBe(lines.name);
   expect(lines.coming).not.toBe(lines.name);
   // A title the admin does not list shows no progress, though Jo and James list it.
+  await expect(card(page, 'season_coming')).toHaveCount(1);
   await expect(card(page, 'season_coming').locator('.progress')).toHaveCount(0);
 
   // Jo lists Slow Rivers and has watched none of it, and sees Jo's own progress, not the admin's.
@@ -87,5 +97,6 @@ test('a library card of a title the viewer lists shows their progress in the gri
   await page.goto(at(s, '/ui/library'));
   await expect(card(page, 'under_way').locator('.progress')).toHaveText('Not started');
   await expect(card(page, 'season_coming').locator('.coming')).toHaveText(/^Season 2 coming on /);
+  await expect(card(page, 'up_to_date')).toHaveCount(1);
   await expect(card(page, 'up_to_date').locator('.progress')).toHaveCount(0);
 });

@@ -137,8 +137,7 @@ pub fn show_probably_finished(watch: Option<&TitleWatch>, title: Option<&TitleRe
 }
 
 /// [`show_probably_finished`] over the plays an entry counts: the regular episodes watched at or
-/// after `counts_from` when it is set. The watchlist page judges a kept show by it, since the
-/// episode monitor counts only those plays once the mark is cleared.
+/// after `counts_from` when it is set. [`show_probably_finished`] is it with none.
 pub fn show_probably_finished_from(
     watch: Option<&TitleWatch>,
     counts_from: Option<u64>,

@@ -8,7 +8,7 @@
 
 use super::{form_error, message, user_error_message};
 use crate::error::AppError;
-use crate::titles::{ensure_title, TitleRecord};
+use crate::titles::ensure_title;
 use crate::ui::html::{layout, list_form, title_list, view_switch, Nav};
 use crate::ui::http::{page, read_form, redirect, safe_back, Form, FormError, MAX_FORM_BYTES};
 use crate::ui::model::{
@@ -17,15 +17,12 @@ use crate::ui::model::{
 use crate::ui::Ctx;
 use crate::users::{user_changes_guard, Role, UserError, UserRecord};
 use crate::vfs::MediaType;
-use crate::watch_state::TitleWatch;
 use crate::watchlist::{
-    counts_as_finished, movie_entry_finished, new_entry, show_probably_finished_from, EntryOrigin,
-    LeftReason, LeftRecord, ListChange, ListEntry,
+    counts_as_finished, new_entry, EntryOrigin, LeftReason, LeftRecord, ListChange, ListEntry,
 };
 use dav_server::body::Body;
 use hyper::{Request, Response, StatusCode};
 use maud::html;
-use std::collections::HashMap;
 use tracing::{info, warn};
 
 /// The page.
@@ -333,11 +330,13 @@ async fn add(
 /// How far back the page looks for titles that left the list.
 const LEFT_SHOWN_SECS: u64 = 7 * 86_400;
 
-/// What a kept entry says when its user has finished the title. Clearing the mark puts the entry
-/// back under the normal rules, so it comes off as finished: a movie at the next list maintenance,
-/// a show at the next episode check, which decides by the aired episodes rather than this page's
-/// estimate.
-const KEPT_FINISHED: &str = "Finished. It stays because it is kept forever.";
+/// What a kept card under "Watched" says, below a heading that already says the title is watched.
+/// Clearing the mark puts the entry back under the normal rules, which take a finished title off
+/// at the next list maintenance or episode check, by their own count of what was watched.
+const KEPT: &str = "It stays because it is kept forever.";
+
+/// What the page says, above its one list, when the user's watch state could not be read.
+const PROGRESS_UNREAD: &str = "Your progress could not be read just now.";
 
 pub(crate) fn is_watchlist_path(path: &str) -> bool {
     path == WATCHLIST
@@ -356,7 +355,8 @@ struct LeftLine {
 
 /// Answer `GET /ui/watchlist`: the signed-in user's entries in the shared title list, each with
 /// their progress, in four groups by how far they have got ([`Stage`]), then the titles that left
-/// their list in the last seven days.
+/// their list in the last seven days. When the user's watch state cannot be read, the page says so
+/// and draws the entries as one list, with no group and nothing said of progress.
 pub(crate) async fn handle(ctx: Ctx) -> Response<Body> {
     let library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
         Ok(library) => library,
@@ -370,9 +370,13 @@ pub(crate) async fn handle(ctx: Ctx) -> Response<Body> {
             );
         }
     };
-    let cards = my_cards(&ctx, &library);
+    let cards = my_cards(&library);
     let count = cards.len();
-    let groups = grouped(cards);
+    let (groups, ungrouped) = if library.progress_read() {
+        (grouped(cards), Vec::new())
+    } else {
+        (Vec::new(), cards)
+    };
     let left = left_lines(&ctx, &library).await;
     page(
         StatusCode::OK,
@@ -397,6 +401,10 @@ pub(crate) async fn handle(ctx: Ctx) -> Response<Body> {
                             h2 { (stage.heading()) }
                             (title_list(cards, WATCHLIST))
                         }
+                    }
+                    @if !ungrouped.is_empty() {
+                        p.problem { (PROGRESS_UNREAD) }
+                        (title_list(&ungrouped, WATCHLIST))
                     }
                 }
                 @if !left.is_empty() {
@@ -427,68 +435,48 @@ fn count_text(n: usize) -> String {
 }
 
 /// The cards of the titles on the signed-in user's list, in the library's order, each with the
-/// user's progress, which the library gives the card of every title its viewer lists. A kept entry
-/// whose title the user has finished says so. The user's watch state and the title records come
-/// from the library's one read of each, not a read for each card.
-fn my_cards(ctx: &Ctx, library: &Library) -> Vec<Card> {
-    let mine: HashMap<(MediaType, u64), &ListEntry> = library
-        .lists()
-        .entries
-        .iter()
-        .filter(|e| e.user_id == ctx.user.id)
-        .map(|e| ((e.media_type.clone(), e.tmdb_id), e))
-        .collect();
-    let mut cards = Vec::with_capacity(mine.len());
-    for mut card in library.cards() {
-        let Some((title, entry)) = card
-            .title_ref
-            .clone()
-            .and_then(|t| mine.get(&t).map(|e| (t, *e)))
-        else {
-            continue;
-        };
-        let record = match title.0 {
-            MediaType::Show => library.record(&title),
-            MediaType::Movie => None,
-        };
-        if entry.keep_forever && finished(entry, library.watch(&title), record) {
-            card.notes.push(KEPT_FINISHED.to_string());
-        }
-        cards.push(card);
-    }
-    cards
+/// user's progress, which the library gives the card of every title its viewer lists when it could
+/// read their watch state. The watch state and the title records come from the library's one read
+/// of each, not a read for each card.
+fn my_cards(library: &Library) -> Vec<Card> {
+    library
+        .cards()
+        .into_iter()
+        .filter(|c| c.on_my_list)
+        .collect()
 }
 
 /// `cards` in the groups of the page, each in the order it came in: the groups in
 /// [`Stage::IN_ORDER`], and a group with no card left out. A card's group is the one its
-/// progress gives (`model::progress`), from the facts its progress line says.
+/// progress gives (`model::progress`), from the facts its progress line says. On this page a card
+/// whose line is the words of its group's heading has no line, since the heading says it, and a
+/// card the user keeps forever under "Watched" says why it stays ([`KEPT`]).
 fn grouped(cards: Vec<Card>) -> Vec<(Stage, Vec<Card>)> {
     let mut groups: Vec<(Stage, Vec<Card>)> =
         Stage::IN_ORDER.iter().map(|s| (*s, Vec::new())).collect();
-    for card in cards {
-        // Every card here is of a title the viewer lists, so the library gave it a progress.
+    for mut card in cards {
+        // Every card here is of a title the viewer lists, and the page groups them only when the
+        // library read their progress, so each has one.
         let stage = card
             .progress
             .as_ref()
             .map_or(Stage::NotStarted, |p| p.stage);
+        if card
+            .progress
+            .as_ref()
+            .is_some_and(|p| p.text == stage.heading())
+        {
+            card.progress = None;
+        }
+        if stage == Stage::Watched && card.kept_by_me {
+            card.notes.push(KEPT.to_string());
+        }
         if let Some((_, group)) = groups.iter_mut().find(|(s, _)| *s == stage) {
             group.push(card);
         }
     }
     groups.retain(|(_, group)| !group.is_empty());
     groups
-}
-
-/// Whether `entry` would come off as finished were it not kept forever, counting the plays the
-/// list maintenance and the episode monitor count: a movie `movie_entry_finished` judges played
-/// (for an entry the user did not make by starting it, a play at or after the entry and its
-/// `counts_from`), or a show `show_probably_finished_from` judges done from its title record over
-/// the plays at or after the entry's `counts_from`.
-fn finished(entry: &ListEntry, watch: Option<&TitleWatch>, record: Option<&TitleRecord>) -> bool {
-    match entry.media_type {
-        MediaType::Movie => movie_entry_finished(entry, watch),
-        MediaType::Show => show_probably_finished_from(watch, entry.counts_from, record),
-    }
 }
 
 /// The titles that left the signed-in user's list in the last seven days, newest first: why each
@@ -625,9 +613,10 @@ pub(crate) fn listed_since(entry: &ListEntry, whose: Whose, list: &str) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::titles::TitleRecord;
     use crate::ui::html::wording::assert_wording;
     use crate::ui::model::progress_text;
-    use crate::watch_state::ItemWatch;
+    use crate::watch_state::{ItemWatch, TitleWatch};
     use crate::watchlist::new_entry;
 
     /// 2 November 2026, 12:00 UTC.
@@ -1515,11 +1504,18 @@ mod tests {
             "{body}"
         );
         assert!(!body.contains("Delta"), "only Sam's titles: {body}");
-        let alpha = card_of(&body, "Alpha");
-        assert!(
-            alpha.contains(r#"<p class="progress">Watched</p>"#),
-            "{alpha}"
+        // Alpha, watched, is under "Watched", and Charlie under "Not started": each card's line
+        // would only repeat its heading, so neither has one (finding P-M1 of round 1).
+        assert_eq!(
+            groups(&body),
+            want(&[
+                ("Continue watching", &["Bravo"]),
+                ("Not started", &["Charlie"]),
+                ("Watched", &["Alpha"]),
+            ])
         );
+        let alpha = card_of(&body, "Alpha");
+        assert!(!alpha.contains(r#"class="progress""#), "{alpha}");
         assert!(alpha.contains(">Keep forever</button>"), "{alpha}");
         assert!(alpha.contains(">Remove</button>"), "{alpha}");
         let bravo = card_of(&body, "Bravo");
@@ -1529,10 +1525,7 @@ mod tests {
         );
         assert!(bravo.contains("On your list and Jo's"), "{bravo}");
         let charlie = card_of(&body, "Charlie");
-        assert!(
-            charlie.contains(r#"<p class="progress">Not started</p>"#),
-            "{charlie}"
-        );
+        assert!(!charlie.contains(r#"class="progress""#), "{charlie}");
         assert!(charlie.contains(">Stop keeping</button>"), "{charlie}");
         // When and how each entry was added is on the title's page, not on the card.
         for card in [alpha, bravo, charlie] {
@@ -1624,39 +1617,70 @@ mod tests {
             .collect()
     }
 
+    /// `user` stopped episode `item` of show `id` ten minutes in, at 1000.
+    async fn paused_in(store: &Store, user: &UserRecord, id: u64, item: (u32, u32)) {
+        let update = crate::watch_state::WatchUpdate {
+            media_type: MediaType::Show,
+            tmdb_id: id,
+            item: ItemWatch {
+                season: item.0,
+                episode: item.1,
+                played: false,
+                position_secs: 600,
+                last_played_at: Some(1_000),
+            },
+        };
+        store
+            .merge_watch(user.id.clone(), vec![update])
+            .await
+            .unwrap();
+    }
+
     /// My watchlist is in four groups, in this order, each under its heading and in alphabetical
     /// order inside, and a group with nothing in it is not drawn. Which group a title is in comes
-    /// from what its progress line says (finding 16).
+    /// from what its progress line says (finding 16). The ids run in another order than the
+    /// names, so a group in the order of the ids fails. On this page a card whose progress would
+    /// only repeat its group's heading has no progress line (finding P-M1 of round 1), and every
+    /// kept card under "Watched", and no other, says it stays because it is kept (finding P-M3).
     #[tokio::test]
     async fn the_watchlist_is_in_four_groups_each_in_alphabetical_order() {
         let f = fixture().await;
         let s = &f.store;
         let sam = &f.sam;
         // Continue watching: a running show with 3 of its 10 aired episodes watched, a show whose
-        // record has no count of aired episodes with one watched, and a film partway through.
+        // record has no count of aired episodes with one watched, a film partway through, and a
+        // show stopped partway through its first episode.
         s.put_title(
             MediaType::Show,
-            5,
+            2,
             show_record("Echo", Some(ShowStatus::Returning), Some(12), Some(10)),
         )
         .await
         .unwrap();
-        played(s, sam, MediaType::Show, 5, &[(1, 1), (1, 2), (1, 3)], 1_000).await;
+        played(s, sam, MediaType::Show, 2, &[(1, 1), (1, 2), (1, 3)], 1_000).await;
         s.put_title(
             MediaType::Show,
-            2,
+            5,
             show_record("Bravo", Some(ShowStatus::Returning), None, None),
         )
         .await
         .unwrap();
-        played(s, sam, MediaType::Show, 2, &[(1, 1)], 1_000).await;
+        played(s, sam, MediaType::Show, 5, &[(1, 1)], 1_000).await;
         named(s, MediaType::Movie, 3, "Charlie", None).await;
         hold(s, MediaType::Movie, 3).await;
         partway(s, sam, 3).await;
-        // Not started: a film nothing of which is watched, a show with nothing aired, and a film
-        // DMM is still fetching, since the library holds no copy of it.
-        named(s, MediaType::Movie, 7, "Golf", None).await;
-        hold(s, MediaType::Movie, 7).await;
+        s.put_title(
+            MediaType::Show,
+            10,
+            show_record("Juliet", Some(ShowStatus::Returning), Some(8), Some(8)),
+        )
+        .await
+        .unwrap();
+        paused_in(s, sam, 10, (1, 1)).await;
+        // Not started: a kept film nothing of which is watched, a show with nothing aired, and a
+        // film DMM is still fetching, since the library holds no copy of it.
+        named(s, MediaType::Movie, 4, "Golf", None).await;
+        hold(s, MediaType::Movie, 4).await;
         s.put_title(
             MediaType::Show,
             6,
@@ -1664,7 +1688,7 @@ mod tests {
         )
         .await
         .unwrap();
-        named(s, MediaType::Movie, 4, "Delta", None).await;
+        named(s, MediaType::Movie, 7, "Delta", None).await;
         // Up to date: a running show with every aired episode watched.
         s.put_title(
             MediaType::Show,
@@ -1675,28 +1699,34 @@ mod tests {
         .unwrap();
         let four = [(1, 1), (1, 2), (1, 3), (1, 4)];
         played(s, sam, MediaType::Show, 8, &four, 1_000).await;
-        // Watched: a kept film that is watched, and a kept show that has ended, watched to the end.
-        named(s, MediaType::Movie, 9, "India", None).await;
-        hold(s, MediaType::Movie, 9).await;
-        played(s, sam, MediaType::Movie, 9, &[(0, 0)], 1_000).await;
+        // Watched: a kept film that is watched, a kept show that has ended, watched to the end,
+        // and a film that is watched and not kept.
+        named(s, MediaType::Movie, 1, "India", None).await;
+        hold(s, MediaType::Movie, 1).await;
+        played(s, sam, MediaType::Movie, 1, &[(0, 0)], 1_000).await;
         s.put_title(
             MediaType::Show,
-            1,
+            9,
             show_record("Alpha", Some(ShowStatus::Ended), Some(2), Some(2)),
         )
         .await
         .unwrap();
-        played(s, sam, MediaType::Show, 1, &[(1, 1), (1, 2)], 1_000).await;
+        played(s, sam, MediaType::Show, 9, &[(1, 1), (1, 2)], 1_000).await;
+        named(s, MediaType::Movie, 11, "Kilo", None).await;
+        hold(s, MediaType::Movie, 11).await;
+        played(s, sam, MediaType::Movie, 11, &[(0, 0)], 1_000).await;
         for (media_type, id, keep) in [
-            (MediaType::Show, 5, false),
             (MediaType::Show, 2, false),
+            (MediaType::Show, 5, false),
             (MediaType::Movie, 3, false),
-            (MediaType::Movie, 7, false),
+            (MediaType::Show, 10, false),
+            (MediaType::Movie, 4, true),
             (MediaType::Show, 6, false),
-            (MediaType::Movie, 4, false),
+            (MediaType::Movie, 7, false),
             (MediaType::Show, 8, false),
-            (MediaType::Movie, 9, true),
-            (MediaType::Show, 1, true),
+            (MediaType::Movie, 1, true),
+            (MediaType::Show, 9, true),
+            (MediaType::Movie, 11, false),
         ] {
             list(s, sam, media_type, id, keep).await;
         }
@@ -1707,10 +1737,10 @@ mod tests {
         assert_eq!(
             groups(&body),
             want(&[
-                ("Continue watching", &["Bravo", "Charlie", "Echo"]),
+                ("Continue watching", &["Bravo", "Charlie", "Echo", "Juliet"]),
                 ("Not started", &["Delta", "Foxtrot", "Golf"]),
                 ("Up to date", &["Hotel"]),
-                ("Watched", &["Alpha", "India"]),
+                ("Watched", &["Alpha", "India", "Kilo"]),
             ])
         );
         // The title DMM is still fetching is among those not started, with its ribbon.
@@ -1719,6 +1749,41 @@ mod tests {
                 .contains(r#"<span class="ribbon ribbon-fetch">Fetching</span>"#),
             "{body}"
         );
+        // A progress line that says more than the heading stays; one that would repeat it goes.
+        for (name, line) in [
+            ("Bravo", Some("1 watched")),
+            ("Charlie", Some("Partway through")),
+            ("Echo", Some("3 of 10 watched")),
+            ("Juliet", Some("Partway through an episode")),
+            ("Delta", None),
+            ("Foxtrot", None),
+            ("Golf", None),
+            ("Hotel", Some("4 of 4 watched")),
+            ("Alpha", Some("2 of 2 watched")),
+            ("India", None),
+            ("Kilo", None),
+        ] {
+            let card = card_of(&body, name);
+            match line {
+                Some(line) => assert!(
+                    card.contains(&format!(r#"</h3><p class="progress">{line}</p>"#)),
+                    "{name}: {card}"
+                ),
+                None => assert!(!card.contains(r#"class="progress""#), "{name}: {card}"),
+            }
+        }
+        // The kept cards under "Watched" say why they stay; a kept card elsewhere, and a card
+        // under "Watched" that is not kept, do not.
+        const STAYS: &str = r#"<p class="note">It stays because it is kept forever.</p>"#;
+        for (name, says) in [
+            ("Alpha", true),
+            ("India", true),
+            ("Kilo", false),
+            ("Golf", false),
+        ] {
+            assert_eq!(card_of(&body, name).contains(STAYS), says, "{name}");
+        }
+        assert_eq!(body.matches(r#"class="note""#).count(), 2, "{body}");
         // Each group's titles are a list of their own, which the one view switch changes.
         assert_eq!(
             body.matches(r#"class="titles grid" data-back="/ui/watchlist""#)
@@ -1726,7 +1791,7 @@ mod tests {
             4
         );
         assert_eq!(body.matches(r#"class="view-switch""#).count(), 1);
-        assert!(body.contains("9 titles"), "{body}");
+        assert!(body.contains("11 titles"), "{body}");
         assert_wording(&body);
 
         // A group with nothing in it is not drawn.
@@ -1795,12 +1860,60 @@ mod tests {
             lima.contains(r#"</h3><p class="progress">1 of 4 watched</p><p class="reason">"#),
             "{lima}"
         );
+        // A watched film is under "Watched", whose heading says what its line would.
         let mike = card_of(&body, "Mike");
-        assert!(
-            mike.contains(r#"</h3><p class="progress">Watched</p><p class="reason">"#),
-            "{mike}"
-        );
+        assert!(mike.contains(r#"</h3><p class="reason">"#), "{mike}");
         assert_eq!(body.matches(r#"class="coming""#).count(), 1, "{body}");
+        assert_wording(&body);
+    }
+
+    /// When the viewer's watch state cannot be read, the page says so in one sentence and draws
+    /// every title in one list, with no group and no card that says anything of progress or of
+    /// what is coming (finding P-M2 of round 1).
+    #[tokio::test]
+    async fn a_watch_state_that_cannot_be_read_gives_one_list_and_says_so() {
+        let f = fixture().await;
+        let s = &f.store;
+        let mut kilo = show_record("Kilo", Some(ShowStatus::Returning), Some(10), Some(6));
+        kilo.next_episode = Some(crate::tmdb_client::NextEpisode {
+            season: 1,
+            episode: 7,
+            air_date: crate::titles::utc_date(crate::now_unix_secs() + 3 * 86_400),
+        });
+        s.put_title(MediaType::Show, 1, kilo).await.unwrap();
+        named(s, MediaType::Movie, 2, "Lima", None).await;
+        for (media_type, id) in [(MediaType::Show, 1), (MediaType::Movie, 2)] {
+            hold(s, media_type.clone(), id).await;
+            list(s, &f.sam, media_type, id, true).await;
+        }
+        played(s, &f.sam, MediaType::Show, 1, &[(1, 1)], 1_000).await;
+        played(s, &f.sam, MediaType::Movie, 2, &[(0, 0)], 1_000).await;
+        s.put_raw_watch_row(&f.sam.id, MediaType::Movie, 3, b"from a later build");
+
+        let (status, body) = f.page().await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains(r#"<p class="problem">Your progress could not be read just now.</p>"#),
+            "{body}"
+        );
+        assert!(groups(&body).is_empty(), "{body}");
+        assert!(!body.contains("<h2>"), "{body}");
+        assert_eq!(
+            body.matches(r#"class="titles grid" data-back="/ui/watchlist""#)
+                .count(),
+            1
+        );
+        for name in ["Kilo", "Lima"] {
+            let card = card_of(&body, name);
+            for class in ["progress", "coming", "note"] {
+                assert!(
+                    !card.contains(&format!(r#"class="{class}""#)),
+                    "{name}: {card}"
+                );
+            }
+        }
+        assert!(body.contains("2 titles"), "{body}");
         assert_wording(&body);
     }
 
@@ -1977,9 +2090,10 @@ mod tests {
         assert!(card_of(&body, "Delta").contains(">Remove</button>"));
     }
 
-    // Notes ruling 10a
+    // Notes ruling 10a, and finding P-M3 of round 1: the note is on every kept card under
+    // "Watched".
     #[tokio::test]
-    async fn a_kept_title_its_user_finished_says_so_and_stop_keeping_lets_it_leave_as_finished() {
+    async fn a_kept_title_under_watched_says_it_stays_and_stop_keeping_lets_it_leave_as_finished() {
         let f = fixture().await;
         hold(&f.store, MediaType::Movie, 1).await;
         named(&f.store, MediaType::Movie, 1, "Alpha", None).await;
@@ -2005,7 +2119,8 @@ mod tests {
             1_000,
         )
         .await;
-        // A kept movie played before its entry counts from: not finished.
+        // A kept movie played before its entry counts from is under "Watched" too, since its
+        // progress counts every play, so it says the same.
         named(&f.store, MediaType::Movie, 3, "Charlie", None).await;
         let mut rewatch = new_entry(&f.sam.id, MediaType::Movie, 3, EntryOrigin::Ui, 2_000, true);
         rewatch.keep_forever = true;
@@ -2016,10 +2131,15 @@ mod tests {
         played(&f.store, &f.sam, MediaType::Movie, 3, &[(0, 0)], 1_000).await;
 
         let (_, body) = f.page().await;
-        const SAYS: &str = "Finished. It stays because it is kept forever.";
-        assert!(card_of(&body, "Alpha").contains(SAYS), "{body}");
-        assert!(card_of(&body, "Bravo").contains(SAYS), "{body}");
-        assert!(!card_of(&body, "Charlie").contains(SAYS), "{body}");
+        const SAYS: &str = "It stays because it is kept forever.";
+        assert_eq!(
+            groups(&body),
+            want(&[("Watched", &["Alpha", "Bravo", "Charlie"])])
+        );
+        for name in ["Alpha", "Bravo", "Charlie"] {
+            assert!(card_of(&body, name).contains(SAYS), "{name}: {body}");
+        }
+        assert!(!body.contains("Finished."), "{body}");
         assert_wording(&body);
 
         let resp = f
@@ -2054,73 +2174,54 @@ mod tests {
         assert!(puts_back(line, "m", 1), "{line}");
     }
 
-    /// A kept movie added in the UI counts only the plays from its entry on, as the list
-    /// maintenance does: a play older than the entry does not make it say "Finished", and one
-    /// after it does.
+    /// The kept note follows the card's group, not the plays the list rules count: a kept show
+    /// that has ended with every aired episode watched is under "Watched" and says it, though its
+    /// record lists more episodes than aired; a kept show partway through, and a kept film nothing
+    /// of which is watched, do not (finding P-M3 of round 1).
     #[tokio::test]
-    async fn a_kept_movie_says_it_is_finished_only_by_a_play_after_its_entry() {
+    async fn the_kept_note_is_on_every_kept_card_under_watched_and_on_no_other() {
         let f = fixture().await;
-        named(&f.store, MediaType::Movie, 4, "Delta", None).await;
-        let mut kept = new_entry(
-            &f.sam.id,
-            MediaType::Movie,
-            4,
-            EntryOrigin::Ui,
-            2_000,
-            false,
+        let s = &f.store;
+        let sam = &f.sam;
+        s.put_title(
+            MediaType::Show,
+            2,
+            show_record("Bravo", Some(ShowStatus::Ended), Some(10), Some(8)),
+        )
+        .await
+        .unwrap();
+        let eight: Vec<(u32, u32)> = (1..=8).map(|e| (1, e)).collect();
+        played(s, sam, MediaType::Show, 2, &eight, 1_000).await;
+        s.put_title(
+            MediaType::Show,
+            3,
+            show_record("Charlie", Some(ShowStatus::Ended), Some(2), Some(2)),
+        )
+        .await
+        .unwrap();
+        played(s, sam, MediaType::Show, 3, &[(1, 1)], 1_000).await;
+        named(s, MediaType::Movie, 4, "Delta", None).await;
+        for (media_type, id) in [
+            (MediaType::Show, 2),
+            (MediaType::Show, 3),
+            (MediaType::Movie, 4),
+        ] {
+            hold(s, media_type.clone(), id).await;
+            list(s, sam, media_type, id, true).await;
+        }
+        let (_, body) = f.page().await;
+        assert_eq!(
+            groups(&body),
+            want(&[
+                ("Continue watching", &["Charlie"]),
+                ("Not started", &["Delta"]),
+                ("Watched", &["Bravo"]),
+            ])
         );
-        kept.keep_forever = true;
-        f.store
-            .apply_list_changes(vec![ListChange::Add(kept)], 2_000)
-            .await
-            .unwrap();
-        played(&f.store, &f.sam, MediaType::Movie, 4, &[(0, 0)], 1_000).await;
-        let (_, body) = f.page().await;
-        assert!(!card_of(&body, "Delta").contains(KEPT_FINISHED), "{body}");
-        played(&f.store, &f.sam, MediaType::Movie, 4, &[(0, 0)], 3_000).await;
-        let (_, body) = f.page().await;
-        assert!(card_of(&body, "Delta").contains(KEPT_FINISHED), "{body}");
-    }
-
-    // Fix round 1, finding 1
-    #[tokio::test]
-    async fn a_kept_show_says_it_is_finished_only_by_the_plays_its_entry_counts() {
-        let f = fixture().await;
-        known(
-            &f.store,
-            MediaType::Show,
-            2,
-            "Bravo",
-            Some(ShowStatus::Ended),
-            Some(2),
-        )
-        .await;
-        // Added again to watch again: the entry counts from 2000, and every play was at 1000.
-        let mut rewatch = new_entry(&f.sam.id, MediaType::Show, 2, EntryOrigin::Ui, 2_000, true);
-        rewatch.keep_forever = true;
-        f.store
-            .apply_list_changes(vec![ListChange::Add(rewatch)], 2_000)
-            .await
-            .unwrap();
-        played(
-            &f.store,
-            &f.sam,
-            MediaType::Show,
-            2,
-            &[(1, 1), (1, 2)],
-            1_000,
-        )
-        .await;
-        let (_, body) = f.page().await;
-        assert!(!card_of(&body, "Bravo").contains(KEPT_FINISHED), "{body}");
-        // One episode watched again is not enough.
-        played(&f.store, &f.sam, MediaType::Show, 2, &[(1, 1)], 3_000).await;
-        let (_, body) = f.page().await;
-        assert!(!card_of(&body, "Bravo").contains(KEPT_FINISHED), "{body}");
-        // Every regular episode watched again after the entry counts from.
-        played(&f.store, &f.sam, MediaType::Show, 2, &[(1, 2)], 3_000).await;
-        let (_, body) = f.page().await;
-        assert!(card_of(&body, "Bravo").contains(KEPT_FINISHED), "{body}");
+        assert!(card_of(&body, "Bravo").contains(KEPT), "{body}");
+        assert!(!card_of(&body, "Charlie").contains(KEPT), "{body}");
+        assert!(!card_of(&body, "Delta").contains(KEPT), "{body}");
+        assert_wording(&body);
     }
 
     #[test]

@@ -7,8 +7,8 @@
 //! debrid service and TMDB that a connection's test reaches. Every provider client and release
 //! search a save builds goes to the stubs as well (`Connections::send_to`,
 //! `Connections::send_search_to`), so no save a spec makes without typing an address gives a
-//! fixture a client that reaches an outside service. A Jellyfin save is the exception: it tests
-//! the address the spec types, which no fixture sends elsewhere. Nothing here reads the
+//! fixture a client that reaches an outside service. A save that types an address, Jellyfin's or
+//! the release search's proxy, reaches what was typed. Nothing here reads the
 //! environment or `.env`, or holds a real token. `every_client_of_a_scenario_sends_to_loopback_only`
 //! reads where each client sends before it sends anything, then checks it again after each save a
 //! spec can make without typing an address.
@@ -585,9 +585,10 @@ fn no_environment() -> EnvOnly {
 /// engine and the pages share. The provider is a `MockProvider` for account [`ACCOUNT`]; TMDB, its
 /// image host and the release search are the stubs. A connection's test, every provider client and
 /// every release search client a save builds go to the stubs too (`Connections::send_to`,
-/// `Connections::send_search_to`), so no save, whatever it keeps or clears, gives the scenario a
-/// client that reaches past loopback. Setup is left as `settings` and the store say, and the first
-/// read of the library is done.
+/// `Connections::send_search_to`), so no save made without typing an address, whatever it keeps or
+/// clears, gives the scenario a client that reaches past loopback. A save that types an address,
+/// Jellyfin's or the release search's proxy, reaches what was typed. Setup is left as `settings`
+/// and the store say, and the first read of the library is done.
 async fn fixture_app(store: Store, settings: &Settings, stubs: &Stubs) -> AppState {
     crate::settings::save(&store, settings).await.unwrap();
     let env = no_environment();

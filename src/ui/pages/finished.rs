@@ -13,7 +13,7 @@ use crate::store::ListSnapshot;
 use crate::titles::TitleRecord;
 use crate::ui::html::{layout, title_path, Nav};
 use crate::ui::http::{page, read_form, redirect, title_value, Form, MAX_SETUP_FORM_BYTES};
-use crate::ui::model::{load_library, short_date, UNKNOWN_TITLE};
+use crate::ui::model::{load_library_without_progress, short_date, UNKNOWN_TITLE};
 use crate::ui::Ctx;
 use crate::users::{Role, UserRecord};
 use crate::vfs::MediaType;
@@ -251,10 +251,12 @@ fn unreadable(ctx: &Ctx, e: &AppError) -> Response<Body> {
 /// `GET /ui/finished`: every title the rule offers, ticked, with the button that takes them off the
 /// lists. `notice` says what the last POST did.
 async fn show(ctx: &Ctx, notice: Option<String>) -> Response<Body> {
-    let library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
-        Ok(library) => library,
-        Err(e) => return unreadable(ctx, &e),
-    };
+    // The page names the titles and draws no card, so it reads no watch state of the viewer's.
+    let library =
+        match load_library_without_progress(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
+            Ok(library) => library,
+            Err(e) => return unreadable(ctx, &e),
+        };
     let reading = match read(ctx, library.lists()).await {
         Ok(reading) => reading,
         Err(e) => return unreadable(ctx, &e),

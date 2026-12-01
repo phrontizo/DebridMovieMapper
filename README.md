@@ -352,9 +352,10 @@ Set `UI_ALLOWED_HOSTS` to its host name, have it forward the browser's `Host` he
 Signing in, and opening `/ui`, takes you to My watchlist.
 The navigation has My watchlist, Library, Search and, for an admin, Users, Finished titles and Settings.
 
-- My watchlist lists your entries in four groups, in this order: "Continue watching" (a show with an aired episode you have watched and one you have not, or a film you stopped partway through), "Not started", "Up to date" (a running show with every aired episode watched) and "Watched" (a film you have watched, or a show that has ended that you watched to the end).
+- My watchlist lists your entries in four groups, in this order: "Continue watching" (a show with an aired episode you have watched and one you have not, a show you stopped partway through an episode, or a film you stopped partway through), "Not started", "Up to date" (a running show with every aired episode watched) and "Watched" (a film you have watched, or a show that has ended that you watched to the end).
   Each group is in alphabetical order, and a group with nothing in it is left out.
-  A show whose record has no count of aired episodes is under "Continue watching" once you have watched any of it.
+  A title you keep forever that is under "Watched" says "It stays because it is kept forever."
+  When your progress cannot be read, the page says so and lists your entries without groups.
   Below the groups are the titles that left your list in the last 7 days.
   With nothing on your list, it says so and links to Search.
 - Library lists every title the library holds and every listed title, with the filters "Films", "Shows", "On my list" and "Leaving".
@@ -362,7 +363,8 @@ The navigation has My watchlist, Library, Search and, for an admin, Users, Finis
   Each card shows a poster, a status, the reason, the quality of the best copy and the initials of the users who list it.
   The poster and the name both open the title's page.
   A switch changes between a grid of posters and rows, and the browser remembers the choice.
-- On every card of a title you list, on My watchlist, in the library and in the search results, the first line under the name is your progress: "Not started", "Partway through", "4 of 10 watched" or "Watched".
+- On every card of a title you list, on My watchlist, in the library and in the search results, the first line under the name is your progress: "Not started", "Partway through", "Partway through an episode", "4 of 10 watched", "4 watched" (for a show whose record gives no episode count) or "Watched".
+  On My watchlist a card leaves the line out when its group's heading already says the same, as under "Not started".
   A card of a running show also says what is coming next, such as "S01E05 airs on 30 Nov 2026" or "Season 2 coming on 14 Jan 2027".
   A card never shows anyone else's progress, and shows none on a title you do not list.
 - A title's page says under its kind how far you have got, when you list the title or have watched any of it.
@@ -435,7 +437,7 @@ A title that is on another user's list is not leaving.
 Removing it yourself still works.
 A kept title is restored if a copy lapses, including episodes you have already watched.
 "Stop keeping" on a title you have finished lets it come off: a film the next time the list rules run (at most `WATCHLIST_SYNC_INTERVAL_SECS` later), and a show at the next episode check.
-Until then the card says "Finished. It stays because it is kept forever."
+While you keep a title you have watched, it is under "Watched" on My watchlist, and its card says "It stays because it is kept forever."
 
 ### Linking Jellyfin
 

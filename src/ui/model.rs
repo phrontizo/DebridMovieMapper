@@ -14,6 +14,7 @@ use crate::vfs::{tmdb_id_of, MediaType};
 use crate::wanted::is_regular_episode;
 use crate::watch_state::{TitleWatch, MOVIE_ITEM};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use tracing::warn;
 
 /// What a title is doing in the library, as the pages show it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,11 +208,13 @@ pub(crate) struct Progress {
 /// fewer than were watched: a watched episode has aired, though a record fetched days ago may not
 /// know it yet.
 ///
-/// A show with none watched is "Not started". One with some watched and no count reads "3
-/// watched" and is under way, since nothing tells whether an episode that has aired is left. With
-/// a count, a show with fewer watched is under way ("3 of 10 watched"), and one with all of them
-/// watched has seen every episode that aired: watched to the end when TMDB says it has ended, and
-/// up to date otherwise, which takes in a show TMDB lists as planned or gives no status for.
+/// A show with none watched is "Not started", unless a regular episode was stopped partway
+/// through: then it reads "Partway through an episode" and is under way, as a film partway through
+/// is. One with some watched and no count reads "3 watched" and is under way, since nothing tells
+/// whether an episode that has aired is left. With a count, a show with fewer watched is under way
+/// ("3 of 10 watched"), and one with all of them watched has seen every episode that aired:
+/// watched to the end when TMDB says it has ended, and up to date otherwise, which takes in a show
+/// TMDB lists as planned or gives no status for.
 pub(crate) fn progress(
     media_type: MediaType,
     watch: Option<&TitleWatch>,
@@ -232,7 +235,16 @@ pub(crate) fn progress(
             let n = watched.iter().filter(|e| is_regular_episode(e)).count();
             let out_of = title.and_then(|t| t.aired_episode_count.or(t.episode_count));
             let ended = title.is_some_and(|t| t.status == Some(ShowStatus::Ended));
+            // An item with a resume position is not watched (`TitleWatch::watched`).
+            let paused = watch.is_some_and(|w| {
+                w.items
+                    .iter()
+                    .any(|i| i.position_secs > 0 && is_regular_episode(&(i.season, i.episode)))
+            });
             match out_of.filter(|c| *c > 0) {
+                _ if n == 0 && paused => {
+                    (Stage::Continuing, "Partway through an episode".to_string())
+                }
                 _ if n == 0 => (Stage::NotStarted, "Not started".to_string()),
                 Some(count) => {
                     let count = usize::try_from(count).unwrap_or(usize::MAX).max(n);
@@ -252,8 +264,8 @@ pub(crate) fn progress(
     Progress { stage, text }
 }
 
-/// The line [`progress`] gives: "Watched", "Partway through", "Not started", "4 of 10 watched" or
-/// "4 watched".
+/// The line [`progress`] gives: "Watched", "Partway through", "Partway through an episode", "Not
+/// started", "4 of 10 watched" or "4 watched".
 pub(crate) fn progress_text(
     media_type: MediaType,
     watch: Option<&TitleWatch>,
@@ -454,8 +466,9 @@ pub(crate) struct Library {
     records: HashMap<(MediaType, u64), TitleRecord>,
     /// Who the cards are drawn for.
     viewer: UserRecord,
-    /// The viewer's watch state, by title, read once for every card.
-    watch: HashMap<(MediaType, u64), TitleWatch>,
+    /// The viewer's watch state, by title, read once for the whole page; `None` when it was not
+    /// read, or could not be, so that no card says anything of the viewer's progress.
+    watch: Option<HashMap<(MediaType, u64), TitleWatch>>,
     /// When the page is drawn, which decides whether a show's next episode is still to come.
     now: u64,
 }
@@ -464,16 +477,46 @@ pub(crate) struct Library {
 /// request's reading of the configuration, behind each leaving date. Each store table it needs is
 /// read once, whatever the number of titles: the lists, the owned records, the title records, the
 /// fetch misses, the identifications, the users and the viewer's watch state. Fails when the
-/// lists cannot be read, so a title is never shown as on no list because of a failed read.
+/// lists cannot be read, so a title is never shown as on no list because of a failed read. When
+/// the viewer's watch state cannot be read, the failure is logged at warn and the library is read
+/// without it ([`Library::progress_read`]).
 pub(crate) async fn load_library(
     app: &AppState,
     config: &crate::config::Config,
     viewer: &UserRecord,
     now: u64,
 ) -> Result<Library, AppError> {
+    let watch = match app.store.watch_of_user(viewer.id.clone()).await {
+        Ok(watch) => Some(watch),
+        Err(e) => {
+            warn!("The watch state of the user a page is drawn for could not be read: {e}");
+            None
+        }
+    };
+    read_library(app, config, viewer, now, watch).await
+}
+
+/// [`load_library`] without the viewer's watch state, for a page that draws no card and shows no
+/// progress, such as the Finished titles page: it reads one table fewer.
+pub(crate) async fn load_library_without_progress(
+    app: &AppState,
+    config: &crate::config::Config,
+    viewer: &UserRecord,
+    now: u64,
+) -> Result<Library, AppError> {
+    read_library(app, config, viewer, now, None).await
+}
+
+/// The library as `viewer` sees it at `now`, with `watch` as their watch state.
+async fn read_library(
+    app: &AppState,
+    config: &crate::config::Config,
+    viewer: &UserRecord,
+    now: u64,
+    watch: Option<HashMap<(MediaType, u64), TitleWatch>>,
+) -> Result<Library, AppError> {
     let store = &app.store;
     let lists = store.list_snapshot().await?;
-    let watch = store.watch_of_user(viewer.id.clone()).await;
     let owned = store.all_owned().await;
     let records: HashMap<(MediaType, u64), TitleRecord> = store
         .all_titles()
@@ -622,14 +665,21 @@ impl Library {
         &self.lists
     }
 
-    /// The viewer's watch state for `title`, from the one read of it.
-    pub fn watch(&self, title: &(MediaType, u64)) -> Option<&TitleWatch> {
-        self.watch.get(title)
+    /// Whether the viewer's watch state was read, so that the cards can say how far they have
+    /// got.
+    pub fn progress_read(&self) -> bool {
+        self.watch.is_some()
     }
 
-    /// The stored record of `title`, from the one read of them.
-    pub fn record(&self, title: &(MediaType, u64)) -> Option<&TitleRecord> {
-        self.records.get(title)
+    /// How far the viewer has got with `title`, by `record`, from the one read of their watch
+    /// state; `None` when it was not read.
+    pub fn viewer_progress(
+        &self,
+        title: &(MediaType, u64),
+        record: Option<&TitleRecord>,
+    ) -> Option<Progress> {
+        let watch = self.watch.as_ref()?;
+        Some(progress(title.0.clone(), watch.get(title), record))
     }
 
     fn card_of(&self, t: &TitleEntry) -> Card {
@@ -649,15 +699,14 @@ impl Library {
         lister_names.extend(others.into_iter().cloned());
         let status = status_of(&t.facts, self.removal_delay_secs);
         let reason = reason_text(&status, &lister_names, on_my_list);
-        // Only the viewer's own progress, and only on a title they list.
-        let record = self.record(&t.key);
-        let (progress, coming) = if on_my_list {
-            (
-                Some(progress(t.key.0.clone(), self.watch(&t.key), record)),
-                coming_text(&t.key.0, record, self.now),
-            )
-        } else {
-            (None, None)
+        // Only the viewer's own progress, and only on a title they list. When their watch state
+        // was not read, a card says neither how far they have got nor what is coming.
+        let record = self.records.get(&t.key);
+        let (progress, coming) = match self.viewer_progress(&t.key, record) {
+            Some(progress) if on_my_list => {
+                (Some(progress), coming_text(&t.key.0, record, self.now))
+            }
+            _ => (None, None),
         };
         Card {
             title_ref: Some(t.key.clone()),
@@ -1026,6 +1075,19 @@ mod tests {
         w
     }
 
+    /// `done` played to the end, and `stopped` stopped ten minutes in.
+    fn paused(done: &[(u32, u32)], stopped: (u32, u32)) -> TitleWatch {
+        let mut w = watched(done);
+        w.apply(ItemWatch {
+            season: stopped.0,
+            episode: stopped.1,
+            played: false,
+            position_secs: 600,
+            last_played_at: Some(1_000),
+        });
+        w
+    }
+
     /// The first `n` episodes of season 1, watched.
     fn first(n: u32) -> TitleWatch {
         watched(&(1..=n).map(|e| (1, e)).collect::<Vec<_>>())
@@ -1096,6 +1158,37 @@ mod tests {
                 Some(show(running, Some(8), Some(4))),
                 NotStarted,
                 "Not started",
+            ),
+            // A show stopped partway through a regular episode, none finished, is under way; one
+            // stopped in a special only is not; one stopped in an episode beside others finished
+            // keeps its count (finding P-I1 of round 1).
+            (
+                MediaType::Show,
+                Some(paused(&[], (1, 1))),
+                Some(show(running, Some(8), Some(4))),
+                Continuing,
+                "Partway through an episode",
+            ),
+            (
+                MediaType::Show,
+                Some(paused(&[], (1, 1))),
+                None,
+                Continuing,
+                "Partway through an episode",
+            ),
+            (
+                MediaType::Show,
+                Some(paused(&[], (0, 1))),
+                Some(show(running, Some(8), Some(4))),
+                NotStarted,
+                "Not started",
+            ),
+            (
+                MediaType::Show,
+                Some(paused(&[(1, 1), (1, 2)], (1, 3))),
+                Some(show(running, Some(8), Some(4))),
+                Continuing,
+                "2 of 4 watched",
             ),
             // An aired episode watched and one not, running or ended.
             (
@@ -1310,7 +1403,8 @@ mod tests {
     }
 
     /// A card carries its viewer's progress, and for a show that has not ended what is coming,
-    /// only when the viewer lists the title: never another person's (finding 17).
+    /// only when the viewer lists the title: never another person's (finding 17). When the viewer's
+    /// watch state cannot be read, no card carries either (finding P-M2 of round 1).
     #[tokio::test]
     async fn a_card_carries_the_viewers_progress_only_for_a_title_they_list() {
         let l = lib().await;
@@ -1413,16 +1507,33 @@ mod tests {
         assert_eq!(card(&as_jo, MediaType::Movie, 2), (None, None));
         let as_alex = load_library(&l.app, &config, &alex, now).await.unwrap();
         assert_eq!(card(&as_alex, MediaType::Show, 1), (None, None));
-        // The viewer's watch state and the stored records are read once, for every card.
+        // Sam's progress was read, so the library says it can give it.
+        assert!(as_sam.progress_read());
         assert_eq!(
-            as_sam.watch(&(MediaType::Show, 1)).map(|w| w.items.len()),
-            Some(3)
+            as_sam
+                .viewer_progress(&(MediaType::Movie, 2), None)
+                .map(|p| p.text),
+            Some("Watched".to_string())
         );
-        assert!(as_alex.watch(&(MediaType::Movie, 2)).is_none());
-        assert_eq!(
-            as_sam.record(&(MediaType::Show, 3)).and_then(|r| r.status),
-            Some(ShowStatus::Ended)
-        );
+
+        // When Sam's watch state cannot be read, no card says anything of Sam's progress, or of
+        // what is coming, and the library says so, so a page can say it (finding P-M2 of round 1).
+        l.store
+            .put_raw_watch_row(&sam.id, MediaType::Movie, 9, b"from a later build");
+        let unread = load_library(&l.app, &config, &sam, now).await.unwrap();
+        assert!(!unread.progress_read());
+        for (media_type, id) in [
+            (MediaType::Show, 1),
+            (MediaType::Movie, 2),
+            (MediaType::Show, 3),
+        ] {
+            assert_eq!(card(&unread, media_type.clone(), id), (None, None), "{id}");
+            assert!(unread.card((media_type, id)).unwrap().on_my_list);
+        }
+        assert_eq!(unread.viewer_progress(&(MediaType::Movie, 2), None), None);
+        // Jo's state is read on its own, and is not touched by Sam's row.
+        let as_jo = load_library(&l.app, &config, &jo, now).await.unwrap();
+        assert!(as_jo.progress_read());
     }
 
     use super::test_support::*;

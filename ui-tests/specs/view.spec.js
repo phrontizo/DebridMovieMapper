@@ -5,7 +5,8 @@ import { at, scenario, signIn } from '../lib/scenario.js';
 const s = scenario(test, 'household');
 
 test('the view switch changes the view and the choice survives a reload', async ({ page, context }) => {
-  await signIn(context, s, 'member');
+  // The admin, whose watchlist has a title in each of its four groups.
+  await signIn(context, s, 'admin');
   await page.goto(at(s, '/ui/library'));
   const view = page.getByRole('group', { name: 'View' });
   const titles = page.locator('.titles');
@@ -26,11 +27,12 @@ test('the view switch changes the view and the choice survives a reload', async 
   await expect(view.getByRole('button', { name: 'Rows' })).toHaveAttribute('aria-pressed', 'true');
   // The choice holds on every page with the list, and on My watchlist for the list of each group.
   await page.goto(at(s, '/ui/watchlist'));
-  const lists = await page.locator('.titles').all();
-  expect(lists.length).toBeGreaterThan(0);
-  for (const list of lists) await expect(list).toHaveClass(/\brows\b/);
+  const lists = page.locator('.titles');
+  await expect(lists).toHaveCount(4);
+  for (const list of await lists.all()) await expect(list).toHaveClass(/\brows\b/);
 
   await page.getByRole('group', { name: 'View' }).getByRole('button', { name: 'Grid' }).click();
   await page.reload();
-  for (const list of await page.locator('.titles').all()) await expect(list).toHaveClass(/\bgrid\b/);
+  await expect(lists).toHaveCount(4);
+  for (const list of await lists.all()) await expect(list).toHaveClass(/\bgrid\b/);
 });

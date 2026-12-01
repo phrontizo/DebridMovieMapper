@@ -1304,6 +1304,32 @@ mod tests {
         super::html::wording::assert_wording(&body);
     }
 
+    /// A page that is not there, drawn for someone with no session, leads to `/ui`, which sends each
+    /// person where they belong, and not to a watchlist they may not have (finding P-M4 of round
+    /// 1): the webhook's address read with a GET, and an unknown setup form while setup runs.
+    #[tokio::test]
+    async fn a_page_that_is_not_there_leads_someone_signed_out_to_the_start_page() {
+        let f = fixture(None).await;
+        let before = before_setup(None).await;
+        for (ui, req) in [
+            (&f.ui, get("/ui/api/jellyfin/webhook/anything")),
+            (&before.ui, post("/ui/setup/nowhere", "")),
+        ] {
+            let what = format!("{} {}", req.method(), req.uri());
+            let resp = ui.handle(req).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{what}");
+            let body = body_text(resp).await;
+            assert!(
+                body.contains(
+                    r#"<p>There is no page at this address. <a href="/ui">Go to the start page.</a></p>"#
+                ),
+                "{what}: {body}"
+            );
+            assert!(!body.contains("/ui/watchlist"), "{what}: {body}");
+            super::html::wording::assert_wording(&body);
+        }
+    }
+
     // Review Focus 5
     #[tokio::test(start_paused = true)]
     async fn an_unreachable_jellyfin_is_reported_as_such_and_a_local_password_still_works() {

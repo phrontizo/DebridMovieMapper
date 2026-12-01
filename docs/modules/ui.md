@@ -38,6 +38,7 @@ The check behind that answer ranks the releases (`AcquisitionEngine::rank_candid
    `GET /ui/watchlist` goes to the watchlist page, and `POST /ui/list/add`, `/ui/list/remove` and `/ui/list/keep` go to the list routes (below).
    `GET /ui/title/{m|s}/{id}` and `GET /ui/title/{m|s}/{id}/availability` go to a title's page (below).
    Any other path answers 404, with the navigation for the signed-in user and the words "There is no page at this address. Go to your watchlist.", whose second sentence links to the watchlist (`pages::home_link`).
+   The same page drawn with no signed-in user, as the webhook's address read with a GET and an unknown setup form are, ends "Go to the start page." instead, linking to `/ui`, which sends each person to sign-in or to setup while it runs (`pages::not_found`).
    The refusals of the users page, the Settings page and the finished titles page to someone who is not an admin, and the Settings page's answer when its record cannot be read, end with the same link.
 
 Both guards log the values they compared at warn level, never a cookie or a form field.
@@ -605,6 +606,8 @@ Every signed-in user sees every title and who lists it.
 `model::load_library` reads the lists with `Store::list_snapshot`, so a failed read gives a 503 page ("The library could not be read. Try again.") and no card, never titles shown as on no list.
 It reads the library for the signed-in user at the request's time, and reads each table it needs once, whatever the number of titles: the lists, the viewer's watch state (`Store::watch_of_user`), the owned records, the title records, the fetch misses, the identifications and the users.
 A library page of a few hundred titles therefore makes seven store reads, and no card makes one of its own.
+The Finished titles page, which draws no card, reads the library without the watch state (`model::load_library_without_progress`), and the search page with nothing searched for reads none of it.
+When the viewer's watch state cannot be read, `load_library` logs the failure at warn and reads the rest (`Library::progress_read` is then false): no card carries a progress line or a line of what is coming, My watchlist draws its titles in one list (below), and a title's page leaves out the viewer's line.
 The page lists every title the library holds and every listed title, plus the items the library could not identify.
 A title with no title record is named as one of its copies was identified, as the setup table does, and "Title not known yet" (`titles::UNKNOWN_TITLE`, which `model` uses) when there is nothing, never by its TMDB number.
 The watchlist's left lines, the finished titles table and a title's page name such a title the same way.
@@ -616,9 +619,9 @@ A listed title with no available copy is "Not found yet" when a search missed (a
 Any other listed title is kept when a user keeps it forever, and listed otherwise.
 A title in the library that is on no list, has no leaving time and is not a collection is `Listed` with "Being added to a list".
 That lasts until the next list maintenance gives the title to a user or starts it leaving.
-The owned records, the identifications and the viewer's watch state are read without a failure signal: when a read fails, it logs an error and returns nothing.
-Listed titles then show as "Fetching", a collection that has a leaving time shows as leaving, although nothing removes a collection, and the viewer's titles show as not started.
-A watch state row that does not decode is logged and skipped, and its title shows as not started.
+The owned records and the identifications are read without a failure signal: when a read fails, it logs an error and returns nothing.
+Listed titles then show as "Fetching", and a collection that has a leaving time shows as leaving, although nothing removes a collection.
+The viewer's watch state is read with a failure signal (`Store::watch_of_user`), which a row of theirs that does not decode sets off too, so a state that was not read is never taken for one with nothing watched.
 A copy is available when it is checked (`Verified`) and the provider listing still holds it, which the persisted identifications show.
 `model::reason_text` writes the sentence for each status, and the first name in a card's `lister_names` is the viewer's when they list the title.
 The card's best copy is the one `release::quality_rank` ranks highest, as dedup and the selection pass rank it.
@@ -631,7 +634,7 @@ One container holds both views of a list, and `app.js` switches every such conta
 The choice is kept in this browser under `dmm-view` in `localStorage`, every access guarded, and the grid is the default.
 A card shows the poster with a status ribbon, the name and year, the reason, the quality of the best copy, and the initials of the users who list it.
 A card of a title the viewer lists has two more lines, straight under the name: the viewer's progress (`Card::progress`, below), and for a show that has not ended, what is coming (`Card::coming`).
-A card of a title the viewer does not list has neither, so a card never shows anyone else's progress.
+A card of a title the viewer does not list has neither, so a card never shows anyone else's progress, and neither has any card when the viewer's watch state was not read.
 A card's name links to the title's page (`html::title_path`); an unmatched item's name is plain text.
 The poster links there too, with `tabindex="-1"` and `aria-hidden="true"`, so a keyboard and a screen reader meet one link per card, the name's; an unmatched item's poster is no link.
 A page can add lines of its own under the reason (`Card::notes`), as the watchlist does.
@@ -641,6 +644,7 @@ A movie is "Watched", "Partway through" or "Not started".
 For a show it is "12 of 32 watched", out of the regular episodes the title record says have aired (`aired_episode_count`), so a season TMDB lists that has not aired yet is not counted.
 A record with no aired count counts out of its episode count, every regular episode TMDB lists.
 It is "12 watched" when the record has neither count, or a count of zero, and "Not started" when no regular episode is watched; specials are not counted.
+A show with no regular episode watched but one stopped partway through, which `TitleWatch::watched` does not count, reads "Partway through an episode", as a film stopped partway reads "Partway through"; a special stopped partway does not count.
 A show is never counted out of fewer episodes than the user has watched: a watched episode has aired, though a record fetched days ago may not know it yet, so a user who has watched nine episodes of a show whose record says eight have aired reads "9 of 9 watched".
 The pages read the stored record without fetching it, so a record from an older build counts as that build did until it is fetched again: when the title's page is opened, or at the next daily refresh, which fetches such a record however young it is (`titles.md`).
 The line is the first thing under the name, in the text colour, where the reason, the quality, what is coming and a page's notes are dimmed (`.progress` in `app.css`), and it shows in the grid as in the rows.
@@ -701,18 +705,17 @@ A new entry clears the title's fetch misses (`Store::clear_fetch_misses_for`) an
 "Stop keeping" sends `SetKeep` and nothing else, and is never refused for a finished title.
 The entry is then under the normal rules again.
 For a title its user has already finished, the entry comes off as finished, a movie's at the next list maintenance and a show's at the next episode check, and the title starts leaving if nobody else lists it.
-Beforehand the page marks such an entry with "Finished. It stays because it is kept forever."; afterwards it shows the title among those that left, with "Put back".
+Beforehand the title is under "Watched", whose kept cards say "It stays because it is kept forever."; afterwards the page shows the title among those that left, with "Put back".
 "Remove" asks for no confirmation: the title then shows as leaving with its date, and "Put back" undoes it until the removal delay is over.
 
-The page shows the signed-in user's entries with the view switch and the number of titles, in four groups, each under a heading of its own (`section.group` with an `h2`) and drawn in that order:
-"Continue watching", "Not started", "Up to date" and "Watched" (`model::Stage::IN_ORDER`).
+The page shows the signed-in user's entries with the view switch and the number of titles, in four groups, each under a heading of its own (`section.group` with an `h2`) and drawn in that order: "Continue watching", "Not started", "Up to date" and "Watched" (`model::Stage::IN_ORDER`).
 A group with no entry in it is not drawn, and each group's cards are a title list of their own, in the library's order, which is alphabetical by name.
-Every card carries the user's progress (above), and a card's group comes from the same call (`model::progress`), so the progress line and the group always agree:
+A card's group comes from the same call as its progress line (`model::progress`), so the two always agree:
 
 | Group | A film | A show |
 |---|---|---|
-| Continue watching | partway through | some regular episodes watched and fewer than its count ("3 of 10 watched"), or some watched when its record has no count ("3 watched") |
-| Not started | nothing watched | no regular episode watched |
+| Continue watching | partway through | some regular episodes watched and fewer than its count ("3 of 10 watched"), some watched when its record has no count ("3 watched"), or none watched and one stopped partway ("Partway through an episode") |
+| Not started | nothing watched | no regular episode watched or stopped partway |
 | Up to date | | every episode of its count watched ("10 of 10 watched"), not ended by TMDB's status |
 | Watched | watched | every episode of its count watched, ended by TMDB's status |
 
@@ -720,14 +723,16 @@ The count is the aired count, else the episode count, as the progress line count
 A show TMDB lists as planned, or whose record has no status, is not known to have ended, so it is up to date when every aired episode is watched.
 A show whose record has an episode count but no aired count is under "Continue watching" while fewer than that count are watched; once every episode TMDB lists is watched, every aired one is too, so it is up to date or watched.
 A title DMM is still fetching, or has not found, is in the group its progress gives, with its ribbon: with nothing of it watched, under "Not started".
-A watched title is on a list only while someone keeps it, or when its entry counts plays from a later time (`counts_from`), as one made at setup for a title already finished does.
+A watched title stays on its list while someone keeps it, or while its entry counts plays from a later time (`counts_from`), as one made at setup for a title already finished does.
+A title just finished is under "Watched" too, until the next list maintenance takes a film off, or the next episode check a show (`watchlist::show_finished`, over the episodes TMDB's air dates say have aired).
+That includes an ended show whose record lists more episodes than have aired, under "Watched" once every aired episode is watched; a check that cannot read every season's air dates takes no show off, so such a show waits for one that can.
+On this page a card whose progress line is the words of its group's heading has no progress line, since the heading says it: every card under "Not started", and a film under "Watched".
+The library and the search results, which have no such headings, keep the line.
+Every kept card under "Watched", and no other, adds the note "It stays because it is kept forever."
+The note follows the card's group, which counts every play, and not the rules that take a finished entry off once the mark is cleared, which count only the plays since `counts_from` (`watchlist::movie_entry_finished`, `watchlist::show_finished`), so it can show on an entry those rules would keep, such as one added again to watch again.
 A card on this page says nothing of when or how the entry was added; the title's page says it under "Why it is here" (below).
 The page takes the user's watch state and the title records from the one read `model::load_library` makes, and reads nothing for each card.
-A kept entry whose user has finished the title adds "Finished. It stays because it is kept forever."
-The sentence shows exactly when clearing the mark would let the next list maintenance or episode monitor run take the entry off, so both judgments count the plays those jobs count.
-A movie is judged with `watchlist::movie_entry_finished`: an entry made when the user started the film counts the plays at or after its `counts_from`, and any other entry only the plays at or after both its `added_at` and its `counts_from`.
-A show is judged with `watchlist::show_probably_finished_from`: the show has ended, its record has an episode count, and at least that many regular episodes are watched since `counts_from`.
-A show added again to watch again therefore carries no sentence until its episodes are watched again.
+When the user's watch state cannot be read, the page draws no groups: under the count and the view switch it says "Your progress could not be read just now." and draws every entry in one list, with no progress line, no line of what is coming and no note.
 A list with no entries says "Nothing is on your list yet. Search for a film or show to add it.", with "Search" a link to `/ui/search`.
 
 Below the groups, "Left your list in the last 7 days" lists the user's left records from the last seven days, newest first.
@@ -755,8 +760,8 @@ A title the library holds or a list names is shown without a title record, named
 When the lists cannot be read, the page answers 503 with "The library could not be read. Try again."
 It shows the poster, the name and year, whether the title is a movie or a show, how far the viewer has got, the card's reason as its status, and the overview.
 The line under the name reads "Film", "Show (ended)" (TMDB's ended or cancelled), a running show's line (returning, or in production), or "Show" alone for a show TMDB lists as planned or as a pilot, one with a status the service does not read, and one with no status in its record.
-Under it a line for the viewer alone gives their progress as a card gives it (`model::progress`, from the page's title record and the viewer's watch state that `model::load_library` read): "Not started", "Partway through", "4 of 10 watched" or "Watched", in the text colour.
-It is there when the viewer lists the title or has watched any of it, which a progress other than "Not started" shows, and is left out otherwise.
+Under it a line for the viewer alone gives their progress as a card gives it (`Library::viewer_progress`, from the page's title record and the viewer's watch state that `model::load_library` read): "Not started", "Partway through", "Partway through an episode", "4 of 10 watched", "4 watched" or "Watched", in the text colour.
+It is there when the viewer lists the title or has watched any of it, which a progress other than "Not started" shows, and is left out otherwise, and also when their watch state could not be read.
 A running show's line says which season is coming, from the record's next episode and the season of its last episode to air (`kind_lines` and `model::season_coming`), taking the first case that holds:
 
 1. The next episode is in a season after the last episode's. On a later day, by the date in UTC, the line reads "Show (season 2 coming on 14 Jan 2027)", and on the day itself "Show (season 2 starts today)".
@@ -767,7 +772,7 @@ A running show's line says which season is coming, from the record's next episod
 3. Otherwise a season is under way, and the line reads "Show (still running)".
 
 The line reads "Show (still running)" too when the record holds no last season, so it cannot tell which case holds: a record fetched before it held one, or one for which TMDB's answer gave none, such as a last episode without an episode number (`tmdb_client.md`).
-A show whose record names a next episode gets a line under the viewer's: "S01E05 airs on 30 Nov 2026", or "S01E05 airs today"; once the episode's day has passed, by the date in UTC, the line is gone.
+A show whose record names a next episode gets a line of its own after the kind line and the viewer's line, when the viewer has one: "S01E05 airs on 30 Nov 2026", or "S01E05 airs today"; once the episode's day has passed, by the date in UTC, the line is gone.
 It is left out when the kind line names the day a season starts.
 A title whose record has a trailer links to it under the overview, "Trailer on YouTube", opening `https://www.youtube.com/watch?v={key}` in a new tab with `rel="noopener noreferrer"`.
 A stored key that is no YouTube id (`tmdb_client::is_youtube_key`) is never put in the link.
@@ -914,7 +919,7 @@ For the household it also holds the users with their passwords, a session for th
 Each scenario is the real `UiService` on a loopback port of its own, over an in-memory store built in code with the page tests' helpers, and a state built as the service builds its own: the configuration from the stored settings record, and one set of clients in `Connections` that the pages and the engine share.
 Every outside service is a stub on loopback: TMDB and its image host; the release search, which the stored record names as the release search's address and as its proxy; and the debrid service and TMDB that a connection's test reaches.
 Every provider client and every release search client a save builds is sent to the stubs too (`Connections::send_to`, `Connections::send_search_to`, `connections.md`), so no save a spec makes without typing an address gives a fixture a client that reaches an outside service.
-A Jellyfin save is the exception: it tests the address the spec types, and no fixture sends that elsewhere.
+A save that types an address, Jellyfin's or the release search's proxy, reaches what was typed.
 A scenario reads nothing from the environment or `.env`.
 `every_client_of_a_scenario_sends_to_loopback_only` first reads where each client would send, with `Connections::redirects` and `TmdbClient::addresses`, both test-only, and fails before any request is sent when one is not on loopback, naming the client and never its address.
 It then sends each a request, and checks again after each save a spec can make without typing an address: another token, a switch to Real-Debrid with a token typed, another interval, another TMDB key, and the release search's address, its proxy or both cleared.
@@ -941,9 +946,9 @@ The specs check, in each of the four projects, that:
 - every page of the household, as the admin and as a member, loads with status 200 and the content security policy above, with no console error, no refused request and no violation of the policy, and with the stylesheet and the script from their fingerprinted addresses;
 - a wrong password is refused, the right one leads to the user's own watchlist, whose link comes first in the navigation, or to the page asked for, and signing out leads back to sign-in;
 - a search finds titles, a title added is on My watchlist, removed it is under "Left your list in the last 7 days", and "Put back" returns it;
-- the admin's watchlist shows its four groups in order, each with its titles in alphabetical order, in the grid and in the rows;
+- the admin's watchlist shows its four groups in order, each with its titles in alphabetical order, in the grid and in the rows, with no progress line on a card under "Not started";
 - a library card of a title the viewer lists shows the viewer's progress in the grid, first under the name and in the name's colour, and a card of a title they do not list shows nobody's;
-- the Grid and Rows switch changes the view, on every list of the page, and the choice survives a reload;
+- the Grid and Rows switch changes the view, on every list of the page, the admin's watchlist's four among them, and the choice survives a reload;
 - a title's page fills its "What is available to download" box from the fragment route;
 - a poster whose address fails becomes the plain block with the title's name, on a title's page and on a card;
 - a second press of a submit button, while the first form is held on its way, sends no second request, and without `app.js` the same two presses send it twice;

@@ -19,8 +19,9 @@ Nothing but setup writes `EntryOrigin::Trakt`.
 The page for a title says "added here" for every `Ui` entry, because an admin can add to another user's list and the entry does not record who added it.
 
 A person who signs in lands on their own list, My watchlist, which puts their entries in four groups by how far they have got: "Continue watching", "Not started", "Up to date" and "Watched".
-Each card of a title they list, on that page, in the library and in the search results, says their own progress first, and never anyone else's.
-A title's page says the viewer's progress under the title's kind, and gives each other lister's under "Why it is here" (`docs/modules/ui.md`).
+Each card of a title they list, on that page, in the library and in the search results, says their own progress first, and never anyone else's; on My watchlist a card whose line would only repeat its group's heading has none.
+A title's page says the viewer's progress under the title's kind when they list the title or have watched any of it, and gives each other lister's under "Why it is here".
+When the viewer's watch state cannot be read, no page says anything of their progress, and My watchlist draws one list with no groups (`docs/modules/ui.md`).
 
 ## The rules
 
@@ -95,9 +96,8 @@ The service learns of the change from Jellyfin at once through the Webhook plugi
 
 A kept title is a separate case.
 "Stop keeping" on a title its user has finished lets the entry come off as finished: a movie at the next list maintenance and a show at the next episode check.
-Beforehand the page for the entry says "Finished. It stays because it is kept forever." (`ui/pages/watchlist.rs`, `finished`).
-For a movie the note follows the entry's own rule, `movie_entry_finished`.
-For a show it follows the estimate, `show_probably_finished_from` over the plays since `counts_from`, while the episode monitor takes the entry off by `show_finished` over the aired episodes, so the two can differ: the note can show for a show the monitor keeps, or be missing for one it takes off, and the monitor's rule decides.
+Beforehand the title is under "Watched" on My watchlist, where every kept card says "It stays because it is kept forever." (`ui/pages/watchlist.rs`, `grouped`).
+The group counts every play, while the list maintenance and the episode monitor count only the plays since `counts_from`, so the note can show on an entry those rules would keep, such as one added again to watch again, and their rules decide.
 
 ### Finished titles
 

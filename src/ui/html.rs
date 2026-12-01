@@ -647,15 +647,54 @@ mod tests {
         assert!(!out.contains("<a "), "{out}");
     }
 
-    /// Each rule of the stylesheet, its comments left out: its selectors, and its declarations.
+    /// Each rule of the stylesheet, its comments left out: its selectors, and its declarations. A
+    /// rule inside an at-rule's block, such as `@media`, is read as any other, so the dark theme's
+    /// rules and the narrow screens' are among them.
     fn rules(css: &str) -> Vec<(String, String)> {
         let css = regex::Regex::new(r"(?s)/\*.*?\*/")
             .unwrap()
             .replace_all(css, "");
-        css.split('}')
-            .filter_map(|rule| rule.split_once('{'))
-            .map(|(selectors, body)| (selectors.trim().to_string(), body.to_string()))
-            .collect()
+        let (mut out, mut prelude, mut body, mut in_rule) =
+            (Vec::new(), String::new(), String::new(), false);
+        for c in css.chars() {
+            match c {
+                // An at-rule's block holds rules, which are read as they come.
+                '{' if !in_rule && prelude.trim_start().starts_with('@') => prelude.clear(),
+                '{' if !in_rule => in_rule = true,
+                '}' if in_rule => {
+                    out.push((prelude.trim().to_string(), std::mem::take(&mut body)));
+                    prelude.clear();
+                    in_rule = false;
+                }
+                // The end of an at-rule's block.
+                '}' => prelude.clear(),
+                _ if in_rule => body.push(c),
+                _ => prelude.push(c),
+            }
+        }
+        out
+    }
+
+    /// The reader of the stylesheet sees a rule inside an `@media` block as it sees any other, and
+    /// leaves the comments out (finding P-M5 of round 1).
+    #[test]
+    fn the_stylesheet_reader_sees_the_rules_inside_a_media_block() {
+        let read: Vec<(String, String)> = rules(
+            "/* a { b } */ .a { color: red; } @media (max-width: 36rem) { .b, .c { display: none; } \
+             } .d { margin: 0; }",
+        )
+        .into_iter()
+        .map(|(selectors, body)| (selectors, body.trim().to_string()))
+        .collect();
+        let want = |s: &str, b: &str| (s.to_string(), b.to_string());
+        assert_eq!(
+            read,
+            [
+                want(".a", "color: red;"),
+                want(".b, .c", "display: none;"),
+                want(".d", "margin: 0;"),
+            ]
+        );
     }
 
     /// The viewer's progress is the card's main fact: in the text colour, where the lines of

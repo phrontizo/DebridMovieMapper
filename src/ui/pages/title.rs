@@ -17,8 +17,8 @@ use crate::tmdb_client::{is_youtube_key, ShowStatus};
 use crate::ui::html::{layout, list_form, title_path, Nav};
 use crate::ui::http::{media_code, page, safe_back, Form};
 use crate::ui::model::{
-    is_poster_file, load_library, next_episode_text, possessives, progress, progress_text,
-    reason_text, season_coming, short_date, Card, CardStatus, SeasonComing, Stage, UNKNOWN_TITLE,
+    is_poster_file, load_library, next_episode_text, possessives, progress_text, reason_text,
+    season_coming, short_date, Card, CardStatus, SeasonComing, Stage, UNKNOWN_TITLE,
 };
 use crate::ui::pages::watchlist::{fate_of, listed_since, Whose};
 use crate::ui::Ctx;
@@ -644,9 +644,11 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
     );
     let on_my_list = card.as_ref().is_some_and(|c: &Card| c.on_my_list);
     // The viewer's own line: how far they have got, as a card says it, when they list the title or
-    // have watched any of it.
-    let yours = progress(title.0.clone(), library.watch(&title), record.as_ref());
-    let yours = (on_my_list || yours.stage != Stage::NotStarted).then_some(yours.text);
+    // have watched any of it, and none when their watch state could not be read.
+    let yours = library
+        .viewer_progress(&title, record.as_ref())
+        .filter(|p| on_my_list || p.stage != Stage::NotStarted)
+        .map(|p| p.text);
     // A title on a list that the library holds no copy of, and that no search has missed, is
     // looked for at the next run, unless it has no IMDB id, which every search needs.
     let has_imdb_id = record
@@ -2450,6 +2452,63 @@ mod tests {
         assert_eq!(
             why_lines(&body),
             vec![format!("On Jo's list since {d10}, added here. Watched.")]
+        );
+        reads_as_a_page_should(&body);
+    }
+
+    /// A show Sam stopped partway through its first episode, and does not list, has Sam's line:
+    /// Sam has watched some of it (finding P-I1 of round 1). When Sam's watch state cannot be
+    /// read, the page leaves Sam's line out rather than say "Not started" (finding P-M2).
+    #[tokio::test]
+    async fn the_viewers_line_says_a_paused_episode_and_nothing_when_the_state_is_unread() {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        let store = &r.store;
+        let show = TitleRecord {
+            title: "Bravo".into(),
+            status: Some(ShowStatus::Returning),
+            episode_count: Some(8),
+            aired_episode_count: Some(8),
+            fetched_at: crate::now_unix_secs(),
+            details_version: crate::titles::TITLE_DETAILS_VERSION,
+            ..Default::default()
+        };
+        store.put_title(MediaType::Show, 2, show).await.unwrap();
+        let paused = WatchUpdate {
+            media_type: MediaType::Show,
+            tmdb_id: 2,
+            item: ItemWatch {
+                season: 1,
+                episode: 1,
+                played: false,
+                position_secs: 600,
+                last_played_at: Some(1_000),
+            },
+        };
+        store
+            .merge_watch(r.sam.id.clone(), vec![paused])
+            .await
+            .unwrap();
+        let (_, body) = r.page("/ui/title/s/2").await;
+        assert!(
+            body.contains(
+                r#"<p class="kind">Show (still running)</p><p class="progress">Partway through an episode</p>"#
+            ),
+            "{body}"
+        );
+        reads_as_a_page_should(&body);
+
+        // Listed, and with Sam's watch state unreadable: no line for Sam, and the entry's own.
+        listed(store, &r.sam, (MediaType::Show, 2), EntryOrigin::Ui, 10).await;
+        store.put_raw_watch_row(&r.sam.id, MediaType::Movie, 9, b"from a later build");
+        let (status, body) = r.page("/ui/title/s/2").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains(r#"class="progress""#), "{body}");
+        assert_eq!(
+            why_lines(&body),
+            vec![format!(
+                "On your list since {}, added here.",
+                short_date(10)
+            )]
         );
         reads_as_a_page_should(&body);
     }

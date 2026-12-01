@@ -172,13 +172,14 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         .and_then(|q| Form::parse(q.as_bytes()).ok())
         .and_then(|form| form.get("q").map(str::to_string));
     let query = query_of(raw.as_deref());
+    // With nothing searched for there are no cards, so nothing is read.
+    if query.is_empty() {
+        return search_page(&ctx, &query, html! {});
+    }
     let mut library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
         Ok(library) => library,
         Err(e) => return library_unreadable(&ctx, &e),
     };
-    if query.is_empty() {
-        return search_page(&ctx, &query, html! {});
-    }
     let tmdb = &ctx.app.tmdb_client;
     let (movies, shows) = tokio::join!(
         tmdb.search_movie(&query, None),
@@ -328,6 +329,23 @@ mod tests {
         assert!(f.asked().is_empty(), "{:?}", f.asked());
     }
 
+    /// With nothing searched for, the page reads nothing of the library, so lists that cannot be
+    /// read do not stop the form from showing (finding P-M6 of round 1).
+    #[tokio::test]
+    async fn an_empty_query_reads_nothing_of_the_library() {
+        let f = fixture(fake_tmdb(Some(MOVIE), Some(SHOW)).await).await;
+        f.store
+            .put_undecodable_list_row(crate::store::ListTable::Entries);
+        let (status, body) = f.get("/ui/search").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains(r#"<label for="q">Search for a film or show</label>"#),
+            "{body}"
+        );
+        assert!(!body.contains("could not be read"), "{body}");
+        assert!(f.asked().is_empty(), "{:?}", f.asked());
+    }
+
     #[tokio::test]
     async fn results_from_both_searches_are_merged_by_popularity() {
         let f = fixture(fake_tmdb(Some(MOVIE), Some(SHOW)).await).await;
@@ -401,7 +419,29 @@ mod tests {
         title(&f.store, MediaType::Movie, 10, "Movie Hit", None).await;
         list(&f.store, &sam, MediaType::Movie, 10, false).await;
         played(&f.store, &sam, MediaType::Movie, 10, &[(0, 0)], 1_000).await;
-        title(&f.store, MediaType::Show, 20, "Show Hit", None).await;
+        // A running show whose next episode airs in three days, which Jo lists and Sam does not.
+        let airs = crate::titles::utc_date(crate::now_unix_secs() + 3 * 86_400);
+        let day = chrono::NaiveDate::parse_from_str(&airs, "%Y-%m-%d")
+            .unwrap()
+            .format("%-d %b %Y")
+            .to_string();
+        let running = crate::titles::TitleRecord {
+            title: "Show Hit".into(),
+            status: Some(crate::tmdb_client::ShowStatus::Returning),
+            episode_count: Some(8),
+            aired_episode_count: Some(1),
+            next_episode: Some(crate::tmdb_client::NextEpisode {
+                season: 1,
+                episode: 2,
+                air_date: airs,
+            }),
+            fetched_at: crate::now_unix_secs(),
+            ..Default::default()
+        };
+        f.store
+            .put_title(MediaType::Show, 20, running)
+            .await
+            .unwrap();
         hold(&f.store, MediaType::Show, 20).await;
         list(&f.store, &jo, MediaType::Show, 20, false).await;
         played(&f.store, &jo, MediaType::Show, 20, &[(1, 1)], 1_000).await;
@@ -410,8 +450,16 @@ mod tests {
             card_of(&body, "Movie Hit").contains(r#"</h3><p class="progress">Watched</p>"#),
             "{body}"
         );
+        let show = card_of(&body, "Show Hit");
+        assert!(!show.contains(r#"class="progress""#), "{show}");
+        assert!(!show.contains(r#"class="coming""#), "{show}");
+        // Once Sam lists the show, its result says Sam's progress and what airs next.
+        list(&f.store, &sam, MediaType::Show, 20, false).await;
+        let (_, body) = f.get("/ui/search?q=hit").await;
         assert!(
-            !card_of(&body, "Show Hit").contains(r#"class="progress""#),
+            card_of(&body, "Show Hit").contains(&format!(
+                r#"</h3><p class="progress">Not started</p><p class="coming">S01E02 airs on {day}</p>"#
+            )),
             "{body}"
         );
     }

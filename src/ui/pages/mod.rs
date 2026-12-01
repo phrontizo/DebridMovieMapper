@@ -92,12 +92,18 @@ pub(crate) fn message(
     )
 }
 
+/// The page for an address that has none. A signed-in user is offered their watchlist; anyone
+/// else `/ui`, which sends each person where they belong: to sign-in, or to setup while it runs.
 pub(crate) fn not_found(user: Option<&UserRecord>) -> Response<Body> {
+    let way_on = match user {
+        Some(_) => home_link(),
+        None => html! { a href="/ui" { "Go to the start page." } },
+    };
     message(
         StatusCode::NOT_FOUND,
         user,
         "Not found",
-        html! { "There is no page at this address. " (home_link()) },
+        html! { "There is no page at this address. " (way_on) },
     )
 }
 

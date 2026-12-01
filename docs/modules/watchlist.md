@@ -24,7 +24,7 @@ Specials are ignored.
 `show_probably_finished` is the estimate used when an entry is created.
 It is true when the show has ended, TMDB lists a non-zero `episode_count`, and at least that many regular episodes are watched with no `counts_from`.
 `show_probably_finished_from` makes the same test over the regular episodes watched at or after a `counts_from`, and `show_probably_finished` is it with none.
-The watchlist page judges a kept show by it, since the episode monitor counts only those plays once the mark is cleared (`ui.md`).
+Only the tests call it with a `counts_from`; the watchlist page's note on a kept title follows the card's group instead (`ui.md`).
 `probably_finished` is the estimate for either type: `movie_finished` with no `counts_from` for a movie, `show_probably_finished` for a show.
 `users::finished_by_history`, the judgement a Jellyfin link makes, calls it and adds nothing.
 `counts_as_finished` decides whether an entry made or kept against a user's watch state counts from now: the title is `probably_finished`, or it is a show whose title record cannot tell (missing, or with no status or no episode count) and the user has watched one of its regular episodes.
