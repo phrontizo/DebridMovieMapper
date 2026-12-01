@@ -44,8 +44,13 @@ cargo test <test_name>
 # RD_API_TOKEN= (see the gate). --show-output prints a passing test's stderr, where a cleanup WARNING goes.
 cargo test --test lifecycle_test -- --ignored --show-output
 
-# Live-TMDB identification regression tests in the library crate (read-only; TMDB_API_KEY only)
-cargo test --lib -- --ignored
+# Live-TMDB identification regression tests in the library crate (read-only; TMDB_API_KEY only).
+# Name the module: the library's other ignored test is the browser suite below, which starts Docker.
+cargo test --lib identification -- --ignored
+
+# The browser suite: the web UI's pages in Chromium, Firefox and WebKit, with Playwright in Docker
+# (see "Browser suite" below). It needs Docker and nothing else, and is the gate's last step.
+cargo test --lib ui::browser -- --ignored --show-output
 
 # Read-only live identification and VFS test against every configured provider
 # (INTEGRATION_TEST_LIMIT, read only by integration_test, caps the torrents identified per account)
@@ -130,6 +135,7 @@ They read every token and key from the environment and `.env` (`common::token`),
 A test that needs a settings record, such as the account move's in `lifecycle_test`, builds one in its own temporary store from the token it read.
 `repair_integration_test` repairs live on both providers.
 The `protect_id` path (a transient failure after a same-id re-add) is covered only by `MockProvider` unit tests in `repair.rs`.
+The gate's last step is the browser suite (below), which reaches no live service and needs Docker.
 Do not commit if any test fails.
 (CI and the Docker build run with `--locked` — if you bump `Cargo.toml`, run `cargo test --locked` / `cargo build --locked` locally too so a stale `Cargo.lock` is caught before CI rather than silently updated.)
 - `lifecycle_test` is the cross-provider add→appears→delete→disappears check, plus per-provider `lifecycle_acquire_sintel_by_imdb_real_debrid` / `lifecycle_acquire_sintel_by_imdb_torbox` tests (sharing `run_acquire`) that exercise the SP1 `AcquisitionEngine` end-to-end against each live provider.
@@ -227,13 +233,55 @@ The server may be someone's home server, so the test prints counts only: users, 
 It never prints a name, a title, an id, a path, a date or the server's address, and its failure messages leave out the URL a request error would carry.
 `the_server_id_is_stable_across_two_reads` reads the server's id (`JellyfinClient::server_id`) twice, checks the two reads agree, and prints "ok" alone; no message formats the id.
 It is not part of the pre-commit gate.
-`cargo test --lib -- --ignored` runs the 10 live-TMDB identification regression tests in `src/identification.rs` (short-title disambiguation, collection-prefix stripping; the absolute-episode pack check is the offline `a_dash_coded_season_pack_is_identified_by_its_show_name`).
+`cargo test --lib identification -- --ignored` runs the 10 live-TMDB identification regression tests in `src/identification.rs` (short-title disambiguation, collection-prefix stripping; the absolute-episode pack check is the offline `a_dash_coded_season_pack_is_identified_by_its_show_name`).
 They are read-only and need only `TMDB_API_KEY` (they panic without it rather than skip); run them when changing `identification.rs`.
 They load `.env` through `crate::config::load_dotenv()`, so a `.env` it can't load fails them.
+The library holds one more ignored test, the browser suite's, so `cargo test --lib -- --ignored` with no name runs the suite in Docker as well as these.
 `test_all_rd_torrents.rs` and `test_media_generation.rs` skip when `RD_API_TOKEN` is unset or blank.
 `video_player_simulation.rs` only reads the account: every provider call goes through `common::ReadOnlyProvider`, which refuses `add_magnet`/`select_files`/`delete_torrent`, so the instant repair a failed read would trigger can't re-add (TorBox) or delete (Real-Debrid) a library torrent; such a read fails instead.
 Helpers shared by the live test binaries (`SINTEL_HASH`, `SINTEL_IMDB`, `ReadOnlyProvider`, `load_env`, `token`, `tmdb_client`, `find_ids_by_hash`, `INFO_NOT_FOUND_BACKOFF` (the 1/2/4 s 404 retry passed to `torrent_info_retrying_not_found`), the per-provider `label`/`token_var`/`client`/`provider_token`/`provider` (the token lookup with its skip line, and the client construction), `poll_until_listed`, `cleanup_by_hash`/`delete_by_hashes`/`cleanup_added`/`delete_ids_then_sweep` (with `AddedIds`/`record_added_id`/`forget_added_id`), `with_cleanup`, `preclean_sintel_candidates` (with the pure `sintel_leftovers`), `add_sintel_downloaded`, which takes an `&AddedIds` and records the new id right after the add, `encode_path_preserve_slashes`) live in `tests/common/mod.rs`.
 Every live test binary loads `.env` through `common::load_env` / `common::token` (enforced by `config::tests::live_tests_load_env_only_through_load_dotenv`, which also scans `src/*.rs` bar config.rs), so a `.env` line dotenvy can't parse fails the live tests instead of letting a test whose token sits below it skip and pass.
+
+## Browser suite
+
+`cargo test --lib ui::browser -- --ignored --show-output` loads the web UI's pages in real browsers.
+It needs Docker and nothing else: Node, Playwright and the browsers live in an image, and none of them lands on the host or in the repository's tree.
+The ignored test `ui::browser::the_pages_work_in_real_browsers` first checks that the Docker daemon answers, and fails with one sentence when it does not.
+It then serves the pages from fixtures on loopback, builds the image `dmm-ui-tests` from `ui-tests/`, and runs it with `--network host` as the invoking user, so the browsers reach the fixtures at `127.0.0.1` and everything the run writes belongs to that user.
+The container's output passes through, and the test fails when the container does.
+`docs/modules/ui.md` describes the fixtures and what the specs check.
+
+`ui-tests/` holds the `Dockerfile`, `package.json` and its lock, `playwright.config.js`, the shared helpers in `lib/` and the specs in `specs/`, all plain JavaScript modules with no build step.
+The image is built from `mcr.microsoft.com/playwright:v1.65.1-noble`, and `package.json` pins `@playwright/test` to the same release, 1.65.1, beside `@axe-core/playwright` 4.14.1, which `npm ci --ignore-scripts` installs while the image builds.
+To move to a newer Playwright, change the image's tag and the version in `package.json` together, then write the lock again inside the new image: `docker run --rm -v "$PWD/ui-tests":/w -w /w --user "$(id -u):$(id -g)" -e HOME=/tmp mcr.microsoft.com/playwright:<tag> npm install --package-lock-only --ignore-scripts`.
+The root `.dockerignore` leaves `ui-tests/` out of the product's build context, and the product's `Dockerfile` copies nothing from it.
+The image is built again on each run; with the base image and the npm layer in Docker's cache that takes seconds.
+
+Every spec runs in four projects.
+`chromium` and `firefox` are desktops at 1280 by 800.
+`iphone` is WebKit with Playwright's iPhone 13 profile: the phone's screen size, pixel density, touch input and Safari's user agent.
+It is the nearest thing to Safari on an iPhone, but it is WebKit's Linux build, with no iOS system font, no iOS form controls and no Safari toolbar.
+`android` is Chromium with Playwright's Pixel 10 profile, the newest Pixel profile of this release: an Android phone's screen size, pixel density, touch input and user agent.
+It is Chrome's engine on Linux and not an Android device: there is no on-screen keyboard, no Android system font and no Android browser toolbar.
+On both phone projects text takes the image's fonts, so a measured height can be a pixel or two off a real phone's.
+
+Everything the run writes goes under `target/ui-tests/` on the host.
+`report/index.html` is Playwright's HTML report, with a trace and a screenshot of each test that failed; open it in a browser.
+`results.json` holds the same in JSON, with the error of every test, also of one that failed as it was expected to.
+`results/` holds the traces and the screenshots of failed tests that the report links.
+`measure/<finding>-<project>.json` holds what the specs of the audit's findings measured: the failing colour pairs with their ratios, the controls under 44 pixels, the pages that scroll sideways and by how much.
+`shots/<project>/<light|dark>/<page>.png` is a full-length screenshot of every page of both scenarios, in light and in dark, for people to look at with any image viewer; nothing compares them with anything.
+Each run first deletes the screenshots the last run took.
+
+To run part of the suite while working, put Playwright's arguments in `UI_TESTS_ARGS`.
+`UI_TESTS_ARGS='--project=firefox lists.spec.js' cargo test --lib ui::browser -- --ignored --show-output` runs one spec in one browser, and `--grep '<part of a title>'` picks tests by name.
+The whole suite runs in about three minutes on a machine of eight cores, six browsers at a time; a machine of four cores, like a CI runner, runs two at a time.
+
+The specs of the audit's findings 1, 2, 3, 4, 9, 10 and 11 are marked with Playwright's `test.fail()` and carry the finding's number in their title.
+Each is expected to fail until the task that mends its finding removes the mark, and one that passes while marked fails the run.
+
+The `browsers` job in `.github/workflows/ci.yml` runs the suite on every push and pull request and keeps `target/ui-tests/` as the run's `ui-tests` artifact.
+`build-and-push` does not wait for it.
 
 ## THIRD-PARTY-NOTICES
 

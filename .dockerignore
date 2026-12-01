@@ -22,6 +22,8 @@ iter-*.err
 docs/
 examples/
 tests/
+# The browser suite builds its own image from ui-tests/ (docs/development.md).
+ui-tests/
 .claude/
 .github/
 rclone/

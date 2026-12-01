@@ -64,6 +64,7 @@ Each module has a page under `docs/modules/`, named after it.
 | `error.rs` | `AppError` (`thiserror`) |
 | `mapper.rs` | Library root, `now_unix_secs()` |
 | `test_log.rs`, `test_loopback.rs` | Test-only log capture and loopback HTTP server |
+| `ui/browser.rs` | Test-only scenarios the browser suite in `ui-tests/` loads, and the ignored test that runs it in Docker |
 
 ## Background tasks (the scheduler model, SP2)
 

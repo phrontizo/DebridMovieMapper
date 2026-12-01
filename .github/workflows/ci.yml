@@ -74,6 +74,34 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
+  # The browser suite: the ignored Rust test `ui::browser` serves the pages from fixtures and runs
+  # Playwright in its Docker image (ui-tests/), which loads them in Chromium, Firefox and WebKit.
+  # build-and-push does not wait on it: whether a red browser suite should stop an image from being
+  # published is the owner's decision.
+  browsers:
+    needs: lint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run the browser suite
+        run: cargo test --locked --lib ui::browser -- --ignored --show-output
+
+      # The report, the traces of failed tests, the measurements and the screenshots.
+      - name: Keep what the suite wrote
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ui-tests
+          path: target/ui-tests/
+          if-no-files-found: ignore
+
   # Builds on the oldest supported compiler, the Dockerfile's rust:<version>-slim image, so a pull
   # request fails here rather than in the post-merge Docker build when it locks a dependency that
   # needs a newer rustc or uses a language feature stabilised after that version (clippy's

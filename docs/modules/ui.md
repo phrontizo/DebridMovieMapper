@@ -866,3 +866,50 @@ The library, watchlist, title, finished titles and setup library pages say "acco
 It refuses "provider" in any form, and lets a page use no name that holds one of the words it refuses.
 `assert_wording_naming` takes the names a page may use: `SETTINGS_NAMES` (Real-Debrid) for the Settings page and setup's connections screen, and `ABOUT_NAMES` (DebridMovieMapper, Real-Debrid and Torrentio) for the About page.
 The tests of every page call one of them on the pages they draw, the pages that answer a failure included.
+
+## The browser suite
+
+The tests above call each route in-process and check its markup.
+The browser suite loads the pages in Chromium, Firefox and WebKit, so it also checks the stylesheet's layout, `app.js` and the phone widths.
+Its specs are in `ui-tests/`, and `browser.rs`, a test-only module (`#[cfg(test)] mod browser`), serves the pages they load; `docs/development.md` says how to run it.
+
+`browser.rs` holds one ignored test, `the_pages_work_in_real_browsers`, which builds the suite's Docker image and runs Playwright in it against a control endpoint on loopback.
+A spec file asks that endpoint for a fresh scenario before its first test in each worker, with `POST /scenario/household` or `POST /scenario/setup`, so it starts from a known state whatever ran before it and in whichever browser.
+The answer is JSON: the scenario's address, the users with their passwords, a session for the admin and one for a member, and each title's page and name.
+Each scenario is the real `UiService` on a loopback port of its own, over an in-memory store built in code as the page tests build theirs (`test_support::before_setup_on`).
+Every outside service is a stub on loopback, so a scenario reads nothing from the environment or `.env` and sends nothing to TMDB, a debrid service, Jellyfin or Trakt.
+The browsers ask for `127.0.0.1`, an IP literal, which the `Host` check always accepts, so the scenarios set no `UI_ALLOWED_HOSTS`.
+A path outside `/ui` answers 404 there.
+
+The `household` scenario has setup finished and three users: the admin Alex and the members Jo and James, two names with one initial.
+Its library holds a film all three list; one Alex took off their list yesterday, which is on no list and leaving; one Jo listed that the library does not hold yet; one a search has not found; one Alex keeps forever; a copy that holds three films; an item DMM could not identify; a film with a very long name, one with no poster and one whose poster answers 404.
+It also holds an ended show Alex has watched to the end, which is a row of the Finished titles page; a show under way with 6 of its 12 aired episodes watched; a running show whose next season has a day; and a show whose one copy is still downloading, at 42%.
+Alex's watchlist has an entry in "Left your list in the last 7 days".
+The stub of TMDB finds five titles for "harbour", none for "zzzz", and refuses "fail" with a 401, which the client does not retry.
+It answers the details of the titles the library does not hold, and its image host draws every poster as a plain coloured rectangle, a PNG the module writes itself, and answers 404 for `missing.jpg`.
+The release search offers one 1080p release for any title, so a title's availability box has an answer.
+The `setup` scenario is a database in which setup has not started: the settings record an environment with the stubs' TorBox token and TMDB key would seed, three films in the library with the first read done, and a stored Trakt name, `sam`, whose lists hold two of the films, one of them watched.
+Walked with its suggestions, setup shows each of its eight screens, and the finished titles screen offers that one film.
+The connections screen's tests of the token and the key go to a stub (`Connections::send_to`).
+`browser.rs` also has ordinary tests, which check in-process that the scenarios hold what the specs rely on.
+
+The specs check, in each of the four projects, that:
+
+- every page of the household, as the admin and as a member, loads with status 200 and the content security policy above, with no console error, no refused request and no violation of the policy, and with the stylesheet and the script from their fingerprinted addresses;
+- a wrong password is refused, the right one leads to `/ui/library` or to the page asked for, and signing out leads back to sign-in;
+- a search finds titles, a title added is on My watchlist, removed it is under "Left your list in the last 7 days", and "Put back" returns it;
+- the Grid and Rows switch changes the view, and the choice survives a reload;
+- a title's page fills its "What is available to download" box from the fragment route;
+- a poster whose address fails becomes the plain block with the title's name, on a title's page and on a card;
+- a second press of a submit button sends no second request;
+- with JavaScript off the pages load, a form posts and redirects, the view switch is absent and the availability link works as a plain link;
+- setup can be walked from its first screen to "Finish setup", after which its admin signs in;
+- a Settings save the page refuses marks the refused field and says why beside it.
+
+The pages keep the policy they send.
+Playwright's own scripts and axe run through each browser's debugging protocol, which the policy does not govern, so no spec loosens it.
+A violation is caught with the `securitypolicyviolation` event, from a script Playwright adds to each document, and one spec sets a violation off on purpose to show it is caught.
+
+The specs for findings 1, 2, 3, 4, 9, 10 and 11 of the audit of 30 November 2026 measure what the audit could only work out from the stylesheet: the contrast of the text, the edges of the controls, the size of touch targets on a phone, the names behind the listers' initials, the focus outline of a refused Settings field, what a phone shows of a title's page on its first screen, and the pages that scroll sideways at 320 and 360 pixels.
+Each is marked as expected to fail, and keeps what it measured in `target/ui-tests/measure/`.
+A screenshot spec saves every page of both scenarios in each project, in light and in dark.

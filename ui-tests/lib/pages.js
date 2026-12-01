@@ -1,0 +1,52 @@
+// The pages of the household scenario, each with a name for the screenshots and the measurements,
+// its address in a scenario `s`, and whether a member (not an admin) can open it.
+
+/** The content security policy every UI response carries (docs/modules/ui.md). */
+export const POLICY =
+  "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; " +
+  "form-action 'self'; frame-ancestors 'none'";
+
+/** The one poster whose address fails on purpose: its 404 is the household's, not a fault. */
+export const BROKEN_POSTER = '/ui/posters/w342/missing.jpg';
+
+/** The titles of the household, by the name the control endpoint gives each. */
+export const TITLES = [
+  'listed',
+  'leaving',
+  'fetching',
+  'not_found',
+  'kept',
+  'collection',
+  'long_name',
+  'no_poster',
+  'broken_poster',
+  'ended',
+  'under_way',
+  'season_coming',
+  'downloading',
+  'search_only',
+];
+
+const page = (name, path, member = true) => ({ name, path, member });
+
+/** Every page a signed-in user of the household can load with status 200. */
+export const householdPages = [
+  page('library', () => '/ui/library'),
+  page('library-leaving', () => '/ui/library?show=leaving'),
+  page('watchlist', () => '/ui/watchlist'),
+  page('search', () => '/ui/search'),
+  page('search-several', (s) => `/ui/search?q=${s.searches.several}`),
+  page('search-none', (s) => `/ui/search?q=${s.searches.none}`),
+  page('search-failing', (s) => `/ui/search?q=${s.searches.failing}`),
+  ...TITLES.map((key) => page(`title-${key.replaceAll('_', '-')}`, (s) => s.titles[key].path)),
+  page('users', () => '/ui/users', false),
+  page('finished', () => '/ui/finished', false),
+  page('settings', () => '/ui/settings', false),
+  page('about', () => '/ui/about'),
+];
+
+/** The sign-in page, which the household shows to anyone signed out. */
+export const signInPage = page('signin', () => '/ui/signin');
+
+/** The page an address with no page answers, with status 404. */
+export const notFoundPage = page('not-found', () => '/ui/no-such-page');

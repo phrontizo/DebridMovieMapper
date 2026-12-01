@@ -8,6 +8,8 @@
 //! headers `http::harden` adds, among them a content security policy that allows only the
 //! service's own files and refuses framing.
 
+#[cfg(test)]
+mod browser;
 pub(crate) mod html;
 pub(crate) mod http;
 pub(crate) mod model;

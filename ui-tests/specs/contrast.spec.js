@@ -1,0 +1,94 @@
+// Findings 1 and 2 of the audit, which it could only work out from the stylesheet: the contrast
+// of text, and of the edges of the controls, on every page of both scenarios, in light and in dark.
+// Each is expected to fail until the task that mends its finding removes the mark.
+import { test, expect } from '@playwright/test';
+import AxeBuilder from '@axe-core/playwright';
+import { controlEdges } from '../lib/inpage.js';
+import { keep } from '../lib/measure.js';
+import { scenario } from '../lib/scenario.js';
+import { SURVEY_TIMEOUT, loadImages, surveyEveryPage, theme } from '../lib/survey.js';
+
+const s = scenario(test, 'household');
+
+/** `items` grouped by `key`, each group with its count and the pages it was seen on. */
+function grouped(items, key) {
+  const groups = new Map();
+  for (const item of items) {
+    const k = key(item);
+    const group = groups.get(k) ?? { ...item, count: 0, pages: [] };
+    group.count += 1;
+    if (!group.pages.includes(item.page)) group.pages.push(item.page);
+    groups.set(k, group);
+  }
+  return [...groups.values()].map(({ page, ...rest }) => rest);
+}
+
+test.fail('finding 1: axe finds no colour contrast violation on any page, in light and in dark', async ({ page, context }, testInfo) => {
+  test.setTimeout(SURVEY_TIMEOUT);
+  const violations = [];
+  const incomplete = [];
+  await surveyEveryPage(page, context, s, async (name) => {
+    await loadImages(page);
+    for (const scheme of ['light', 'dark']) {
+      await theme(page, scheme);
+      const results = await new AxeBuilder({ page }).withRules(['color-contrast']).analyze();
+      for (const [list, into] of [
+        [results.violations, violations],
+        [results.incomplete, incomplete],
+      ]) {
+        for (const node of list.flatMap((rule) => rule.nodes)) {
+          const d = node.any[0]?.data ?? {};
+          into.push({
+            page: name,
+            scheme,
+            element: node.target.join(' '),
+            html: node.html.slice(0, 120),
+            text: d.fgColor,
+            background: d.bgColor,
+            ratio: d.contrastRatio,
+            needed: d.expectedContrastRatio,
+            fontSize: d.fontSize,
+            fontWeight: d.fontWeight,
+            why: d.messageKey,
+          });
+        }
+      }
+    }
+    await theme(page, 'light');
+  });
+  await keep(testInfo, 'finding-1', {
+    pairs: grouped(violations, (v) => `${v.scheme} ${v.text} ${v.background} ${v.fontSize} ${v.fontWeight}`).map(
+      ({ element, html, why, ...pair }) => ({ ...pair, example: html }),
+    ),
+    unchecked: grouped(incomplete, (v) => `${v.scheme} ${v.why} ${v.element}`).map(({ why, element, scheme, count, pages }) => ({
+      why,
+      element,
+      scheme,
+      count,
+      pages,
+    })),
+    violations,
+  });
+  expect(violations).toEqual([]);
+});
+
+test.fail('finding 2: the edge of every text box, select and plain button has 3 to 1 against what is behind it, in light and in dark', async ({ page, context }, testInfo) => {
+  test.setTimeout(SURVEY_TIMEOUT);
+  const edges = [];
+  await surveyEveryPage(page, context, s, async (name) => {
+    for (const scheme of ['light', 'dark']) {
+      await theme(page, scheme);
+      for (const edge of await page.evaluate(controlEdges)) edges.push({ page: name, scheme, ...edge });
+    }
+    await theme(page, 'light');
+  });
+  const faint = edges.filter((e) => e.kind !== 'filled button' && e.ratio < 3);
+  await keep(testInfo, 'finding-2', {
+    pairs: grouped(faint, (e) => `${e.scheme} ${e.kind} ${e.border} ${e.fill} ${e.behind}`).map(
+      ({ name, ...pair }) => ({ ...pair, example: name }),
+    ),
+    measured: edges.length,
+    faint,
+  });
+  expect(faint).toEqual([]);
+});

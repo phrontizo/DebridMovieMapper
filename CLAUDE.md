@@ -17,7 +17,7 @@ RD_API_TOKEN=<token> TMDB_API_KEY=<key> cargo run
 rm -f target/smoke.db && RD_API_TOKEN= TORBOX_API_KEY=<test-account-key> TMDB_API_KEY=<key> DB_PATH=target/smoke.db UPGRADE_INTERVAL_SECS=0 cargo run
 
 cargo test                       # unit tests, no API tokens needed
-cargo test --lib -- --ignored    # live TMDB identification tests, read-only, TMDB_API_KEY only
+cargo test --lib identification -- --ignored   # live TMDB identification tests, read-only, TMDB_API_KEY only
 
 docker compose up -d             # runs the published :latest image, not this checkout
 
@@ -76,6 +76,7 @@ The modules, by area (`docs/architecture.md` has a table of what each holds):
 - `docs/design/watchlists.md`: the list rules, watch state, users, first-start setup and the tables.
 - `docs/design/account-mirror.md`: how pre-existing torrents become owned records, and what may remove them.
 - `docs/design/database.md`: which open failures recreate the database and which fail startup.
+- `DESIGN.md`: the owner's direction for the web UI and its wording rules.
 - `docs/superpowers/`: designs and plans of the watchlists web UI, whose "Stages" section records later stages, and of the Settings page, whose numbered rules the code cites; older ones are in git history.
 
 ## Rules that hold across modules
@@ -115,10 +116,11 @@ cargo test --locked \
   && cargo test --test lifecycle_test -- --ignored --show-output \
   && cargo test --test probe_integration_test -- --ignored --show-output \
   && cargo test --test repair_integration_test -- --ignored --show-output \
-  && INTEGRATION_TEST_LIMIT=10 cargo test --test integration_test -- --ignored
+  && INTEGRATION_TEST_LIMIT=10 cargo test --test integration_test -- --ignored \
+  && cargo test --lib ui::browser -- --ignored --show-output
 ```
 
-The live binaries share the provider accounts and their rate limits, so they run one after another. `lifecycle_test`, `probe_integration_test` and `repair_integration_test` add and delete a Creative-Commons *Sintel* torrent in whatever account the token names and clean up after themselves; if a `WARNING: live-test cleanup may have left a torrent behind` line appears on stderr, delete the torrent it names by hand. `integration_test` only reads the account. A provider whose token is unset or blank is skipped.
+The live binaries share the provider accounts and their rate limits, so they run one after another. `lifecycle_test`, `probe_integration_test` and `repair_integration_test` add and delete a Creative-Commons *Sintel* torrent in whatever account the token names and clean up after themselves; if a `WARNING: live-test cleanup may have left a torrent behind` line appears on stderr, delete the torrent it names by hand. `integration_test` only reads the account. A provider whose token is unset or blank is skipped. `ui::browser` loads the pages in real browsers and needs only Docker.
 
 When adding or changing a feature, update the integration tests to cover the new behaviour. They are the final gate before a commit.
 

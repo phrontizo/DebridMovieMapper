@@ -1,0 +1,10 @@
+{
+  "name": "dmm-ui-tests",
+  "private": true,
+  "description": "The browser suite of DMM's web UI. It runs only inside its Docker image; see docs/development.md.",
+  "type": "module",
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "@playwright/test": "1.65.1"
+  }
+}
