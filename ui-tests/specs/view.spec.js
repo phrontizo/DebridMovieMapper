@@ -13,14 +13,17 @@ test('the view switch changes the view and the choice survives a reload', async 
   await expect(view).toBeVisible();
   await expect(titles).toHaveClass(/\bgrid\b/);
   await expect(view.getByRole('button', { name: 'Grid' })).toHaveAttribute('aria-pressed', 'true');
+  // The grid shows the reason line, which names who lists a title, and leaves out the quality.
+  await expect(page.locator('.titles .reason').first()).toBeVisible();
+  await expect(page.locator('.titles .detail').first()).toBeHidden();
 
   await view.getByRole('button', { name: 'Rows' }).click();
   await expect(titles).toHaveClass(/\brows\b/);
   await expect(titles).not.toHaveClass(/\bgrid\b/);
   await expect(view.getByRole('button', { name: 'Rows' })).toHaveAttribute('aria-pressed', 'true');
   await expect(view.getByRole('button', { name: 'Grid' })).toHaveAttribute('aria-pressed', 'false');
-  // The reason line, hidden in the grid, is written out in rows.
-  await expect(page.locator('.titles .reason').first()).toBeVisible();
+  // The quality of a copy, hidden in the grid, is written out in rows.
+  await expect(page.locator('.titles .detail').first()).toBeVisible();
 
   await page.reload();
   await expect(titles).toHaveClass(/\brows\b/);

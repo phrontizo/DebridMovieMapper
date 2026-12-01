@@ -85,10 +85,13 @@ pub(crate) fn table(rows: &[Row], link: bool) -> Markup {
                 tbody {
                     @for row in rows {
                         tr {
+                            // The tick sits in a label that fills its cell, so a finger has room.
                             td {
-                                input type="checkbox" name="title"
-                                    value=(title_value(&row.title.0, row.title.1))
-                                    checked aria-label=(format!("Take {} off the lists", row.name));
+                                label.cell {
+                                    input type="checkbox" name="title"
+                                        value=(title_value(&row.title.0, row.title.1))
+                                        checked aria-label=(format!("Take {} off the lists", row.name));
+                                }
                             }
                             td {
                                 @if link {
@@ -591,7 +594,8 @@ mod tests {
              partway through it. A title someone keeps forever, or a show that is still running, \
              is never listed.",
             r#"<form method="post" action="/ui/finished">"#,
-            r#"<input type="checkbox" name="title" value="m.1" checked"#,
+            // The tick sits in a label that fills its cell, so a finger has room (finding 3).
+            r#"<td><label class="cell"><input type="checkbox" name="title" value="m.1" checked aria-label="Take Alpha off the lists"></label></td>"#,
             r#"<a href="/ui/title/m/1">Alpha</a> (2010)"#,
             "<td>Film</td>",
             "<td>Alex, Jo</td>",

@@ -1,11 +1,12 @@
 // Finding 4 of the audit: in grid view, the name of each person who lists a title is in the card's
-// text that assistive technology reads, and can be read without a pointer. The spec keeps what it
-// measured and only then marks itself as expected to fail, until the task that mends the finding
-// removes the mark.
+// text that assistive technology reads, and can be read without a pointer. The letters in circles
+// are decoration, hidden from assistive technology, with no `title` to rely on. The spec keeps what
+// it measured before its final assertion.
 //
-// What assistive technology reads of a card is taken from Playwright's snapshot of its
-// accessibility tree, which leaves out what is not shown, such as the reason line the grid hides,
-// and a `title` attribute, which shows only to a pointer that rests on it.
+// Who lists each title comes from the household itself, not from the page. What assistive
+// technology reads of a card is taken from Playwright's snapshot of its accessibility tree, which
+// leaves out what is not shown, and a `title` attribute, which shows only to a pointer that rests
+// on it.
 import { test, expect } from '@playwright/test';
 import { keep } from '../lib/measure.js';
 import { at, scenario, signIn } from '../lib/scenario.js';
@@ -15,7 +16,9 @@ const s = scenario(test, 'household');
 const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 test('finding 4: in grid view each lister is named in what assistive technology reads of the card', async ({ page, context }, testInfo) => {
+  const byPath = new Map(Object.values(s.titles).map((t) => [t.path, t]));
   const unnamed = [];
+  const circles = [];
   let checked = 0;
   for (const who of ['admin', 'member']) {
     await context.clearCookies();
@@ -27,10 +30,21 @@ test('finding 4: in grid view each lister is named in what assistive technology 
       const lists = await page.locator('.titles').all();
       expect(lists.length, path).toBeGreaterThan(0);
       for (const list of lists) await expect(list).toHaveClass(/\bgrid\b/);
-      for (const card of await page.locator('.titles .card').filter({ has: page.locator('.initial') }).all()) {
+      for (const card of await page.locator('.titles .card').all()) {
+        const link = card.locator('.name a');
+        if ((await link.count()) === 0) continue;
+        const title = byPath.get(await link.getAttribute('href'));
+        const initials = await card.locator('.initial').evaluateAll((spans) =>
+          spans.map((span) => ({ title: span.getAttribute('title'), hidden: !!span.closest('[aria-hidden="true"]') })),
+        );
+        const listers = title?.listers ?? [];
+        // A circle for each lister, each one decoration.
+        if (initials.length !== listers.length || initials.some((i) => i.title !== null || !i.hidden)) {
+          circles.push({ viewer, page: path, title: title?.name ?? (await link.innerText()), listers, initials });
+        }
+        if (listers.length === 0) continue;
         const read = await card.ariaSnapshot();
-        const title = (await card.locator('.name').innerText()).trim();
-        for (const name of await card.locator('.initial').evaluateAll((spans) => spans.map((span) => span.title))) {
+        for (const name of listers) {
           checked += 1;
           const named = new RegExp(`\\b${escape(name)}\\b`).test(read);
           // The viewer's own entry is told as "your list", which says whose it is as well.
@@ -39,7 +53,7 @@ test('finding 4: in grid view each lister is named in what assistive technology 
             unnamed.push({
               viewer,
               page: path,
-              title,
+              title: title.name,
               lister: name,
               read: read
                 .split('\n')
@@ -57,8 +71,9 @@ test('finding 4: in grid view each lister is named in what assistive technology 
     unnamedViewers: unnamed.filter((u) => u.lister === u.viewer).length,
     unnamedOthers: unnamed.filter((u) => u.lister !== u.viewer).length,
     cards: unnamed,
+    circles,
   });
   expect(checked).toBeGreaterThan(0);
-  test.fail(true, 'finding 4');
   expect(unnamed).toEqual([]);
+  expect(circles).toEqual([]);
 });

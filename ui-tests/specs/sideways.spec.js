@@ -1,13 +1,15 @@
-// Finding 11 of the audit, in two specs, at 320 and at 360 pixels wide. The first: no page scrolls
+// Finding 11 of the audit, at 320 and at 360 pixels wide. The first spec: no page scrolls
 // sideways, which setup's users and Trakt tables, each in a box that scrolls on its own, mend. The
-// second: no box that scrolls on its own hides a control, as the users page's table does. Each
-// keeps what it measured and checks that it measured something; the second then marks itself as
-// expected to fail, until the task that mends the rest of the finding removes the mark.
+// second: no box that scrolls or clips sideways hides a control, as the users page's table did.
+// Each keeps what it measured and checks that it measured something. The third: the users page,
+// setup's users table and setup's library step draw a block for each user or title, in which
+// every control can be reached and every form and tick is labelled.
 import { test, expect } from '@playwright/test';
-import { hiddenControls, sidewaysScroll } from '../lib/inpage.js';
+import { hiddenControls, reachableControls, sidewaysScroll } from '../lib/inpage.js';
 import { keep } from '../lib/measure.js';
-import { scenario } from '../lib/scenario.js';
+import { at, scenario, signIn, start } from '../lib/scenario.js';
 import { SURVEY_TIMEOUT, surveyEveryPage } from '../lib/survey.js';
+import { walkSetup } from '../lib/setup.js';
 
 const s = scenario(test, 'household');
 
@@ -34,16 +36,18 @@ test('finding 11: at 320 and 360 pixels wide no page scrolls sideways', async ({
   expect(wide).toEqual([]);
 });
 
-test('finding 11: at 320 and 360 pixels wide no box that scrolls on its own hides a control', async ({ page, context }, testInfo) => {
+test('finding 11: at 320 and 360 pixels wide no box that scrolls or clips sideways hides a control', async ({ page, context }, testInfo) => {
   test.setTimeout(SURVEY_TIMEOUT);
   const size = page.viewportSize();
   const hidden = [];
   let boxes = 0;
+  let checked = 0;
   await surveyEveryPage(page, context, s, async (name) => {
     for (const width of WIDTHS) {
       await page.setViewportSize({ width, height: size.height });
       const m = await page.evaluate(hiddenControls);
       boxes += m.boxes;
+      checked += m.checked;
       for (const control of m.hidden) hidden.push({ page: name, width, ...control });
     }
     await page.setViewportSize(size);
@@ -57,8 +61,64 @@ test('finding 11: at 320 and 360 pixels wide no box that scrolls on its own hide
     if (!line.names.includes(h.name)) line.names.push(h.name);
     lines.set(key, line);
   }
-  await keep(testInfo, 'finding-11-hidden', { boxes, byBox: [...lines.values()], hidden });
-  expect(boxes).toBeGreaterThan(0);
-  test.fail(true, 'finding 11');
+  await keep(testInfo, 'finding-11-hidden', { boxes, checked, byBox: [...lines.values()], hidden });
+  // Some controls were inside such a box: the tables' wrappers and the posters hold some.
+  expect(checked).toBeGreaterThan(0);
   expect(hidden).toEqual([]);
+});
+
+/** How the users or titles of the table on the page are drawn, and whether each is labelled. */
+function tableBlocks() {
+  const rows = [...document.querySelectorAll('main table.list tbody tr')];
+  const label = (cell) => getComputedStyle(cell, '::before').content.replace(/^"|"$/g, '');
+  return rows.map((row) => ({
+    display: getComputedStyle(row).display,
+    // Each cell that holds a select, a text box or a tick, with the words that label it in the
+    // block. A button says what it does, so a cell of a button alone needs no label.
+    cells: [...row.cells]
+      .filter((cell) => cell.querySelector('select, input:not([type="hidden"])'))
+      .map((cell) => ({
+        label: label(cell),
+        ticks: [...cell.querySelectorAll('input[type="checkbox"]')].map((box) => (box.closest('label')?.innerText ?? '').trim()),
+      })),
+  }));
+}
+
+test('finding 11: under 40 rem the users page and setup draw a block for each user or title, with every control reachable and labelled', async ({ page, context }, testInfo) => {
+  test.setTimeout(SURVEY_TIMEOUT);
+  const size = page.viewportSize();
+  const unreached = [];
+  const unlabelled = [];
+  const measured = {};
+  const check = async (name, stacked) => {
+    for (const width of WIDTHS) {
+      await page.setViewportSize({ width, height: size.height });
+      const controls = await page.evaluate(reachableControls);
+      measured[`${name} ${width}`] = controls.length;
+      for (const c of controls) if (!c.reached) unreached.push({ page: name, width, ...c });
+      for (const row of await page.evaluate(tableBlocks)) {
+        if (stacked && row.display !== 'block') unlabelled.push({ page: name, width, display: row.display });
+        for (const cell of row.cells) {
+          // A cell of forms is labelled by its column's name; a cell of ticks by each tick's words.
+          if (cell.ticks.length > 0) {
+            for (const tick of cell.ticks) if (!tick) unlabelled.push({ page: name, width, tick: 'no words' });
+          } else if (stacked && (!cell.label || cell.label === 'none' || cell.label === 'normal')) {
+            unlabelled.push({ page: name, width, cell: 'no label' });
+          }
+        }
+      }
+    }
+    await page.setViewportSize(size);
+  };
+  await signIn(context, s, 'admin');
+  await page.goto(at(s, '/ui/users'));
+  await check('users', true);
+  await walkSetup(page, await start('setup'), async (name) => {
+    if (name === 'setup-users' || name === 'setup-library') await check(name, true);
+  });
+  await keep(testInfo, 'finding-11-blocks', { measured, unreached, unlabelled });
+  expect(Object.keys(measured)).toHaveLength(6);
+  for (const n of Object.values(measured)) expect(n).toBeGreaterThan(0);
+  expect(unreached).toEqual([]);
+  expect(unlabelled).toEqual([]);
 });

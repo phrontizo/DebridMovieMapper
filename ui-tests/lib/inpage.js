@@ -165,10 +165,12 @@ export function sidewaysScroll() {
 }
 
 /**
- * Every control that a container scrolling on its own hides, in part or whole, at the scroll it
- * shows when the page loads: a button, a link, a select, a text box or a checkbox that reaches
- * past the box's left or right edge. Also how many such boxes the page has, whether or not they
- * hide anything.
+ * Every control that a container hides, in part or whole, at the scroll it shows when the page
+ * loads: a button, a link, a select, a text box or a checkbox that reaches past the left or right
+ * edge of a box that scrolls on its own (`overflow-x` of `auto` or `scroll`) or clips what it
+ * holds (`hidden` or `clip`). Only a control that reaches past that edge counts, so a poster or a
+ * card that clips nothing hides nothing. Also how many such boxes the page has and how many
+ * controls inside them were checked, whether or not they hide anything.
  */
 export function hiddenControls() {
   const visible = (el) => {
@@ -183,15 +185,17 @@ export function hiddenControls() {
       .trim()
       .slice(0, 60);
   const boxes = [...document.body.querySelectorAll('*')].filter(
-    (el) => ['auto', 'scroll'].includes(getComputedStyle(el).overflowX) && visible(el),
+    (el) => ['auto', 'scroll', 'hidden', 'clip'].includes(getComputedStyle(el).overflowX) && visible(el),
   );
   const hidden = [];
+  let checked = 0;
   for (const box of boxes) {
     const edge = box.getBoundingClientRect();
     const left = edge.left + box.clientLeft;
     const right = left + box.clientWidth;
     for (const control of box.querySelectorAll('button, a[href], select, input:not([type="hidden"]), textarea')) {
       if (!visible(control)) continue;
+      checked += 1;
       const r = control.getBoundingClientRect();
       const by = Math.max(0, r.right - right, left - r.left);
       if (by > 0.5) {
@@ -205,5 +209,49 @@ export function hiddenControls() {
       }
     }
   }
-  return { boxes: boxes.length, hidden };
+  return { boxes: boxes.length, checked, hidden };
+}
+
+/**
+ * Whether every control in `main` can be reached at this width without scrolling sideways: each
+ * visible button, link, select, text box and checkbox that assistive technology is not told to
+ * skip, with whether it reaches past the window's left or right edge, or past the edge of a box
+ * around it that scrolls or clips sideways.
+ */
+export function reachableControls() {
+  const width = document.documentElement.clientWidth;
+  const visible = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility === 'visible';
+  };
+  const nameOf = (el) =>
+    (el.getAttribute('aria-label') || el.labels?.[0]?.textContent || el.textContent || el.getAttribute('name') || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 60);
+  const clippedBy = (el, r) => {
+    for (let a = el.parentElement; a && a !== document.body; a = a.parentElement) {
+      if (getComputedStyle(a).overflowX === 'visible') continue;
+      const edge = a.getBoundingClientRect();
+      const left = edge.left + a.clientLeft;
+      if (r.left < left - 0.5 || r.right > left + a.clientWidth + 0.5) return a;
+    }
+    return null;
+  };
+  const controls = document.querySelectorAll(
+    'main button, main a[href], main select, main input:not([type="hidden"]), main textarea',
+  );
+  return [...controls]
+    .filter((el) => visible(el) && !el.closest('[aria-hidden="true"]'))
+    .map((el) => {
+      const r = el.getBoundingClientRect();
+      const box = clippedBy(el, r);
+      return {
+        control: el.tagName.toLowerCase() + (el.type ? `[${el.type}]` : ''),
+        name: nameOf(el),
+        left: Math.round(r.left),
+        right: Math.round(r.right),
+        reached: r.left >= -0.5 && r.right <= width + 0.5 && !box,
+      };
+    });
 }

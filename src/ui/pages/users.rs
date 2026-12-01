@@ -495,8 +495,10 @@ async fn list_page(
                     @if matches!(jellyfin, JellyfinUsers::Unreadable) {
                         p.problem { (JELLYFIN_UNREADABLE) }
                     }
+                    // Under 40 rem the table is a block for each user (`stack`), each cell under the
+                    // name of its column, so that no form hides past the edge of a phone.
                     div.scroll {
-                        table.list {
+                        table.list.stack {
                             thead {
                                 tr {
                                     th { "Name" }
@@ -600,7 +602,8 @@ fn webhook_section(origin: Option<&str>, secret: Option<&str>) -> Markup {
 }
 
 /// One user's row: their name, role, password and link, each with the form that changes it, the
-/// size of their watchlist, and the way to remove them.
+/// size of their watchlist, and the way to remove them. Each cell but the name and the way to
+/// remove names its column (`data-label`), which a narrow screen shows above it.
 fn user_row(
     u: &UserRecord,
     me: &UserRecord,
@@ -614,7 +617,7 @@ fn user_row(
                 (u.name)
                 @if u.id == me.id { " " span.dim { "(you)" } }
             }
-            td {
+            td data-label="Role" {
                 form.row method="post" action=(format!("{base}/role")) {
                     select name="role" aria-label=(format!("Role of {}", u.name)) {
                         option value="user" selected[u.role == Role::User] { "User" }
@@ -623,7 +626,7 @@ fn user_row(
                     button type="submit" { "Change" }
                 }
             }
-            td {
+            td data-label="Own password" {
                 @if u.password_hash.is_some() { "Has one" } @else { span.dim { "None" } }
                 form.row method="post" action=(format!("{base}/password")) {
                     input type="password" name="password" minlength=(MIN_PASSWORD_CHARS)
@@ -639,7 +642,7 @@ fn user_row(
                 }
             }
             @if !matches!(jellyfin, JellyfinUsers::NotConfigured) {
-                td {
+                td data-label="Jellyfin account" {
                     @match (&u.jellyfin_user_id, &u.jellyfin_username) {
                         (Some(_), Some(name)) => (name),
                         (Some(id), None) => (id),
@@ -650,7 +653,7 @@ fn user_row(
                     }
                 }
             }
-            td {
+            td data-label="Watchlist" {
                 @match size {
                     Some(0) => span.dim { "No titles" },
                     Some(n) => (titles(n)),
@@ -1638,15 +1641,43 @@ mod tests {
             let at = row
                 .find(r#"action="/ui/users/a1a1a1a1a1a1a1a1/password""#)
                 .unwrap();
-            let start = row[..at].rfind("<td>").unwrap();
+            let start = row[..at].rfind("<td").unwrap();
             row[start..at].to_string()
         };
-        assert_eq!(cell(&u), r#"<td>Has one<form class="row" method="post" "#);
+        assert_eq!(
+            cell(&u),
+            r#"<td data-label="Own password">Has one<form class="row" method="post" "#
+        );
         u.password_hash = None;
         assert_eq!(
             cell(&u),
-            r#"<td><span class="dim">None</span><form class="row" method="post" "#
+            r#"<td data-label="Own password"><span class="dim">None</span><form class="row" method="post" "#
         );
+    }
+
+    /// Finding 11: under 40 rem the users table is a block for each user (`stack`), in which each
+    /// cell but the name and the way to remove names its column, so that each form is labelled
+    /// where the table's head is not shown.
+    #[tokio::test]
+    async fn the_users_table_stacks_into_a_labelled_block_for_each_user() {
+        let jellyfin = fake_jellyfin(false).await;
+        let f = fixture(Some(&jellyfin.base)).await;
+        person(&f.store, "Jo", Role::User).await;
+        let (_, body) = f.get("/ui/users").await;
+        assert!(
+            body.contains(r#"<div class="scroll"><table class="list stack"><thead>"#),
+            "{body}"
+        );
+        for label in ["Role", "Own password", "Jellyfin account", "Watchlist"] {
+            assert_eq!(
+                body.matches(&format!(r#"<td data-label="{label}">"#))
+                    .count(),
+                2,
+                "{label}: {body}"
+            );
+        }
+        assert_eq!(body.matches("<tr><td>").count(), 2, "the names: {body}");
+        assert_eq!(body.matches("<td><a href=").count(), 2, "Remove: {body}");
     }
 
     /// A form that cannot be read says so and leads back to the users page.

@@ -1,7 +1,7 @@
 // Finding 3 of the audit: on a phone every control is at least 44 CSS pixels high, and two buttons
-// on one card, or in one line of a title page's box, are at least 8 pixels apart. The spec keeps
-// what it measured, checks that it measured every kind of control, and only then marks itself as
-// expected to fail, until the task that mends the finding removes the mark.
+// on one card, or in one line of a title page's box, are at least 8 pixels apart; with a mouse on
+// a desktop nothing that can be pressed is under 32. Each spec keeps what it measured and checks
+// that it measured every kind of control before its final assertion.
 import { test, expect } from '@playwright/test';
 import { targetSizes } from '../lib/inpage.js';
 import { keep } from '../lib/measure.js';
@@ -20,14 +20,18 @@ test('finding 3: on a phone every control is 44 pixels high and two buttons side
   const close = [];
   const measured = {};
   const gapsMeasured = {};
+  const lowest = {};
+  const closest = {};
   await surveyEveryPage(page, context, s, async (name) => {
     const { found, gaps } = await page.evaluate(targetSizes);
     for (const target of found) {
       measured[target.kind] = (measured[target.kind] ?? 0) + 1;
+      lowest[target.kind] = Math.min(lowest[target.kind] ?? Infinity, target.height);
       if (target.height < TALL) short.push({ page: name, ...target, under: Math.round((TALL - target.height) * 10) / 10 });
     }
     for (const gap of gaps) {
       gapsMeasured[gap.where] = (gapsMeasured[gap.where] ?? 0) + 1;
+      closest[gap.where] = Math.min(closest[gap.where] ?? Infinity, gap.gap);
       if (gap.gap < APART) close.push({ page: name, ...gap });
     }
   });
@@ -51,6 +55,8 @@ test('finding 3: on a phone every control is 44 pixels high and two buttons side
   await keep(testInfo, 'finding-3', {
     measured,
     gapsMeasured,
+    lowest,
+    closest,
     byKind,
     short: [...lines.values()],
     gaps: Object.fromEntries(Object.entries(gapSizes).map(([k, v]) => [k, [...v].sort((a, b) => a - b)])),
@@ -69,7 +75,44 @@ test('finding 3: on a phone every control is 44 pixels high and two buttons side
     expect(measured[kind] ?? 0, kind).toBeGreaterThan(0);
   }
   for (const where of ['card', 'box']) expect(gapsMeasured[where] ?? 0, `gaps on a ${where}`).toBeGreaterThan(0);
-  test.fail(true, 'finding 3');
+  expect(short).toEqual([]);
+  expect(close).toEqual([]);
+});
+
+// With a mouse on a wide screen the controls may be smaller, but nothing that can be pressed is
+// under 32 pixels high, and two buttons side by side are still 8 apart.
+const TALL_FINE = 32;
+
+test('finding 3: with a fine pointer at a desktop width nothing that can be pressed is under 32 pixels', async ({ page, context, isMobile }, testInfo) => {
+  test.skip(isMobile, 'measured on the two desktop projects');
+  test.setTimeout(SURVEY_TIMEOUT);
+  const media = await page.evaluate(() => ({
+    fine: matchMedia('(pointer: fine)').matches,
+    coarse: matchMedia('(pointer: coarse)').matches,
+    narrow: matchMedia('(max-width: 40rem)').matches,
+  }));
+  expect(media).toEqual({ fine: true, coarse: false, narrow: false });
+  const short = [];
+  const close = [];
+  const measured = {};
+  const lowest = {};
+  const closest = {};
+  await surveyEveryPage(page, context, s, async (name) => {
+    const { found, gaps } = await page.evaluate(targetSizes);
+    for (const target of found) {
+      measured[target.kind] = (measured[target.kind] ?? 0) + 1;
+      lowest[target.kind] = Math.min(lowest[target.kind] ?? Infinity, target.height);
+      if (target.height < TALL_FINE) short.push({ page: name, ...target });
+    }
+    for (const gap of gaps) {
+      closest[gap.where] = Math.min(closest[gap.where] ?? Infinity, gap.gap);
+      if (gap.gap < APART) close.push({ page: name, ...gap });
+    }
+  });
+  await keep(testInfo, 'finding-3-desktop', { measured, lowest, closest, short, close });
+  for (const kind of ['button', 'navigation link', 'filter pill', 'view switch', 'select', 'text box', 'checkbox label', 'standalone link']) {
+    expect(measured[kind] ?? 0, kind).toBeGreaterThan(0);
+  }
   expect(short).toEqual([]);
   expect(close).toEqual([]);
 });

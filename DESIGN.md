@@ -57,6 +57,7 @@ Each line gives what a choice marks and why, so that a later change can be held 
 Every colour is a token at the top of `src/ui/static/app.css`, defined once for the light theme and once for the dark one, and no rule below the tokens names a colour of its own.
 The radii, the spacing steps and the text sizes are tokens there too, defined once for both themes.
 Below the tokens, every radius is a radius token, 0, or `50%` for an initial's circle; every margin, padding, gap and inset is a spacing step, 0 or `auto`; and every text size is a step of the type scale, but for a form control, which takes the size of the text around it.
+The least height of what can be pressed is a target token.
 A width, a height and a line height are written where they are used.
 
 ### Colour
@@ -67,26 +68,27 @@ No value is GitHub's, Trakt's or any other product's palette.
 
 - `--bg` is the page, and the words on any filled colour, so a ribbon or a filled button needs no colour of its own for its text.
 - `--bg-bar` is the navigation bar, a notice, the pressed view and an initial's circle: one step off the page, so a band reads as a band.
-- `--text` is everything a person reads, at well over 4.5 to 1 in both themes, and a ticked box.
+- `--text` is everything a person reads, at well over 4.5 to 1 in both themes, a ticked box, and the edge of a filter under the pointer.
 - `--text-dim` is what is secondary (a year, a card's reason, a hint, a table's head) and the ribbon of a plain fact, so a neutral ribbon reads as no state.
 - `--border` is a table's rules and the edge of a box, a notice or a badge; it is faint, since a box groups things and cannot be pressed.
-- `--border-control` is the edge of a text box, a select, a plain button, the view switch and a filter, at 3 to 1 or more against the page and the bar, so that a person with low vision can find each control.
+- `--border-control` is the edge of a text box, a select, a plain button, the view switch and a filter, at 3 to 1 or more against the page and the bar, so that a person with low vision can find each control; it also draws the band at the right edge of a table that scrolls sideways, since that band says the table can be moved.
 - `--poster-bg` is a poster that has no image, with the title's name on it in `--text`.
 - `--accent`, a deep petrol between blue and green and nearer blue, marks a link, the current page and the current filter, the focus ring, the outline of the viewer's own titles, a screen's one main action, and "Fetching", and since it reads as a link in both themes and sits far from red, amber and green, it is never taken for a state.
 - `--problem`, a red, marks what a person may have to act on: "Not found yet", a refusal and a refused field, a failure to read another service (such as "Search got no answer from TMDB." or "Your progress could not be read just now."), and a button that confirms a deletion.
-- `--caution`, an amber, marks "Leaving", setup's "No list: leaves" and a note of caution beside a setting or on the page that confirms a move: something goes unless someone acts.
+- `--caution`, an amber, marks "Leaving", setup's "No list: leaves" and a note of caution beside a setting, on setup's connections screen or on the page that confirms a move: something goes unless someone acts.
 - `--good`, a green, marks "Kept forever" and a notice that says what the person did was done.
 
-Each state has one colour and one mark everywhere, so that a family member can learn what a colour means: a title's page carries on its poster the ribbon its card carries, and the status sentence under the name stays in ink, since text in a colour could pass for a link.
+Each state has one colour everywhere, so that a family member can learn what a colour means, and on every poster the same ribbon: a title's page carries on its poster the ribbon its card carries, and the status sentence under the name stays in ink, since text in the accent would pass for a link.
 "Fetching" is DMM at work, so it takes the accent; a plain fact ("Collection", "Unmatched", "Not in the library") is neutral.
 The outline of the viewer's own titles stands two pixels off the poster, so that it is read against the page and not against the poster, and My watchlist draws none, since every card there is the viewer's.
+It is one pixel wide, half the focus ring's two, so that a person tabbing through a page does not take a poster for the thing that has the focus.
 A ticked box is in `--text` and not in the accent: a table can hold dozens of ticks, and the accent would then be on the screen dozens of times.
 Each state colour reaches 4.5 to 1 as text on the page, so the same pair holds on a ribbon or a filled button, where the words are in `--bg`.
 A screen has at most one filled button, where the eye lands first: Sign in, Search on the search page, the add button on the page of a title the viewer does not list, the button that takes a setup step forward, and the confirming button of a confirmation page, in the problem colour when it deletes.
 Every other button is plain, a card's buttons and each Save on the Settings page among them.
 Every pair of text and background reaches 4.5 to 1 in both themes, and every control's edge and the focus ring reach 3 to 1.
 A new colour belongs only when it marks something no token marks; it then joins the tokens for both themes and is checked against those ratios.
-A new radius, space or text size belongs only when no step of its scale fits a new role; it then joins its scale as a token, with its reason in this section.
+A new radius, space, text size or target belongs only when no step of its scale fits a new role; it then joins its scale as a token, with its reason in this section.
 
 ### Shape
 
@@ -105,12 +107,23 @@ The spacing scale is 0.25, 0.5, 0.75, 1, 1.5, 2 and 3 rem (`--space-1` to `--spa
 Seven steps are enough to set a line apart from a line, a group from a group and a section from a section, and rem follows the text size a person has set.
 One-pixel and two-pixel lines are not on the scale.
 
+### Targets
+
+Everything that can be pressed has a least height, in one of two tokens:
+
+- 2 rem (`--target-mouse`), 32 pixels, with a mouse on a wide screen: a mouse points to the pixel, and a card or a row of the users page stays compact.
+- 2.75 rem (`--target-thumb`), 44 pixels, on a screen under 40 rem wide or under a finger (`pointer: coarse`): 44 pixels is the smallest a thumb presses without missing, and the audit asked for it.
+
+The two hold for a button, a text box, a select, a navigation link, a filter, the view switch, the label of a tick, and a link that stands alone outside a sentence, such as a card's name, the users table's Remove or the footer's About.
+A target gets its height from that least height and its padding, never from a larger text, so the type scale stays as it is.
+Two buttons side by side on a card or in a line of a box stand 0.5 rem apart (`--space-2`), 8 pixels, and so do the rows the admin's navigation wraps into, so that a thumb presses one and not both.
+
 ### Type
 
 The type scale has six steps, one for each role the pages have:
 
 - 0.75 rem (`--size-mark`): a ribbon, a badge, an initial, and the small buttons of a card, of a box on a title's page and of the titles that left a list.
-- 0.875 rem (`--size-small`): secondary lines, labels, tables and filters.
+- 0.875 rem (`--size-small`): secondary lines, labels, tables, filters, a card's name, the view switch, setup's steps, the footer, and the name of a variable in `code`.
 - 1 rem (`--size-body`): the body, and a box's heading.
 - 1.125 rem (`--size-heading`): a section's heading.
 - 1.5 rem (`--size-page`): a page's heading.
@@ -118,9 +131,17 @@ The type scale has six steps, one for each role the pages have:
 
 Nothing a person must read is under 12 pixels.
 There are two weights, 400 and 600.
-600 marks a heading, a table's head, where the person is (the current page, the current step, the pressed view), a ribbon, an initial, a title's name on a poster with no image or where a sentence follows it, and the viewer's own progress on a title's page, which is the page's main fact about the viewer.
+600 marks a heading, a table's head, the name that heads a user's or a title's block where a table is drawn as blocks, where the person is (the current page, the current step, the pressed view), a ribbon, an initial, a title's name on a poster with no image or where a sentence follows it, and the viewer's own progress on a title's page, which is the page's main fact about the viewer.
 
 ### Typeface
 
 The pages use the device's own face (`system-ui`, then the platforms' own).
 The content security policy lets no font come from another host, a font served from here would be one more file for no gain the owner asked for, and the owner has no preference.
+
+### Layout
+
+- A card in the grid shows the line that says who lists the title and why, small and dimmed as in the rows, so that a family member reads "On Jo's list" and never has to guess which J a circle means; the initials repeat it at a glance and are hidden from a screen reader.
+- On a screen under 36 rem, a title's page puts its name across the width, then a poster 7 rem wide beside the lines about the title and the add button, then the overview, so that the name, those lines and the button are on the first screen of a phone, a very long name included. The poster keeps its ribbon, which wraps inside it.
+- Under 40 rem, the users table and setup's tables of users and of titles are a box for each user or title, each cell on a line of its own under its column's name, and each tick with its own words, so that no form or tick hides past the edge of a phone.
+- A table that still scrolls sideways shows a band in `--border-control` at its right edge, which stays put while the table moves and which the table's own end covers when it is scrolled there or fits, so the band shows only while there is more to see.
+- On a desktop, an admin's "Add to the list of" is one row: its label, a select as wide as the longest name, and its button.

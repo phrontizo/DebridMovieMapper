@@ -1100,7 +1100,7 @@ fn confirmation(ctx: &Ctx, change: PendingChange, several_films: u32) -> Respons
                         input type="hidden" name="move" value=(id);
                         button.primary type="submit" { (go) }
                     }
-                    p { a href=(SETTINGS) { (stay) } }
+                    p.alone { a href=(SETTINGS) { (stay) } }
                 }
             },
         ),

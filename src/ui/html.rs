@@ -105,7 +105,7 @@ fn ribbon(status: &CardStatus) -> Option<(String, &'static str)> {
     })
 }
 
-/// The first letter of a name, in capitals, for the badge that shows who lists a title.
+/// The first letter of a name, in capitals, for the circle that shows who lists a title.
 fn initial(name: &str) -> String {
     name.chars()
         .next()
@@ -265,10 +265,12 @@ fn card_markup(card: &Card, back: &str) -> Markup {
                 @for note in &card.notes {
                     p.note { (note) }
                 }
+                // Who lists the title is in the reason line's words. The initials say it again at a
+                // glance, and are decoration, kept from a screen reader.
                 @if !card.lister_names.is_empty() {
-                    p.who {
+                    p.who aria-hidden="true" {
                         @for name in &card.lister_names {
-                            span.initial title=(name) { (initial(name)) }
+                            span.initial { (initial(name)) }
                         }
                     }
                 }
@@ -689,13 +691,42 @@ mod tests {
             "Kept",
             "On your list and Jo's, kept forever",
             "1080p BluRay",
-            r#"title="Sam""#,
-            r#"title="Jo""#,
+            r#"<span class="initial">S</span><span class="initial">J</span>"#,
         ] {
             assert!(out.contains(part), "{part} in {out}");
         }
         assert!(out.contains(r#"class="poster""#));
         assert!(!out.contains("noposter"));
+    }
+
+    /// Finding 4: who lists a title is in the card's text, the reason line, which the grid shows
+    /// as the rows do. The initials are decoration: hidden from a screen reader, and with no
+    /// `title`, which only a resting pointer would show.
+    #[test]
+    fn a_card_names_who_lists_it_in_its_text_and_its_initials_are_decoration() {
+        let out = title_list(&[card("Alpha", None)], "/ui/library").into_string();
+        assert!(
+            out.contains(r#"<p class="reason">On your list and Jo's, kept forever</p>"#),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                r#"<p class="who" aria-hidden="true"><span class="initial">S</span><span class="initial">J</span></p>"#
+            ),
+            "{out}"
+        );
+        assert!(!out.contains(" title="), "{out}");
+        // The grid hides a copy's quality, and shows the reason line.
+        let rules = css_rules(crate::ui::APP_CSS);
+        assert_eq!(
+            css_rule(&rules, ".titles.grid .detail").declarations(),
+            [("display", "none")]
+        );
+        for rule in outside_tokens() {
+            if rule.selectors.contains(".reason") {
+                assert!(!rule.body.contains("display"), "{}", rule.selectors);
+            }
+        }
     }
 
     #[test]
@@ -848,13 +879,14 @@ mod tests {
         marktext graytext accentcolor accentcolortext currentcolor";
 
     /// The colours `value` names: a hex value, a colour function, or a word of
-    /// [`NAMED_COLOURS`]. A token's name inside `var()` and a quoted string are not read.
+    /// [`NAMED_COLOURS`]. A token's name inside `var()` and a quoted string are not read; the
+    /// fallback after a token's name is, since it is a colour the rule may use.
     fn colours_named(value: &str) -> Vec<String> {
         let function = regex::Regex::new(
             r"(?i)#[0-9a-f]{3,8}\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix)\(",
         )
         .unwrap();
-        let unread = regex::Regex::new(r#"var\([^)]*\)|"[^"]*""#).unwrap();
+        let unread = regex::Regex::new(r#"var\(\s*--[A-Za-z0-9_-]+|"[^"]*""#).unwrap();
         let value = unread.replace_all(value, " ").to_lowercase();
         let named: BTreeSet<&str> = NAMED_COLOURS.split_whitespace().collect();
         function
@@ -870,7 +902,8 @@ mod tests {
     }
 
     /// The reader of colours finds a colour in any property, by hex, function or name, and
-    /// `currentcolor` too, and reads neither a token's name nor a quoted face.
+    /// `currentcolor` too, also as the fallback of a token, and reads neither a token's name nor a
+    /// quoted face.
     #[test]
     fn the_reader_of_colours_finds_one_in_any_property() {
         for value in [
@@ -880,6 +913,9 @@ mod tests {
             "#abc",
             "rgb(1 2 3)",
             "Canvas",
+            "var(--x, red)",
+            "var(--text-dim, #123456)",
+            "1px solid var(--border, rgb(1 2 3))",
         ] {
             assert!(!colours_named(value).is_empty(), "{value}");
         }
@@ -922,10 +958,10 @@ mod tests {
             .collect();
         for name in light.keys().filter(|k| !colours.contains(k)) {
             assert!(
-                ["--radius-", "--space-", "--size-"]
+                ["--radius-", "--space-", "--size-", "--target-"]
                     .iter()
                     .any(|family| name.starts_with(family)),
-                "{name} is neither a colour nor a step of a scale"
+                "{name} is neither a colour, a step of a scale nor a target's height"
             );
         }
         assert!(!colours.is_empty());
@@ -979,8 +1015,9 @@ mod tests {
     }
 
     /// Round 1, C-I1: the outline of the viewer's own titles stands two pixels off the poster, so
-    /// a band of the page lies between them and the line is read against the page. My watchlist,
-    /// where every card is the viewer's, draws none, and no other rule outlines a card's poster.
+    /// a band of the page lies between them and the line is read against the page. It is one pixel
+    /// wide, so that it is not taken for the focus ring, which is two. My watchlist, where every
+    /// card is the viewer's, draws none, and no other rule outlines a card's poster.
     #[test]
     fn the_viewers_own_titles_are_outlined_off_the_poster_and_not_on_their_own_list() {
         let rules = css_rules(crate::ui::APP_CSS);
@@ -988,10 +1025,16 @@ mod tests {
         assert_eq!(
             mine.declarations(),
             [
-                ("outline", "2px solid var(--accent)"),
+                ("outline", "1px solid var(--accent)"),
                 ("outline-offset", "2px")
             ]
         );
+        assert!(css_rule(
+            &rules,
+            "input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible"
+        )
+        .body
+        .contains("outline: 2px solid var(--accent)"));
         for rule in outside_tokens() {
             if rule.selectors.contains(".poster") && rule.body.contains("outline") {
                 assert_eq!(rule.selectors, mine.selectors);
@@ -1059,16 +1102,13 @@ mod tests {
                 ".problem",
                 ".ribbon-miss",
                 "button.deletes",
-                r#".settings [aria-invalid="true"]"#,
+                r#".setting-fields [aria-invalid="true"]"#,
+                r#".setting-fields [aria-invalid="true"]:not(:focus-visible)"#,
             ])
         );
         assert_eq!(
             using("--caution"),
-            set(&[
-                ".leaves",
-                ".ribbon-leave",
-                ".settings .field .caution, .settings section > .caution, .settings > .caution",
-            ])
+            set(&[".leaves", ".ribbon-leave", ".caution"])
         );
         assert_eq!(using("--good"), set(&[".ribbon-keep", ".notice.good"]));
         let rules = css_rules(crate::ui::APP_CSS);
@@ -1100,7 +1140,7 @@ mod tests {
 
     /// Finding 2: the edge of a control, a text box, a select, a plain button, the view switch or
     /// a filter, has a token of its own, which reaches 3 to 1 where the faint border of a table
-    /// rule or a box does not.
+    /// rule or a box does not; so does the band that says a table scrolls sideways (finding 11).
     #[test]
     fn a_controls_edge_has_a_token_of_its_own() {
         assert_eq!(
@@ -1110,6 +1150,7 @@ mod tests {
                 "button",
                 ".view-switch button",
                 ".pill",
+                ".scroll",
             ])
         );
         for faint in ["table.list th", "table.list td", ".box", ".notice", ".left"] {
@@ -1301,6 +1342,195 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What can be pressed, as the stylesheet lists it for its least height: a button, a text box,
+    /// a select, a navigation link, a filter, the label of a tick in a table or among a setting's
+    /// fields, and each link that stands alone, outside a sentence.
+    const PRESSED: &str = "button, input[type=\"text\"], input[type=\"password\"], \
+        input[type=\"search\"], select, .bar nav a, .pill, label.cell, \
+        .setting-fields label.check, footer a, .titles .name a, table.list td > a, .actions > a, \
+        p.alone > a, .availability > a, .trailer > a, .about-page section > a";
+
+    /// The screens that take the larger targets: a narrow one, or one pressed with a finger.
+    const THUMB: &str = "@media (pointer: coarse), (max-width: 40rem)";
+
+    /// Finding 3: everything that can be pressed is at least 32 pixels high with a mouse on a wide
+    /// screen, and 44 on a narrow screen or under a finger, two tokens of their own. The size comes
+    /// from a least height, which only those two tokens give, and from padding, never from larger
+    /// text. Two buttons on one card or in one line of a box are 8 pixels apart, and so are the rows
+    /// the admin's navigation wraps into.
+    #[test]
+    fn everything_that_can_be_pressed_is_32_pixels_high_and_44_for_a_thumb() {
+        let light = tokens(false);
+        assert_eq!(
+            light.get("--target-mouse").map(String::as_str),
+            Some("2rem")
+        );
+        assert_eq!(
+            light.get("--target-thumb").map(String::as_str),
+            Some("2.75rem")
+        );
+        let rules = css_rules(crate::ui::APP_CSS);
+        let one = |at: &str| -> Vec<&CssRule> {
+            rules
+                .iter()
+                .filter(|r| r.at == at && r.selector_list() == PRESSED)
+                .collect()
+        };
+        let mouse = one("");
+        assert_eq!(mouse.len(), 1, "{PRESSED}");
+        assert_eq!(
+            mouse[0].declarations(),
+            [("min-height", "var(--target-mouse)")]
+        );
+        let thumb = one(THUMB);
+        assert_eq!(thumb.len(), 1, "{PRESSED} in {THUMB}");
+        assert_eq!(
+            thumb[0].declarations(),
+            [("min-height", "var(--target-thumb)")]
+        );
+        // Every other least height is the page's own, the window's.
+        for rule in outside_tokens() {
+            for (property, value) in rule.declarations() {
+                if property == "min-height" && rule.selectors != "body" {
+                    assert!(
+                        ["var(--target-mouse)", "var(--target-thumb)"].contains(&value),
+                        "{} sets {property} to {value}",
+                        rule.selectors
+                    );
+                }
+            }
+        }
+        // A link is drawn inline, which a least height does not reach, so each link that stands
+        // alone is a box of its own, its words in the middle.
+        for link in PRESSED
+            .split(", ")
+            .filter(|s| s.ends_with(" a") || s == &".pill")
+        {
+            let rule = rules
+                .iter()
+                .find(|r| r.at.is_empty() && r.selects(link) && r.body.contains("display"))
+                .unwrap_or_else(|| panic!("{link} has no display of its own"));
+            assert!(
+                rule.declarations().contains(&("display", "inline-flex"))
+                    && rule.declarations().contains(&("align-items", "center")),
+                "{link}: {}",
+                rule.body
+            );
+        }
+        for (apart, gap) in [
+            (".titles .buttons", "var(--space-2)"),
+            (".box li", "var(--space-2)"),
+            (".box .add-for", "var(--space-2)"),
+            (".bar nav", "var(--space-2) var(--space-4)"),
+        ] {
+            assert!(
+                css_rule(&rules, apart)
+                    .declarations()
+                    .contains(&("gap", gap)),
+                "{apart}"
+            );
+        }
+    }
+
+    /// Finding 9: a refused field shows its mark, an edge and a one-pixel outline in the problem
+    /// colour, but the outline gives way to the focus ring when the field has the keyboard's
+    /// focus, so the ring is the one every control shows. No other rule draws an outline.
+    #[test]
+    fn a_refused_field_with_the_keyboards_focus_shows_the_focus_ring() {
+        let rules = css_rules(crate::ui::APP_CSS);
+        assert_eq!(
+            css_rule(&rules, r#".setting-fields [aria-invalid="true"]"#).declarations(),
+            [("border-color", "var(--problem)")]
+        );
+        assert_eq!(
+            css_rule(
+                &rules,
+                r#".setting-fields [aria-invalid="true"]:not(:focus-visible)"#
+            )
+            .declarations(),
+            [("outline", "1px solid var(--problem)")]
+        );
+        for rule in outside_tokens() {
+            if rule.body.contains("outline") {
+                assert!(
+                    [
+                        "input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible",
+                        ".titles .card.mine .poster:not(.watchlist *)",
+                        r#".setting-fields [aria-invalid="true"]:not(:focus-visible)"#,
+                    ]
+                    .contains(&rule.selector_list().as_str()),
+                    "{}",
+                    rule.selectors
+                );
+            }
+        }
+    }
+
+    /// Finding 22: the rules of a settings field (its width, its "Set" badge, its caution note and
+    /// its mark when refused) hang off `setting-fields`, the class that wraps the fields of a group
+    /// on the Settings page and on setup's connections and settings screens alike, and off no class
+    /// of the Settings page alone. A note of caution has its colour wherever it stands.
+    #[test]
+    fn a_settings_field_has_its_rules_wherever_it_is_drawn() {
+        let field =
+            regex::Regex::new(r#"\.(field|state|tick)\b|label\.check|aria-invalid"#).unwrap();
+        for rule in outside_tokens() {
+            for selector in rule.selectors.split(',').map(str::trim) {
+                if field.is_match(selector) {
+                    assert!(selector.starts_with(".setting-fields"), "{selector}");
+                }
+            }
+        }
+        let rules = css_rules(crate::ui::APP_CSS);
+        assert_eq!(
+            css_rule(
+                &rules,
+                r#".setting-fields .field input[type="text"], .setting-fields .field input[type="password"], .setting-fields .field select"#
+            )
+            .declarations(),
+            [("max-width", "20rem")]
+        );
+        assert!(css_rule(&rules, ".setting-fields .state")
+            .declarations()
+            .contains(&("border", "1px solid var(--border)")));
+        assert!(css_rule(&rules, ".caution")
+            .declarations()
+            .contains(&("color", "var(--caution)")));
+    }
+
+    /// Setup's settings screen names variables in `code`, which takes a step of the type scale
+    /// like any other text, not the browser's own size.
+    #[test]
+    fn code_is_on_the_type_scale() {
+        let rules = css_rules(crate::ui::APP_CSS);
+        assert_eq!(
+            css_rule(&rules, "code").declarations(),
+            [("font-size", "var(--size-small)")]
+        );
+    }
+
+    /// Finding 11: a table that still scrolls sideways shows that it does by a band of the
+    /// control's edge colour at the right of its box, which stays put while the table moves and
+    /// which the table's own end covers once it is scrolled there, or when it fits.
+    #[test]
+    fn a_table_that_scrolls_shows_a_band_at_its_edge_until_its_end() {
+        let rules = css_rules(crate::ui::APP_CSS);
+        let scroll = css_rule(&rules, ".scroll");
+        assert!(scroll.declarations().contains(&("overflow-x", "auto")));
+        let background = scroll
+            .declarations()
+            .into_iter()
+            .find(|(p, _)| *p == "background")
+            .map(|(_, v)| v.split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        assert_eq!(
+            background,
+            "linear-gradient(var(--bg), var(--bg)) right / var(--space-2) 100% no-repeat local, \
+             linear-gradient(var(--border-control), var(--border-control)) right / var(--space-1) \
+             100% no-repeat scroll"
+        );
     }
 
     /// The viewer's progress is the card's main fact: in the text colour, where the lines of

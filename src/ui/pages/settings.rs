@@ -844,7 +844,9 @@ pub(crate) fn secrets_set(s: &Settings) -> impl Fn(&str) -> bool + '_ {
 }
 
 /// One group's fields, with no form and no Save around them, so that a page can put them in a
-/// form of its own: each field with its label and default, the value `values` gives for it, its
+/// form of its own. They sit in one `div.setting-fields`, the class the stylesheet's field rules
+/// hang off, so the Settings page and setup draw a field alike: each field with its label and
+/// default, the value `values` gives for it, its
 /// sentences as `place` says them ([`hint_in`]), the note a language code the service warns about
 /// calls for, and the message `errors` holds for it, beside it. A secret's field never shows a
 /// value, whatever `values` gives, and says instead whether `set` reports one stored. A field with
@@ -868,26 +870,30 @@ pub(crate) fn group_fields(
             .find(|e| e.field == name)
             .map(|e| e.message.as_str())
     };
+    // One block, of the class whose rules give a field its width, its badge, its caution note and
+    // its mark when refused, on the Settings page and on setup's screens alike (finding 22).
     html! {
-        @for field in group.fields() {
-            @let value = match field.kind {
-                Kind::Secret => None,
-                _ => values(field.name),
-            };
-            (field_markup(
-                field,
-                hint_in(field, place),
-                value,
-                defaults.get(field.name),
-                error(field.name),
-                set(field.name),
-            ))
-            @for switch in ticks.iter().filter(|switch| switch.field() == field.name) {
-                (tick_markup(*switch, values(tick_name(*switch)), error(tick_name(*switch))))
+        div.setting-fields {
+            @for field in group.fields() {
+                @let value = match field.kind {
+                    Kind::Secret => None,
+                    _ => values(field.name),
+                };
+                (field_markup(
+                    field,
+                    hint_in(field, place),
+                    value,
+                    defaults.get(field.name),
+                    error(field.name),
+                    set(field.name),
+                ))
+                @for switch in ticks.iter().filter(|switch| switch.field() == field.name) {
+                    (tick_markup(*switch, values(tick_name(*switch)), error(tick_name(*switch))))
+                }
             }
-        }
-        @if let Some(name) = drawn_field(group) {
-            input type="hidden" name=(name) value=(values(name).unwrap_or_default());
+            @if let Some(name) = drawn_field(group) {
+                input type="hidden" name=(name) value=(values(name).unwrap_or_default());
+            }
         }
     }
 }
@@ -2051,6 +2057,29 @@ mod tests {
         }
     }
 
+    /// Finding 22: the fields of each group sit in `setting-fields`, the class whose rules give a
+    /// field its width, its "Set" badge, its caution note and its mark when refused, which setup's
+    /// connections and settings screens carry too, since they draw their fields with
+    /// [`group_fields`]. Its Save stays outside, in the group's form.
+    #[tokio::test]
+    async fn each_groups_fields_sit_in_the_class_setup_shares() {
+        let f = fixture().await;
+        let (_, body) = f.get("/ui/settings").await;
+        assert_eq!(
+            body.matches(r#"<div class="setting-fields">"#).count(),
+            Group::ALL.len(),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"<form method="post" action="/ui/settings/tmdb"><div class="setting-fields"><div class="field">"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"</div></div><button type="submit">Save TMDB key</button></form>"#),
+            "{body}"
+        );
+    }
+
     /// Finding 13: each Save on the Settings page is plain, so the page has no filled button.
     #[tokio::test]
     async fn every_save_on_the_settings_page_is_plain() {
@@ -2563,6 +2592,11 @@ mod tests {
         ] {
             let out = group_fields(group, &values, &[], &[], &|_| false, Place::Page).into_string();
             assert!(!out.contains("<form") && !out.contains("<button"), "{out}");
+            // One block, of the class the field rules hang off (finding 22).
+            assert!(
+                out.starts_with(r#"<div class="setting-fields">"#) && out.ends_with("</div>"),
+                "{out}"
+            );
             for field in fields {
                 assert!(
                     out.contains(&format!(r#"name="{field}""#)),

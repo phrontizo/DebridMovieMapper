@@ -47,6 +47,11 @@
   --size-heading: 1.125rem; /* a section's heading */
   --size-page: 1.5rem; /* a page's heading */
   --size-title: 2rem; /* a title's name on its own page */
+
+  /* The least height of what can be pressed: with a mouse on a wide screen, and on a narrow
+     screen or under a finger. */
+  --target-mouse: 2rem;
+  --target-thumb: 2.75rem;
 }
 
 /* The dark theme: a dim room. */
@@ -167,10 +172,11 @@ footer a {
   border-bottom: 1px solid var(--border);
 }
 
+/* The admin's links wrap into rows on a phone, set apart so that a thumb finds one row at a time. */
 .bar nav {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--space-1) var(--space-4);
+  gap: var(--space-2) var(--space-4);
 }
 
 .bar nav a {
@@ -227,9 +233,83 @@ a:focus-visible {
   outline-offset: 2px;
 }
 
+/* What can be pressed is at least 32 pixels high with a mouse, and 44 on a narrow screen or under
+   a finger: a button, a text box, a select, a navigation link, a filter, the label of a tick, and a
+   link that stands alone, outside a sentence. The size comes from this least height and from
+   padding, never from larger text. */
+button,
+input[type="text"],
+input[type="password"],
+input[type="search"],
+select,
+.bar nav a,
+.pill,
+label.cell,
+.setting-fields label.check,
+footer a,
+.titles .name a,
+table.list td > a,
+.actions > a,
+p.alone > a,
+.availability > a,
+.trailer > a,
+.about-page section > a {
+  min-height: var(--target-mouse);
+}
+
+@media (pointer: coarse), (max-width: 40rem) {
+  button,
+  input[type="text"],
+  input[type="password"],
+  input[type="search"],
+  select,
+  .bar nav a,
+  .pill,
+  label.cell,
+  .setting-fields label.check,
+  footer a,
+  .titles .name a,
+  table.list td > a,
+  .actions > a,
+  p.alone > a,
+  .availability > a,
+  .trailer > a,
+  .about-page section > a {
+    min-height: var(--target-thumb);
+  }
+}
+
+/* A link that can be pressed on its own is a box, which a least height reaches, with its words in
+   the middle. */
+.bar nav a,
+.pill,
+footer a,
+.titles .name a,
+table.list td > a,
+.actions > a,
+p.alone > a,
+.availability > a,
+.trailer > a,
+.about-page section > a {
+  display: inline-flex;
+  align-items: center;
+}
+
 /* A ticked box is in ink: a table can hold dozens. */
 input[type="checkbox"] {
   accent-color: var(--text);
+}
+
+/* A tick in a table sits in a label that fills its cell, so that a finger has room. Its words
+   show only where the table is drawn as blocks, whose head is not shown. */
+label.cell {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.stacked {
+  display: none;
 }
 
 /* A button is plain. */
@@ -389,8 +469,14 @@ form.search input[type="search"] {
   font-size: var(--size-small);
 }
 
+/* A table too wide for its box scrolls inside it. A band in the controls' edge colour stays at the
+   box's right edge while the table moves, and the table's own end covers it once it is scrolled
+   there, or when the table fits, so the band shows only while there is more to see. */
 .scroll {
   overflow-x: auto;
+  background:
+    linear-gradient(var(--bg), var(--bg)) right / var(--space-2) 100% no-repeat local,
+    linear-gradient(var(--border-control), var(--border-control)) right / var(--space-1) 100% no-repeat scroll;
 }
 
 table.list {
@@ -411,6 +497,50 @@ table.list td {
   border-bottom: 1px solid var(--border);
   padding: var(--space-2) var(--space-2) var(--space-2) 0;
   vertical-align: middle;
+}
+
+/* Under 40 rem a table of users, or setup's table of titles, is a box for each row: each cell on a
+   line of its own, under the name of its column where it has one (`data-label`), so that nothing
+   hides past the edge of a phone. The first cell, a user's or a title's name, heads the box. */
+@media (max-width: 40rem) {
+  table.stack,
+  table.stack tbody,
+  table.stack tr,
+  table.stack td {
+    display: block;
+  }
+
+  table.stack thead,
+  table.stack td:empty {
+    display: none;
+  }
+
+  table.stack tr {
+    margin: 0 0 var(--space-3);
+    padding: var(--space-2) var(--space-3);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-box);
+  }
+
+  table.stack td {
+    padding: var(--space-1) 0;
+    border-bottom: 0;
+  }
+
+  table.stack td:first-child {
+    font-weight: 600;
+  }
+
+  table.stack td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    color: var(--text-dim);
+    font-weight: 400;
+  }
+
+  table.stack .stacked {
+    display: inline;
+  }
 }
 
 /* Setup's "No list: leaves", in the colour of Leaving. */
@@ -467,6 +597,16 @@ form.row input[type="password"] {
   min-width: 8rem;
 }
 
+/* A label in a row keeps its words level with its control's, though the row stretches. */
+form.row label {
+  align-self: center;
+}
+
+/* Setup's settings screen names variables. */
+code {
+  font-size: var(--size-small);
+}
+
 /* The settings page: a box for each group, holding its own form and Save. */
 
 .settings h1 {
@@ -495,29 +635,45 @@ form.row input[type="password"] {
   align-self: flex-start;
 }
 
-.settings .field {
+/* The fields of one group of settings, on the Settings page and on setup's connections and
+   settings screens alike: their rules hang off this one class, so a field is drawn the same
+   wherever it is. */
+.setting-fields {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+/* On setup's screens, which draw no box round a group, its fields keep a paragraph's space from
+   what follows them. */
+.setup .setting-fields {
+  margin-bottom: var(--space-4);
+}
+
+.setting-fields .field {
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
 }
 
-.settings .field label {
+.setting-fields .field label {
   font-size: var(--size-small);
 }
 
-.settings .field input[type="text"],
-.settings .field input[type="password"],
-.settings .field select {
+.setting-fields .field input[type="text"],
+.setting-fields .field input[type="password"],
+.setting-fields .field select {
   max-width: 20rem;
 }
 
-.settings .field .hint,
-.settings .field .problem {
+.setting-fields .field .hint,
+.setting-fields .field .problem,
+.setting-fields .field .caution {
   margin: 0;
 }
 
 /* Whether a secret is set, beside its label; the secret itself is never shown. */
-.settings .field .state {
+.setting-fields .state {
   margin-left: var(--space-1);
   padding: 0 var(--space-2);
   border: 1px solid var(--border);
@@ -525,18 +681,16 @@ form.row input[type="password"] {
   font-size: var(--size-mark);
 }
 
-/* A note beside a value the service takes, with the warning it logs about it, above a connection
-   that is set but cannot be used, and on the page that confirms a move. */
-.settings .field .caution,
-.settings section > .caution,
-.settings > .caution {
-  margin: 0;
+/* A note of caution: beside a value DMM takes, with the warning it logs about it; above a
+   connection that is set but cannot be used; on setup's connections screen; and on the page that
+   confirms a move. */
+.caution {
   color: var(--caution);
   font-size: var(--size-small);
 }
 
 .settings section > .caution {
-  margin-bottom: var(--space-2);
+  margin: 0 0 var(--space-2);
 }
 
 /* On the page that confirms a move, the caution is a paragraph among paragraphs. */
@@ -554,23 +708,24 @@ form.row input[type="password"] {
   margin-bottom: var(--space-2);
 }
 
-.settings label.check {
+.setting-fields label.check {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: var(--space-2);
 }
 
-.settings label.check input {
-  margin-top: var(--space-1);
-}
-
 /* The tick that says the admin has read what the switch above it deletes. */
-.settings .tick {
+.setting-fields .tick {
   margin-left: var(--space-5);
 }
 
-.settings [aria-invalid="true"] {
+/* A refused field: an edge and an outline in the problem colour. The outline gives way to the
+   focus ring when the field has the keyboard's focus, so the ring is the one every control shows. */
+.setting-fields [aria-invalid="true"] {
   border-color: var(--problem);
+}
+
+.setting-fields [aria-invalid="true"]:not(:focus-visible) {
   outline: 1px solid var(--problem);
 }
 
@@ -691,11 +846,13 @@ form.row input[type="password"] {
 }
 
 /* A ribbon states a plain fact ("Collection", "Unmatched", "Not in the library") unless its
-   class names a state. */
+   class names a state. On a small poster its words wrap, with as much of the poster at its right
+   as at its left. */
 .ribbon {
   position: absolute;
   top: var(--space-2);
   left: var(--space-2);
+  max-width: calc(100% - 2 * var(--space-2));
   padding: var(--space-1) var(--space-2);
   border-radius: var(--radius-mark);
   background: var(--text-dim);
@@ -768,14 +925,16 @@ form.row input[type="password"] {
 }
 
 /* A title the signed-in user lists carries an accent edge, set off from the poster by a band of
-   the page; My watchlist, where every card is theirs, draws none. */
+   the page, and one pixel wide, so that it is not taken for the focus ring; My watchlist, where
+   every card is theirs, draws none. */
 .titles .card.mine .poster:not(.watchlist *) {
-  outline: 2px solid var(--accent);
+  outline: 1px solid var(--accent);
   outline-offset: 2px;
 }
 
-/* The grid: posters with the name, the viewer's progress and who lists them below; the reason is
-   a ribbon. */
+/* The grid: posters with the name, the viewer's progress, the reason, which names who lists the
+   title, and their initials below; a copy's quality is left to the rows. The name stands off the
+   poster, so that its focus ring does not meet the poster's outline. */
 .titles.grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr));
@@ -783,10 +942,9 @@ form.row input[type="password"] {
 }
 
 .titles.grid .info {
-  margin-top: var(--space-1);
+  margin-top: var(--space-2);
 }
 
-.titles.grid .reason,
 .titles.grid .detail {
   display: none;
 }
@@ -827,11 +985,11 @@ form.row input[type="password"] {
   margin: var(--space-5) 0 var(--space-2);
 }
 
-/* The small forms on a card that change the viewer's list. */
+/* The small forms on a card that change the viewer's list, set apart so that a thumb presses one. */
 .titles .buttons {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--space-1);
+  gap: var(--space-2);
   margin-top: var(--space-2);
 }
 
@@ -883,21 +1041,34 @@ form.row input[type="password"] {
   text-decoration: underline;
 }
 
-/* A title's page: the poster beside what is known of the title, then the boxes. */
+/* A title's page: the poster beside the name, the lines about the title with the add button, and
+   the overview, then the boxes. */
 .title-page {
   display: grid;
   grid-template-columns: minmax(8rem, 14rem) 1fr;
-  gap: var(--space-4);
+  grid-template-areas:
+    "poster name"
+    "poster about"
+    "poster more";
+  grid-template-rows: auto auto 1fr;
+  column-gap: var(--space-4);
   align-items: start;
 }
 
-@media (max-width: 36rem) {
-  .title-page {
-    grid-template-columns: 1fr;
-  }
+.title-page .about {
+  grid-area: about;
+}
+
+.title-page .more {
+  grid-area: more;
+}
+
+.title-page .buttons {
+  margin-top: var(--space-3);
 }
 
 .title-page .poster {
+  grid-area: poster;
   position: relative;
   aspect-ratio: 2 / 3;
   overflow: hidden;
@@ -931,9 +1102,35 @@ form.row input[type="password"] {
 }
 
 .title-page h1 {
+  grid-area: name;
   margin: 0 0 var(--space-1);
   font-size: var(--size-title);
+  line-height: 1.2;
   overflow-wrap: anywhere;
+}
+
+/* On a narrow screen the name runs across the width, then a small poster stands beside the lines
+   and the add button, so that all of them are on the first screen, and the overview follows. */
+@media (max-width: 36rem) {
+  .title-page {
+    grid-template-columns: 7rem 1fr;
+    grid-template-areas:
+      "name name"
+      "poster about"
+      "more more";
+    grid-template-rows: auto;
+  }
+
+  .title-page h1 {
+    margin-bottom: var(--space-3);
+  }
+
+  /* The small poster gives its ribbon all but a narrow edge. */
+  .title-page .ribbon {
+    top: var(--space-1);
+    left: var(--space-1);
+    max-width: calc(100% - 2 * var(--space-1));
+  }
 }
 
 .title-page .year,
@@ -983,7 +1180,12 @@ form.row input[type="password"] {
   list-style: none;
 }
 
+/* A line of a box, with the buttons that change a list set apart from it and from each other. */
 .box li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
   padding: var(--space-1) 0;
   font-size: var(--size-small);
 }
@@ -994,8 +1196,22 @@ form.row input[type="password"] {
   font-size: var(--size-mark);
 }
 
+/* "Add to the list of": the label, a select as wide as its longest name, and its button, in a row,
+   the select and the button one height, and the label's words level with theirs. */
 .box .add-for {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: var(--space-2);
   margin-top: var(--space-2);
+}
+
+.box .add-for label {
+  align-self: center;
+}
+
+.box .add-for select {
+  width: auto;
 }
 
 .availability {

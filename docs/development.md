@@ -268,14 +268,18 @@ Every spec runs in four projects.
 It is the nearest thing to Safari on an iPhone, but it is WebKit's Linux build, with no iOS system font, no iOS form controls and no Safari toolbar.
 `android` is Chromium with Playwright's Pixel 10 profile, the newest Pixel profile of this release: an Android phone's screen size, pixel density, touch input and user agent.
 It is Chrome's engine on Linux and not an Android device: there is no on-screen keyboard, no Android system font and no Android browser toolbar.
-On both phone projects text takes the image's fonts, so a measured height can be a pixel or two off a real phone's.
+All four projects draw the pages in Liberation Sans, with its bold face for the weight of 600.
+The pages ask for `system-ui`, and Chromium, Firefox and WebKit on Linux each resolve it by asking fontconfig for the generic sans-serif face.
+In the Playwright image that face is WenQuanYi Zen Hei, which has no bold face, so `chromium` and `android` drew no weight of 600 at all, `iphone` thickened the strokes and `firefox` widened them.
+`ui-tests/fonts.conf`, which the image copies to `/etc/fonts/local.conf`, puts Liberation Sans, already in the image, first for sans-serif; it needs no package and changes the image only, never the pages.
+On a real device each browser draws the device's own face, so a measured height or width can be a pixel or two off a real phone's or desktop's.
 WebKit also paints a select with a fill of its own that its computed style does not give, so on `iphone` the fill finding 2's spec reads for a select is not what is on screen; a select's edge there is its border, which it reads as on the other projects.
 
 Everything the run writes goes under `target/ui-tests/` on the host.
 `report/index.html` is Playwright's HTML report, with a trace and a screenshot of each test that failed; open it in a browser.
 `results.json` holds the same in JSON, with the error of every test, also of one that failed as it was expected to.
 `results/` holds the traces and the screenshots of failed tests that the report links.
-`measure/<finding>-<project>.json` holds what the specs of the audit's findings measured: the failing colour pairs with their ratios and the lowest edge of each kind of control, the controls under 44 pixels, the pages that scroll sideways and by how much, the controls a scrolling box hides, and each page's filled buttons.
+`measure/<finding>-<project>.json` holds what the specs of the audit's findings measured: the failing colour pairs with their ratios and the lowest edge of each kind of control, the lowest height of each kind of control and the controls under 44 pixels on a phone or 32 on a desktop, the closest two buttons, what a phone shows of a title's page and how wide its poster is, the pages that scroll sideways and by how much, the controls a box that scrolls or clips sideways hides, the controls of the tables drawn as blocks that cannot be reached, the fields of setup's connections screen, and each page's filled buttons.
 `shots/<project>/<light|dark>/<page>.png` is a full-length screenshot of every page of the scenarios, in light and in dark, for people to look at with any image viewer; nothing compares them with anything.
 `image-id` is the id of the image the run built.
 Each run first deletes the screenshots and the measurements the last run left.
@@ -283,14 +287,12 @@ Each run first deletes the screenshots and the measurements the last run left.
 To run part of the suite while working, put Playwright's arguments in `UI_TESTS_ARGS`.
 The value is split at spaces and no quotes are read, so each argument must hold no space.
 `UI_TESTS_ARGS='--project=firefox lists.spec.js' cargo test --lib ui::browser -- --ignored --show-output` runs one spec in one browser, `UI_TESTS_ARGS=--project=iphone` one browser, and `UI_TESTS_ARGS=--grep=second.press` the tests whose title matches a regular expression, with a dot where the title has a space.
-The whole suite runs in about three minutes on a machine of eight cores, six browsers at a time; a machine of four cores, like a CI runner, runs two at a time.
+The whole suite runs in about five minutes on a machine of eight cores, six browsers at a time; a machine of four cores, like a CI runner, runs two at a time.
 Playwright stops a run that takes more than twenty minutes.
 
-The specs of the audit's findings 1, 2, 3, 4, 9, 10, 11 and 13 carry the finding's number in their title.
+The specs of the audit's findings 1, 2, 3, 4, 9, 10, 11, 13 and 22 carry the finding's number in their title.
 Each keeps what it measured and checks that it measured something before its final assertion.
-The specs of findings 3, 4, 9 and 10, and the second spec of finding 11, then mark themselves with Playwright's `test.fail()` as expected to fail, so anything that goes wrong before their final assertion, such as a page that does not load, fails the run.
-Each is expected to fail until the task that mends its finding removes the mark, and one that passes while marked fails the run.
-Findings 1, 2 and 13, and the first spec of finding 11 (no page scrolls sideways), are mended, and their specs carry no mark.
+Every one of those findings is mended, and no spec is marked as expected to fail.
 
 The `browsers` job in `.github/workflows/ci.yml` runs the suite on every push to `main` and `v2` and on every pull request into either, stops after 30 minutes, and keeps `target/ui-tests/` for seven days as the run's `ui-tests` artifact.
 `build-and-push` does not wait for it.

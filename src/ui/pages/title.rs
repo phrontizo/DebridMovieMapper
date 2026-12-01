@@ -682,7 +682,16 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
             Some(&ctx.user),
             Nav::None,
             html! {
+                // The name first, then the poster, the lines about the title with the add button,
+                // and the overview: the order a narrow screen shows them in, the name across the
+                // width above a small poster, and the order the keyboard meets them in.
                 article.title-page {
+                    h1 {
+                        (name)
+                        @if let Some(year) = &year {
+                            " " span.year { "(" (year) ")" }
+                        }
+                    }
                     @if let Some(file) = &poster {
                         div.poster {
                             img src=(format!("/ui/posters/w342/{file}")) alt=(name)
@@ -694,12 +703,6 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
                         div.poster.noposter { span.fallback { (name) } (ribbon) }
                     }
                     div.about {
-                        h1 {
-                            (name)
-                            @if let Some(year) = &year {
-                                " " span.year { "(" (year) ")" }
-                            }
-                        }
                         p.kind { (kind) }
                         @if let Some(text) = &yours {
                             p.progress { (text) }
@@ -708,20 +711,24 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
                             p.next-episode { (text) }
                         }
                         p.status { (status) }
-                        @if !overview.is_empty() {
-                            p.overview { (overview) }
-                        }
-                        @if let Some(key) = trailer {
-                            p.trailer {
-                                a href=(format!("https://www.youtube.com/watch?v={key}"))
-                                    target="_blank" rel="noopener noreferrer" {
-                                    "Trailer on YouTube"
-                                }
-                            }
-                        }
                         @if !on_my_list {
                             div.buttons {
                                 (list_form("/ui/list/add", &title, &[], back, "Add to my list", true))
+                            }
+                        }
+                    }
+                    @if !overview.is_empty() || trailer.is_some() {
+                        div.more {
+                            @if !overview.is_empty() {
+                                p.overview { (overview) }
+                            }
+                            @if let Some(key) = trailer {
+                                p.trailer {
+                                    a href=(format!("https://www.youtube.com/watch?v={key}"))
+                                        target="_blank" rel="noopener noreferrer" {
+                                        "Trailer on YouTube"
+                                    }
+                                }
                             }
                         }
                     }
@@ -1663,7 +1670,10 @@ mod tests {
         assert!(!body.contains("next-run"), "{body}");
         let (_, body) = r.page("/ui/title/m/5").await;
         assert!(body.contains(heading), "{body}");
-        assert!(body.contains("Not found yet. DMM keeps looking."), "{body}");
+        assert!(
+            body.contains("On your list, not found yet. DMM keeps looking."),
+            "{body}"
+        );
         assert!(!body.contains("next-run"), "{body}");
         reads_as_a_page_should(&body);
 
@@ -2882,6 +2892,95 @@ mod tests {
             assert!(!body.contains("youtube"), "{key:?}: {body}");
             assert!(!body.contains(r#"class="trailer""#), "{key:?}: {body}");
         }
+    }
+
+    /// Finding 10: the name comes first, before the poster, so that a narrow screen can run it
+    /// across the width above a small poster. Beside the poster are the lines about the title and,
+    /// for a title the viewer does not list, the add button; the overview and the trailer follow
+    /// in a block of their own, so on a narrow screen they go under the poster. The order of the
+    /// markup is the order on the screen at every width, so the keyboard meets the add button
+    /// before the trailer.
+    #[tokio::test]
+    async fn a_titles_name_comes_before_its_poster_and_its_add_button_before_its_overview() {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        r.store
+            .put_title(
+                MediaType::Movie,
+                2,
+                TitleRecord {
+                    title: "Alpha".into(),
+                    overview: "What happens.".into(),
+                    fetched_at: crate::now_unix_secs(),
+                    trailer_key: Some("abcDEF_-123".into()),
+                    details_version: crate::titles::TITLE_DETAILS_VERSION,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let (_, body) = r.page("/ui/title/m/2").await;
+        let start = body.find(r#"<article class="title-page">"#).unwrap();
+        let article = &body[start..start + body[start..].find("</article>").unwrap()];
+        assert!(
+            article.starts_with(r#"<article class="title-page"><h1>Alpha</h1><div class="poster"#),
+            "{article}"
+        );
+        let at = |part: &str| {
+            article
+                .find(part)
+                .unwrap_or_else(|| panic!("{part}: {article}"))
+        };
+        assert!(at(r#"<div class="poster"#) < at(r#"<div class="about"><p class="kind">"#));
+        assert!(
+            article.contains(r#"</p><div class="buttons"><form class="inline" method="post" action="/ui/list/add">"#),
+            "the add button closes the lines about the title: {article}"
+        );
+        assert!(
+            article.ends_with(
+                r#"</div></div><div class="more"><p class="overview">What happens.</p><p class="trailer"><a href="https://www.youtube.com/watch?v=abcDEF_-123" target="_blank" rel="noopener noreferrer">Trailer on YouTube</a></p></div>"#
+            ),
+            "{article}"
+        );
+        // A title with neither an overview nor a trailer has no block for them.
+        r.store
+            .put_title(
+                MediaType::Movie,
+                4,
+                TitleRecord {
+                    title: "Delta".into(),
+                    fetched_at: crate::now_unix_secs(),
+                    details_version: crate::titles::TITLE_DETAILS_VERSION,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let (_, body) = r.page("/ui/title/m/4").await;
+        assert!(!body.contains(r#"class="more""#), "{body}");
+    }
+
+    /// An admin's "Add to the list of" is a label, a select as wide as its names and its button in
+    /// one row (`add-for`), the select and the button one height and the label's words level with
+    /// theirs.
+    #[test]
+    fn the_add_for_row_is_one_line_of_one_height() {
+        let rules = css_rules(crate::ui::APP_CSS);
+        let rule = css_rule(&rules, ".box .add-for");
+        for part in [("display", "flex"), ("align-items", "stretch")] {
+            assert!(
+                rule.declarations().contains(&part),
+                "{part:?}: {}",
+                rule.body
+            );
+        }
+        assert_eq!(
+            css_rule(&rules, ".box .add-for label").declarations(),
+            [("align-self", "center")]
+        );
+        assert_eq!(
+            css_rule(&rules, ".box .add-for select").declarations(),
+            [("width", "auto")]
+        );
     }
 
     // Fix round 1, finding 4

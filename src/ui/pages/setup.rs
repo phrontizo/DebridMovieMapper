@@ -1034,9 +1034,11 @@ async fn users_page(
                 "Add everyone who will use the library. Each user needs a password of their own, "
                 "a Jellyfin account, or both."
             }
-            // The table scrolls on its own, so a narrow phone does not scroll the page sideways.
+            // The table scrolls on its own, so a narrow phone does not scroll the page sideways,
+            // and under 40 rem it is a block for each user (`stack`), each cell under the name of
+            // its column, so that nothing hides past the edge of a phone.
             div.scroll {
-                table.list {
+                table.list.stack {
                     thead {
                         tr { th { "Name" } th { "Role" } th { "Own password" } th { "Jellyfin account" } th {} }
                     }
@@ -1044,9 +1046,9 @@ async fn users_page(
                         @for (i, u) in s.draft.users.iter().enumerate() {
                             tr {
                                 td { (u.name) }
-                                td { @if u.role == Role::Admin { "Admin" } @else { "User" } }
-                                td { @if u.password_hash.is_some() { "Has one" } @else { "None" } }
-                                td {
+                                td data-label="Role" { @if u.role == Role::Admin { "Admin" } @else { "User" } }
+                                td data-label="Own password" { @if u.password_hash.is_some() { "Has one" } @else { "None" } }
+                                td data-label="Jellyfin account" {
                                     @match &u.jellyfin {
                                         Some((_, jf_name)) => (jf_name),
                                         None => span.dim { "Not linked" },
@@ -1291,7 +1293,7 @@ fn unreadable(s: &Setup, step: Screen) -> Response<Body> {
                 "Jellyfin could not be read, so what each person has watched is not known. "
                 "Nothing has been changed."
             }
-            p { a href=(SETUP) { "Try again" } }
+            p.alone { a href=(SETUP) { "Try again" } }
             div.actions { (back_button()) }
         },
     )
@@ -1338,7 +1340,7 @@ fn library_waiting(ui: &UiService, s: &Setup) -> Response<Body> {
             h2 { "Reading the library" }
             @if scan.has_failed() {
                 p.problem role="alert" { (READ_FAILED) }
-                p { a href=(CONNECTIONS) { "Check the connections." } }
+                p.alone { a href=(CONNECTIONS) { "Check the connections." } }
             } @else {
                 p role="status" { (reading_text(checked, total)) }
                 p { (READING_WAIT) }
@@ -1396,8 +1398,11 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
                         "Put everything with no list on mine"
                     }
                 }
+                // Under 40 rem the table is a block for each title (`stack`). Each tick sits in a
+                // label that fills its cell, and its words, which the table's head says on a wide
+                // screen, show in the block.
                 div.scroll {
-                    table.list {
+                    table.list.stack {
                         thead {
                             tr {
                                 th { "Title" }
@@ -1419,17 +1424,24 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
                                     }
                                     td.dim { (known_text(s, row)) }
                                     @for u in &s.draft.users {
+                                        @let list = format!("On {}'s list", u.name);
                                         td {
-                                            input type="checkbox" name="on"
-                                                value=(format!("{key}.{}", u.id))
-                                                checked[row.choice.lists.contains(&u.id)]
-                                                aria-label=(format!("On {}'s list", u.name));
+                                            label.cell {
+                                                input type="checkbox" name="on"
+                                                    value=(format!("{key}.{}", u.id))
+                                                    checked[row.choice.lists.contains(&u.id)]
+                                                    aria-label=(list);
+                                                span.stacked { (list) }
+                                            }
                                         }
                                     }
                                     td {
-                                        input type="checkbox" name="keep" value=(key)
-                                            checked[row.choice.keep_forever]
-                                            aria-label="Keep forever";
+                                        label.cell {
+                                            input type="checkbox" name="keep" value=(key)
+                                                checked[row.choice.keep_forever]
+                                                aria-label="Keep forever";
+                                            span.stacked { "Keep forever" }
+                                        }
                                     }
                                     td {
                                         @if row.choice.lists.is_empty() {
@@ -2753,8 +2765,16 @@ mod tests {
             "{body}"
         );
         // Whether each has a password of their own reads "Has one" or "None" (finding 28).
-        assert_eq!(body.matches("<td>Has one</td>").count(), 2, "{body}");
-        assert!(!body.contains("<td>Set</td>"), "{body}");
+        assert_eq!(
+            body.matches(r#"<td data-label="Own password">Has one</td>"#)
+                .count(),
+            2,
+            "{body}"
+        );
+        assert!(
+            !body.contains(r#"<td data-label="Own password">Set</td>"#),
+            "{body}"
+        );
         assert_wording(&body);
         let mut kim = user("c1c1c1c1c1c1c1c1", "Kim");
         kim.password_hash = None;
@@ -2763,7 +2783,10 @@ mod tests {
         linked.users.push(kim);
         put_draft(&f.store, &linked).await;
         let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
-        assert!(body.contains("<td>None</td>"), "{body}");
+        assert!(
+            body.contains(r#"<td data-label="Own password">None</td>"#),
+            "{body}"
+        );
         d.step = SetupStep::Library;
         put_draft(&f.store, &d).await;
         let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
@@ -3186,9 +3209,11 @@ mod tests {
         // "Add user" and "Back" are plain.
         forward(&body, "Next: existing library");
         // The users table scrolls on its own, so a narrow phone does not scroll the page sideways
-        // (finding 11).
+        // (finding 11); under 40 rem it is a block for each user.
         assert!(
-            body.contains(r#"<div class="scroll"><table class="list"><thead><tr><th>Name</th>"#),
+            body.contains(
+                r#"<div class="scroll"><table class="list stack"><thead><tr><th>Name</th>"#
+            ),
             "{body}"
         );
         assert_eq!(
@@ -3241,6 +3266,88 @@ mod tests {
             .await;
         assert_eq!(location(&resp), "/ui/library");
         assert!(f.store.setup_finished_at().await.is_some());
+    }
+
+    /// Findings 11, 3 and 22 on setup's screens. Under 40 rem the users table and the library
+    /// table are a block for each user or title (`stack`): each cell of a user's block names its
+    /// column, and each tick of a title's block sits in a label that fills its cell and has words
+    /// of its own for the narrow screen, while its name stays the one it has in the wide table. The
+    /// connections and settings screens wrap each group's fields in the class whose rules the
+    /// Settings page's fields follow.
+    #[tokio::test]
+    async fn setups_tables_stack_into_labelled_blocks_and_its_fields_share_the_settings_class() {
+        let f = before_setup(None).await;
+        crate::settings::save(&f.store, &seeded()).await.unwrap();
+        let _fakes = Fakes::start(&f, &[]).await;
+        own(&f.store, MediaType::Movie, 1).await;
+        let shown = || async { body_text(f.ui.handle(get("/ui/setup")).await).await };
+        f.ui.handle(post("/ui/setup/admin", "name=Sam&password=password1"))
+            .await;
+        let body = shown().await;
+        assert!(body.contains(&current(2, "Connections")), "{body}");
+        assert_eq!(
+            body.matches(r#"<div class="setting-fields">"#).count(),
+            3,
+            "one for each connection: {body}"
+        );
+        f.ui.handle(post(
+            "/ui/setup/connections",
+            &connections_form(&seeded(), &[]),
+        ))
+        .await;
+        f.ui.handle(post(
+            "/ui/setup/users/add",
+            "name=Robin&role=user&password=password2",
+        ))
+        .await;
+
+        let body = shown().await;
+        assert!(body.contains(&current(3, "Users")), "{body}");
+        for label in ["Role", "Own password", "Jellyfin account"] {
+            assert_eq!(
+                body.matches(&format!(r#"<td data-label="{label}">"#))
+                    .count(),
+                2,
+                "{label}: {body}"
+            );
+        }
+        f.ui.handle(post("/ui/setup/users/done", "")).await;
+
+        let body = shown().await;
+        assert!(body.contains(&current(4, "Existing library")), "{body}");
+        assert!(
+            body.contains(r#"<div class="scroll"><table class="list stack">"#),
+            "{body}"
+        );
+        let draft = stored_draft(&f.store).await;
+        let (sam, robin) = (&draft.users[0].id, &draft.users[1].id);
+        for (value, name, words) in [
+            (format!("m.1.{sam}"), "On Sam's list", "On Sam's list"),
+            (format!("m.1.{robin}"), "On Robin's list", "On Robin's list"),
+            ("m.1".to_string(), "Keep forever", "Keep forever"),
+        ] {
+            let tick = regex::Regex::new(&format!(
+                r#"<td><label class="cell"><input type="checkbox" name="(on|keep)" value="{}"(?: checked)? aria-label="{}"><span class="stacked">{}</span></label></td>"#,
+                regex::escape(&value),
+                regex::escape(name),
+                regex::escape(words),
+            ))
+            .unwrap();
+            assert!(tick.is_match(&body), "{value}: {body}");
+        }
+        f.ui.handle(post(
+            "/ui/setup/library",
+            &format!("row=m.1&on=m.1.{sam}&action=next"),
+        ))
+        .await;
+
+        let body = shown().await;
+        assert!(body.contains(&current(6, "Settings")), "{body}");
+        assert_eq!(
+            body.matches(r#"<div class="setting-fields">"#).count(),
+            4,
+            "one for each group: {body}"
+        );
     }
 
     /// Decision 6 of Task 10: until the connections screen is sent and accepted, every screen

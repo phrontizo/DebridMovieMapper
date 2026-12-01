@@ -1,8 +1,8 @@
 // The marks the first review of the colour task asked for, as the browser paints them, in light and
-// in dark: the outline of the viewer's own titles stands off the poster and is absent from My
-// watchlist; a title's page carries its card's ribbon; a row's text box or select and its button
-// are one height; a ticked box is in ink; and the move confirmation's caution is in the caution
-// colour.
+// in dark: the outline of the viewer's own titles is one pixel wide, stands off the poster and is
+// absent from My watchlist; a title's page carries its card's ribbon; a row's text box or select
+// and its button are one height, and a label in a row is level with its control; a ticked box is
+// in ink; and the move confirmation's caution is in the caution colour.
 import { test, expect } from '@playwright/test';
 import { at, scenario, signIn } from '../lib/scenario.js';
 import { theme } from '../lib/survey.js';
@@ -34,7 +34,8 @@ test("the outline of the viewer's own titles stands off the poster, and My watch
       }),
     );
     expect(mine.length, scheme).toBeGreaterThan(0);
-    for (const m of mine) expect(m, scheme).toEqual({ style: 'solid', width: '2px', offset: '2px', colour: accent });
+    // One pixel, so it is not the focus ring, which is two.
+    for (const m of mine) expect(m, scheme).toEqual({ style: 'solid', width: '1px', offset: '2px', colour: accent });
     const others = await page.locator('.titles .card:not(.mine) .poster').evaluateAll((posters) =>
       posters.map((p) => getComputedStyle(p).outlineStyle),
     );
@@ -50,44 +51,82 @@ test("the outline of the viewer's own titles stands off the poster, and My watch
   }
 });
 
-test("a title's page carries the ribbon its card carries, on its poster", async ({ page, context }) => {
+// The titles whose card carries a ribbon, one of each kind.
+const RIBBONED = ['leaving', 'not_found', 'kept', 'fetching', 'collection'];
+
+test("a title's page carries the ribbon its card carries, on its poster, in light and in dark", async ({ page, context }) => {
   await signIn(context, s, 'admin');
-  await page.goto(at(s, '/ui/library'));
-  const card = page.locator('article.card').filter({ has: page.getByRole('heading', { name: new RegExp(`^${s.titles.leaving.name}\\b`) }) });
-  const want = await card.locator('.ribbon').evaluate((r) => ({ text: r.textContent, background: getComputedStyle(r).backgroundColor }));
-  await page.goto(at(s, s.titles.leaving.path));
-  const ribbon = page.locator('.title-page .poster .ribbon');
-  await expect(ribbon).toBeVisible();
-  expect(await ribbon.evaluate((r) => ({ text: r.textContent, background: getComputedStyle(r).backgroundColor }))).toEqual(want);
+  const read = (r) => ({ text: r.textContent, background: getComputedStyle(r).backgroundColor, colour: getComputedStyle(r).color });
+  let compared = 0;
+  for (const scheme of ['light', 'dark']) {
+    await theme(page, scheme);
+    for (const key of RIBBONED) {
+      await page.goto(at(s, '/ui/library'));
+      const card = page.locator('article.card').filter({ has: page.locator(`.name a[href="${s.titles[key].path}"]`) });
+      await expect(card, key).toHaveCount(1);
+      const want = await card.locator('.ribbon').evaluate(read);
+      await page.goto(at(s, s.titles[key].path));
+      const ribbon = page.locator('.title-page .poster .ribbon');
+      await expect(ribbon, key).toBeVisible();
+      expect(await ribbon.evaluate(read), `${key} in ${scheme}`).toEqual(want);
+      compared += 1;
+    }
+  }
+  expect(compared).toBe(2 * RIBBONED.length);
 });
 
-test("a row's text box or select and the button beside it are one height", async ({ page, context }) => {
+test("a row's text box or select and the button beside it are one height", async ({ page, context, isMobile }) => {
   await signIn(context, s, 'admin');
-  // The heights of a row's controls, line by line: on a phone a narrow cell wraps a users row's
-  // button under its select, and only controls side by side need to line up.
-  const lines = async (row) =>
+  // The heights of a row's controls, in groups of those whose tops and bottoms overlap, which
+  // share a line: on a phone a narrow block can wrap a button under its select, and only controls
+  // side by side need to line up.
+  const groups = async (row) =>
     row.evaluate((form) => {
-      const byTop = new Map();
-      for (const c of form.querySelectorAll('input:not([type="hidden"]), select, button')) {
-        const r = c.getBoundingClientRect();
-        const top = Math.round(r.top);
-        byTop.set(top, [...(byTop.get(top) ?? []), Math.round(r.height)]);
+      const boxes = [...form.querySelectorAll('input:not([type="hidden"]), select, button')]
+        .map((c) => c.getBoundingClientRect())
+        .filter((r) => r.height > 0)
+        .map((r) => ({ top: r.top, bottom: r.bottom, height: Math.round(r.height * 10) / 10 }))
+        .sort((a, b) => a.top - b.top);
+      const found = [];
+      for (const box of boxes) {
+        const line = found.find((g) => g.some((o) => box.top < o.bottom && o.top < box.bottom));
+        if (line) line.push(box);
+        else found.push([box]);
       }
-      return [...byTop.values()];
+      return found.map((g) => g.map((b) => b.height));
     });
   await page.goto(at(s, '/ui/search'));
-  const search = await lines(page.locator('form.search'));
+  const search = await groups(page.locator('form.search'));
   expect(search).toHaveLength(1);
   expect(search[0]).toHaveLength(2);
   expect(search[0][0]).toBe(search[0][1]);
   await page.goto(at(s, '/ui/users'));
   const rows = page.locator('form.row');
   expect(await rows.count()).toBeGreaterThan(0);
+  let pairs = 0;
   for (const row of await rows.all()) {
-    for (const line of await lines(row)) {
+    for (const line of await groups(row)) {
+      if (line.length > 1) pairs += 1;
       for (const one of line) expect(one, JSON.stringify(line)).toBe(line[0]);
     }
   }
+  // On a desktop every users row has its control and its button side by side.
+  if (!isMobile) expect(pairs).toBeGreaterThan(0);
+});
+
+test("a label in a row has its words level with its control's", async ({ page, context }) => {
+  await signIn(context, s, 'admin');
+  await page.goto(at(s, '/ui/users'));
+  const row = page.locator('form.row').filter({ has: page.getByLabel('Give them to') });
+  const centres = await row.evaluate((form) => {
+    const label = form.querySelector('label');
+    const words = document.createRange();
+    words.selectNodeContents(label);
+    const w = words.getBoundingClientRect();
+    const select = form.querySelector('select').getBoundingClientRect();
+    return { words: w.top + w.height / 2, select: select.top + select.height / 2 };
+  });
+  expect(Math.abs(centres.words - centres.select), JSON.stringify(centres)).toBeLessThanOrEqual(2);
 });
 
 test('a ticked box is in ink, in light and in dark', async ({ page, context }) => {

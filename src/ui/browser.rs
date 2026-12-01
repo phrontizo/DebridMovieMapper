@@ -1339,6 +1339,25 @@ async fn household() -> Scenario {
         title_json(&movie(301), "Harbour Master"),
     );
 
+    // Who lists each title, by name, so that a spec knows whom a card must name without reading
+    // the page it checks.
+    let entries = store.list_snapshot().await.unwrap().entries;
+    for value in titles.values_mut() {
+        let path = value["path"].as_str().unwrap().to_string();
+        let mut listers: Vec<&str> = entries
+            .iter()
+            .filter(|e| crate::ui::html::title_path(&(e.media_type.clone(), e.tmdb_id)) == path)
+            .filter_map(|e| {
+                [&alex, &jo, &james]
+                    .into_iter()
+                    .find(|u| u.id == e.user_id)
+                    .map(|u| u.name.as_str())
+            })
+            .collect();
+        listers.sort_unstable();
+        value["listers"] = json!(listers);
+    }
+
     let json = json!({
         "users": {
             "admin": {"name": alex.name, "password": "password1", "session": session(&store, &alex).await},
@@ -1744,9 +1763,26 @@ mod tests {
         ] {
             assert!(library.contains(ribbon), "{ribbon}: {library}");
         }
-        assert!(library.contains(r#"<span class="initial" title="Jo">J</span><span class="initial" title="James">J</span>"#)
-            || library.contains(r#"<span class="initial" title="James">J</span><span class="initial" title="Jo">J</span>"#),
-            "two listers who share a letter: {library}");
+        // Two listers who share a letter, told apart by the reason line, which names them.
+        let winter_line = crate::ui::test_support::card_of(&library, "Winter Line");
+        for part in [
+            r#"<p class="reason">On James's and Jo's lists</p>"#,
+            r#"<p class="who" aria-hidden="true"><span class="initial">J</span><span class="initial">J</span></p>"#,
+        ] {
+            assert!(
+                winter_line.contains(part),
+                "two listers who share a letter: {winter_line}"
+            );
+        }
+        // Each title says who lists it, by name, for the specs.
+        for (key, listers) in [
+            ("listed", &["Alex", "James", "Jo"][..]),
+            ("season_coming", &["James", "Jo"][..]),
+            ("leaving", &[][..]),
+            ("search_only", &[][..]),
+        ] {
+            assert_eq!(s.json["titles"][key]["listers"], json!(listers), "{key}");
+        }
         assert!(library.contains("poster noposter"), "{library}");
         assert!(
             library.contains("/ui/posters/w342/missing.jpg"),
@@ -1814,7 +1850,10 @@ mod tests {
                 "collection",
                 "Collection: several films in one, so it stays",
             ),
-            ("not_found", "Not found yet. DMM keeps looking."),
+            (
+                "not_found",
+                "On your list, not found yet. DMM keeps looking.",
+            ),
             ("leaving", "Leaving on"),
         ] {
             let body = page_of(&s, "admin", &path_of(&s, title)).await;

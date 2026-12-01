@@ -1,5 +1,6 @@
-// A title's page fills its "What is available to download" box from the fragment route, and a
-// poster whose address fails becomes the plain block with the title's name.
+// A title's page fills its "What is available to download" box from the fragment route, an admin's
+// "Add to the list of" sits in one line with its button, and a poster whose address fails becomes
+// the plain block with the title's name.
 import { test, expect } from '@playwright/test';
 import { BROKEN_POSTER } from '../lib/pages.js';
 import { at, scenario, signIn } from '../lib/scenario.js';
@@ -20,6 +21,25 @@ test('the availability box is filled from the fragment route', async ({ page, co
   });
   await expect(box.locator('.availability')).toHaveText(sentence);
   await expect(box.getByRole('link', { name: 'Check what is available' })).toHaveCount(0);
+});
+
+test('on a desktop the select of the list to add to is as wide as its names, with its button beside it', async ({ page, context, isMobile }) => {
+  test.skip(isMobile, 'a desktop width');
+  await signIn(context, s, 'admin');
+  await page.goto(at(s, s.titles.leaving.path));
+  const form = page.locator('form.add-for');
+  const [label, select, button] = await Promise.all(
+    [form.locator('label'), form.getByLabel('Add to the list of'), form.getByRole('button', { name: 'Add' })].map((l) => l.boundingBox()),
+  );
+  const box = await page.locator('section.why').boundingBox();
+  const overlaps = (a, b) => a.y < b.y + b.height && b.y < a.y + a.height;
+  // One line: the label, the select and the button, in that order.
+  expect(overlaps(label, select)).toBe(true);
+  expect(overlaps(select, button)).toBe(true);
+  expect(button.x).toBeGreaterThan(select.x + select.width);
+  expect(Math.round(button.height)).toBe(Math.round(select.height));
+  // The select is as wide as the longest name needs, not as wide as its box.
+  expect(select.width).toBeLessThan(box.width / 2);
 });
 
 test('a poster that fails to load becomes the block with the title', async ({ page, context }) => {

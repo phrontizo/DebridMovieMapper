@@ -6,6 +6,10 @@ FROM mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791c
 
 WORKDIR /suite
 
+# The generic sans-serif face, which the browsers draw `system-ui` with: Liberation Sans, which has
+# a bold face, in place of WenQuanYi Zen Hei, which has none (fonts.conf says why).
+COPY fonts.conf /etc/fonts/local.conf
+
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund && npm cache clean --force
 

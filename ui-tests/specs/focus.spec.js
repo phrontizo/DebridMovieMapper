@@ -1,7 +1,6 @@
 // Finding 9 of the audit: on the Settings page, a refused field that takes focus from the keyboard
-// shows an outline at least 2 pixels wide in the accent colour. The spec keeps what it measured
-// and only then marks itself as expected to fail, until the task that mends the finding removes
-// the mark.
+// shows an outline at least 2 pixels wide in the accent colour, the focus ring every control shows.
+// The spec keeps what it measured before its final assertion.
 import { test, expect } from '@playwright/test';
 import { keep } from '../lib/measure.js';
 import { at, scenario, signIn } from '../lib/scenario.js';
@@ -45,7 +44,6 @@ test('finding 9: a refused Settings field focused from the keyboard has a 2 pixe
   }
   await keep(testInfo, 'finding-9', measured);
   for (const m of Object.values(measured)) expect(m.focusVisible).toBe(true);
-  test.fail(true, 'finding 9');
   for (const m of Object.values(measured)) {
     expect(m.outlineStyle).not.toBe('none');
     expect(parseFloat(m.outlineWidth)).toBeGreaterThanOrEqual(2);
