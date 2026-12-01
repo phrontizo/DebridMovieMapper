@@ -48,3 +48,73 @@ They are Claude's reading of them, and the owner has not seen them in this form.
 - A title whose name is not known reads "Title not known yet", never a TMDB number. The pages do not mention IMDB.
 - The Settings page says "account" as well as "token", and the users page speaks of Jellyfin accounts. The library, the watchlist, a title's page, the Finished titles page and setup's library step do not say "account".
 - The About page may also name Torrentio, where it credits what DMM works with.
+
+## Decisions
+
+Claude made these choices on 1 December 2026, on the owner's instruction to fix what the audit of 30 November 2026 found.
+The owner has not approved them one by one.
+Each line gives what a choice marks and why, so that a later change can be held to it.
+Every value is a token at the top of `src/ui/static/app.css`, defined once for the light theme and once for the dark one, and no rule below the tokens names a colour or a size of its own.
+
+### Colour
+
+The posters carry the colour, and the page around them stays quiet.
+The neutrals are warm: paper and ink in the light theme, and a dim room in the dark one, a warm near-black that is not a blue-black.
+No value is GitHub's, Trakt's or any other product's palette.
+
+- `--bg` is the page, and the words on any filled colour, so a ribbon or a filled button needs no colour of its own for its text.
+- `--bg-bar` is the navigation bar, a notice, the pressed view and an initial's circle: one step off the page, so a band reads as a band.
+- `--text` is everything a person reads, at well over 4.5 to 1 in both themes.
+- `--text-dim` is what is secondary (a year, a card's reason, a hint, a table's head) and the ribbon of a plain fact, so a neutral ribbon reads as no state.
+- `--border` is a table's rules and the edge of a box, a notice or a badge; it is faint, since a box groups things and cannot be pressed.
+- `--border-control` is the edge of a text box, a select, a plain button, the view switch and a filter, at 3 to 1 or more against the page and the bar, so that a person with low vision can find each control.
+- `--poster-bg` is a poster that has no image, with the title's name on it in `--text`.
+- `--accent`, a deep petrol between blue and green and nearer blue, marks a link, the current page and the current filter, the focus ring, the outline of the viewer's own titles, a screen's one main action, and "Fetching". It reads as a link in both themes and sits far from red, amber and green, so it is never taken for a state.
+- `--problem`, a red, marks "Not found yet", a refusal and a refused field, and a button that confirms a deletion. It is the one state a person may have to act on.
+- `--caution`, an amber, marks "Leaving", setup's "No list: leaves" and a note of caution beside a setting: something goes unless someone acts.
+- `--good`, a green, marks "Kept forever" and a notice that says what the person did was done.
+
+Each state has one colour everywhere, so that a family member can learn what a colour means.
+"Fetching" is DMM at work, so it takes the accent; a plain fact ("Collection", "Unmatched", "Not in the library") is neutral.
+Each state colour reaches 4.5 to 1 as text on the page, so the same pair holds on a ribbon or a filled button, where the words are in `--bg`.
+A screen has at most one filled button, where the eye lands first: Sign in, Search on the search page, the add button on the page of a title the viewer does not list, the button that takes a setup step forward, and the confirming button of a confirmation page, in the problem colour when it deletes.
+Every other button is plain, a card's buttons and each Save on the Settings page among them.
+Every pair of text and background reaches 4.5 to 1 in both themes, and every control's edge and the focus ring reach 3 to 1.
+A new colour belongs only when it marks something no token marks; it then joins the tokens for both themes and is checked against those ratios.
+
+### Shape
+
+- 4 pixels (`--radius-mark`) round a mark: a ribbon, or the "Set" badge beside a secret.
+- 6 pixels (`--radius-control`) round a control: a text box, a select, a button, the view switch.
+- 8 pixels (`--radius-box`) round a box, a card's poster, a notice and the sign-in card.
+
+The radius grows with the size of the thing, so its shape says what kind of thing it is.
+A full pill (`--radius-pill`) is only for a filter, which can be pressed, and a circle is only for a person's initial, so each of the two shapes means one thing.
+Setup's step markers are plain numbered text in a row, the current step in the strong weight and a finished one with its tick, since they cannot be pressed and must not look as if they could.
+Nothing has a shadow, a gradient or a glow, so nothing on the pages seems to float.
+
+### Spacing
+
+The spacing scale is 0.25, 0.5, 0.75, 1, 1.5, 2 and 3 rem (`--space-1` to `--space-7`), and every margin, padding, gap and inset is one of its steps.
+Seven steps are enough to set a line apart from a line, a group from a group and a section from a section, and rem follows the text size a person has set.
+One-pixel and two-pixel lines are not on the scale.
+
+### Type
+
+The type scale has six steps, one for each role the pages have:
+
+- 0.75 rem (`--size-mark`): a ribbon, a badge, an initial and a card's small buttons.
+- 0.875 rem (`--size-small`): secondary lines, labels, tables and filters.
+- 1 rem (`--size-body`): the body, and a box's heading.
+- 1.125 rem (`--size-heading`): a section's heading.
+- 1.5 rem (`--size-page`): a page's heading.
+- 2 rem (`--size-title`): a title's name on its own page.
+
+Nothing a person must read is under 12 pixels.
+There are two weights, 400 and 600.
+600 marks a heading, where the person is (the current page, the current step, the pressed view), a title's name where a sentence follows it, and the viewer's own progress on a title's page, which is the page's main fact about the viewer.
+
+### Typeface
+
+The pages use the device's own face (`system-ui`, then the platforms' own).
+The content security policy lets no font come from another host, a font served from here would be one more file for no gain the owner asked for, and the owner has no preference.

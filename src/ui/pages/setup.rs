@@ -939,7 +939,7 @@ fn setup_page(status: StatusCode, s: &Setup, step: Screen, body: Markup) -> Resp
 fn back_button() -> Markup {
     html! {
         form.inline method="post" action="/ui/setup/back" {
-            button.secondary type="submit" { "Back" }
+            button type="submit" { "Back" }
         }
     }
 }
@@ -992,7 +992,7 @@ async fn admin_page(
                 input #password type="password" name="password" minlength=(MIN_PASSWORD_CHARS)
                     autocomplete="new-password" required;
                 (jellyfin_field(&users, linked))
-                button type="submit" {
+                button.primary type="submit" {
                     @if s.draft.connections_done { "Next: users" } @else { "Next: connections" }
                 }
             }
@@ -1034,27 +1034,30 @@ async fn users_page(
                 "Add everyone who will use the library. Each user needs a password of their own, "
                 "a Jellyfin account, or both."
             }
-            table.list {
-                thead {
-                    tr { th { "Name" } th { "Role" } th { "Own password" } th { "Jellyfin account" } th {} }
-                }
-                tbody {
-                    @for (i, u) in s.draft.users.iter().enumerate() {
-                        tr {
-                            td { (u.name) }
-                            td { @if u.role == Role::Admin { "Admin" } @else { "User" } }
-                            td { @if u.password_hash.is_some() { "Has one" } @else { "None" } }
-                            td {
-                                @match &u.jellyfin {
-                                    Some((_, jf_name)) => (jf_name),
-                                    None => span.dim { "Not linked" },
+            // The table scrolls on its own, so a narrow phone does not scroll the page sideways.
+            div.scroll {
+                table.list {
+                    thead {
+                        tr { th { "Name" } th { "Role" } th { "Own password" } th { "Jellyfin account" } th {} }
+                    }
+                    tbody {
+                        @for (i, u) in s.draft.users.iter().enumerate() {
+                            tr {
+                                td { (u.name) }
+                                td { @if u.role == Role::Admin { "Admin" } @else { "User" } }
+                                td { @if u.password_hash.is_some() { "Has one" } @else { "None" } }
+                                td {
+                                    @match &u.jellyfin {
+                                        Some((_, jf_name)) => (jf_name),
+                                        None => span.dim { "Not linked" },
+                                    }
                                 }
-                            }
-                            td {
-                                @if i > 0 {
-                                    form.inline method="post" action="/ui/setup/users/remove" {
-                                        input type="hidden" name="id" value=(u.id);
-                                        button.secondary type="submit" { "Remove" }
+                                td {
+                                    @if i > 0 {
+                                        form.inline method="post" action="/ui/setup/users/remove" {
+                                            input type="hidden" name="id" value=(u.id);
+                                            button type="submit" { "Remove" }
+                                        }
                                     }
                                 }
                             }
@@ -1081,7 +1084,7 @@ async fn users_page(
             div.actions {
                 (back_button())
                 form.inline method="post" action="/ui/setup/users/done" {
-                    button type="submit" { (next) }
+                    button.primary type="submit" { (next) }
                 }
             }
         },
@@ -1121,26 +1124,30 @@ fn trakt_page(s: &Setup) -> Response<Body> {
                 "skipped. The Trakt lists are deleted when setup is finished."
             }
             form method="post" action="/ui/setup/trakt" {
-                table.list {
-                    thead { tr { th { "Trakt name" } th { "Titles" } th { "Becomes" } } }
-                    tbody {
-                        @for (slug, username) in &s.trakt {
-                            @let (movies, shows) = counts.get(slug.as_str()).copied().unwrap_or_default();
-                            @let chosen = s.draft.trakt_map.get(slug).cloned().flatten();
-                            tr {
-                                td {
-                                    label for=(format!("trakt.{slug}")) { (username) }
-                                    @if username != slug { " " span.dim { "(" (slug) ")" } }
-                                }
-                                td.dim { (title_counts(movies, shows)) }
-                                td {
-                                    select id=(format!("trakt.{slug}")) name=(format!("trakt.{slug}")) {
-                                        option value="" { "Nobody: skip" }
-                                        @for u in &s.draft.users {
-                                            @if chosen.as_deref() == Some(u.id.as_str()) {
-                                                option value=(u.id) selected { (u.name) }
-                                            } @else {
-                                                option value=(u.id) { (u.name) }
+                // The table scrolls on its own, so a narrow phone does not scroll the page
+                // sideways.
+                div.scroll {
+                    table.list {
+                        thead { tr { th { "Trakt name" } th { "Titles" } th { "Becomes" } } }
+                        tbody {
+                            @for (slug, username) in &s.trakt {
+                                @let (movies, shows) = counts.get(slug.as_str()).copied().unwrap_or_default();
+                                @let chosen = s.draft.trakt_map.get(slug).cloned().flatten();
+                                tr {
+                                    td {
+                                        label for=(format!("trakt.{slug}")) { (username) }
+                                        @if username != slug { " " span.dim { "(" (slug) ")" } }
+                                    }
+                                    td.dim { (title_counts(movies, shows)) }
+                                    td {
+                                        select id=(format!("trakt.{slug}")) name=(format!("trakt.{slug}")) {
+                                            option value="" { "Nobody: skip" }
+                                            @for u in &s.draft.users {
+                                                @if chosen.as_deref() == Some(u.id.as_str()) {
+                                                    option value=(u.id) selected { (u.name) }
+                                                } @else {
+                                                    option value=(u.id) { (u.name) }
+                                                }
                                             }
                                         }
                                     }
@@ -1149,7 +1156,7 @@ fn trakt_page(s: &Setup) -> Response<Body> {
                         }
                     }
                 }
-                button type="submit" { "Next: existing library" }
+                button.primary type="submit" { "Next: existing library" }
             }
             div.actions { (back_button()) }
         },
@@ -1385,7 +1392,7 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
             }
             form method="post" action="/ui/setup/library" {
                 div.actions {
-                    button.secondary type="submit" name="action" value="mine" {
+                    button type="submit" name="action" value="mine" {
                         "Put everything with no list on mine"
                     }
                 }
@@ -1438,7 +1445,7 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
                     (on_a_list_text(rows.len() - leaving)) " "
                     (leaving_text(leaving, now.saturating_add(delay)))
                 }
-                button type="submit" name="action" value="next" { (next) }
+                button.primary type="submit" name="action" value="next" { (next) }
             }
             div.actions { (back_button()) }
         },
@@ -1526,7 +1533,7 @@ async fn finished_page(ui: &UiService, s: &Setup, now: u64) -> Option<Response<B
                     "Each title ticked goes on no list, and " (leaves_after(delay)) ". Until then "
                     "anyone can put it back from its page."
                 }
-                button type="submit" {
+                button.primary type="submit" {
                     @if s.draft.settings_done { "Next: confirm" } @else { "Next: settings" }
                 }
             }
@@ -1584,7 +1591,7 @@ async fn confirm_page(
             }
             form method="post" action="/ui/setup/confirm" {
                 input type="hidden" name="revision" value=(s.draft.revision);
-                button type="submit" { "Finish setup" }
+                button.primary type="submit" { "Finish setup" }
             }
             div.actions { (back_button()) }
         },
@@ -2331,7 +2338,9 @@ mod tests {
     #[tokio::test]
     async fn the_library_steps_button_names_the_screen_it_goes_on_to() {
         let next = |label: &str| {
-            format!(r#"<button type="submit" name="action" value="next">{label}</button>"#)
+            format!(
+                r#"<button class="primary" type="submit" name="action" value="next">{label}</button>"#
+            )
         };
         let (_jellyfin, f) = sam_finished_movie_1().await;
         let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
@@ -2400,6 +2409,14 @@ mod tests {
         put_draft(&f.store, &d).await;
         let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
         assert!(body.contains("name=\"trakt.sam-trakt\""), "{body}");
+        // The table scrolls on its own, so a narrow phone does not scroll the page sideways
+        // (finding 11).
+        assert!(
+            body.contains(
+                r#"<div class="scroll"><table class="list"><thead><tr><th>Trakt name</th>"#
+            ),
+            "{body}"
+        );
         assert_wording(&body);
         let form = format!(
             "trakt.sam-trakt={ADMIN}&trakt.jo-trakt=b1b1b1b1b1b1b1b1&trakt.alexr=ffffffffffffffff\
@@ -3068,6 +3085,44 @@ mod tests {
         format!(r#"<li class="current" aria-current="step">{n} {label}</li>"#)
     }
 
+    /// Finding 21: a step marker is plain numbered text, not a link and not a filter: it carries
+    /// no link and not the filters' class, and the stylesheet draws no edge, fill or rounded
+    /// corner around it. The current step is in the strong weight, and a finished one is ticked.
+    #[test]
+    fn a_step_marker_is_plain_text_and_not_a_filter() {
+        let out = steps(Screen::Library, true).into_string();
+        assert!(out.starts_with(r#"<ol class="steps">"#), "{out}");
+        assert!(!out.contains("<a"), "{out}");
+        assert!(!out.contains("pill"), "{out}");
+        assert!(out.contains(r#"<li class="done">1 Admin ✓</li>"#), "{out}");
+        assert!(out.contains(&current(5, "Existing library")), "{out}");
+        assert!(out.contains("<li>6 Finished titles</li>"), "{out}");
+
+        let rules = crate::ui::test_support::css_rules(crate::ui::APP_CSS);
+        let mut seen = 0;
+        for rule in rules.iter().filter(|r| r.selectors.contains(".steps")) {
+            seen += 1;
+            for (property, value) in rule.declarations() {
+                assert!(
+                    !property.starts_with("border")
+                        && !property.starts_with("background")
+                        && !property.starts_with("outline")
+                        && property != "cursor"
+                        && property != "text-decoration",
+                    "{} sets {property}: {value}",
+                    rule.selectors
+                );
+            }
+        }
+        assert!(seen > 0, "no rule for the steps");
+        let current = crate::ui::test_support::css_rule(&rules, ".steps .current");
+        assert!(
+            current.body.contains("font-weight: 600"),
+            "{}",
+            current.body
+        );
+    }
+
     /// Rule 24: the screens come in order, each leading to the next: the admin, the connections,
     /// the users, the existing library, the finished titles (skipped here, with nothing to offer),
     /// the settings and the confirmation. The list of steps at the top names every one, marks the
@@ -3080,8 +3135,14 @@ mod tests {
         own(&f.store, MediaType::Movie, 1).await;
         let shown = || async { body_text(f.ui.handle(get("/ui/setup")).await).await };
 
+        // Each screen has one filled button, the one that takes setup forward (finding 13).
+        let forward = |body: &str, label: &str| {
+            assert_eq!(filled_buttons(body), [label], "{body}");
+        };
+
         let body = shown().await;
         assert!(body.contains(&current(1, "Admin")), "{body}");
+        forward(&body, "Next: connections");
         for (n, label) in [
             (2, "Connections"),
             (3, "Users"),
@@ -3107,6 +3168,7 @@ mod tests {
         );
         assert!(body.contains(r#"action="/ui/setup/connections""#), "{body}");
         assert!(body.contains("Next: users"), "{body}");
+        forward(&body, "Next: users");
         let resp =
             f.ui.handle(post(
                 "/ui/setup/connections",
@@ -3121,10 +3183,24 @@ mod tests {
             body.contains(r#"<li class="done">2 Connections ✓</li>"#),
             "{body}"
         );
+        // "Add user" and "Back" are plain.
+        forward(&body, "Next: existing library");
+        // The users table scrolls on its own, so a narrow phone does not scroll the page sideways
+        // (finding 11).
+        assert!(
+            body.contains(r#"<div class="scroll"><table class="list"><thead><tr><th>Name</th>"#),
+            "{body}"
+        );
+        assert_eq!(
+            body.matches("<table").count(),
+            body.matches(r#"<div class="scroll"><table"#).count(),
+            "{body}"
+        );
         f.ui.handle(post("/ui/setup/users/done", "")).await;
 
         let body = shown().await;
         assert!(body.contains(&current(4, "Existing library")), "{body}");
+        forward(&body, "Next: settings");
         let sam = stored_draft(&f.store).await.users[0].id.clone();
         f.ui.handle(post(
             "/ui/setup/library",
@@ -3143,6 +3219,7 @@ mod tests {
         );
         assert!(body.contains(r#"action="/ui/setup/settings""#), "{body}");
         assert!(body.contains("Next: confirm"), "{body}");
+        forward(&body, "Next: confirm");
         assert!(!body.contains(r#"name="revision""#), "{body}");
         let resp =
             f.ui.handle(post("/ui/setup/settings", &settings_form(&seeded(), &[])))
@@ -3155,6 +3232,7 @@ mod tests {
             body.contains(r#"<li class="done">6 Settings ✓</li>"#),
             "{body}"
         );
+        forward(&body, "Finish setup");
         let resp =
             f.ui.handle(post(
                 "/ui/setup/confirm",

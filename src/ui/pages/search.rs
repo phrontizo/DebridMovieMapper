@@ -133,7 +133,7 @@ fn form(query: &str) -> Markup {
         form method="get" action="/ui/search" role="search" class="search" {
             label for="q" { "Search for a film or show" }
             input #q type="search" name="q" value=(query) maxlength="100" autofocus;
-            button type="submit" { "Search" }
+            button.primary type="submit" { "Search" }
         }
     }
 }
@@ -321,6 +321,8 @@ mod tests {
                 "{body}"
             );
             assert!(body.contains(r#"name="q""#), "{body}");
+            // Search is the page's one filled button (finding 13).
+            assert_eq!(filled_buttons(&body), ["Search"], "{body}");
             assert!(!body.contains("titles grid"), "{body}");
             assert!(!body.contains(NO_ANSWER), "{body}");
             assert!(!body.contains(NO_MATCH), "{body}");
@@ -479,6 +481,13 @@ mod tests {
         ] {
             assert!(form.contains(part), "{part} in {form}");
         }
+        // A result's add is a card's button, so it is plain, and Search stays the one filled
+        // button (finding 13).
+        assert!(
+            form.contains(r#"<button type="submit">Add to my list</button>"#),
+            "{form}"
+        );
+        assert_eq!(filled_buttons(&body), ["Search"], "{body}");
     }
 
     #[tokio::test]

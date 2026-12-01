@@ -38,7 +38,7 @@ The check behind that answer ranks the releases (`AcquisitionEngine::rank_candid
    `GET /ui/watchlist` goes to the watchlist page, and `POST /ui/list/add`, `/ui/list/remove` and `/ui/list/keep` go to the list routes (below).
    `GET /ui/title/{m|s}/{id}` and `GET /ui/title/{m|s}/{id}/availability` go to a title's page (below).
    Any other path answers 404, with the navigation for the signed-in user and the words "There is no page at this address. Go to your watchlist.", whose second sentence links to the watchlist (`pages::home_link`).
-   The same page drawn with no signed-in user, as the webhook's address read with a GET and an unknown setup form are, ends "Go to the start page." instead, linking to `/ui`, which sends each person to sign-in or to setup while it runs (`pages::not_found`).
+   The same page drawn with no signed-in user, as the webhook's address read with a GET and an unknown setup form are, ends "Go to the start page." instead, linking to `/ui`, which sends a person to sign-in or to setup, or, if they are signed in, to their watchlist (`pages::not_found`).
    The refusals of the users page, the Settings page and the finished titles page to someone who is not an admin, and the Settings page's answer when its record cannot be read, end with the same link.
 
 Both guards log the values they compared at warn level, never a cookie or a form field.
@@ -113,6 +113,9 @@ The screens are, in order (rule 24), the admin, the connections, the other users
 The connections, finished titles and settings screens are no `SetupStep` (`setup.md`): until `connections_done` is set every step after the admin's shows the connections screen, and at `Confirm` the finished titles screen comes first while it is due, then the settings screen until `settings_done` is set.
 The Trakt step is shown only when Trakt names are stored.
 The finished titles screen is shown only when it has a title to offer, and the list of steps at the top of every setup page names it either way.
+That list is plain numbered text in a row, with the current step in the strong weight and each finished one ticked; no step is a link, and none has the shape of a filter.
+On each screen the one filled button is the one that takes setup forward, such as "Next: users" or "Finish setup", and "Back", "Add user" and the library step's "Put everything with no list on mine" are plain.
+Every table of setup, the users step's and the Trakt step's as well as the library step's, sits in a box that scrolls on its own (`.scroll`), so a phone 320 pixels wide does not scroll the page sideways.
 Every setup request reads what setup plans from first (`Store::setup_snapshot`, see `store.md`): the steps, the Trakt names and the Trakt rows come from it, and the library step, the finished titles screen and the confirmation plan from it again.
 When that read fails, every setup page answers 503 with "The library could not be read, and nothing has been changed." and a link to try again, and no POST writes anything.
 That covers the Trakt, library and confirm steps the read matters most to, and the admin and users steps too, since which step follows depends on the Trakt names.
@@ -145,7 +148,7 @@ The id a form posts must be on a list read for that request, and the stored user
 `pages::chosen_link` makes that check, and `pages::jellyfin_field` draws the choice; the users page uses both too.
 When Jellyfin is not configured, or its list cannot be read, the forms offer no link and say why, and a user then needs a password.
 
-The library step's table shows each title with its year and type ("film" or "show"), what is known about it under the heading "What DMM knows" ("On Sam's Trakt list", "Sam is partway through", "Nobody has started it", or "Jo has finished it" for a title everyone who started it has finished, naming those users, whose lists it is suggested for), a tick per draft user, "Keep forever", and "No list: leaves" for a title on no list.
+The library step's table shows each title with its year and type ("film" or "show"), what is known about it under the heading "What DMM knows" ("On Sam's Trakt list", "Sam is partway through", "Nobody has started it", or "Jo has finished it" for a title everyone who started it has finished, naming those users, whose lists it is suggested for), a tick per draft user, "Keep forever", and "No list: leaves" for a title on no list, in the caution colour that marks leaving everywhere.
 Each row posts `row=<m|s>.<id>`, each tick `on=<m|s>.<id>.<user id>` and each "Keep forever" `keep=<m|s>.<id>`.
 A row that comes to its suggestion is dropped from the draft, so it keeps following the suggestion; any other row is stored.
 A row ticked for a user the draft no longer has, from a table drawn before that user was removed, is left as it was, so it cannot come to no list that way.
@@ -293,6 +296,7 @@ Removing or demoting the only admin with a password says "The last admin cannot 
 Password fields are `type="password"` with `autocomplete="new-password"`, and a password is never put back into a form, a redirect or a log line.
 
 The table shows each user's name, role, whether a local password is set ("Has one" or "None", so the status is not taken for the "Set password" button beside it), the linked Jellyfin account and the size of their watchlist, next to the forms that change them.
+Every button on the page is plain, the rows' and "Add user" among them.
 Setup's users step shows the password the same way.
 The Jellyfin column and the link forms appear only when Jellyfin is configured.
 The link forms offer the accounts `JellyfinClient::users` returns, read for the request.
@@ -312,6 +316,7 @@ With one title the sentences read "1 title on their list was already finished an
 A user added with a link has their watch state read once, with `jellyfin_sync::sync_user`, straight after `users::add_user`; a new user has no entries to protect.
 When that read fails, the user stays, the redirect carries `unread=<id>`, and the page says their watch state is read at the next sync.
 Either notice shows only for a user who exists and has a Jellyfin link, so a URL made by hand cannot report a link that is not there.
+The link's notice says that what the admin did was done, so it is edged in the good colour; the notice of a read that failed is plain (`html::Notice`).
 
 Setting or clearing a password raises the user's credentials version, which ends every session opened before it, so a session opened with a leaked password does not survive the reset.
 Removing a user's Jellyfin link, or moving it to another account, does the same, since a session opened with the old Jellyfin password must not outlast the link; a first link ends none.
@@ -326,6 +331,7 @@ The numbers come from `Store::titles_leaving_if_removed`, which shares its selec
 When no title in the library would leave, the page says "No title will start leaving." as a sentence of its own.
 The log line of a removal gives both counts.
 When the lists cannot be read, it answers 503 with a link to try again, and shows neither a count nor the button.
+The button, "Remove Jo", is the page's one filled button, in the problem colour, since it deletes.
 It also says when the user is the one who receives titles added to the library directly, and who receives them once the user is removed, as "Jo receives the titles added at the debrid service. Once Jo is removed, Alex receives them."
 Removing a user removes their sessions with them, so they are signed out.
 An admin who removes themselves, when the rules allow it, gets a response that clears the session cookie and redirects to `/ui/signin`.
@@ -374,6 +380,8 @@ Either way it redirects to `/ui/finished?taken=<n>&skipped=<m>`.
 The page then says, of the admin who sent it, "You took 1 title off the lists. If the library holds it, it leaves on 6 Dec." or "You took 3 titles off the lists. Those the library holds leave it on 6 Dec.", or "You took no title off the lists.", with the date from the page's time.
 When some ticked titles were skipped, a second sentence gives the cause that always holds, then the common ways it comes about: "1 title was left on the lists: when you pressed the button it no longer met this page's conditions. Since you opened the page, someone may have started it, added it or kept it forever, or a new episode may have aired." or, for more, "2 titles were left on the lists: when you pressed the button they no longer met this page's conditions. Since you opened the page, someone may have started them, added them or kept them forever, or a new episode may have aired."
 The notice stands above the page's introduction, which states the conditions, and a page with nothing left to offer has no introduction, so the sentence speaks of "this page's conditions" rather than of conditions above or below it.
+It is edged in the good colour when it took titles off and left none on the lists, and is plain otherwise.
+"Take these off the lists" is a plain button, since the page is no confirmation.
 The count of taken titles is of the titles that passed the rule, so a title whose entry changed in the moment between the read and the write is counted as taken although the store left it.
 The count of skipped titles is of the ticked titles that failed the rule and that a list still holds, so a title every lister took off since the page was drawn is counted neither way, and the log line gives it as a count of its own.
 The form is read up to `MAX_SETUP_FORM_BYTES`, since it sends a field for every title the page offers.
@@ -437,6 +445,8 @@ A save that goes through redirects to `/ui/settings?saved=<group>`, and the page
 A connection's form that changes nothing saves and tests nothing, and redirects to `/ui/settings?unchanged=<group>`, which says "Nothing in the TMDB settings was changed, so nothing was saved." with the group's name.
 Clearing Jellyfin redirects to `/ui/settings?cleared=jellyfin`, which says "The Jellyfin connection is cleared, and DMM no longer uses Jellyfin."
 Any other query says nothing.
+A save's notice and the cleared one are edged in the good colour, and the notice that nothing changed and the one of a confirmation that is gone are plain.
+Each group's Save is a plain button, so the page has no filled button.
 A save that goes through is logged at info with the user's id and the group, and no value.
 
 A refused save answers 400 and draws the page again, and nothing is saved: the record, the clients and the running configuration stay as they were.
@@ -478,7 +488,7 @@ The stall and dead-fetch timeouts say that when the time passes the copy is dele
 The values come through a lookup by field name, which `stored_values` gives for a record, the messages from `errors`, a tick only for each switch in `ticks`, and whether each secret is stored from `set`, which `secrets_set` gives for a record.
 A secret's field shows no value whatever `values` gives, so neither a stored nor a typed secret reaches the page.
 `place` is `Place::Page` or `Place::Setup`; in setup the three fields whose sentences speak of a confirmation or of signing in say what setup does instead (`hint_in`): the token that another account's token is saved at once and the library is then read from that account, Jellyfin's address that another server is saved at once and every link to a Jellyfin account is taken away, and the clear box that the links are taken away.
-`.settings` in `app.css` draws each group as a box, indents a tick under its switch, frames whether a secret is set, shows a note in the warning colour beside a field or above a group, outlines a refused control in the problem colour, and spaces the list on a confirmation page.
+`.settings` in `app.css` draws each group as a box, indents a tick under its switch, frames whether a secret is set, shows a note in the caution colour beside a field or above a group, outlines a refused control in the problem colour, and spaces the list on a confirmation page.
 `sending_each_form_back_as_the_page_drew_it_changes_nothing` reads each form's controls out of the page, sends them back, and finds the stored record unchanged, so the page, the record and the form functions name every field alike; each connection's form then says nothing changed and tests nothing.
 
 ### The connections
@@ -549,6 +559,7 @@ Each ends "Nothing has been saved yet.", and none shows an id.
 A move to another account leaves in the present account each film's copy whose release holds several films (`account_move::plan`), so when the library holds any, a sentence after the list says how many, for example: "The library holds 2 copies that each hold several films. The move does not bring them over: they stay in the present account, and you can add them to the new account by hand, where DMM takes them up as it takes up anything already in an account." (`account_move::several_films_left_out`; a store read that fails answers as a save that failed does).
 A library with no such copy hears nothing of them (`a_move_says_how_many_copies_of_several_films_it_leaves_out`).
 Its form sends only an id, `move`, and the page holds neither the token nor the key, nor an account or a server id.
+Its button, "Move the library" or "Move to this server", is the page's one filled button, in the accent, since a move deletes nothing.
 `PendingMoves`, on the UI service, holds the change under that id in memory: a random 64-hex-character id (`auth::new_token`), bound to the admin who made it, usable once, gone after ten minutes or a restart, never stored or logged, with a `Debug` that shows no secret and no id (`a_move_waits_for_its_admins_confirmation_once_and_for_ten_minutes`).
 An admin holds one at a time: a new move replaces the one they held.
 Each new move held, and each confirmation sent with an id, first drops every change older than ten minutes, so a typed token or key outlives its ten minutes only until some admin next asks for or confirms a move (`an_expired_move_is_dropped_when_any_confirmation_is_taken`).
@@ -633,6 +644,8 @@ A card whose poster is not a poster file (`model::is_poster_file`) shows the pla
 One container holds both views of a list, and `app.js` switches every such container on the page between the classes `grid` and `rows`, so the one switch changes each group of My watchlist.
 The choice is kept in this browser under `dmm-view` in `localStorage`, every access guarded, and the grid is the default.
 A card shows the poster with a status ribbon, the name and year, the reason, the quality of the best copy, and the initials of the users who list it.
+A ribbon takes its state's colour, the same everywhere: "Kept" the good colour, "Leaving 3 Dec" the caution colour, "Not found yet" the problem colour and "Fetching" the accent, while "Collection", "Unmatched" and "Not in the library" state a plain fact and are neutral.
+The poster of a title the viewer lists has an outline in the accent.
 A card of a title the viewer lists has two more lines, straight under the name: the viewer's progress (`Card::progress`, below), and for a show that has not ended, what is coming (`Card::coming`).
 A card of a title the viewer does not list has neither, so a card never shows anyone else's progress, and neither has any card when the viewer's watch state was not read.
 A card's name links to the title's page (`html::title_path`); an unmatched item's name is plain text.
@@ -653,6 +666,7 @@ It says no percentage and has no bar, and no page adds the lines up across title
 What is coming comes from `model::coming_text`, in the words of the lines under a title's name on its page: for a running show whose record can tell which season is coming (`model::season_coming`), "Season 2 coming on 14 Jan 2027", "Season 2 starts today" or "Season 2 coming soon", and otherwise its next episode and its day (`model::next_episode_text`), "S01E05 airs on 30 Nov 2026" or "S01E05 airs today".
 A film, a show TMDB says has ended, and a show whose record names nothing still to come have no such line.
 A card for a title carries small forms that change the signed-in user's own list: "Add to my list" for a title they do not list, else "Keep forever" or "Stop keeping", and "Remove".
+Their buttons are plain, so a page of cards has no filled button of its own.
 Each form posts to one of the list routes with hidden `media_type`, `tmdb_id` and `back` fields, and none sends a `user_id`.
 An unmatched item has no title to list, and no form.
 The way back is the path `title_list` is given, kept only when `http::safe_back` accepts it; the container carries it as `data-back` too.
@@ -723,19 +737,20 @@ The count is the aired count, else the episode count, as the progress line count
 A show TMDB lists as planned, or whose record has no status, is not known to have ended, so it is up to date when every aired episode is watched.
 A show whose record has an episode count but no aired count is under "Continue watching" while fewer than that count are watched; once every episode TMDB lists is watched, every aired one is too, so it is up to date or watched.
 A title DMM is still fetching, or has not found, is in the group its progress gives, with its ribbon: with nothing of it watched, under "Not started".
-A watched title stays on its list while someone keeps it, or while its entry counts plays from a later time (`counts_from`), as one made at setup for a title already finished does.
+A watched title stays on its list while its user keeps it, or while its entry counts plays from a later time (`counts_from`), as one made at setup for a title already finished does.
 A title just finished is under "Watched" too, until the next list maintenance takes a film off, or the next episode check a show (`watchlist::show_finished`, over the episodes TMDB's air dates say have aired).
 That includes an ended show whose record lists more episodes than have aired, under "Watched" once every aired episode is watched; a check that cannot read every season's air dates takes no show off, so such a show waits for one that can.
 On this page a card whose progress line is the words of its group's heading has no progress line, since the heading says it: every card under "Not started", and a film under "Watched".
 The library and the search results, which have no such headings, keep the line.
 Every kept card under "Watched", and no other, adds the note "It stays because it is kept forever."
-The note follows the card's group, which counts every play, and not the rules that take a finished entry off once the mark is cleared, which count only the plays since `counts_from` (`watchlist::movie_entry_finished`, `watchlist::show_finished`), so it can show on an entry those rules would keep, such as one added again to watch again.
+The note follows the card's group, which counts every play, and not the rules that take a finished entry off once the mark is cleared, which count only the plays since `counts_from`, and for a film added by hand, since it was added (`watchlist::movie_entry_finished`, `watchlist::show_finished`), so it can show on an entry those rules would keep, such as one added again to watch again.
 A card on this page says nothing of when or how the entry was added; the title's page says it under "Why it is here" (below).
 The page takes the user's watch state and the title records from the one read `model::load_library` makes, and reads nothing for each card.
 When the user's watch state cannot be read, the page draws no groups: under the count and the view switch it says "Your progress could not be read just now." and draws every entry in one list, with no progress line, no line of what is coming and no note.
 A list with no entries says "Nothing is on your list yet. Search for a film or show to add it.", with "Search" a link to `/ui/search`.
 
 Below the groups, "Left your list in the last 7 days" lists the user's left records from the last seven days, newest first.
+The title's name is in the text colour and the strong weight, and the rest of the line is dimmed, so the name reads as a name before the sentence that follows it.
 Each line names the title, says "You removed it on 20 Nov." or "You finished it on 20 Nov.", and ends with what happens to the title now:
 
 | The title now | The line ends | "Put back" |
@@ -760,8 +775,9 @@ A title the library holds or a list names is shown without a title record, named
 When the lists cannot be read, the page answers 503 with "The library could not be read. Try again."
 It shows the poster, the name and year, whether the title is a movie or a show, how far the viewer has got, the card's reason as its status, and the overview.
 The line under the name reads "Film", "Show (ended)" (TMDB's ended or cancelled), a running show's line (returning, or in production), or "Show" alone for a show TMDB lists as planned or as a pilot, one with a status the service does not read, and one with no status in its record.
-Under it a line for the viewer alone gives their progress as a card gives it (`Library::viewer_progress`, from the page's title record and the viewer's watch state that `model::load_library` read): "Not started", "Partway through", "Partway through an episode", "4 of 10 watched", "4 watched" or "Watched", in the text colour.
-It is there when the viewer lists the title or has watched any of it, which a progress other than "Not started" shows, and is left out otherwise, and also when their watch state could not be read.
+Under it a line for the viewer alone gives their progress as a card gives it (`Library::viewer_progress`, from the page's title record and the viewer's watch state that `model::load_library` read): "Not started", "Partway through", "Partway through an episode", "4 of 10 watched", "4 watched" or "Watched", in the text colour and the strong weight, where the kind line above it and the next-episode line below it are dimmed and regular.
+It is there when the viewer lists the title or has watched any of it, which a progress other than "Not started" shows.
+It is left out otherwise, and whenever their watch state could not be read.
 A running show's line says which season is coming, from the record's next episode and the season of its last episode to air (`kind_lines` and `model::season_coming`), taking the first case that holds:
 
 1. The next episode is in a season after the last episode's. On a later day, by the date in UTC, the line reads "Show (season 2 coming on 14 Jan 2027)", and on the day itself "Show (season 2 starts today)".
@@ -776,7 +792,7 @@ A show whose record names a next episode gets a line of its own after the kind l
 It is left out when the kind line names the day a season starts.
 A title whose record has a trailer links to it under the overview, "Trailer on YouTube", opening `https://www.youtube.com/watch?v={key}` in a new tab with `rel="noopener noreferrer"`.
 A stored key that is no YouTube id (`tmdb_client::is_youtube_key`) is never put in the link.
-A viewer who does not list the title gets "Add to my list".
+A viewer who does not list the title gets "Add to my list", the page's one filled button; the buttons of the box below it are plain.
 
 "Why it is here" has one line per user who lists the title, the viewer's first and then the others by name.
 Each gives the day the entry was added once, and how it got there (`listed_since` and `origin_text`, in `pages/watchlist.rs`): the viewer's line reads "On your list since 21 Nov, added here.", and another user's "On Jo's list since 21 Nov, added when they started watching it. 3 of 10 watched.", which adds that user's progress (`model::progress_text`).
@@ -886,6 +902,11 @@ A page without a user, such as sign-in, has no navigation.
 A signed-in page is handed a `Ctx`: the `AppState`, the request's reading of the configuration (`config`), the user, the request's time, the scheme and host the browser used (`origin`), the poster cache and the availability checks.
 
 `app.css` gives the navigation bar, a centred sign-in card and readable defaults, and follows the browser's light or dark preference through `prefers-color-scheme`.
+Every colour, corner radius, space and text size is a token at its top, defined once for the light theme and once for the dark one; `DESIGN.md`, under Decisions, says what each marks and why.
+The unit tests in `html.rs` hold the stylesheet to them: no colour outside the tokens, every token used, each state's colour marking that state alone, the accent marking only its own things, and every radius, space and size a step of its scale.
+A button is plain unless it is a screen's one main action, class `primary`, filled with the accent (Sign in, Search, the add of a title's page, the button that takes a setup step forward, and the confirmation of a move), or the confirmation of something that deletes, class `deletes`, filled with the problem colour (removing a user).
+The Settings, users and Finished titles pages draw the notice that follows a change with `html::Notice`: one that says what the person did was done has the class `good` and an edge in the good colour, and any other is plain.
+Setup's notice that the Jellyfin links were taken away and the Settings page's line about a move are plain too.
 `app.js` also switches the title list between its views, loads what is available on a title's page, and stops a form being sent twice, so a double click on "Sign in" counts as one attempt, and lets a page restored from the back-forward cache send it again.
 Every page works without the script.
 
@@ -948,6 +969,7 @@ The specs check, in each of the four projects, that:
 - a search finds titles, a title added is on My watchlist, removed it is under "Left your list in the last 7 days", and "Put back" returns it;
 - the admin's watchlist shows its four groups in order, each with its titles in alphabetical order, in the grid and in the rows, with no progress line on a card under "Not started";
 - a library card of a title the viewer lists shows the viewer's progress in the grid, first under the name and in the name's colour, and a card of a title they do not list shows nobody's;
+- the card of the title the admin keeps and has not started reads "Not started" in the library, where My watchlist leaves that to its group's heading;
 - the Grid and Rows switch changes the view, on every list of the page, the admin's watchlist's four among them, and the choice survives a reload;
 - a title's page fills its "What is available to download" box from the fragment route;
 - a poster whose address fails becomes the plain block with the title's name, on a title's page and on a card;
@@ -961,6 +983,10 @@ Playwright's own scripts and axe run through each browser's debugging protocol, 
 A violation is caught with the `securitypolicyviolation` event, from a script Playwright adds to each document, and one spec sets a violation off on purpose to show it is caught.
 
 The specs for findings 1, 2, 3, 4, 9, 10 and 11 of the audit of 30 November 2026 measure what the audit could only work out from the stylesheet: the contrast of the text, the edges of the controls, the size of touch targets on a phone, the names behind the listers' initials, the focus outline of a refused Settings field, what a phone shows of a title's page on its first screen, and, at 320 and 360 pixels, the pages that scroll sideways and the controls a box that scrolls on its own hides.
-Each keeps what it measured in `target/ui-tests/measure/`, checks that it measured something, and only then marks itself as expected to fail.
+Each keeps what it measured in `target/ui-tests/measure/` and checks that it measured something.
+Findings 1 and 2 are mended, and their specs check that axe finds no contrast violation and that every text box, select and plain button has an edge of 3 to 1, on every page in light and in dark.
+Half of finding 11 is mended with them: the spacing and type scales of finding 20 narrowed setup's users table until only Firefox still scrolled the page at 320 pixels, by 4, so setup's users and Trakt tables went into boxes that scroll on their own, as the audit asked, and the first spec of finding 11 checks that no page scrolls sideways at either width.
+The specs of findings 3, 4, 9 and 10, and the second of finding 11, which finds controls that a box scrolling on its own hides, then mark themselves as expected to fail.
+The spec for finding 13 checks that no page, in light or in dark, has more than one filled button, and that sign-in, Search, a title's page the admin does not list and setup's admin step each have theirs.
 A screenshot spec saves every page of the scenarios in each project, in light and in dark.
 The specs that go through every page take setup's library step during the first read without its `Refresh` header, so it does not load again under a measurement.

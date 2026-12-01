@@ -773,6 +773,97 @@ pub(crate) mod test_support {
         })
         .await
     }
+
+    /// A rule of the stylesheet: the at-rule whose block holds it (such as the dark theme's
+    /// `@media (prefers-color-scheme: dark)`, or empty), its selectors, and its declarations.
+    pub(crate) struct CssRule {
+        pub(crate) at: String,
+        pub(crate) selectors: String,
+        pub(crate) body: String,
+    }
+
+    impl CssRule {
+        /// The rule's selectors, each trimmed, joined by ", " on one line.
+        pub(crate) fn selector_list(&self) -> String {
+            self.selectors
+                .split(',')
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+
+        /// Whether `selector` is one of the rule's selectors.
+        pub(crate) fn selects(&self, selector: &str) -> bool {
+            self.selectors.split(',').any(|s| s.trim() == selector)
+        }
+
+        /// Each declaration of the rule, as its property and its value, trimmed.
+        pub(crate) fn declarations(&self) -> Vec<(&str, &str)> {
+            self.body
+                .split(';')
+                .filter_map(|d| d.split_once(':'))
+                .map(|(p, v)| (p.trim(), v.trim()))
+                .collect()
+        }
+    }
+
+    /// Each rule of the stylesheet `css`, in order, its comments left out. A rule inside an
+    /// at-rule's block, such as `@media`, is read as any other, with the at-rule it sits in, so
+    /// the dark theme's rules and the narrow screens' are among them.
+    pub(crate) fn css_rules(css: &str) -> Vec<CssRule> {
+        let css = regex::Regex::new(r"(?s)/\*.*?\*/")
+            .unwrap()
+            .replace_all(css, "");
+        let mut out = Vec::new();
+        let (mut at, mut prelude, mut body, mut in_rule) =
+            (String::new(), String::new(), String::new(), false);
+        for c in css.chars() {
+            match c {
+                // An at-rule's block holds rules, which are read as they come.
+                '{' if !in_rule && prelude.trim_start().starts_with('@') => {
+                    at = prelude.trim().to_string();
+                    prelude.clear();
+                }
+                '{' if !in_rule => in_rule = true,
+                '}' if in_rule => {
+                    out.push(CssRule {
+                        at: at.clone(),
+                        selectors: prelude.trim().to_string(),
+                        body: std::mem::take(&mut body),
+                    });
+                    prelude.clear();
+                    in_rule = false;
+                }
+                // The end of an at-rule's block.
+                '}' => {
+                    prelude.clear();
+                    at.clear();
+                }
+                _ if in_rule => body.push(c),
+                _ => prelude.push(c),
+            }
+        }
+        out
+    }
+
+    /// The first rule of the stylesheet, outside any at-rule, whose one selector is `selector`.
+    pub(crate) fn css_rule<'a>(rules: &'a [CssRule], selector: &str) -> &'a CssRule {
+        rules
+            .iter()
+            .find(|r| r.at.is_empty() && r.selector_list() == selector)
+            .unwrap_or_else(|| panic!("no rule for {selector} alone"))
+    }
+
+    /// The label of each filled button in `body`, in order: a screen's main action (`primary`)
+    /// and the confirming button of a confirmation that deletes (`deletes`). Every other button
+    /// is plain.
+    pub(crate) fn filled_buttons(body: &str) -> Vec<String> {
+        regex::Regex::new(r#"<button class="(?:primary|deletes)"[^>]*>([^<]*)</button>"#)
+            .unwrap()
+            .captures_iter(body)
+            .map(|c| c[1].to_string())
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -1289,6 +1380,8 @@ mod tests {
             body.contains("name=\"next\" value=\"/ui/watchlist\""),
             "{body}"
         );
+        // Sign in is the page's one filled button (finding 13).
+        assert_eq!(filled_buttons(&body), ["Sign in"], "{body}");
         let body = body_text(
             f.ui.handle(get("/ui/signin?next=https%3A%2F%2Fevil.example"))
                 .await,

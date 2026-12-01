@@ -32,7 +32,7 @@ use crate::settings::{
     unticked, upgrades_from_form, DeletingSwitch, FieldError, Settings, UpgradeSettings,
     EPISODE_NAMES_CHOICES, PROVIDER_CHOICES, RESOLUTION_CHOICES,
 };
-use crate::ui::html::{layout, Nav};
+use crate::ui::html::{layout, Nav, Notice};
 use crate::ui::http::{page, read_form, redirect, Form, MAX_FORM_BYTES};
 use crate::ui::Ctx;
 use crate::users::Role;
@@ -1076,26 +1076,26 @@ where
 }
 
 /// What the page says after a save or a confirmation, from the query its redirect carried:
-/// `saved=<group>`, `unchanged=<group>`, `cleared=jellyfin` or `confirmation=gone`. Anything else
-/// says nothing.
-fn notice(query: Option<&str>) -> Option<String> {
+/// `saved=<group>` or `cleared=jellyfin`, which say that it was done, or `unchanged=<group>` or
+/// `confirmation=gone`, which say that nothing changed. Anything else says nothing.
+fn notice(query: Option<&str>) -> Option<Notice> {
     let query = Form::parse(query?.as_bytes()).ok()?;
     let group = |key: &str| query.get(key).and_then(Group::from_slug);
     if let Some(group) = group("saved") {
-        return Some(group.saved().to_string());
+        return Some(Notice::worked(group.saved()));
     }
     if let Some(group) = group("unchanged") {
-        return Some(format!(
+        return Some(Notice::plain(format!(
             "Nothing in the {} settings was changed, so nothing was saved.",
             group.named()
-        ));
+        )));
     }
     if group("cleared") == Some(Group::Jellyfin) {
-        return Some(
-            "The Jellyfin connection is cleared, and DMM no longer uses Jellyfin.".to_string(),
-        );
+        return Some(Notice::worked(
+            "The Jellyfin connection is cleared, and DMM no longer uses Jellyfin.",
+        ));
     }
-    (query.get("confirmation") == Some("gone")).then(|| CONFIRMATION_GONE.to_string())
+    (query.get("confirmation") == Some("gone")).then(|| Notice::plain(CONFIRMATION_GONE))
 }
 
 /// `POST /ui/settings/{group}` for a group that is not a connection: read the group from the form
@@ -1293,7 +1293,7 @@ struct Refused<'a> {
 async fn show(
     ctx: &Ctx,
     status: StatusCode,
-    notice: Option<String>,
+    notice: Option<Notice>,
     refused: Option<Refused<'_>>,
 ) -> Response<Body> {
     let stored = match crate::settings::load(&ctx.app.store).await {
@@ -1329,7 +1329,7 @@ async fn show(
                 div.settings {
                     h1 { "Settings" }
                     @if let Some(notice) = &notice {
-                        p.notice role="status" { (notice) }
+                        (notice)
                     }
                     @if let Some(moving) = &moving {
                         (moving)
@@ -1923,7 +1923,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(
             body.contains(
-                r#"<p class="notice" role="status">The quality settings are saved. They apply from the next run of each job.</p>"#
+                r#"<p class="notice good" role="status">The quality settings are saved. They apply from the next run of each job.</p>"#
             ),
             "{body}"
         );
@@ -2019,7 +2019,45 @@ mod tests {
         assert!(control(&body, "scan_interval_secs").contains(r#"value="120""#));
         // A query that names no group says nothing.
         let (_, body) = f.get("/ui/settings?saved=provider").await;
-        assert!(!body.contains(r#"class="notice""#), "{body}");
+        assert!(!body.contains(r#"class="notice"#), "{body}");
+    }
+
+    /// Finding 19: a notice that what the admin did was done, a save or a cleared connection, is
+    /// in the good colour; one that says nothing was changed is plain.
+    #[test]
+    fn a_notice_that_something_worked_is_in_the_good_colour() {
+        let drawn =
+            |query: &str| maud::Render::render(&notice(Some(query)).expect(query)).into_string();
+        for (query, starts) in [
+            (
+                "saved=quality",
+                r#"<p class="notice good" role="status">The quality settings are saved."#,
+            ),
+            (
+                "cleared=jellyfin",
+                r#"<p class="notice good" role="status">The Jellyfin connection is cleared"#,
+            ),
+            (
+                "unchanged=quality",
+                r#"<p class="notice" role="status">Nothing in the quality settings was changed"#,
+            ),
+            (
+                "confirmation=gone",
+                r#"<p class="notice" role="status">That confirmation can no longer be used"#,
+            ),
+        ] {
+            let out = drawn(query);
+            assert!(out.starts_with(starts), "{query}: {out}");
+        }
+    }
+
+    /// Finding 13: each Save on the Settings page is plain, so the page has no filled button.
+    #[tokio::test]
+    async fn every_save_on_the_settings_page_is_plain() {
+        let f = fixture().await;
+        let (_, body) = f.get("/ui/settings").await;
+        assert!(body.contains(">Save advanced</button>"), "{body}");
+        assert_eq!(filled_buttons(&body), Vec::<String>::new(), "{body}");
     }
 
     #[tokio::test]

@@ -1098,7 +1098,7 @@ fn confirmation(ctx: &Ctx, change: PendingChange, several_films: u32) -> Respons
                     }
                     form method="post" action=(CONFIRM) {
                         input type="hidden" name="move" value=(id);
-                        button type="submit" { (go) }
+                        button.primary type="submit" { (go) }
                     }
                     p { a href=(SETTINGS) { (stay) } }
                 }
@@ -1628,6 +1628,13 @@ mod tests {
             body.contains("<h1>Move the library to another account?</h1>"),
             "{body}"
         );
+        // The confirming button is the page's one filled button, in the accent: a move deletes
+        // nothing (finding 13).
+        assert!(
+            body.contains(r#"<button class="primary" type="submit">Move the library</button>"#),
+            "{body}"
+        );
+        assert_eq!(filled_buttons(&body), ["Move the library"], "{body}");
         assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
         assert_eq!(f.app.connections.account_changes(), 0);
     }
@@ -1853,7 +1860,7 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::SEE_OTHER);
             let (_, body) = f.get(location(&resp)).await;
             holds_none("the page after a save", &body);
-            assert!(body.contains(r#"class="notice""#), "{body}");
+            assert!(body.contains(r#"class="notice good""#), "{body}");
         })
         .await;
         holds_none("the log", &logs);

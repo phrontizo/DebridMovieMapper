@@ -52,7 +52,7 @@ fn form_page(
                         label for="password" { "Password" }
                         input #password type="password" name="password"
                             autocomplete="current-password" required;
-                        button type="submit" { "Sign in" }
+                        button.primary type="submit" { "Sign in" }
                     }
                     @if jellyfin {
                         p.hint { "A user linked to Jellyfin can use their Jellyfin password." }

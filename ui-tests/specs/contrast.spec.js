@@ -1,8 +1,7 @@
 // Findings 1 and 2 of the audit, which it could only work out from the stylesheet: the contrast
 // of text, and of the edges of the controls, on every page of both scenarios, in light and in dark.
-// Each spec keeps what it measured, checks that it measured something, and only then marks itself
-// as expected to fail, so anything that goes wrong before its final assertion fails the run. The
-// task that mends a finding removes its mark.
+// Then finding 13: no page has more than one filled button. Each spec keeps what it measured and
+// checks that it measured something before its final assertion.
 import { test, expect } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { controlEdges } from '../lib/inpage.js';
@@ -78,7 +77,6 @@ test('finding 1: axe finds no colour contrast violation on any page, in light an
   // Every page, in each theme, had text for axe to check.
   expect(Object.keys(checked)).toHaveLength(visited.length * 2);
   for (const [where, count] of Object.entries(checked)) expect(count, where).toBeGreaterThan(0);
-  test.fail(true, 'finding 1');
   expect(violations).toEqual([]);
 });
 
@@ -105,6 +103,33 @@ test('finding 2: the edge of every text box, select and plain button has 3 to 1 
   for (const kind of ['text box', 'select', 'plain button', 'filled button']) {
     expect(measured[kind] ?? 0, kind).toBeGreaterThan(0);
   }
-  test.fail(true, 'finding 2');
   expect(faint).toEqual([]);
+});
+
+test('finding 13: no page has more than one filled button, in light and in dark', async ({ page, context }, testInfo) => {
+  test.setTimeout(SURVEY_TIMEOUT);
+  const filled = {};
+  const visited = await surveyEveryPage(page, context, s, async (name) => {
+    for (const scheme of ['light', 'dark']) {
+      await theme(page, scheme);
+      filled[`${name} ${scheme}`] = (await page.evaluate(controlEdges))
+        .filter((edge) => edge.kind === 'filled button')
+        .map((edge) => edge.name);
+    }
+    await theme(page, 'light');
+  });
+  const crowded = Object.entries(filled).filter(([, names]) => names.length > 1);
+  await keep(testInfo, 'finding-13', { crowded: Object.fromEntries(crowded), filled });
+  expect(Object.keys(filled)).toHaveLength(visited.length * 2);
+  // The screens whose main action is filled: sign-in, Search, a title the admin does not list,
+  // and every setup screen that takes setup forward.
+  for (const [where, names] of [
+    ['signin light', ['Sign in']],
+    ['search dark', ['Search']],
+    ['title-search-only light', ['Add to my list']],
+    ['setup-admin dark', ['Next: connections']],
+  ]) {
+    expect(filled[where], where).toEqual(names);
+  }
+  expect(Object.fromEntries(crowded)).toEqual({});
 });

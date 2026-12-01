@@ -93,7 +93,8 @@ pub(crate) fn message(
 }
 
 /// The page for an address that has none. A signed-in user is offered their watchlist; anyone
-/// else `/ui`, which sends each person where they belong: to sign-in, or to setup while it runs.
+/// else `/ui`, which sends a person to sign-in or to setup, or, if they are signed in, to their
+/// watchlist.
 pub(crate) fn not_found(user: Option<&UserRecord>) -> Response<Body> {
     let way_on = match user {
         Some(_) => home_link(),

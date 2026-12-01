@@ -1,7 +1,8 @@
 // Finding 11 of the audit, in two specs, at 320 and at 360 pixels wide. The first: no page scrolls
-// sideways. The second: no box that scrolls on its own hides a control, as the users page's table
-// does. Each keeps what it measured, checks that it measured something, and only then marks itself
-// as expected to fail, until the task that mends the finding removes the mark.
+// sideways, which setup's users and Trakt tables, each in a box that scrolls on its own, mend. The
+// second: no box that scrolls on its own hides a control, as the users page's table does. Each
+// keeps what it measured and checks that it measured something; the second then marks itself as
+// expected to fail, until the task that mends the rest of the finding removes the mark.
 import { test, expect } from '@playwright/test';
 import { hiddenControls, sidewaysScroll } from '../lib/inpage.js';
 import { keep } from '../lib/measure.js';
@@ -30,7 +31,6 @@ test('finding 11: at 320 and 360 pixels wide no page scrolls sideways', async ({
   });
   await keep(testInfo, 'finding-11', { measured, pages: wide, scrollingBoxes: boxes });
   expect(measured).toBeGreaterThan(0);
-  test.fail(true, 'finding 11');
   expect(wide).toEqual([]);
 });
 

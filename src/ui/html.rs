@@ -102,9 +102,47 @@ pub(crate) fn title_path(title: &(MediaType, u64)) -> String {
     format!("/ui/title/{}/{}", media_code(&title.0), title.1)
 }
 
+/// What a page says under its heading after a change. One that says only that what the person did
+/// was done is in the good colour (`notice good`); any other is plain.
+pub(crate) struct Notice {
+    text: String,
+    worked: bool,
+}
+
+impl Notice {
+    /// A notice that what the person did was done.
+    pub(crate) fn worked(text: impl Into<String>) -> Self {
+        Notice {
+            text: text.into(),
+            worked: true,
+        }
+    }
+
+    /// Any other notice: one that says nothing was changed, or that part of a change was not done.
+    pub(crate) fn plain(text: impl Into<String>) -> Self {
+        Notice {
+            text: text.into(),
+            worked: false,
+        }
+    }
+}
+
+impl maud::Render for Notice {
+    fn render(&self) -> Markup {
+        html! {
+            @if self.worked {
+                p.notice.good role="status" { (self.text) }
+            } @else {
+                p.notice role="status" { (self.text) }
+            }
+        }
+    }
+}
+
 /// A form that posts one change of a list for `title` to `action` (one of the `/ui/list/`
 /// routes), carrying the title, the `extra` fields (a `keep`, or the `user_id` of the list an admin
-/// changes), and `back` as the way back. `back` must already have passed `safe_back`.
+/// changes), and `back` as the way back. `back` must already have passed `safe_back`. With
+/// `primary` its button is the screen's one filled button; otherwise it is plain.
 pub(crate) fn list_form(
     action: &str,
     title: &(MediaType, u64),
@@ -122,9 +160,9 @@ pub(crate) fn list_form(
             }
             input type="hidden" name="back" value=(back);
             @if primary {
-                button type="submit" { (label) }
+                button.primary type="submit" { (label) }
             } @else {
-                button.secondary type="submit" { (label) }
+                button type="submit" { (label) }
             }
         }
     }
@@ -132,7 +170,7 @@ pub(crate) fn list_form(
 
 /// The buttons that change the viewer's own list for a card's title: "Add to my list" for a title
 /// they do not list, else "Keep forever" or "Stop keeping", and "Remove". An unmatched item has
-/// none.
+/// none. They are plain: a grid of titles has no main action.
 fn card_buttons(card: &Card, back: &str) -> Markup {
     let Some(title) = &card.title_ref else {
         return html! {};
@@ -140,7 +178,7 @@ fn card_buttons(card: &Card, back: &str) -> Markup {
     html! {
         div.buttons {
             @if !card.on_my_list {
-                (list_form("/ui/list/add", title, &[], back, "Add to my list", true))
+                (list_form("/ui/list/add", title, &[], back, "Add to my list", false))
             } @else {
                 @if card.kept_by_me {
                     (list_form("/ui/list/keep", title, &[("keep", "0")], back, "Stop keeping", false))
@@ -428,7 +466,9 @@ pub(crate) mod wording {
 mod tests {
     use super::*;
     use crate::ui::model::{Card, CardStatus};
+    use crate::ui::test_support::{css_rule, css_rules, CssRule};
     use crate::vfs::MediaType;
+    use std::collections::{BTreeMap, BTreeSet};
 
     fn card(title: &str, poster: Option<&str>) -> Card {
         Card {
@@ -543,6 +583,48 @@ mod tests {
             .all(|f| f.contains(r#"name="back" value="/ui/library""#)));
     }
 
+    /// Finding 13: a card's buttons are plain, whatever the card, so a grid of titles has no
+    /// filled button; the form a page draws as its main action has one.
+    #[test]
+    fn a_cards_buttons_are_plain_and_a_main_action_is_filled() {
+        let mut not_mine = card("Bravo", None);
+        not_mine.on_my_list = false;
+        not_mine.kept_by_me = false;
+        let mut mine = card("Alpha", None);
+        mine.kept_by_me = false;
+        let out = title_list(&[card("Kept", None), mine, not_mine], "/ui/library").into_string();
+        assert!(out.contains(">Add to my list</button>"), "{out}");
+        assert_eq!(
+            crate::ui::test_support::filled_buttons(&out),
+            Vec::<String>::new(),
+            "{out}"
+        );
+        assert!(!out.contains("class=\"secondary\""), "{out}");
+        let title = (MediaType::Movie, 1);
+        let main = list_form(
+            "/ui/list/add",
+            &title,
+            &[],
+            "/ui/library",
+            "Add to my list",
+            true,
+        );
+        assert!(main
+            .into_string()
+            .contains(r#"<button class="primary" type="submit">Add to my list</button>"#));
+        let other = list_form(
+            "/ui/list/remove",
+            &title,
+            &[],
+            "/ui/library",
+            "Remove",
+            false,
+        );
+        assert!(other
+            .into_string()
+            .contains(r#"<button type="submit">Remove</button>"#));
+    }
+
     #[test]
     fn a_card_shows_the_lines_a_page_adds_to_it() {
         let mut c = card("Alpha", None);
@@ -647,54 +729,450 @@ mod tests {
         assert!(!out.contains("<a "), "{out}");
     }
 
-    /// Each rule of the stylesheet, its comments left out: its selectors, and its declarations. A
-    /// rule inside an at-rule's block, such as `@media`, is read as any other, so the dark theme's
-    /// rules and the narrow screens' are among them.
+    /// Each rule of the stylesheet, as its selectors and its declarations.
     fn rules(css: &str) -> Vec<(String, String)> {
-        let css = regex::Regex::new(r"(?s)/\*.*?\*/")
-            .unwrap()
-            .replace_all(css, "");
-        let (mut out, mut prelude, mut body, mut in_rule) =
-            (Vec::new(), String::new(), String::new(), false);
-        for c in css.chars() {
-            match c {
-                // An at-rule's block holds rules, which are read as they come.
-                '{' if !in_rule && prelude.trim_start().starts_with('@') => prelude.clear(),
-                '{' if !in_rule => in_rule = true,
-                '}' if in_rule => {
-                    out.push((prelude.trim().to_string(), std::mem::take(&mut body)));
-                    prelude.clear();
-                    in_rule = false;
-                }
-                // The end of an at-rule's block.
-                '}' => prelude.clear(),
-                _ if in_rule => body.push(c),
-                _ => prelude.push(c),
-            }
-        }
-        out
+        css_rules(css)
+            .into_iter()
+            .map(|r| (r.selectors, r.body))
+            .collect()
     }
 
-    /// The reader of the stylesheet sees a rule inside an `@media` block as it sees any other, and
-    /// leaves the comments out (finding P-M5 of round 1).
+    /// The reader of the stylesheet sees a rule inside an `@media` block as it sees any other, with
+    /// the at-rule it sits in, and leaves the comments out (finding P-M5 of round 1).
     #[test]
     fn the_stylesheet_reader_sees_the_rules_inside_a_media_block() {
-        let read: Vec<(String, String)> = rules(
+        let read: Vec<(String, String, String)> = css_rules(
             "/* a { b } */ .a { color: red; } @media (max-width: 36rem) { .b, .c { display: none; } \
              } .d { margin: 0; }",
         )
         .into_iter()
-        .map(|(selectors, body)| (selectors, body.trim().to_string()))
+        .map(|r| (r.at, r.selectors, r.body.trim().to_string()))
         .collect();
-        let want = |s: &str, b: &str| (s.to_string(), b.to_string());
+        let want = |a: &str, s: &str, b: &str| (a.to_string(), s.to_string(), b.to_string());
         assert_eq!(
             read,
             [
-                want(".a", "color: red;"),
-                want(".b, .c", "display: none;"),
-                want(".d", "margin: 0;"),
+                want("", ".a", "color: red;"),
+                want("@media (max-width: 36rem)", ".b, .c", "display: none;"),
+                want("", ".d", "margin: 0;"),
             ]
         );
+    }
+
+    /// The rules of the stylesheet outside the tokens' definitions, which are `:root`'s.
+    fn outside_tokens() -> Vec<CssRule> {
+        css_rules(crate::ui::APP_CSS)
+            .into_iter()
+            .filter(|r| r.selectors != ":root")
+            .collect()
+    }
+
+    /// The custom properties `:root` defines for the light theme, or for the dark one, by name.
+    fn tokens(dark: bool) -> BTreeMap<String, String> {
+        css_rules(crate::ui::APP_CSS)
+            .iter()
+            .filter(|r| r.selectors == ":root")
+            .filter(|r| r.at.contains("prefers-color-scheme: dark") == dark)
+            .flat_map(|r| {
+                r.declarations()
+                    .into_iter()
+                    .filter(|(p, _)| p.starts_with("--"))
+                    .map(|(p, v)| (p.to_string(), v.to_string()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// The selector lists of the rules outside `:root` that use the token `name`.
+    fn using(name: &str) -> BTreeSet<String> {
+        let var = format!("var({name})");
+        outside_tokens()
+            .iter()
+            .filter(|r| r.body.contains(&var))
+            .map(CssRule::selector_list)
+            .collect()
+    }
+
+    fn set(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Whether `property` can hold a colour.
+    fn holds_colour(property: &str) -> bool {
+        property == "color"
+            || property.ends_with("-color")
+            || [
+                "background",
+                "border",
+                "border-top",
+                "border-right",
+                "border-bottom",
+                "border-left",
+                "outline",
+                "box-shadow",
+                "text-decoration",
+                "fill",
+                "stroke",
+                "column-rule",
+            ]
+            .contains(&property)
+    }
+
+    /// Findings 15 and 19: every colour of the pages is a token, defined once for the light theme
+    /// and once for the dark one as a `#rrggbb` value of the pages' own. No rule outside the tokens
+    /// names a colour, so a later rule cannot bring in a stray one, every token is used, and no
+    /// value is one of the palette the pages had before, which was GitHub's.
+    #[test]
+    fn every_colour_is_a_token_of_the_pages_own() {
+        let colour = regex::Regex::new(
+            r"(?i)#[0-9a-f]{3,8}\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix)\(",
+        )
+        .unwrap();
+        let var = regex::Regex::new(r"var\((--[a-z0-9-]+)\)").unwrap();
+        let length = regex::Regex::new(r"^-?\d+(\.\d+)?(px|rem|em)?$").unwrap();
+        for rule in outside_tokens() {
+            assert!(
+                !colour.is_match(&rule.body),
+                "{} names a colour: {}",
+                rule.selectors,
+                rule.body
+            );
+            for (property, value) in rule.declarations() {
+                if !holds_colour(property) {
+                    continue;
+                }
+                for word in var.replace_all(value, " ").split_whitespace() {
+                    let word = word.to_lowercase();
+                    assert!(
+                        [
+                            "transparent",
+                            "inherit",
+                            "currentcolor",
+                            "none",
+                            "solid",
+                            "underline"
+                        ]
+                        .contains(&word.as_str())
+                            || length.is_match(&word),
+                        "{} sets {property} to {value}",
+                        rule.selectors
+                    );
+                }
+            }
+        }
+
+        let (light, dark) = (tokens(false), tokens(true));
+        let hex = regex::Regex::new(r"^#[0-9a-f]{6}$").unwrap();
+        let colours: BTreeSet<&String> = light
+            .iter()
+            .filter(|(_, v)| v.starts_with('#'))
+            .map(|(k, _)| k)
+            .collect();
+        assert!(!colours.is_empty());
+        assert_eq!(
+            colours,
+            dark.keys().collect(),
+            "the dark theme redefines every colour token, and only those"
+        );
+        for (name, value) in light
+            .iter()
+            .filter(|(k, _)| colours.contains(k))
+            .chain(&dark)
+        {
+            assert!(hex.is_match(value), "{name}: {value}");
+        }
+        let used: BTreeSet<&str> = var
+            .captures_iter(crate::ui::APP_CSS)
+            .map(|c| c.get(1).unwrap().as_str())
+            .collect();
+        for name in light.keys().chain(dark.keys()) {
+            assert!(used.contains(name.as_str()), "{name} is used nowhere");
+        }
+        let css = crate::ui::APP_CSS.to_lowercase();
+        for old in [
+            "#ffffff", "#f3f4f6", "#1f2328", "#59636e", "#d1d9e0", "#0969da", "#cf222e", "#9a6700",
+            "#fff8c5", "#1a7f37", "#dafbe1", "#57606a", "#0d1117", "#161b22", "#e6edf3", "#9198a1",
+            "#3d444d", "#4493f8", "#f85149", "#d29922", "#3b2e00", "#3fb950", "#0f2d1a", "#6e7681",
+            "#30363d",
+        ] {
+            assert!(!css.contains(old), "{old} is GitHub's");
+        }
+    }
+
+    /// Finding 13: the accent marks a link, the current page and the current filter, the focus
+    /// ring, the outline of the viewer's own titles, a screen's one main action, and "Fetching",
+    /// and nothing else.
+    #[test]
+    fn the_accent_marks_only_its_own_things() {
+        assert_eq!(
+            using("--accent"),
+            set(&[
+                "a",
+                ".bar nav a.current",
+                "input:focus-visible, button:focus-visible, a:focus-visible",
+                "button.primary",
+                ".pill.on",
+                ".ribbon-fetch",
+                ".titles .card.mine .poster",
+            ])
+        );
+    }
+
+    /// Finding 19: each state has one colour everywhere, and each state's colour marks nothing
+    /// else. The problem colour is "Not found yet", a refusal, a refused field and a button that
+    /// deletes; the caution colour "Leaving", setup's "No list: leaves" and a caution note; the
+    /// good colour "Kept" and a notice that something worked. A ribbon that states a plain fact is
+    /// neutral, and each ribbon's words are in the page's colour on its fill.
+    #[test]
+    fn each_state_has_one_colour_and_each_colour_one_meaning() {
+        assert_eq!(
+            using("--problem"),
+            set(&[
+                ".problem",
+                ".ribbon-miss",
+                "button.deletes",
+                r#".settings [aria-invalid="true"]"#,
+            ])
+        );
+        assert_eq!(
+            using("--caution"),
+            set(&[
+                ".leaves",
+                ".ribbon-leave",
+                ".settings .field .caution, .settings section > .caution",
+            ])
+        );
+        assert_eq!(using("--good"), set(&[".ribbon-keep", ".notice.good"]));
+        let rules = css_rules(crate::ui::APP_CSS);
+        let ribbon = css_rule(&rules, ".ribbon");
+        assert!(
+            ribbon.body.contains("background: var(--text-dim)"),
+            "{}",
+            ribbon.body
+        );
+        assert!(ribbon.body.contains("color: var(--bg)"), "{}", ribbon.body);
+        for (class, token) in [
+            (".ribbon-keep", "--good"),
+            (".ribbon-leave", "--caution"),
+            (".ribbon-miss", "--problem"),
+            (".ribbon-fetch", "--accent"),
+        ] {
+            let rule = css_rule(&rules, class);
+            assert_eq!(
+                rule.declarations(),
+                [("background", format!("var({token})").as_str())],
+                "{class}"
+            );
+        }
+        assert_eq!(
+            css_rule(&rules, ".leaves").declarations()[0],
+            ("color", "var(--caution)")
+        );
+    }
+
+    /// Finding 2: the edge of a control, a text box, a select, a plain button, the view switch or
+    /// a filter, has a token of its own, which reaches 3 to 1 where the faint border of a table
+    /// rule or a box does not.
+    #[test]
+    fn a_controls_edge_has_a_token_of_its_own() {
+        assert_eq!(
+            using("--border-control"),
+            set(&[
+                r#"input[type="text"], input[type="password"], input[type="search"], select"#,
+                "button",
+                ".view-switch button",
+                ".pill",
+            ])
+        );
+        for faint in ["table.list th", "table.list td", ".box", ".notice", ".left"] {
+            let rules = css_rules(crate::ui::APP_CSS);
+            assert!(
+                css_rule(&rules, faint).body.contains("var(--border)"),
+                "{faint}"
+            );
+        }
+    }
+
+    /// Finding 13: a button is plain unless it is a screen's main action (`primary`, in the
+    /// accent) or confirms something that deletes (`deletes`, in the problem colour), and a
+    /// filled button's words are in the page's colour.
+    #[test]
+    fn a_button_is_plain_unless_it_is_the_main_action() {
+        let rules = css_rules(crate::ui::APP_CSS);
+        let plain = css_rule(&rules, "button");
+        for part in [
+            "background: var(--bg)",
+            "color: var(--text)",
+            "border: 1px solid var(--border-control)",
+        ] {
+            assert!(plain.body.contains(part), "{part}: {}", plain.body);
+        }
+        for (class, token) in [
+            ("button.primary", "--accent"),
+            ("button.deletes", "--problem"),
+        ] {
+            let rule = css_rule(&rules, class);
+            assert_eq!(
+                rule.declarations(),
+                [
+                    ("background", format!("var({token})").as_str()),
+                    ("border-color", format!("var({token})").as_str()),
+                    ("color", "var(--bg)"),
+                ],
+                "{class}"
+            );
+        }
+        // No other rule fills a button.
+        for rule in outside_tokens() {
+            if rule.selectors.contains("button")
+                && !["button.primary", "button.deletes"].contains(&rule.selectors.as_str())
+            {
+                for (property, value) in rule.declarations() {
+                    if property == "background" {
+                        assert!(
+                            ["var(--bg)", "transparent", "var(--bg-bar)"].contains(&value),
+                            "{}: {value}",
+                            rule.selectors
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Finding 20: three corner radii, 4 pixels for a mark, 6 for a control and 8 for a box, a
+    /// card and a poster; a full pill only for a filter, and a circle only for a person's initial.
+    #[test]
+    fn the_stylesheet_has_three_radii_a_pill_and_a_circle() {
+        let light = tokens(false);
+        for (name, value) in [
+            ("--radius-mark", "4px"),
+            ("--radius-control", "6px"),
+            ("--radius-box", "8px"),
+            ("--radius-pill", "999px"),
+        ] {
+            assert_eq!(light.get(name).map(String::as_str), Some(value), "{name}");
+        }
+        let radii: Vec<&String> = light.keys().filter(|k| k.starts_with("--radius")).collect();
+        assert_eq!(radii.len(), 4, "{radii:?}");
+        let allowed = [
+            "0",
+            "50%",
+            "var(--radius-mark)",
+            "var(--radius-control)",
+            "var(--radius-box)",
+            "var(--radius-pill)",
+        ];
+        for rule in outside_tokens() {
+            for (property, value) in rule.declarations() {
+                if !property.contains("radius") {
+                    continue;
+                }
+                for word in value.split_whitespace() {
+                    assert!(allowed.contains(&word), "{}: {value}", rule.selectors);
+                }
+                if value.contains("--radius-pill") {
+                    assert_eq!(rule.selectors, ".pill");
+                }
+                if value.contains("50%") {
+                    assert_eq!(rule.selectors, ".initial");
+                }
+            }
+        }
+        let rules = css_rules(crate::ui::APP_CSS);
+        assert!(
+            css_rule(&rules, ".signin")
+                .body
+                .contains("border-radius: var(--radius-box)"),
+            "the sign-in card is a box"
+        );
+    }
+
+    /// Finding 20: one spacing scale, in rem, as custom properties. Every margin, padding, gap and
+    /// inset outside the tokens is a step of it, `0` or `auto`.
+    #[test]
+    fn the_stylesheet_spaces_by_one_scale() {
+        let light = tokens(false);
+        let steps = [
+            "0.25rem", "0.5rem", "0.75rem", "1rem", "1.5rem", "2rem", "3rem",
+        ];
+        let mut names = Vec::new();
+        for (i, step) in steps.iter().enumerate() {
+            let name = format!("--space-{}", i + 1);
+            assert_eq!(light.get(&name).map(String::as_str), Some(*step), "{name}");
+            names.push(format!("var({name})"));
+        }
+        assert_eq!(
+            light.keys().filter(|k| k.starts_with("--space")).count(),
+            steps.len()
+        );
+        let spacing = |p: &str| {
+            p.starts_with("margin")
+                || p.starts_with("padding")
+                || p.ends_with("gap")
+                || ["top", "right", "bottom", "left", "inset"].contains(&p)
+        };
+        for rule in outside_tokens() {
+            for (property, value) in rule.declarations() {
+                if !spacing(property) {
+                    continue;
+                }
+                for word in value.split_whitespace() {
+                    assert!(
+                        word == "0" || word == "auto" || names.iter().any(|n| n == word),
+                        "{} sets {property} to {value}",
+                        rule.selectors
+                    );
+                }
+            }
+        }
+    }
+
+    /// Finding 20: one type scale, as custom properties, none under 12 pixels (0.75rem), and two
+    /// weights, 400 and 600. Every font size outside the tokens is a step of the scale.
+    #[test]
+    fn the_stylesheet_sizes_text_by_one_scale() {
+        let light = tokens(false);
+        let sizes: Vec<(&String, &String)> = light
+            .iter()
+            .filter(|(k, _)| k.starts_with("--size"))
+            .collect();
+        assert!(!sizes.is_empty());
+        for (name, value) in &sizes {
+            let rem: f64 = value
+                .strip_suffix("rem")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| panic!("{name}: {value}"));
+            assert!(rem >= 0.75, "{name} is under 12 pixels: {value}");
+        }
+        for rule in outside_tokens() {
+            for (property, value) in rule.declarations() {
+                // A form control takes the face and the size of the text around it.
+                if property == "font" {
+                    assert_eq!(
+                        value, "inherit",
+                        "{}: the shorthand hides a size",
+                        rule.selectors
+                    );
+                }
+                if property == "font-size" {
+                    assert!(
+                        sizes
+                            .iter()
+                            .any(|(name, _)| value == format!("var({name})")),
+                        "{}: {value}",
+                        rule.selectors
+                    );
+                }
+                if property == "font-weight" {
+                    assert!(
+                        ["400", "600"].contains(&value),
+                        "{}: {value}",
+                        rule.selectors
+                    );
+                }
+            }
+        }
     }
 
     /// The viewer's progress is the card's main fact: in the text colour, where the lines of

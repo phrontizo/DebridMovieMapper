@@ -757,7 +757,7 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
                                 }
                             }
                             " "
-                            button.secondary type="submit" { "Add" }
+                            button type="submit" { "Add" }
                         }
                     }
                 }
@@ -1329,8 +1329,9 @@ mod tests {
             ]
         );
         assert!(!body.contains("Lee"), "{body}");
-        // Sam lists it, so the page offers no add.
+        // Sam lists it, so the page offers no add, and its buttons are all plain (finding 13).
         assert!(!body.contains(">Add to my list</button>"), "{body}");
+        assert_eq!(filled_buttons(&body), Vec::<String>::new(), "{body}");
         reads_as_a_page_should(&body);
     }
 
@@ -1676,6 +1677,31 @@ mod tests {
         reads_as_a_page_should(&body);
     }
 
+    /// The viewer's progress, between the dimmed kind line and the dimmed next-episode line, is
+    /// the page's main fact about the viewer, so it is in the text colour and the strong weight,
+    /// where the lines around it are dimmed and regular. Nothing moves for it.
+    #[test]
+    fn the_viewers_progress_stands_apart_from_the_lines_around_it() {
+        let rules = css_rules(crate::ui::APP_CSS);
+        // Everything the rules that select `selector` declare, one rule after another.
+        let all = |selector: &str| {
+            rules
+                .iter()
+                .filter(|r| r.selects(selector))
+                .map(|r| r.body.as_str())
+                .collect::<String>()
+        };
+        let progress = all(".title-page .progress");
+        assert!(progress.contains("font-weight: 600"), "{progress}");
+        assert!(!progress.contains("color:"), "{progress}");
+        assert!(!progress.contains("font-size"), "{progress}");
+        for dimmed in [".title-page .kind", ".title-page .next-episode"] {
+            let around = all(dimmed);
+            assert!(around.contains("color: var(--text-dim)"), "{dimmed}");
+            assert!(around.contains("font-weight: 400"), "{dimmed}");
+        }
+    }
+
     /// The line about the next run is spaced and dimmed by a rule of its own, beside the
     /// availability sentence's, rather than the browser's paragraph margins.
     #[test]
@@ -1862,8 +1888,10 @@ mod tests {
                 "{add_for}"
             );
         }
-        // Alex does not list it, so he can add it to his own list.
+        // Alex does not list it, so he can add it to his own list: the page's one filled button,
+        // where the controls of the other lists are plain (finding 13).
         assert!(body.contains(">Add to my list</button>"), "{body}");
+        assert_eq!(filled_buttons(&body), ["Add to my list"], "{body}");
 
         // The form Alex is shown removes Jo's entry.
         let resp =

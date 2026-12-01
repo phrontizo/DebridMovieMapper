@@ -205,7 +205,7 @@ pub(super) async fn connections_screen(
                         (group_fields(group, &values, errors, &[], &set, Place::Setup))
                     }
                 }
-                button type="submit" { (next) }
+                button.primary type="submit" { (next) }
             }
             div.actions { (back_button()) }
         },
@@ -605,7 +605,7 @@ pub(super) async fn settings_screen(
                         (group_fields(group, &values, errors, &ticks, &set, Place::Setup))
                     }
                 }
-                button type="submit" { "Next: confirm" }
+                button.primary type="submit" { "Next: confirm" }
             }
             @if !env.is_empty() {
                 section aria-labelledby="no-longer-needed" {
@@ -1044,7 +1044,7 @@ mod tests {
             "{body}"
         );
         assert!(
-            body.contains(r#"<button type="submit">Next: users</button>"#),
+            body.contains(r#"<button class="primary" type="submit">Next: users</button>"#),
             "{body}"
         );
         assert!(
@@ -1069,9 +1069,9 @@ mod tests {
         );
     }
 
-    /// A button with `label`.
+    /// The filled button with `label` that takes setup forward (finding 13).
     fn button(label: &str) -> String {
-        format!(r#"<button type="submit">{label}</button>"#)
+        format!(r#"<button class="primary" type="submit">{label}</button>"#)
     }
 
     /// Finding A-I1 of round 1: drawing the connections screen sends no request, whatever the

@@ -1,27 +1,67 @@
-/* The web UI's stylesheet. The pages allow no inline styles, so every rule lives here. */
+/* The web UI's stylesheet. The pages allow no inline styles, so every rule lives here. Every
+   colour, corner, space and text size is a token below; DESIGN.md, under Decisions, says why each
+   is what it is and what may join them. */
 
 :root {
   color-scheme: light dark;
-  --bg: #ffffff;
-  --bg-bar: #f3f4f6;
-  --text: #1f2328;
-  --text-dim: #59636e;
-  --border: #d1d9e0;
-  --accent: #0969da;
-  --accent-text: #ffffff;
-  --problem: #cf222e;
+
+  /* The neutrals: paper and ink. */
+  --bg: #fbf9f5; /* the page, and the words on any filled colour */
+  --bg-bar: #f2eee7; /* the navigation bar, a notice, the pressed view, an initial */
+  --text: #24201b; /* what is read */
+  --text-dim: #655d53; /* what is secondary, and a ribbon that states a plain fact */
+  --border: #e2dcd2; /* a table's rules and a box's edge */
+  /* The edge of a text box, a select, a plain button, the view switch or a filter. */
+  --border-control: #8a8277;
+  --poster-bg: #e2dbd0; /* a poster with no image */
+
+  /* The accent: a link, the current page and filter, focus, the viewer's own titles, a screen's
+     main action, and Fetching. */
+  --accent: #1a5f7a;
+
+  /* The states. */
+  --problem: #b0352b; /* Not found yet, a refusal, and a button that deletes */
+  --caution: #8a5806; /* Leaving, and a note of caution */
+  --good: #2e6a3c; /* Kept forever, and a notice that something worked */
+
+  /* Corners. */
+  --radius-mark: 4px; /* a ribbon or a badge */
+  --radius-control: 6px; /* a text box, a select, a button */
+  --radius-box: 8px; /* a box, a card's poster, a notice */
+  --radius-pill: 999px; /* a filter */
+
+  /* Spacing: margins, paddings, gaps and insets. */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.5rem;
+  --space-6: 2rem;
+  --space-7: 3rem;
+
+  /* Text sizes. */
+  --size-mark: 0.75rem; /* a ribbon, a badge, an initial, a card's buttons */
+  --size-small: 0.875rem; /* secondary lines, labels, tables, filters */
+  --size-body: 1rem; /* body text, and a box's heading */
+  --size-heading: 1.125rem; /* a section's heading */
+  --size-page: 1.5rem; /* a page's heading */
+  --size-title: 2rem; /* a title's name on its own page */
 }
 
+/* The dark theme: a dim room. */
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0d1117;
-    --bg-bar: #161b22;
-    --text: #e6edf3;
-    --text-dim: #9198a1;
-    --border: #3d444d;
-    --accent: #4493f8;
-    --accent-text: #0d1117;
-    --problem: #f85149;
+    --bg: #1b1815;
+    --bg-bar: #26221e;
+    --text: #ece5da;
+    --text-dim: #a99f93;
+    --border: #3d3731;
+    --border-control: #81786c;
+    --poster-bg: #3a342e;
+    --accent: #6cb2c9;
+    --problem: #ee8576;
+    --caution: #dba84e;
+    --good: #7fbf8c;
   }
 }
 
@@ -38,7 +78,27 @@ body {
   flex-direction: column;
   background: var(--bg);
   color: var(--text);
-  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: var(--size-body);
+  line-height: 1.5;
+}
+
+h1,
+h2,
+h3 {
+  font-weight: 600;
+}
+
+h1 {
+  font-size: var(--size-page);
+}
+
+h2 {
+  font-size: var(--size-heading);
+}
+
+h3 {
+  font-size: var(--size-body);
 }
 
 a {
@@ -50,14 +110,14 @@ main {
   width: 100%;
   max-width: 72rem;
   margin: 0 auto;
-  padding: 1.5rem 1rem;
+  padding: var(--space-5) var(--space-4);
 }
 
 footer {
-  padding: 1rem;
+  padding: var(--space-4);
   border-top: 1px solid var(--border);
   color: var(--text-dim);
-  font-size: 0.8rem;
+  font-size: var(--size-small);
   text-align: center;
 }
 
@@ -76,12 +136,11 @@ footer a {
 }
 
 .about-page h2 {
-  margin: 1.4rem 0 0.3rem;
-  font-size: 1.05rem;
+  margin: var(--space-5) 0 var(--space-1);
 }
 
 .about-page p {
-  margin: 0.3rem 0;
+  margin: var(--space-1) 0;
 }
 
 .about-page .version {
@@ -92,7 +151,7 @@ footer a {
   display: block;
   width: auto;
   height: 1.25rem;
-  margin: 0.5rem 0;
+  margin: var(--space-2) 0;
 }
 
 /* The navigation bar. */
@@ -101,8 +160,8 @@ footer a {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.5rem 1.25rem;
-  padding: 0.6rem 1rem;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-2) var(--space-4);
   background: var(--bg-bar);
   border-bottom: 1px solid var(--border);
 }
@@ -110,7 +169,7 @@ footer a {
 .bar nav {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.25rem 1.25rem;
+  gap: var(--space-1) var(--space-4);
 }
 
 .bar nav a {
@@ -130,7 +189,7 @@ footer a {
 .who {
   display: flex;
   align-items: center;
-  gap: 0.75rem;
+  gap: var(--space-3);
   margin-left: auto;
   color: var(--text-dim);
 }
@@ -153,9 +212,9 @@ input[type="password"],
 input[type="search"],
 select {
   width: 100%;
-  padding: 0.45rem 0.6rem;
-  border: 1px solid var(--border);
-  border-radius: 6px;
+  padding: var(--space-2) var(--space-2);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-control);
   background: var(--bg);
 }
 
@@ -166,126 +225,120 @@ a:focus-visible {
   outline-offset: 2px;
 }
 
+/* A button is plain. */
 button {
-  padding: 0.35rem 0.9rem;
-  border: 1px solid var(--border);
-  border-radius: 6px;
+  padding: var(--space-1) var(--space-4);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-control);
   background: var(--bg);
+  color: var(--text);
   cursor: pointer;
 }
 
-button[type="submit"] {
+/* A screen's one main action. */
+button.primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: var(--accent-text);
+  color: var(--bg);
 }
 
-.who button[type="submit"] {
-  background: var(--bg);
-  border-color: var(--border);
-  color: var(--text);
+/* The confirming button of a confirmation that deletes. */
+button.deletes {
+  background: var(--problem);
+  border-color: var(--problem);
+  color: var(--bg);
 }
 
 /* The sign-in card, centred on the page. */
 
 .signin {
   max-width: 20rem;
-  margin: 3rem auto;
-  padding: 1.5rem;
+  margin: var(--space-7) auto;
+  padding: var(--space-5);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-box);
 }
 
 .signin h1 {
-  margin: 0 0 1rem;
-  font-size: 1.3rem;
+  margin: 0 0 var(--space-4);
   text-align: center;
 }
 
 .signin form {
   display: flex;
   flex-direction: column;
-  gap: 0.4rem;
+  gap: var(--space-2);
 }
 
 .signin label {
-  font-size: 0.9rem;
+  font-size: var(--size-small);
 }
 
 .signin button {
-  margin-top: 0.8rem;
+  margin-top: var(--space-3);
 }
 
 .signin .hint {
-  margin: 1rem 0 0;
+  margin: var(--space-4) 0 0;
   color: var(--text-dim);
-  font-size: 0.8rem;
+  font-size: var(--size-small);
   text-align: center;
 }
 
 .problem {
-  margin: 0 0 1rem;
+  margin: 0 0 var(--space-4);
   color: var(--problem);
 }
 
 /* First-start setup. */
 
 .setup h1 {
-  margin: 0 0 0.75rem;
-  font-size: 1.4rem;
+  margin: 0 0 var(--space-3);
 }
 
 .setup h2 {
-  margin: 1.25rem 0 0.4rem;
-  font-size: 1.15rem;
+  margin: var(--space-4) 0 var(--space-2);
 }
 
 .setup h3 {
-  margin: 1.5rem 0 0.4rem;
-  font-size: 1rem;
+  margin: var(--space-5) 0 var(--space-2);
 }
 
+/* The list of setup's steps: plain numbered text, for reading only. */
 .steps {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.4rem;
+  gap: var(--space-1) var(--space-4);
   margin: 0;
   padding: 0;
   list-style: none;
-  font-size: 0.8rem;
-}
-
-.steps li {
-  padding: 0.15rem 0.7rem;
-  border: 1px solid var(--border);
-  border-radius: 999px;
   color: var(--text-dim);
+  font-size: var(--size-small);
 }
 
-.steps li.current {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-text);
+.steps .current {
+  color: var(--text);
+  font-weight: 600;
 }
 
-.steps li.done {
+.steps .done {
   color: var(--text);
 }
 
 form.fields {
   display: flex;
   flex-direction: column;
-  gap: 0.4rem;
+  gap: var(--space-2);
   max-width: 24rem;
 }
 
 form.fields label {
-  font-size: 0.9rem;
+  font-size: var(--size-small);
 }
 
 form.fields button {
   align-self: flex-start;
-  margin-top: 0.8rem;
+  margin-top: var(--space-3);
 }
 
 form.inline {
@@ -298,13 +351,13 @@ form.search {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.4rem 0.5rem;
-  margin: 0.8rem 0 1.2rem;
+  gap: var(--space-2) var(--space-2);
+  margin: var(--space-3) 0 var(--space-4);
 }
 
 form.search label {
   flex-basis: 100%;
-  font-size: 0.9rem;
+  font-size: var(--size-small);
 }
 
 form.search input[type="search"] {
@@ -316,15 +369,8 @@ form.search input[type="search"] {
 .actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.5rem;
-  margin: 0.8rem 0;
-}
-
-button.secondary,
-button.secondary[type="submit"] {
-  background: var(--bg);
-  border-color: var(--border);
-  color: var(--text);
+  gap: var(--space-2);
+  margin: var(--space-3) 0;
 }
 
 .hint,
@@ -333,7 +379,7 @@ button.secondary[type="submit"] {
 }
 
 .hint {
-  font-size: 0.85rem;
+  font-size: var(--size-small);
 }
 
 .scroll {
@@ -343,7 +389,7 @@ button.secondary[type="submit"] {
 table.list {
   width: 100%;
   border-collapse: collapse;
-  font-size: 0.9rem;
+  font-size: var(--size-small);
 }
 
 table.list th {
@@ -351,35 +397,34 @@ table.list th {
   font-weight: 600;
   color: var(--text-dim);
   border-bottom: 1px solid var(--border);
-  padding: 0.3rem 0.6rem 0.3rem 0;
+  padding: var(--space-1) var(--space-2) var(--space-1) 0;
 }
 
 table.list td {
   border-bottom: 1px solid var(--border);
-  padding: 0.4rem 0.6rem 0.4rem 0;
+  padding: var(--space-2) var(--space-2) var(--space-2) 0;
   vertical-align: middle;
 }
 
+/* Setup's "No list: leaves", in the colour of Leaving. */
 .leaves {
-  color: var(--problem);
+  color: var(--caution);
   white-space: nowrap;
 }
 
 .summary {
-  margin: 1rem 0;
+  margin: var(--space-4) 0;
 }
 
 /* The users page, and the finished titles page. */
 
 .users h1,
 .finished h1 {
-  margin: 0 0 0.75rem;
-  font-size: 1.4rem;
+  margin: 0 0 var(--space-3);
 }
 
 .users h2 {
-  margin: 1.75rem 0 0.4rem;
-  font-size: 1.15rem;
+  margin: var(--space-5) 0 var(--space-2);
 }
 
 /* The webhook URL is one long word; it wraps rather than widening the page. */
@@ -387,20 +432,26 @@ table.list td {
   overflow-wrap: anywhere;
 }
 
+/* What a page says after a change. */
 .notice {
-  margin: 0 0 1rem;
-  padding: 0.5rem 0.75rem;
+  margin: 0 0 var(--space-4);
+  padding: var(--space-2) var(--space-3);
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-box);
   background: var(--bg-bar);
+}
+
+/* A notice that what the person did was done. */
+.notice.good {
+  border-color: var(--good);
 }
 
 form.row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.4rem;
-  margin: 0.2rem 0;
+  gap: var(--space-2);
+  margin: var(--space-1) 0;
 }
 
 form.row select,
@@ -412,27 +463,25 @@ form.row input[type="password"] {
 /* The settings page: a box for each group, holding its own form and Save. */
 
 .settings h1 {
-  margin: 0 0 0.75rem;
-  font-size: 1.4rem;
+  margin: 0 0 var(--space-3);
 }
 
 .settings section {
   max-width: 44rem;
-  margin: 0 0 1.5rem;
-  padding: 0.75rem 1rem 1rem;
+  margin: 0 0 var(--space-5);
+  padding: var(--space-3) var(--space-4) var(--space-4);
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--radius-box);
 }
 
 .settings h2 {
-  margin: 0 0 0.6rem;
-  font-size: 1.15rem;
+  margin: 0 0 var(--space-2);
 }
 
 .settings form {
   display: flex;
   flex-direction: column;
-  gap: 0.9rem;
+  gap: var(--space-4);
 }
 
 .settings form button[type="submit"] {
@@ -442,11 +491,11 @@ form.row input[type="password"] {
 .settings .field {
   display: flex;
   flex-direction: column;
-  gap: 0.25rem;
+  gap: var(--space-1);
 }
 
 .settings .field label {
-  font-size: 0.9rem;
+  font-size: var(--size-small);
 }
 
 .settings .field input[type="text"],
@@ -462,11 +511,11 @@ form.row input[type="password"] {
 
 /* Whether a secret is set, beside its label; the secret itself is never shown. */
 .settings .field .state {
-  margin-left: 0.25rem;
-  padding: 0 0.4rem;
+  margin-left: var(--space-1);
+  padding: 0 var(--space-2);
   border: 1px solid var(--border);
-  border-radius: 4px;
-  font-size: 0.8rem;
+  border-radius: var(--radius-mark);
+  font-size: var(--size-mark);
 }
 
 /* A note beside a value the service takes, with the warning it logs about it, and above a
@@ -474,37 +523,37 @@ form.row input[type="password"] {
 .settings .field .caution,
 .settings section > .caution {
   margin: 0;
-  color: var(--warn);
-  font-size: 0.85rem;
+  color: var(--caution);
+  font-size: var(--size-small);
 }
 
 .settings section > .caution {
-  margin-bottom: 0.6rem;
+  margin-bottom: var(--space-2);
 }
 
 /* What a move to another account or server does, on the page that asks to confirm it. */
 .settings ul.move-points {
   max-width: 44rem;
-  padding-left: 1.25rem;
+  padding-left: var(--space-4);
 }
 
 .settings ul.move-points li {
-  margin-bottom: 0.4rem;
+  margin-bottom: var(--space-2);
 }
 
 .settings label.check {
   display: flex;
   align-items: flex-start;
-  gap: 0.5rem;
+  gap: var(--space-2);
 }
 
 .settings label.check input {
-  margin-top: 0.3rem;
+  margin-top: var(--space-1);
 }
 
 /* The tick that says the admin has read what the switch above it deletes. */
 .settings .tick {
-  margin-left: 1.5rem;
+  margin-left: var(--space-5);
 }
 
 .settings [aria-invalid="true"] {
@@ -514,59 +563,38 @@ form.row input[type="password"] {
 
 /* The library page and the shared title list. */
 
-:root {
-  --warn: #9a6700;
-  --warn-bg: #fff8c5;
-  --good: #1a7f37;
-  --good-bg: #dafbe1;
-  --ribbon-bg: #57606a;
-  --ribbon-text: #ffffff;
-  --poster-bg: #d1d9e0;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --warn: #d29922;
-    --warn-bg: #3b2e00;
-    --good: #3fb950;
-    --good-bg: #0f2d1a;
-    --ribbon-bg: #6e7681;
-    --ribbon-text: #0d1117;
-    --poster-bg: #30363d;
-  }
-}
-
 .toolbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.5rem 1rem;
-  margin-bottom: 1rem;
+  gap: var(--space-2) var(--space-4);
+  margin-bottom: var(--space-4);
 }
 
 .filters {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.4rem;
+  gap: var(--space-2);
 }
 
+/* A filter: the one shape that is a full pill, since it can be pressed. */
 .pill {
-  padding: 0.15rem 0.75rem;
-  border: 1px solid var(--border);
-  border-radius: 999px;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-pill);
   color: var(--text-dim);
-  font-size: 0.85rem;
+  font-size: var(--size-small);
   text-decoration: none;
 }
 
 .pill:hover {
-  border-color: var(--accent);
+  border-color: var(--text);
 }
 
 .pill.on {
   background: var(--accent);
   border-color: var(--accent);
-  color: var(--accent-text);
+  color: var(--bg);
 }
 
 .view-switch[hidden] {
@@ -579,19 +607,19 @@ form.row input[type="password"] {
 }
 
 .view-switch button {
-  padding: 0.15rem 0.75rem;
-  border: 1px solid var(--border);
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border-control);
   background: transparent;
   color: var(--text-dim);
-  font-size: 0.85rem;
+  font-size: var(--size-small);
 }
 
 .view-switch button:first-child {
-  border-radius: 6px 0 0 6px;
+  border-radius: var(--radius-control) 0 0 var(--radius-control);
 }
 
 .view-switch button:last-child {
-  border-radius: 0 6px 6px 0;
+  border-radius: 0 var(--radius-control) var(--radius-control) 0;
   border-left: 0;
 }
 
@@ -609,7 +637,7 @@ form.row input[type="password"] {
   position: relative;
   aspect-ratio: 2 / 3;
   overflow: hidden;
-  border-radius: 6px;
+  border-radius: var(--radius-box);
   background: var(--poster-bg);
 }
 
@@ -634,8 +662,8 @@ form.row input[type="password"] {
   position: absolute;
   inset: 0;
   align-items: flex-end;
-  padding: 0.5rem;
-  font-size: 0.8rem;
+  padding: var(--space-2);
+  font-size: var(--size-small);
   font-weight: 600;
   line-height: 1.2;
   overflow-wrap: anywhere;
@@ -649,37 +677,39 @@ form.row input[type="password"] {
   display: none;
 }
 
+/* A ribbon states a plain fact ("Collection", "Unmatched", "Not in the library") unless its
+   class names a state. */
 .ribbon {
   position: absolute;
-  top: 0.4rem;
-  left: 0.4rem;
-  padding: 0.1rem 0.45rem;
-  border-radius: 4px;
-  background: var(--ribbon-bg);
-  color: var(--ribbon-text);
-  font-size: 0.7rem;
+  top: var(--space-2);
+  left: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-mark);
+  background: var(--text-dim);
+  color: var(--bg);
+  font-size: var(--size-mark);
   font-weight: 600;
 }
 
 .ribbon-keep {
-  background: var(--accent);
-  color: var(--accent-text);
+  background: var(--good);
 }
 
-.ribbon-leave,
+.ribbon-leave {
+  background: var(--caution);
+}
+
 .ribbon-miss {
-  background: var(--warn);
-  color: var(--bg);
+  background: var(--problem);
 }
 
 .ribbon-fetch {
-  background: var(--good);
-  color: var(--bg);
+  background: var(--accent);
 }
 
 .titles .name {
   margin: 0;
-  font-size: 0.9rem;
+  font-size: var(--size-small);
   line-height: 1.3;
   overflow-wrap: anywhere;
 }
@@ -692,8 +722,8 @@ form.row input[type="password"] {
 /* The viewer's progress with a title they list: the card's main fact, in the text colour, and
    shown in the grid as in the rows. */
 .titles .progress {
-  margin: 0.1rem 0 0;
-  font-size: 0.85rem;
+  margin: var(--space-1) 0 0;
+  font-size: var(--size-small);
 }
 
 .titles .reason,
@@ -701,15 +731,16 @@ form.row input[type="password"] {
 .titles .coming {
   margin: 0;
   color: var(--text-dim);
-  font-size: 0.8rem;
+  font-size: var(--size-small);
 }
 
 .titles .who {
   display: flex;
-  gap: 0.2rem;
-  margin: 0.25rem 0 0;
+  gap: var(--space-1);
+  margin: var(--space-1) 0 0;
 }
 
+/* A person's initial: the one shape that is a circle. */
 .initial {
   display: inline-flex;
   align-items: center;
@@ -719,8 +750,8 @@ form.row input[type="password"] {
   border-radius: 50%;
   background: var(--bg-bar);
   border: 1px solid var(--border);
-  font-size: 0.65rem;
-  font-weight: 700;
+  font-size: var(--size-mark);
+  font-weight: 600;
 }
 
 /* A title the signed-in user lists carries an accent edge. */
@@ -734,11 +765,11 @@ form.row input[type="password"] {
 .titles.grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr));
-  gap: 1rem 0.9rem;
+  gap: var(--space-4) var(--space-4);
 }
 
 .titles.grid .info {
-  margin-top: 0.35rem;
+  margin-top: var(--space-1);
 }
 
 .titles.grid .reason,
@@ -750,9 +781,9 @@ form.row input[type="password"] {
 .titles.rows .card {
   display: grid;
   grid-template-columns: 3rem 1fr;
-  gap: 0.75rem;
+  gap: var(--space-3);
   align-items: center;
-  padding: 0.55rem 0;
+  padding: var(--space-2) 0;
   border-bottom: 1px solid var(--border);
 }
 
@@ -766,7 +797,7 @@ form.row input[type="password"] {
 }
 
 .titles.rows .who {
-  margin-top: 0.15rem;
+  margin-top: var(--space-1);
 }
 
 /* The lines a page adds to a card, such as a kept title's that it is finished: bookkeeping,
@@ -774,41 +805,41 @@ form.row input[type="password"] {
 .titles .note {
   margin: 0;
   color: var(--text-dim);
-  font-size: 0.8rem;
+  font-size: var(--size-small);
 }
 
 /* My watchlist: each group of titles under a plain heading. */
 .group h2 {
-  margin: 1.5rem 0 0.6rem;
-  font-size: 1.05rem;
+  margin: var(--space-5) 0 var(--space-2);
 }
 
 /* The small forms on a card that change the viewer's list. */
 .titles .buttons {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.3rem;
-  margin-top: 0.4rem;
+  gap: var(--space-1);
+  margin-top: var(--space-2);
 }
 
 .titles .buttons button,
 .left button {
-  padding: 0.1rem 0.5rem;
-  font-size: 0.75rem;
+  padding: var(--space-1) var(--space-2);
+  font-size: var(--size-mark);
 }
 
-/* The watchlist page: the titles that left the list lately. */
+/* The watchlist page: the titles that left the list lately, each line the title's name and then
+   what became of it, dimmed. */
 .left {
-  margin-top: 2rem;
-  padding: 0.75rem 1rem;
+  margin-top: var(--space-6);
+  padding: var(--space-3) var(--space-4);
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--radius-box);
 }
 
 .left h2 {
-  margin: 0 0 0.4rem;
+  margin: 0 0 var(--space-2);
   color: var(--text-dim);
-  font-size: 0.95rem;
+  font-size: var(--size-body);
 }
 
 .left ul {
@@ -818,11 +849,13 @@ form.row input[type="password"] {
 }
 
 .left li {
-  padding: 0.3rem 0;
-  font-size: 0.9rem;
+  padding: var(--space-1) 0;
+  color: var(--text-dim);
+  font-size: var(--size-small);
 }
 
 .left .name {
+  color: var(--text);
   font-weight: 600;
 }
 
@@ -840,7 +873,7 @@ form.row input[type="password"] {
 .title-page {
   display: grid;
   grid-template-columns: minmax(8rem, 14rem) 1fr;
-  gap: 1.25rem;
+  gap: var(--space-4);
   align-items: start;
 }
 
@@ -854,7 +887,7 @@ form.row input[type="password"] {
   position: relative;
   aspect-ratio: 2 / 3;
   overflow: hidden;
-  border-radius: 8px;
+  border-radius: var(--radius-box);
   background: var(--poster-bg);
 }
 
@@ -870,7 +903,7 @@ form.row input[type="password"] {
   position: absolute;
   inset: 0;
   align-items: flex-end;
-  padding: 0.75rem;
+  padding: var(--space-3);
   font-weight: 600;
   overflow-wrap: anywhere;
 }
@@ -884,7 +917,8 @@ form.row input[type="password"] {
 }
 
 .title-page h1 {
-  margin: 0 0 0.25rem;
+  margin: 0 0 var(--space-1);
+  font-size: var(--size-title);
   overflow-wrap: anywhere;
 }
 
@@ -895,7 +929,6 @@ form.row input[type="password"] {
   font-weight: 400;
 }
 
-/* The viewer's progress, under the kind line, keeps the text colour. */
 .title-page .kind,
 .title-page .progress,
 .title-page .next-episode,
@@ -903,8 +936,14 @@ form.row input[type="password"] {
   margin: 0;
 }
 
+/* The viewer's progress, under the kind line: the page's main fact about the viewer, in the text
+   colour and the strong weight. */
+.title-page .progress {
+  font-weight: 600;
+}
+
 .title-page .trailer {
-  margin: 0.6rem 0 0;
+  margin: var(--space-2) 0 0;
 }
 
 .title-page .overview {
@@ -912,16 +951,16 @@ form.row input[type="password"] {
 }
 
 .box {
-  margin-top: 1.5rem;
-  padding: 0.75rem 1rem;
+  margin-top: var(--space-5);
+  padding: var(--space-3) var(--space-4);
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--radius-box);
 }
 
 .box h2 {
-  margin: 0 0 0.4rem;
+  margin: 0 0 var(--space-2);
   color: var(--text-dim);
-  font-size: 0.95rem;
+  font-size: var(--size-body);
 }
 
 .box ul {
@@ -931,18 +970,18 @@ form.row input[type="password"] {
 }
 
 .box li {
-  padding: 0.3rem 0;
-  font-size: 0.9rem;
+  padding: var(--space-1) 0;
+  font-size: var(--size-small);
 }
 
 .box li button,
 .box .add-for button {
-  padding: 0.1rem 0.5rem;
-  font-size: 0.75rem;
+  padding: var(--space-1) var(--space-2);
+  font-size: var(--size-mark);
 }
 
 .box .add-for {
-  margin-top: 0.5rem;
+  margin-top: var(--space-2);
 }
 
 .availability {
@@ -950,7 +989,7 @@ form.row input[type="password"] {
 }
 
 .next-run {
-  margin: 0.3rem 0 0;
+  margin: var(--space-1) 0 0;
   color: var(--text-dim);
-  font-size: 0.9rem;
+  font-size: var(--size-small);
 }

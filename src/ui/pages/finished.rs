@@ -11,7 +11,7 @@ use crate::error::AppError;
 use crate::setup::table_order;
 use crate::store::ListSnapshot;
 use crate::titles::TitleRecord;
-use crate::ui::html::{layout, title_path, Nav};
+use crate::ui::html::{layout, title_path, Nav, Notice};
 use crate::ui::http::{page, read_form, redirect, title_value, Form, MAX_SETUP_FORM_BYTES};
 use crate::ui::model::{load_library_without_progress, short_date, UNKNOWN_TITLE};
 use crate::ui::Ctx;
@@ -250,7 +250,7 @@ fn unreadable(ctx: &Ctx, e: &AppError) -> Response<Body> {
 
 /// `GET /ui/finished`: every title the rule offers, ticked, with the button that takes them off the
 /// lists. `notice` says what the last POST did.
-async fn show(ctx: &Ctx, notice: Option<String>) -> Response<Body> {
+async fn show(ctx: &Ctx, notice: Option<Notice>) -> Response<Body> {
     // The page names the titles and draws no card, so it reads no watch state of the viewer's.
     let library =
         match load_library_without_progress(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
@@ -293,7 +293,7 @@ async fn show(ctx: &Ctx, notice: Option<String>) -> Response<Body> {
                 div.finished {
                     h1 { "Finished titles" }
                     @if let Some(notice) = &notice {
-                        p.notice role="status" { (notice) }
+                        (notice)
                     }
                     @if rows.is_empty() {
                         p { (NOTHING) }
@@ -380,16 +380,22 @@ async fn take_off(ctx: &Ctx, form: &Form) -> Response<Body> {
 }
 
 /// What the page says after a POST, from the query its redirect carried
-/// (`taken=<n>&skipped=<m>`), with the leaving date the removal delay gives from now. Anything else
-/// says nothing.
-fn notice(ctx: &Ctx, query: Option<&str>) -> Option<String> {
+/// (`taken=<n>&skipped=<m>`), with the leaving date the removal delay gives from now. It says that
+/// what was asked was done when titles came off and none was left on the lists; otherwise it is
+/// plain. Anything else says nothing.
+fn notice(ctx: &Ctx, query: Option<&str>) -> Option<Notice> {
     let query = Form::parse(query?.as_bytes()).ok()?;
     let taken: usize = query.get("taken")?.parse().ok()?;
     let skipped: usize = query.get("skipped")?.parse().ok()?;
     let on = ctx
         .now
         .saturating_add(ctx.config.watchlist.removal_delay_secs);
-    Some(taken_notice(taken, skipped, on))
+    let text = taken_notice(taken, skipped, on);
+    Some(if taken > 0 && skipped == 0 {
+        Notice::worked(text)
+    } else {
+        Notice::plain(text)
+    })
 }
 
 /// How many titles the admin who sent the page took off the lists and the date those the library
@@ -593,6 +599,8 @@ mod tests {
         ] {
             assert!(body.contains(part), "{part} in {body}");
         }
+        // The page's button is plain: it is no confirmation and no step of setup (finding 13).
+        assert_eq!(filled_buttons(&body), Vec::<String>::new(), "{body}");
         assert!(
             body.contains(&format!(
                 "Each title ticked comes off every list, and one the library holds leaves it on \
@@ -872,13 +880,17 @@ mod tests {
             "{logs}"
         );
         let (_, body) = f.get(location(&resp)).await;
+        // Everything ticked that could come off did, so the notice is in the good colour
+        // (finding 19); one that also says a title was left on the lists is plain.
         assert!(
             body.contains(&format!(
-                "You took 1 title off the lists. If the library holds it, it leaves on {}.</p>",
+                "<p class=\"notice good\" role=\"status\">You took 1 title off the lists. If the \
+                 library holds it, it leaves on {}.</p>",
                 leaving_date()
             )),
             "{body}"
         );
+        assert_eq!(filled_buttons(&body), Vec::<String>::new(), "{body}");
     }
 
     #[tokio::test]

@@ -14,7 +14,7 @@ use super::{
 };
 use crate::auth::MIN_PASSWORD_CHARS;
 use crate::jellyfin_sync::{sync_user, WEBHOOK_SECRET};
-use crate::ui::html::{layout, Nav};
+use crate::ui::html::{layout, Nav, Notice};
 use crate::ui::http::{cookie, page, read_form, redirect, Form, FormError, MAX_FORM_BYTES};
 use crate::ui::model::short_date;
 use crate::ui::pages::signin::clear_session_cookie;
@@ -374,10 +374,11 @@ fn titles(n: usize) -> String {
 
 /// What the page says after a change that succeeded, from the query its redirect carried: a link
 /// (`linked=<id>&finished=<n>&leaving=<m>`, said by [`link_notice`] with the leaving date the
-/// removal delay gives from now), or a user added whose watch state could not be read
-/// (`unread=<id>`). Either names a user who exists and has a Jellyfin link, so a URL made by hand
-/// cannot report a link that is not there; anything else says nothing.
-async fn notice(ctx: &Ctx, query: Option<&str>) -> Option<String> {
+/// removal delay gives from now), which says that it was done, or a user added whose watch state
+/// could not be read (`unread=<id>`), which is plain. Either names a user who exists and has a
+/// Jellyfin link, so a URL made by hand cannot report a link that is not there; anything else says
+/// nothing.
+async fn notice(ctx: &Ctx, query: Option<&str>) -> Option<Notice> {
     let query = Form::parse(query?.as_bytes()).ok()?;
     let linked_user = |field: &str| {
         let id = query
@@ -396,13 +397,18 @@ async fn notice(ctx: &Ctx, query: Option<&str>) -> Option<String> {
         let on = ctx
             .now
             .saturating_add(ctx.config.watchlist.removal_delay_secs);
-        return Some(link_notice(&name, finished, leaving.min(finished), on));
+        return Some(Notice::worked(link_notice(
+            &name,
+            finished,
+            leaving.min(finished),
+            on,
+        )));
     }
     let name = linked_user("unread").await?;
-    Some(format!(
+    Some(Notice::plain(format!(
         "{name} was added, but Jellyfin could not be read just now. Their watch state is read at \
          the next sync."
-    ))
+    )))
 }
 
 /// What the page says after a link of `name`: how many titles on their list came off as already
@@ -430,7 +436,7 @@ fn link_notice(name: &str, finished: usize, leaving: usize, on: u64) -> String {
 async fn list_page(
     ctx: &Ctx,
     status: StatusCode,
-    notice: Option<String>,
+    notice: Option<Notice>,
     problem: Option<(&str, &str)>,
 ) -> Response<Body> {
     let store = &ctx.app.store;
@@ -481,7 +487,7 @@ async fn list_page(
                 div.users {
                     h1 { "Users" }
                     @if let Some(notice) = &notice {
-                        p.notice role="status" { (notice) }
+                        (notice)
                     }
                     @if let Some(problem) = problem {
                         p.problem role="alert" { (problem) }
@@ -614,7 +620,7 @@ fn user_row(
                         option value="user" selected[u.role == Role::User] { "User" }
                         option value="admin" selected[u.role == Role::Admin] { "Admin" }
                     }
-                    button.secondary type="submit" { "Change" }
+                    button type="submit" { "Change" }
                 }
             }
             td {
@@ -623,12 +629,12 @@ fn user_row(
                     input type="password" name="password" minlength=(MIN_PASSWORD_CHARS)
                         autocomplete="new-password" required
                         aria-label=(format!("New password for {}", u.name));
-                    button.secondary type="submit" { "Set password" }
+                    button type="submit" { "Set password" }
                 }
                 @if u.password_hash.is_some() && u.jellyfin_user_id.is_some() {
                     form.row method="post" action=(format!("{base}/password")) {
                         input type="hidden" name="clear" value="1";
-                        button.secondary type="submit" { "Clear password" }
+                        button type="submit" { "Clear password" }
                     }
                 }
             }
@@ -678,7 +684,7 @@ fn link_form(u: &UserRecord, base: &str, list: &[crate::jellyfin_client::Jellyfi
                     }
                 }
             }
-            button.secondary type="submit" { "Link" }
+            button type="submit" { "Link" }
         }
     }
 }
@@ -760,7 +766,7 @@ async fn remove_page(ctx: &Ctx, id: &str) -> Response<Body> {
                     }
                     div.actions {
                         form.inline method="post" action=(here) {
-                            button type="submit" { "Remove " (user.name) }
+                            button.deletes type="submit" { "Remove " (user.name) }
                         }
                         a href=(USERS) { "Keep " (user.name) }
                     }
@@ -949,6 +955,9 @@ mod tests {
         );
         assert!(body.contains("No titles"), "{body}");
         assert!(!body.contains("password2"));
+        // The page's buttons are all plain: its rows', "Add user" and "Save" (finding 13).
+        assert!(body.contains(">Add user</button>"), "{body}");
+        assert_eq!(filled_buttons(&body), Vec::<String>::new(), "{body}");
         // The add form asks for a new password, and so does each row's.
         assert!(
             body.matches("type=\"password\" name=\"password\"").count()
@@ -1033,6 +1042,13 @@ mod tests {
             body.contains(&format!("action=\"/ui/users/{}/remove\"", jo.id)),
             "{body}"
         );
+        // The confirming button deletes, so it is the page's one filled button, in the problem
+        // colour (finding 13).
+        assert!(
+            body.contains(r#"<button class="deletes" type="submit">Remove Jo</button>"#),
+            "{body}"
+        );
+        assert_eq!(filled_buttons(&body), ["Remove Jo"], "{body}");
         assert_eq!(
             f.store.all_list_entries().await.len(),
             5,
@@ -1384,10 +1400,12 @@ mod tests {
         assert_eq!(leaving.len(), 1);
         let on = crate::ui::model::short_date(leaving[0].2 + 604_800);
         let (_, body) = f.get(location(&resp)).await;
+        // The link was made, so the notice is in the good colour (finding 19).
         assert!(
             body.contains(&format!(
-                "Kim is linked to Jellyfin. 1 title on their list was already finished and has \
-                 come off it. It is on no other list and leaves the library on {on}."
+                "<p class=\"notice good\" role=\"status\">Kim is linked to Jellyfin. 1 title on \
+                 their list was already finished and has come off it. It is on no other list and \
+                 leaves the library on {on}."
             )),
             "{body}"
         );
@@ -1484,10 +1502,11 @@ mod tests {
             .find(|u| u.name == "Kim");
         assert!(kim.is_some(), "the user stays");
         let (_, body) = f.get(location(&resp)).await;
+        // Something was not done, so the notice is plain, not in the good colour (finding 19).
         assert!(
             body.contains(
-                "Kim was added, but Jellyfin could not be read just now. Their watch state is \
-                 read at the next sync."
+                "<p class=\"notice\" role=\"status\">Kim was added, but Jellyfin could not be read \
+                 just now. Their watch state is read at the next sync."
             ),
             "{body}"
         );
@@ -1591,7 +1610,7 @@ mod tests {
         ] {
             let (status, body) = f.get(&format!("/ui/users?{query}")).await;
             assert_eq!(status, StatusCode::OK, "{query}");
-            assert!(!body.contains("class=\"notice\""), "{query}: {body}");
+            assert!(!body.contains("class=\"notice"), "{query}: {body}");
             assert!(
                 !body.contains("is linked to Jellyfin") && !body.contains("was added"),
                 "{query}: {body}"

@@ -90,6 +90,9 @@ test('a library card of a title the viewer lists shows their progress in the gri
   // A title the admin does not list shows no progress, though Jo and James list it.
   await expect(card(page, 'season_coming')).toHaveCount(1);
   await expect(card(page, 'season_coming').locator('.progress')).toHaveCount(0);
+  // The kept title has no progress line on My watchlist, where "Not started" heads its group,
+  // and here, with no such heading, its card says so.
+  await expect(card(page, 'kept').locator('.progress')).toHaveText('Not started');
 
   // Jo lists Slow Rivers and has watched none of it, and sees Jo's own progress, not the admin's.
   await context.clearCookies();

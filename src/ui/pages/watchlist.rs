@@ -1532,8 +1532,10 @@ mod tests {
             assert!(!card.contains("since"), "{card}");
             assert!(!card.contains("added"), "{card}");
         }
-        // Charlie is kept but not finished, so it says nothing about finishing.
-        assert!(!body.contains("Finished. It stays"), "{body}");
+        // Charlie is kept but not finished, so it is under "Not started", and only a kept card
+        // under "Watched" carries the kept note.
+        assert!(!charlie.contains(KEPT), "{charlie}");
+        assert!(!charlie.contains(r#"class="note""#), "{charlie}");
         assert!(
             !body.contains("<section class=\"left\""),
             "nothing left: {body}"
@@ -2222,6 +2224,27 @@ mod tests {
         assert!(!card_of(&body, "Charlie").contains(KEPT), "{body}");
         assert!(!card_of(&body, "Delta").contains(KEPT), "{body}");
         assert_wording(&body);
+    }
+
+    /// In "Left your list in the last 7 days" a title's name reads as a name: in the text colour
+    /// and the strong weight, where the sentences after it on its line are dimmed. Nothing moves
+    /// for it, and a "Put back" button on the line keeps the text colour of every button.
+    #[test]
+    fn a_left_titles_name_stands_apart_from_the_sentences_after_it() {
+        let rules = css_rules(crate::ui::APP_CSS);
+        let name = css_rule(&rules, ".left .name");
+        assert!(name.body.contains("color: var(--text)"), "{}", name.body);
+        assert!(name.body.contains("font-weight: 600"), "{}", name.body);
+        let line = css_rule(&rules, ".left li");
+        assert!(
+            line.body.contains("color: var(--text-dim)"),
+            "{}",
+            line.body
+        );
+        assert!(!line.body.contains("font-size") || line.body.contains("var(--size-small)"));
+        assert!(css_rule(&rules, "button")
+            .body
+            .contains("color: var(--text)"));
     }
 
     #[test]
