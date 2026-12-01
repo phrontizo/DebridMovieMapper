@@ -16,8 +16,11 @@ use crate::titles::{ensure_title_for_page, TitleRecord};
 use crate::tmdb_client::{is_youtube_key, NextEpisode, ShowStatus};
 use crate::ui::html::{layout, list_form, title_path, Nav};
 use crate::ui::http::{media_code, page, safe_back, Form};
-use crate::ui::model::{is_poster_file, load_library, reason_text, short_date, Card, CardStatus};
-use crate::ui::pages::watchlist::{fate_of, origin_text, progress_text, Whose};
+use crate::ui::model::{
+    is_poster_file, load_library, possessives, reason_text, short_date, Card, CardStatus,
+    UNKNOWN_TITLE,
+};
+use crate::ui::pages::watchlist::{fate_of, listed_since, progress_text, Whose};
 use crate::ui::Ctx;
 use crate::users::{Role, UserRecord};
 use crate::vfs::MediaType;
@@ -77,7 +80,7 @@ pub(crate) fn sentence(answer: &Availability) -> String {
         }
         Availability::Nothing => "Nothing available yet".to_string(),
         Availability::NoImdbId => {
-            "This title cannot be fetched because it has no IMDB id".to_string()
+            "This title cannot be fetched: its details are incomplete".to_string()
         }
         Availability::Unknown => "Could not check just now".to_string(),
     }
@@ -320,9 +323,11 @@ struct WhyLine {
     controls: Option<(String, bool)>,
 }
 
-/// The lines of the "Why it is here" box: one per user who lists the title, the viewer first as
-/// "You" and then by name, and one per user whose entry left in the last seven days, newest
-/// first. The viewer's own lines speak of "your list", anyone else's of "their list".
+/// The lines of the "Why it is here" box: one per user who lists the title, the viewer's first and
+/// then the others by name, each giving its date once ("On your list since 3 Dec, added here. Not
+/// started." or "On Jo's list since 3 Dec, ..."), and one per user whose entry left in the last
+/// seven days, newest first, the viewer as "You". The viewer's own lines speak of "your list",
+/// anyone else's of "their list".
 async fn why_lines(
     ctx: &Ctx,
     lists: &ListSnapshot,
@@ -345,6 +350,11 @@ async fn why_lines(
         Whose::Yours => "your list",
         Whose::Theirs => "their list",
     };
+    // Whose list an entry is on: "your list", or "Jo's list".
+    let named_list = |user: &UserRecord| match whose(user) {
+        Whose::Yours => "your list".to_string(),
+        Whose::Theirs => format!("{} list", possessives(std::slice::from_ref(&user.name))),
+    };
     let mut entries: Vec<_> = lists
         .entries
         .iter()
@@ -360,11 +370,8 @@ async fn why_lines(
             .get_watch(user.id.clone(), title.0.clone(), title.1)
             .await;
         let text = format!(
-            "{}: on {} since {}. {}. {}.",
-            who(user),
-            list(user),
-            short_date(entry.added_at),
-            origin_text(entry, whose(user)),
+            "{} {}.",
+            listed_since(entry, whose(user), &named_list(user)),
             progress_text(title.0.clone(), watch.as_ref(), record)
         );
         let may_change = ctx.user.role == Role::Admin || user.id == ctx.user.id;
@@ -401,7 +408,7 @@ async fn why_lines(
 /// The two lines under a title's name: what it is, and when a show's next episode airs
 /// ([`next_episode_text`]).
 ///
-/// The first is "Movie", "Show (ended)" (TMDB's ended or cancelled), or "Show" alone when TMDB
+/// The first is "Film", "Show (ended)" (TMDB's ended or cancelled), or "Show" alone when TMDB
 /// lists the show as planned or as a pilot, gives a status the service does not read, or the
 /// record has none. A running show (returning, or in production) says which season is coming
 /// when its record can tell ([`season_coming`]): "Show (season 2 coming on 14 Jan 2027)", "Show
@@ -425,7 +432,7 @@ fn kind_lines(
         Some(SeasonComing::On { .. } | SeasonComing::Today { .. })
     );
     let kind = match (media_type, status, coming) {
-        (MediaType::Movie, _, _) => "Movie".to_string(),
+        (MediaType::Movie, _, _) => "Film".to_string(),
         (MediaType::Show, Some(ShowStatus::Ended), _) => "Show (ended)".to_string(),
         (MediaType::Show, Some(ShowStatus::Returning), Some(SeasonComing::On { season, day })) => {
             format!("Show (season {season} coming on {day})")
@@ -544,7 +551,7 @@ fn copy_line(
     progress: Option<f64>,
 ) -> String {
     let holds = match media_type {
-        MediaType::Movie => "Movie".to_string(),
+        MediaType::Movie => "Film".to_string(),
         MediaType::Show => episodes_text(episodes),
     };
     let quality = rec
@@ -553,9 +560,9 @@ fn copy_line(
         .unwrap_or_else(QualitySummary::unknown)
         .label();
     let arrived = if rec.provenance.entries.is_empty() {
-        "added directly"
+        "added at the debrid service"
     } else {
-        "fetched automatically"
+        "fetched by DMM"
     };
     let fetching = match (&rec.status, progress) {
         (OwnedStatus::Pending, Some(percent)) if percent < 100.0 => {
@@ -674,7 +681,7 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
         .filter(|t| !t.is_empty())
         .map(str::to_string)
         .or_else(|| card.as_ref().map(|c| c.title.clone()))
-        .unwrap_or_else(|| format!("TMDB {}", title.1));
+        .unwrap_or_else(|| UNKNOWN_TITLE.to_string());
     let year = record
         .as_ref()
         .and_then(|r| r.year.clone())
@@ -820,7 +827,7 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
                             }
                         }
                         @if looked_for_next_run {
-                            p.next-run { "It is on a list, so the library looks for it at its next run." }
+                            p.next-run { "It is on a list, so DMM looks for it at its next run." }
                         }
                     }
                 }
@@ -1288,10 +1295,12 @@ mod tests {
         for forbidden in [" style=", "onclick", "onerror", "onload", "<script>"] {
             assert!(!body.contains(forbidden), "{forbidden}");
         }
-        let lower = body.to_lowercase();
+        // "Debrid" only in "the debrid service", where a copy was added.
+        let lower = body.to_lowercase().replace("the debrid service", "");
         for word in ["torrent", "debrid", "cached", "account"] {
             assert!(!lower.contains(word), "{word} in {body}");
         }
+        crate::ui::html::wording::assert_wording(body);
     }
 
     #[tokio::test]
@@ -1349,8 +1358,8 @@ mod tests {
         assert_eq!(
             why_lines(&body),
             vec![
-                format!("You: on your list since {d10}. Added in the UI, {d10}. Watched."),
-                format!("Jo: on their list since {d10}. Added at setup. Not started."),
+                format!("On your list since {d10}, added here. Watched."),
+                format!("On Jo's list since {d10}, added when DMM was set up. Not started."),
                 format!(
                     "Alex finished it on {}, so it left their list.",
                     short_date(now - DAY)
@@ -1459,8 +1468,8 @@ mod tests {
         assert_eq!(
             items(&body, "holds"),
             vec![
-                "Movie · 4K Remux · fetched automatically",
-                "Movie · 1080p WEB · added directly · being fetched",
+                "Film · 4K Remux · fetched by DMM",
+                "Film · 1080p WEB · added at the debrid service · being fetched",
             ]
         );
         // Neither a hash nor a file name, and no check of what is available.
@@ -1475,8 +1484,8 @@ mod tests {
         assert_eq!(
             items(&body, "holds"),
             vec![
-                "13 episodes, seasons 1 to 2 · 1080p BluRay · fetched automatically",
-                "1 episode, season 3 · Unknown quality · added directly",
+                "13 episodes, seasons 1 to 2 · 1080p BluRay · fetched by DMM",
+                "1 episode, season 3 · Unknown quality · added at the debrid service",
             ]
         );
         reads_as_a_page_should(&body);
@@ -1497,14 +1506,14 @@ mod tests {
             );
             copy_line(&MediaType::Movie, &[], &rec, progress)
         };
-        let fetching = "Movie · 1080p WEB · fetched automatically · being fetched";
+        let fetching = "Film · 1080p WEB · fetched by DMM · being fetched";
         assert_eq!(
             line(OwnedStatus::Pending, Some(42.9)),
             format!("{fetching}, 42% downloaded")
         );
         assert_eq!(line(OwnedStatus::Pending, None), fetching);
         assert_eq!(line(OwnedStatus::Pending, Some(100.0)), fetching);
-        let checked = "Movie · 1080p WEB · fetched automatically";
+        let checked = "Film · 1080p WEB · fetched by DMM";
         assert_eq!(line(OwnedStatus::Verified, Some(42.9)), checked);
         assert_eq!(line(OwnedStatus::Verified, None), checked);
     }
@@ -1529,7 +1538,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             items(&body, "holds"),
-            vec!["Movie · 1080p WEB · fetched automatically · being fetched, 42% downloaded"]
+            vec!["Film · 1080p WEB · fetched by DMM · being fetched, 42% downloaded"]
         );
         reads_as_a_page_should(&body);
     }
@@ -1550,7 +1559,7 @@ mod tests {
             (&Availability::Nothing, "Nothing available yet"),
             (
                 &Availability::NoImdbId,
-                "This title cannot be fetched because it has no IMDB id",
+                "This title cannot be fetched: its details are incomplete",
             ),
             (&Availability::Unknown, "Could not check just now"),
         ] {
@@ -1583,7 +1592,8 @@ mod tests {
             .await
             .unwrap();
         let heading = "<h2>What is available to download</h2>";
-        let next_run = r#"<p class="next-run">It is on a list, so the library looks for it at its next run.</p>"#;
+        let next_run =
+            r#"<p class="next-run">It is on a list, so DMM looks for it at its next run.</p>"#;
 
         let (_, body) = r.page("/ui/title/m/1").await;
         assert!(body.contains(heading), "{body}");
@@ -1612,11 +1622,9 @@ mod tests {
         assert!(!body.contains("next-run"), "{body}");
         let (_, body) = r.page("/ui/title/m/5").await;
         assert!(body.contains(heading), "{body}");
-        assert!(
-            body.contains("Not found yet. The library keeps looking."),
-            "{body}"
-        );
+        assert!(body.contains("Not found yet. DMM keeps looking."), "{body}");
         assert!(!body.contains("next-run"), "{body}");
+        reads_as_a_page_should(&body);
 
         // Movie 3 has no IMDB id in its record or at TMDB: listed, it is never looked for.
         known(store, MediaType::Movie, 3, "Charlie", None).await;
@@ -1627,11 +1635,12 @@ mod tests {
         let (_, body) = r.page("/ui/title/m/3?check=1").await;
         assert!(
             body.contains(
-                r#"<p class="availability">This title cannot be fetched because it has no IMDB id</p>"#
+                r#"<p class="availability">This title cannot be fetched: its details are incomplete</p>"#
             ),
             "{body}"
         );
         assert!(!body.contains("next-run"), "{body}");
+        reads_as_a_page_should(&body);
     }
 
     /// The line about the next run is spaced and dimmed by a rule of its own, beside the
@@ -1674,9 +1683,15 @@ mod tests {
         let (status, body) = r.page("/ui/title/m/3").await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("<h1>Identified 3"), "{body}");
+        // One whose name is not known says so, wherever the name is shown.
         let (status, body) = r.page("/ui/title/s/5").await;
         assert_eq!(status, StatusCode::OK);
-        assert!(body.contains("<h1>TMDB 5"), "{body}");
+        assert!(
+            body.contains("<title>Title not known yet</title>"),
+            "{body}"
+        );
+        assert!(body.contains("<h1>Title not known yet"), "{body}");
+        reads_as_a_page_should(&body);
     }
 
     #[tokio::test]
@@ -1773,7 +1788,7 @@ mod tests {
 
         // Sam has the controls of his own entry only.
         let (_, body) = r.page("/ui/title/m/1").await;
-        let mine = forms(why_item(&body, "You:"));
+        let mine = forms(why_item(&body, "On your list"));
         assert_eq!(mine.len(), 2, "{body}");
         assert!(
             mine[0].contains(r#"action="/ui/list/keep""#)
@@ -1784,17 +1799,17 @@ mod tests {
             mine[1].contains(r#"action="/ui/list/remove""#) && mine[1].contains(">Remove</button>")
         );
         assert!(mine.iter().all(|f| posts_for(f, &r.sam)), "{mine:?}");
-        assert!(forms(why_item(&body, "Jo:")).is_empty(), "{body}");
+        assert!(forms(why_item(&body, "On Jo's list")).is_empty(), "{body}");
         assert!(!body.contains(&jo.id), "{body}");
         assert!(!body.contains(&kim.id), "{body}");
 
         // Alex, an admin, has the controls of every entry and can add the title for Kim.
         let resp = r.get_as(&alex_token, "/ui/title/m/1").await;
         let body = body_text(resp).await;
-        let sams = forms(why_item(&body, "Sam:"));
+        let sams = forms(why_item(&body, "On Sam's list"));
         assert_eq!(sams.len(), 2, "{body}");
         assert!(sams.iter().all(|f| posts_for(f, &r.sam)), "{sams:?}");
-        let jos = forms(why_item(&body, "Jo:"));
+        let jos = forms(why_item(&body, "On Jo's list"));
         assert_eq!(jos.len(), 2, "{body}");
         assert!(
             jos[0].contains(">Stop keeping</button>")
@@ -1988,7 +2003,7 @@ mod tests {
         assert_eq!(text_for(no_candidates()).await, "Nothing available yet");
         assert_eq!(
             text_for(title_without_an_imdb_id()).await,
-            "This title cannot be fetched because it has no IMDB id"
+            "This title cannot be fetched: its details are incomplete"
         );
         assert_eq!(
             text_for(scraper_that_fails()).await,
@@ -2113,7 +2128,7 @@ mod tests {
             "{body}"
         );
         assert!(
-            body.contains("&lt;i&gt;Jo&lt;/i&gt;: on their list since"),
+            body.contains("On &lt;i&gt;Jo&lt;/i&gt;'s list since"),
             "{body}"
         );
     }
@@ -2148,36 +2163,32 @@ mod tests {
         let jo = person(store, "Jo", Role::User).await;
         let kim = person(store, "Kim", Role::User).await;
         let d = short_date(10);
+        // Each line gives its date once, and how the entry came ends the sentence that gives it.
         let origins = [
-            (
-                1,
-                EntryOrigin::Ui,
-                format!("Added in the UI, {d}"),
-                format!("Added in the UI, {d}"),
-            ),
+            (1, EntryOrigin::Ui, "added here", "added here"),
             (
                 2,
                 EntryOrigin::StartedWatching,
-                format!("Added when you started watching, {d}"),
-                format!("Added when they started watching, {d}"),
+                "added when you started watching it",
+                "added when they started watching it",
             ),
             (
                 3,
                 EntryOrigin::Trakt,
-                "Imported from Trakt".to_string(),
-                "Imported from Trakt".to_string(),
+                "added from Trakt",
+                "added from Trakt",
             ),
             (
                 4,
                 EntryOrigin::Setup,
-                "Added at setup".to_string(),
-                "Added at setup".to_string(),
+                "added when DMM was set up",
+                "added when DMM was set up",
             ),
             (
                 5,
                 EntryOrigin::DirectAdd,
-                format!("Added to the library directly, {d}"),
-                format!("Added to the library directly, {d}"),
+                "because it was added at the debrid service",
+                "because it was added at the debrid service",
             ),
         ];
         for (id, origin, yours, theirs) in origins {
@@ -2188,11 +2199,12 @@ mod tests {
             assert_eq!(
                 why_lines(&body),
                 vec![
-                    format!("You: on your list since {d}. {yours}. Not started."),
-                    format!("Jo: on their list since {d}. {theirs}. Not started."),
+                    format!("On your list since {d}, {yours}. Not started."),
+                    format!("On Jo's list since {d}, {theirs}. Not started."),
                 ],
                 "{origin:?}"
             );
+            reads_as_a_page_should(&body);
         }
 
         // The viewer's entry that left, and another user's. Kim still lists both titles.
@@ -2209,7 +2221,7 @@ mod tests {
             left_at(store, &r.sam, id, sams, now - DAY).await;
             left_at(store, &jo, id, jos, now - 2 * DAY).await;
         }
-        let kims = format!("Kim: on their list since {d}. Added in the UI, {d}. Not started.");
+        let kims = format!("On Kim's list since {d}, added here. Not started.");
         let (_, body) = r.page("/ui/title/m/6").await;
         assert_eq!(
             why_lines(&body),
@@ -2273,7 +2285,8 @@ mod tests {
             .unwrap();
         let (_, body) = r.page("/ui/title/m/2").await;
         assert!(body.contains(heading), "{body}");
-        assert!(body.contains(r#"<p class="kind">Movie</p>"#), "{body}");
+        assert!(body.contains(r#"<p class="kind">Film</p>"#), "{body}");
+        reads_as_a_page_should(&body);
     }
 
     /// A show TMDB lists 14 regular episodes of, 8 of them aired, as the owner reported. A viewer
@@ -2321,7 +2334,7 @@ mod tests {
         assert_eq!(
             why_lines(&body),
             vec![format!(
-                "You: on your list since {d10}. Added in the UI, {d10}. 8 of 8 watched."
+                "On your list since {d10}, added here. 8 of 8 watched."
             )]
         );
     }
@@ -2556,7 +2569,7 @@ mod tests {
         assert_eq!(lines(&no_status, nov_30), ("Show".to_string(), None));
         assert_eq!(
             kind_lines(&MediaType::Movie, Some(&tv_108545), nov_30),
-            ("Movie".to_string(), None)
+            ("Film".to_string(), None)
         );
         assert_eq!(
             kind_lines(&MediaType::Show, None, nov_30),

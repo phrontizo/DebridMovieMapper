@@ -3,8 +3,8 @@
 //! routes, the draft and the rest of setup are the parent's.
 
 use super::{
-    back_button, draft_not_stored, save, setup_page, store_draft, store_draft_as_is, Screen, Setup,
-    CONNECTIONS, SETTINGS, SETUP,
+    back_button, draft_not_stored, next_at_confirm, save, setup_page, store_draft,
+    store_draft_as_is, Screen, Setup, CONNECTIONS, SETTINGS, SETUP,
 };
 use crate::app_state::{AppState, SettingsNotChanged};
 use crate::error::AppError;
@@ -33,26 +33,26 @@ pub(crate) const SETUP_OPEN: &str =
     "Until setup is finished, anyone who can reach this page can enter or change these connections.";
 
 /// What the connections screen is for.
-const CONNECTIONS_INTRO: &str = "The service reads the library from Real-Debrid or TorBox and \
-     names each title through TMDB, so setup needs a token for the one and a key for the other. \
-     Jellyfin is optional. A token or key the environment set says Set, and going on with nothing \
-     typed tests it.";
+const CONNECTIONS_INTRO: &str = "DMM reads the library from Real-Debrid or TorBox and names each \
+     title through TMDB, so setup needs a token for the one and a key for the other. Jellyfin is \
+     optional. If the environment set a token or key, its field says Set. Leave that field empty, \
+     and going on tests the token or key that is set.";
 
-/// Beside the provider's token when setup cannot go on without one.
+/// Beside the debrid service's token when setup cannot go on without one.
 pub(crate) const TOKEN_NEEDED: &str =
-    "Choose a provider and type its token: setup cannot go on without one.";
+    "Choose a debrid service and type its token: setup cannot go on without one.";
 
 /// Beside the TMDB key when setup cannot go on without one.
 pub(crate) const TMDB_NEEDED: &str = "Type a TMDB key: setup cannot go on without one.";
 
 /// What the settings screen is.
-const SETTINGS_INTRO: &str = "The service runs with these settings, each filled in from the \
-     environment where a value was set there. After setup, the Settings page changes any of them.";
+const SETTINGS_INTRO: &str = "DMM runs with these settings. Each was filled in from the \
+     environment where the environment set a value. After setup, the Settings page can change any \
+     of them.";
 
 /// Rule 27, on the settings screen, while both switches are on.
 pub(crate) const SETTINGS_DEFAULTS: &str = "The upgrade engine and the removal of duplicates are \
-     on. Going on from this screen says you have read what each of them deletes, as the sentences \
-     below say.";
+     on. Going on means you have read what each of them deletes, which the sentences below say.";
 
 /// Rule 27 on the settings screen, said of the two switches going on stands for as the screen draws
 /// them from `values`, the lookup their fields are drawn from: the record's on a first draw, the
@@ -70,21 +70,21 @@ pub(crate) fn settings_defaults(values: &dyn Fn(&str) -> Option<String>) -> Opti
     match (!engine_off, dedup) {
         (true, true) => Some(SETTINGS_DEFAULTS),
         (true, false) => Some(
-            "The upgrade engine is on. Going on from this screen says you have read what it \
-             deletes, as the sentence below says.",
+            "The upgrade engine is on. Going on means you have read what it deletes, which the \
+             sentence below says.",
         ),
         (false, true) => Some(
-            "The removal of duplicates is on. Going on from this screen says you have read what \
-             it deletes, as the sentence below says.",
+            "The removal of duplicates is on. Going on means you have read what it deletes, \
+             which the sentence below says.",
         ),
         (false, false) => None,
     }
 }
 
 /// Rule 28, above the moved variables the environment sets.
-pub(crate) const NO_LONGER_NEEDED: &str = "These environment variables are set, and the service \
-     no longer needs them: the database keeps their settings now, and the Settings page changes \
-     them. They can be taken out of the environment.";
+pub(crate) const NO_LONGER_NEEDED: &str = "These environment variables are set, and DMM no longer \
+     needs them: the database keeps their settings now, and the Settings page changes them. They \
+     can be taken out of the environment.";
 
 /// Above a refused connections form.
 const CONNECTIONS_REFUSED: &str = "Setup cannot go on yet. The message beside each marked \
@@ -142,10 +142,12 @@ fn settings_unread(e: &AppError) -> Response<Body> {
 /// Jellyfin, each drawn as the Settings page draws it ([`group_fields`]) in one form, with the
 /// sentences setup says ([`Place::Setup`]). A secret field is drawn empty and says whether one is
 /// set; a stored connection no client could be built from says so above its group. With
-/// `problems`, the form as it was sent and why it was refused.
+/// `problems`, the form as it was sent and why it was refused. Its button names the screen it goes
+/// on to, the one `GET /ui/setup` shows next at `now`.
 pub(super) async fn connections_screen(
     ui: &UiService,
     s: &Setup,
+    now: u64,
     status: StatusCode,
     problems: Option<&Problems<'_>>,
 ) -> Response<Body> {
@@ -160,11 +162,12 @@ pub(super) async fn connections_screen(
     };
     let set = secrets_set(&stored);
     let errors = problems.map_or(&[][..], |p| p.errors.as_slice());
+    // The admin step never shows this screen: the first user comes first.
     let next = match s.step() {
-        SetupStep::Users => "Next: users",
+        SetupStep::Admin | SetupStep::Users => "Next: users",
         SetupStep::Trakt => "Next: Trakt lists",
         SetupStep::Library => "Next: existing library",
-        SetupStep::Admin | SetupStep::Confirm => "Next",
+        SetupStep::Confirm => next_at_confirm(ui, s, now, !s.draft.finished_submitted).await,
     };
     setup_page(
         status,
@@ -503,7 +506,7 @@ async fn save_connections(ui: &UiService, mut s: Setup, form: &Form, now: u64) -
         return answer;
     }
     if !going_on {
-        return connections_screen(ui, &s, status, Some(&problems)).await;
+        return connections_screen(ui, &s, now, status, Some(&problems)).await;
     }
     redirect(SETUP)
 }
@@ -756,6 +759,7 @@ mod tests {
     use crate::setup::test_support::{admin, draft, own, user};
     use crate::store::title_key;
     use crate::test_loopback::Loopback;
+    use crate::ui::html::wording::assert_wording;
     use crate::ui::pages::settings::{DEDUP_SENTENCE, DOWNGRADE_SENTENCE, UPGRADE_ENGINE_SENTENCE};
     use crate::ui::pages::setup::UNLINKED;
     use crate::ui::test_support::*;
@@ -1010,6 +1014,56 @@ mod tests {
         let resp = f.ui.handle(get("/ui/setup/connections")).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(body_text(resp).await.contains(SETUP_OPEN));
+    }
+
+    /// What the connections screen is for, in sentences that read at the first go (finding 29),
+    /// with DMM as the program. Its button names the screen it goes on to (finding 30): the users
+    /// step on the way, and, sent again from the confirmation, the screen that comes next then,
+    /// the settings screen until it is accepted and the confirmation after.
+    #[tokio::test]
+    async fn the_connections_screen_says_what_it_is_for_and_where_it_goes_on_to() {
+        let (f, _fakes) = at_connections(&seeded(), &[]).await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(
+            body.contains(
+                "DMM reads the library from Real-Debrid or TorBox and names each title through \
+                 TMDB, so setup needs a token for the one and a key for the other. Jellyfin is \
+                 optional. If the environment set a token or key, its field says Set. Leave that \
+                 field empty, and going on tests the token or key that is set."
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"<button type="submit">Next: users</button>"#),
+            "{body}"
+        );
+        assert!(
+            field_block(&body, "provider").contains(r#"<label for="provider">Debrid service"#),
+            "{body}"
+        );
+        assert_wording(&body);
+
+        let f = before_setup(None).await;
+        crate::settings::save(&f.store, &seeded()).await.unwrap();
+        own(&f.store, MediaType::Movie, 1).await;
+        let mut d = draft(vec![admin()]);
+        put_draft(&f.store, &d).await;
+        let body = body_text(f.ui.handle(get("/ui/setup/connections")).await).await;
+        assert!(
+            body.contains(r#"<button type="submit">Next: confirm</button>"#),
+            "{body}"
+        );
+        d.settings_done = false;
+        put_draft(&f.store, &d).await;
+        let body = body_text(f.ui.handle(get("/ui/setup/connections")).await).await;
+        assert!(
+            body.contains(r#"<button type="submit">Next: settings</button>"#),
+            "{body}"
+        );
+        assert!(
+            !body.contains(r#"<button type="submit">Next</button>"#),
+            "{body}"
+        );
     }
 
     /// Decision 1 of Task 10: no user exists before setup is finished, so rule 17 does not apply
@@ -1722,6 +1776,16 @@ mod tests {
         ] {
             assert!(body.contains(sentence), "{sentence}: {body}");
         }
+        // Each sentence above the groups reads at the first go, with DMM as the program.
+        for sentence in [
+            "DMM runs with these settings. Each was filled in from the environment where the \
+             environment set a value. After setup, the Settings page can change any of them.",
+            "The upgrade engine and the removal of duplicates are on. Going on means you have \
+             read what each of them deletes, which the sentences below say.",
+        ] {
+            assert!(body.contains(sentence), "{sentence}: {body}");
+        }
+        assert_wording(&body);
         assert!(!body.contains(r#"name="upgrade_engine_read""#), "{body}");
         assert!(
             !body.contains(r#"name="dedup_remove_duplicates_read""#),
@@ -1851,10 +1915,10 @@ mod tests {
         let mut d = draft(vec![admin()]);
         d.settings_done = false;
         put_draft(&f.store, &d).await;
-        let engine_on = "The upgrade engine is on. Going on from this screen says you have read \
-                         what it deletes, as the sentence below says.";
-        let dedup_on = "The removal of duplicates is on. Going on from this screen says you have \
-                        read what it deletes, as the sentence below says.";
+        let engine_on = "The upgrade engine is on. Going on means you have read what it deletes, \
+                         which the sentence below says.";
+        let dedup_on = "The removal of duplicates is on. Going on means you have read what it \
+                        deletes, which the sentence below says.";
         let refused = settings_form(&record, &[("removal_delay_secs", "soon")]);
         let dedup_off = refused.replace("&dedup_remove_duplicates=on", "");
         assert!(
@@ -1916,20 +1980,20 @@ mod tests {
         put_draft(&f.store, &d).await;
         let screen = || async { body_text(f.ui.handle(get("/ui/setup/settings")).await).await };
         let body = screen().await;
-        assert!(!body.contains("Going on from this screen says"), "{body}");
+        assert!(!body.contains("Going on means"), "{body}");
         let mut one_on = record.clone();
         one_on.upgrades.dedup_remove_duplicates = true;
         crate::settings::save(&f.store, &one_on).await.unwrap();
         assert!(screen().await.contains(
-            "The removal of duplicates is on. Going on from this screen says you have read what \
-             it deletes, as the sentence below says."
+            "The removal of duplicates is on. Going on means you have read what it deletes, \
+             which the sentence below says."
         ));
         let mut engine_on = record.clone();
         engine_on.upgrades.upgrade_interval_secs = 86_400;
         crate::settings::save(&f.store, &engine_on).await.unwrap();
         assert!(screen().await.contains(
-            "The upgrade engine is on. Going on from this screen says you have read what it \
-             deletes, as the sentence below says."
+            "The upgrade engine is on. Going on means you have read what it deletes, which the \
+             sentence below says."
         ));
         crate::settings::save(&f.store, &record).await.unwrap();
 

@@ -1,4 +1,4 @@
-//! The About page: what the service is, and the credits its sources ask for.
+//! The About page: what DMM is, and the credits its sources ask for.
 //!
 //! TMDB's API terms of use ask for its logo and a notice "prominently in or on Your Application",
 //! and its developer FAQ for the attribution to be in an "About" or "Credits" type section. Every
@@ -27,10 +27,11 @@ pub(crate) fn show(user: &UserRecord) -> Response<Body> {
             html! {
                 article.about-page {
                     h1 { "About" }
+                    // The full name once; DMM after it.
                     p {
-                        "DebridMovieMapper serves the films and shows in a debrid account as a \
-                         library for a media server, and keeps that library by its users' \
-                         watchlists."
+                        "DebridMovieMapper (DMM) serves the films and shows kept at the debrid \
+                         service as a library for a media server, and keeps that library by its \
+                         users' watchlists."
                     }
                     p.version { "Version " (env!("CARGO_PKG_VERSION")) }
                     section {
@@ -48,7 +49,7 @@ pub(crate) fn show(user: &UserRecord) -> Response<Body> {
                     section {
                         h2 { "Other services" }
                         p {
-                            "The service works with a Real-Debrid or TorBox account, finds \
+                            "DMM works with Real-Debrid or TorBox as the debrid service, finds \
                              releases through a Torrentio addon, and can read watch state from \
                              Jellyfin. Trailers open on YouTube."
                         }
@@ -59,7 +60,7 @@ pub(crate) fn show(user: &UserRecord) -> Response<Body> {
                     }
                     section {
                         h2 { "Software" }
-                        p { "DebridMovieMapper is open source, under the MIT licence." }
+                        p { "DMM is open source, under the MIT licence." }
                         p {
                             "The open-source libraries built into it keep their own licences. \
                              Their texts are in the file THIRD-PARTY-NOTICES, in the root of the \

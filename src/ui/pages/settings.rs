@@ -59,6 +59,9 @@ pub(crate) use connections::{
 /// The page.
 const SETTINGS: &str = "/ui/settings";
 
+/// The words of the link back to the page.
+const BACK_TO_SETTINGS: &str = "Back to the settings.";
+
 /// Where an admin dismisses the line of a finished move to another debrid account.
 const MOVE_SEEN: &str = "/ui/settings/move-seen";
 
@@ -88,13 +91,13 @@ pub(crate) const EPISODE_NAMES_SENTENCE: &str = "Changing it renames every episo
 /// Rule 9, beside the upgrade interval, which turns the upgrade engine on.
 pub(crate) const UPGRADE_ENGINE_SENTENCE: &str = "Every interval, the upgrade engine looks for \
      better releases of the titles in the library. When it finds one, it puts it in place and \
-     deletes the copy it replaces, and a copy added to the library directly can be replaced too. \
+     deletes the copy it replaces, and a copy added at the debrid service can be replaced too. \
      It also gathers a show's single episodes into a whole season and deletes the single \
      episodes. It changes a copy only once that copy has not been read for the idle time below.";
 /// Rule 9, beside the removal of duplicates.
 pub(crate) const DEDUP_SENTENCE: &str = "When the library holds a title more than once, this \
      deletes the extra copies: it keeps the best copy of a film, and for a show the copies that \
-     between them hold every episode. A copy added to the library directly can be deleted too. \
+     between them hold every episode. A copy added at the debrid service can be deleted too. \
      Off, the copies it would delete are only listed in the log, though a second copy of the very \
      same release is deleted either way.";
 /// Rule 9, beside the replacing of copies above the resolution limit.
@@ -109,10 +112,10 @@ pub(crate) const TICK_NEEDED: &str = "Tick the box to say you have read what thi
 const REFUSED: &str =
     "Nothing in this group was saved. The message beside each marked field says why.";
 
-/// Beside the provider token.
+/// Beside the debrid service's token.
 const TOKEN_HINT: &str = "Leave it empty to keep the token that is set. While the library holds \
-     a copy, a token for another account, or for the other provider, moves the library there, and \
-     you are asked to confirm that first.";
+     a copy, a token for another account, or for the other debrid service, moves the library \
+     there, and you are asked to confirm that first.";
 /// Beside the release search address.
 const ADDON_HINT: &str = "A Stremio addon's address, such as \
      https://addon.example/manifest.json. With none, the default release search is used with the \
@@ -127,8 +130,7 @@ const PROXY_HINT: &str = "An http or https proxy that release searches go throug
 const TMDB_HINT: &str = "Leave it empty to keep the key that is set.";
 /// Beside Jellyfin's address.
 const JELLYFIN_URL_HINT: &str = "Jellyfin's address, such as http://jellyfin:8096. An address \
-     and key for another Jellyfin server move the service there, and you are asked to confirm \
-     that first.";
+     and key for another Jellyfin server move DMM there, and you are asked to confirm that first.";
 /// Beside the Jellyfin key.
 const JELLYFIN_KEY_HINT: &str = "An API key from Jellyfin's dashboard. Leave it empty to keep \
      the key that is set, unless the address changes: a new address needs the key typed again.";
@@ -140,11 +142,11 @@ const JELLYFIN_CLEAR_HINT: &str = "Jellyfin is then no longer told about changes
      what users have watched, and a user linked to Jellyfin can sign in only with a password set \
      here.";
 
-/// Beside the provider token on setup's connections screen, where a token for another account is
-/// saved with no confirmation.
+/// Beside the debrid service's token on setup's connections screen, where a token for another
+/// account is saved with no confirmation.
 const SETUP_TOKEN_HINT: &str = "Leave it empty to keep the token that is set. A token for \
-     another account, or for the other provider, is saved at once: the library is then read from \
-     that account, and the choices made on the existing library step are made again.";
+     another account, or for the other debrid service, is saved at once: the library is then read \
+     from that account, and the choices made on the existing library step are made again.";
 /// Beside Jellyfin's address on setup's connections screen, where another server is saved with no
 /// confirmation.
 const SETUP_JELLYFIN_URL_HINT: &str = "Jellyfin's address, such as http://jellyfin:8096. An \
@@ -233,7 +235,7 @@ fn episode_names_say() -> String {
 const DEBRID: [Field; 7] = [
     Field {
         name: "provider",
-        label: "Provider",
+        label: "Debrid service",
         kind: Kind::Provider,
         hint: &[],
     },
@@ -516,7 +518,7 @@ impl Group {
 
     pub(crate) fn heading(self) -> &'static str {
         match self {
-            Group::Debrid => "Provider and release search",
+            Group::Debrid => "Debrid service and release search",
             Group::Tmdb => "TMDB",
             Group::Jellyfin => "Jellyfin",
             Group::Quality => "Quality",
@@ -529,7 +531,7 @@ impl Group {
     /// The group's name in a sentence.
     fn named(self) -> &'static str {
         match self {
-            Group::Debrid => "provider and release search",
+            Group::Debrid => "debrid service and release search",
             Group::Tmdb => "TMDB",
             Group::Jellyfin => "Jellyfin",
             Group::Quality => "quality",
@@ -579,7 +581,7 @@ impl Group {
     fn saved(self) -> &'static str {
         match self {
             Group::Debrid => {
-                "The provider and release search settings are saved and in use from now."
+                "The debrid service and release search settings are saved and in use from now."
             }
             Group::Tmdb => "The TMDB key is saved and in use from now.",
             Group::Jellyfin => "The Jellyfin settings are saved and in use from now.",
@@ -969,7 +971,7 @@ fn field_markup(
                         aria-invalid=[invalid] {
                         // With none stored, nothing is chosen until the admin chooses.
                         @if value.is_empty() {
-                            option value="" selected { "Choose a provider" }
+                            option value="" selected { "Choose a debrid service" }
                         } @else if !PROVIDER_CHOICES.iter().any(|(choice, _)| *choice == value) {
                             option value=(value) selected { (value) }
                         }
@@ -1047,7 +1049,7 @@ where
                 .map(str::to_string);
             match read_form(req.into_body(), MAX_FORM_BYTES).await {
                 Ok(form) => confirm(&ctx, &form, session.as_deref()).await,
-                Err(e) => form_error(e, Some(&ctx.user)),
+                Err(e) => form_error(e, Some(&ctx.user), SETTINGS, BACK_TO_SETTINGS),
             }
         }
         Method::POST if path == MOVE_SEEN => dismiss_move(&ctx).await,
@@ -1066,7 +1068,7 @@ where
                     save_connection(&ctx, connection, &form).await
                 }
                 (Ok(form), Saves::Values(values)) => save(&ctx, values, &form).await,
-                (Err(e), _) => form_error(e, Some(&ctx.user)),
+                (Err(e), _) => form_error(e, Some(&ctx.user), SETTINGS, BACK_TO_SETTINGS),
             }
         }
         _ => not_found(Some(&ctx.user)),
@@ -1090,8 +1092,7 @@ fn notice(query: Option<&str>) -> Option<String> {
     }
     if group("cleared") == Some(Group::Jellyfin) {
         return Some(
-            "The Jellyfin connection is cleared, and the service no longer uses Jellyfin."
-                .to_string(),
+            "The Jellyfin connection is cleared, and DMM no longer uses Jellyfin.".to_string(),
         );
     }
     (query.get("confirmation") == Some("gone")).then(|| CONFIRMATION_GONE.to_string())
@@ -1795,6 +1796,80 @@ mod tests {
         assert!(control(&body, "upgrade_budget_per_tick").contains(r#"value="""#));
     }
 
+    /// A form that cannot be read says so and leads back to the Settings page, and saves nothing.
+    #[tokio::test]
+    async fn a_form_that_cannot_be_read_says_so_and_leads_back_to_the_settings() {
+        let f = fixture().await;
+        let before = f.stored().await;
+        for path in ["/ui/settings/quality", "/ui/settings/tmdb"] {
+            let resp = f.post(path, "audio_language=%FF").await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
+            let body = body_text(resp).await;
+            assert!(
+                body.contains(
+                    r#"The form sent could not be read. <a href="/ui/settings">Back to the settings.</a>"#
+                ),
+                "{path}: {body}"
+            );
+        }
+        assert_eq!(f.stored().await, before);
+    }
+
+    /// The first group calls TorBox or Real-Debrid the debrid service, and names the two where the
+    /// admin chooses one. Its sentences say DMM for the program.
+    #[tokio::test]
+    async fn the_debrid_service_group_says_debrid_service_and_names_the_two() {
+        let f = fixture_with(&Settings::default()).await;
+        let (_, body) = f.get("/ui/settings").await;
+        assert!(
+            body.contains(r#"<h2 id="debrid-heading">Debrid service and release search</h2>"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(">Save debrid service and release search</button>"),
+            "{body}"
+        );
+        assert!(
+            block(&body, "provider").contains(r#"<label for="provider">Debrid service"#),
+            "{body}"
+        );
+        let choices = options(&body, "provider");
+        for option in [
+            r#"<option value="" selected>Choose a debrid service</option>"#,
+            ">Real-Debrid</option>",
+            ">TorBox</option>",
+        ] {
+            assert!(choices.contains(option), "{option}: {choices}");
+        }
+        assert!(
+            block(&body, "token").contains(
+                "Leave it empty to keep the token that is set. While the library holds a copy, a \
+                 token for another account, or for the other debrid service, moves the library \
+                 there, and you are asked to confirm that first."
+            ),
+            "{body}"
+        );
+        assert!(
+            block(&body, "jellyfin_url").contains(
+                "An address and key for another Jellyfin server move DMM there, and you are asked \
+                 to confirm that first."
+            ),
+            "{body}"
+        );
+        // A copy someone added at the debrid service is named so where a switch can delete it.
+        assert!(
+            block(&body, "upgrade_interval_secs")
+                .contains("a copy added at the debrid service can be replaced too."),
+            "{body}"
+        );
+        assert!(
+            block(&body, "dedup_remove_duplicates")
+                .contains("A copy added at the debrid service can be deleted too."),
+            "{body}"
+        );
+        assert_page_wording(&body);
+    }
+
     #[tokio::test]
     async fn a_valid_save_changes_the_record_and_the_running_configuration_and_says_so() {
         let f = fixture().await;
@@ -2170,18 +2245,22 @@ mod tests {
     }
 
     /// The page wording: "the library", never "torrent", "debrid" or "cached". The page may name
-    /// the provider, so Real-Debrid's name, its value in the record, and the provider form's route
-    /// and the heading id made from it, are the only places "debrid" appears.
+    /// the debrid service, so Real-Debrid's name, "debrid service", its value in the record, and
+    /// the debrid service form's route and the heading id made from it, are the only places
+    /// "debrid" appears. What a person reads keeps to the words of every page
+    /// ([`crate::ui::html::wording`]).
     pub(super) fn assert_page_wording(body: &str) {
         let lower = body
             .replace("Real-Debrid", "")
             .replace(r#"value="realdebrid""#, "")
             .replace(r#"action="/ui/settings/debrid""#, "")
             .replace(r#""debrid-heading""#, "")
-            .to_ascii_lowercase();
+            .to_ascii_lowercase()
+            .replace("debrid service", "");
         for word in ["torrent", "debrid", "cached"] {
             assert!(!lower.contains(word), "{word}: {body}");
         }
+        crate::ui::html::wording::assert_wording(body);
     }
 
     /// Every value the page shows is escaped: a typed one drawn again after a refusal, and a

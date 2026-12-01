@@ -741,7 +741,8 @@ pub(crate) fn watched_shows(
 }
 
 /// The name and year of a title in the library: its title record's, else what its owned copies
-/// were identified as, else "TMDB <id>".
+/// were identified as, else the name the pages give a title whose name is not known
+/// ([`crate::ui::model::UNKNOWN_TITLE`]).
 fn name_of(inputs: &SetupInputs, title: &(MediaType, u64)) -> (String, Option<String>) {
     match inputs.titles.get(title) {
         Some(rec) if !rec.title.trim().is_empty() => (rec.title.clone(), rec.year.clone()),
@@ -749,7 +750,7 @@ fn name_of(inputs: &SetupInputs, title: &(MediaType, u64)) -> (String, Option<St
             .library
             .get(title)
             .and_then(|l| l.identified_as.clone())
-            .unwrap_or_else(|| (format!("TMDB {}", title.1), None)),
+            .unwrap_or_else(|| (crate::ui::model::UNKNOWN_TITLE.to_string(), None)),
     }
 }
 

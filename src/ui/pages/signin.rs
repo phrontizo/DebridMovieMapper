@@ -86,7 +86,8 @@ where
     let secure = behind_tls(req.headers());
     let form = match read_form(req.into_body(), MAX_FORM_BYTES).await {
         Ok(form) => form,
-        Err(e) => return form_error(e, None),
+        // Nobody is signed in, so the way back is the sign-in page.
+        Err(e) => return form_error(e, None, "/ui/signin", "Back to sign-in."),
     };
     let name = form.get("name").unwrap_or_default();
     let password = form.get("password").unwrap_or_default();

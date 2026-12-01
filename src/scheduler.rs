@@ -2572,7 +2572,7 @@ mod tests {
 
     /// After setup is confirmed with a title from a stored Trakt list that the library does not
     /// hold, one run of the reconcile job gives the title its record, and its card on the library
-    /// page shows its name instead of "TMDB 77".
+    /// page shows its name instead of "Title not known yet".
     #[tokio::test]
     async fn a_title_from_a_trakt_list_gets_its_name_at_the_next_reconcile_run() {
         use crate::test_loopback::routes::{spawn, Reply};
@@ -2584,7 +2584,7 @@ mod tests {
         .await;
         let (app, admin) = app_after_a_trakt_setup(&tmdb.base_url).await;
         let before = library_page(&app, &admin).await;
-        assert!(before.contains("TMDB 77"), "{before}");
+        assert!(before.contains("Title not known yet"), "{before}");
 
         run_and_name(&app, crate::now_unix_secs()).await;
 
@@ -2595,7 +2595,7 @@ mod tests {
         );
         let after = library_page(&app, &admin).await;
         assert!(after.contains("Seventy-Seven"), "{after}");
-        assert!(!after.contains("TMDB 77"), "{after}");
+        assert!(!after.contains("Title not known yet"), "{after}");
     }
 
     /// A run asks TMDB for a listed title's record only when the record has no name, and nothing at
@@ -2861,7 +2861,7 @@ mod tests {
         assert!(namer.takes_the_lists_again());
         assert_eq!(record_requests(&seen.lock().unwrap()), 1);
         let held = library_page(&app, &admin).await;
-        assert!(held.contains("TMDB 77"), "{held}");
+        assert!(held.contains("Title not known yet"), "{held}");
 
         // TMDB answers: the pass ends, and the card has the name.
         release.notify_one();
@@ -2870,7 +2870,7 @@ mod tests {
             .expect("the naming pass ended once TMDB answered");
         let after = library_page(&app, &admin).await;
         assert!(after.contains("Seventy-Seven"), "{after}");
-        assert!(!after.contains("TMDB 77"), "{after}");
+        assert!(!after.contains("Title not known yet"), "{after}");
     }
 
     /// A title listed while a naming pass waits on TMDB is named by that pass before it ends, with

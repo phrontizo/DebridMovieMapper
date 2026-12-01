@@ -1529,7 +1529,8 @@ impl DebridForm {
                 let label = provider_label(kind);
                 let message = if old_token.is_some() {
                     format!(
-                        "Type the {label} token. The token that is set is for another provider."
+                        "Type the {label} token. The token that is set is for another debrid \
+                         service."
                     )
                 } else {
                     format!("Type the {label} token.")
@@ -4200,7 +4201,7 @@ mod tests {
         assert_eq!(rd.token.as_deref(), Some("rd-tok"));
         assert_eq!(
             refusal(provider_save(&[("provider", "realdebrid")], &old), "token"),
-            "Type the Real-Debrid token. The token that is set is for another provider."
+            "Type the Real-Debrid token. The token that is set is for another debrid service."
         );
         let none = DebridSettings::default();
         assert_eq!(
@@ -4227,7 +4228,7 @@ mod tests {
         };
         assert_eq!(
             refusal(provider_save(&[("provider", "torbox")], &unknown), "token"),
-            "Type the TorBox token. The token that is set is for another provider."
+            "Type the TorBox token. The token that is set is for another debrid service."
         );
     }
 

@@ -16,7 +16,7 @@ A watchlist entry (`watchlist::ListEntry`) belongs to one user and one title.
 It records when it was added, how it got there, a "keep forever" mark and an optional `counts_from` time.
 `EntryOrigin` names how it got there: `Ui`, `StartedWatching`, `Trakt` (carried over at setup), `Setup` or `DirectAdd`.
 Nothing but setup writes `EntryOrigin::Trakt`.
-The page for a title says "Added in the UI" for every `Ui` entry, because an admin can add to another user's list and the entry does not record who added it.
+The page for a title says "added here" for every `Ui` entry, because an admin can add to another user's list and the entry does not record who added it.
 
 ## The rules
 

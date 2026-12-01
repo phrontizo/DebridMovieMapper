@@ -109,12 +109,16 @@ pub(crate) fn reason_text(
         ),
         CardStatus::Leaving { on } => format!("Leaving on {}", short_date(*on)),
         CardStatus::Fetching => "Fetching".to_string(),
-        CardStatus::NotFoundYet => "Not found yet. The library keeps looking.".to_string(),
+        CardStatus::NotFoundYet => "Not found yet. DMM keeps looking.".to_string(),
         CardStatus::Collection => "Collection: several films in one, so it stays".to_string(),
-        CardStatus::Unmatched => "Unmatched: the library could not identify this".to_string(),
+        CardStatus::Unmatched => "Unmatched: DMM could not identify this".to_string(),
         CardStatus::NotInLibrary => "Not in the library".to_string(),
     }
 }
+
+/// The name a page gives a title whose name is known neither from its title record nor from a
+/// copy of it, where it would otherwise show TMDB's number for it.
+pub(crate) const UNKNOWN_TITLE: &str = "Title not known yet";
 
 /// `unix` as "3 Dec" at `offset_secs` east of UTC.
 pub(crate) fn short_date_at(unix: u64, offset_secs: i32) -> String {
@@ -283,7 +287,7 @@ pub(crate) async fn load_library(
         let (name, year) = match (record, identified) {
             (Some(r), _) => (r.title.clone(), r.year.clone()),
             (None, Some(m)) => (m.title.clone(), m.year.clone()),
-            (None, None) => (format!("TMDB {}", key.1), None),
+            (None, None) => (UNKNOWN_TITLE.to_string(), None),
         };
         let poster = records
             .get(&key)
@@ -689,7 +693,7 @@ mod tests {
         assert_eq!(reason_text(&CardStatus::Fetching, &[], false), "Fetching");
         assert_eq!(
             reason_text(&CardStatus::NotFoundYet, &[], false),
-            "Not found yet. The library keeps looking."
+            "Not found yet. DMM keeps looking."
         );
         assert_eq!(
             reason_text(&CardStatus::Collection, &[], false),
@@ -697,7 +701,7 @@ mod tests {
         );
         assert_eq!(
             reason_text(&CardStatus::Unmatched, &[], false),
-            "Unmatched: the library could not identify this"
+            "Unmatched: DMM could not identify this"
         );
         assert_eq!(
             reason_text(&CardStatus::NotInLibrary, &[], false),
@@ -712,10 +716,12 @@ mod tests {
     #[test]
     fn no_reason_uses_a_word_the_pages_must_not_use() {
         for status in every_status() {
-            let text = reason_text(&status, &["Sam".to_string()], true).to_lowercase();
+            let said = reason_text(&status, &["Sam".to_string()], true);
+            let text = said.to_lowercase();
             for word in ["account", "torrent", "debrid", "cached"] {
                 assert!(!text.contains(word), "{text}");
             }
+            crate::ui::html::wording::assert_wording(&said);
         }
     }
 
@@ -777,7 +783,7 @@ mod tests {
                 "Bravo",
                 "Identified 3",
                 "Some Unknown Thing",
-                "TMDB 5"
+                "Title not known yet"
             ]
         );
         let alpha = by_id(&cards, 1);

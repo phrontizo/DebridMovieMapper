@@ -193,22 +193,33 @@ pub(crate) fn jellyfin_field(users: &JellyfinUsers, selected: Option<&str>) -> M
     }
 }
 
-/// The answer to a form that could not be read: 413 when it is too large, 400 otherwise.
-pub(crate) fn form_error(error: FormError, user: Option<&UserRecord>) -> Response<Body> {
-    match error {
-        FormError::TooLarge => message(
+/// The answer to a form that could not be read: 413 when it is too large, 400 otherwise. It says
+/// what went wrong and links to `back` with the words `to`: the page the form came from, or the
+/// sign-in page when nobody is signed in.
+pub(crate) fn form_error(
+    error: FormError,
+    user: Option<&UserRecord>,
+    back: &str,
+    to: &str,
+) -> Response<Body> {
+    let (status, heading, what) = match error {
+        FormError::TooLarge => (
             StatusCode::PAYLOAD_TOO_LARGE,
-            user,
             "Form too large",
-            html! { "The form sent was larger than this page accepts." },
+            "The form sent was larger than this page accepts.",
         ),
-        FormError::Malformed => message(
+        FormError::Malformed => (
             StatusCode::BAD_REQUEST,
-            user,
             "Form not readable",
-            html! { "The form sent could not be read." },
+            "The form sent could not be read.",
         ),
-    }
+    };
+    message(
+        status,
+        user,
+        heading,
+        html! { (what) " " a href=(back) { (to) } },
+    )
 }
 
 #[cfg(test)]

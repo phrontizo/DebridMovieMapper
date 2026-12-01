@@ -62,10 +62,9 @@ const SETTINGS: &str = "/ui/setup/settings";
 const READING_WAIT: &str =
     "This page looks again every few seconds, and shows the titles once the read is done.";
 
-/// On the library step while the provider cannot be read.
-pub(crate) const READ_FAILED: &str = "The provider could not be read, so the library is not \
-     known yet. The service tries again at every scan, and this page looks again every few \
-     seconds.";
+/// On the library step while the debrid service cannot be read.
+pub(crate) const READ_FAILED: &str = "The debrid service could not be read, so the library is not \
+     known yet. DMM tries again at every scan, and this page looks again every few seconds.";
 
 /// How often the waiting library step asks again, in seconds.
 const READING_REFRESH_SECS: u32 = 5;
@@ -342,7 +341,7 @@ where
         s.draft.finish_interrupted();
         return match path.as_str() {
             CONNECTIONS if s.step() != SetupStep::Admin => {
-                connections_screen(ui, &s, StatusCode::OK, None).await
+                connections_screen(ui, &s, now, StatusCode::OK, None).await
             }
             SETTINGS if s.reached(SetupStep::Confirm) => {
                 settings_screen(ui, &s, StatusCode::OK, None, None).await
@@ -360,9 +359,11 @@ where
     } else {
         MAX_FORM_BYTES
     };
+    // Nobody is signed in before setup is finished, and the sign-in page leads to setup then, so
+    // the way back is setup itself.
     let form = match read_form(req.into_body(), limit).await {
         Ok(form) => form,
-        Err(e) => return form_error(e, None),
+        Err(e) => return form_error(e, None, SETUP, "Back to setup."),
     };
     // Owned, so the connections screen's save can hand it to the task it runs in.
     let draft_lock = ui.setup_draft.clone().lock_owned().await;
@@ -446,7 +447,7 @@ where
 async fn show(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
     let step = s.step();
     if step != SetupStep::Admin && !s.draft.connections_done {
-        return connections_screen(ui, s, StatusCode::OK, None).await;
+        return connections_screen(ui, s, now, StatusCode::OK, None).await;
     }
     match step {
         SetupStep::Admin => {
@@ -1042,7 +1043,7 @@ async fn users_page(
                         tr {
                             td { (u.name) }
                             td { @if u.role == Role::Admin { "Admin" } @else { "User" } }
-                            td { @if u.password_hash.is_some() { "Set" } @else { "None" } }
+                            td { @if u.password_hash.is_some() { "Has one" } @else { "None" } }
                             td {
                                 @match &u.jellyfin {
                                     Some((_, jf_name)) => (jf_name),
@@ -1087,18 +1088,14 @@ async fn users_page(
     )
 }
 
-/// "81 movies, 19 shows".
+/// "81 films, 19 shows".
 fn title_counts(movies: usize, shows: usize) -> String {
     let part = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     match (movies, shows) {
         (0, 0) => "No titles".into(),
-        (m, 0) => part(m, "movie", "movies"),
+        (m, 0) => part(m, "film", "films"),
         (0, s) => part(s, "show", "shows"),
-        (m, s) => format!(
-            "{}, {}",
-            part(m, "movie", "movies"),
-            part(s, "show", "shows")
-        ),
+        (m, s) => format!("{}, {}", part(m, "film", "films"), part(s, "show", "shows")),
     }
 }
 
@@ -1220,7 +1217,7 @@ fn fetching_text(s: &SetupSummary) -> String {
         |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     let mut parts = Vec::new();
     if s.movies_to_fetch > 0 {
-        parts.push(count(s.movies_to_fetch, "movie", "movies"));
+        parts.push(count(s.movies_to_fetch, "film", "films"));
     }
     let shows = count(s.shows_to_fetch, "show", "shows");
     if s.episodes_to_fetch > 0 {
@@ -1234,7 +1231,7 @@ fn fetching_text(s: &SetupSummary) -> String {
     if parts.is_empty() {
         "Nothing new will be fetched.".into()
     } else {
-        format!("The service will start fetching {}.", parts.join(" and "))
+        format!("DMM will start fetching {}.", parts.join(" and "))
     }
 }
 
@@ -1366,6 +1363,8 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
     };
     let delay = s.config.watchlist.removal_delay_secs;
     let leaving = rows.iter().filter(|r| r.choice.lists.is_empty()).count();
+    // Sending the table clears `finished_submitted`, so the finished titles screen is due again.
+    let next = next_at_confirm(ui, s, now, true).await;
     let heading = match rows.len() {
         0 => "Nothing is in the library yet".to_string(),
         1 => "1 title is already in the library".to_string(),
@@ -1392,7 +1391,7 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
                         thead {
                             tr {
                                 th { "Title" }
-                                th { "What we know" }
+                                th { "What DMM knows" }
                                 @for u in &s.draft.users { th { (u.name) } }
                                 th { "Keep forever" }
                                 th {}
@@ -1406,7 +1405,7 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
                                         input type="hidden" name="row" value=(key);
                                         (row.title)
                                         @if let Some(year) = &row.year { " · " (year) }
-                                        @if row.media_type == MediaType::Movie { " · movie" } @else { " · show" }
+                                        @if row.media_type == MediaType::Movie { " · film" } @else { " · show" }
                                     }
                                     td.dim { (known_text(s, row)) }
                                     @for u in &s.draft.users {
@@ -1436,24 +1435,54 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
                     (on_a_list_text(rows.len() - leaving)) " "
                     (leaving_text(leaving, now.saturating_add(delay)))
                 }
-                button type="submit" name="action" value="next" { "Next" }
+                button type="submit" name="action" value="next" { (next) }
             }
             div.actions { (back_button()) }
         },
     )
 }
 
+/// What the "Finished titles" screen offers for the draft as it is: its rows, none when it has
+/// nothing to offer, or the page that says what could not be read.
+async fn finished_offer(
+    ui: &UiService,
+    s: &Setup,
+    now: u64,
+) -> Result<Vec<setup::FinishedRow>, Box<Response<Body>>> {
+    let watch = watch_reading(ui, s, now)
+        .await
+        .map_err(|_| Box::new(unreadable(s, Screen::Finished)))?;
+    setup::finished_rows(&ui.app.store, &s.draft, &watch)
+        .await
+        .map_err(|e| Box::new(library_unreadable(&e)))
+}
+
+/// The label of a button that leads to what `GET /ui/setup` shows at `Confirm` (finding 30 of the
+/// audit): "Next: finished titles" while that screen is due (`finished_due`) and has a title to
+/// offer, by the test [`finished_page`] uses, else "Next: settings" until the settings are
+/// accepted, else "Next: confirm". A read that fails counts as a title to offer, since the page
+/// then tries that screen first and says what could not be read there.
+async fn next_at_confirm(ui: &UiService, s: &Setup, now: u64, finished_due: bool) -> &'static str {
+    let offers = finished_due
+        && !finished_offer(ui, s, now)
+            .await
+            .is_ok_and(|rows| rows.is_empty());
+    if offers {
+        "Next: finished titles"
+    } else if !s.draft.settings_done {
+        "Next: settings"
+    } else {
+        "Next: confirm"
+    }
+}
+
 /// The "Finished titles" screen, between the library step and the confirmation: the table the
 /// admin's finished titles page shows (`pages::finished`), drawn from the draft, every row ticked.
 /// `None` when it has nothing to offer, and the confirmation is shown instead.
 async fn finished_page(ui: &UiService, s: &Setup, now: u64) -> Option<Response<Body>> {
-    let watch = match watch_reading(ui, s, now).await {
-        Ok(watch) => watch,
-        Err(_) => return Some(unreadable(s, Screen::Finished)),
-    };
-    let offered = match setup::finished_rows(&ui.app.store, &s.draft, &watch).await {
+    let offered = match finished_offer(ui, s, now).await {
         Ok(rows) => rows,
-        Err(e) => return Some(library_unreadable(&e)),
+        Err(page) => return Some(*page),
     };
     if offered.is_empty() {
         return None;
@@ -1557,6 +1586,7 @@ mod tests {
     use crate::setup::test_support::{admin, draft, own, tokens, user, ADMIN};
     use crate::setup::{RowChoice, SetupStep, SETUP_DRAFT};
     use crate::store::title_key;
+    use crate::ui::html::wording::assert_wording;
     use crate::ui::http::MAX_FORM_BYTES;
     use crate::ui::test_support::*;
     use crate::vfs::MediaType;
@@ -1819,6 +1849,14 @@ mod tests {
         for path in ["/ui/setup/admin", "/ui/setup/users/add", "/ui/setup/trakt"] {
             let resp = f.ui.handle(post(path, &format!("pad={padding}"))).await;
             assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+            // It says what went wrong and leads back to setup, where sign-in would lead too.
+            let body = body_text(resp).await;
+            assert!(
+                body.contains(
+                    r#"The form sent was larger than this page accepts. <a href="/ui/setup">Back to setup.</a>"#
+                ),
+                "{path}: {body}"
+            );
         }
         let resp =
             f.ui.handle(post(
@@ -1974,7 +2012,7 @@ mod tests {
             r#"<form method="post" action="/ui/setup/finished">"#,
             r#"<input type="checkbox" name="title" value="m.1" checked"#,
             "Owned 1 (2001)",
-            "<td>Movie</td>",
+            "<td>Film</td>",
             "<td>Sam</td>",
             r#"aria-current="step">5 Finished titles</li>"#,
             "<li>6 Settings</li>",
@@ -2276,6 +2314,45 @@ mod tests {
         assert!(!d.finished_submitted, "sending the admin again");
     }
 
+    /// The library step's button names the screen it goes on to (finding 30): the finished titles
+    /// screen when the table as drawn leaves it a title to offer, else the settings screen, or the
+    /// confirmation once the settings are accepted. The table says what DMM knows of each film.
+    #[tokio::test]
+    async fn the_library_steps_button_names_the_screen_it_goes_on_to() {
+        let next = |label: &str| {
+            format!(r#"<button type="submit" name="action" value="next">{label}</button>"#)
+        };
+        let (_jellyfin, f) = sam_finished_movie_1().await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains(&next("Next: finished titles")), "{body}");
+        assert!(body.contains("<th>What DMM knows</th>"), "{body}");
+        assert!(body.contains("Owned 1 · 2001 · film"), "{body}");
+        assert_wording(&body);
+        // Sent as drawn, it goes on to the finished titles screen.
+        f.ui.handle(post(
+            "/ui/setup/library",
+            &format!("{}&action=next", table_as_drawn()),
+        ))
+        .await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains("<h2>Finished titles</h2>"), "{body}");
+
+        // Nobody has watched anything, so the finished titles screen has nothing to offer.
+        let f = before_setup(None).await;
+        own(&f.store, MediaType::Movie, 1).await;
+        let mut d = draft(vec![admin()]);
+        d.step = SetupStep::Library;
+        d.settings_done = false;
+        put_draft(&f.store, &d).await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains(&next("Next: settings")), "{body}");
+        d.settings_done = true;
+        put_draft(&f.store, &d).await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains(&next("Next: confirm")), "{body}");
+        assert!(!body.contains(&next("Next")), "{body}");
+    }
+
     #[tokio::test]
     async fn the_library_step_no_longer_has_the_old_button_and_its_old_action_changes_nothing() {
         let (_jellyfin, f) = sam_finished_movie_1().await;
@@ -2312,6 +2389,7 @@ mod tests {
         put_draft(&f.store, &d).await;
         let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
         assert!(body.contains("name=\"trakt.sam-trakt\""), "{body}");
+        assert_wording(&body);
         let form = format!(
             "trakt.sam-trakt={ADMIN}&trakt.jo-trakt=b1b1b1b1b1b1b1b1&trakt.alexr=ffffffffffffffff\
              &trakt.unknown={ADMIN}"
@@ -2646,6 +2724,18 @@ mod tests {
             body.contains("&lt;b&gt;Jo&lt;/b&gt;") && !body.contains("<b>Jo</b>"),
             "{body}"
         );
+        // Whether each has a password of their own reads "Has one" or "None" (finding 28).
+        assert_eq!(body.matches("<td>Has one</td>").count(), 2, "{body}");
+        assert!(!body.contains("<td>Set</td>"), "{body}");
+        assert_wording(&body);
+        let mut kim = user("c1c1c1c1c1c1c1c1", "Kim");
+        kim.password_hash = None;
+        kim.jellyfin = Some(("jf-kim".into(), "kim".into()));
+        let mut linked = d.clone();
+        linked.users.push(kim);
+        put_draft(&f.store, &linked).await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains("<td>None</td>"), "{body}");
         d.step = SetupStep::Library;
         put_draft(&f.store, &d).await;
         let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
@@ -2656,6 +2746,36 @@ mod tests {
         for word in ["account", "torrent", "debrid", "cached"] {
             assert!(!body.to_lowercase().contains(word), "{word}: {body}");
         }
+        assert_wording(&body);
+    }
+
+    /// A title in the library whose name is known neither from a title record nor from its copy
+    /// is named so in the library step's table (finding 23), never by its TMDB number.
+    #[tokio::test]
+    async fn a_title_whose_name_is_not_known_reads_so_in_the_library_step() {
+        let f = before_setup(None).await;
+        let mut rec = crate::setup::test_support::owned(
+            MediaType::Movie,
+            7,
+            crate::setup::test_support::mirror(),
+        );
+        rec.request.metadata.title = String::new();
+        f.store.put_owned("a".repeat(40), rec).await.unwrap();
+        let mut d = draft(vec![admin()]);
+        d.step = SetupStep::Library;
+        put_draft(&f.store, &d).await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains("Title not known yet · film"), "{body}");
+        assert_wording(&body);
+    }
+
+    /// The Trakt step counts a name's titles in films and shows.
+    #[test]
+    fn the_trakt_step_counts_films_and_shows() {
+        assert_eq!(title_counts(0, 0), "No titles");
+        assert_eq!(title_counts(1, 0), "1 film");
+        assert_eq!(title_counts(0, 1), "1 show");
+        assert_eq!(title_counts(81, 19), "81 films, 19 shows");
     }
 
     #[test]
@@ -3694,6 +3814,7 @@ mod tests {
         for word in ["account", "torrent", "debrid", "cached"] {
             assert!(!body.to_lowercase().contains(word), "{word}: {body}");
         }
+        assert_wording(&body);
 
         f.app.first_scan.done.store(true, Ordering::SeqCst);
         let resp = f.ui.handle(get("/ui/setup")).await;
@@ -3718,6 +3839,12 @@ mod tests {
 
         let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
         assert!(body.contains(READ_FAILED), "{body}");
+        assert_eq!(
+            READ_FAILED,
+            "The debrid service could not be read, so the library is not known yet. DMM tries \
+             again at every scan, and this page looks again every few seconds."
+        );
+        assert_wording(&body);
         assert!(body.contains(r#"href="/ui/setup/connections""#), "{body}");
         assert!(!body.contains("being read for the first time"), "{body}");
         let body = body_text(f.ui.handle(get("/ui/setup/connections")).await).await;

@@ -26,7 +26,11 @@ const MAX_QUERY_CHARS: usize = 100;
 /// The most results shown.
 const MAX_RESULTS: usize = 20;
 
-const UNAVAILABLE: &str = "Search is unavailable just now.";
+/// What the page says when either search failed: TMDB answered with an error or not at all.
+const UNAVAILABLE: &str = "Search got no answer from TMDB. Try again in a minute.";
+
+/// What the page says when both searches answered with nothing.
+const NO_MATCH: &str = "Nothing matches that. Try the title in its original language.";
 
 pub(crate) fn is_search_path(path: &str) -> bool {
     path == "/ui/search"
@@ -126,7 +130,7 @@ fn card_for(hit: &Hit, library: &Library, viewer: &UserRecord) -> Card {
 fn form(query: &str) -> Markup {
     html! {
         form method="get" action="/ui/search" role="search" class="search" {
-            label for="q" { "Search for a movie or show" }
+            label for="q" { "Search for a film or show" }
             input #q type="search" name="q" value=(query) maxlength="100" autofocus;
             button type="submit" { "Search" }
         }
@@ -191,7 +195,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         };
     }
     if hits.is_empty() {
-        return search_page(&ctx, &query, html! { p.dim { "Nothing found." } });
+        return search_page(&ctx, &query, html! { p.dim { (NO_MATCH) } });
     }
     let cards: Vec<Card> = hits
         .iter()
@@ -215,6 +219,7 @@ mod tests {
     use crate::store::Store;
     use crate::test_loopback::{serve_fn, Loopback, Reply};
     use crate::tmdb_client::TmdbClient;
+    use crate::ui::html::wording::assert_wording;
     use crate::ui::model::test_support::person;
     use crate::ui::model::test_support::{hold, list, title};
     use crate::ui::test_support::*;
@@ -312,9 +317,15 @@ mod tests {
             );
             // The class the stylesheet lays the label, the box and the button out by.
             assert!(body.contains(r#"role="search" class="search">"#), "{body}");
+            assert!(
+                body.contains(r#"<label for="q">Search for a film or show</label>"#),
+                "{body}"
+            );
             assert!(body.contains(r#"name="q""#), "{body}");
             assert!(!body.contains("titles grid"), "{body}");
-            assert!(!body.contains("Search is unavailable"), "{body}");
+            assert!(!body.contains(NO_ANSWER), "{body}");
+            assert!(!body.contains(NO_MATCH), "{body}");
+            assert_wording(&body);
         }
         assert!(f.asked().is_empty(), "{:?}", f.asked());
     }
@@ -396,14 +407,23 @@ mod tests {
         for (movies, shows) in [(Some(MOVIE), None), (None, Some(SHOW)), (None, None)] {
             let f = fixture(fake_tmdb(movies, shows).await).await;
             let (_, body) = f.get("/ui/search?q=hit").await;
-            assert!(body.contains("Search is unavailable just now."), "{body}");
+            assert!(
+                body.contains(&format!(r#"<p class="problem">{NO_ANSWER}</p>"#)),
+                "{body}"
+            );
             assert!(
                 !body.contains("Movie Hit") && !body.contains("Show Hit"),
                 "{body}"
             );
             assert!(body.contains(r#"value="hit""#), "{body}");
+            assert_wording(&body);
         }
     }
+
+    /// What the page says when TMDB answered a search with an error or not at all.
+    const NO_ANSWER: &str = "Search got no answer from TMDB. Try again in a minute.";
+    /// What the page says when both searches answered with nothing.
+    const NO_MATCH: &str = "Nothing matches that. Try the title in its original language.";
 
     #[tokio::test]
     async fn no_results_says_so() {
@@ -411,8 +431,12 @@ mod tests {
         let f = fixture(fake_tmdb(Some(empty), Some(empty)).await).await;
         let (status, body) = f.get("/ui/search?q=zzz").await;
         assert_eq!(status, StatusCode::OK);
-        assert!(body.contains("Nothing found."), "{body}");
-        assert!(!body.contains("Search is unavailable"), "{body}");
+        assert!(
+            body.contains(&format!(r#"<p class="dim">{NO_MATCH}</p>"#)),
+            "{body}"
+        );
+        assert!(!body.contains(NO_ANSWER), "{body}");
+        assert_wording(&body);
     }
 
     #[tokio::test]

@@ -142,14 +142,17 @@ The id a form posts must be on a list read for that request, and the stored user
 `pages::chosen_link` makes that check, and `pages::jellyfin_field` draws the choice; the users page uses both too.
 When Jellyfin is not configured, or its list cannot be read, the forms offer no link and say why, and a user then needs a password.
 
-The library step's table shows each title with its year and type, what is known about it ("On Sam's Trakt list", "Sam is partway through", "Nobody has started it", or "Jo has finished it" for a title everyone who started it has finished, naming those users, whose lists it is suggested for), a tick per draft user, "Keep forever", and "No list: leaves" for a title on no list.
+The library step's table shows each title with its year and type ("film" or "show"), what is known about it under the heading "What DMM knows" ("On Sam's Trakt list", "Sam is partway through", "Nobody has started it", or "Jo has finished it" for a title everyone who started it has finished, naming those users, whose lists it is suggested for), a tick per draft user, "Keep forever", and "No list: leaves" for a title on no list.
 Each row posts `row=<m|s>.<id>`, each tick `on=<m|s>.<id>.<user id>` and each "Keep forever" `keep=<m|s>.<id>`.
 A row that comes to its suggestion is dropped from the draft, so it keeps following the suggestion; any other row is stored.
 A row ticked for a user the draft no longer has, from a table drawn before that user was removed, is left as it was, so it cannot come to no list that way.
 "Put everything with no list on mine" puts each row on no list on the admin's list.
 It applies to the rows the table showed, after the ticks sent with them.
 The table has no other bulk button: the finished titles screen replaced "Let the finished titles leave", and a form that still sends that button's `leave_finished` action stores the ticks it carries and stays on the table, as any action but `next` does.
-Every send of the table clears the draft's `finished_submitted`, and "Next" (`action=next`) moves the draft to `Confirm`, so the finished titles screen is due again each time the table goes on.
+Every send of the table clears the draft's `finished_submitted`, and the button that goes on (`action=next`) moves the draft to `Confirm`, so the finished titles screen is due again each time the table goes on.
+The button names the screen it goes on to (`next_at_confirm`): "Next: finished titles" when the finished titles screen has a title to offer for the draft as the table was drawn, by the test that screen uses (`finished_offer`), "Next: settings" while the settings are not accepted, and "Next: confirm" otherwise.
+A read that fails counts as a title to offer, since `GET /ui/setup` then tries that screen first and says there what could not be read.
+A table sent with other ticks than it was drawn with can change what that screen offers, so the label is a forecast from the draft as drawn.
 Adding a user, removing one and sending the admin step again clear it too, since each changes the users the screen judges by.
 
 The finished titles screen shows the table of the admin's finished titles page (below), drawn from the draft by `setup::finished_rows`: the listers are the lists the library table chose for each title, "keep forever" is its row's mark, every lister counts as made at setup, and the watch state is the reading the library step uses.
@@ -165,8 +168,10 @@ The screen's "Back" goes to the library step, as the settings screen's and the c
 The connections screen and the settings screen (below) are drawn and saved in `pages/setup/connections.rs`, with their tests; the routes and the other screens stay in `pages/setup.rs`.
 The connections screen draws the provider and release search, TMDB and Jellyfin groups of the Settings page (below) in one form, each with `group_fields` and `Place::Setup`, under the heading "Connections".
 It says what the connections are for, and `SETUP_OPEN`: "Until setup is finished, anyone who can reach this page can enter or change these connections."
+It says what the connections are for, in `CONNECTIONS_INTRO`: "DMM reads the library from Real-Debrid or TorBox and names each title through TMDB, so setup needs a token for the one and a key for the other. Jellyfin is optional. If the environment set a token or key, its field says Set. Leave that field empty, and going on tests the token or key that is set."
 A secret field is drawn empty and says "Set" or "Not set", and a stored connection no client could be built from carries the page's note above its group (`unusable`).
-Its button names the screen it goes on to: "Next: users", or the step the draft is on.
+Its button names the screen it goes on to: "Next: users", "Next: Trakt lists" or "Next: existing library" for the step the draft is on, and, at `Confirm`, the label `next_at_confirm` gives with the finished titles screen due while the draft's `finished_submitted` is not set (above).
+That label takes the watch reading the finished titles screen takes, held as above, so drawing the screen at `Confirm` can read Jellyfin.
 
 `POST /ui/setup/connections` saves each group as the Settings page saves it, by `Saver::Setup` (`connection_outcome`), over the record as it is stored when that group's turn comes; a group refused saves nothing of its own, and a group that was not refused is saved.
 Three things differ from the page (decision 1 of Task 10).
@@ -191,7 +196,7 @@ A change of account takes a draft that had passed the library step back to it, a
 Neither change takes a draft forward, and a change of server moves nothing on a draft with no link, so any other draft shows the step it is on.
 
 When nothing was refused, the provider token and the TMDB key that no save in the request tested are tested once each, with no lock held, as typed ones are (`test_stored`, decision 2 of Task 10), and a failure shows the page's sentence beside the field, or above the group for a service that could not be reached.
-Going on then needs a provider and a TMDB key the service can use (`Connections::ready`); one missing says "Choose a provider and type its token: setup cannot go on without one." or "Type a TMDB key: setup cannot go on without one." beside its field.
+Going on then needs a provider and a TMDB key the service can use (`Connections::ready`); one missing says "Choose a debrid service and type its token: setup cannot go on without one." or "Type a TMDB key: setup cannot go on without one." beside its field.
 A refused form is drawn again with the values sent, never a secret, the messages beside their fields, and "Setup cannot go on yet. The message beside each marked field, or above its group, says why. A connection that was not refused is saved." above the form, with 400, 409 or 503 as the page answers.
 Going on marks `connections_done`.
 The request wakes the scan (`AppState::scan_nudge`) when its save made the service ready or switched the account, whether or not it goes on, and not otherwise: a request refused for one group can save another that makes the service ready, and the next request would find it ready already (`a_save_that_makes_the_service_ready_wakes_the_scan_though_the_screen_is_refused`).
@@ -206,19 +211,19 @@ Changing only a field that decides where a request goes sends no stored secret t
 Until the first read of the library is done (`AppState::first_scan`, `tasks.md`), the library step draws no table and has no way to go on: `POST /ui/setup/library` redirects to `/ui/setup` and changes nothing (rule 25).
 It says "The library is being read for the first time: 342 of 1,210 checked." (or, before the listing is counted, "The library is being read for the first time.") and "This page looks again every few seconds, and shows the titles once the read is done."
 The count is of the torrents tried, so one TMDB could not name counts too: the number shows how far the read has got, and says nothing of how many titles were named.
-While the last listing failed it says instead "The provider could not be read, so the library is not known yet. The service tries again at every scan, and this page looks again every few seconds." with a link, "Check the connections.", to `/ui/setup/connections`.
+While the last listing failed it says instead "The debrid service could not be read, so the library is not known yet. DMM tries again at every scan, and this page looks again every few seconds." with a link, "Check the connections.", to `/ui/setup/connections`.
 The page asks again by itself through a `Refresh: 5` header, which a browser follows as it follows a meta refresh, with no script.
 
 ### The settings screen
 
 The settings screen draws the quality, library, upgrade and clean-up, and advanced groups with `group_fields` in one form with one save, "Next: confirm".
-It says "The service runs with these settings, each filled in from the environment where a value was set there. After setup, the Settings page changes any of them."
+It says "DMM runs with these settings. Each was filled in from the environment where the environment set a value. After setup, the Settings page can change any of them."
 Then `settings_defaults` says rule 27 of the two switches as the screen draws them, from the values their fields are drawn from: the record's on a first draw, and the values sent when a refused form is drawn again (`a_refused_settings_screen_says_the_sentence_of_the_switches_it_draws_again`).
 The upgrade engine counts as on unless `upgrades_from_form` reads its interval as off (0 or an off word), and the removal of duplicates while its box is ticked.
-With both on, it says `SETTINGS_DEFAULTS`, "The upgrade engine and the removal of duplicates are on. Going on from this screen says you have read what each of them deletes, as the sentences below say."; with one on, "The upgrade engine is on." or "The removal of duplicates is on.", then "Going on from this screen says you have read what it deletes, as the sentence below says."; and with neither on, nothing, as after an environment that seeded `UPGRADE_INTERVAL_SECS=0` and `DEDUP_REMOVE_DUPLICATES=false` (`going_on_from_the_settings_screen_stands_for_the_ticks_of_the_two_defaults_that_are_on`).
+With both on, it says `SETTINGS_DEFAULTS`, "The upgrade engine and the removal of duplicates are on. Going on means you have read what each of them deletes, which the sentences below say."; with one on, "The upgrade engine is on." or "The removal of duplicates is on.", then "Going on means you have read what it deletes, which the sentence below says."; and with neither on, nothing, as after an environment that seeded `UPGRADE_INTERVAL_SECS=0` and `DEDUP_REMOVE_DUPLICATES=false` (`going_on_from_the_settings_screen_stands_for_the_ticks_of_the_two_defaults_that_are_on`).
 Each switch that deletes carries the page's sentence (rule 27).
 The upgrade engine and the removal of duplicates draw no tick, since going on stands for it; the resolution downgrade draws its tick while it is off, as on the page.
-The screen ends with the moved variables the environment sets (`AppState::env_moved`), by name and never with a value, under "These environment variables are set, and the service no longer needs them: the database keeps their settings now, and the Settings page changes them. They can be taken out of the environment." (rule 28); with none set there is no list.
+The screen ends with the moved variables the environment sets (`AppState::env_moved`), by name and never with a value, under "These environment variables are set, and DMM no longer needs them: the database keeps their settings now, and the Settings page changes them. They can be taken out of the environment." (rule 28); with none set there is no list.
 
 `POST /ui/setup/settings` reads the four groups with the page's form functions and saves them to the record in one `AppState::change_settings`.
 A value outside its limits, or a switch that deletes turned on without its tick (`settings::unticked`, with the upgrade engine's and the removal of duplicates' ticks counted as given), refuses the form with 400, the messages beside their fields and "Nothing on this screen was saved. The message beside each marked field says why.", and saves nothing.
@@ -228,7 +233,7 @@ The selection repoint, which reads the resolution downgrade switch, is not behin
 
 ### The confirmation
 
-The confirmation page says how many titles go on a list, how many leave and on what date (UTC, as "6 December 2026"), and how many movies and episodes will be fetched (`setup::summarise`).
+The confirmation page says how many titles go on a list, how many leave and on what date (UTC, as "6 December 2026"), and how many films and episodes will be fetched (`setup::summarise`), as "DMM will start fetching 1 film and 10 episodes of 1 show."
 It says "The users, their lists and what they have watched are written only when you finish setup. Afterwards, sign in with the admin's name and password." and "Before you finish, you can look at the connections or the settings again.", which links to `/ui/setup/connections` and `/ui/setup/settings`; either screen, sent again from there, leads back to the confirmation.
 Its form carries the draft's `revision`, which changes on every save of the draft.
 `POST /ui/setup/confirm` holds the Jellyfin gate for reading (`AppState::jellyfin_gate`) from its watch reading to its store write, so a change to another Jellyfin server waits for it.
@@ -280,7 +285,8 @@ Removing or demoting the only admin with a password says "The last admin cannot 
 "Jellyfin could not be read, so the link was not made. Try again." answers 503 instead, and a store failure 500 with "The change could not be saved. Try again.", the store's own text going to the log at warn.
 Password fields are `type="password"` with `autocomplete="new-password"`, and a password is never put back into a form, a redirect or a log line.
 
-The table shows each user's name, role, whether a local password is set, the linked Jellyfin account and the size of their watchlist, next to the forms that change them.
+The table shows each user's name, role, whether a local password is set ("Has one" or "None", so the status is not taken for the "Set password" button beside it), the linked Jellyfin account and the size of their watchlist, next to the forms that change them.
+Setup's users step shows the password the same way.
 The Jellyfin column and the link forms appear only when Jellyfin is configured.
 The link forms offer the accounts `JellyfinClient::users` returns, read for the request.
 When that list cannot be read, the page says so and offers no link form.
@@ -313,18 +319,20 @@ The numbers come from `Store::titles_leaving_if_removed`, which shares its selec
 When no title in the library would leave, the page says "No title will start leaving." as a sentence of its own.
 The log line of a removal gives both counts.
 When the lists cannot be read, it answers 503 with a link to try again, and shows neither a count nor the button.
-It also says when the user is the one who receives titles added to the library directly, and who receives them once the user is removed.
+It also says when the user is the one who receives titles added to the library directly, and who receives them once the user is removed, as "Jo receives the titles added at the debrid service. Once Jo is removed, Alex receives them."
 Removing a user removes their sessions with them, so they are signed out.
 An admin who removes themselves, when the rules allow it, gets a response that clears the session cookie and redirects to `/ui/signin`.
 
 The page names who receives titles added to the library directly as `watchlist::designated_among` resolves it: the user the `DIRECT_ADD_USER` setting names while that user exists, else the admin created first.
+Its section, "Titles added at the debrid service", says "When someone adds a title at the debrid service and it is on no list, DMM puts it on one user's list. These titles go on Alex's list.", or "There is no admin, so these titles go on no list." in place of the last sentence.
 `POST /ui/users/direct-add` stores its `user` field under that setting with `Store::set_ui_setting` when it names an existing user; any other value shows "That user no longer exists." and changes nothing.
 
 When Jellyfin is configured, the page ends with a "Jellyfin webhook" section.
 It shows the full URL of the webhook, built from the scheme and `Host` of the request (`Ctx::origin`, from `http::request_origin`: https when `X-Forwarded-Proto` says so), `/ui/api/jellyfin/webhook/` and the stored secret.
 It says to add a Generic destination with that URL and to tick the notification types Playback Stop and User Data Saved, as the README does.
-Under it, one sentence says the address must be one Jellyfin can reach the service by, with a host name the service accepts: an IP address, a single-label name, or a name listed in `UI_ALLOWED_HOSTS`.
-When no secret is stored, the section says "The webhook is not available."
+Under it, one sentence says the address must be one Jellyfin can reach DMM by, with a host name DMM accepts: an IP address, a single-label name, or a name listed in `UI_ALLOWED_HOSTS`.
+First-start setup stores the secret, so only a read that fails or a row that is empty leaves none.
+The section then says why it shows no URL and what the admin can do: "The webhook has no address, because the secret that first-start setup stored for it could not be read. Reload this page to read it again. Until then, DMM learns what was watched at each read of Jellyfin."
 Only an admin sees the page, and like every UI page it carries `Cache-Control: no-store`, so the browser does not keep the secret.
 `.users .webhook` in `app.css` lets the long URL wrap on a narrow screen.
 
@@ -345,7 +353,7 @@ The users the rule checks for one partway through a title are those the read ret
 When the lists or the watch state cannot be read, either route answers 503 with "The library could not be read. Try again." and writes nothing.
 
 Above the table are the heading "Finished titles" and a paragraph: "Each title here is on the list of someone who has finished it, and nobody else is partway through it. A title someone keeps forever, or a show that is still running, is never listed."
-Each row has a tick box (field `title`, value `m.<id>` or `s.<id>`), the title linked to its page with its year, "Movie" or "Show", and the names of the users who list it; the rows are sorted by title.
+Each row has a tick box (field `title`, value `m.<id>` or `s.<id>`), the title linked to its page with its year, "Film" or "Show", and the names of the users who list it; the rows are sorted by title.
 Below the table is the button "Take these off the lists", with the line "Each title ticked comes off every list, and one the library holds leaves it on 6 Dec, when the removal delay ends. Until then anyone can put it back from its page." (`short_date` of now plus `REMOVAL_DELAY_SECS`).
 The page can offer a listed title the library does not hold yet, and taking it off the lists stops its fetch, so the page speaks of leaving only for a title the library holds.
 With nothing to offer, the page says "There are no finished titles to take off the lists." and shows no table and no button.
@@ -355,9 +363,10 @@ For the titles that pass it writes one `Store::apply_list_changes` of a `ListCha
 Each leaves a `LeftReason::Finished` record, and a title that no user lists then has a leaving time.
 When it took any entry off, it then wakes the reconcile job and the episode monitor (`AppState::reconcile_nudge`).
 Either way it redirects to `/ui/finished?taken=<n>&skipped=<m>`.
-The page then says "1 title was taken off the lists. If the library holds it, it leaves on 6 Dec." or "3 titles were taken off the lists. Those the library holds leave it on 6 Dec.", or "No title was taken off the lists.", with the date from the page's time.
-When some ticked titles were skipped, a second sentence says "1 title was left as it is, because something about it changed." or "2 titles were left as they are, because something about them changed."
-The count is of the titles that passed the rule, so a title whose entry changed in the moment between the read and the write is counted as taken although the store left it.
+The page then says, of the admin who sent it, "You took 1 title off the lists. If the library holds it, it leaves on 6 Dec." or "You took 3 titles off the lists. Those the library holds leave it on 6 Dec.", or "You took no title off the lists.", with the date from the page's time.
+When some ticked titles were skipped, a second sentence says why, in the words of the page's introduction: "1 title was left on the lists: since this page was drawn, someone started it, added it, kept it forever, or it is a show that is still running." or "2 titles were left on the lists: since this page was drawn, for each of them someone started it, added it, kept it forever, or it is a show that is still running."
+The count of taken titles is of the titles that passed the rule, so a title whose entry changed in the moment between the read and the write is counted as taken although the store left it.
+The count of skipped titles is of the ticked titles that failed the rule and that a list still holds, so a title every lister took off since the page was drawn is counted neither way.
 The form is read up to `MAX_SETUP_FORM_BYTES`, since it sends a field for every title the page offers.
 A store failure answers 500 with "The change could not be saved. Try again.", the store's own text going to the log at warn.
 The log line of a POST gives the counts only.
@@ -388,7 +397,7 @@ The page shows the stored record, read once per request (`settings::load`), sinc
 When the record cannot be read, or the database holds none, the page answers 503 with "The settings could not be read. Try again."
 Each field that is typed or chosen shows its default beside its label, taken from `Settings::default()`, apart from the titles per upgrade pass, whose label says that a blank is no limit.
 The highest resolution and the episode file names are choices among the values the record stores (`settings::RESOLUTION_CHOICES`, `settings::EPISODE_NAMES_CHOICES`); a stored value outside them, which only a hand-edited record holds, is offered too and stays chosen.
-The provider is a choice of Real-Debrid and TorBox (`settings::PROVIDER_CHOICES`), with "Choose a provider" chosen while the record names none.
+The provider is a choice of Real-Debrid and TorBox (`settings::PROVIDER_CHOICES`), labelled "Debrid service" in a group headed "Debrid service and release search", with "Choose a debrid service" chosen while the record names none.
 A number is a text field with `inputmode="numeric"`, the upgrade interval a plain text field, since it also takes `off`, each switch and each clear box a checkbox sent as `on`, and each secret a password field.
 
 A save of one of the four groups that are not connections reads its group with the group's form function (`settings::quality_from_form` and the three beside it), so a field takes what its environment variable took and refuses what that variable's parser would have clamped or replaced (rule 7).
@@ -408,7 +417,7 @@ A save that goes through redirects to `/ui/settings?saved=<group>`, and the page
 
 | Group | The notice |
 |---|---|
-| debrid | "The provider and release search settings are saved and in use from now." |
+| debrid | "The debrid service and release search settings are saved and in use from now." |
 | tmdb | "The TMDB key is saved and in use from now." |
 | jellyfin | "The Jellyfin settings are saved and in use from now." |
 | quality | "The quality settings are saved. They apply from the next run of each job." |
@@ -417,7 +426,7 @@ A save that goes through redirects to `/ui/settings?saved=<group>`, and the page
 | advanced | "The advanced settings are saved. They apply from the next run of each job, the intervals from the next wait, and the first read's size from the next file opened." |
 
 A connection's form that changes nothing saves and tests nothing, and redirects to `/ui/settings?unchanged=<group>`, which says "Nothing in the TMDB settings was changed, so nothing was saved." with the group's name.
-Clearing Jellyfin redirects to `/ui/settings?cleared=jellyfin`, which says "The Jellyfin connection is cleared, and the service no longer uses Jellyfin."
+Clearing Jellyfin redirects to `/ui/settings?cleared=jellyfin`, which says "The Jellyfin connection is cleared, and DMM no longer uses Jellyfin."
 Any other query says nothing.
 A save that goes through is logged at info with the user's id and the group, and no value.
 
@@ -431,8 +440,8 @@ When the record cannot be read at the save, the database holds none, the store r
 Three switches delete (rule 9): the upgrade engine, which is on while the upgrade interval is not 0, removing duplicates, and replacing copies above the highest resolution.
 Each carries a sentence that says what it deletes:
 
-- Beside the upgrade interval: "Every interval, the upgrade engine looks for better releases of the titles in the library. When it finds one, it puts it in place and deletes the copy it replaces, and a copy added to the library directly can be replaced too. It also gathers a show's single episodes into a whole season and deletes the single episodes. It changes a copy only once that copy has not been read for the idle time below."
-- Beside "Remove duplicates": "When the library holds a title more than once, this deletes the extra copies: it keeps the best copy of a film, and for a show the copies that between them hold every episode. A copy added to the library directly can be deleted too. Off, the copies it would delete are only listed in the log, though a second copy of the very same release is deleted either way."
+- Beside the upgrade interval: "Every interval, the upgrade engine looks for better releases of the titles in the library. When it finds one, it puts it in place and deletes the copy it replaces, and a copy added at the debrid service can be replaced too. It also gathers a show's single episodes into a whole season and deletes the single episodes. It changes a copy only once that copy has not been read for the idle time below."
+- Beside "Remove duplicates": "When the library holds a title more than once, this deletes the extra copies: it keeps the best copy of a film, and for a show the copies that between them hold every episode. A copy added at the debrid service can be deleted too. Off, the copies it would delete are only listed in the log, though a second copy of the very same release is deleted either way."
 - Beside "Replace copies above the highest resolution": "When a copy in the library is above the highest resolution, the upgrade engine replaces it with one within the limit and deletes it. A copy with nothing to replace it is kept. Off, a copy above the limit stays as it is."
 
 While a switch is off in the stored record, a tick follows it: "I have read what the upgrade engine deletes.", "I have read what removing duplicates deletes." or "I have read what replacing copies above the highest resolution deletes."
@@ -516,7 +525,7 @@ A failed test, a rule and a record changed meanwhile each answer with one senten
 | Jellyfin refused the address or the key | 400 | above the form | "That address and key cannot be used with Jellyfin, so nothing was saved. Check that the address starts with http:// or https:// and that the key was copied in full." |
 | Jellyfin could not be reached | 503 | above the form | "Jellyfin could not be reached at that address, so the connection could not be tested and nothing was saved. Check the address, or try again later." |
 | Rule 17 | 400 | above the form | `settings::JELLYFIN_CHANGE_REFUSED` |
-| A move to a Jellyfin server older than 10.9 | 400 | above the form | "That Jellyfin server runs a version older than 10.9. Moving to it needs 10.9 or later, because the service then writes what each user has watched to it, so nothing was saved." |
+| A move to a Jellyfin server older than 10.9 | 400 | above the form | "That Jellyfin server runs a version older than 10.9. Moving to it needs 10.9 or later, because DMM then writes what each user has watched to it, so nothing was saved." |
 | The record or the library changed while the test ran | 409 | above the form | "These settings, or the library, changed while the new values were being tested, so nothing was saved. Look at them again and save once more." |
 | Another account's token over an empty library found the library busy for 45 seconds | 503 | above the form | "The library was busy for 45 seconds, so nothing was saved. Save once more." (`a_save_over_an_empty_library_that_finds_it_busy_saves_nothing`) |
 
@@ -525,31 +534,31 @@ A saved connection is in use at once: the next call through `AppState::provider`
 
 A move saves nothing.
 The page answers 200 with a page that asks the admin to confirm it: "Move the library to another account?" or "Move to another Jellyfin server?", a sentence saying what the move is, then "When you confirm:" and what it does, rules 30 to 35 for an account and rules 37 and 39 to 43 for a server (rule 38 refuses the move before this page is drawn).
-The sentence says what the service knows where the record names the account or the server: "This token belongs to another account than the one the library is in now, so saving it moves the library to the TorBox account it belongs to." or "This address and key lead to another Jellyfin server than the one the service uses now, so saving them moves the service to that server."
-Where the record names none and the service only infers the move, the sentence says what it found instead: "The service has no record of which account the library is in, and the TorBox account this token belongs to holds half of the library's copies or fewer, so saving it moves the library to that account." or "The service has no record of which Jellyfin server it uses now, so it cannot tell whether this address and key lead to the same one, and saving them moves the service to the server they lead to." (`a_confirmation_says_what_the_service_found_where_it_infers_a_move`).
+The sentence says what the service knows where the record names the account or the server: "This token belongs to another account than the one the library is in now, so saving it moves the library to the TorBox account it belongs to." or "This address and key lead to another Jellyfin server than the one DMM uses now, so saving them moves DMM to that server."
+Where the record names none and the service only infers the move, the sentence says what it found instead: "DMM has no record of which account the library is in, and the TorBox account this token belongs to holds half of the library's copies or fewer, so saving it moves the library to that account." or "DMM has no record of which Jellyfin server it uses now, so it cannot tell whether this address and key lead to the same one, and saving them moves DMM to the server they lead to." (`a_confirmation_says_what_the_service_found_where_it_infers_a_move`).
 Each ends "Nothing has been saved yet.", and none shows an id.
-A move to another account leaves in the present account each film's copy whose release holds several films (`account_move::plan`), so when the library holds any, a sentence after the list says how many, for example: "The library holds 2 copies that each hold several films. The move does not bring them over: they stay in the present account, and you can add them to the new account by hand, where the service takes them up as it takes up anything already in an account." (`account_move::several_films_left_out`; a store read that fails answers as a save that failed does).
+A move to another account leaves in the present account each film's copy whose release holds several films (`account_move::plan`), so when the library holds any, a sentence after the list says how many, for example: "The library holds 2 copies that each hold several films. The move does not bring them over: they stay in the present account, and you can add them to the new account by hand, where DMM takes them up as it takes up anything already in an account." (`account_move::several_films_left_out`; a store read that fails answers as a save that failed does).
 A library with no such copy hears nothing of them (`a_move_says_how_many_copies_of_several_films_it_leaves_out`).
 Its form sends only an id, `move`, and the page holds neither the token nor the key, nor an account or a server id.
 `PendingMoves`, on the UI service, holds the change under that id in memory: a random 64-hex-character id (`auth::new_token`), bound to the admin who made it, usable once, gone after ten minutes or a restart, never stored or logged, with a `Debug` that shows no secret and no id (`a_move_waits_for_its_admins_confirmation_once_and_for_ten_minutes`).
 An admin holds one at a time: a new move replaces the one they held.
 Each new move held, and each confirmation sent with an id, first drops every change older than ten minutes, so a typed token or key outlives its ten minutes only until some admin next asks for or confirms a move (`an_expired_move_is_dropped_when_any_confirmation_is_taken`).
-`POST /ui/settings/confirm` takes the change the id names; one that is unknown, used, expired or another admin's redirects to `/ui/settings?confirmation=gone`, which says "That confirmation can no longer be used: it was used already, it is more than ten minutes old, it is another admin's, or the service does not know it, as after a restart. Nothing was changed.", and another admin's stays held for its own.
+`POST /ui/settings/confirm` takes the change the id names; one that is unknown, used, expired or another admin's redirects to `/ui/settings?confirmation=gone`, which says "That confirmation can no longer be used: it was used already, it is more than ten minutes old, it is another admin's, or DMM does not know it, as after a restart. Nothing was changed.", and another admin's stays held for its own.
 Confirming a move to another account starts it: `start_account_move` calls `account_move::start` with the provider group's values and the account's id the change holds, and once the switch is made redirects to `/ui/settings?saved=debrid` (`confirming_a_move_to_another_account_starts_it_and_a_confirmation_is_used_once`).
 The change also holds the stored provider group the decision was made against (`PendingChange::Account::against`), and a record whose provider group differs from it by the confirmation, as after a save of the release search address, its proxy or its interval from another tab, changes nothing: the page answers 409 with "These settings, or the library, changed while the new values were being tested, so nothing was saved. Look at them again and save once more." (`a_move_confirmed_after_another_save_of_the_provider_group_changes_nothing`).
 Otherwise the move would put back the group as the form saw it up to ten minutes earlier, and with it a proxy that a save in between replaced, which would then see a plain-http release search address in full.
 Setup makes its move at once, with the same check.
-A library that stays busy for 45 seconds answers 503 with "The library was busy for 45 seconds, so it was not moved and nothing was saved. Save the provider form again to be asked once more.", since the confirmation is used up (`a_confirmed_move_that_finds_the_library_busy_saves_nothing`); any other failure answers 500 as a save that failed does.
+A library that stays busy for 45 seconds answers 503 with "The library was busy for 45 seconds, so it was not moved and nothing was saved. Save the debrid service form again to be asked once more.", since the confirmation is used up (`a_confirmed_move_that_finds_the_library_busy_saves_nothing`); any other failure answers 500 as a save that failed does.
 Confirming a move to another Jellyfin server makes it (rules 37 to 39): `start_server_move` first reads the new server's users, id and version through a client built for the values the change holds, with no lock held and within 15 seconds (`connections::TEST_BOUND`), then calls `jellyfin_move::move_to_server` with those values, the server's id and the users (`jellyfin_move.md`).
-Up to ten minutes pass between the form and the confirmation, so a server at that address that now gives another id starts no move: the page answers 409 with "The Jellyfin server at that address is no longer the one the form was sent for, so the service did not move and nothing was saved. Save the Jellyfin form again." (`a_server_that_answers_another_id_at_the_confirmation_starts_no_move`).
+Up to ten minutes pass between the form and the confirmation, so a server at that address that now gives another id starts no move: the page answers 409 with "The Jellyfin server at that address is no longer the one the form was sent for, so DMM did not move and nothing was saved. Save the Jellyfin form again." (`a_server_that_answers_another_id_at_the_confirmation_starts_no_move`).
 A server that is now older than 10.9 answers 400 with the sentence the form gives, and nothing is saved.
-It answers 200 with "Moved to another Jellyfin server", the sentence "The service now uses the new Jellyfin server. What each linked user has watched is written to it over the next syncs, for every item it holds.", and two lists of names in the service: "Linked to the account of the same name on the new server:" and "Not linked, because the new server has no single account of the same name:", the second followed by a link to the users page (`another_jellyfin_server_asks_to_confirm_a_move_and_confirming_makes_it`).
+It answers 200 with "Moved to another Jellyfin server", the sentence "DMM now uses the new Jellyfin server. What each linked user has watched is written to it over the next syncs, for every item it holds.", and two lists of names in the service: "Linked to the account of the same name on the new server:" and "Not linked, because the new server has no single account of the same name:", the second followed by a link to the users page (`another_jellyfin_server_asks_to_confirm_a_move_and_confirming_makes_it`).
 The page shows no id, key or address.
 The move ends the sessions of every user whose link it moved or removed, so the session that sent the confirmation takes the confirming admin's new credentials version, and they stay signed in, as the users page keeps an admin who changes their own link.
 It does so only when the move itself wrote that admin's record, the session held the version the record had just before, and the stored record still holds the version the move wrote; a session that another change ended meanwhile, such as a password another admin reset while the move waited, stays ended (`keep_session_revives_only_the_session_the_move_itself_ended`).
-A new server whose users cannot be read answers 503 with "The new Jellyfin server did not give its users, so the service did not move to it and nothing was saved. Save the Jellyfin form again to be asked once more."
+A new server whose users cannot be read answers 503 with "The new Jellyfin server did not give its users, so DMM did not move to it and nothing was saved. Save the Jellyfin form again to be asked once more."
 Rule 38, checked again at the confirmation, answers 400 with `settings::JELLYFIN_CHANGE_REFUSED` (`a_confirmed_move_is_refused_while_an_admin_has_no_password_or_the_server_cannot_be_read`).
-A Jellyfin sync that stays busy for 45 seconds answers 503 with "The Jellyfin sync was busy for 45 seconds, so the service did not move to the new server and nothing was saved. Save the Jellyfin form again to be asked once more." (`a_confirmed_move_that_finds_the_jellyfin_sync_busy_saves_nothing`).
+A Jellyfin sync that stays busy for 45 seconds answers 503 with "The Jellyfin sync was busy for 45 seconds, so DMM did not move to the new server and nothing was saved. Save the Jellyfin form again to be asked once more." (`a_confirmed_move_that_finds_the_jellyfin_sync_busy_saves_nothing`).
 A record that names that server by then saves the values and redirects to `/ui/settings?saved=jellyfin`, and any other failure answers 500 as a save that failed does.
 Nothing is written to either server while the move is made.
 
@@ -582,10 +591,13 @@ No line logged while a webhook request is handled holds its path, its secret or 
 
 `pages/library.rs` serves `GET /ui/library?show=all|movies|shows|mine|leaving`.
 Any other `show` value, or none, shows everything, and the filter link for the active choice carries `aria-current="true"`.
+The links read "All", "Films", "Shows", "On my list" and "Leaving", and the value `movies` keeps its name in the address.
+A page with no title says why in a sentence of its own for its filter, with "Search" a link to `/ui/search` where a search is the next step: "The library is empty. Search for a film or show to add it to your list.", "The library holds no films. Search for a film to add it to your list.", "The library holds no shows. Search for a show to add it to your list.", "Nothing is on your list yet. Search for a film or show to add it." or "Nothing is leaving the library." (`Filter::empty`).
 Every signed-in user sees every title and who lists it.
 `model::load_library` reads the lists with `Store::list_snapshot`, so a failed read gives a 503 page ("The library could not be read. Try again.") and no card, never titles shown as on no list.
 The page lists every title the library holds and every listed title, plus the items the library could not identify.
-A title with no title record is named as one of its copies was identified, as the setup table does, and `TMDB <id>` when there is nothing.
+A title with no title record is named as one of its copies was identified, as the setup table does, and "Title not known yet" (`model::UNKNOWN_TITLE`) when there is nothing, never by its TMDB number.
+The watchlist's left lines, the finished titles table and a title's page name such a title the same way.
 
 `model::status_of` gives each title one status, the first rule that matches.
 A title on no list is a collection, then leaving, then not in the library.
@@ -667,22 +679,22 @@ Beforehand the page marks such an entry with "Finished. It stays because it is k
 "Remove" asks for no confirmation: the title then shows as leaving with its date, and "Put back" undoes it until the removal delay is over.
 
 The page shows the signed-in user's entries in the shared title list, in the library's order, with the view switch and the number of titles.
-Each card adds the user's progress (`progress_text`) and how the entry got there (`origin_text`).
+Each card adds the user's progress (`progress_text`) and since when and how the entry got there (`listed_since`).
 Progress is "Watched", "Partway through" or "Not started" for a movie.
 For a show it is "12 of 32 watched", out of the regular episodes the title record says have aired (`aired_episode_count`), so a season TMDB lists that has not aired yet is not counted.
 A record with no aired count counts out of its episode count, every regular episode TMDB lists.
 It is "12 watched" when the record has neither count, or a count of zero, and "Not started" when no regular episode is watched; specials are not counted.
 A show is never counted out of fewer episodes than the user has watched: a watched episode has aired, though a record fetched days ago may not know it yet, so a user who has watched nine episodes of a show whose record says eight have aired reads "9 of 9 watched".
 The watchlist page reads the stored record without fetching it, so a record from an older build counts as that build did until it is fetched again: when the title's page is opened, or at the next daily refresh, which fetches such a record however young it is (`titles.md`).
-How the entry got there is "Added in the UI, 2 Nov", "Added when you started watching, 26 Nov", "Imported from Trakt", "Added at setup" or "Added to the library directly, 27 Nov".
-"Added in the UI" names nobody, because an admin can add an entry to another user's list and the entry does not record who added it.
-`origin_text` takes whose entry it is (`Whose`): for another user's entry, a title's page says "Added when they started watching, 26 Nov", and every other sentence is the same.
+That line gives the day the entry was added once, and ends with how it got there (`origin_text`): "On your list since 2 Nov, added here.", and in place of "added here", "added when you started watching it", "added from Trakt", "added when DMM was set up" or "because it was added at the debrid service".
+"Added here" names nobody, because an admin can add an entry to another user's list and the entry does not record who added it.
+`origin_text` takes whose entry it is (`Whose`): for another user's entry, a title's page says "added when they started watching it", and every other ending is the same.
 A kept entry whose user has finished the title adds "Finished. It stays because it is kept forever."
 The sentence shows exactly when clearing the mark would let the next list maintenance or episode monitor run take the entry off, so both judgments count the plays those jobs count.
 A movie is judged with `watchlist::movie_entry_finished`: an entry made when the user started the film counts the plays at or after its `counts_from`, and any other entry only the plays at or after both its `added_at` and its `counts_from`.
 A show is judged with `watchlist::show_probably_finished_from`: the show has ended, its record has an episode count, and at least that many regular episodes are watched since `counts_from`.
 A show added again to watch again therefore carries no sentence until its episodes are watched again.
-A list with no entries says "Nothing on your list yet."
+A list with no entries says "Nothing is on your list yet. Search for a film or show to add it.", with "Search" a link to `/ui/search`.
 
 Below the entries, "Left your list in the last 7 days" lists the user's left records from the last seven days, newest first.
 Each line names the title, says "You removed it on 20 Nov." or "You finished it on 20 Nov.", and ends with what happens to the title now:
@@ -708,7 +720,7 @@ The page answers 404 when `titles::ensure_title_for_page` returns nothing and th
 A title the library holds or a list names is shown without a title record, named as the library page names it.
 When the lists cannot be read, the page answers 503 with "The library could not be read. Try again."
 It shows the poster, the name and year, whether the title is a movie or a show, the card's reason as its status, and the overview.
-The line under the name reads "Movie", "Show (ended)" (TMDB's ended or cancelled), a running show's line (returning, or in production), or "Show" alone for a show TMDB lists as planned or as a pilot, one with a status the service does not read, and one with no status in its record.
+The line under the name reads "Film", "Show (ended)" (TMDB's ended or cancelled), a running show's line (returning, or in production), or "Show" alone for a show TMDB lists as planned or as a pilot, one with a status the service does not read, and one with no status in its record.
 A running show's line says which season is coming, from the record's next episode and the season of its last episode to air (`kind_lines` and `season_coming`), taking the first case that holds:
 
 1. The next episode is in a season after the last episode's. On a later day, by the date in UTC, the line reads "Show (season 2 coming on 14 Jan 2027)", and on the day itself "Show (season 2 starts today)".
@@ -725,8 +737,8 @@ A title whose record has a trailer links to it under the overview, "Trailer on Y
 A stored key that is no YouTube id (`tmdb_client::is_youtube_key`) is never put in the link.
 A viewer who does not list the title gets "Add to my list".
 
-"Why it is here" has one line per user who lists the title, the viewer first as "You" and then the others by name.
-The viewer's line reads "You: on your list since 21 Nov. Added in the UI, 21 Nov. Watched.", and another user's "Jo: on their list since 21 Nov. Added when they started watching, 21 Nov. 3 of 10 watched.", from `origin_text` and `progress_text`.
+"Why it is here" has one line per user who lists the title, the viewer's first and then the others by name.
+Each gives its date once: the viewer's line reads "On your list since 21 Nov, added here. Watched.", and another user's "On Jo's list since 21 Nov, added when they started watching it. 3 of 10 watched.", from `listed_since` and `progress_text`.
 Then comes one line per user whose entry left in the last seven days, newest first.
 The viewer's reads "You finished it on 20 Nov, so it left your list." or "You removed it on 20 Nov.", and another user's "Alex finished it on 20 Nov, so it left their list." or "Kim removed it on 20 Nov."
 When nobody lists the title, a last line says where it stands in the words of the watchlist page (`watchlist::fate_of`), such as "It is on no list and leaves on 3 Dec."
@@ -737,10 +749,10 @@ An admin also gets a form that puts the title on the list of another user who do
 The list routes refuse a user who is not an admin and names someone else, whatever the page shows.
 
 "What the library holds" has one line per owned copy, the best first by `release::quality_rank`.
-A movie copy reads "Movie · 4K Remux · fetched automatically", and a show copy "13 episodes, seasons 1 to 2 · 1080p BluRay · added directly".
+A movie copy reads "Film · 4K Remux · fetched by DMM", and a show copy "13 episodes, seasons 1 to 2 · 1080p BluRay · added at the debrid service".
 A show copy's episodes are the ones `tasks::group_owned` counts for its record: its `provides`, else its request's episode.
 One episode reads "1 episode, season 3", and a copy with none known reads "Episodes not known".
-A copy with empty provenance was "added directly", and any other was "fetched automatically".
+A copy with empty provenance was "added at the debrid service", and any other was "fetched by DMM".
 A copy with no recorded quality is "Unknown quality".
 A `Pending` copy adds " · being fetched", and " · being fetched, 42% downloaded" when the fetch engine's last scan saw it still downloading at 42.9 percent (`AcquisitionEngine::download_progress`, by the copy's hash).
 The figure is rounded down and shown only below 100, and it can be a scan interval old: the page asks the provider nothing.
@@ -752,11 +764,11 @@ For a title the library does not hold, that box is replaced by "What is availabl
 The fragment is one `<p class="availability">` holding one sentence of plain text, and the script takes only the text between its tags, so nothing fetched is parsed as markup.
 A failed fetch, or a redirect such as the one to sign-in after the session has ended, leaves the box as it was.
 Without the script, the box has a link to `?check=1`, and the page then checks while it renders.
-The sentences are "Available now, up to 4K Remux" (the quality label of the best candidate), "Nothing available yet", "This title cannot be fetched because it has no IMDB id", and "Could not check just now", the same for a movie and a show.
+The sentences are "Available now, up to 4K Remux" (the quality label of the best candidate), "Nothing available yet", "This title cannot be fetched: its details are incomplete" (for a title with no IMDB id), and "Could not check just now", the same for a movie and a show.
 When the best candidate's label is "Unknown quality", the first sentence is "Available now" alone.
-A title on a list that no search has missed (its card's status is `Fetching`), and whose record holds an IMDB id, has a second line under the sentence, "It is on a list, so the library looks for it at its next run.", which the script leaves as it is.
+A title on a list that no search has missed (its card's status is `Fetching`), and whose record holds an IMDB id, has a second line under the sentence, "It is on a list, so DMM looks for it at its next run.", which the script leaves as it is.
 `.next-run` in `app.css` spaces that line from the sentence and dims it, in the colour the line under a title's name takes.
-A title on no list has none, and neither has one a search missed, whose line under the name already reads "Not found yet. The library keeps looking.", nor one with no IMDB id, which no search can look for and whose check answers "This title cannot be fetched because it has no IMDB id".
+A title on no list has none, and neither has one a search missed, whose line under the name already reads "Not found yet. DMM keeps looking.", nor one with no IMDB id, which no search can look for and whose check answers "This title cannot be fetched: its details are incomplete".
 
 `title::availability` asks what the fetch engine would try first.
 It builds the request with `tasks::build_acquire_request`, passing the title record's IMDB id as the hint and season 1 episode 1 for a show, and calls `AcquisitionEngine::rank_candidates_under` with the request's reading of the configuration.
@@ -774,11 +786,11 @@ A check logs its failures at debug; TMDB and scraper errors carry no URL.
 
 `pages/search.rs` serves `GET /ui/search?q=...`.
 The query is trimmed and cut to 100 characters, and the form shows it back, escaped by `maud`.
-The form has the class `search`, by which `app.css` puts the label on its own line and the box and its button side by side.
+The form has the class `search`, by which `app.css` puts the label, "Search for a film or show", on its own line and the box and its button side by side.
 An empty query shows only the form and asks TMDB nothing.
 The page reads the library first, so a failed read answers 503 with "The library could not be read. Try again." and no TMDB request is made.
 It then searches movies and shows, merges the two sets by `popularity`, highest first, and shows the first 20 through `title_list`.
-When either search is unavailable the page says "Search is unavailable just now." and shows no results, and when both answer with nothing it says "Nothing found."
+When either search is unavailable the page says "Search got no answer from TMDB. Try again in a minute." and shows no results, and when both answer with nothing it says "Nothing matches that. Try the title in its original language."
 A result the library holds or a list names gets the library's own card.
 Any other result gets a card with the status `NotInLibrary`, built from the result, and its poster goes through `model::poster_file` as a stored record's does.
 A result with no title record gets one written from the result: title, year, poster path and overview, with `fetched_at` 0, so its page and poster work and `ensure_title` refreshes it on first use.
@@ -796,7 +808,8 @@ TMDB's API terms of use (section 3) require its logo and a notice "prominently i
 The page shows the logo, linked to `https://www.themoviedb.org`, and the notice in the terms' wording: "This application uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB."
 The logo is `static/tmdb.svg`, TMDB's "Alt short (blue)" from its logos page, shown 20 pixels high so that it stays less prominent than the page's own heading, which the terms also ask.
 The file's one style rule is written as a `fill` attribute, because the policy the file is served under allows no inline style; a test keeps a style rule or a script out of it.
-The page also gives the version, names the other services the UI's data passes through (the debrid provider, Torrentio, Jellyfin and YouTube) with a line that none of them is affiliated with the service, and says where the licence texts of the compiled-in libraries are (`THIRD-PARTY-NOTICES`).
+It opens with the full name once, "DebridMovieMapper (DMM) serves the films and shows kept at the debrid service as a library for a media server, and keeps that library by its users' watchlists.", and says DMM after that.
+The page also gives the version, names the other services the UI's data passes through, as "DMM works with Real-Debrid or TorBox as the debrid service, finds releases through a Torrentio addon, and can read watch state from Jellyfin. Trailers open on YouTube.", with a line that none of them is affiliated with the service, and says where the licence texts of the compiled-in libraries are (`THIRD-PARTY-NOTICES`).
 None of those other services asks for attribution in the API documents and terms that could be read in November 2026; TorBox's terms page could not be read.
 The footer of every page links here, so the notice no longer stands on each page.
 
@@ -811,6 +824,10 @@ A body that cannot be read, is not UTF-8, or holds a field that is not UTF-8 onc
 `Form::title` reads the `media_type` (`m` or `s`) and `tmdb_id` (digits only) fields as a title, and gives `None` when either is missing or wrong.
 `http::media_code` gives the `media_type` value a form sends for a title.
 `MAX_SETUP_FORM_BYTES` (2 MiB) is the limit for the setup library step, which sends a choice for every title in the library, and for the two finished titles forms, which send one field for every title they offer.
+A form that cannot be read answers with `pages::form_error`, whose page says "The form sent was larger than this page accepts." or "The form sent could not be read." and links back to the page the form came from.
+The link is "Back to the settings.", "Back to the users." or "Back to the finished titles." on those pages, and "Back to setup." on setup, where nobody is signed in and sign-in would lead to setup anyway.
+Sign-in's leads back to the sign-in page, "Back to sign-in.".
+A list route's leads to the form's `back`, "Back to the page you came from.", when `safe_back` accepts it, and otherwise to the watchlist, "Go to your watchlist.", as it does when the form itself could not be read.
 `http::cookie` returns a cookie's value from the first pair that names it, across every `Cookie` header.
 
 ## Page frame
@@ -826,5 +843,15 @@ A signed-in page is handed a `Ctx`: the `AppState`, the request's reading of the
 `app.js` also switches the title list between its views, loads what is available on a title's page, and stops a form being sent twice, so a double click on "Sign in" counts as one attempt, and lets a page restored from the back-forward cache send it again.
 Every page works without the script.
 
-Pages say "the library", and never "account", "torrent", "debrid" or "cached".
-The Settings page may name the provider (Real-Debrid, TorBox), its token and its account, since those are what the admin types; the users page speaks of Jellyfin accounts in the same way.
+The pages keep to the words of `DESIGN.md` (Wording).
+"The library" is the films and shows that are held, and it does nothing itself: it does not look, fetch or identify.
+"The debrid service" is TorBox or Real-Debrid, where the library's files are kept.
+DMM is the program, the one that looks, fetches, identifies, tries again and removes, and the pages never call it "the service" or "we".
+The About page gives its full name once, as "DebridMovieMapper (DMM)".
+The pages say "film" and never "movie", except inside a name: the folder `Movies/`, another product's name, or DebridMovieMapper.
+They never say "torrent", "cached", "provider" or "the UI", say "debrid" only in "the debrid service", name a title whose name is not known "Title not known yet" and never by its TMDB number, and never mention IMDB.
+The Settings page, setup's connections screen and the About page may name Real-Debrid and TorBox, and the About page also Torrentio, where it credits what DMM works with.
+The Settings page also says "token" and "account", since those are what the admin types; the users page speaks of Jellyfin accounts in the same way.
+The library, watchlist, title, finished titles and setup library pages say "account" nowhere.
+`html::wording::assert_wording` checks these rules on what a person reads of a page: its text, and the `title`, `alt`, `aria-label` and `placeholder` of its elements, with addresses, classes and form values left out.
+The tests of every page call it on the pages they draw.

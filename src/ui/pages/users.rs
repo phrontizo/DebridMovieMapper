@@ -31,6 +31,9 @@ use tracing::{info, warn};
 /// The page.
 const USERS: &str = "/ui/users";
 
+/// The words of the link back to the page.
+const BACK_TO_USERS: &str = "Back to the users.";
+
 /// Whether a path belongs to this page: `/ui/users` or anything under `/ui/users/`.
 pub(crate) fn is_users_path(path: &str) -> bool {
     path == USERS || path.starts_with("/ui/users/")
@@ -110,7 +113,7 @@ where
             let headers = req.headers().clone();
             let form = match read_form(req.into_body(), MAX_FORM_BYTES).await {
                 Ok(form) => form,
-                Err(e) => return form_error(e, Some(&ctx.user)),
+                Err(e) => return form_error(e, Some(&ctx.user), USERS, BACK_TO_USERS),
             };
             match route {
                 Route::List => not_found(Some(&ctx.user)),
@@ -254,7 +257,7 @@ async fn post_role(ctx: &Ctx, id: &str, form: &Form) -> Response<Body> {
     let role = match form.get("role") {
         Some("admin") => Role::Admin,
         Some("user") => Role::User,
-        _ => return form_error(FormError::Malformed, Some(&ctx.user)),
+        _ => return form_error(FormError::Malformed, Some(&ctx.user), USERS, BACK_TO_USERS),
     };
     match users::set_role(&ctx.app.store, id, role).await {
         Ok(()) if id == ctx.user.id && role == Role::User => redirect("/ui/library"),
@@ -523,13 +526,13 @@ async fn list_page(
                         }
                         button type="submit" { "Add user" }
                     }
-                    h2 { "Titles added to the library directly" }
+                    h2 { "Titles added at the debrid service" }
                     p {
-                        "A title someone adds to the library outside this page, and that is on no "
-                        "list, goes on one user's list. "
+                        "When someone adds a title at the debrid service and it is on no list, "
+                        "DMM puts it on one user's list. "
                         @match designated {
-                            Some(u) => { "They go on " (u.name) "'s list." }
-                            None => { "There is no admin, so they go on no list." }
+                            Some(u) => { "These titles go on " (u.name) "'s list." }
+                            None => { "There is no admin, so these titles go on no list." }
                         }
                     }
                     form.row method="post" action="/ui/users/direct-add" {
@@ -557,26 +560,31 @@ async fn list_page(
 /// The Jellyfin webhook: the full URL Jellyfin's Webhook plugin sends its events to, built from
 /// the scheme and host of this request (`origin`) and the stored `secret`, with the notification
 /// types to tick. The page is the admin's and is never stored by the browser
-/// (`Cache-Control: no-store`). With no secret it says the webhook is not available.
+/// (`Cache-Control: no-store`). With no secret, which first-start setup stores and only a failed
+/// or empty read leaves out, it says why the webhook has no address and what the admin can do.
 fn webhook_section(origin: Option<&str>, secret: Option<&str>) -> Markup {
     html! {
         h2 { "Jellyfin webhook" }
         @match secret {
             Some(secret) => {
                 p {
-                    "Jellyfin's Webhook plugin can tell the service at once when someone plays or "
-                    "marks a title, instead of waiting for the next read of Jellyfin. In the "
-                    "plugin, add a Generic destination with this URL, and tick the notification "
-                    "types Playback Stop and User Data Saved."
+                    "Jellyfin's Webhook plugin can tell DMM at once when someone plays or marks a "
+                    "title, instead of waiting for the next read of Jellyfin. In the plugin, add "
+                    "a Generic destination with this URL, and tick the notification types "
+                    "Playback Stop and User Data Saved."
                 }
                 p { code.webhook { (origin.unwrap_or_default()) (WEBHOOK_PATH) (secret) } }
                 p.hint {
-                    "This address must be one Jellyfin can reach the service by, with a host name "
-                    "the service accepts: an IP address, a single-label name, or a name listed in "
+                    "This address must be one Jellyfin can reach DMM by, with a host name DMM "
+                    "accepts: an IP address, a single-label name, or a name listed in "
                     "UI_ALLOWED_HOSTS."
                 }
             }
-            None => p { "The webhook is not available." }
+            None => p {
+                "The webhook has no address, because the secret that first-start setup stored "
+                "for it could not be read. Reload this page to read it again. Until then, DMM "
+                "learns what was watched at each read of Jellyfin."
+            }
         }
     }
 }
@@ -606,7 +614,7 @@ fn user_row(
                 }
             }
             td {
-                @if u.password_hash.is_some() { "Set" } @else { span.dim { "None" } }
+                @if u.password_hash.is_some() { "Has one" } @else { span.dim { "None" } }
                 form.row method="post" action=(format!("{base}/password")) {
                     input type="password" name="password" minlength=(MIN_PASSWORD_CHARS)
                         autocomplete="new-password" required
@@ -700,7 +708,7 @@ async fn remove_page(ctx: &Ctx, id: &str) -> Response<Body> {
             StatusCode::NOT_FOUND,
             Some(&ctx.user),
             "User not found",
-            html! { (user_error_message(&UserError::NotFound)) " " a href=(USERS) { "Back to the users." } },
+            html! { (user_error_message(&UserError::NotFound)) " " a href=(USERS) { (BACK_TO_USERS) } },
         );
     };
     let here = format!("{USERS}/{id}/remove");
@@ -739,7 +747,7 @@ async fn remove_page(ctx: &Ctx, id: &str) -> Response<Body> {
                     p { (leaving_text(preview.leaving.len(), preview.not_in_library.len())) }
                     @if receives {
                         p {
-                            (user.name) " receives the titles added to the library directly. "
+                            (user.name) " receives the titles added at the debrid service. "
                             @match next {
                                 Some(n) => { "Once " (user.name) " is removed, " (n.name) " receives them." }
                                 None => { "Once " (user.name) " is removed, nobody receives them." }
@@ -760,9 +768,10 @@ async fn remove_page(ctx: &Ctx, id: &str) -> Response<Body> {
 
 #[cfg(test)]
 mod tests {
-    use super::link_notice;
+    use super::{link_notice, user_row, JellyfinUsers};
     use crate::store::Store;
     use crate::test_loopback::{serve_fn, Reply};
+    use crate::ui::html::wording::assert_wording;
     use crate::ui::test_support::*;
     use crate::ui::UiService;
     use crate::users::{Role, UserRecord};
@@ -1061,9 +1070,10 @@ mod tests {
         );
         assert!(!body.contains("0 titles"), "{body}");
         assert!(
-            body.contains("Jo receives the titles added to the library directly."),
+            body.contains("Jo receives the titles added at the debrid service."),
             "{body}"
         );
+        assert_wording(&body);
         assert!(
             body.contains("Once Jo is removed, Alex receives them."),
             "{body}"
@@ -1559,6 +1569,52 @@ mod tests {
         }
     }
 
+    /// Whether a user has a password of their own reads "Has one" or "None", so the status cannot
+    /// be taken for the "Set password" button beside it.
+    #[test]
+    fn the_password_column_says_has_one_or_none() {
+        let mut u = UserRecord {
+            id: "a1a1a1a1a1a1a1a1".into(),
+            name: "Jo".into(),
+            role: Role::User,
+            password_hash: Some("hash".into()),
+            jellyfin_user_id: Some("jf-jo".into()),
+            jellyfin_username: Some("jo".into()),
+            created_at: 1,
+            tracking_since: None,
+            credentials_version: 0,
+        };
+        let cell = |u: &UserRecord| {
+            let row = user_row(u, u, Some(0), &JellyfinUsers::NotConfigured).into_string();
+            let at = row
+                .find(r#"action="/ui/users/a1a1a1a1a1a1a1a1/password""#)
+                .unwrap();
+            let start = row[..at].rfind("<td>").unwrap();
+            row[start..at].to_string()
+        };
+        assert_eq!(cell(&u), r#"<td>Has one<form class="row" method="post" "#);
+        u.password_hash = None;
+        assert_eq!(
+            cell(&u),
+            r#"<td><span class="dim">None</span><form class="row" method="post" "#
+        );
+    }
+
+    /// A form that cannot be read says so and leads back to the users page.
+    #[tokio::test]
+    async fn a_form_that_cannot_be_read_says_so_and_leads_back_to_the_users() {
+        let f = fixture(None).await;
+        let resp = f.post("/ui/users/add", "name=%FF").await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(resp).await;
+        assert!(
+            body.contains(
+                r#"The form sent could not be read. <a href="/ui/users">Back to the users.</a>"#
+            ),
+            "{body}"
+        );
+    }
+
     #[tokio::test]
     async fn the_jellyfin_column_is_absent_without_jellyfin() {
         let f = fixture(None).await;
@@ -1566,6 +1622,7 @@ mod tests {
         let (_, body) = f.get("/ui/users").await;
         assert!(body.contains("<th>Own password</th>"), "{body}");
         assert!(!body.contains("<th>Jellyfin account</th>"), "{body}");
+        assert_wording(&body);
         assert!(!body.contains("/link\""), "{body}");
         assert!(!body.contains("name=\"jellyfin\""), "{body}");
 
@@ -1601,7 +1658,17 @@ mod tests {
         let f = fixture(None).await;
         let jo = person(&f.store, "Jo", Role::User).await;
         let (_, body) = f.get("/ui/users").await;
-        assert!(body.contains("They go on Alex's list."), "{body}");
+        assert!(
+            body.contains("<h2>Titles added at the debrid service</h2>"),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                "When someone adds a title at the debrid service and it is on no list, DMM puts \
+                 it on one user's list. These titles go on Alex's list."
+            ),
+            "{body}"
+        );
         let resp = f
             .post("/ui/users/direct-add", &format!("user={}", jo.id))
             .await;
@@ -1611,7 +1678,7 @@ mod tests {
             Some(jo.id.clone())
         );
         let (_, body) = f.get("/ui/users").await;
-        assert!(body.contains("They go on Jo's list."), "{body}");
+        assert!(body.contains("These titles go on Jo's list."), "{body}");
         assert!(
             body.contains(&format!("<option value=\"{}\" selected>Jo</option>", jo.id)),
             "{body}"
@@ -1692,11 +1759,13 @@ mod tests {
             "Generic destination",
             "User Data Saved",
             "Playback Stop",
-            "Jellyfin can reach the service by",
-            "an IP address, a single-label name, or a name listed in UI_ALLOWED_HOSTS",
+            "Jellyfin's Webhook plugin can tell DMM at once when someone plays or marks a title",
+            "This address must be one Jellyfin can reach DMM by, with a host name DMM accepts: \
+             an IP address, a single-label name, or a name listed in UI_ALLOWED_HOSTS.",
         ] {
             assert!(body.contains(text), "{text}: {body}");
         }
+        assert_wording(&body);
         // Behind a TLS proxy, the URL is the https one the browser used.
         let req = with_header(get("/ui/users"), "host", "media.lan");
         let req = with_header(req, "x-forwarded-proto", "https");
@@ -1715,8 +1784,17 @@ mod tests {
         let (f, _jellyfin) = webhook_fixture(false).await;
         let (status, body) = f.get("/ui/users").await;
         assert_eq!(status, StatusCode::OK);
-        assert!(body.contains("The webhook is not available."), "{body}");
+        // It says why there is no address, and what the admin can do.
+        assert!(
+            body.contains(
+                "<p>The webhook has no address, because the secret that first-start setup stored \
+                 for it could not be read. Reload this page to read it again. Until then, DMM \
+                 learns what was watched at each read of Jellyfin.</p>"
+            ),
+            "{body}"
+        );
         assert!(!body.contains("/ui/api/jellyfin/webhook/"), "{body}");
+        assert_wording(&body);
         // Without Jellyfin there is no webhook to set up, and the page does not mention one.
         let f = fixture(None).await;
         f.store
@@ -1758,10 +1836,12 @@ mod tests {
                 body.contains("&lt;b&gt;Jo&lt;/b&gt;") && !body.contains("<b>Jo</b>"),
                 "{path}: {body}"
             );
-            let lower = body.to_lowercase();
+            // "Debrid" only in "the debrid service", where titles are added outside DMM.
+            let lower = body.to_lowercase().replace("the debrid service", "");
             for word in ["torrent", "debrid", "cached"] {
                 assert!(!lower.contains(word), "{word}: {body}");
             }
+            assert_wording(&body);
         }
     }
 

@@ -49,14 +49,14 @@ pub(crate) const CHANGED: &str = "These settings, or the library, changed while 
      were being tested, so nothing was saved. Look at them again and save once more.";
 /// The notice after a confirmation that cannot be used.
 pub(crate) const CONFIRMATION_GONE: &str = "That confirmation can no longer be used: it was used \
-     already, it is more than ten minutes old, it is another admin's, or the service does not \
-     know it, as after a restart. Nothing was changed.";
+     already, it is more than ten minutes old, it is another admin's, or DMM does not know it, as \
+     after a restart. Nothing was changed.";
 
-/// Rules 30 to 35, in the order a move does them, for the provider whose name is `label`.
+/// Rules 30 to 35, in the order a move does them, for the debrid service whose name is `label`.
 pub(crate) fn account_move_points(label: &str) -> [String; 6] {
     [
-        "The service notes every copy in the library: its release, its title and the episodes \
-         it holds. A copy of a title that is leaving is not noted, so it is not brought over."
+        "DMM notes every copy in the library: its release, its title and the episodes it holds. \
+         A copy of a title that is leaving is not noted, so it is not brought over."
             .to_string(),
         "It then forgets the copies in the present account and switches to the new one, in one \
          step. From then on the library is what the new account holds, and the present account is \
@@ -70,8 +70,8 @@ pub(crate) fn account_move_points(label: &str) -> [String; 6] {
         "A release the new account cannot supply is given up. If its title is on a list, another \
          release of it is searched for, as for any listed title the library lacks."
             .to_string(),
-        "Whatever the new account already holds joins the library, as a copy added to the \
-         library directly does."
+        "Whatever the new account already holds joins the library, as a copy added at the debrid \
+         service does."
             .to_string(),
         "The users, their lists and what they have watched stay as they are. Until a title's \
          copy arrives it shows as being fetched, and a media server sees its files go and come \
@@ -88,14 +88,13 @@ pub(crate) fn several_films_to_confirm(n: u32) -> Option<String> {
         1 => Some(
             "The library holds 1 copy that holds several films. The move does not bring it over: \
              it stays in the present account, and you can add it to the new account by hand, \
-             where the service takes it up as it takes up anything already in an account."
+             where DMM takes it up as it takes up anything already in an account."
                 .to_string(),
         ),
         n => Some(format!(
             "The library holds {n} copies that each hold several films. The move does not bring \
              them over: they stay in the present account, and you can add them to the new account \
-             by hand, where the service takes them up as it takes up anything already in an \
-             account."
+             by hand, where DMM takes them up as it takes up anything already in an account."
         )),
     }
 }
@@ -137,9 +136,9 @@ pub(crate) fn account_move_lead(label: &str, basis: Basis) -> String {
              it moves the library to the {label} account it belongs to. Nothing has been saved yet."
         ),
         Basis::Inferred => format!(
-            "The service has no record of which account the library is in, and the {label} \
-             account this token belongs to holds half of the library's copies or fewer, so saving \
-             it moves the library to that account. Nothing has been saved yet."
+            "DMM has no record of which account the library is in, and the {label} account this \
+             token belongs to holds half of the library's copies or fewer, so saving it moves the \
+             library to that account. Nothing has been saved yet."
         ),
     }
 }
@@ -149,13 +148,13 @@ pub(crate) fn account_move_lead(label: &str, basis: Basis) -> String {
 pub(crate) fn server_move_lead(basis: Basis) -> &'static str {
     match basis {
         Basis::Known => {
-            "This address and key lead to another Jellyfin server than the one the service uses \
-             now, so saving them moves the service to that server. Nothing has been saved yet."
+            "This address and key lead to another Jellyfin server than the one DMM uses now, so \
+             saving them moves DMM to that server. Nothing has been saved yet."
         }
         Basis::Inferred => {
-            "The service has no record of which Jellyfin server it uses now, so it cannot tell \
-             whether this address and key lead to the same one, and saving them moves the service \
-             to the server they lead to. Nothing has been saved yet."
+            "DMM has no record of which Jellyfin server it uses now, so it cannot tell whether \
+             this address and key lead to the same one, and saving them moves DMM to the server \
+             they lead to. Nothing has been saved yet."
         }
     }
 }
@@ -195,10 +194,10 @@ pub(crate) const SETUP_SYNC_BUSY: &str = "The Jellyfin sync was busy for 45 seco
 /// longer than `account_move::SWITCH_BOUND`. The confirmation is used up, so the admin sends the
 /// form again.
 pub(crate) const MOVE_BUSY: &str = "The library was busy for 45 seconds, so it was not moved \
-     and nothing was saved. Save the provider form again to be asked once more.";
+     and nothing was saved. Save the debrid service form again to be asked once more.";
 /// The first line of the page a confirmed move to another Jellyfin server answers with.
-pub(crate) const SERVER_MOVE_DONE: &str = "The service now uses the new Jellyfin server. What \
-     each linked user has watched is written to it over the next syncs, for every item it holds.";
+pub(crate) const SERVER_MOVE_DONE: &str = "DMM now uses the new Jellyfin server. What each linked \
+     user has watched is written to it over the next syncs, for every item it holds.";
 /// Above the names of the users a move linked again (rule 37).
 pub(crate) const SERVER_MOVE_LINKED: &str =
     "Linked to the account of the same name on the new server:";
@@ -208,23 +207,23 @@ pub(crate) const SERVER_MOVE_UNLINKED: &str =
 /// What confirming a move to another Jellyfin server answers when the new server's users could
 /// not be read. The confirmation is used up, so the admin sends the form again.
 pub(crate) const SERVER_MOVE_UNREAD: &str = "The new Jellyfin server did not give its users, so \
-     the service did not move to it and nothing was saved. Save the Jellyfin form again to be asked \
-     once more.";
+     DMM did not move to it and nothing was saved. Save the Jellyfin form again to be asked once \
+     more.";
 /// Above Jellyfin's form, and on the page a confirmation answers with, when the server a move would
 /// go to is older than `jellyfin_client::WRITES_FROM`, which the writing of the watch state needs.
 pub(crate) const JELLYFIN_TOO_OLD: &str = "That Jellyfin server runs a version older than 10.9. \
-     Moving to it needs 10.9 or later, because the service then writes what each user has watched \
-     to it, so nothing was saved.";
+     Moving to it needs 10.9 or later, because DMM then writes what each user has watched to it, \
+     so nothing was saved.";
 /// What confirming a move to another Jellyfin server answers when the server at that address now
 /// gives another id than the one the form was sent for.
 pub(crate) const SERVER_MOVE_OTHER: &str = "The Jellyfin server at that address is no longer the \
-     one the form was sent for, so the service did not move and nothing was saved. Save the \
-     Jellyfin form again.";
+     one the form was sent for, so DMM did not move and nothing was saved. Save the Jellyfin form \
+     again.";
 /// What confirming a move to another Jellyfin server answers when the Jellyfin sync stayed busy for
 /// longer than `account_move::SWITCH_BOUND`.
-pub(crate) const SERVER_MOVE_BUSY: &str = "The Jellyfin sync was busy for 45 seconds, so the \
-     service did not move to the new server and nothing was saved. Save the Jellyfin form again to \
-     be asked once more.";
+pub(crate) const SERVER_MOVE_BUSY: &str = "The Jellyfin sync was busy for 45 seconds, so DMM did \
+     not move to the new server and nothing was saved. Save the Jellyfin form again to be asked \
+     once more.";
 
 /// A move the admin has still to confirm: the values the move would save, the id of the account
 /// or the server they reach, which the move records, and how the service came to call it a move.
@@ -1586,8 +1585,8 @@ mod tests {
     async fn a_move_says_how_many_copies_of_several_films_it_leaves_out() {
         let several = "The library holds 2 copies that each hold several films. The move does not \
                        bring them over: they stay in the present account, and you can add them to \
-                       the new account by hand, where the service takes them up as it takes up \
-                       anything already in an account.";
+                       the new account by hand, where DMM takes them up as it takes up anything \
+                       already in an account.";
         let f = fixture_with(&connected()).await;
         let _fakes = Fakes::start(&f).await;
         for hash in ["aaaa", "bbbb"] {
@@ -1844,7 +1843,7 @@ mod tests {
             (
                 "/ui/settings/debrid",
                 "provider=torbox&token=&scraper_min_interval_ms=2500",
-                "provider and release search",
+                "debrid service and release search",
             ),
             ("/ui/settings/tmdb", "tmdb_api_key=", "TMDB"),
             ("/ui/settings/tmdb", "tmdb_api_key=k", "TMDB"),
@@ -1885,11 +1884,10 @@ mod tests {
         );
         let (_, body) = f.get(location(&resp)).await;
         assert!(
-            body.contains(
-                "The Jellyfin connection is cleared, and the service no longer uses Jellyfin."
-            ),
+            body.contains("The Jellyfin connection is cleared, and DMM no longer uses Jellyfin."),
             "{body}"
         );
+        assert_page_wording(&body);
     }
 
     /// Rule 12: a token, a key or a Jellyfin connection that fails its test saves nothing, and the
@@ -2133,7 +2131,7 @@ mod tests {
         let (_, body) = f.get(location(&resp)).await;
         assert!(
             body.contains(
-                "The provider and release search settings are saved and in use from now."
+                "The debrid service and release search settings are saved and in use from now."
             ),
             "{body}"
         );
@@ -2222,7 +2220,7 @@ mod tests {
         let resp = f.post("/ui/settings/debrid", "provider=realdebrid").await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert!(block(&body_text(resp).await, "token").contains(
-            "Type the Real-Debrid token. The token that is set is for another provider."
+            "Type the Real-Debrid token. The token that is set is for another debrid service."
         ));
         assert_eq!(f.store.raw_ui_setting_row(SETTINGS_KEY), before);
 

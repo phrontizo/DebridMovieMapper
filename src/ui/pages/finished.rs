@@ -13,7 +13,7 @@ use crate::store::ListSnapshot;
 use crate::titles::TitleRecord;
 use crate::ui::html::{layout, title_path, Nav};
 use crate::ui::http::{page, read_form, redirect, title_value, Form, MAX_SETUP_FORM_BYTES};
-use crate::ui::model::{load_library, short_date};
+use crate::ui::model::{load_library, short_date, UNKNOWN_TITLE};
 use crate::ui::Ctx;
 use crate::users::{Role, UserRecord};
 use crate::vfs::MediaType;
@@ -27,6 +27,9 @@ use tracing::{info, warn};
 
 /// The page.
 const FINISHED: &str = "/ui/finished";
+
+/// The words of the link back to the page.
+const BACK_TO_FINISHED: &str = "Back to the finished titles.";
 
 /// What the list is, above the table here and on setup's screen.
 pub(crate) const INTRO: &str =
@@ -71,7 +74,7 @@ pub(crate) fn ticked(form: &Form) -> BTreeSet<(MediaType, u64)> {
 }
 
 /// The table both screens show, every row ticked: the tick box, the title with its year (linked to
-/// its page when `link`), "Movie" or "Show", and the names of the users who list it.
+/// its page when `link`), "Film" or "Show", and the names of the users who list it.
 pub(crate) fn table(rows: &[Row], link: bool) -> Markup {
     html! {
         div.scroll {
@@ -97,7 +100,7 @@ pub(crate) fn table(rows: &[Row], link: bool) -> Markup {
                             }
                             td {
                                 @match row.title.0 {
-                                    MediaType::Movie => "Movie",
+                                    MediaType::Movie => "Film",
                                     MediaType::Show => "Show",
                                 }
                             }
@@ -135,7 +138,7 @@ where
         // One field for every title the page offers, so it may be as large as setup's table.
         Method::POST => match read_form(req.into_body(), MAX_SETUP_FORM_BYTES).await {
             Ok(form) => take_off(&ctx, &form).await,
-            Err(e) => form_error(e, Some(&ctx.user)),
+            Err(e) => form_error(e, Some(&ctx.user), FINISHED, BACK_TO_FINISHED),
         },
         _ => not_found(Some(&ctx.user)),
     }
@@ -241,7 +244,7 @@ fn unreadable(ctx: &Ctx, e: &AppError) -> Response<Body> {
         StatusCode::SERVICE_UNAVAILABLE,
         Some(&ctx.user),
         "Finished titles unavailable",
-        html! { "The library could not be read. Try again. " a href=(FINISHED) { "Back to the finished titles." } },
+        html! { "The library could not be read. Try again. " a href=(FINISHED) { (BACK_TO_FINISHED) } },
     )
 }
 
@@ -262,7 +265,7 @@ async fn show(ctx: &Ctx, notice: Option<String>) -> Response<Body> {
         .map(|title| {
             let (name, year) = match library.card(title.clone(), &ctx.user) {
                 Some(card) => (card.title, card.year),
-                None => (format!("TMDB {}", title.1), None),
+                None => (UNKNOWN_TITLE.to_string(), None),
             };
             Row {
                 listers: reading.lister_names(&title),
@@ -312,7 +315,8 @@ async fn show(ctx: &Ctx, notice: Option<String>) -> Response<Body> {
 
 /// `POST /ui/finished`: take every entry of each ticked title the rule still offers off the lists,
 /// as finished, in one write. The rule is applied to the lists and the watch state as they are now,
-/// and a title that no longer passes is skipped. Each removal is a `ListChange::RemoveFinished`, so
+/// and a title that no longer passes is skipped; the notice counts as left on the lists only the
+/// skipped titles a list still holds. Each removal is a `ListChange::RemoveFinished`, so
 /// the store also leaves an entry that changed between this read and the write. A failed read
 /// writes nothing. Then the reconcile job is woken, and the page says what was done.
 async fn take_off(ctx: &Ctx, form: &Form) -> Response<Body> {
@@ -327,7 +331,12 @@ async fn take_off(ctx: &Ctx, form: &Form) -> Response<Body> {
         Err(e) => return unreadable(ctx, &e),
     };
     let passing = reading.offered(|title| wanted.contains(title));
-    let skipped = wanted.len() - passing.len();
+    // A ticked title that no list holds any more, because its listers took it off since the page
+    // was drawn, is neither taken off nor left on the lists.
+    let skipped = wanted
+        .iter()
+        .filter(|title| reading.entries.contains_key(*title) && !passing.contains(*title))
+        .count();
     let changes: Vec<ListChange> = passing
         .iter()
         .flat_map(|title| reading.entries.get(title).into_iter().flatten())
@@ -346,7 +355,7 @@ async fn take_off(ctx: &Ctx, form: &Form) -> Response<Body> {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Some(&ctx.user),
                 "Change not saved",
-                html! { "The change could not be saved. Try again. " a href=(FINISHED) { "Back to the finished titles." } },
+                html! { "The change could not be saved. Try again. " a href=(FINISHED) { (BACK_TO_FINISHED) } },
             );
         }
         ctx.app
@@ -377,25 +386,32 @@ fn notice(ctx: &Ctx, query: Option<&str>) -> Option<String> {
     Some(taken_notice(taken, skipped, on))
 }
 
-/// How many titles came off the lists and the date those the library holds leave it (`on`), then,
-/// when `skipped` is not 0, how many were left as they are. A title the library does not hold yet
-/// is no longer fetched, so the sentence about leaving speaks only of those it holds.
+/// How many titles the admin who sent the page took off the lists and the date those the library
+/// holds leave it (`on`), then, when `skipped` is not 0, how many were left on the lists and why:
+/// the rule no longer offers a title once someone has started it, added it or kept it forever, or
+/// it is a show that is still running. A title the library does not hold yet is no longer fetched,
+/// so the sentence about leaving speaks only of those it holds.
 fn taken_notice(taken: usize, skipped: usize, on: u64) -> String {
     let date = short_date(on);
     let taken = match taken {
-        0 => "No title was taken off the lists.".to_string(),
-        1 => format!(
-            "1 title was taken off the lists. If the library holds it, it leaves on {date}."
-        ),
+        0 => "You took no title off the lists.".to_string(),
+        1 => {
+            format!("You took 1 title off the lists. If the library holds it, it leaves on {date}.")
+        }
         n => format!(
-            "{n} titles were taken off the lists. Those the library holds leave it on {date}."
+            "You took {n} titles off the lists. Those the library holds leave it on {date}."
         ),
     };
     match skipped {
         0 => taken,
-        1 => format!("{taken} 1 title was left as it is, because something about it changed."),
+        1 => format!(
+            "{taken} 1 title was left on the lists: since this page was drawn, someone started \
+             it, added it, kept it forever, or it is a show that is still running."
+        ),
         n => format!(
-            "{taken} {n} titles were left as they are, because something about them changed."
+            "{taken} {n} titles were left on the lists: since this page was drawn, for each of \
+             them someone started it, added it, kept it forever, or it is a show that is still \
+             running."
         ),
     }
 }
@@ -404,6 +420,7 @@ fn taken_notice(taken: usize, skipped: usize, on: u64) -> String {
 mod tests {
     use super::*;
     use crate::store::Store;
+    use crate::ui::html::wording::assert_wording;
     use crate::ui::model::short_date;
     use crate::ui::model::test_support::title;
     use crate::ui::test_support::*;
@@ -556,7 +573,7 @@ mod tests {
             r#"<form method="post" action="/ui/finished">"#,
             r#"<input type="checkbox" name="title" value="m.1" checked"#,
             r#"<a href="/ui/title/m/1">Alpha</a> (2010)"#,
-            "<td>Movie</td>",
+            "<td>Film</td>",
             "<td>Alex, Jo</td>",
             ">Take these off the lists</button>",
         ] {
@@ -574,6 +591,41 @@ mod tests {
         assert!(!body.contains("value=\"m.2\""), "{body}");
         for word in ["account", "torrent", "debrid", "cached"] {
             assert!(!body.to_lowercase().contains(word), "{word}: {body}");
+        }
+        assert_wording(&body);
+    }
+
+    /// The notice names the admin who sent the page as the one who took the titles off, and says
+    /// why a ticked title was left on the lists, in the words of the page's own introduction.
+    #[test]
+    fn the_notice_says_what_the_admin_took_off_and_why_the_rest_stayed_on() {
+        let on = 1_796_515_200;
+        let date = short_date(on);
+        let stayed_one = "1 title was left on the lists: since this page was drawn, someone \
+                          started it, added it, kept it forever, or it is a show that is still \
+                          running.";
+        let stayed_two = "2 titles were left on the lists: since this page was drawn, for each of \
+                          them someone started it, added it, kept it forever, or it is a show \
+                          that is still running.";
+        let took_one = format!(
+            "You took 1 title off the lists. If the library holds it, it leaves on {date}."
+        );
+        let took_three =
+            format!("You took 3 titles off the lists. Those the library holds leave it on {date}.");
+        for (taken, skipped, says) in [
+            (0, 0, "You took no title off the lists.".to_string()),
+            (1, 0, took_one.clone()),
+            (3, 0, took_three.clone()),
+            (1, 1, format!("{took_one} {stayed_one}")),
+            (3, 2, format!("{took_three} {stayed_two}")),
+            (
+                0,
+                1,
+                format!("You took no title off the lists. {stayed_one}"),
+            ),
+        ] {
+            assert_eq!(taken_notice(taken, skipped, on), says);
+            crate::ui::html::wording::assert_wording(&says);
         }
     }
 
@@ -637,12 +689,13 @@ mod tests {
         let (_, body) = f.get(&to).await;
         assert!(
             body.contains(&format!(
-                "2 titles were taken off the lists. Those the library holds leave it on {}.",
+                "You took 2 titles off the lists. Those the library holds leave it on {}.",
                 leaving_date()
             )),
             "{body}"
         );
-        assert!(!body.contains("left as"), "{body}");
+        assert!(!body.contains("left on the lists"), "{body}");
+        assert_wording(&body);
         // Nothing is left to offer.
         assert!(!body.contains("<table"), "{body}");
     }
@@ -695,8 +748,60 @@ mod tests {
         let (_, body) = f.get(location(&resp)).await;
         assert!(
             body.contains(&format!(
-                "1 title was taken off the lists. If the library holds it, it leaves on {}. 1 \
-                 title was left as it is, because something about it changed.",
+                "You took 1 title off the lists. If the library holds it, it leaves on {}. 1 \
+                 title was left on the lists: since this page was drawn, someone started it, \
+                 added it, kept it forever, or it is a show that is still running.",
+                leaving_date()
+            )),
+            "{body}"
+        );
+    }
+
+    /// A form that cannot be read says so and leads back to the page, and changes nothing.
+    #[tokio::test]
+    async fn a_form_that_cannot_be_read_says_so_and_leads_back_to_the_page() {
+        let f = fixture().await;
+        finished_film(&f.store, 1, "Alpha", &[&f.alex]).await;
+        let before = f.lists().await;
+        let resp = f.post("title=%FF").await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(resp).await;
+        assert!(
+            body.contains(
+                r#"The form sent could not be read. <a href="/ui/finished">Back to the finished titles.</a>"#
+            ),
+            "{body}"
+        );
+        assert_eq!(f.lists().await, before);
+    }
+
+    /// A ticked title that every lister took off their list after the page was drawn is on no list
+    /// any more, so the notice counts it neither as taken off nor as left on the lists.
+    #[tokio::test]
+    async fn a_title_its_listers_removed_since_the_page_was_drawn_is_not_said_to_be_left_on() {
+        let f = fixture().await;
+        finished_film(&f.store, 1, "Alpha", &[&f.alex]).await;
+        finished_film(&f.store, 2, "Bravo", &[&f.alex]).await;
+        f.store
+            .apply_list_changes(
+                vec![ListChange::Remove {
+                    user_id: f.alex.id.clone(),
+                    media_type: MediaType::Movie,
+                    tmdb_id: 2,
+                    reason: LeftReason::Removed,
+                }],
+                200,
+            )
+            .await
+            .unwrap();
+
+        let resp = f.post("title=m.1&title=m.2").await;
+
+        assert_eq!(location(&resp), "/ui/finished?taken=1&skipped=0");
+        let (_, body) = f.get(location(&resp)).await;
+        assert!(
+            body.contains(&format!(
+                "You took 1 title off the lists. If the library holds it, it leaves on {}.</p>",
                 leaving_date()
             )),
             "{body}"

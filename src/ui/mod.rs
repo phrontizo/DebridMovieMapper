@@ -361,7 +361,7 @@ impl UiService {
                     StatusCode::PAYLOAD_TOO_LARGE,
                     None,
                     "Event too large",
-                    html! { "The event sent was larger than the service accepts." },
+                    html! { "The event sent was larger than DMM accepts." },
                 )
             }
             Err(FormError::Malformed) => return unreadable_event(),
@@ -1207,6 +1207,12 @@ mod tests {
         .await;
         assert!(!body.contains("evil.example"));
         assert!(!body.contains("name=\"next\""));
+        super::html::wording::assert_wording(&body);
+        // A page that is not there says so in the pages' words.
+        let token = sign_in_sam(&f.ui).await;
+        let body = body_text(f.ui.handle(with_session(get("/ui/nowhere"), &token)).await).await;
+        assert!(body.contains("There is no page at this address."), "{body}");
+        super::html::wording::assert_wording(&body);
     }
 
     // Review Focus 5
@@ -1252,15 +1258,27 @@ mod tests {
         let f = fixture(None).await;
         let ui = &f.ui;
         let big = format!("name={}&password=x", "a".repeat(MAX_FORM_BYTES));
-        assert_eq!(
-            ui.handle(post("/ui/signin", &big)).await.status(),
-            StatusCode::PAYLOAD_TOO_LARGE
+        let resp = ui.handle(post("/ui/signin", &big)).await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        // Each says what went wrong, and leads back to sign-in, since nobody is signed in.
+        let body = body_text(resp).await;
+        assert!(
+            body.contains(
+                r#"The form sent was larger than this page accepts. <a href="/ui/signin">Back to sign-in.</a>"#
+            ),
+            "{body}"
         );
-        assert_eq!(
-            ui.handle(post_bytes("/ui/signin", &[0xff, 0xfe, b'=', 0xff]))
-                .await
-                .status(),
-            StatusCode::BAD_REQUEST
+        super::html::wording::assert_wording(&body);
+        let resp = ui
+            .handle(post_bytes("/ui/signin", &[0xff, 0xfe, b'=', 0xff]))
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(resp).await;
+        assert!(
+            body.contains(
+                r#"The form sent could not be read. <a href="/ui/signin">Back to sign-in.</a>"#
+            ),
+            "{body}"
         );
     }
 
@@ -1302,6 +1320,21 @@ mod tests {
         ] {
             assert!(body.contains(part), "{part} in {body}");
         }
+        // The page gives the full name once and says DMM after it, calls TorBox or Real-Debrid
+        // the debrid service, and names what DMM works with where it credits it.
+        for part in [
+            "DebridMovieMapper (DMM) serves the films and shows kept at the debrid service as a \
+             library for a media server, and keeps that library by its users' watchlists.",
+            "DMM works with Real-Debrid or TorBox as the debrid service, finds releases through a \
+             Torrentio addon, and can read watch state from Jellyfin. Trailers open on YouTube.",
+            "DMM is open source, under the MIT licence.",
+        ] {
+            assert!(body.contains(part), "{part} in {body}");
+        }
+        let read = super::html::wording::readable(&body);
+        assert_eq!(read.matches("DebridMovieMapper").count(), 1, "{read}");
+        assert!(!read.to_lowercase().contains("account"), "{read}");
+        super::html::wording::assert_wording(&body);
     }
 
     /// The logo is drawn with attributes only: a style rule or a script in it would be refused by
@@ -1866,10 +1899,11 @@ mod tests {
             "{body}"
         );
         assert!(
-            body.contains("The service will start fetching 1 movie and 10 episodes of 1 show."),
+            body.contains("DMM will start fetching 1 film and 10 episodes of 1 show."),
             "{body}"
         );
         assert!(body.contains("action=\"/ui/setup/confirm\""));
+        super::html::wording::assert_wording(&body);
     }
 
     // Notes ruling 5
@@ -2180,6 +2214,12 @@ mod tests {
         .to_string();
         let resp = h.ui.handle(hook_post(SECRET, &padded)).await;
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let said = body_text(resp).await;
+        assert!(
+            said.contains("The event sent was larger than DMM accepts."),
+            "{said}"
+        );
+        super::html::wording::assert_wording(&said);
         assert!(h.jellyfin.heads().is_empty(), "{:#?}", h.jellyfin.heads());
         assert_eq!(h.app.jellyfin_events.load(Ordering::SeqCst), 0);
     }

@@ -11,7 +11,9 @@ use crate::error::AppError;
 use crate::titles::{ensure_title, TitleRecord};
 use crate::ui::html::{layout, list_form, title_list, view_switch, Nav};
 use crate::ui::http::{page, read_form, redirect, safe_back, Form, FormError, MAX_FORM_BYTES};
-use crate::ui::model::{load_library, possessives, short_date, Card, CardStatus, Library};
+use crate::ui::model::{
+    load_library, possessives, short_date, Card, CardStatus, Library, UNKNOWN_TITLE,
+};
 use crate::ui::Ctx;
 use crate::users::{user_changes_guard, Role, UserError, UserRecord};
 use crate::vfs::MediaType;
@@ -29,6 +31,9 @@ use tracing::{info, warn};
 
 /// The page.
 const WATCHLIST: &str = "/ui/watchlist";
+
+/// The words of a link to the page.
+const TO_WATCHLIST: &str = "Go to your watchlist.";
 
 /// What the add says when it has no details for the title. `ensure_title` cannot tell a title
 /// TMDB does not know from a TMDB outage, so the sentence covers both.
@@ -70,15 +75,19 @@ where
     };
     let form = match read_form(req.into_body(), MAX_FORM_BYTES).await {
         Ok(form) => form,
-        Err(e) => return form_error(e, Some(&ctx.user)),
+        Err(e) => return form_error(e, Some(&ctx.user), WATCHLIST, TO_WATCHLIST),
+    };
+    let malformed = || {
+        let (back, to) = way_back(&form);
+        form_error(FormError::Malformed, Some(&ctx.user), back, to)
     };
     let Some((media_type, tmdb_id)) = form.title() else {
-        return form_error(FormError::Malformed, Some(&ctx.user));
+        return malformed();
     };
     let keep = match (action, form.get("keep")) {
         (Action::Keep, Some("1")) => true,
         (Action::Keep, Some("0")) => false,
-        (Action::Keep, _) => return form_error(FormError::Malformed, Some(&ctx.user)),
+        (Action::Keep, _) => return malformed(),
         _ => false,
     };
     let user = match whose_list(&ctx, &form).await {
@@ -133,6 +142,15 @@ where
     match done {
         Ok(()) => redirect(safe_back(form.get("back"), WATCHLIST)),
         Err(why) => refused(&ctx, why),
+    }
+}
+
+/// The link a refused list form offers: back to the page the form came from, which its `back`
+/// names when that is a path on this site, else to the watchlist.
+fn way_back(form: &Form) -> (&str, &'static str) {
+    match safe_back(form.get("back"), "") {
+        "" => (WATCHLIST, TO_WATCHLIST),
+        back => (back, "Back to the page you came from."),
     }
 }
 
@@ -204,7 +222,7 @@ fn refused(ctx: &Ctx, why: Refused) -> Response<Body> {
         status,
         Some(&ctx.user),
         heading,
-        html! { (text) " " a href=(WATCHLIST) { "Go to your watchlist." } },
+        html! { (text) " " a href=(WATCHLIST) { (TO_WATCHLIST) } },
     )
 }
 
@@ -364,7 +382,10 @@ pub(crate) async fn handle(ctx: Ctx) -> Response<Body> {
             html! {
                 h1 { "My watchlist" }
                 @if cards.is_empty() {
-                    p.dim { "Nothing on your list yet." }
+                    p.dim {
+                        "Nothing is on your list yet. " a href="/ui/search" { "Search" }
+                        " for a film or show to add it."
+                    }
                 } @else {
                     div.toolbar {
                         span.dim { (count_text(cards.len())) }
@@ -426,7 +447,8 @@ async fn my_cards(ctx: &Ctx, library: &Library) -> Vec<Card> {
         };
         card.notes
             .push(progress_text(media_type, watch.as_ref(), record.as_ref()));
-        card.notes.push(origin_text(entry, Whose::Yours));
+        card.notes
+            .push(listed_since(entry, Whose::Yours, "your list"));
         if entry.keep_forever && finished(entry, watch.as_ref(), record.as_ref()) {
             card.notes.push(KEPT_FINISHED.to_string());
         }
@@ -485,7 +507,7 @@ async fn left_lines(ctx: &Ctx, library: &Library) -> Vec<LeftLine> {
                 .await
                 .map(|r| r.title)
                 .filter(|t| !t.trim().is_empty())
-                .unwrap_or_else(|| format!("TMDB {}", title.1)),
+                .unwrap_or_else(|| UNKNOWN_TITLE.to_string()),
         };
         lines.push(LeftLine {
             title,
@@ -550,21 +572,32 @@ pub(crate) enum Whose {
     Theirs,
 }
 
-/// How an entry got onto its user's list. An entry added in the UI may have been added by an
-/// admin for its user, so that sentence names no one.
+/// How an entry got onto its user's list, as the ending of the sentence that gives the day it was
+/// added ([`listed_since`]): "added here", "added when you started watching it", "added from
+/// Trakt", "added when DMM was set up", or "because it was added at the debrid service". An entry
+/// added on these pages may have been added by an admin for its user, so that ending names no one.
 pub(crate) fn origin_text(entry: &ListEntry, whose: Whose) -> String {
-    let day = short_date(entry.added_at);
     let who = match whose {
         Whose::Yours => "you",
         Whose::Theirs => "they",
     };
     match entry.origin {
-        EntryOrigin::Ui => format!("Added in the UI, {day}"),
-        EntryOrigin::StartedWatching => format!("Added when {who} started watching, {day}"),
-        EntryOrigin::Trakt => "Imported from Trakt".to_string(),
-        EntryOrigin::Setup => "Added at setup".to_string(),
-        EntryOrigin::DirectAdd => format!("Added to the library directly, {day}"),
+        EntryOrigin::Ui => "added here".to_string(),
+        EntryOrigin::StartedWatching => format!("added when {who} started watching it"),
+        EntryOrigin::Trakt => "added from Trakt".to_string(),
+        EntryOrigin::Setup => "added when DMM was set up".to_string(),
+        EntryOrigin::DirectAdd => "because it was added at the debrid service".to_string(),
     }
+}
+
+/// Since when an entry is on its user's list and how it got there, with the day once: "On your
+/// list since 3 Dec, added here." `list` names the list, such as "your list" or "Jo's list".
+pub(crate) fn listed_since(entry: &ListEntry, whose: Whose, list: &str) -> String {
+    format!(
+        "On {list} since {}, {}.",
+        short_date(entry.added_at),
+        origin_text(entry, whose)
+    )
 }
 
 /// How far the user has got with a title. A movie is "Watched", "Partway through" or "Not
@@ -607,6 +640,7 @@ pub(crate) fn progress_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::html::wording::assert_wording;
     use crate::watch_state::ItemWatch;
     use crate::watchlist::new_entry;
 
@@ -1311,6 +1345,42 @@ mod tests {
         assert!(!woken.has_changed().unwrap());
     }
 
+    /// A list form that cannot be read says so and leads back to the page it came from when its
+    /// `back` is a path on this site, and to the watchlist otherwise.
+    #[tokio::test]
+    async fn a_list_form_that_cannot_be_read_leads_back_to_the_page_it_came_from() {
+        let f = fixture().await;
+        for (form, back, to) in [
+            (
+                "media_type=m&tmdb_id=abc&back=/ui/library?show=mine",
+                "/ui/library?show=mine",
+                "Back to the page you came from.",
+            ),
+            (
+                "media_type=m&tmdb_id=abc&back=https://evil.example",
+                "/ui/watchlist",
+                "Go to your watchlist.",
+            ),
+            (
+                "media_type=m&tmdb_id=abc",
+                "/ui/watchlist",
+                "Go to your watchlist.",
+            ),
+            ("media_type=%FF", "/ui/watchlist", "Go to your watchlist."),
+        ] {
+            let resp = f.post("/ui/list/add", form).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{form}");
+            let body = body_text(resp).await;
+            assert!(
+                body.contains(&format!(
+                    r#"The form sent could not be read. <a href="{back}">{to}</a>"#
+                )),
+                "{form}: {body}"
+            );
+            assert!(!body.contains("evil"), "{form}: {body}");
+        }
+    }
+
     // Notes ruling 4
     #[tokio::test]
     async fn an_add_for_a_title_tmdb_cannot_supply_answers_404_and_adds_nothing() {
@@ -1481,18 +1551,28 @@ mod tests {
         let alpha = card_of(&body, "Alpha");
         assert!(alpha.contains(">Watched<"), "{alpha}");
         assert!(
-            alpha.contains(&format!("Added in the UI, {day}")),
+            alpha.contains(&format!(
+                r#"<p class="note">On your list since {day}, added here.</p>"#
+            )),
             "{alpha}"
         );
         assert!(alpha.contains(">Keep forever</button>"), "{alpha}");
         assert!(alpha.contains(">Remove</button>"), "{alpha}");
         let bravo = card_of(&body, "Bravo");
         assert!(bravo.contains("3 of 10 watched"), "{bravo}");
-        assert!(bravo.contains("Added at setup"), "{bravo}");
+        assert!(
+            bravo.contains(&format!(
+                "On your list since {day}, added when DMM was set up."
+            )),
+            "{bravo}"
+        );
         assert!(bravo.contains("On your list and Jo's"), "{bravo}");
         let charlie = card_of(&body, "Charlie");
         assert!(charlie.contains("Not started"), "{charlie}");
-        assert!(charlie.contains("Imported from Trakt"), "{charlie}");
+        assert!(
+            charlie.contains(&format!("On your list since {day}, added from Trakt.")),
+            "{charlie}"
+        );
         assert!(charlie.contains(">Stop keeping</button>"), "{charlie}");
         // Charlie is kept but not finished, so it says nothing about finishing.
         assert!(!body.contains("Finished. It stays"), "{body}");
@@ -1508,15 +1588,49 @@ mod tests {
         for word in ["torrent", "debrid", "cached", "account"] {
             assert!(!lower.contains(word), "{word}");
         }
+        assert_wording(&body);
+    }
+
+    /// A title a user added at the debrid service is on their list because of that, which the card
+    /// says in the words of the pages.
+    #[tokio::test]
+    async fn a_title_added_at_the_debrid_service_says_so_on_its_card() {
+        let f = fixture().await;
+        named(&f.store, MediaType::Movie, 1, "Alpha", None).await;
+        hold(&f.store, MediaType::Movie, 1).await;
+        listed_as(
+            &f.store,
+            &f.sam,
+            MediaType::Movie,
+            1,
+            EntryOrigin::DirectAdd,
+            false,
+        )
+        .await;
+        let (_, body) = f.page().await;
+        let day = short_date(10);
+        assert!(
+            card_of(&body, "Alpha").contains(&format!(
+                "On your list since {day}, because it was added at the debrid service."
+            )),
+            "{body}"
+        );
+        assert_wording(&body);
     }
 
     #[tokio::test]
-    async fn an_empty_watchlist_says_so() {
+    async fn an_empty_watchlist_says_so_and_links_to_search() {
         let f = fixture().await;
         let (status, body) = f.page().await;
         assert_eq!(status, StatusCode::OK);
-        assert!(body.contains("Nothing on your list yet."), "{body}");
+        assert!(
+            body.contains(
+                r#"<p class="dim">Nothing is on your list yet. <a href="/ui/search">Search</a> for a film or show to add it.</p>"#
+            ),
+            "{body}"
+        );
         assert!(!body.contains("titles grid"), "{body}");
+        assert_wording(&body);
     }
 
     #[tokio::test]
@@ -1809,14 +1923,16 @@ mod tests {
     fn origin_and_progress_texts() {
         assert_eq!(
             origin_text(&entry(EntryOrigin::Trakt, NOV_2), Whose::Yours),
-            "Imported from Trakt"
+            "added from Trakt"
         );
         assert_eq!(
             origin_text(&entry(EntryOrigin::Setup, NOV_2), Whose::Yours),
-            "Added at setup"
+            "added when DMM was set up"
         );
-        assert!(origin_text(&entry(EntryOrigin::Ui, NOV_2), Whose::Yours)
-            .starts_with("Added in the UI, "));
+        assert_eq!(
+            origin_text(&entry(EntryOrigin::Ui, NOV_2), Whose::Yours),
+            "added here"
+        );
         assert_eq!(progress_text(MediaType::Movie, None, None), "Not started");
         assert_eq!(
             progress_text(
@@ -1830,39 +1946,53 @@ mod tests {
             progress_text(MediaType::Show, Some(&watch_of(&[(1, 1)])), None),
             "1 watched"
         );
-        // Every origin, dated with the day it was added where the sentence has a date, for the
-        // reader's own entry and for another user's.
+        // Every origin, as the ending of the sentence that gives the day it was added, which says
+        // the day once, for the reader's own entry and for another user's.
         let day = crate::ui::model::short_date(NOV_2);
-        for (origin, yours, theirs) in [
-            (
-                EntryOrigin::Ui,
-                format!("Added in the UI, {day}"),
-                format!("Added in the UI, {day}"),
-            ),
+        for (origin, ending, yours, theirs) in [
+            (EntryOrigin::Ui, "added here", "added here", "added here"),
             (
                 EntryOrigin::StartedWatching,
-                format!("Added when you started watching, {day}"),
-                format!("Added when they started watching, {day}"),
+                "added when you started watching it",
+                "added when you started watching it",
+                "added when they started watching it",
             ),
             (
                 EntryOrigin::Trakt,
-                "Imported from Trakt".to_string(),
-                "Imported from Trakt".to_string(),
+                "added from Trakt",
+                "added from Trakt",
+                "added from Trakt",
             ),
             (
                 EntryOrigin::Setup,
-                "Added at setup".to_string(),
-                "Added at setup".to_string(),
+                "added when DMM was set up",
+                "added when DMM was set up",
+                "added when DMM was set up",
             ),
             (
                 EntryOrigin::DirectAdd,
-                format!("Added to the library directly, {day}"),
-                format!("Added to the library directly, {day}"),
+                "because it was added at the debrid service",
+                "because it was added at the debrid service",
+                "because it was added at the debrid service",
             ),
         ] {
             let e = entry(origin, NOV_2);
-            assert_eq!(origin_text(&e, Whose::Yours), yours, "{origin:?}");
-            assert_eq!(origin_text(&e, Whose::Theirs), theirs, "{origin:?}");
+            assert_eq!(origin_text(&e, Whose::Yours), yours, "{ending}");
+            assert_eq!(origin_text(&e, Whose::Theirs), theirs, "{ending}");
+            assert_eq!(
+                listed_since(&e, Whose::Yours, "your list"),
+                format!("On your list since {day}, {yours}."),
+            );
+            assert_eq!(
+                listed_since(&e, Whose::Theirs, "Jo's list"),
+                format!("On Jo's list since {day}, {theirs}."),
+            );
+            assert_eq!(
+                listed_since(&e, Whose::Yours, "your list")
+                    .matches(&day)
+                    .count(),
+                1
+            );
         }
         // A movie watched to the end, or partway through.
         assert_eq!(

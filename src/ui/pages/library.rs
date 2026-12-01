@@ -13,7 +13,7 @@ use bytes::Bytes;
 use dav_server::body::Body;
 use hyper::header::{self, HeaderValue};
 use hyper::{Request, Response, StatusCode};
-use maud::html;
+use maud::{html, Markup};
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 use tracing::{debug, warn};
@@ -208,10 +208,32 @@ impl Filter {
     fn label(self) -> &'static str {
         match self {
             Filter::All => "All",
-            Filter::Movies => "Movies",
+            Filter::Movies => "Films",
             Filter::Shows => "Shows",
             Filter::Mine => "On my list",
             Filter::Leaving => "Leaving",
+        }
+    }
+
+    /// What the page says when the filter shows nothing: why, and what to do next, with Search a
+    /// link where a search is the next step. The page shows every listed title too, so a filter of
+    /// films or shows that shows nothing means that the library holds none and no list names one.
+    fn empty(self) -> Markup {
+        let search = html! { a href="/ui/search" { "Search" } };
+        match self {
+            Filter::All => html! {
+                "The library is empty. " (search) " for a film or show to add it to your list."
+            },
+            Filter::Movies => html! {
+                "The library holds no films. " (search) " for a film to add it to your list."
+            },
+            Filter::Shows => html! {
+                "The library holds no shows. " (search) " for a show to add it to your list."
+            },
+            Filter::Mine => html! {
+                "Nothing is on your list yet. " (search) " for a film or show to add it."
+            },
+            Filter::Leaving => html! { "Nothing is leaving the library." },
         }
     }
 
@@ -282,7 +304,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
                     (view_switch())
                 }
                 @if cards.is_empty() {
-                    p.dim { "Nothing to show here." }
+                    p.dim { (filter.empty()) }
                 } @else {
                     (title_list(&cards, &back))
                 }
@@ -298,6 +320,7 @@ mod tests {
     use crate::store::Store;
     use crate::test_loopback::routes::{spawn, Reply};
     use crate::tmdb_client::TmdbClient;
+    use crate::ui::html::wording::assert_wording;
     use crate::ui::model::test_support::*;
     // The library's own `person`, a user with no role to choose, over the UI's.
     use crate::ui::model::test_support::person;
@@ -389,6 +412,12 @@ mod tests {
         let (status, all) = f.get("/ui/library").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(shown(&all), ["Alpha", "Bravo", "Charlie", "Delta"]);
+        // The filter of films says "Films", and its address keeps its name.
+        assert!(
+            all.contains(r#"<a class="pill" href="/ui/library?show=movies">Films</a>"#),
+            "{all}"
+        );
+        assert_wording(&all);
         assert!(all.contains("On your list"), "{all}");
         assert!(all.contains("On Jo's list"), "{all}");
         assert!(all.contains("Leaving on "), "{all}");
@@ -405,6 +434,7 @@ mod tests {
             let (status, body) = f.get(&format!("/ui/library?{query}")).await;
             assert_eq!(status, StatusCode::OK, "{query}");
             assert_eq!(shown(&body), expected, "{query}");
+            assert_wording(&body);
         }
         // The active filter is marked, and only it.
         let (_, mine) = f.get("/ui/library?show=mine").await;
@@ -454,12 +484,61 @@ mod tests {
         }
     }
 
+    /// What an empty library, or a filter that shows nothing, says: why, in a sentence of its own,
+    /// and what to do next, with Search a link where a search is the next step.
+    fn empty_sentence(query: &str) -> &'static str {
+        match query {
+            "" | "show=all" => {
+                r#"The library is empty. <a href="/ui/search">Search</a> for a film or show to add it to your list."#
+            }
+            "show=movies" => {
+                r#"The library holds no films. <a href="/ui/search">Search</a> for a film to add it to your list."#
+            }
+            "show=shows" => {
+                r#"The library holds no shows. <a href="/ui/search">Search</a> for a show to add it to your list."#
+            }
+            "show=mine" => {
+                r#"Nothing is on your list yet. <a href="/ui/search">Search</a> for a film or show to add it."#
+            }
+            "show=leaving" => "Nothing is leaving the library.",
+            _ => unreachable!("{query}"),
+        }
+    }
+
     #[tokio::test]
-    async fn an_empty_library_says_so() {
+    async fn an_empty_library_and_each_empty_filter_say_why_and_what_to_do_next() {
         let f = fixture(None).await;
-        let (status, body) = f.get("/ui/library").await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(body.contains("Nothing to show here."), "{body}");
+        for query in [
+            "",
+            "show=all",
+            "show=movies",
+            "show=shows",
+            "show=mine",
+            "show=leaving",
+        ] {
+            let (status, body) = f.get(&format!("/ui/library?{query}")).await;
+            assert_eq!(status, StatusCode::OK, "{query}");
+            assert!(
+                body.contains(&format!(r#"<p class="dim">{}</p>"#, empty_sentence(query))),
+                "{query}: {body}"
+            );
+            assert!(!body.contains("titles grid"), "{query}: {body}");
+            assert_wording(&body);
+        }
+        // A library that holds only a show Jo lists, with nothing leaving: the other filters say
+        // why they are empty, and the shows filter shows the show.
+        let jo = person(&f.store, "Jo").await;
+        hold(&f.store, MediaType::Show, 2).await;
+        title(&f.store, MediaType::Show, 2, "Bravo", None).await;
+        list(&f.store, &jo, MediaType::Show, 2, false).await;
+        for query in ["show=movies", "show=mine", "show=leaving"] {
+            let (_, body) = f.get(&format!("/ui/library?{query}")).await;
+            assert!(body.contains(empty_sentence(query)), "{query}: {body}");
+            assert!(!body.contains("Bravo"), "{query}: {body}");
+        }
+        let (_, shows) = f.get("/ui/library?show=shows").await;
+        assert!(shows.contains("Bravo"), "{shows}");
+        assert!(!shows.contains(r#"<p class="dim">"#), "{shows}");
     }
 
     #[tokio::test]
