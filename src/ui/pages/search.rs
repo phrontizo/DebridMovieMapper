@@ -370,6 +370,8 @@ mod tests {
             "{body}"
         );
         assert!(!body.contains("Film 10"), "{body}");
+        // A page of results, each card "Not in the library" with its add, in the pages' words.
+        assert_wording(&body);
     }
 
     #[tokio::test]
@@ -530,6 +532,7 @@ mod tests {
             body.contains("The library could not be read. Try again."),
             "{body}"
         );
+        assert_wording(&body);
         assert!(f.asked().is_empty(), "{:?}", f.asked());
         assert!(f.store.get_title(MediaType::Movie, 10).await.is_none());
     }

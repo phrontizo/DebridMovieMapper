@@ -267,20 +267,31 @@ pub(crate) mod wording {
             .replace("&amp;", "&")
     }
 
+    /// The names the Settings page and setup's connections screen may use, where the admin chooses
+    /// the debrid service.
+    pub(crate) const SETTINGS_NAMES: &[&str] = &["Real-Debrid"];
+
+    /// The names the About page may use: DMM's full name, given once, and the services it credits.
+    pub(crate) const ABOUT_NAMES: &[&str] = &["DebridMovieMapper", "Real-Debrid", "Torrentio"];
+
+    /// Each rule what a person reads of `body` breaks, on a page that names nothing
+    /// ([`breaks_naming`]).
+    pub(crate) fn breaks(body: &str) -> Vec<String> {
+        breaks_naming(body, &[])
+    }
+
     /// Each rule what a person reads of `body` breaks. "The library" is what is held, "the debrid
     /// service" is TorBox or Real-Debrid, and DMM is the program, so a page never says "the
     /// service", "we" or "our", "the UI", "provider", "torrent" or "cached", and says "debrid" only
-    /// in "the debrid service" or a name. It says "film", and "movie" only in a name. A title is
-    /// never named by its TMDB number, and IMDB is never mentioned. The names are DebridMovieMapper,
-    /// Real-Debrid, Torrentio and the folder `Movies/`.
-    pub(crate) fn breaks(body: &str) -> Vec<String> {
+    /// in "the debrid service". It says "film", never "movie". A title is never named by its TMDB
+    /// number, and IMDB is never mentioned. `names` are the names this page may use although they
+    /// hold one of those words, such as Real-Debrid on the Settings page ([`SETTINGS_NAMES`]) or
+    /// DebridMovieMapper on the About page ([`ABOUT_NAMES`]); every other page passes none.
+    pub(crate) fn breaks_naming(body: &str, names: &[&str]) -> Vec<String> {
         let text = readable(body);
-        let named = text
-            .to_lowercase()
-            .replace("debridmoviemapper", "")
-            .replace("real-debrid", "")
-            .replace("torrentio", "")
-            .replace("movies/", "");
+        let named = names.iter().fold(text.to_lowercase(), |text, name| {
+            text.replace(&name.to_lowercase(), "")
+        });
         let mut broken = Vec::new();
         for word in ["torrent", "cached", "the service", "provider", "imdb"] {
             if named.contains(word) {
@@ -305,10 +316,18 @@ pub(crate) mod wording {
         broken
     }
 
-    /// Fail when what a person reads of `body` breaks a rule of the pages' words ([`breaks`]).
+    /// Fail when what a person reads of `body` breaks a rule of the pages' words, on a page that
+    /// names nothing ([`breaks`]).
     #[track_caller]
     pub(crate) fn assert_wording(body: &str) {
-        let broken = breaks(body);
+        assert_wording_naming(body, &[]);
+    }
+
+    /// Fail when what a person reads of `body` breaks a rule of the pages' words, on a page that
+    /// may use `names` ([`breaks_naming`]).
+    #[track_caller]
+    pub(crate) fn assert_wording_naming(body: &str, names: &[&str]) {
+        let broken = breaks_naming(body, names);
         assert!(
             broken.is_empty(),
             "{}\nin what a person reads of the page:\n{}",
@@ -319,12 +338,11 @@ pub(crate) mod wording {
 
     #[test]
     fn the_wording_rules_read_the_text_and_not_the_markup() {
-        // Addresses, classes and form values are not read: a filter link, the provider form's
-        // route and the provider's stored value say nothing.
+        // Addresses, classes and form values are not read: a filter link, the debrid service
+        // form's route, its heading id and its stored value say nothing.
         let page = r#"<a class="pill" href="/ui/library?show=movies">Films</a>
-            <form action="/ui/settings/debrid"><option value="realdebrid">Real-Debrid</option>
+            <form action="/ui/settings/debrid"><option value="realdebrid">TorBox</option>
             </form><p>The debrid service could not be read. DMM tries again.</p>
-            <p>DebridMovieMapper (DMM) finds releases through a Torrentio addon.</p>
             <h2 id="debrid-heading">Debrid service</h2>"#;
         assert_eq!(breaks(page), Vec::<String>::new());
         // What a person reads of an element's own label counts.
@@ -332,14 +350,29 @@ pub(crate) mod wording {
         assert_eq!(breaks(r#"<img alt="The service">"#).len(), 1);
     }
 
+    /// A name that holds one of the words passes only on a page given leave to use it.
+    #[test]
+    fn a_name_passes_only_on_a_page_given_leave_to_use_it() {
+        for (text, names) in [
+            ("<option>Real-Debrid</option>", SETTINGS_NAMES),
+            (
+                "<p>DebridMovieMapper (DMM) finds releases through a Torrentio addon.</p>",
+                ABOUT_NAMES,
+            ),
+        ] {
+            assert_eq!(breaks_naming(text, names), Vec::<String>::new(), "{text}");
+            assert!(!breaks(text).is_empty(), "{text}");
+        }
+        // Leave to use a name is leave for that name only.
+        assert!(!breaks_naming("<p>A Real-Debrid torrent</p>", SETTINGS_NAMES).is_empty());
+        assert!(!breaks_naming("<p>The Movies/ folder</p>", ABOUT_NAMES).is_empty());
+    }
+
     #[test]
     fn each_word_the_pages_do_not_use_is_caught() {
         for (text, rule) in [
             ("Search for a movie or show", "movie"),
-            (
-                "Not found yet. The library keeps looking. The service tries again.",
-                "service",
-            ),
+            ("The service tries again.", "service"),
             ("What we know", "we"),
             ("Added in the UI, 3 Dec", "UI"),
             ("The provider could not be read.", "provider"),

@@ -2260,7 +2260,8 @@ mod tests {
         for word in ["torrent", "debrid", "cached"] {
             assert!(!lower.contains(word), "{word}: {body}");
         }
-        crate::ui::html::wording::assert_wording(body);
+        use crate::ui::html::wording::{assert_wording_naming, SETTINGS_NAMES};
+        assert_wording_naming(body, SETTINGS_NAMES);
     }
 
     /// Every value the page shows is escaped: a typed one drawn again after a refusal, and a
@@ -2575,6 +2576,12 @@ mod tests {
             draw(Group::Upgrades, Place::Setup),
             draw(Group::Upgrades, Place::Page)
         );
+        // The token's sentence in setup, in its words.
+        assert!(block(&draw(Group::Debrid, Place::Setup), "token").contains(
+            "Leave it empty to keep the token that is set. A token for another account, or for \
+             the other debrid service, is saved at once: the library is then read from that \
+             account, and the choices made on the existing library step are made again."
+        ));
     }
 
     /// `form`, a sent form, with the field `name` set to `value`.

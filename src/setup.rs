@@ -741,8 +741,8 @@ pub(crate) fn watched_shows(
 }
 
 /// The name and year of a title in the library: its title record's, else what its owned copies
-/// were identified as, else the name the pages give a title whose name is not known
-/// ([`crate::ui::model::UNKNOWN_TITLE`]).
+/// were identified as, else the name of a title whose name is not known
+/// ([`crate::titles::UNKNOWN_TITLE`]).
 fn name_of(inputs: &SetupInputs, title: &(MediaType, u64)) -> (String, Option<String>) {
     match inputs.titles.get(title) {
         Some(rec) if !rec.title.trim().is_empty() => (rec.title.clone(), rec.year.clone()),
@@ -750,7 +750,7 @@ fn name_of(inputs: &SetupInputs, title: &(MediaType, u64)) -> (String, Option<St
             .library
             .get(title)
             .and_then(|l| l.identified_as.clone())
-            .unwrap_or_else(|| (crate::ui::model::UNKNOWN_TITLE.to_string(), None)),
+            .unwrap_or_else(|| (crate::titles::UNKNOWN_TITLE.to_string(), None)),
     }
 }
 
@@ -777,24 +777,43 @@ pub async fn library_rows(
 ) -> Result<Vec<LibraryRow>, AppError> {
     let inputs = gather(store).await?;
     let planned = plan(draft, &inputs, watch, crate::now_unix_secs());
+    Ok(library_rows_of(&inputs, &planned))
+}
+
+/// [`library_rows`] and [`finished_rows`] from one read of the store and one plan, so the library
+/// step's table and what it says of the finished titles screen come from the same reading.
+pub async fn library_and_finished_rows(
+    store: &Store,
+    draft: &SetupDraft,
+    watch: &SetupWatch,
+) -> Result<(Vec<LibraryRow>, Vec<FinishedRow>), AppError> {
+    let inputs = gather(store).await?;
+    let planned = plan(draft, &inputs, watch, crate::now_unix_secs());
+    Ok((
+        library_rows_of(&inputs, &planned),
+        finished_rows_of(draft, &inputs, &planned),
+    ))
+}
+
+/// The library table's rows of `planned`, named from `inputs` and sorted.
+fn library_rows_of(inputs: &SetupInputs, planned: &Plan) -> Vec<LibraryRow> {
     let mut rows: Vec<LibraryRow> = planned
         .rows
-        .into_iter()
+        .iter()
         .map(|r| {
-            let (title, year) = name_of(&inputs, &r.title);
-            let (media_type, tmdb_id) = r.title;
+            let (title, year) = name_of(inputs, &r.title);
             LibraryRow {
-                media_type,
-                tmdb_id,
+                media_type: r.title.0.clone(),
+                tmdb_id: r.title.1,
                 title,
                 year,
-                suggestion: r.suggestion,
-                choice: r.choice,
+                suggestion: r.suggestion.clone(),
+                choice: r.choice.clone(),
             }
         })
         .collect();
     rows.sort_by_cached_key(|r| table_order(&r.title, &r.year, &r.media_type, r.tmdb_id));
-    Ok(rows)
+    rows
 }
 
 /// A title in the library that the "Finished titles" screen offers, drawn from the draft.
@@ -820,6 +839,12 @@ pub async fn finished_rows(
 ) -> Result<Vec<FinishedRow>, AppError> {
     let inputs = gather(store).await?;
     let planned = plan(draft, &inputs, watch, crate::now_unix_secs());
+    Ok(finished_rows_of(draft, &inputs, &planned))
+}
+
+/// The rows of `planned` the "Finished titles" screen offers, named from `inputs` and sorted
+/// ([`finished_rows`]).
+fn finished_rows_of(draft: &SetupDraft, inputs: &SetupInputs, planned: &Plan) -> Vec<FinishedRow> {
     let users: Vec<&str> = draft.users.iter().map(|u| u.id.as_str()).collect();
     let mut entries: BTreeMap<(MediaType, u64), Vec<&ListEntry>> = BTreeMap::new();
     for e in &planned.entries {
@@ -841,7 +866,7 @@ pub async fn finished_rows(
             )
         })
         .map(|r| {
-            let (title, year) = name_of(&inputs, &r.title);
+            let (title, year) = name_of(inputs, &r.title);
             FinishedRow {
                 media_type: r.title.0.clone(),
                 tmdb_id: r.title.1,
@@ -852,7 +877,7 @@ pub async fn finished_rows(
         })
         .collect();
     rows.sort_by_cached_key(|r| table_order(&r.title, &r.year, &r.media_type, r.tmdb_id));
-    Ok(rows)
+    rows
 }
 
 /// What confirming now would do, for the confirmation page.

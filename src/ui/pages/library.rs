@@ -586,6 +586,7 @@ mod tests {
         );
         assert!(body.contains(r#"href="/ui/library""#), "{body}");
         assert!(shown(&body).is_empty(), "{body}");
+        assert_wording(&body);
     }
 
     #[tokio::test]

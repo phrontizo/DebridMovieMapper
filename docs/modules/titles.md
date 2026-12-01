@@ -8,6 +8,7 @@ Those five are `#[serde(default)]`, and so is `LastSeason::next_season_listed`, 
 A title's page says from the last season and the next episode which season of a running show is coming (`ui.md`).
 The pages count a user's watched episodes out of the aired count, while the list rules' finished estimate keeps the episode count (`watchlist::show_probably_finished_from`).
 `Store` keeps one record per title in the `titles` table (see `store.md`).
+`UNKNOWN_TITLE`, "Title not known yet", is the name a title has where neither its record nor a copy of it gives one: the pages and setup's tables show it in place of TMDB's number for the title (`ui.md`, `setup.md`).
 `TITLE_MAX_AGE_SECS` is seven days.
 `ensure_title` returns the cached record while it is younger than that, and otherwise fetches a fresh one with `TmdbClient::title_card` and stores it.
 A failed fetch returns the stale record, or `None` when there is none.

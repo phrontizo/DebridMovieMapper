@@ -332,11 +332,13 @@ async fn take_off(ctx: &Ctx, form: &Form) -> Response<Body> {
     };
     let passing = reading.offered(|title| wanted.contains(title));
     // A ticked title that no list holds any more, because its listers took it off since the page
-    // was drawn, is neither taken off nor left on the lists.
-    let skipped = wanted
-        .iter()
-        .filter(|title| reading.entries.contains_key(*title) && !passing.contains(*title))
+    // was drawn, is neither taken off nor left on the lists: it is counted apart.
+    let failed = wanted.iter().filter(|title| !passing.contains(*title));
+    let skipped = failed
+        .clone()
+        .filter(|title| reading.entries.contains_key(*title))
         .count();
+    let gone = failed.count() - skipped;
     let changes: Vec<ListChange> = passing
         .iter()
         .flat_map(|title| reading.entries.get(title).into_iter().flatten())
@@ -363,7 +365,7 @@ async fn take_off(ctx: &Ctx, form: &Form) -> Response<Body> {
             .send_modify(|n| *n = n.wrapping_add(1));
     }
     info!(
-        "User {} took {} finished title(s) off the lists; {skipped} ticked title(s) had changed and were left as they were",
+        "User {} took {} finished title(s) off the lists; {skipped} ticked title(s) no longer met the conditions and were left on the lists; {gone} ticked title(s) were on no list any more",
         ctx.user.id,
         passing.len()
     );
@@ -387,10 +389,12 @@ fn notice(ctx: &Ctx, query: Option<&str>) -> Option<String> {
 }
 
 /// How many titles the admin who sent the page took off the lists and the date those the library
-/// holds leave it (`on`), then, when `skipped` is not 0, how many were left on the lists and why:
-/// the rule no longer offers a title once someone has started it, added it or kept it forever, or
-/// it is a show that is still running. A title the library does not hold yet is no longer fetched,
-/// so the sentence about leaving speaks only of those it holds.
+/// holds leave it (`on`), then, when `skipped` is not 0, how many were left on the lists: the cause
+/// that always holds, that the rule no longer offered them when the form was sent, and then the
+/// common ways that comes about. The notice is drawn above the page's own list of conditions, and
+/// with nothing left to offer there is no such list, so it names "this page's conditions". A title
+/// the library does not hold yet is no longer fetched, so the sentence about leaving speaks only of
+/// those it holds.
 fn taken_notice(taken: usize, skipped: usize, on: u64) -> String {
     let date = short_date(on);
     let taken = match taken {
@@ -405,13 +409,14 @@ fn taken_notice(taken: usize, skipped: usize, on: u64) -> String {
     match skipped {
         0 => taken,
         1 => format!(
-            "{taken} 1 title was left on the lists: since this page was drawn, someone started \
-             it, added it, kept it forever, or it is a show that is still running."
+            "{taken} 1 title was left on the lists: when you pressed the button it no longer met \
+             this page's conditions. Since you opened the page, someone may have started it, \
+             added it or kept it forever, or a new episode may have aired."
         ),
         n => format!(
-            "{taken} {n} titles were left on the lists: since this page was drawn, for each of \
-             them someone started it, added it, kept it forever, or it is a show that is still \
-             running."
+            "{taken} {n} titles were left on the lists: when you pressed the button they no \
+             longer met this page's conditions. Since you opened the page, someone may have \
+             started them, added them or kept them forever, or a new episode may have aired."
         ),
     }
 }
@@ -601,12 +606,15 @@ mod tests {
     fn the_notice_says_what_the_admin_took_off_and_why_the_rest_stayed_on() {
         let on = 1_796_515_200;
         let date = short_date(on);
-        let stayed_one = "1 title was left on the lists: since this page was drawn, someone \
-                          started it, added it, kept it forever, or it is a show that is still \
-                          running.";
-        let stayed_two = "2 titles were left on the lists: since this page was drawn, for each of \
-                          them someone started it, added it, kept it forever, or it is a show \
-                          that is still running.";
+        // The cause that always holds, then the common examples (finding L-M3 of round 1).
+        let stayed_one = "1 title was left on the lists: when you pressed the button it no longer \
+                          met this page's conditions. Since you opened the page, someone may have \
+                          started it, added it or kept it forever, or a new episode may have \
+                          aired.";
+        let stayed_two = "2 titles were left on the lists: when you pressed the button they no \
+                          longer met this page's conditions. Since you opened the page, someone \
+                          may have started them, added them or kept them forever, or a new \
+                          episode may have aired.";
         let took_one = format!(
             "You took 1 title off the lists. If the library holds it, it leaves on {date}."
         );
@@ -749,12 +757,13 @@ mod tests {
         assert!(
             body.contains(&format!(
                 "You took 1 title off the lists. If the library holds it, it leaves on {}. 1 \
-                 title was left on the lists: since this page was drawn, someone started it, \
-                 added it, kept it forever, or it is a show that is still running.",
+                 title was left on the lists: when you pressed the button it no longer met this \
+                 page's conditions.",
                 leaving_date()
             )),
             "{body}"
         );
+        assert_wording(&body);
     }
 
     /// A form that cannot be read says so and leads back to the page, and changes nothing.
@@ -772,7 +781,49 @@ mod tests {
             ),
             "{body}"
         );
+        assert_wording(&body);
         assert_eq!(f.lists().await, before);
+    }
+
+    /// A store that refuses the write answers 500, says so in the pages' words and leads back to
+    /// the page.
+    #[tokio::test]
+    async fn a_change_that_cannot_be_saved_answers_500_and_leads_back_to_the_page() {
+        let (store, switch) = crate::store::fail_writes::fail_after_arm_store();
+        let f = before_setup_on(store, None).await;
+        crate::tasks::test_support::finish_setup(&f.store).await;
+        let alex = person(&f.store, "Alex", Role::Admin).await;
+        let token = session(&f.store, &alex).await;
+        finished_film(&f.store, 1, "Alpha", &[&alex]).await;
+        switch.arm_after(0, 1);
+        let resp =
+            f.ui.handle(signed(post(FINISHED, "title=m.1"), &token))
+                .await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = body_text(resp).await;
+        assert!(
+            body.contains(
+                r#"The change could not be saved. Try again. <a href="/ui/finished">Back to the finished titles.</a>"#
+            ),
+            "{body}"
+        );
+        assert_wording(&body);
+    }
+
+    /// A title whose name is not known, with no record and no copy, reads "Title not known yet"
+    /// in the table, linked to its page, never as its TMDB number (finding 23).
+    #[tokio::test]
+    async fn a_title_whose_name_is_not_known_reads_so_in_the_table() {
+        let f = fixture().await;
+        listed_at_setup(&f.store, &f.alex, MediaType::Movie, 9).await;
+        played(&f.store, &f.alex, 9).await;
+        let (_, body) = f.get(FINISHED).await;
+        assert!(
+            body.contains(r#"<td><a href="/ui/title/m/9">Title not known yet</a></td>"#),
+            "{body}"
+        );
+        assert!(!body.contains("TMDB 9"), "{body}");
+        assert_wording(&body);
     }
 
     /// A ticked title that every lister took off their list after the page was drawn is on no list
@@ -795,9 +846,19 @@ mod tests {
             .await
             .unwrap();
 
-        let resp = f.post("title=m.1&title=m.2").await;
+        let (resp, logs) =
+            crate::test_log::capture_async(tracing::Level::INFO, f.post("title=m.1&title=m.2"))
+                .await;
 
         assert_eq!(location(&resp), "/ui/finished?taken=1&skipped=0");
+        // The log counts it apart, and does not say it changed and was left as it was.
+        assert!(
+            logs.contains(
+                "took 1 finished title(s) off the lists; 0 ticked title(s) no longer met the \
+                 conditions and were left on the lists; 1 ticked title(s) were on no list any more"
+            ),
+            "{logs}"
+        );
         let (_, body) = f.get(location(&resp)).await;
         assert!(
             body.contains(&format!(
@@ -931,6 +992,7 @@ mod tests {
                 body.contains("The library could not be read. Try again."),
                 "{broken}: {body}"
             );
+            assert_wording(&body);
             assert!(!body.contains("<table"), "{broken}: {body}");
             let resp = f.post("title=m.1").await;
             assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{broken}");

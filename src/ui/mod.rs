@@ -871,6 +871,7 @@ mod tests {
                 body.contains("The library could not be read. Try again."),
                 "{path}: {body}"
             );
+            super::html::wording::assert_wording(&body);
         }
     }
 
@@ -1163,7 +1164,8 @@ mod tests {
             ("%2Fui%2F%2Fevil.example", "/ui/library"),
             ("%2Fui%2F%5Cevil.example", "/ui/library"),
             ("%2Fui", "/ui/library"),
-            ("%2Fui%2F..%2Fx", "/ui/../x"),
+            // A dot segment could lead out of the UI, so it is no way back (L-M4 of round 1).
+            ("%2Fui%2F..%2Fx", "/ui/library"),
             ("%2Fui%2Fwatchlist", "/ui/watchlist"),
         ] {
             let resp =
@@ -1334,7 +1336,7 @@ mod tests {
         let read = super::html::wording::readable(&body);
         assert_eq!(read.matches("DebridMovieMapper").count(), 1, "{read}");
         assert!(!read.to_lowercase().contains("account"), "{read}");
-        super::html::wording::assert_wording(&body);
+        super::html::wording::assert_wording_naming(&body, super::html::wording::ABOUT_NAMES);
     }
 
     /// The logo is drawn with attributes only: a style rule or a script in it would be refused by

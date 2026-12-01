@@ -267,8 +267,9 @@ pub(crate) fn request_origin(headers: &HeaderMap) -> Option<String> {
 /// The path must also hold no `//`, no backslash and no colon, and only visible ASCII. A browser
 /// reads `//host` and `/\host` as another site, the "/ui/" prefix rules out a scheme, and the
 /// colon and character rules are a second fence around both, and keep the value a valid
-/// `Location` header. Dot segments are left as they are: the browser resolves them, and the result
-/// stays on this site.
+/// `Location` header. A dot segment in the path, before any query (`.` or `..`, plain or with its
+/// dots written `%2e`), is refused too: a browser follows it, and `/ui/../x` would lead out of the
+/// UI to any path on this host.
 pub(crate) fn safe_back<'a>(candidate: Option<&'a str>, fallback: &'a str) -> &'a str {
     match candidate {
         Some(path)
@@ -276,12 +277,23 @@ pub(crate) fn safe_back<'a>(candidate: Option<&'a str>, fallback: &'a str) -> &'
                 && !path.contains("//")
                 && !path.contains('\\')
                 && !path.contains(':')
-                && path.bytes().all(|b| b.is_ascii_graphic()) =>
+                && path.bytes().all(|b| b.is_ascii_graphic())
+                && !has_dot_segment(path) =>
         {
             path
         }
         _ => fallback,
     }
+}
+
+/// Whether the path of `target`, up to its query or fragment, has a segment a browser takes for
+/// `.` or `..`: one made only of dots and `%2e`s (in either case), one or two of them.
+fn has_dot_segment(target: &str) -> bool {
+    let path = target.split(['?', '#']).next().unwrap_or_default();
+    path.split('/').any(|segment| {
+        let dots = segment.to_ascii_lowercase().replace("%2e", ".");
+        dots == "." || dots == ".."
+    })
 }
 
 // --- Browser guards --------------------------------------------------------------------------
@@ -678,12 +690,27 @@ mod tests {
         for path in [
             "/ui/library",
             "/ui/title/m/27205",
-            "/ui/../x",
             "/ui/search?q=dune",
+            // A dot in a segment that is more than a dot segment, or in the query, stays.
+            "/ui/search?q=..",
+            "/ui/search?q=%2F..%2Fx",
+            "/ui/...x/a.b",
         ] {
             assert_eq!(safe_back(Some(path), "/ui/library"), path);
         }
         for path in [
+            // Finding L-M4 of round 1: a dot segment, plain or percent-encoded, which a browser
+            // follows and which could lead anywhere on this host.
+            "/ui/../x",
+            "/ui/./x",
+            "/ui/x/..",
+            "/ui/x/.",
+            "/ui/%2e%2e/x",
+            "/ui/%2E%2E/x",
+            "/ui/.%2e/x",
+            "/ui/%2e./x",
+            "/ui/%2e/x",
+            "/ui/../x?q=1",
             "https://evil.example",
             "//evil.example",
             "/\\evil.example",

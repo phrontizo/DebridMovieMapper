@@ -580,10 +580,14 @@ fn webhook_section(origin: Option<&str>, secret: Option<&str>) -> Markup {
                     "UI_ALLOWED_HOSTS."
                 }
             }
+            // The store logs a row it cannot read or decode at error, and nothing on these pages
+            // writes the secret again.
             None => p {
                 "The webhook has no address, because the secret that first-start setup stored "
-                "for it could not be read. Reload this page to read it again. Until then, DMM "
-                "learns what was watched at each read of Jellyfin."
+                "for it could not be read. Reload this page to read it again. If a reload does "
+                "not help, the secret is missing or damaged, and no page here can make a new one; "
+                "a damaged one leaves an error in the log. Without the webhook, DMM learns what "
+                "was watched at each read of Jellyfin."
             }
         }
     }
@@ -1780,21 +1784,30 @@ mod tests {
 
     // Task 22 notes, ruling 8
     #[tokio::test]
-    async fn without_a_secret_the_users_page_says_the_webhook_is_not_available() {
+    async fn without_a_secret_the_users_page_says_why_the_webhook_has_no_address_and_what_to_do() {
         let (f, _jellyfin) = webhook_fixture(false).await;
         let (status, body) = f.get("/ui/users").await;
         assert_eq!(status, StatusCode::OK);
-        // It says why there is no address, and what the admin can do.
+        // It says why there is no address, what the admin can do, and what is left when a reload
+        // does not help: a damaged secret is logged by the store, and nothing makes a new one.
         assert!(
             body.contains(
                 "<p>The webhook has no address, because the secret that first-start setup stored \
-                 for it could not be read. Reload this page to read it again. Until then, DMM \
-                 learns what was watched at each read of Jellyfin.</p>"
+                 for it could not be read. Reload this page to read it again. If a reload does \
+                 not help, the secret is missing or damaged, and no page here can make a new one; \
+                 a damaged one leaves an error in the log. Without the webhook, DMM learns what \
+                 was watched at each read of Jellyfin.</p>"
             ),
             "{body}"
         );
         assert!(!body.contains("/ui/api/jellyfin/webhook/"), "{body}");
         assert_wording(&body);
+        // A damaged secret, which a reload cannot mend, reads as none.
+        f.store
+            .put_raw_ui_setting_row(crate::jellyfin_sync::WEBHOOK_SECRET, b"not json");
+        let (_, body) = f.get("/ui/users").await;
+        assert!(body.contains("If a reload does not help"), "{body}");
+        assert!(!body.contains("/ui/api/jellyfin/webhook/"), "{body}");
         // Without Jellyfin there is no webhook to set up, and the page does not mention one.
         let f = fixture(None).await;
         f.store

@@ -10,7 +10,7 @@ use crate::app_state::AppState;
 use crate::config::Config;
 use crate::release::{quality_rank, QualitySummary};
 use crate::scraper::MediaKind;
-use crate::store::{ListSnapshot, OwnedRecord, OwnedStatus};
+use crate::store::{ListSnapshot, OwnedRecord, OwnedStatus, ProvenanceEntry};
 use crate::tasks::{build_acquire_request, group_owned, group_owned_by_tmdb, RecordCoverage};
 use crate::titles::{ensure_title_for_page, TitleRecord};
 use crate::tmdb_client::{is_youtube_key, NextEpisode, ShowStatus};
@@ -540,7 +540,8 @@ fn episodes_text(episodes: &[(u32, u32)]) -> String {
     }
 }
 
-/// One copy as "What the library holds" says it: what it holds, its quality, how it arrived, and,
+/// One copy as "What the library holds" says it: what it holds, its quality, whether it was
+/// fetched for a list (a `Watchlist` or an `InProgress` entry in its provenance) or not, and,
 /// while its record is `Pending`, that it is being fetched. `progress` is the percentage the fetch
 /// engine's last scan saw it downloading at (`AcquisitionEngine::download_progress`), shown rounded
 /// down while it is below 100. Nothing else of the copy is shown.
@@ -559,10 +560,19 @@ fn copy_line(
         .clone()
         .unwrap_or_else(QualitySummary::unknown)
         .label();
-    let arrived = if rec.provenance.entries.is_empty() {
-        "added at the debrid service"
+    // The record cannot tell a user's own copy from the upgrade that replaced it (both have an
+    // empty provenance), nor who brought a legacy `Manual` one, so the line says only whether a
+    // list caused the fetch.
+    let for_a_list = rec.provenance.entries.iter().any(|entry| {
+        matches!(
+            entry,
+            ProvenanceEntry::Watchlist { .. } | ProvenanceEntry::InProgress { .. }
+        )
+    });
+    let arrived = if for_a_list {
+        "fetched for a list"
     } else {
-        "fetched by DMM"
+        "not fetched for a list"
     };
     let fetching = match (&rec.status, progress) {
         (OwnedStatus::Pending, Some(percent)) if percent < 100.0 => {
@@ -1468,8 +1478,8 @@ mod tests {
         assert_eq!(
             items(&body, "holds"),
             vec![
-                "Film · 4K Remux · fetched by DMM",
-                "Film · 1080p WEB · added at the debrid service · being fetched",
+                "Film · 4K Remux · fetched for a list",
+                "Film · 1080p WEB · not fetched for a list · being fetched",
             ]
         );
         // Neither a hash nor a file name, and no check of what is available.
@@ -1484,8 +1494,8 @@ mod tests {
         assert_eq!(
             items(&body, "holds"),
             vec![
-                "13 episodes, seasons 1 to 2 · 1080p BluRay · fetched by DMM",
-                "1 episode, season 3 · Unknown quality · added at the debrid service",
+                "13 episodes, seasons 1 to 2 · 1080p BluRay · fetched for a list",
+                "1 episode, season 3 · Unknown quality · not fetched for a list",
             ]
         );
         reads_as_a_page_should(&body);
@@ -1506,16 +1516,86 @@ mod tests {
             );
             copy_line(&MediaType::Movie, &[], &rec, progress)
         };
-        let fetching = "Film · 1080p WEB · fetched by DMM · being fetched";
+        let fetching = "Film · 1080p WEB · fetched for a list · being fetched";
         assert_eq!(
             line(OwnedStatus::Pending, Some(42.9)),
             format!("{fetching}, 42% downloaded")
         );
         assert_eq!(line(OwnedStatus::Pending, None), fetching);
         assert_eq!(line(OwnedStatus::Pending, Some(100.0)), fetching);
-        let checked = "Film · 1080p WEB · fetched by DMM";
+        let checked = "Film · 1080p WEB · fetched for a list";
         assert_eq!(line(OwnedStatus::Verified, Some(42.9)), checked);
         assert_eq!(line(OwnedStatus::Verified, None), checked);
+    }
+
+    /// When the lists cannot be read, a title's page answers 503, says so in the pages' words and
+    /// leads back to the title.
+    #[tokio::test]
+    async fn a_failed_read_of_the_lists_gives_503_and_a_way_back_to_the_title() {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        known(&r.store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
+        r.store
+            .put_undecodable_list_row(crate::store::ListTable::Entries);
+        let (status, body) = r.page("/ui/title/m/1").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            body.contains(
+                r#"The library could not be read. Try again. <a href="/ui/title/m/1">Back to the title.</a>"#
+            ),
+            "{body}"
+        );
+        reads_as_a_page_should(&body);
+    }
+
+    /// Finding L-I2 of round 1: a copy's line says what its record knows, which is whether it was
+    /// fetched for a list, by the kind of its provenance. A `Watchlist` or an `InProgress` entry
+    /// was fetched for a list. An empty provenance (the account mirror's, and the one an upgrade
+    /// gives the replacement of a user's own copy) and a legacy provenance of `Manual` entries
+    /// only were not, whoever brought the copy.
+    #[test]
+    fn a_copys_line_says_whether_it_was_fetched_for_a_list() {
+        use crate::store::ProvenanceEntry;
+        let record = |provenance: Provenance| {
+            copy(
+                (MediaType::Movie, 1),
+                OwnedStatus::Verified,
+                provenance,
+                Some((1080, 3_000)),
+                vec![],
+            )
+        };
+        let users_own = record(Provenance { entries: vec![] });
+        let replacement = crate::upgrade::superseded_provenance([&users_own]);
+        let for_a_list = "Film · 1080p WEB · fetched for a list";
+        let not_for_a_list = "Film · 1080p WEB · not fetched for a list";
+        for (provenance, says) in [
+            (Provenance::watchlist("a1b2c3d4e5f60718"), for_a_list),
+            (Provenance::in_progress("a1b2c3d4e5f60718"), for_a_list),
+            (
+                Provenance {
+                    entries: vec![
+                        ProvenanceEntry::Manual,
+                        ProvenanceEntry::Watchlist {
+                            user: "a1b2c3d4e5f60718".into(),
+                        },
+                    ],
+                },
+                for_a_list,
+            ),
+            (Provenance { entries: vec![] }, not_for_a_list),
+            (replacement, not_for_a_list),
+            (Provenance::manual(), not_for_a_list),
+            (
+                Provenance {
+                    entries: vec![ProvenanceEntry::Manual, ProvenanceEntry::Manual],
+                },
+                not_for_a_list,
+            ),
+        ] {
+            let line = copy_line(&MediaType::Movie, &[], &record(provenance.clone()), None);
+            assert_eq!(line, says, "{provenance:?}");
+            crate::ui::html::wording::assert_wording(&format!("<li>{line}</li>"));
+        }
     }
 
     /// On the page, a copy the engine's last scan saw downloading says how far it had got.
@@ -1538,7 +1618,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             items(&body, "holds"),
-            vec!["Film · 1080p WEB · fetched by DMM · being fetched, 42% downloaded"]
+            vec!["Film · 1080p WEB · fetched for a list · being fetched, 42% downloaded"]
         );
         reads_as_a_page_should(&body);
     }
@@ -1612,10 +1692,12 @@ mod tests {
             "{body}"
         );
         let resp = r.get_as(&r.token, "/ui/title/m/1/availability").await;
+        let fragment = body_text(resp).await;
         assert_eq!(
-            body_text(resp).await,
+            fragment,
             r#"<p class="availability">Available now, up to 4K Remux</p>"#
         );
+        crate::ui::html::wording::assert_wording(&fragment);
 
         let (_, body) = r.page("/ui/title/m/4").await;
         assert!(body.contains(heading), "{body}");

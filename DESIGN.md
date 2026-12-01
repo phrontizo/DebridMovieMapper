@@ -44,3 +44,7 @@ They are Claude's reading of them, and the owner has not seen them in this form.
 - "DMM" is the program, and it is the one that looks, fetches, identifies, tries again and removes. The pages never call it "the service" or "we". The About page and the README give its full name once, as "DebridMovieMapper (DMM)".
 - The pages say "film" and never "movie", except inside a name: the folder `Movies/`, another product's name, or DebridMovieMapper.
 - The pages never say "torrent" or "cached", and say "debrid" only in "the debrid service".
+- The pages never say "the provider" or "the UI". A place where something was done on a page reads "here".
+- A title whose name is not known reads "Title not known yet", never a TMDB number. The pages do not mention IMDB.
+- The Settings page says "account" as well as "token", and the users page speaks of Jellyfin accounts. The library, the watchlist, a title's page, the Finished titles page and setup's library step do not say "account".
+- The About page may also name Torrentio, where it credits what DMM works with.

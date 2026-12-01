@@ -117,8 +117,9 @@ pub(crate) fn reason_text(
 }
 
 /// The name a page gives a title whose name is known neither from its title record nor from a
-/// copy of it, where it would otherwise show TMDB's number for it.
-pub(crate) const UNKNOWN_TITLE: &str = "Title not known yet";
+/// copy of it, where it would otherwise show TMDB's number for it. It lives with the title
+/// records, so setup's tables use it without reaching into the UI.
+pub(crate) use crate::titles::UNKNOWN_TITLE;
 
 /// `unix` as "3 Dec" at `offset_secs` east of UTC.
 pub(crate) fn short_date_at(unix: u64, offset_secs: i32) -> String {

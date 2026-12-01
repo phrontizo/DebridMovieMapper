@@ -2171,7 +2171,7 @@ async fn prune_owned_hash_in(
 /// away) folds to EMPTY as well — a plain mirror, NOT `manual()` (which would permanently mislabel
 /// an engine-staged copy as a protected manual add). NB: it builds `entries: []` explicitly, since
 /// `Provenance::default()` == `manual()`.
-fn superseded_provenance<'a>(
+pub(crate) fn superseded_provenance<'a>(
     superseded: impl IntoIterator<Item = &'a OwnedRecord>,
 ) -> crate::store::Provenance {
     let mut prov = crate::store::Provenance {

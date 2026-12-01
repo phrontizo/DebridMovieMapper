@@ -341,7 +341,7 @@ where
         s.draft.finish_interrupted();
         return match path.as_str() {
             CONNECTIONS if s.step() != SetupStep::Admin => {
-                connections_screen(ui, &s, now, StatusCode::OK, None).await
+                connections_screen(ui, &s, StatusCode::OK, None).await
             }
             SETTINGS if s.reached(SetupStep::Confirm) => {
                 settings_screen(ui, &s, StatusCode::OK, None, None).await
@@ -447,7 +447,7 @@ where
 async fn show(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
     let step = s.step();
     if step != SetupStep::Admin && !s.draft.connections_done {
-        return connections_screen(ui, s, now, StatusCode::OK, None).await;
+        return connections_screen(ui, s, StatusCode::OK, None).await;
     }
     match step {
         SetupStep::Admin => {
@@ -1357,14 +1357,17 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
         Ok(watch) => watch,
         Err(_) => return unreadable(s, Screen::Library),
     };
-    let rows = match setup::library_rows(&ui.app.store, &s.draft, &watch).await {
-        Ok(rows) => rows,
-        Err(e) => return library_unreadable(&e),
-    };
+    // The table and what its button forecasts come from the one reading and the one plan.
+    let (rows, offered) =
+        match setup::library_and_finished_rows(&ui.app.store, &s.draft, &watch).await {
+            Ok(both) => both,
+            Err(e) => return library_unreadable(&e),
+        };
     let delay = s.config.watchlist.removal_delay_secs;
     let leaving = rows.iter().filter(|r| r.choice.lists.is_empty()).count();
     // Sending the table clears `finished_submitted`, so the finished titles screen is due again.
-    let next = next_at_confirm(ui, s, now, true).await;
+    // A forecast from the table as drawn (`next_at_confirm`).
+    let next = next_at_confirm(Some(!offered.is_empty()), s.draft.settings_done);
     let heading = match rows.len() {
         0 => "Nothing is in the library yet".to_string(),
         1 => "1 title is already in the library".to_string(),
@@ -1442,47 +1445,55 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
     )
 }
 
-/// What the "Finished titles" screen offers for the draft as it is: its rows, none when it has
-/// nothing to offer, or the page that says what could not be read.
-async fn finished_offer(
-    ui: &UiService,
-    s: &Setup,
-    now: u64,
-) -> Result<Vec<setup::FinishedRow>, Box<Response<Body>>> {
-    let watch = watch_reading(ui, s, now)
-        .await
-        .map_err(|_| Box::new(unreadable(s, Screen::Finished)))?;
-    setup::finished_rows(&ui.app.store, &s.draft, &watch)
-        .await
-        .map_err(|e| Box::new(library_unreadable(&e)))
+/// The label of a button that leads to what `GET /ui/setup` shows at `Confirm` (finding 30 of the
+/// audit). `offers` is whether the finished titles screen would offer a title, worked out by the
+/// test [`finished_page`] uses (`setup::finished_rows`), and false when that screen is not due;
+/// `None` when that cannot be known without a request. The label is then "Save and continue
+/// setup", which forecasts nothing. Otherwise it is "Next: finished titles" while that screen
+/// offers a title, "Next: settings" until the settings are accepted, and "Next: confirm".
+///
+/// The label is a forecast from the page as it was drawn, and the next screen can differ: when
+/// the form is sent with other values than it was drawn with (other ticks on the library table
+/// change what the finished titles screen offers, and a connection's save that switches the debrid
+/// account or the Jellyfin server takes the draft back to the library or the users step), when
+/// another tab changes the draft meanwhile, or when the watch reading is taken again and reads
+/// otherwise.
+fn next_at_confirm(offers: Option<bool>, settings_done: bool) -> &'static str {
+    match offers {
+        None => "Save and continue setup",
+        Some(true) => "Next: finished titles",
+        Some(false) if !settings_done => "Next: settings",
+        Some(false) => "Next: confirm",
+    }
 }
 
-/// The label of a button that leads to what `GET /ui/setup` shows at `Confirm` (finding 30 of the
-/// audit): "Next: finished titles" while that screen is due (`finished_due`) and has a title to
-/// offer, by the test [`finished_page`] uses, else "Next: settings" until the settings are
-/// accepted, else "Next: confirm". A read that fails counts as a title to offer, since the page
-/// then tries that screen first and says what could not be read there.
-async fn next_at_confirm(ui: &UiService, s: &Setup, now: u64, finished_due: bool) -> &'static str {
-    let offers = finished_due
-        && !finished_offer(ui, s, now)
-            .await
-            .is_ok_and(|rows| rows.is_empty());
-    if offers {
-        "Next: finished titles"
-    } else if !s.draft.settings_done {
-        "Next: settings"
-    } else {
-        "Next: confirm"
-    }
+/// Whether the finished titles screen would offer a title, from a watch reading already held and
+/// still [`reusable`], and the store, with no request to Jellyfin or TMDB. `None` when no such
+/// reading is held, when another request holds its lock (it is not waited for), or when the store
+/// cannot be read.
+async fn held_offer(ui: &UiService, s: &Setup) -> Option<bool> {
+    let watch = {
+        let held = ui.setup_watch.try_lock().ok()?;
+        let held = held.as_ref()?;
+        reusable(held, &s.draft, tokio::time::Instant::now()).then(|| held.watch.clone())?
+    };
+    setup::finished_rows(&ui.app.store, &s.draft, &watch)
+        .await
+        .ok()
+        .map(|rows| !rows.is_empty())
 }
 
 /// The "Finished titles" screen, between the library step and the confirmation: the table the
 /// admin's finished titles page shows (`pages::finished`), drawn from the draft, every row ticked.
 /// `None` when it has nothing to offer, and the confirmation is shown instead.
 async fn finished_page(ui: &UiService, s: &Setup, now: u64) -> Option<Response<Body>> {
-    let offered = match finished_offer(ui, s, now).await {
+    let watch = match watch_reading(ui, s, now).await {
+        Ok(watch) => watch,
+        Err(_) => return Some(unreadable(s, Screen::Finished)),
+    };
+    let offered = match setup::finished_rows(&ui.app.store, &s.draft, &watch).await {
         Ok(rows) => rows,
-        Err(page) => return Some(*page),
+        Err(e) => return Some(library_unreadable(&e)),
     };
     if offered.is_empty() {
         return None;

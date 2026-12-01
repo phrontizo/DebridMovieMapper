@@ -3,7 +3,7 @@
 //! routes, the draft and the rest of setup are the parent's.
 
 use super::{
-    back_button, draft_not_stored, next_at_confirm, save, setup_page, store_draft,
+    back_button, draft_not_stored, held_offer, next_at_confirm, save, setup_page, store_draft,
     store_draft_as_is, Screen, Setup, CONNECTIONS, SETTINGS, SETUP,
 };
 use crate::app_state::{AppState, SettingsNotChanged};
@@ -33,10 +33,11 @@ pub(crate) const SETUP_OPEN: &str =
     "Until setup is finished, anyone who can reach this page can enter or change these connections.";
 
 /// What the connections screen is for.
+/// It names the two connections going on tests (`test_stored`): the token and the TMDB key.
 const CONNECTIONS_INTRO: &str = "DMM reads the library from Real-Debrid or TorBox and names each \
      title through TMDB, so setup needs a token for the one and a key for the other. Jellyfin is \
-     optional. If the environment set a token or key, its field says Set. Leave that field empty, \
-     and going on tests the token or key that is set.";
+     optional. If the environment set the debrid service's token or the TMDB key, its field says \
+     Set. Leave it empty to test the one that is set.";
 
 /// Beside the debrid service's token when setup cannot go on without one.
 pub(crate) const TOKEN_NEEDED: &str =
@@ -143,11 +144,12 @@ fn settings_unread(e: &AppError) -> Response<Body> {
 /// sentences setup says ([`Place::Setup`]). A secret field is drawn empty and says whether one is
 /// set; a stored connection no client could be built from says so above its group. With
 /// `problems`, the form as it was sent and why it was refused. Its button names the screen it goes
-/// on to, the one `GET /ui/setup` shows next at `now`.
+/// on to, as a forecast from the draft as drawn (`next_at_confirm`). Drawing it sends no request:
+/// at the confirm step, while the finished titles screen is due, the label comes from a watch
+/// reading already held ([`held_offer`]), and with none it says "Save and continue setup".
 pub(super) async fn connections_screen(
     ui: &UiService,
     s: &Setup,
-    now: u64,
     status: StatusCode,
     problems: Option<&Problems<'_>>,
 ) -> Response<Body> {
@@ -167,7 +169,14 @@ pub(super) async fn connections_screen(
         SetupStep::Admin | SetupStep::Users => "Next: users",
         SetupStep::Trakt => "Next: Trakt lists",
         SetupStep::Library => "Next: existing library",
-        SetupStep::Confirm => next_at_confirm(ui, s, now, !s.draft.finished_submitted).await,
+        SetupStep::Confirm => {
+            let offers = if s.draft.finished_submitted {
+                Some(false)
+            } else {
+                held_offer(ui, s).await
+            };
+            next_at_confirm(offers, s.draft.settings_done)
+        }
     };
     setup_page(
         status,
@@ -506,7 +515,7 @@ async fn save_connections(ui: &UiService, mut s: Setup, form: &Form, now: u64) -
         return answer;
     }
     if !going_on {
-        return connections_screen(ui, &s, now, status, Some(&problems)).await;
+        return connections_screen(ui, &s, status, Some(&problems)).await;
     }
     redirect(SETUP)
 }
@@ -759,7 +768,7 @@ mod tests {
     use crate::setup::test_support::{admin, draft, own, user};
     use crate::store::title_key;
     use crate::test_loopback::Loopback;
-    use crate::ui::html::wording::assert_wording;
+    use crate::ui::html::wording::{assert_wording, assert_wording_naming, SETTINGS_NAMES};
     use crate::ui::pages::settings::{DEDUP_SENTENCE, DOWNGRADE_SENTENCE, UPGRADE_ENGINE_SENTENCE};
     use crate::ui::pages::setup::UNLINKED;
     use crate::ui::test_support::*;
@@ -1024,12 +1033,13 @@ mod tests {
     async fn the_connections_screen_says_what_it_is_for_and_where_it_goes_on_to() {
         let (f, _fakes) = at_connections(&seeded(), &[]).await;
         let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        // It names the two connections that going on tests, and no other.
         assert!(
             body.contains(
                 "DMM reads the library from Real-Debrid or TorBox and names each title through \
                  TMDB, so setup needs a token for the one and a key for the other. Jellyfin is \
-                 optional. If the environment set a token or key, its field says Set. Leave that \
-                 field empty, and going on tests the token or key that is set."
+                 optional. If the environment set the debrid service's token or the TMDB key, its \
+                 field says Set. Leave it empty to test the one that is set."
             ),
             "{body}"
         );
@@ -1041,29 +1051,112 @@ mod tests {
             field_block(&body, "provider").contains(r#"<label for="provider">Debrid service"#),
             "{body}"
         );
-        assert_wording(&body);
+        assert_wording_naming(&body, SETTINGS_NAMES);
+    }
 
-        let f = before_setup(None).await;
+    /// Two sentences the other tests check only against their constants, in their words.
+    #[test]
+    fn the_missing_token_and_the_moved_variables_read_as_written() {
+        assert_eq!(
+            TOKEN_NEEDED,
+            "Choose a debrid service and type its token: setup cannot go on without one."
+        );
+        assert_eq!(
+            NO_LONGER_NEEDED,
+            "These environment variables are set, and DMM no longer needs them: the database \
+             keeps their settings now, and the Settings page changes them. They can be taken out \
+             of the environment."
+        );
+    }
+
+    /// A button with `label`.
+    fn button(label: &str) -> String {
+        format!(r#"<button type="submit">{label}</button>"#)
+    }
+
+    /// Finding A-I1 of round 1: drawing the connections screen sends no request, whatever the
+    /// step. At the confirm step, with the finished titles screen still due and no watch reading
+    /// held, the button forecasts nothing: "Save and continue setup". A refused form, drawn again
+    /// inside the save that holds the draft lock, asks nothing either.
+    #[tokio::test]
+    async fn the_connections_screen_draws_with_no_request_and_forecasts_nothing_with_no_reading_held(
+    ) {
+        let jellyfin = fake_jellyfin(false).await;
+        let f = before_setup(Some(&jellyfin.base)).await;
+        let record = with_jellyfin(seeded(), &jellyfin, "srv-a");
+        crate::settings::save(&f.store, &record).await.unwrap();
+        own(&f.store, MediaType::Movie, 1).await;
+        let mut sam = admin();
+        sam.jellyfin = Some(("jf-sam".into(), "sam".into()));
+        let d = draft(vec![sam]);
+        assert!(!d.finished_submitted);
+        put_draft(&f.store, &d).await;
+
+        let resp = f.ui.handle(get("/ui/setup/connections")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_text(resp).await;
+        assert!(body.contains(&button("Save and continue setup")), "{body}");
+        assert!(jellyfin.heads().is_empty(), "{:?}", jellyfin.heads());
+
+        let refused = connections_form(&record, &[("scraper_min_interval_ms", "soon")]);
+        let resp = f.ui.handle(post("/ui/setup/connections", &refused)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(resp).await;
+        assert!(body.contains(&button("Save and continue setup")), "{body}");
+        assert!(jellyfin.heads().is_empty(), "{:?}", jellyfin.heads());
+    }
+
+    /// With a watch reading held and still reusable, the label names the screen that comes next,
+    /// worked out from that reading and the store, and drawing the screen still asks Jellyfin
+    /// nothing. With the finished titles screen already sent, no reading is needed.
+    #[tokio::test]
+    async fn with_a_reading_held_the_connections_screen_names_the_next_screen() {
+        let jellyfin = fake_jellyfin(false).await;
+        // Sam has played movie 1, so the finished titles screen offers it.
+        let f = before_setup(Some(&jellyfin.base)).await;
         crate::settings::save(&f.store, &seeded()).await.unwrap();
         own(&f.store, MediaType::Movie, 1).await;
-        let mut d = draft(vec![admin()]);
+        let mut sam = admin();
+        sam.jellyfin = Some(("jf-sam".into(), "sam".into()));
+        let d = draft(vec![sam.clone()]);
+        put_draft(&f.store, &d).await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains("<h2>Finished titles</h2>"), "{body}");
+        let asked = jellyfin.heads().len();
+        let body = body_text(f.ui.handle(get("/ui/setup/connections")).await).await;
+        assert!(body.contains(&button("Next: finished titles")), "{body}");
+        assert_eq!(jellyfin.heads().len(), asked);
+
+        // The library holds only movie 2, which nobody has played, so the screen offers nothing.
+        let jellyfin = fake_jellyfin(false).await;
+        let f = before_setup(Some(&jellyfin.base)).await;
+        crate::settings::save(&f.store, &seeded()).await.unwrap();
+        own(&f.store, MediaType::Movie, 2).await;
+        let mut d = draft(vec![sam]);
+        d.settings_done = false;
+        put_draft(&f.store, &d).await;
+        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
+        assert!(body.contains(r#"action="/ui/setup/settings""#), "{body}");
+        let asked = jellyfin.heads().len();
+        let body = body_text(f.ui.handle(get("/ui/setup/connections")).await).await;
+        assert!(body.contains(&button("Next: settings")), "{body}");
+        d.settings_done = true;
         put_draft(&f.store, &d).await;
         let body = body_text(f.ui.handle(get("/ui/setup/connections")).await).await;
-        assert!(
-            body.contains(r#"<button type="submit">Next: confirm</button>"#),
-            "{body}"
-        );
+        assert!(body.contains(&button("Next: confirm")), "{body}");
+        assert_eq!(jellyfin.heads().len(), asked);
+
+        // The finished titles screen already sent: the next screen is known with no reading.
+        let jellyfin = fake_jellyfin(false).await;
+        let f = before_setup(Some(&jellyfin.base)).await;
+        crate::settings::save(&f.store, &seeded()).await.unwrap();
+        let mut d = draft(vec![admin()]);
+        d.finished_submitted = true;
         d.settings_done = false;
         put_draft(&f.store, &d).await;
         let body = body_text(f.ui.handle(get("/ui/setup/connections")).await).await;
-        assert!(
-            body.contains(r#"<button type="submit">Next: settings</button>"#),
-            "{body}"
-        );
-        assert!(
-            !body.contains(r#"<button type="submit">Next</button>"#),
-            "{body}"
-        );
+        assert!(body.contains(&button("Next: settings")), "{body}");
+        assert!(jellyfin.heads().is_empty(), "{:?}", jellyfin.heads());
     }
 
     /// Decision 1 of Task 10: no user exists before setup is finished, so rule 17 does not apply

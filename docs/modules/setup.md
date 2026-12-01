@@ -103,12 +103,13 @@ Because all four go through `plan`, the table, the finished titles screen, the s
 - The IMDB id of every stored Trakt row, mapped or skipped, goes to the title record.
 
 `library_rows` returns a `LibraryRow` for each title in the library, sorted by title, with its suggestion and the choice the confirmation would use.
-The title and year come from the title record, else from what the owned copies were identified as, else "Title not known yet" (`ui::model::UNKNOWN_TITLE`), the name every page gives a title whose name is not known.
+The title and year come from the title record, else from what the owned copies were identified as, else "Title not known yet" (`titles::UNKNOWN_TITLE`), the name every page gives a title whose name is not known.
 
 `finished_rows` returns a `FinishedRow` for each title in the library that the finished titles screen offers, sorted and named as `library_rows` sorts and names them, with the ids of its listers.
 It applies `watchlist::offered_as_finished` to the entries the plan would make: the listers are the lists the table chose for the title, "keep forever" is its row's mark, and every entry has origin `Setup` or `Trakt`.
 The watch state is the plan's (the reading with the mapped Trakt rows), and the users are the draft's.
 It fails when the read the plan makes fails, as `library_rows` does.
+`library_and_finished_rows` gives both from one read and one plan, for the library step, whose table and button come from the same reading.
 
 `summarise` returns a `SetupSummary`: how many titles in the library go on a list, how many leave, when those are removed (`now` plus `REMOVAL_DELAY_SECS`), and what will be fetched.
 `movies_to_fetch` counts the listed movies the library does not hold.

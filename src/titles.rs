@@ -8,6 +8,10 @@ use tracing::debug;
 /// A cached record younger than this is served without asking TMDB again.
 pub const TITLE_MAX_AGE_SECS: u64 = 7 * 86_400;
 
+/// The name a title has where neither its record nor a copy of it gives one: the pages and setup's
+/// tables show it rather than TMDB's number for the title.
+pub const UNKNOWN_TITLE: &str = "Title not known yet";
+
 /// What a record fetched by this build holds. Version 1 added the next episode and the trailer,
 /// version 2 the aired episode count, version 3 the season of the last episode to air, and
 /// version 4 whether TMDB lists the season after it. A record below it was written before the

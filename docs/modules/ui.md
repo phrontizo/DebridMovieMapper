@@ -79,7 +79,8 @@ A `next` in the query that `http::safe_back` accepts is carried in a hidden fiel
 `POST /ui/signin` reads the form and calls `auth::sign_in` (see `auth.md`).
 Success sets the cookie and redirects to `next` when `safe_back` accepts it, and to `/ui/library` otherwise.
 `safe_back` accepts a path that starts with `/ui/` and holds no `//`, no backslash, no colon and nothing but visible ASCII.
-A browser reads `//host` and `/\host` as another site, so those are what the rule keeps out; dot segments are followed as written and stay on this site.
+A browser reads `//host` and `/\host` as another site, so those are what the rule keeps out.
+It also refuses a path with a dot segment before its query, `.` or `..` written plainly or with `%2e` for a dot in either case, since a browser follows it and `/ui/../x` would lead out of the UI to any path on this host.
 
 A failed attempt shows the form again with the name typed, never the password, and one of these lines:
 
@@ -150,9 +151,9 @@ A row ticked for a user the draft no longer has, from a table drawn before that 
 It applies to the rows the table showed, after the ticks sent with them.
 The table has no other bulk button: the finished titles screen replaced "Let the finished titles leave", and a form that still sends that button's `leave_finished` action stores the ticks it carries and stays on the table, as any action but `next` does.
 Every send of the table clears the draft's `finished_submitted`, and the button that goes on (`action=next`) moves the draft to `Confirm`, so the finished titles screen is due again each time the table goes on.
-The button names the screen it goes on to (`next_at_confirm`): "Next: finished titles" when the finished titles screen has a title to offer for the draft as the table was drawn, by the test that screen uses (`finished_offer`), "Next: settings" while the settings are not accepted, and "Next: confirm" otherwise.
-A read that fails counts as a title to offer, since `GET /ui/setup` then tries that screen first and says there what could not be read.
-A table sent with other ticks than it was drawn with can change what that screen offers, so the label is a forecast from the draft as drawn.
+The button names the screen it goes on to (`next_at_confirm`): "Next: finished titles" when the finished titles screen has a title to offer for the draft as the table was drawn, by the test that screen uses (`setup::finished_rows`), "Next: settings" while the settings are not accepted, and "Next: confirm" otherwise.
+The table and that test come from the one watch reading and the one read of the store (`setup::library_and_finished_rows`).
+The label is a forecast from the page as it was drawn, and the next screen can differ when the table is sent with other ticks than it was drawn with, when another tab changes the draft meanwhile, or when the watch reading is taken again and reads otherwise.
 Adding a user, removing one and sending the admin step again clear it too, since each changes the users the screen judges by.
 
 The finished titles screen shows the table of the admin's finished titles page (below), drawn from the draft by `setup::finished_rows`: the listers are the lists the library table chose for each title, "keep forever" is its row's mark, every lister counts as made at setup, and the watch state is the reading the library step uses.
@@ -168,10 +169,14 @@ The screen's "Back" goes to the library step, as the settings screen's and the c
 The connections screen and the settings screen (below) are drawn and saved in `pages/setup/connections.rs`, with their tests; the routes and the other screens stay in `pages/setup.rs`.
 The connections screen draws the provider and release search, TMDB and Jellyfin groups of the Settings page (below) in one form, each with `group_fields` and `Place::Setup`, under the heading "Connections".
 It says what the connections are for, and `SETUP_OPEN`: "Until setup is finished, anyone who can reach this page can enter or change these connections."
-It says what the connections are for, in `CONNECTIONS_INTRO`: "DMM reads the library from Real-Debrid or TorBox and names each title through TMDB, so setup needs a token for the one and a key for the other. Jellyfin is optional. If the environment set a token or key, its field says Set. Leave that field empty, and going on tests the token or key that is set."
+It says what the connections are for, in `CONNECTIONS_INTRO`, which names the two that going on tests: "DMM reads the library from Real-Debrid or TorBox and names each title through TMDB, so setup needs a token for the one and a key for the other. Jellyfin is optional. If the environment set the debrid service's token or the TMDB key, its field says Set. Leave it empty to test the one that is set."
 A secret field is drawn empty and says "Set" or "Not set", and a stored connection no client could be built from carries the page's note above its group (`unusable`).
-Its button names the screen it goes on to: "Next: users", "Next: Trakt lists" or "Next: existing library" for the step the draft is on, and, at `Confirm`, the label `next_at_confirm` gives with the finished titles screen due while the draft's `finished_submitted` is not set (above).
-That label takes the watch reading the finished titles screen takes, held as above, so drawing the screen at `Confirm` can read Jellyfin.
+Drawing the screen sends no request, at any step and also when a refused form is drawn again inside the save that holds the draft lock.
+Its button names the screen it goes on to: "Next: users", "Next: Trakt lists" or "Next: existing library" for the step the draft is on.
+At `Confirm`, with the finished titles screen already sent, it is "Next: settings" or "Next: confirm".
+While that screen is due, the label comes from a watch reading already held and still reusable, looked at without waiting for its lock, and from the store (`held_offer`), and reads as `next_at_confirm` gives it.
+With no such reading it is "Save and continue setup", which forecasts nothing.
+The label is a forecast from the page as drawn: a save that switches the debrid account takes the draft back to the library step, and one that changes the Jellyfin server takes a draft with a link back to the users step.
 
 `POST /ui/setup/connections` saves each group as the Settings page saves it, by `Saver::Setup` (`connection_outcome`), over the record as it is stored when that group's turn comes; a group refused saves nothing of its own, and a group that was not refused is saved.
 Three things differ from the page (decision 1 of Task 10).
@@ -331,8 +336,9 @@ When Jellyfin is configured, the page ends with a "Jellyfin webhook" section.
 It shows the full URL of the webhook, built from the scheme and `Host` of the request (`Ctx::origin`, from `http::request_origin`: https when `X-Forwarded-Proto` says so), `/ui/api/jellyfin/webhook/` and the stored secret.
 It says to add a Generic destination with that URL and to tick the notification types Playback Stop and User Data Saved, as the README does.
 Under it, one sentence says the address must be one Jellyfin can reach DMM by, with a host name DMM accepts: an IP address, a single-label name, or a name listed in `UI_ALLOWED_HOSTS`.
-First-start setup stores the secret, so only a read that fails or a row that is empty leaves none.
-The section then says why it shows no URL and what the admin can do: "The webhook has no address, because the secret that first-start setup stored for it could not be read. Reload this page to read it again. Until then, DMM learns what was watched at each read of Jellyfin."
+First-start setup stores the secret, so only a read that fails, a row that does not decode or a row that is empty or missing leaves none.
+The store logs a read that fails and a row that does not decode at error, and nothing in the UI writes the secret again.
+The section then says why it shows no URL, what the admin can do, and what is left when a reload does not help: "The webhook has no address, because the secret that first-start setup stored for it could not be read. Reload this page to read it again. If a reload does not help, the secret is missing or damaged, and no page here can make a new one; a damaged one leaves an error in the log. Without the webhook, DMM learns what was watched at each read of Jellyfin."
 Only an admin sees the page, and like every UI page it carries `Cache-Control: no-store`, so the browser does not keep the secret.
 `.users .webhook` in `app.css` lets the long URL wrap on a narrow screen.
 
@@ -364,9 +370,10 @@ Each leaves a `LeftReason::Finished` record, and a title that no user lists then
 When it took any entry off, it then wakes the reconcile job and the episode monitor (`AppState::reconcile_nudge`).
 Either way it redirects to `/ui/finished?taken=<n>&skipped=<m>`.
 The page then says, of the admin who sent it, "You took 1 title off the lists. If the library holds it, it leaves on 6 Dec." or "You took 3 titles off the lists. Those the library holds leave it on 6 Dec.", or "You took no title off the lists.", with the date from the page's time.
-When some ticked titles were skipped, a second sentence says why, in the words of the page's introduction: "1 title was left on the lists: since this page was drawn, someone started it, added it, kept it forever, or it is a show that is still running." or "2 titles were left on the lists: since this page was drawn, for each of them someone started it, added it, kept it forever, or it is a show that is still running."
+When some ticked titles were skipped, a second sentence gives the cause that always holds, then the common ways it comes about: "1 title was left on the lists: when you pressed the button it no longer met this page's conditions. Since you opened the page, someone may have started it, added it or kept it forever, or a new episode may have aired." or, for more, "2 titles were left on the lists: when you pressed the button they no longer met this page's conditions. Since you opened the page, someone may have started them, added them or kept them forever, or a new episode may have aired."
+The notice stands above the page's introduction, which states the conditions, and a page with nothing left to offer has no introduction, so the sentence speaks of "this page's conditions" rather than of conditions above or below it.
 The count of taken titles is of the titles that passed the rule, so a title whose entry changed in the moment between the read and the write is counted as taken although the store left it.
-The count of skipped titles is of the ticked titles that failed the rule and that a list still holds, so a title every lister took off since the page was drawn is counted neither way.
+The count of skipped titles is of the ticked titles that failed the rule and that a list still holds, so a title every lister took off since the page was drawn is counted neither way, and the log line gives it as a count of its own.
 The form is read up to `MAX_SETUP_FORM_BYTES`, since it sends a field for every title the page offers.
 A store failure answers 500 with "The change could not be saved. Try again.", the store's own text going to the log at warn.
 The log line of a POST gives the counts only.
@@ -596,7 +603,7 @@ A page with no title says why in a sentence of its own for its filter, with "Sea
 Every signed-in user sees every title and who lists it.
 `model::load_library` reads the lists with `Store::list_snapshot`, so a failed read gives a 503 page ("The library could not be read. Try again.") and no card, never titles shown as on no list.
 The page lists every title the library holds and every listed title, plus the items the library could not identify.
-A title with no title record is named as one of its copies was identified, as the setup table does, and "Title not known yet" (`model::UNKNOWN_TITLE`) when there is nothing, never by its TMDB number.
+A title with no title record is named as one of its copies was identified, as the setup table does, and "Title not known yet" (`titles::UNKNOWN_TITLE`, which `model` uses) when there is nothing, never by its TMDB number.
 The watchlist's left lines, the finished titles table and a title's page name such a title the same way.
 
 `model::status_of` gives each title one status, the first rule that matches.
@@ -749,10 +756,11 @@ An admin also gets a form that puts the title on the list of another user who do
 The list routes refuse a user who is not an admin and names someone else, whatever the page shows.
 
 "What the library holds" has one line per owned copy, the best first by `release::quality_rank`.
-A movie copy reads "Film · 4K Remux · fetched by DMM", and a show copy "13 episodes, seasons 1 to 2 · 1080p BluRay · added at the debrid service".
+A movie copy reads "Film · 4K Remux · fetched for a list", and a show copy "13 episodes, seasons 1 to 2 · 1080p BluRay · not fetched for a list".
 A show copy's episodes are the ones `tasks::group_owned` counts for its record: its `provides`, else its request's episode.
 One episode reads "1 episode, season 3", and a copy with none known reads "Episodes not known".
-A copy with empty provenance was "added at the debrid service", and any other was "fetched by DMM".
+A copy whose provenance has a `Watchlist` or an `InProgress` entry was "fetched for a list", and any other, with an empty provenance or one of `Manual` entries only, was "not fetched for a list".
+The line names nobody as the one who brought the copy, since the record cannot tell a user's own copy from the upgrade that replaced it (both have an empty provenance, `upgrade::superseded_provenance`), nor who added a legacy `Manual` one.
 A copy with no recorded quality is "Unknown quality".
 A `Pending` copy adds " · being fetched", and " · being fetched, 42% downloaded" when the fetch engine's last scan saw it still downloading at 42.9 percent (`AcquisitionEngine::download_progress`, by the copy's hash).
 The figure is rounded down and shown only below 100, and it can be a scan interval old: the page asks the provider nothing.
@@ -849,9 +857,12 @@ The pages keep to the words of `DESIGN.md` (Wording).
 DMM is the program, the one that looks, fetches, identifies, tries again and removes, and the pages never call it "the service" or "we".
 The About page gives its full name once, as "DebridMovieMapper (DMM)".
 The pages say "film" and never "movie", except inside a name: the folder `Movies/`, another product's name, or DebridMovieMapper.
-They never say "torrent", "cached", "provider" or "the UI", say "debrid" only in "the debrid service", name a title whose name is not known "Title not known yet" and never by its TMDB number, and never mention IMDB.
+They never say "torrent", "cached", "the provider" or "the UI", and a place where something was done on a page reads "here".
+They say "debrid" only in "the debrid service", name a title whose name is not known "Title not known yet" and never by its TMDB number, and never mention IMDB.
 The Settings page, setup's connections screen and the About page may name Real-Debrid and TorBox, and the About page also Torrentio, where it credits what DMM works with.
 The Settings page also says "token" and "account", since those are what the admin types; the users page speaks of Jellyfin accounts in the same way.
 The library, watchlist, title, finished titles and setup library pages say "account" nowhere.
 `html::wording::assert_wording` checks these rules on what a person reads of a page: its text, and the `title`, `alt`, `aria-label` and `placeholder` of its elements, with addresses, classes and form values left out.
-The tests of every page call it on the pages they draw.
+It refuses "provider" in any form, and lets a page use no name that holds one of the words it refuses.
+`assert_wording_naming` takes the names a page may use: `SETTINGS_NAMES` (Real-Debrid) for the Settings page and setup's connections screen, and `ABOUT_NAMES` (DebridMovieMapper, Real-Debrid and Torrentio) for the About page.
+The tests of every page call one of them on the pages they draw, the pages that answer a failure included.

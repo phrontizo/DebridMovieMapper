@@ -981,6 +981,7 @@ mod tests {
             body.contains("The library could not be read. Try again."),
             "{body}"
         );
+        assert_wording(&body);
         assert!(f.store.all_list_entries().await.is_empty());
     }
 
@@ -1147,6 +1148,7 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
             let body = body_text(resp).await;
             assert!(body.contains("That user no longer exists."), "{body}");
+            assert_wording(&body);
             assert_eq!(f.lists().await, before, "{path}");
         }
     }
@@ -1366,6 +1368,17 @@ mod tests {
                 "/ui/watchlist",
                 "Go to your watchlist.",
             ),
+            // Finding L-M4 of round 1: a dot segment, plain or percent-encoded, is no way back.
+            (
+                "media_type=m&tmdb_id=abc&back=/ui/../evil",
+                "/ui/watchlist",
+                "Go to your watchlist.",
+            ),
+            (
+                "media_type=m&tmdb_id=abc&back=/ui/%252e%252E/evil",
+                "/ui/watchlist",
+                "Go to your watchlist.",
+            ),
             ("media_type=%FF", "/ui/watchlist", "Go to your watchlist."),
         ] {
             let resp = f.post("/ui/list/add", form).await;
@@ -1378,6 +1391,7 @@ mod tests {
                 "{form}: {body}"
             );
             assert!(!body.contains("evil"), "{form}: {body}");
+            assert_wording(&body);
         }
     }
 
@@ -1396,6 +1410,7 @@ mod tests {
             ),
             "{body}"
         );
+        assert_wording(&body);
         assert!(f.store.all_list_entries().await.is_empty());
         assert!(!woken.has_changed().unwrap());
     }
@@ -1648,6 +1663,7 @@ mod tests {
         );
         assert!(body.contains(r#"href="/ui/watchlist""#), "{body}");
         assert!(!body.contains("Alpha"), "{body}");
+        assert_wording(&body);
     }
 
     #[tokio::test]
@@ -1716,6 +1732,9 @@ mod tests {
         .await;
         // Foxtrot: removed, and Jo alone still lists it.
         change(vec![remove(MediaType::Movie, 6)], now - day).await;
+        // Movie 7: no title record and no copy, removed four days ago.
+        list(&f.store, &f.sam, MediaType::Movie, 7, false).await;
+        change(vec![remove(MediaType::Movie, 7)], now - 4 * day).await;
 
         let (status, body) = f.page().await;
         assert_eq!(status, StatusCode::OK);
@@ -1723,6 +1742,19 @@ mod tests {
             body.contains("<h2>Left your list in the last 7 days</h2>"),
             "{body}"
         );
+        // A title whose name is not known reads so, never as its TMDB number (finding 23).
+        let unknown = left_line(&body, "Title not known yet").expect("movie 7's line");
+        assert!(
+            unknown.contains(r#"<span class="name">Title not known yet</span>"#),
+            "{unknown}"
+        );
+        assert!(
+            unknown.contains(&format!("You removed it on {}.", short_date(now - 4 * day))),
+            "{unknown}"
+        );
+        assert!(puts_back(unknown, "m", 7), "{unknown}");
+        assert!(!body.contains("TMDB 7"), "{body}");
+        assert_wording(&body);
         let alpha = left_line(&body, "Alpha").expect("Alpha's line");
         assert!(
             alpha.contains(&format!("You removed it on {}.", short_date(now - 2 * day))),
@@ -1817,6 +1849,7 @@ mod tests {
         assert!(card_of(&body, "Alpha").contains(SAYS), "{body}");
         assert!(card_of(&body, "Bravo").contains(SAYS), "{body}");
         assert!(!card_of(&body, "Charlie").contains(SAYS), "{body}");
+        assert_wording(&body);
 
         let resp = f
             .post("/ui/list/keep", "media_type=m&tmdb_id=1&keep=0")
@@ -1949,23 +1982,16 @@ mod tests {
         // Every origin, as the ending of the sentence that gives the day it was added, which says
         // the day once, for the reader's own entry and for another user's.
         let day = crate::ui::model::short_date(NOV_2);
-        for (origin, ending, yours, theirs) in [
-            (EntryOrigin::Ui, "added here", "added here", "added here"),
+        for (origin, yours, theirs) in [
+            (EntryOrigin::Ui, "added here", "added here"),
             (
                 EntryOrigin::StartedWatching,
                 "added when you started watching it",
-                "added when you started watching it",
                 "added when they started watching it",
             ),
-            (
-                EntryOrigin::Trakt,
-                "added from Trakt",
-                "added from Trakt",
-                "added from Trakt",
-            ),
+            (EntryOrigin::Trakt, "added from Trakt", "added from Trakt"),
             (
                 EntryOrigin::Setup,
-                "added when DMM was set up",
                 "added when DMM was set up",
                 "added when DMM was set up",
             ),
@@ -1973,12 +1999,11 @@ mod tests {
                 EntryOrigin::DirectAdd,
                 "because it was added at the debrid service",
                 "because it was added at the debrid service",
-                "because it was added at the debrid service",
             ),
         ] {
             let e = entry(origin, NOV_2);
-            assert_eq!(origin_text(&e, Whose::Yours), yours, "{ending}");
-            assert_eq!(origin_text(&e, Whose::Theirs), theirs, "{ending}");
+            assert_eq!(origin_text(&e, Whose::Yours), yours, "{yours}");
+            assert_eq!(origin_text(&e, Whose::Theirs), theirs, "{theirs}");
             assert_eq!(
                 listed_since(&e, Whose::Yours, "your list"),
                 format!("On your list since {day}, {yours}."),

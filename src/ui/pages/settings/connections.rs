@@ -1401,6 +1401,86 @@ mod tests {
     /// The account ids, which no response and no log line may hold.
     const ACCOUNT_IDS: [&str; 3] = ["7340001", "7340002", "7340003"];
 
+    /// The sentences of a move and of its confirmation, in their words: the other tests check each
+    /// against its constant or function, so a change of words shows here.
+    #[test]
+    fn the_sentences_of_a_move_read_as_written() {
+        assert_eq!(
+            CONFIRMATION_GONE,
+            "That confirmation can no longer be used: it was used already, it is more than ten \
+             minutes old, it is another admin's, or DMM does not know it, as after a restart. \
+             Nothing was changed."
+        );
+        assert_eq!(
+            MOVE_BUSY,
+            "The library was busy for 45 seconds, so it was not moved and nothing was saved. Save \
+             the debrid service form again to be asked once more."
+        );
+        assert_eq!(
+            SERVER_MOVE_DONE,
+            "DMM now uses the new Jellyfin server. What each linked user has watched is written \
+             to it over the next syncs, for every item it holds."
+        );
+        assert_eq!(
+            SERVER_MOVE_UNREAD,
+            "The new Jellyfin server did not give its users, so DMM did not move to it and \
+             nothing was saved. Save the Jellyfin form again to be asked once more."
+        );
+        assert_eq!(
+            SERVER_MOVE_OTHER,
+            "The Jellyfin server at that address is no longer the one the form was sent for, so \
+             DMM did not move and nothing was saved. Save the Jellyfin form again."
+        );
+        assert_eq!(
+            SERVER_MOVE_BUSY,
+            "The Jellyfin sync was busy for 45 seconds, so DMM did not move to the new server and \
+             nothing was saved. Save the Jellyfin form again to be asked once more."
+        );
+        assert_eq!(
+            JELLYFIN_TOO_OLD,
+            "That Jellyfin server runs a version older than 10.9. Moving to it needs 10.9 or \
+             later, because DMM then writes what each user has watched to it, so nothing was \
+             saved."
+        );
+        assert_eq!(
+            account_move_lead("TorBox", Basis::Inferred),
+            "DMM has no record of which account the library is in, and the TorBox account this \
+             token belongs to holds half of the library's copies or fewer, so saving it moves the \
+             library to that account. Nothing has been saved yet."
+        );
+        assert_eq!(
+            server_move_lead(Basis::Known),
+            "This address and key lead to another Jellyfin server than the one DMM uses now, so \
+             saving them moves DMM to that server. Nothing has been saved yet."
+        );
+        assert_eq!(
+            server_move_lead(Basis::Inferred),
+            "DMM has no record of which Jellyfin server it uses now, so it cannot tell whether \
+             this address and key lead to the same one, and saving them moves DMM to the server \
+             they lead to. Nothing has been saved yet."
+        );
+        let points = account_move_points("TorBox");
+        assert_eq!(
+            points[0],
+            "DMM notes every copy in the library: its release, its title and the episodes it \
+             holds. A copy of a title that is leaving is not noted, so it is not brought over."
+        );
+        assert_eq!(
+            points[2],
+            "It asks the new account for each noted release in turn, as fast as TorBox allows. A \
+             release the new account supplies is checked like any release that is fetched, and \
+             takes the place the old copy had: the same title and the same episodes."
+        );
+        assert_eq!(
+            points[4],
+            "Whatever the new account already holds joins the library, as a copy added at the \
+             debrid service does."
+        );
+        for point in &points {
+            crate::ui::html::wording::assert_wording(&format!("<p>{point}</p>"));
+        }
+    }
+
     /// A fake Jellyfin server whose id is `id`. It takes the keys `jf-key` and `jf-new`, refuses
     /// any other with a 401, lists one user and gives its information, and answers any other read
     /// with an empty list.
