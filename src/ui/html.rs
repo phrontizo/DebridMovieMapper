@@ -10,8 +10,8 @@ use maud::{html, Markup, DOCTYPE};
 /// The navigation entry a page belongs to, shown as the current one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Nav {
-    Library,
     Watchlist,
+    Library,
     Search,
     Users,
     Finished,
@@ -19,10 +19,11 @@ pub(crate) enum Nav {
     None,
 }
 
-/// A whole page around `body`. With a signed-in `user`, the page opens with the navigation (Users,
-/// Finished titles and Settings for an admin only), the user's name and a sign-out button. Every
-/// value is escaped by `maud`. The page links the stylesheet and the script of its own build, by
-/// the fingerprint of their content (`ui::app_css_href`).
+/// A whole page around `body`. With a signed-in `user`, the page opens with the navigation, the
+/// user's own watchlist first and then the library (Users, Finished titles and Settings for an
+/// admin only), the user's name and a sign-out button. Every value is escaped by `maud`. The page
+/// links the stylesheet and the script of its own build, by the fingerprint of their content
+/// (`ui::app_css_href`).
 pub(crate) fn layout(title: &str, user: Option<&UserRecord>, active: Nav, body: Markup) -> Markup {
     html! {
         (DOCTYPE)
@@ -38,8 +39,8 @@ pub(crate) fn layout(title: &str, user: Option<&UserRecord>, active: Nav, body: 
                 @if let Some(user) = user {
                     header.bar {
                         nav aria-label="Main" {
-                            (nav_link("/ui/library", "Library", active == Nav::Library))
                             (nav_link("/ui/watchlist", "My watchlist", active == Nav::Watchlist))
+                            (nav_link("/ui/library", "Library", active == Nav::Library))
                             (nav_link("/ui/search", "Search", active == Nav::Search))
                             @if user.role == Role::Admin {
                                 (nav_link("/ui/users", "Users", active == Nav::Users))
@@ -197,6 +198,14 @@ fn card_markup(card: &Card, back: &str) -> Markup {
                         " " span.year { "(" (year) ")" }
                     }
                 }
+                // The viewer's progress is the card's main fact, so it comes first; then what is
+                // coming of a running show.
+                @if let Some(progress) = &card.progress {
+                    p.progress { (progress.text) }
+                }
+                @if let Some(coming) = &card.coming {
+                    p.coming { (coming) }
+                }
                 p.reason { (card.reason) }
                 @if let Some(detail) = &card.detail {
                     p.detail { (detail) }
@@ -269,10 +278,11 @@ pub(crate) mod wording {
 
     /// The names the Settings page and setup's connections screen may use, where the admin chooses
     /// the debrid service.
-    pub(crate) const SETTINGS_NAMES: &[&str] = &["Real-Debrid"];
+    pub(crate) const SETTINGS_NAMES: &[&str] = &["Real-Debrid", "TorBox"];
 
     /// The names the About page may use: DMM's full name, given once, and the services it credits.
-    pub(crate) const ABOUT_NAMES: &[&str] = &["DebridMovieMapper", "Real-Debrid", "Torrentio"];
+    pub(crate) const ABOUT_NAMES: &[&str] =
+        &["DebridMovieMapper", "Real-Debrid", "TorBox", "Torrentio"];
 
     /// Each rule what a person reads of `body` breaks, on a page that names nothing
     /// ([`breaks_naming`]).
@@ -283,17 +293,26 @@ pub(crate) mod wording {
     /// Each rule what a person reads of `body` breaks. "The library" is what is held, "the debrid
     /// service" is TorBox or Real-Debrid, and DMM is the program, so a page never says "the
     /// service", "we" or "our", "the UI", "provider", "torrent" or "cached", and says "debrid" only
-    /// in "the debrid service". It says "film", never "movie". A title is never named by its TMDB
-    /// number, and IMDB is never mentioned. `names` are the names this page may use although they
-    /// hold one of those words, such as Real-Debrid on the Settings page ([`SETTINGS_NAMES`]) or
-    /// DebridMovieMapper on the About page ([`ABOUT_NAMES`]); every other page passes none.
+    /// in "debrid service", with "the" before it or without, as a heading or a label has it. It
+    /// names neither TorBox nor Real-Debrid, and says "film", never "movie". A title is never named
+    /// by its TMDB number, and IMDB is never mentioned. `names` are the names this page may use
+    /// although they are, or hold, one of those words, such as TorBox and Real-Debrid on the
+    /// Settings page ([`SETTINGS_NAMES`]) or DebridMovieMapper on the About page
+    /// ([`ABOUT_NAMES`]); every other page passes none.
     pub(crate) fn breaks_naming(body: &str, names: &[&str]) -> Vec<String> {
         let text = readable(body);
         let named = names.iter().fold(text.to_lowercase(), |text, name| {
             text.replace(&name.to_lowercase(), "")
         });
         let mut broken = Vec::new();
-        for word in ["torrent", "cached", "the service", "provider", "imdb"] {
+        for word in [
+            "torrent",
+            "cached",
+            "the service",
+            "provider",
+            "imdb",
+            "torbox",
+        ] {
             if named.contains(word) {
                 broken.push(format!("says {word:?}"));
             }
@@ -339,9 +358,10 @@ pub(crate) mod wording {
     #[test]
     fn the_wording_rules_read_the_text_and_not_the_markup() {
         // Addresses, classes and form values are not read: a filter link, the debrid service
-        // form's route, its heading id and its stored value say nothing.
+        // form's route, its heading id and its stored values say nothing.
         let page = r#"<a class="pill" href="/ui/library?show=movies">Films</a>
-            <form action="/ui/settings/debrid"><option value="realdebrid">TorBox</option>
+            <form action="/ui/settings/debrid"><option value="realdebrid">Choose</option>
+            <input type="hidden" name="provider" value="TorBox">
             </form><p>The debrid service could not be read. DMM tries again.</p>
             <h2 id="debrid-heading">Debrid service</h2>"#;
         assert_eq!(breaks(page), Vec::<String>::new());
@@ -355,8 +375,13 @@ pub(crate) mod wording {
     fn a_name_passes_only_on_a_page_given_leave_to_use_it() {
         for (text, names) in [
             ("<option>Real-Debrid</option>", SETTINGS_NAMES),
+            ("<option>TorBox</option>", SETTINGS_NAMES),
             (
                 "<p>DebridMovieMapper (DMM) finds releases through a Torrentio addon.</p>",
+                ABOUT_NAMES,
+            ),
+            (
+                "<p>DMM works with Real-Debrid or TorBox as the debrid service.</p>",
                 ABOUT_NAMES,
             ),
         ] {
@@ -380,6 +405,8 @@ pub(crate) mod wording {
             ("A cached torrent", "torrent"),
             ("TMDB 603", "TMDB"),
             ("It has no IMDB id", "IMDB"),
+            // Only the Settings page, setup's connections screen and About may name the service.
+            ("TorBox could not be reached.", "TorBox"),
         ] {
             let broken = breaks(&format!("<p>{text}</p>"));
             assert!(
@@ -416,7 +443,31 @@ mod tests {
             on_my_list: true,
             kept_by_me: true,
             notes: Vec::new(),
+            progress: None,
+            coming: None,
         }
+    }
+
+    /// The viewer's progress is the first line under the title's name, and what is coming of a
+    /// running show the next; a card without them has neither line (finding 17).
+    #[test]
+    fn the_progress_is_the_first_line_under_the_name_and_what_is_coming_the_next() {
+        let mut c = card("Alpha", None);
+        c.progress = Some(crate::ui::model::Progress {
+            stage: crate::ui::model::Stage::Continuing,
+            text: "4 of 10 watched".into(),
+        });
+        c.coming = Some("S01E05 airs on 3 Dec 2026".into());
+        let out = title_list(&[c], "/ui/watchlist").into_string();
+        assert!(
+            out.contains(
+                r#"(2010)</span></h3><p class="progress">4 of 10 watched</p><p class="coming">S01E05 airs on 3 Dec 2026</p><p class="reason">"#
+            ),
+            "{out}"
+        );
+        let out = title_list(&[card("Alpha", None)], "/ui/watchlist").into_string();
+        assert!(!out.contains(r#"class="progress""#), "{out}");
+        assert!(!out.contains(r#"class="coming""#), "{out}");
     }
 
     /// The forms in `out`, each from its opening tag to its closing one.
@@ -594,6 +645,44 @@ mod tests {
         let out = title_list(&[c], "/ui/library").into_string();
         assert!(out.contains(r#"<div class="poster"><img "#), "{out}");
         assert!(!out.contains("<a "), "{out}");
+    }
+
+    /// Each rule of the stylesheet, its comments left out: its selectors, and its declarations.
+    fn rules(css: &str) -> Vec<(String, String)> {
+        let css = regex::Regex::new(r"(?s)/\*.*?\*/")
+            .unwrap()
+            .replace_all(css, "");
+        css.split('}')
+            .filter_map(|rule| rule.split_once('{'))
+            .map(|(selectors, body)| (selectors.trim().to_string(), body.to_string()))
+            .collect()
+    }
+
+    /// The viewer's progress is the card's main fact: in the text colour, where the lines of
+    /// bookkeeping are dimmed, and shown in the grid as in the rows (finding 17).
+    #[test]
+    fn the_progress_line_is_in_the_text_colour_and_shows_in_both_views() {
+        let css = crate::ui::APP_CSS;
+        let rules = rules(css);
+        let rule = |selector: &str| {
+            rules
+                .iter()
+                .find(|(s, _)| s.split(',').any(|s| s.trim() == selector))
+                .map(|(_, body)| body.as_str())
+                .unwrap_or_else(|| panic!("no rule for {selector}"))
+        };
+        assert!(!rule(".titles .progress").contains("color"));
+        for bookkeeping in [".titles .reason", ".titles .coming", ".titles .note"] {
+            assert!(
+                rule(bookkeeping).contains("color: var(--text-dim)"),
+                "{bookkeeping}"
+            );
+        }
+        for (selectors, body) in &rules {
+            if body.contains("display: none") || body.contains("color: var(--text-dim)") {
+                assert!(!selectors.contains(".progress"), "{selectors}");
+            }
+        }
     }
 
     #[test]

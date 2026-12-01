@@ -12,13 +12,12 @@ use crate::titles::{ensure_title, TitleRecord};
 use crate::ui::html::{layout, list_form, title_list, view_switch, Nav};
 use crate::ui::http::{page, read_form, redirect, safe_back, Form, FormError, MAX_FORM_BYTES};
 use crate::ui::model::{
-    load_library, possessives, short_date, Card, CardStatus, Library, UNKNOWN_TITLE,
+    load_library, possessives, short_date, Card, CardStatus, Library, Stage, UNKNOWN_TITLE,
 };
 use crate::ui::Ctx;
 use crate::users::{user_changes_guard, Role, UserError, UserRecord};
 use crate::vfs::MediaType;
-use crate::wanted::is_regular_episode;
-use crate::watch_state::{TitleWatch, MOVIE_ITEM};
+use crate::watch_state::TitleWatch;
 use crate::watchlist::{
     counts_as_finished, movie_entry_finished, new_entry, show_probably_finished_from, EntryOrigin,
     LeftReason, LeftRecord, ListChange, ListEntry,
@@ -356,10 +355,10 @@ struct LeftLine {
 }
 
 /// Answer `GET /ui/watchlist`: the signed-in user's entries in the shared title list, each with
-/// their progress and how it got there, then the titles that left their list in the last seven
-/// days.
+/// their progress, in four groups by how far they have got ([`Stage`]), then the titles that left
+/// their list in the last seven days.
 pub(crate) async fn handle(ctx: Ctx) -> Response<Body> {
-    let library = match load_library(&ctx.app, &ctx.config).await {
+    let library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
         Ok(library) => library,
         Err(e) => {
             warn!("The watchlist page could not read the library: {e}");
@@ -371,7 +370,9 @@ pub(crate) async fn handle(ctx: Ctx) -> Response<Body> {
             );
         }
     };
-    let cards = my_cards(&ctx, &library).await;
+    let cards = my_cards(&ctx, &library);
+    let count = cards.len();
+    let groups = grouped(cards);
     let left = left_lines(&ctx, &library).await;
     page(
         StatusCode::OK,
@@ -381,17 +382,22 @@ pub(crate) async fn handle(ctx: Ctx) -> Response<Body> {
             Nav::Watchlist,
             html! {
                 h1 { "My watchlist" }
-                @if cards.is_empty() {
+                @if count == 0 {
                     p.dim {
                         "Nothing is on your list yet. " a href="/ui/search" { "Search" }
                         " for a film or show to add it."
                     }
                 } @else {
                     div.toolbar {
-                        span.dim { (count_text(cards.len())) }
+                        span.dim { (count_text(count)) }
                         (view_switch())
                     }
-                    (title_list(&cards, WATCHLIST))
+                    @for (stage, cards) in &groups {
+                        section.group {
+                            h2 { (stage.heading()) }
+                            (title_list(cards, WATCHLIST))
+                        }
+                    }
                 }
                 @if !left.is_empty() {
                     section.left {
@@ -421,10 +427,10 @@ fn count_text(n: usize) -> String {
 }
 
 /// The cards of the titles on the signed-in user's list, in the library's order, each with the
-/// user's progress and how the entry got there. A kept entry whose title the user has finished
-/// says so.
-async fn my_cards(ctx: &Ctx, library: &Library) -> Vec<Card> {
-    let store = &ctx.app.store;
+/// user's progress, which the library gives the card of every title its viewer lists. A kept entry
+/// whose title the user has finished says so. The user's watch state and the title records come
+/// from the library's one read of each, not a read for each card.
+fn my_cards(ctx: &Ctx, library: &Library) -> Vec<Card> {
     let mine: HashMap<(MediaType, u64), &ListEntry> = library
         .lists()
         .entries
@@ -433,28 +439,44 @@ async fn my_cards(ctx: &Ctx, library: &Library) -> Vec<Card> {
         .map(|e| ((e.media_type.clone(), e.tmdb_id), e))
         .collect();
     let mut cards = Vec::with_capacity(mine.len());
-    for mut card in library.cards(&ctx.user) {
-        let Some(entry) = card.title_ref.as_ref().and_then(|t| mine.get(t)) else {
+    for mut card in library.cards() {
+        let Some((title, entry)) = card
+            .title_ref
+            .clone()
+            .and_then(|t| mine.get(&t).map(|e| (t, *e)))
+        else {
             continue;
         };
-        let (media_type, id) = (entry.media_type.clone(), entry.tmdb_id);
-        let watch = store
-            .get_watch(ctx.user.id.clone(), media_type.clone(), id)
-            .await;
-        let record = match media_type {
-            MediaType::Show => store.get_title(MediaType::Show, id).await,
+        let record = match title.0 {
+            MediaType::Show => library.record(&title),
             MediaType::Movie => None,
         };
-        card.notes
-            .push(progress_text(media_type, watch.as_ref(), record.as_ref()));
-        card.notes
-            .push(listed_since(entry, Whose::Yours, "your list"));
-        if entry.keep_forever && finished(entry, watch.as_ref(), record.as_ref()) {
+        if entry.keep_forever && finished(entry, library.watch(&title), record) {
             card.notes.push(KEPT_FINISHED.to_string());
         }
         cards.push(card);
     }
     cards
+}
+
+/// `cards` in the groups of the page, each in the order it came in: the groups in
+/// [`Stage::IN_ORDER`], and a group with no card left out. A card's group is the one its
+/// progress gives (`model::progress`), from the facts its progress line says.
+fn grouped(cards: Vec<Card>) -> Vec<(Stage, Vec<Card>)> {
+    let mut groups: Vec<(Stage, Vec<Card>)> =
+        Stage::IN_ORDER.iter().map(|s| (*s, Vec::new())).collect();
+    for card in cards {
+        // Every card here is of a title the viewer lists, so the library gave it a progress.
+        let stage = card
+            .progress
+            .as_ref()
+            .map_or(Stage::NotStarted, |p| p.stage);
+        if let Some((_, group)) = groups.iter_mut().find(|(s, _)| *s == stage) {
+            group.push(card);
+        }
+    }
+    groups.retain(|(_, group)| !group.is_empty());
+    groups
 }
 
 /// Whether `entry` would come off as finished were it not kept forever, counting the plays the
@@ -487,7 +509,7 @@ async fn left_lines(ctx: &Ctx, library: &Library) -> Vec<LeftLine> {
     let mut lines = Vec::with_capacity(left.len());
     for l in left {
         let title = (l.media_type.clone(), l.tmdb_id);
-        let card = library.card(title.clone(), &ctx.user);
+        let card = library.card(title.clone());
         // Back on the list since, so it is among the entries.
         if card.as_ref().is_some_and(|c| c.on_my_list) {
             continue;
@@ -600,47 +622,11 @@ pub(crate) fn listed_since(entry: &ListEntry, whose: Whose, list: &str) -> Strin
     )
 }
 
-/// How far the user has got with a title. A movie is "Watched", "Partway through" or "Not
-/// started". A show counts the regular episodes watched to the end, out of those the title record
-/// says have aired, or out of its episode count when it has no aired count; a count of zero is no
-/// count, and specials are not counted. It is never out of fewer than were watched: a watched
-/// episode has aired, though a record fetched days ago may not know it yet.
-pub(crate) fn progress_text(
-    media_type: MediaType,
-    watch: Option<&TitleWatch>,
-    title: Option<&TitleRecord>,
-) -> String {
-    let watched = watch.map(|w| w.watched(None)).unwrap_or_default();
-    match media_type {
-        MediaType::Movie => {
-            if watched.contains(&MOVIE_ITEM) {
-                "Watched"
-            } else if watch.is_some_and(|w| w.items.iter().any(|i| i.position_secs > 0)) {
-                "Partway through"
-            } else {
-                "Not started"
-            }
-        }
-        .to_string(),
-        MediaType::Show => {
-            let n = watched.iter().filter(|e| is_regular_episode(e)).count();
-            let out_of = title.and_then(|t| t.aired_episode_count.or(t.episode_count));
-            match out_of.filter(|c| *c > 0) {
-                _ if n == 0 => "Not started".to_string(),
-                Some(count) => {
-                    let count = usize::try_from(count).unwrap_or(usize::MAX).max(n);
-                    format!("{n} of {count} watched")
-                }
-                None => format!("{n} watched"),
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ui::html::wording::assert_wording;
+    use crate::ui::model::progress_text;
     use crate::watch_state::ItemWatch;
     use crate::watchlist::new_entry;
 
@@ -696,7 +682,6 @@ mod tests {
     use crate::ui::test_support::*;
     use crate::ui::UiService;
     use crate::users::{Role, UserRecord};
-    use crate::watch_state::WatchUpdate;
     use crate::watchlist::{LeftReason, LeftRecord, ListChange};
     use dav_server::body::Body;
     use hyper::{Response, StatusCode};
@@ -747,32 +732,6 @@ mod tests {
             ..Default::default()
         };
         store.put_title(media_type, id, rec).await.unwrap();
-    }
-
-    /// `user` played each of `items` of the title to the end, at `at`.
-    async fn played(
-        store: &Store,
-        user: &UserRecord,
-        media_type: MediaType,
-        id: u64,
-        items: &[(u32, u32)],
-        at: u64,
-    ) {
-        let updates = items
-            .iter()
-            .map(|(season, episode)| WatchUpdate {
-                media_type: media_type.clone(),
-                tmdb_id: id,
-                item: ItemWatch {
-                    season: *season,
-                    episode: *episode,
-                    played: true,
-                    position_secs: 0,
-                    last_played_at: Some(at),
-                },
-            })
-            .collect();
-        store.merge_watch(user.id.clone(), updates).await.unwrap();
     }
 
     type Lists = (Vec<ListEntry>, Vec<LeftRecord>, Vec<(MediaType, u64, u64)>);
@@ -1075,6 +1034,14 @@ mod tests {
         ] {
             let resp = f.post_as(&jo_token, path, &form).await;
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path}");
+            let body = body_text(resp).await;
+            assert!(
+                body.contains(
+                    r#"<p>Only an admin can change another user's list. <a href="/ui/watchlist">Go to your watchlist.</a></p>"#
+                ),
+                "{path}: {body}"
+            );
+            assert_wording(&body);
             assert_eq!(f.lists().await, before, "{path}");
         }
         // Naming herself is her own list.
@@ -1444,22 +1411,6 @@ mod tests {
 
     use crate::ui::model::test_support::title as named;
 
-    /// The part of `body` from the card that names `name` to the end of that card.
-    fn card_of<'a>(body: &'a str, name: &str) -> &'a str {
-        let at = body
-            .match_indices("<article")
-            .map(|(at, _)| at)
-            .find(|at| {
-                body[*at..]
-                    .split("</article>")
-                    .next()
-                    .unwrap()
-                    .contains(name)
-            })
-            .unwrap_or_else(|| panic!("no card for {name} in {body}"));
-        body[at..].split("</article>").next().unwrap()
-    }
-
     /// The line about `name` under "Left your list".
     fn left_line<'a>(body: &'a str, name: &str) -> Option<&'a str> {
         let section = body.split("<section class=\"left\"").nth(1)?;
@@ -1497,8 +1448,10 @@ mod tests {
             .unwrap();
     }
 
+    /// Each of the viewer's entries has a card with their progress on it, and no line that says
+    /// when or how the entry was added, which a title's page gives (finding 17).
     #[tokio::test]
-    async fn the_watchlist_page_shows_each_entry_with_how_it_got_there_and_the_progress() {
+    async fn the_watchlist_page_shows_each_entry_with_the_viewers_progress() {
         let f = fixture().await;
         let jo = person(&f.store, "Jo", Role::User).await;
         named(&f.store, MediaType::Movie, 1, "Alpha", None).await;
@@ -1562,33 +1515,30 @@ mod tests {
             "{body}"
         );
         assert!(!body.contains("Delta"), "only Sam's titles: {body}");
-        let day = short_date(10);
         let alpha = card_of(&body, "Alpha");
-        assert!(alpha.contains(">Watched<"), "{alpha}");
         assert!(
-            alpha.contains(&format!(
-                r#"<p class="note">On your list since {day}, added here.</p>"#
-            )),
+            alpha.contains(r#"<p class="progress">Watched</p>"#),
             "{alpha}"
         );
         assert!(alpha.contains(">Keep forever</button>"), "{alpha}");
         assert!(alpha.contains(">Remove</button>"), "{alpha}");
         let bravo = card_of(&body, "Bravo");
-        assert!(bravo.contains("3 of 10 watched"), "{bravo}");
         assert!(
-            bravo.contains(&format!(
-                "On your list since {day}, added when DMM was set up."
-            )),
+            bravo.contains(r#"<p class="progress">3 of 10 watched</p>"#),
             "{bravo}"
         );
         assert!(bravo.contains("On your list and Jo's"), "{bravo}");
         let charlie = card_of(&body, "Charlie");
-        assert!(charlie.contains("Not started"), "{charlie}");
         assert!(
-            charlie.contains(&format!("On your list since {day}, added from Trakt.")),
+            charlie.contains(r#"<p class="progress">Not started</p>"#),
             "{charlie}"
         );
         assert!(charlie.contains(">Stop keeping</button>"), "{charlie}");
+        // When and how each entry was added is on the title's page, not on the card.
+        for card in [alpha, bravo, charlie] {
+            assert!(!card.contains("since"), "{card}");
+            assert!(!card.contains("added"), "{card}");
+        }
         // Charlie is kept but not finished, so it says nothing about finishing.
         assert!(!body.contains("Finished. It stays"), "{body}");
         assert!(
@@ -1606,10 +1556,11 @@ mod tests {
         assert_wording(&body);
     }
 
-    /// A title a user added at the debrid service is on their list because of that, which the card
-    /// says in the words of the pages.
+    /// When and how an entry was added leaves its watchlist card, and the title's page gives it
+    /// under "Why it is here", here for a title the user added at the debrid service, in the words
+    /// of the pages (finding 17).
     #[tokio::test]
-    async fn a_title_added_at_the_debrid_service_says_so_on_its_card() {
+    async fn when_and_how_an_entry_was_added_is_on_the_titles_page_and_not_on_its_card() {
         let f = fixture().await;
         named(&f.store, MediaType::Movie, 1, "Alpha", None).await;
         hold(&f.store, MediaType::Movie, 1).await;
@@ -1622,14 +1573,234 @@ mod tests {
             false,
         )
         .await;
+        let says = format!(
+            "On your list since {}, because it was added at the debrid service.",
+            short_date(10)
+        );
         let (_, body) = f.page().await;
-        let day = short_date(10);
+        let card = card_of(&body, "Alpha");
+        assert!(!card.contains(&says), "{card}");
+        assert!(!card.contains("debrid service"), "{card}");
+        assert_wording(&body);
+        let resp = f.ui.handle(signed(get("/ui/title/m/1"), &f.token)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let page = body_text(resp).await;
         assert!(
-            card_of(&body, "Alpha").contains(&format!(
-                "On your list since {day}, because it was added at the debrid service."
-            )),
+            page.contains(&format!(r#"<span class="line">{says}</span>"#)),
+            "{page}"
+        );
+        assert_wording(&page);
+    }
+
+    /// The record of a show TMDB lists `episodes` regular episodes of, `aired` of them aired,
+    /// with `status`, fetched just now.
+    fn show_record(
+        name: &str,
+        status: Option<ShowStatus>,
+        episodes: Option<u32>,
+        aired: Option<u32>,
+    ) -> TitleRecord {
+        TitleRecord {
+            title: name.into(),
+            year: Some("2010".into()),
+            status,
+            episode_count: episodes,
+            aired_episode_count: aired,
+            fetched_at: crate::now_unix_secs(),
+            ..Default::default()
+        }
+    }
+
+    /// The groups the page should hold, in the form [`groups`] reads them.
+    fn want(groups: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
+        groups
+            .iter()
+            .map(|(heading, names)| {
+                (
+                    heading.to_string(),
+                    names.iter().map(|n| n.to_string()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// My watchlist is in four groups, in this order, each under its heading and in alphabetical
+    /// order inside, and a group with nothing in it is not drawn. Which group a title is in comes
+    /// from what its progress line says (finding 16).
+    #[tokio::test]
+    async fn the_watchlist_is_in_four_groups_each_in_alphabetical_order() {
+        let f = fixture().await;
+        let s = &f.store;
+        let sam = &f.sam;
+        // Continue watching: a running show with 3 of its 10 aired episodes watched, a show whose
+        // record has no count of aired episodes with one watched, and a film partway through.
+        s.put_title(
+            MediaType::Show,
+            5,
+            show_record("Echo", Some(ShowStatus::Returning), Some(12), Some(10)),
+        )
+        .await
+        .unwrap();
+        played(s, sam, MediaType::Show, 5, &[(1, 1), (1, 2), (1, 3)], 1_000).await;
+        s.put_title(
+            MediaType::Show,
+            2,
+            show_record("Bravo", Some(ShowStatus::Returning), None, None),
+        )
+        .await
+        .unwrap();
+        played(s, sam, MediaType::Show, 2, &[(1, 1)], 1_000).await;
+        named(s, MediaType::Movie, 3, "Charlie", None).await;
+        hold(s, MediaType::Movie, 3).await;
+        partway(s, sam, 3).await;
+        // Not started: a film nothing of which is watched, a show with nothing aired, and a film
+        // DMM is still fetching, since the library holds no copy of it.
+        named(s, MediaType::Movie, 7, "Golf", None).await;
+        hold(s, MediaType::Movie, 7).await;
+        s.put_title(
+            MediaType::Show,
+            6,
+            show_record("Foxtrot", Some(ShowStatus::Returning), Some(8), Some(0)),
+        )
+        .await
+        .unwrap();
+        named(s, MediaType::Movie, 4, "Delta", None).await;
+        // Up to date: a running show with every aired episode watched.
+        s.put_title(
+            MediaType::Show,
+            8,
+            show_record("Hotel", Some(ShowStatus::Returning), Some(12), Some(4)),
+        )
+        .await
+        .unwrap();
+        let four = [(1, 1), (1, 2), (1, 3), (1, 4)];
+        played(s, sam, MediaType::Show, 8, &four, 1_000).await;
+        // Watched: a kept film that is watched, and a kept show that has ended, watched to the end.
+        named(s, MediaType::Movie, 9, "India", None).await;
+        hold(s, MediaType::Movie, 9).await;
+        played(s, sam, MediaType::Movie, 9, &[(0, 0)], 1_000).await;
+        s.put_title(
+            MediaType::Show,
+            1,
+            show_record("Alpha", Some(ShowStatus::Ended), Some(2), Some(2)),
+        )
+        .await
+        .unwrap();
+        played(s, sam, MediaType::Show, 1, &[(1, 1), (1, 2)], 1_000).await;
+        for (media_type, id, keep) in [
+            (MediaType::Show, 5, false),
+            (MediaType::Show, 2, false),
+            (MediaType::Movie, 3, false),
+            (MediaType::Movie, 7, false),
+            (MediaType::Show, 6, false),
+            (MediaType::Movie, 4, false),
+            (MediaType::Show, 8, false),
+            (MediaType::Movie, 9, true),
+            (MediaType::Show, 1, true),
+        ] {
+            list(s, sam, media_type, id, keep).await;
+        }
+
+        let (status, body) = f.page().await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            groups(&body),
+            want(&[
+                ("Continue watching", &["Bravo", "Charlie", "Echo"]),
+                ("Not started", &["Delta", "Foxtrot", "Golf"]),
+                ("Up to date", &["Hotel"]),
+                ("Watched", &["Alpha", "India"]),
+            ])
+        );
+        // The title DMM is still fetching is among those not started, with its ribbon.
+        assert!(
+            card_of(&body, "Delta")
+                .contains(r#"<span class="ribbon ribbon-fetch">Fetching</span>"#),
             "{body}"
         );
+        // Each group's titles are a list of their own, which the one view switch changes.
+        assert_eq!(
+            body.matches(r#"class="titles grid" data-back="/ui/watchlist""#)
+                .count(),
+            4
+        );
+        assert_eq!(body.matches(r#"class="view-switch""#).count(), 1);
+        assert!(body.contains("9 titles"), "{body}");
+        assert_wording(&body);
+
+        // A group with nothing in it is not drawn.
+        f.post("/ui/list/remove", "media_type=s&tmdb_id=8").await;
+        let (_, body) = f.page().await;
+        let headings: Vec<String> = groups(&body).into_iter().map(|(h, _)| h).collect();
+        assert_eq!(headings, ["Continue watching", "Not started", "Watched"]);
+        assert!(!body.contains("Up to date"), "{body}");
+        // The titles that left the list are below the groups.
+        let left = body.find(r#"<section class="left""#).expect("Hotel left");
+        assert!(body.rfind(r#"<section class="group">"#).unwrap() < left);
+    }
+
+    /// A card says the viewer's progress first under the title's name, as the card's main fact,
+    /// and a running show's card says next what is coming, in the words of the title's page; a
+    /// film's card and an ended show's say nothing of what is coming (finding 17).
+    #[tokio::test]
+    async fn a_watchlist_card_says_the_progress_first_and_what_is_coming_of_a_running_show() {
+        let f = fixture().await;
+        let s = &f.store;
+        let sam = &f.sam;
+        let now = crate::now_unix_secs();
+        let airs = crate::titles::utc_date(now + 3 * 86_400);
+        let day = chrono::NaiveDate::parse_from_str(&airs, "%Y-%m-%d")
+            .unwrap()
+            .format("%-d %b %Y")
+            .to_string();
+        let mut kilo = show_record("Kilo", Some(ShowStatus::Returning), Some(10), Some(6));
+        kilo.next_episode = Some(crate::tmdb_client::NextEpisode {
+            season: 1,
+            episode: 7,
+            air_date: airs,
+        });
+        s.put_title(MediaType::Show, 1, kilo).await.unwrap();
+        s.put_title(
+            MediaType::Show,
+            2,
+            show_record("Lima", Some(ShowStatus::Ended), Some(4), Some(4)),
+        )
+        .await
+        .unwrap();
+        named(s, MediaType::Movie, 3, "Mike", None).await;
+        for (media_type, id) in [
+            (MediaType::Show, 1),
+            (MediaType::Show, 2),
+            (MediaType::Movie, 3),
+        ] {
+            hold(s, media_type.clone(), id).await;
+            list(s, sam, media_type, id, false).await;
+        }
+        played(s, sam, MediaType::Show, 1, &[(1, 1), (1, 2)], 1_000).await;
+        played(s, sam, MediaType::Show, 2, &[(1, 1)], 1_000).await;
+        played(s, sam, MediaType::Movie, 3, &[(0, 0)], 1_000).await;
+
+        let (_, body) = f.page().await;
+
+        let kilo = card_of(&body, "Kilo");
+        assert!(
+            kilo.contains(&format!(
+                r#"</h3><p class="progress">2 of 6 watched</p><p class="coming">S01E07 airs on {day}</p><p class="reason">"#
+            )),
+            "{kilo}"
+        );
+        let lima = card_of(&body, "Lima");
+        assert!(
+            lima.contains(r#"</h3><p class="progress">1 of 4 watched</p><p class="reason">"#),
+            "{lima}"
+        );
+        let mike = card_of(&body, "Mike");
+        assert!(
+            mike.contains(r#"</h3><p class="progress">Watched</p><p class="reason">"#),
+            "{mike}"
+        );
+        assert_eq!(body.matches(r#"class="coming""#).count(), 1, "{body}");
         assert_wording(&body);
     }
 

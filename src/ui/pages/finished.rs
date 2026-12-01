@@ -6,7 +6,7 @@
 //! request, and answer 403 to anyone else, as the users page does. The POST applies the rule again
 //! to what the store holds then, so a title that changed since the page was drawn is left alone.
 
-use super::{form_error, message, not_found};
+use super::{form_error, home_link, message, not_found};
 use crate::error::AppError;
 use crate::setup::table_order;
 use crate::store::ListSnapshot;
@@ -126,7 +126,7 @@ where
             "Admins only",
             html! {
                 "Only an admin can take finished titles off the lists. "
-                a href="/ui/library" { "Go to the library." }
+                (home_link())
             },
         );
     }
@@ -251,7 +251,7 @@ fn unreadable(ctx: &Ctx, e: &AppError) -> Response<Body> {
 /// `GET /ui/finished`: every title the rule offers, ticked, with the button that takes them off the
 /// lists. `notice` says what the last POST did.
 async fn show(ctx: &Ctx, notice: Option<String>) -> Response<Body> {
-    let library = match load_library(&ctx.app, &ctx.config).await {
+    let library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
         Ok(library) => library,
         Err(e) => return unreadable(ctx, &e),
     };
@@ -263,8 +263,10 @@ async fn show(ctx: &Ctx, notice: Option<String>) -> Response<Body> {
         .offered(|_| true)
         .into_iter()
         .map(|title| {
-            let (name, year) = match library.card(title.clone(), &ctx.user) {
+            let (name, year) = match library.card(title.clone()) {
                 Some(card) => (card.title, card.year),
+                // Not reached: the rows are offered from `library.lists()`, the snapshot the
+                // library gave every listed title a card from, so each row's title has one.
                 None => (UNKNOWN_TITLE.to_string(), None),
             };
             Row {
@@ -549,6 +551,11 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{what}");
             let body = body_text(resp).await;
             assert!(body.contains("Admins only"), "{what}: {body}");
+            // The refusal leads to the user's own watchlist (finding 16).
+            assert!(
+                body.contains(r#"<a href="/ui/watchlist">Go to your watchlist.</a>"#),
+                "{what}: {body}"
+            );
         }
         let after = f.lists().await;
         assert_eq!(
@@ -754,11 +761,14 @@ mod tests {
         assert!(lists.leaving.iter().all(|(_, id, _)| *id != 1));
         assert!(lists.entries.iter().all(|e| e.tmdb_id != 2));
         let (_, body) = f.get(location(&resp)).await;
+        // The whole notice, from the element's opening tag to its end.
         assert!(
             body.contains(&format!(
-                "You took 1 title off the lists. If the library holds it, it leaves on {}. 1 \
-                 title was left on the lists: when you pressed the button it no longer met this \
-                 page's conditions.",
+                "<p class=\"notice\" role=\"status\">You took 1 title off the lists. If the \
+                 library holds it, it leaves on {}. 1 title was left on the lists: when you \
+                 pressed the button it no longer met this page's conditions. Since you opened \
+                 the page, someone may have started it, added it or kept it forever, or a new \
+                 episode may have aired.</p>",
                 leaving_date()
             )),
             "{body}"

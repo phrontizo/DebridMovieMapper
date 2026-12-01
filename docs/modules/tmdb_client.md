@@ -2,6 +2,7 @@
 
 TMDB search for movies and TV shows; `details` → `TitleDetails { title, year, original_language, spoken_languages }` (`spoken_languages[].iso_639_1`, lowercased, empties dropped) feeds `build_acquire_request` and the upgrade pass's spoken-language backfill; also exposes `show_status` (Ended/Returning/Other), per-season episode air dates, and season enumeration — feeding the SP2 episode monitor + finish lifecycle.
 Requests are built on `base_url` (default `https://api.themoviedb.org/3`; tests use `with_base_url` / `offline()`, a loopback 404 server, so unit tests never reach TMDB) and paced by a fixed 100 ms interval (`MIN_REQUEST_INTERVAL`).
+`addresses`, in a test, reads the API root and the image host a client sends to, so a test can check both before it sends anything.
 The key sits behind a lock, and `set_api_key(Option<String>)` replaces it in place, keeping the client and its pacing; a `None` or blank key leaves the client with none, and nothing about the key is logged.
 `new` with a blank key gives a client with none, and `has_api_key` says whether one is set.
 A request reads the key once, as it starts, so every attempt of its retry budget sends the same key and a request in flight finishes with the key it started with.

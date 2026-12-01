@@ -13,7 +13,6 @@ use crate::ui::html::{layout, title_list, view_switch, Nav};
 use crate::ui::http::{page, Form};
 use crate::ui::model::{load_library, poster_file, reason_text, Card, CardStatus, Library};
 use crate::ui::Ctx;
-use crate::users::UserRecord;
 use crate::vfs::MediaType;
 use dav_server::body::Body;
 use hyper::{Request, Response, StatusCode};
@@ -105,10 +104,10 @@ async fn store_stubs(store: &Store, hits: &[Hit]) -> bool {
     wrote
 }
 
-/// The card for a hit: the library's when it knows the title, and otherwise one that says the
-/// library does not hold it.
-fn card_for(hit: &Hit, library: &Library, viewer: &UserRecord) -> Card {
-    if let Some(card) = library.card(hit.key.clone(), viewer) {
+/// The card for a hit: the library's when it knows the title, with the viewer's progress when they
+/// list it, and otherwise one that says the library does not hold it.
+fn card_for(hit: &Hit, library: &Library) -> Card {
+    if let Some(card) = library.card(hit.key.clone()) {
         return card;
     }
     let status = CardStatus::NotInLibrary;
@@ -124,6 +123,8 @@ fn card_for(hit: &Hit, library: &Library, viewer: &UserRecord) -> Card {
         on_my_list: false,
         kept_by_me: false,
         notes: Vec::new(),
+        progress: None,
+        coming: None,
     }
 }
 
@@ -171,7 +172,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         .and_then(|q| Form::parse(q.as_bytes()).ok())
         .and_then(|form| form.get("q").map(str::to_string));
     let query = query_of(raw.as_deref());
-    let mut library = match load_library(&ctx.app, &ctx.config).await {
+    let mut library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
         Ok(library) => library,
         Err(e) => return library_unreadable(&ctx, &e),
     };
@@ -189,7 +190,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
     let hits = merged(movies, shows);
     if store_stubs(&ctx.app.store, &hits).await {
         // The library names a title it knows from the records, so read it again.
-        library = match load_library(&ctx.app, &ctx.config).await {
+        library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
             Ok(library) => library,
             Err(e) => return library_unreadable(&ctx, &e),
         };
@@ -197,10 +198,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
     if hits.is_empty() {
         return search_page(&ctx, &query, html! { p.dim { (NO_MATCH) } });
     }
-    let cards: Vec<Card> = hits
-        .iter()
-        .map(|hit| card_for(hit, &library, &ctx.user))
-        .collect();
+    let cards: Vec<Card> = hits.iter().map(|hit| card_for(hit, &library)).collect();
     let encoded: String = form_urlencoded::byte_serialize(query.as_bytes()).collect();
     let back = format!("/ui/search?q={encoded}");
     search_page(
@@ -385,6 +383,37 @@ mod tests {
         assert!(body.contains("On Jo's list"), "{body}");
         // A title the library holds is shown as the library shows it, and Sam can add it.
         assert!(body.contains(r#"action="/ui/list/add""#), "{body}");
+    }
+
+    /// A result the viewer lists shows their progress first under its name; a result they do not
+    /// list shows none, though someone who lists it has watched it (finding 17).
+    #[tokio::test]
+    async fn a_result_the_viewer_lists_shows_their_progress_and_no_other_result_does() {
+        let f = fixture(fake_tmdb(Some(MOVIE), Some(SHOW)).await).await;
+        let sam = f
+            .store
+            .all_users()
+            .await
+            .into_iter()
+            .find(|u| u.name == "Sam")
+            .unwrap();
+        let jo = person(&f.store, "Jo").await;
+        title(&f.store, MediaType::Movie, 10, "Movie Hit", None).await;
+        list(&f.store, &sam, MediaType::Movie, 10, false).await;
+        played(&f.store, &sam, MediaType::Movie, 10, &[(0, 0)], 1_000).await;
+        title(&f.store, MediaType::Show, 20, "Show Hit", None).await;
+        hold(&f.store, MediaType::Show, 20).await;
+        list(&f.store, &jo, MediaType::Show, 20, false).await;
+        played(&f.store, &jo, MediaType::Show, 20, &[(1, 1)], 1_000).await;
+        let (_, body) = f.get("/ui/search?q=hit").await;
+        assert!(
+            card_of(&body, "Movie Hit").contains(r#"</h3><p class="progress">Watched</p>"#),
+            "{body}"
+        );
+        assert!(
+            !card_of(&body, "Show Hit").contains(r#"class="progress""#),
+            "{body}"
+        );
     }
 
     #[tokio::test]

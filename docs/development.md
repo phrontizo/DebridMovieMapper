@@ -252,7 +252,8 @@ The ignored test `ui::browser::the_pages_work_in_real_browsers` first checks tha
 It then serves the pages from fixtures on loopback, builds the image from `ui-tests/`, tagged `dmm-ui-tests`, and runs it by the id the build wrote to `target/ui-tests/image-id`, so two checkouts that run the suite at once each run their own specs.
 The container runs with `--network host`, `--shm-size=1g` for Chromium, and as the invoking user, so the browsers reach the fixtures at `127.0.0.1` and everything the run writes belongs to that user.
 The output of Docker and of Playwright passes through, and the test fails with one sentence that names the step and its exit status: the build, Docker starting the container (exit status 125 to 127), or the suite.
-The image stays in Docker's store: `docker image rm dmm-ui-tests` removes the last build, and `docker image prune` the earlier ones it left untagged.
+The image stays in Docker's store: `docker image rm dmm-ui-tests` removes the last build.
+The earlier builds stay in the store untagged; `docker image prune` removes them, and with them every other untagged image on the machine, whatever made it.
 `docs/modules/ui.md` describes the fixtures and what the specs check.
 
 `ui-tests/` holds the `Dockerfile`, `package.json` and its lock, `playwright.config.js`, the shared helpers in `lib/` and the specs in `specs/`, all plain JavaScript modules with no build step.

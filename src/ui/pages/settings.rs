@@ -21,7 +21,7 @@
 //! 16). A move saves nothing: the page asks the admin to confirm it, and holds the change in memory
 //! until then ([`PendingMoves`]), never in the page.
 
-use super::{form_error, message, not_found};
+use super::{form_error, home_link, message, not_found};
 use crate::account_move::{is_shown, MoveState};
 use crate::app_state::SettingsNotChanged;
 use crate::config::bool_word;
@@ -1035,7 +1035,7 @@ where
             StatusCode::FORBIDDEN,
             Some(&ctx.user),
             "Admins only",
-            html! { "Only an admin can change the settings. " a href="/ui/library" { "Go to the library." } },
+            html! { "Only an admin can change the settings. " (home_link()) },
         );
     }
     let path = req.uri().path().to_string();
@@ -1436,7 +1436,7 @@ fn unreadable(ctx: &Ctx) -> Response<Body> {
         StatusCode::SERVICE_UNAVAILABLE,
         Some(&ctx.user),
         "Settings unavailable",
-        html! { "The settings could not be read. Try again. " a href="/ui/library" { "Go to the library." } },
+        html! { "The settings could not be read. Try again. " (home_link()) },
     )
 }
 
@@ -1693,7 +1693,15 @@ mod tests {
         ];
         let resp = f.ui.handle(signed(get("/ui/settings"), &jo_token)).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        assert!(body_text(resp).await.contains("Admins only"));
+        let body = body_text(resp).await;
+        assert!(body.contains("Admins only"), "{body}");
+        // The refusal leads to the user's own watchlist (finding 16).
+        assert!(
+            body.contains(
+                r#"Only an admin can change the settings. <a href="/ui/watchlist">Go to your watchlist.</a>"#
+            ),
+            "{body}"
+        );
         for (path, form) in posts {
             let resp = f.ui.handle(signed(post(path, form), &jo_token)).await;
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path}");
@@ -2803,7 +2811,9 @@ mod tests {
         let (status, body) = f.get("/ui/settings").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(
-            body.contains("The settings could not be read. Try again."),
+            body.contains(
+                r#"The settings could not be read. Try again. <a href="/ui/watchlist">Go to your watchlist.</a>"#
+            ),
             "{body}"
         );
         let config = f.app.config.get();

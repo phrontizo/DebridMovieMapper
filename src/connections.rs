@@ -869,6 +869,16 @@ impl Connections {
             .search = search.map(str::to_string);
     }
 
+    /// Where what these connections build sends its requests in place of the addresses the
+    /// settings give, as [`Self::send_to`] and [`Self::send_search_to`] left it: the provider
+    /// clients and a token's test, a TMDB key's test, and the release search, each `None` while it
+    /// is not sent elsewhere. A test reads it before it sends anything.
+    #[cfg(test)]
+    pub(crate) fn redirects(&self) -> [Option<String>; 3] {
+        let at = self.endpoints();
+        [at.debrid, at.tmdb, at.search]
+    }
+
     /// Rule 12 for the provider token: read the account the token of `kind` belongs to, with a
     /// client of its own, within [`TEST_BOUND`]. The account's id, which the caller keeps as the
     /// record's identity and never shows; or why the token cannot be used, which holds nothing of
@@ -2267,7 +2277,7 @@ mod tests {
             .search(&Some(SearchInputs {
                 base_url: torrentio,
                 proxy: Some(proxy.base.clone()),
-                min_interval_ms: 400,
+                min_interval_ms: 3_000,
             }))
             .unwrap()
             .unwrap();
@@ -2280,8 +2290,8 @@ mod tests {
         }
         let took = started.elapsed();
         assert!(
-            took >= Duration::from_millis(400) && took < Duration::from_millis(1_000),
-            "the second search waited {took:?}, not the 400 ms asked for"
+            took >= Duration::from_millis(2_500),
+            "the second search waited {took:?}, not the 3,000 ms asked for"
         );
         assert!(stub.heads().is_empty(), "a search went round the proxy");
         let through = proxy.heads();

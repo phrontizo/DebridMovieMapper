@@ -3082,6 +3082,57 @@ impl Store {
         txn.commit().unwrap();
     }
 
+    /// One user's watch state for every title, by title, in one read transaction: what a page
+    /// reads once to show the user's progress on every card. A row that does not decode, or whose
+    /// key names no title, is logged and skipped, as `all_watch` skips it, and a read that fails
+    /// is logged and reads as none, as `get_watch` reads it.
+    pub async fn watch_of_user(
+        &self,
+        user_id: String,
+    ) -> HashMap<(crate::vfs::MediaType, u64), TitleWatch> {
+        const LABEL: &str = "watch_of_user";
+        let db = self.db.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            let mut out = HashMap::new();
+            let prefix = format!("{user_id}|");
+            let Some(txn) = Self::read_or_log(LABEL, "begin_read", db.begin_read()) else {
+                return out;
+            };
+            let Some(table) =
+                Self::read_or_log(LABEL, "open_table", txn.open_table(WATCH_STATE_TABLE))
+            else {
+                return out;
+            };
+            let Some(rows) = Self::read_or_log(LABEL, "range", table.range(prefix.as_str()..))
+            else {
+                return out;
+            };
+            for row in rows {
+                let Some((k, v)) = Self::read_or_log(LABEL, "row", row) else {
+                    continue;
+                };
+                let key = k.value();
+                // The rows are in key order, so the user's end where another key begins.
+                let Some(title) = key.strip_prefix(prefix.as_str()) else {
+                    break;
+                };
+                let Some(title) = parse_title_key(title) else {
+                    error!("watch_state row {key} has an unreadable key (skipped)");
+                    continue;
+                };
+                match serde_json::from_slice::<TitleWatch>(v.value()) {
+                    Ok(watch) => {
+                        out.insert(title, watch);
+                    }
+                    Err(e) => error!("watch_state row {key} failed to deserialise (skipped): {e}"),
+                }
+            }
+            out
+        })
+        .await;
+        Self::join_or_default(LABEL, r)
+    }
+
     /// Whether the user has any watch state at all. Fails when the table cannot be read, so a
     /// caller never takes an unread table for a user with none.
     pub async fn has_watch_state(&self, user_id: String) -> Result<bool, AppError> {
@@ -7398,6 +7449,51 @@ mod tests {
             .unwrap();
         txn.commit().unwrap();
         assert!(st.try_all_watch().await.is_err());
+    }
+
+    /// `watch_of_user` reads one user's watch state for every title in one read, and no other
+    /// user's, even one whose id starts with theirs; a row that does not decode is skipped, as
+    /// `all_watch` skips it.
+    #[tokio::test]
+    async fn watch_of_user_reads_one_users_state_and_no_one_elses() {
+        let st = Store::in_memory();
+        let played = |media_type: MediaType, tmdb_id| WatchUpdate {
+            media_type,
+            tmdb_id,
+            item: crate::watch_state::ItemWatch {
+                season: 1,
+                episode: 2,
+                played: true,
+                position_secs: 0,
+                last_played_at: Some(100),
+            },
+        };
+        st.merge_watch(
+            "u1".into(),
+            vec![played(MediaType::Movie, 1), played(MediaType::Show, 2)],
+        )
+        .await
+        .unwrap();
+        st.merge_watch("u10".into(), vec![played(MediaType::Movie, 3)])
+            .await
+            .unwrap();
+        st.merge_watch("u2".into(), vec![played(MediaType::Movie, 4)])
+            .await
+            .unwrap();
+        st.put_raw_watch_row("u1", MediaType::Movie, 5, b"from a later build");
+
+        let mine = st.watch_of_user("u1".into()).await;
+
+        let mut titles: Vec<&(MediaType, u64)> = mine.keys().collect();
+        titles.sort();
+        assert_eq!(titles, [&(MediaType::Movie, 1), &(MediaType::Show, 2)]);
+        for (media_type, id) in [(MediaType::Movie, 1), (MediaType::Show, 2)] {
+            assert_eq!(
+                mine.get(&(media_type.clone(), id)),
+                st.get_watch("u1".into(), media_type, id).await.as_ref()
+            );
+        }
+        assert!(st.watch_of_user("u3".into()).await.is_empty());
     }
 
     /// A watch-state row this build cannot decode (from a later build after a rollback, say) does

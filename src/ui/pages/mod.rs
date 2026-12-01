@@ -21,6 +21,15 @@ use hyper::{Method, Request, Response, StatusCode};
 use maud::{html, Markup};
 use tracing::warn;
 
+/// Where a signed-in user starts: their own watchlist. Signing in, `/ui` and the pages that lead
+/// nowhere else go there.
+pub(crate) const HOME: &str = "/ui/watchlist";
+
+/// The link to [`HOME`] that a page which leads nowhere else ends with.
+pub(crate) fn home_link() -> Markup {
+    html! { a href=(HOME) { "Go to your watchlist." } }
+}
+
 /// Answer a request from a signed-in user.
 pub(crate) async fn signed_in<B>(ctx: Ctx, req: Request<B>) -> Response<Body>
 where
@@ -56,7 +65,7 @@ where
         return title::handle(ctx, req).await;
     }
     match (req.method(), path.as_str()) {
-        (&Method::GET, "/ui" | "/ui/") => redirect("/ui/library"),
+        (&Method::GET, "/ui" | "/ui/") => redirect(HOME),
         (&Method::GET, "/ui/about") => about::show(&ctx.user),
         _ => not_found(Some(&ctx.user)),
     }
@@ -88,7 +97,7 @@ pub(crate) fn not_found(user: Option<&UserRecord>) -> Response<Body> {
         StatusCode::NOT_FOUND,
         user,
         "Not found",
-        html! { "There is no page at this address. " a href="/ui/library" { "Go to the library." } },
+        html! { "There is no page at this address. " (home_link()) },
     )
 }
 

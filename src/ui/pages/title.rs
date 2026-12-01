@@ -1,5 +1,5 @@
-//! A title's page: why it is in the library, what copies the library holds, and, for a title it
-//! does not hold, what could be fetched for it.
+//! A title's page: how far the viewer has got with it, why it is in the library, what copies the
+//! library holds, and, for a title it does not hold, what could be fetched for it.
 //!
 //! Every check of what is available is a scrape through the limiter the fetch engine shares, and
 //! any signed-in user can open any title's page, so the checks are limited: an answer is kept for a
@@ -13,14 +13,14 @@ use crate::scraper::MediaKind;
 use crate::store::{ListSnapshot, OwnedRecord, OwnedStatus, ProvenanceEntry};
 use crate::tasks::{build_acquire_request, group_owned, group_owned_by_tmdb, RecordCoverage};
 use crate::titles::{ensure_title_for_page, TitleRecord};
-use crate::tmdb_client::{is_youtube_key, NextEpisode, ShowStatus};
+use crate::tmdb_client::{is_youtube_key, ShowStatus};
 use crate::ui::html::{layout, list_form, title_path, Nav};
 use crate::ui::http::{media_code, page, safe_back, Form};
 use crate::ui::model::{
-    is_poster_file, load_library, possessives, reason_text, short_date, Card, CardStatus,
-    UNKNOWN_TITLE,
+    is_poster_file, load_library, next_episode_text, possessives, progress, progress_text,
+    reason_text, season_coming, short_date, Card, CardStatus, SeasonComing, Stage, UNKNOWN_TITLE,
 };
-use crate::ui::pages::watchlist::{fate_of, listed_since, progress_text, Whose};
+use crate::ui::pages::watchlist::{fate_of, listed_since, Whose};
 use crate::ui::Ctx;
 use crate::users::{Role, UserRecord};
 use crate::vfs::MediaType;
@@ -324,10 +324,12 @@ struct WhyLine {
 }
 
 /// The lines of the "Why it is here" box: one per user who lists the title, the viewer's first and
-/// then the others by name, each giving its date once ("On your list since 3 Dec, added here. Not
-/// started." or "On Jo's list since 3 Dec, ..."), and one per user whose entry left in the last
-/// seven days, newest first, the viewer as "You". The viewer's own lines speak of "your list",
-/// anyone else's of "their list".
+/// then the others by name, each giving its date once, and one per user whose entry left in the
+/// last seven days, newest first, the viewer as "You". The viewer's own line says since when and
+/// how the title is on their list ("On your list since 3 Dec, added here."), since their progress
+/// has a line of its own under the title's kind; another lister's adds theirs ("On Jo's list since
+/// 3 Dec, added here. Not started."). The viewer's own lines speak of "your list", anyone else's
+/// of "their list".
 async fn why_lines(
     ctx: &Ctx,
     lists: &ListSnapshot,
@@ -364,16 +366,21 @@ async fn why_lines(
     entries.sort_by_cached_key(|(_, user)| (user.id != ctx.user.id, user.name.to_lowercase()));
     let mut listers = Vec::with_capacity(entries.len());
     for (entry, user) in entries {
-        let watch = ctx
-            .app
-            .store
-            .get_watch(user.id.clone(), title.0.clone(), title.1)
-            .await;
-        let text = format!(
-            "{} {}.",
-            listed_since(entry, whose(user), &named_list(user)),
-            progress_text(title.0.clone(), watch.as_ref(), record)
-        );
+        let since = listed_since(entry, whose(user), &named_list(user));
+        let text = match whose(user) {
+            Whose::Yours => since,
+            Whose::Theirs => {
+                let watch = ctx
+                    .app
+                    .store
+                    .get_watch(user.id.clone(), title.0.clone(), title.1)
+                    .await;
+                format!(
+                    "{since} {}.",
+                    progress_text(title.0.clone(), watch.as_ref(), record)
+                )
+            }
+        };
         let may_change = ctx.user.role == Role::Admin || user.id == ctx.user.id;
         listers.push(WhyLine {
             text,
@@ -434,14 +441,8 @@ fn kind_lines(
     let kind = match (media_type, status, coming) {
         (MediaType::Movie, _, _) => "Film".to_string(),
         (MediaType::Show, Some(ShowStatus::Ended), _) => "Show (ended)".to_string(),
-        (MediaType::Show, Some(ShowStatus::Returning), Some(SeasonComing::On { season, day })) => {
-            format!("Show (season {season} coming on {day})")
-        }
-        (MediaType::Show, Some(ShowStatus::Returning), Some(SeasonComing::Today { season })) => {
-            format!("Show (season {season} starts today)")
-        }
-        (MediaType::Show, Some(ShowStatus::Returning), Some(SeasonComing::Soon { season })) => {
-            format!("Show (season {season} coming soon)")
+        (MediaType::Show, Some(ShowStatus::Returning), Some(coming)) => {
+            format!("Show ({})", coming.words())
         }
         (MediaType::Show, Some(ShowStatus::Returning), None) => "Show (still running)".to_string(),
         (MediaType::Show, Some(ShowStatus::Other) | None, _) => "Show".to_string(),
@@ -453,73 +454,6 @@ fn kind_lines(
         _ => None,
     };
     (kind, next)
-}
-
-/// The season a running show waits for, as [`season_coming`] reads it from its record.
-#[derive(Debug, PartialEq, Eq)]
-enum SeasonComing {
-    /// The season's first episode airs on a later day, written as [`day_text`] writes it.
-    On { season: u32, day: String },
-    /// The season's first episode airs today.
-    Today { season: u32 },
-    /// The last season has finished, and TMDB lists the next with no day for it.
-    Soon { season: u32 },
-}
-
-/// Which season a running show waits for, from `record` at `now`, in this order:
-///
-/// 1. The next episode is in a season after the last episode's (season 1 when nothing has
-///    aired). On a later day, that season starts then; today, it starts today. When its day has
-///    passed, the season has started, and a season is under way: `None`.
-/// 2. No episode is known to air today or later, the last episode's season has none more to air,
-///    and TMDB lists the season after it: that season is coming, with no day yet.
-/// 3. Otherwise a season is under way, or TMDB may yet list more of it: `None`.
-///
-/// `None` too when the record cannot tell, because it holds no last season: it was written
-/// before the field, or TMDB's last episode could not be read.
-fn season_coming(record: &TitleRecord, now: u64) -> Option<SeasonComing> {
-    let last = record.last_season?;
-    let today = crate::titles::utc_date(now);
-    match record.next_episode.as_ref() {
-        Some(next) if next.season > last.season => {
-            if next.air_date < today {
-                None
-            } else if next.air_date == today {
-                Some(SeasonComing::Today {
-                    season: next.season,
-                })
-            } else {
-                Some(SeasonComing::On {
-                    season: next.season,
-                    day: day_text(&next.air_date)?,
-                })
-            }
-        }
-        Some(next) if next.air_date >= today => None,
-        _ => (!last.more_to_air && last.next_season_listed).then(|| SeasonComing::Soon {
-            season: last.season.saturating_add(1),
-        }),
-    }
-}
-
-/// A day as TMDB gives it (`YYYY-MM-DD`), as a page writes it: "14 Jan 2027".
-fn day_text(air_date: &str) -> Option<String> {
-    let date = chrono::NaiveDate::parse_from_str(air_date, "%Y-%m-%d").ok()?;
-    Some(date.format("%-d %b %Y").to_string())
-}
-
-/// When a show's next episode airs: "S01E05 airs on 30 Nov 2026", or "S01E05 airs today". `None`
-/// once its day has passed, by the date in UTC, which is the day TMDB gives.
-fn next_episode_text(next: &NextEpisode, now: u64) -> Option<String> {
-    let today = crate::titles::utc_date(now);
-    if next.air_date < today {
-        return None;
-    }
-    let code = format!("S{:02}E{:02}", next.season, next.episode);
-    if next.air_date == today {
-        return Some(format!("{code} airs today"));
-    }
-    Some(format!("{code} airs on {}", day_text(&next.air_date)?))
 }
 
 /// What a show copy holds: "13 episodes, seasons 1 to 2", "1 episode, season 3", or, for a copy
@@ -618,12 +552,14 @@ fn holds_lines(
 }
 
 /// Answer the page: 404 when TMDB gives no details and the library neither holds nor lists the
-/// title; 503 when the lists cannot be read. The second box says what the library holds, or, for a
-/// title it does not hold, what is available: checked here with `check`, else by `app.js` from the
-/// fragment route, with a link to check for a browser without the script.
+/// title; 503 when the lists cannot be read. Under the line that says what kind of title it is, a
+/// line for the viewer alone says how far they have got, when they list it or have watched any of
+/// it. The second box says what the library holds, or, for a title it does not hold, what is
+/// available: checked here with `check`, else by `app.js` from the fragment route, with a link to
+/// check for a browser without the script.
 async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body> {
     let path = title_path(&title);
-    let library = match load_library(&ctx.app, &ctx.config).await {
+    let library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
         Ok(library) => library,
         Err(e) => {
             warn!("A title's page could not read the library: {e}");
@@ -644,7 +580,7 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
         ctx.now,
     )
     .await;
-    let card = library.card(title.clone(), &ctx.user);
+    let card = library.card(title.clone());
     if record.is_none() && card.is_none() {
         return not_found(Some(&ctx.user));
     }
@@ -707,6 +643,10 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
         |c| c.reason.clone(),
     );
     let on_my_list = card.as_ref().is_some_and(|c: &Card| c.on_my_list);
+    // The viewer's own line: how far they have got, as a card says it, when they list the title or
+    // have watched any of it.
+    let yours = progress(title.0.clone(), library.watch(&title), record.as_ref());
+    let yours = (on_my_list || yours.stage != Stage::NotStarted).then_some(yours.text);
     // A title on a list that the library holds no copy of, and that no search has missed, is
     // looked for at the next run, unless it has no IMDB id, which every search needs.
     let has_imdb_id = record
@@ -752,6 +692,9 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
                             }
                         }
                         p.kind { (kind) }
+                        @if let Some(text) = &yours {
+                            p.progress { (text) }
+                        }
                         @if let Some(text) = &next_episode {
                             p.next-episode { (text) }
                         }
@@ -1365,10 +1308,16 @@ mod tests {
         assert!(body.contains("What happens in Alpha."), "{body}");
         assert!(body.contains("On your list and Jo's"), "{body}");
         let d10 = short_date(10);
+        // The viewer's progress is on a line of its own under the kind line (finding 18), and
+        // every other lister's stays in their line.
+        assert!(
+            body.contains(r#"<p class="kind">Film</p><p class="progress">Watched</p>"#),
+            "{body}"
+        );
         assert_eq!(
             why_lines(&body),
             vec![
-                format!("On your list since {d10}, added here. Watched."),
+                format!("On your list since {d10}, added here."),
                 format!("On Jo's list since {d10}, added when DMM was set up. Not started."),
                 format!(
                     "Alex finished it on {}, so it left their list.",
@@ -2281,7 +2230,7 @@ mod tests {
             assert_eq!(
                 why_lines(&body),
                 vec![
-                    format!("On your list since {d}, {yours}. Not started."),
+                    format!("On your list since {d}, {yours}."),
                     format!("On Jo's list since {d}, {theirs}. Not started."),
                 ],
                 "{origin:?}"
@@ -2413,12 +2362,96 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK);
         let d10 = short_date(10);
+        assert!(
+            body.contains(r#"<p class="progress">8 of 8 watched</p>"#),
+            "{body}"
+        );
         assert_eq!(
             why_lines(&body),
-            vec![format!(
-                "On your list since {d10}, added here. 8 of 8 watched."
-            )]
+            vec![format!("On your list since {d10}, added here.")]
         );
+    }
+
+    /// Under the line that says what kind of title it is, the page says how far the viewer has
+    /// got, as a card says it, when they list the title or have watched any of it, and has no such
+    /// line when they have done neither. "Why it is here" gives the viewer's own entry without it
+    /// and every other lister's with theirs (finding 18).
+    #[tokio::test]
+    async fn the_page_says_under_its_kind_how_far_the_viewer_has_got() {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        let store = &r.store;
+        let jo = person(store, "Jo", Role::User).await;
+        let d10 = short_date(10);
+        // A running show Sam and Jo list: Sam has watched 4 of its 10 aired episodes, Jo none.
+        let show = TitleRecord {
+            title: "Bravo".into(),
+            status: Some(ShowStatus::Returning),
+            episode_count: Some(12),
+            aired_episode_count: Some(10),
+            fetched_at: crate::now_unix_secs(),
+            details_version: crate::titles::TITLE_DETAILS_VERSION,
+            ..Default::default()
+        };
+        store.put_title(MediaType::Show, 2, show).await.unwrap();
+        listed(store, &r.sam, (MediaType::Show, 2), EntryOrigin::Ui, 10).await;
+        listed(store, &jo, (MediaType::Show, 2), EntryOrigin::Ui, 10).await;
+        let four = [(1, 1), (1, 2), (1, 3), (1, 4)];
+        played(store, &r.sam, MediaType::Show, 2, &four, 1_000).await;
+        let (_, body) = r.page("/ui/title/s/2").await;
+        assert!(
+            body.contains(
+                r#"<p class="kind">Show (still running)</p><p class="progress">4 of 10 watched</p>"#
+            ),
+            "{body}"
+        );
+        assert_eq!(
+            why_lines(&body),
+            vec![
+                format!("On your list since {d10}, added here."),
+                format!("On Jo's list since {d10}, added here. Not started."),
+            ]
+        );
+        reads_as_a_page_should(&body);
+
+        // A film Sam lists, in each state: not started, partway through, and watched.
+        for id in [4, 5, 6] {
+            known(store, MediaType::Movie, id, "Film", Some("tt0000001")).await;
+            listed(store, &r.sam, (MediaType::Movie, id), EntryOrigin::Ui, 10).await;
+        }
+        partway(store, &r.sam, 5).await;
+        played(store, &r.sam, MediaType::Movie, 6, &[(0, 0)], 1_000).await;
+        for (id, state) in [(4, "Not started"), (5, "Partway through"), (6, "Watched")] {
+            let (_, body) = r.page(&format!("/ui/title/m/{id}")).await;
+            assert!(
+                body.contains(&format!(
+                    r#"<p class="kind">Film</p><p class="progress">{state}</p>"#
+                )),
+                "{state}: {body}"
+            );
+            assert_eq!(body.matches(r#"class="progress""#).count(), 1, "{body}");
+        }
+
+        // A film Sam does not list but has started: the line says how far Sam got.
+        known(store, MediaType::Movie, 7, "Film", Some("tt0000001")).await;
+        listed(store, &jo, (MediaType::Movie, 7), EntryOrigin::Ui, 10).await;
+        partway(store, &r.sam, 7).await;
+        let (_, body) = r.page("/ui/title/m/7").await;
+        assert!(
+            body.contains(r#"<p class="kind">Film</p><p class="progress">Partway through</p>"#),
+            "{body}"
+        );
+        // A film Sam neither lists nor has watched has no such line, though Jo, who lists it, has
+        // watched it.
+        known(store, MediaType::Movie, 8, "Film", Some("tt0000001")).await;
+        listed(store, &jo, (MediaType::Movie, 8), EntryOrigin::Ui, 10).await;
+        played(store, &jo, MediaType::Movie, 8, &[(0, 0)], 1_000).await;
+        let (_, body) = r.page("/ui/title/m/8").await;
+        assert!(!body.contains(r#"class="progress""#), "{body}");
+        assert_eq!(
+            why_lines(&body),
+            vec![format!("On Jo's list since {d10}, added here. Watched.")]
+        );
+        reads_as_a_page_should(&body);
     }
 
     /// A show's next episode stands under its kind while its day has not passed, and a movie

@@ -1,5 +1,6 @@
-//! What the library pages show: each title's status, the sentence that gives its reason, and the
-//! cards built from the library, the lists and the users.
+//! What the library pages show: each title's status, the sentence that gives its reason, the
+//! viewer's progress and what is coming of a show, and the cards built from the library, the lists,
+//! the users and the viewer's watch state.
 
 use crate::app_state::AppState;
 use crate::error::AppError;
@@ -7,8 +8,11 @@ use crate::release::{quality_rank, QualitySummary};
 use crate::store::{title_of_miss_slot, ListSnapshot, OwnedRecord, OwnedStatus};
 use crate::tasks::{group_owned, multi_feature_hashes};
 use crate::titles::TitleRecord;
+use crate::tmdb_client::{NextEpisode, ShowStatus};
 use crate::users::UserRecord;
 use crate::vfs::{tmdb_id_of, MediaType};
+use crate::wanted::is_regular_episode;
+use crate::watch_state::{TitleWatch, MOVIE_ITEM};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// What a title is doing in the library, as the pages show it.
@@ -150,6 +154,227 @@ pub(crate) fn short_date(unix: u64) -> String {
     short_date_at(unix, offset)
 }
 
+/// Which group of My watchlist a title is in, from how far the viewer has got with it
+/// ([`progress`]). The page draws the groups in [`Stage::IN_ORDER`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Stage {
+    /// A show with an aired episode watched and one not, or with any episode watched when its
+    /// record cannot tell how many have aired; a film partway through.
+    Continuing,
+    /// Nothing of it watched.
+    NotStarted,
+    /// A show not known to have ended, with every episode that has aired watched.
+    UpToDate,
+    /// A film watched, or a show that has ended with every episode that aired watched.
+    Watched,
+}
+
+impl Stage {
+    /// The groups in the order My watchlist draws them.
+    pub(crate) const IN_ORDER: [Stage; 4] = [
+        Stage::Continuing,
+        Stage::NotStarted,
+        Stage::UpToDate,
+        Stage::Watched,
+    ];
+
+    /// The heading the group is drawn under.
+    pub(crate) fn heading(self) -> &'static str {
+        match self {
+            Stage::Continuing => "Continue watching",
+            Stage::NotStarted => "Not started",
+            Stage::UpToDate => "Up to date",
+            Stage::Watched => "Watched",
+        }
+    }
+}
+
+/// How far a person has got with a title: the line a page shows and the group of My watchlist the
+/// title is in. [`progress`] gives both from the same facts, so the two never disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Progress {
+    pub stage: Stage,
+    pub text: String,
+}
+
+/// How far a person whose watch state for a title is `watch` has got with it, by the title's
+/// record `title`.
+///
+/// A movie is "Watched", "Partway through" or "Not started", in the groups of the same names
+/// (partway through is under "Continue watching"). A show counts the regular episodes watched to
+/// the end, out of those the record says have aired, or out of its episode count when it has no
+/// aired count; a count of zero is no count, and specials are not counted. It is never out of
+/// fewer than were watched: a watched episode has aired, though a record fetched days ago may not
+/// know it yet.
+///
+/// A show with none watched is "Not started". One with some watched and no count reads "3
+/// watched" and is under way, since nothing tells whether an episode that has aired is left. With
+/// a count, a show with fewer watched is under way ("3 of 10 watched"), and one with all of them
+/// watched has seen every episode that aired: watched to the end when TMDB says it has ended, and
+/// up to date otherwise, which takes in a show TMDB lists as planned or gives no status for.
+pub(crate) fn progress(
+    media_type: MediaType,
+    watch: Option<&TitleWatch>,
+    title: Option<&TitleRecord>,
+) -> Progress {
+    let watched = watch.map(|w| w.watched(None)).unwrap_or_default();
+    let (stage, text) = match media_type {
+        MediaType::Movie => {
+            if watched.contains(&MOVIE_ITEM) {
+                (Stage::Watched, "Watched".to_string())
+            } else if watch.is_some_and(|w| w.items.iter().any(|i| i.position_secs > 0)) {
+                (Stage::Continuing, "Partway through".to_string())
+            } else {
+                (Stage::NotStarted, "Not started".to_string())
+            }
+        }
+        MediaType::Show => {
+            let n = watched.iter().filter(|e| is_regular_episode(e)).count();
+            let out_of = title.and_then(|t| t.aired_episode_count.or(t.episode_count));
+            let ended = title.is_some_and(|t| t.status == Some(ShowStatus::Ended));
+            match out_of.filter(|c| *c > 0) {
+                _ if n == 0 => (Stage::NotStarted, "Not started".to_string()),
+                Some(count) => {
+                    let count = usize::try_from(count).unwrap_or(usize::MAX).max(n);
+                    let stage = if n < count {
+                        Stage::Continuing
+                    } else if ended {
+                        Stage::Watched
+                    } else {
+                        Stage::UpToDate
+                    };
+                    (stage, format!("{n} of {count} watched"))
+                }
+                None => (Stage::Continuing, format!("{n} watched")),
+            }
+        }
+    };
+    Progress { stage, text }
+}
+
+/// The line [`progress`] gives: "Watched", "Partway through", "Not started", "4 of 10 watched" or
+/// "4 watched".
+pub(crate) fn progress_text(
+    media_type: MediaType,
+    watch: Option<&TitleWatch>,
+    title: Option<&TitleRecord>,
+) -> String {
+    progress(media_type, watch, title).text
+}
+
+/// The season a running show waits for, as [`season_coming`] reads it from its record.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SeasonComing {
+    /// The season's first episode airs on a later day, written as [`day_text`] writes it.
+    On { season: u32, day: String },
+    /// The season's first episode airs today.
+    Today { season: u32 },
+    /// The last season has finished, and TMDB lists the next with no day for it.
+    Soon { season: u32 },
+}
+
+impl SeasonComing {
+    /// The words a page says it in: "season 2 coming on 14 Jan 2027", "season 2 starts today" or
+    /// "season 2 coming soon".
+    pub(crate) fn words(&self) -> String {
+        match self {
+            SeasonComing::On { season, day } => format!("season {season} coming on {day}"),
+            SeasonComing::Today { season } => format!("season {season} starts today"),
+            SeasonComing::Soon { season } => format!("season {season} coming soon"),
+        }
+    }
+}
+
+/// Which season a running show waits for, from `record` at `now`, in this order:
+///
+/// 1. The next episode is in a season after the last episode's (season 1 when nothing has
+///    aired). On a later day, that season starts then; today, it starts today. When its day has
+///    passed, the season has started, and a season is under way: `None`.
+/// 2. No episode is known to air today or later, the last episode's season has none more to air,
+///    and TMDB lists the season after it: that season is coming, with no day yet.
+/// 3. Otherwise a season is under way, or TMDB may yet list more of it: `None`.
+///
+/// `None` too when the record cannot tell, because it holds no last season: it was written
+/// before the field, or TMDB's last episode could not be read.
+pub(crate) fn season_coming(record: &TitleRecord, now: u64) -> Option<SeasonComing> {
+    let last = record.last_season?;
+    let today = crate::titles::utc_date(now);
+    match record.next_episode.as_ref() {
+        Some(next) if next.season > last.season => {
+            if next.air_date < today {
+                None
+            } else if next.air_date == today {
+                Some(SeasonComing::Today {
+                    season: next.season,
+                })
+            } else {
+                Some(SeasonComing::On {
+                    season: next.season,
+                    day: day_text(&next.air_date)?,
+                })
+            }
+        }
+        Some(next) if next.air_date >= today => None,
+        _ => (!last.more_to_air && last.next_season_listed).then(|| SeasonComing::Soon {
+            season: last.season.saturating_add(1),
+        }),
+    }
+}
+
+/// A day as TMDB gives it (`YYYY-MM-DD`), as a page writes it: "14 Jan 2027".
+fn day_text(air_date: &str) -> Option<String> {
+    let date = chrono::NaiveDate::parse_from_str(air_date, "%Y-%m-%d").ok()?;
+    Some(date.format("%-d %b %Y").to_string())
+}
+
+/// When a show's next episode airs: "S01E05 airs on 30 Nov 2026", or "S01E05 airs today". `None`
+/// once its day has passed, by the date in UTC, which is the day TMDB gives.
+pub(crate) fn next_episode_text(next: &NextEpisode, now: u64) -> Option<String> {
+    let today = crate::titles::utc_date(now);
+    if next.air_date < today {
+        return None;
+    }
+    let code = format!("S{:02}E{:02}", next.season, next.episode);
+    if next.air_date == today {
+        return Some(format!("{code} airs today"));
+    }
+    Some(format!("{code} airs on {}", day_text(&next.air_date)?))
+}
+
+/// What a card says is coming of a show that has not ended, from its record at `now`, in the
+/// words of the lines under the title's name on its page: for a running show the season that is
+/// coming ([`season_coming`]), "Season 2 coming on 14 Jan 2027", "Season 2 starts today" or
+/// "Season 2 coming soon", and otherwise its next episode and its day ([`next_episode_text`]),
+/// "S01E05 airs on 30 Nov 2026" or "S01E05 airs today". `None` for a film, for a show TMDB says
+/// has ended, and for a show whose record names nothing still to come.
+pub(crate) fn coming_text(
+    media_type: &MediaType,
+    record: Option<&TitleRecord>,
+    now: u64,
+) -> Option<String> {
+    let record = record?;
+    if *media_type == MediaType::Movie || record.status == Some(ShowStatus::Ended) {
+        return None;
+    }
+    let season = match record.status {
+        Some(ShowStatus::Returning) => season_coming(record, now),
+        _ => None,
+    };
+    match season {
+        Some(coming) => {
+            let words = coming.words();
+            let mut letters = words.chars();
+            letters
+                .next()
+                .map(|first| first.to_uppercase().chain(letters).collect())
+        }
+        None => record
+            .next_episode
+            .as_ref()
+            .and_then(|next| next_episode_text(next, now)),
+    }
+}
+
 /// One title, or one unmatched item, as a page shows it.
 #[derive(Debug, Clone)]
 pub(crate) struct Card {
@@ -167,8 +392,14 @@ pub(crate) struct Card {
     pub detail: Option<String>,
     pub on_my_list: bool,
     pub kept_by_me: bool,
-    /// Lines a page adds under the reason, such as the viewer's progress on their watchlist.
+    /// Lines a page adds under the reason, such as the watchlist's note on a kept title the
+    /// viewer has finished.
     pub notes: Vec<String>,
+    /// How far the viewer has got with the title, when they list it ([`progress`]). Nobody else's
+    /// progress is ever on a card.
+    pub progress: Option<Progress>,
+    /// What is coming of a show the viewer lists that has not ended ([`coming_text`]).
+    pub coming: Option<String>,
 }
 
 /// A poster file name TMDB's image host and this service's poster route both accept: letters,
@@ -207,7 +438,7 @@ struct TitleEntry {
 }
 
 /// Every title in the library and every listed title, plus the items the library could not
-/// identify, read together for one page.
+/// identify, read together for one page, as its viewer sees them.
 pub(crate) struct Library {
     titles: Vec<TitleEntry>,
     /// Where each title is in `titles`.
@@ -219,17 +450,30 @@ pub(crate) struct Library {
     removal_delay_secs: u64,
     /// The lists the cards were built from.
     lists: ListSnapshot,
+    /// The stored title records, by title.
+    records: HashMap<(MediaType, u64), TitleRecord>,
+    /// Who the cards are drawn for.
+    viewer: UserRecord,
+    /// The viewer's watch state, by title, read once for every card.
+    watch: HashMap<(MediaType, u64), TitleWatch>,
+    /// When the page is drawn, which decides whether a show's next episode is still to come.
+    now: u64,
 }
 
-/// Read the library, with the removal delay of `config`, the request's reading of the
-/// configuration, behind each leaving date. Fails when the lists cannot be read, so a title is
-/// never shown as on no list because of a failed read.
+/// Read the library as `viewer` sees it at `now`, with the removal delay of `config`, the
+/// request's reading of the configuration, behind each leaving date. Each store table it needs is
+/// read once, whatever the number of titles: the lists, the owned records, the title records, the
+/// fetch misses, the identifications, the users and the viewer's watch state. Fails when the
+/// lists cannot be read, so a title is never shown as on no list because of a failed read.
 pub(crate) async fn load_library(
     app: &AppState,
     config: &crate::config::Config,
+    viewer: &UserRecord,
+    now: u64,
 ) -> Result<Library, AppError> {
     let store = &app.store;
     let lists = store.list_snapshot().await?;
+    let watch = store.watch_of_user(viewer.id.clone()).await;
     let owned = store.all_owned().await;
     let records: HashMap<(MediaType, u64), TitleRecord> = store
         .all_titles()
@@ -365,6 +609,10 @@ pub(crate) async fn load_library(
         names: users.into_iter().map(|u| (u.id, u.name)).collect(),
         removal_delay_secs: config.watchlist.removal_delay_secs,
         lists,
+        records,
+        viewer: viewer.clone(),
+        watch,
+        now,
     })
 }
 
@@ -374,7 +622,18 @@ impl Library {
         &self.lists
     }
 
-    fn card_of(&self, t: &TitleEntry, viewer: &UserRecord) -> Card {
+    /// The viewer's watch state for `title`, from the one read of it.
+    pub fn watch(&self, title: &(MediaType, u64)) -> Option<&TitleWatch> {
+        self.watch.get(title)
+    }
+
+    /// The stored record of `title`, from the one read of them.
+    pub fn record(&self, title: &(MediaType, u64)) -> Option<&TitleRecord> {
+        self.records.get(title)
+    }
+
+    fn card_of(&self, t: &TitleEntry) -> Card {
+        let viewer = &self.viewer;
         let on_my_list = t.listers.contains(&viewer.id);
         let mut others: Vec<&String> = t
             .listers
@@ -390,6 +649,16 @@ impl Library {
         lister_names.extend(others.into_iter().cloned());
         let status = status_of(&t.facts, self.removal_delay_secs);
         let reason = reason_text(&status, &lister_names, on_my_list);
+        // Only the viewer's own progress, and only on a title they list.
+        let record = self.record(&t.key);
+        let (progress, coming) = if on_my_list {
+            (
+                Some(progress(t.key.0.clone(), self.watch(&t.key), record)),
+                coming_text(&t.key.0, record, self.now),
+            )
+        } else {
+            (None, None)
+        };
         Card {
             title_ref: Some(t.key.clone()),
             title: t.name.clone(),
@@ -402,16 +671,14 @@ impl Library {
             on_my_list,
             kept_by_me: t.keepers.contains(&viewer.id),
             notes: Vec::new(),
+            progress,
+            coming,
         }
     }
 
     /// Every title and unmatched item, sorted by title.
-    pub fn cards(&self, viewer: &UserRecord) -> Vec<Card> {
-        let mut cards: Vec<Card> = self
-            .titles
-            .iter()
-            .filter_map(|t| self.card(t.key.clone(), viewer))
-            .collect();
+    pub fn cards(&self) -> Vec<Card> {
+        let mut cards: Vec<Card> = self.titles.iter().map(|t| self.card_of(t)).collect();
         cards.extend(self.unmatched.iter().map(|name| Card {
             title_ref: None,
             title: name.clone(),
@@ -424,17 +691,19 @@ impl Library {
             on_my_list: false,
             kept_by_me: false,
             notes: Vec::new(),
+            progress: None,
+            coming: None,
         }));
         cards.sort_by_cached_key(|c| (c.title.to_lowercase(), c.year.clone(), c.title_ref.clone()));
         cards
     }
 
     /// One title's card.
-    pub fn card(&self, title: (MediaType, u64), viewer: &UserRecord) -> Option<Card> {
+    pub fn card(&self, title: (MediaType, u64)) -> Option<Card> {
         self.index
             .get(&title)
             .and_then(|at| self.titles.get(*at))
-            .map(|t| self.card_of(t, viewer))
+            .map(|t| self.card_of(t))
     }
 }
 
@@ -737,9 +1006,435 @@ mod tests {
         assert_eq!(short_date_at(1_704_413_400, -5 * 3600), "4 Jan");
     }
 
+    // ── progress and what is coming ─────────────────────────────────────────
+
+    use crate::tmdb_client::{LastSeason, NextEpisode, ShowStatus};
+    use crate::watch_state::ItemWatch;
+
+    /// A watch state with each of `items` played to the end.
+    fn watched(items: &[(u32, u32)]) -> TitleWatch {
+        let mut w = TitleWatch::default();
+        for (season, episode) in items {
+            w.apply(ItemWatch {
+                season: *season,
+                episode: *episode,
+                played: true,
+                position_secs: 0,
+                last_played_at: Some(1_000),
+            });
+        }
+        w
+    }
+
+    /// The first `n` episodes of season 1, watched.
+    fn first(n: u32) -> TitleWatch {
+        watched(&(1..=n).map(|e| (1, e)).collect::<Vec<_>>())
+    }
+
+    /// A show's record: `episodes` regular episodes listed, `aired` of them aired.
+    fn show(status: Option<ShowStatus>, episodes: Option<u32>, aired: Option<u32>) -> TitleRecord {
+        TitleRecord {
+            title: "Show".into(),
+            status,
+            episode_count: episodes,
+            aired_episode_count: aired,
+            ..Default::default()
+        }
+    }
+
+    /// Which group of My watchlist a title is in comes from the same facts as its progress line,
+    /// in one function, so the two never disagree (finding 16).
+    #[test]
+    fn a_titles_group_comes_from_the_facts_its_progress_line_gives() {
+        let mut partway = TitleWatch::default();
+        partway.apply(ItemWatch {
+            season: 0,
+            episode: 0,
+            played: false,
+            position_secs: 600,
+            last_played_at: Some(1_000),
+        });
+        let running = Some(ShowStatus::Returning);
+        let ended = Some(ShowStatus::Ended);
+        use Stage::*;
+        /// A title's type, its watch state and record, and the group and line they give.
+        type Case = (
+            MediaType,
+            Option<TitleWatch>,
+            Option<TitleRecord>,
+            Stage,
+            &'static str,
+        );
+        let cases: Vec<Case> = vec![
+            // A film: nothing watched, partway through, or watched.
+            (MediaType::Movie, None, None, NotStarted, "Not started"),
+            (
+                MediaType::Movie,
+                Some(partway),
+                None,
+                Continuing,
+                "Partway through",
+            ),
+            (
+                MediaType::Movie,
+                Some(watched(&[(0, 0)])),
+                None,
+                Watched,
+                "Watched",
+            ),
+            // A show with nothing aired, and one with only a special watched.
+            (
+                MediaType::Show,
+                None,
+                Some(show(running, Some(8), Some(0))),
+                NotStarted,
+                "Not started",
+            ),
+            (
+                MediaType::Show,
+                Some(watched(&[(0, 1)])),
+                Some(show(running, Some(8), Some(4))),
+                NotStarted,
+                "Not started",
+            ),
+            // An aired episode watched and one not, running or ended.
+            (
+                MediaType::Show,
+                Some(first(3)),
+                Some(show(running, Some(16), Some(12))),
+                Continuing,
+                "3 of 12 watched",
+            ),
+            (
+                MediaType::Show,
+                Some(first(3)),
+                Some(show(ended, Some(10), Some(10))),
+                Continuing,
+                "3 of 10 watched",
+            ),
+            // Every aired episode of a show that has not ended, whatever TMDB says of it otherwise.
+            (
+                MediaType::Show,
+                Some(first(12)),
+                Some(show(running, Some(16), Some(12))),
+                UpToDate,
+                "12 of 12 watched",
+            ),
+            (
+                MediaType::Show,
+                Some(first(12)),
+                Some(show(Some(ShowStatus::Other), Some(16), Some(12))),
+                UpToDate,
+                "12 of 12 watched",
+            ),
+            (
+                MediaType::Show,
+                Some(first(12)),
+                Some(show(None, Some(16), Some(12))),
+                UpToDate,
+                "12 of 12 watched",
+            ),
+            // Every episode of a show that has ended, and every one that aired before it ended.
+            (
+                MediaType::Show,
+                Some(first(10)),
+                Some(show(ended, Some(10), Some(10))),
+                Watched,
+                "10 of 10 watched",
+            ),
+            (
+                MediaType::Show,
+                Some(first(8)),
+                Some(show(ended, Some(10), Some(8))),
+                Watched,
+                "8 of 8 watched",
+            ),
+            // No count of aired episodes: anything watched is under way, out of the episodes
+            // TMDB lists when the record gives that count...
+            (
+                MediaType::Show,
+                Some(first(3)),
+                Some(show(running, Some(14), None)),
+                Continuing,
+                "3 of 14 watched",
+            ),
+            (
+                MediaType::Show,
+                Some(first(1)),
+                Some(show(running, None, None)),
+                Continuing,
+                "1 watched",
+            ),
+            (
+                MediaType::Show,
+                Some(first(1)),
+                Some(show(running, Some(8), Some(0))),
+                Continuing,
+                "1 watched",
+            ),
+            (
+                MediaType::Show,
+                Some(first(1)),
+                None,
+                Continuing,
+                "1 watched",
+            ),
+            // ...but every episode TMDB lists, watched, is every one that has aired.
+            (
+                MediaType::Show,
+                Some(first(14)),
+                Some(show(running, Some(14), None)),
+                UpToDate,
+                "14 of 14 watched",
+            ),
+            (
+                MediaType::Show,
+                Some(first(14)),
+                Some(show(ended, Some(14), None)),
+                Watched,
+                "14 of 14 watched",
+            ),
+        ];
+        for (media_type, watch, record, stage, text) in cases {
+            let p = progress(media_type.clone(), watch.as_ref(), record.as_ref());
+            assert_eq!(
+                (p.stage, p.text.as_str()),
+                (stage, text),
+                "{media_type:?} {record:?}"
+            );
+            assert_eq!(
+                progress_text(media_type, watch.as_ref(), record.as_ref()),
+                text
+            );
+        }
+    }
+
+    #[test]
+    fn the_groups_are_in_order_under_plain_headings() {
+        let headings: Vec<&str> = Stage::IN_ORDER.iter().map(|s| s.heading()).collect();
+        assert_eq!(
+            headings,
+            ["Continue watching", "Not started", "Up to date", "Watched"]
+        );
+        for heading in headings {
+            crate::ui::html::wording::assert_wording(heading);
+        }
+    }
+
+    /// Noon UTC on a day of 2026.
+    fn noon(month: u32, day: u32) -> u64 {
+        chrono::NaiveDate::from_ymd_opt(2026, month, day)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp() as u64
+    }
+
+    /// What a card says is coming of a show, in the words of the lines under a title's name: the
+    /// season that is coming and when, else the next episode and its day. A film, an ended show and
+    /// a show with nothing known to come have no such line (finding 17).
+    #[test]
+    fn a_shows_card_says_what_is_coming_in_the_words_of_its_page() {
+        let now = noon(11, 30);
+        let next = |season, episode, air_date: &str| {
+            Some(NextEpisode {
+                season,
+                episode,
+                air_date: air_date.into(),
+            })
+        };
+        let last = |season, more_to_air, next_season_listed| {
+            Some(LastSeason {
+                season,
+                more_to_air,
+                next_season_listed,
+            })
+        };
+        let rec = |status, last_season, next_episode| TitleRecord {
+            status,
+            last_season,
+            next_episode,
+            ..show(None, Some(16), Some(8))
+        };
+        let running = Some(ShowStatus::Returning);
+        for (record, says) in [
+            (
+                rec(running, last(1, true, false), next(1, 5, "2026-12-03")),
+                Some("S01E05 airs on 3 Dec 2026"),
+            ),
+            (
+                rec(running, last(1, true, false), next(1, 5, "2026-11-30")),
+                Some("S01E05 airs today"),
+            ),
+            (
+                rec(running, last(1, true, false), next(1, 5, "2026-11-29")),
+                None,
+            ),
+            (
+                rec(running, last(1, false, true), next(2, 1, "2027-01-14")),
+                Some("Season 2 coming on 14 Jan 2027"),
+            ),
+            (
+                rec(running, last(1, false, true), next(2, 1, "2026-11-30")),
+                Some("Season 2 starts today"),
+            ),
+            (
+                rec(running, last(1, false, true), None),
+                Some("Season 2 coming soon"),
+            ),
+            (rec(running, last(1, true, false), None), None),
+            // A show TMDB lists as planned names its next episode too, as its page does.
+            (
+                rec(Some(ShowStatus::Other), None, next(1, 1, "2026-12-03")),
+                Some("S01E01 airs on 3 Dec 2026"),
+            ),
+            (
+                rec(
+                    Some(ShowStatus::Ended),
+                    last(1, false, true),
+                    next(2, 1, "2027-01-14"),
+                ),
+                None,
+            ),
+        ] {
+            assert_eq!(
+                coming_text(&MediaType::Show, Some(&record), now).as_deref(),
+                says,
+                "{record:?}"
+            );
+        }
+        let film = rec(running, last(1, true, false), next(1, 5, "2026-12-03"));
+        assert_eq!(coming_text(&MediaType::Movie, Some(&film), now), None);
+        assert_eq!(coming_text(&MediaType::Show, None, now), None);
+    }
+
+    /// A card carries its viewer's progress, and for a show that has not ended what is coming,
+    /// only when the viewer lists the title: never another person's (finding 17).
+    #[tokio::test]
+    async fn a_card_carries_the_viewers_progress_only_for_a_title_they_list() {
+        let l = lib().await;
+        let sam = person(&l.store, "Sam").await;
+        let jo = person(&l.store, "Jo").await;
+        let alex = person(&l.store, "Alex").await;
+        let now = noon(11, 30);
+        // A running show Sam and Jo list: Sam has watched 3 of its 8 aired episodes, Jo none, and
+        // Alex, who does not list it, all 8.
+        let running = TitleRecord {
+            title: "Bravo".into(),
+            next_episode: Some(NextEpisode {
+                season: 1,
+                episode: 9,
+                air_date: "2026-12-03".into(),
+            }),
+            ..show(Some(ShowStatus::Returning), Some(10), Some(8))
+        };
+        l.store
+            .put_title(MediaType::Show, 1, running)
+            .await
+            .unwrap();
+        hold(&l.store, MediaType::Show, 1).await;
+        list(&l.store, &sam, MediaType::Show, 1, false).await;
+        list(&l.store, &jo, MediaType::Show, 1, false).await;
+        let watch = |user: &UserRecord, media_type: MediaType, id: u64, items: Vec<(u32, u32)>| {
+            let store = l.store.clone();
+            let user = user.id.clone();
+            async move {
+                let updates = items
+                    .into_iter()
+                    .map(|(season, episode)| crate::watch_state::WatchUpdate {
+                        media_type: media_type.clone(),
+                        tmdb_id: id,
+                        item: ItemWatch {
+                            season,
+                            episode,
+                            played: true,
+                            position_secs: 0,
+                            last_played_at: Some(1_000),
+                        },
+                    })
+                    .collect();
+                store.merge_watch(user, updates).await.unwrap();
+            }
+        };
+        watch(&sam, MediaType::Show, 1, (1..=3).map(|e| (1, e)).collect()).await;
+        watch(&alex, MediaType::Show, 1, (1..=8).map(|e| (1, e)).collect()).await;
+        // A film Sam lists and has watched; an ended show Sam lists.
+        hold(&l.store, MediaType::Movie, 2).await;
+        list(&l.store, &sam, MediaType::Movie, 2, false).await;
+        watch(&sam, MediaType::Movie, 2, vec![(0, 0)]).await;
+        l.store
+            .put_title(
+                MediaType::Show,
+                3,
+                show(Some(ShowStatus::Ended), Some(2), Some(2)),
+            )
+            .await
+            .unwrap();
+        list(&l.store, &sam, MediaType::Show, 3, false).await;
+
+        let config = l.app.config.get();
+        let as_sam = load_library(&l.app, &config, &sam, now).await.unwrap();
+        let card = |library: &Library, media_type: MediaType, id: u64| {
+            let c = library.card((media_type, id)).unwrap();
+            (c.progress.map(|p| p.text), c.coming)
+        };
+        assert_eq!(
+            card(&as_sam, MediaType::Show, 1),
+            (
+                Some("3 of 8 watched".to_string()),
+                Some("S01E09 airs on 3 Dec 2026".to_string())
+            )
+        );
+        assert_eq!(
+            card(&as_sam, MediaType::Movie, 2),
+            (Some("Watched".to_string()), None)
+        );
+        assert_eq!(
+            card(&as_sam, MediaType::Show, 3),
+            (Some("Not started".to_string()), None)
+        );
+        assert_eq!(
+            as_sam
+                .cards()
+                .iter()
+                .filter(|c| c.progress.is_some())
+                .count(),
+            3
+        );
+        let as_jo = load_library(&l.app, &config, &jo, now).await.unwrap();
+        assert_eq!(
+            card(&as_jo, MediaType::Show, 1),
+            (
+                Some("Not started".to_string()),
+                Some("S01E09 airs on 3 Dec 2026".to_string())
+            )
+        );
+        assert_eq!(card(&as_jo, MediaType::Movie, 2), (None, None));
+        let as_alex = load_library(&l.app, &config, &alex, now).await.unwrap();
+        assert_eq!(card(&as_alex, MediaType::Show, 1), (None, None));
+        // The viewer's watch state and the stored records are read once, for every card.
+        assert_eq!(
+            as_sam.watch(&(MediaType::Show, 1)).map(|w| w.items.len()),
+            Some(3)
+        );
+        assert!(as_alex.watch(&(MediaType::Movie, 2)).is_none());
+        assert_eq!(
+            as_sam.record(&(MediaType::Show, 3)).and_then(|r| r.status),
+            Some(ShowStatus::Ended)
+        );
+    }
+
     use super::test_support::*;
     use crate::store::{movie_slot, ListTable};
     use crate::vfs::MediaMetadata;
+
+    /// The library as `viewer` sees it now.
+    async fn library_for(l: &Lib, viewer: &UserRecord) -> Library {
+        load_library(&l.app, &l.app.config.get(), viewer, crate::now_unix_secs())
+            .await
+            .unwrap()
+    }
 
     fn by_id(cards: &[Card], id: u64) -> &Card {
         cards
@@ -773,8 +1468,8 @@ mod tests {
             .await
             .unwrap();
 
-        let library = load_library(&l.app, &l.app.config.get()).await.unwrap();
-        let cards = library.cards(&sam);
+        let library = library_for(&l, &sam).await;
+        let cards = library.cards();
         assert_eq!(cards.len(), 5);
         let names: Vec<&str> = cards.iter().map(|c| c.title.as_str()).collect();
         assert_eq!(
@@ -799,8 +1494,8 @@ mod tests {
         assert_eq!(unmatched.status, CardStatus::Unmatched);
         assert_eq!(unmatched.title, "Some Unknown Thing");
         assert_eq!(by_id(&cards, 3).year.as_deref(), Some("2001"));
-        assert!(library.card((MediaType::Movie, 2), &sam).is_some());
-        assert!(library.card((MediaType::Movie, 404), &sam).is_none());
+        assert!(library.card((MediaType::Movie, 2)).is_some());
+        assert!(library.card((MediaType::Movie, 404)).is_none());
     }
 
     #[tokio::test]
@@ -826,10 +1521,7 @@ mod tests {
         hold(&l.store, MediaType::Movie, 4).await;
         list(&l.store, &sam, MediaType::Movie, 4, true).await;
 
-        let cards = load_library(&l.app, &l.app.config.get())
-            .await
-            .unwrap()
-            .cards(&sam);
+        let cards = library_for(&l, &sam).await.cards();
         assert_eq!(by_id(&cards, 1).status, CardStatus::Fetching);
         assert_eq!(by_id(&cards, 2).status, CardStatus::NotFoundYet);
         assert_eq!(by_id(&cards, 3).status, CardStatus::NotFoundYet);
@@ -895,10 +1587,7 @@ mod tests {
             .await
             .unwrap();
 
-        let cards = load_library(&l.app, &l.app.config.get())
-            .await
-            .unwrap()
-            .cards(&sam);
+        let cards = library_for(&l, &sam).await.cards();
         let leaving = by_id(&cards, 1);
         assert_eq!(
             leaving.status,
@@ -948,10 +1637,7 @@ mod tests {
             .await
             .unwrap();
 
-        let cards = load_library(&l.app, &l.app.config.get())
-            .await
-            .unwrap()
-            .cards(&sam);
+        let cards = library_for(&l, &sam).await.cards();
         let show = cards
             .iter()
             .find(|c| c.title_ref == Some((MediaType::Show, 3)))
@@ -973,12 +1659,17 @@ mod tests {
         hold(&l.store, MediaType::Movie, 1).await;
         list(&l.store, &jo, MediaType::Movie, 1, false).await;
         list(&l.store, &sam, MediaType::Movie, 1, false).await;
-        let library = load_library(&l.app, &l.app.config.get()).await.unwrap();
-        let mine = library.card((MediaType::Movie, 1), &sam).unwrap();
+        let mine = library_for(&l, &sam)
+            .await
+            .card((MediaType::Movie, 1))
+            .unwrap();
         assert_eq!(mine.lister_names, ["Sam", "Jo"]);
         assert_eq!(mine.reason, "On your list and Jo's");
         assert!(mine.on_my_list);
-        let theirs = library.card((MediaType::Movie, 1), &alex).unwrap();
+        let theirs = library_for(&l, &alex)
+            .await
+            .card((MediaType::Movie, 1))
+            .unwrap();
         assert_eq!(theirs.lister_names, ["Jo", "Sam"]);
         assert_eq!(theirs.reason, "On Jo's and Sam's lists");
         assert!(!theirs.on_my_list);
@@ -987,8 +1678,12 @@ mod tests {
     #[tokio::test]
     async fn an_unreadable_lists_table_fails_the_load_instead_of_showing_every_title_unlisted() {
         let l = lib().await;
+        let sam = person(&l.store, "Sam").await;
         hold(&l.store, MediaType::Movie, 1).await;
         l.store.put_undecodable_list_row(ListTable::Entries);
-        assert!(load_library(&l.app, &l.app.config.get()).await.is_err());
+        let config = l.app.config.get();
+        assert!(load_library(&l.app, &config, &sam, crate::now_unix_secs())
+            .await
+            .is_err());
     }
 }

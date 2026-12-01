@@ -316,6 +316,13 @@ impl TmdbClient {
         self
     }
 
+    /// Where this client sends its requests: the API root and the image host. A test reads them
+    /// before it sends anything.
+    #[cfg(test)]
+    pub(crate) fn addresses(&self) -> [&str; 2] {
+        [&self.base_url, &self.image_base]
+    }
+
     /// Whether TMDB accepts the key: `GET /authentication`, the request TMDB documents for
     /// testing a key, which changes nothing. `Ok` when it answers 2xx; a rejected key is the
     /// error's 401. With no key it fails at once, as every request does ([`no_key`]).

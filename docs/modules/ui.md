@@ -34,10 +34,11 @@ The check behind that answer ranks the releases (`AcquisitionEngine::rank_candid
 6. `GET /ui/signin`, `POST /ui/signin` and `POST /ui/signout` need no session.
 7. Every other route needs a session.
    Without one, a GET is redirected to `/ui/signin?next=<path and query>`, and any other method answers 401.
-8. `GET /ui` redirects to `/ui/library`, `GET /ui/library` and `GET /ui/posters/...` go to the library page and the poster route (below), `/ui/users` and every path under it go to the users page, `/ui/finished` goes to the finished titles page, `/ui/settings` and every path under it go to the Settings page, and `GET /ui/about` goes to the About page.
+8. `GET /ui` and `GET /ui/` redirect to the signed-in user's own watchlist, `/ui/watchlist` (`pages::HOME`), `GET /ui/library` and `GET /ui/posters/...` go to the library page and the poster route (below), `/ui/users` and every path under it go to the users page, `/ui/finished` goes to the finished titles page, `/ui/settings` and every path under it go to the Settings page, and `GET /ui/about` goes to the About page.
    `GET /ui/watchlist` goes to the watchlist page, and `POST /ui/list/add`, `/ui/list/remove` and `/ui/list/keep` go to the list routes (below).
    `GET /ui/title/{m|s}/{id}` and `GET /ui/title/{m|s}/{id}/availability` go to a title's page (below).
-   Any other path answers 404, with the navigation for the signed-in user.
+   Any other path answers 404, with the navigation for the signed-in user and the words "There is no page at this address. Go to your watchlist.", whose second sentence links to the watchlist (`pages::home_link`).
+   The refusals of the users page, the Settings page and the finished titles page to someone who is not an admin, and the Settings page's answer when its record cannot be read, end with the same link.
 
 Both guards log the values they compared at warn level, never a cookie or a form field.
 A path that contains `webhook`, in any case, may carry the webhook's secret, even one an admin mistyped or re-cased that does not reach the webhook.
@@ -74,10 +75,10 @@ The session's user is read with `Store::try_get_user`; when that read fails, the
 
 ## Sign-in
 
-`GET /ui/signin` shows the form, or redirects a signed-in user to `next` or `/ui/library`.
+`GET /ui/signin` shows the form, or redirects a signed-in user to `next` or their own watchlist, `/ui/watchlist`.
 A `next` in the query that `http::safe_back` accepts is carried in a hidden field, and any other is dropped.
 `POST /ui/signin` reads the form and calls `auth::sign_in` (see `auth.md`).
-Success sets the cookie and redirects to `next` when `safe_back` accepts it, and to `/ui/library` otherwise.
+Success sets the cookie and redirects to `next` when `safe_back` accepts it, and to the user's own watchlist, `/ui/watchlist`, otherwise.
 `safe_back` accepts a path that starts with `/ui/` and holds no `//`, no backslash, no colon and nothing but visible ASCII.
 A browser reads `//host` and `/\host` as another site, so those are what the rule keeps out.
 It also refuses a path with a dot segment before its query, `.` or `..` written plainly or with `%2e` for a dot in either case, since a browser follows it and `/ui/../x` would lead out of the UI to any path on this host.
@@ -316,7 +317,7 @@ Removing a user's Jellyfin link, or moving it to another account, does the same,
 When the change is the signed-in user's own, the session that sent the form is rewritten with the new version, so they stay signed in.
 The rows of the user's other sessions are then removed (`Store::remove_sessions_of`) as tidying.
 When the own session cannot be kept or the other rows cannot be removed, the failure is logged at warn and the page goes on as after a success, since the old sessions no longer sign in.
-An admin who demotes themselves is sent to `/ui/library`, since the users page is no longer theirs.
+An admin who demotes themselves is sent to their own watchlist, `/ui/watchlist`, since the users page is no longer theirs.
 
 The remove page says how many titles in the library are on no other list and will start leaving, as "3 titles are on no other list and will start leaving."
 A title on no other list that the library does not hold yet is counted apart, as "2 more are not in the library yet and will no longer be fetched." (or "1 more is not in the library yet and will no longer be fetched."), and the sentence is left out when there are none.
@@ -602,6 +603,8 @@ The links read "All", "Films", "Shows", "On my list" and "Leaving", and the valu
 A page with no title says why in a sentence of its own for its filter, with "Search" a link to `/ui/search` where a search is the next step: "The library is empty. Search for a film or show to add it to your list.", "The library holds no films. Search for a film to add it to your list.", "The library holds no shows. Search for a show to add it to your list.", "Nothing is on your list yet. Search for a film or show to add it." or "Nothing is leaving the library." (`Filter::empty`).
 Every signed-in user sees every title and who lists it.
 `model::load_library` reads the lists with `Store::list_snapshot`, so a failed read gives a 503 page ("The library could not be read. Try again.") and no card, never titles shown as on no list.
+It reads the library for the signed-in user at the request's time, and reads each table it needs once, whatever the number of titles: the lists, the viewer's watch state (`Store::watch_of_user`), the owned records, the title records, the fetch misses, the identifications and the users.
+A library page of a few hundred titles therefore makes seven store reads, and no card makes one of its own.
 The page lists every title the library holds and every listed title, plus the items the library could not identify.
 A title with no title record is named as one of its copies was identified, as the setup table does, and "Title not known yet" (`titles::UNKNOWN_TITLE`, which `model` uses) when there is nothing, never by its TMDB number.
 The watchlist's left lines, the finished titles table and a title's page name such a title the same way.
@@ -613,8 +616,9 @@ A listed title with no available copy is "Not found yet" when a search missed (a
 Any other listed title is kept when a user keeps it forever, and listed otherwise.
 A title in the library that is on no list, has no leaving time and is not a collection is `Listed` with "Being added to a list".
 That lasts until the next list maintenance gives the title to a user or starts it leaving.
-The owned records and the identifications are read without a failure signal: when a read fails, it logs an error and returns nothing.
-Listed titles then show as "Fetching", and a collection that has a leaving time shows as leaving, although nothing removes a collection.
+The owned records, the identifications and the viewer's watch state are read without a failure signal: when a read fails, it logs an error and returns nothing.
+Listed titles then show as "Fetching", a collection that has a leaving time shows as leaving, although nothing removes a collection, and the viewer's titles show as not started.
+A watch state row that does not decode is logged and skipped, and its title shows as not started.
 A copy is available when it is checked (`Verified`) and the provider listing still holds it, which the persisted identifications show.
 `model::reason_text` writes the sentence for each status, and the first name in a card's `lister_names` is the viewer's when they list the title.
 The card's best copy is the one `release::quality_rank` ranks highest, as dedup and the selection pass rank it.
@@ -623,12 +627,27 @@ The card's best copy is the one `release::quality_rank` ranks highest, as dedup 
 `html::title_list` draws the cards for this page and the pages that follow, and `html::view_switch` draws the two view buttons.
 The buttons are in the page with the `hidden` attribute, and `app.js` shows them, so a browser without the script has no buttons that do nothing.
 A card whose poster is not a poster file (`model::is_poster_file`) shows the plain block, whatever built the card.
-One container holds both views, and `app.js` switches it between the classes `grid` and `rows`.
+One container holds both views of a list, and `app.js` switches every such container on the page between the classes `grid` and `rows`, so the one switch changes each group of My watchlist.
 The choice is kept in this browser under `dmm-view` in `localStorage`, every access guarded, and the grid is the default.
 A card shows the poster with a status ribbon, the name and year, the reason, the quality of the best copy, and the initials of the users who list it.
+A card of a title the viewer lists has two more lines, straight under the name: the viewer's progress (`Card::progress`, below), and for a show that has not ended, what is coming (`Card::coming`).
+A card of a title the viewer does not list has neither, so a card never shows anyone else's progress.
 A card's name links to the title's page (`html::title_path`); an unmatched item's name is plain text.
 The poster links there too, with `tabindex="-1"` and `aria-hidden="true"`, so a keyboard and a screen reader meet one link per card, the name's; an unmatched item's poster is no link.
 A page can add lines of its own under the reason (`Card::notes`), as the watchlist does.
+
+The progress line comes from `model::progress`, which gives a title's line and the group of My watchlist it is in (`model::Stage`) from the same facts, so the two never disagree; `model::progress_text` is its line alone.
+A movie is "Watched", "Partway through" or "Not started".
+For a show it is "12 of 32 watched", out of the regular episodes the title record says have aired (`aired_episode_count`), so a season TMDB lists that has not aired yet is not counted.
+A record with no aired count counts out of its episode count, every regular episode TMDB lists.
+It is "12 watched" when the record has neither count, or a count of zero, and "Not started" when no regular episode is watched; specials are not counted.
+A show is never counted out of fewer episodes than the user has watched: a watched episode has aired, though a record fetched days ago may not know it yet, so a user who has watched nine episodes of a show whose record says eight have aired reads "9 of 9 watched".
+The pages read the stored record without fetching it, so a record from an older build counts as that build did until it is fetched again: when the title's page is opened, or at the next daily refresh, which fetches such a record however young it is (`titles.md`).
+The line is the first thing under the name, in the text colour, where the reason, the quality, what is coming and a page's notes are dimmed (`.progress` in `app.css`), and it shows in the grid as in the rows.
+It says no percentage and has no bar, and no page adds the lines up across titles.
+
+What is coming comes from `model::coming_text`, in the words of the lines under a title's name on its page: for a running show whose record can tell which season is coming (`model::season_coming`), "Season 2 coming on 14 Jan 2027", "Season 2 starts today" or "Season 2 coming soon", and otherwise its next episode and its day (`model::next_episode_text`), "S01E05 airs on 30 Nov 2026" or "S01E05 airs today".
+A film, a show TMDB says has ended, and a show whose record names nothing still to come have no such line.
 A card for a title carries small forms that change the signed-in user's own list: "Add to my list" for a title they do not list, else "Keep forever" or "Stop keeping", and "Remove".
 Each form posts to one of the list routes with hidden `media_type`, `tmdb_id` and `back` fields, and none sends a `user_id`.
 An unmatched item has no title to list, and no form.
@@ -685,17 +704,25 @@ For a title its user has already finished, the entry comes off as finished, a mo
 Beforehand the page marks such an entry with "Finished. It stays because it is kept forever."; afterwards it shows the title among those that left, with "Put back".
 "Remove" asks for no confirmation: the title then shows as leaving with its date, and "Put back" undoes it until the removal delay is over.
 
-The page shows the signed-in user's entries in the shared title list, in the library's order, with the view switch and the number of titles.
-Each card adds the user's progress (`progress_text`) and since when and how the entry got there (`listed_since`).
-Progress is "Watched", "Partway through" or "Not started" for a movie.
-For a show it is "12 of 32 watched", out of the regular episodes the title record says have aired (`aired_episode_count`), so a season TMDB lists that has not aired yet is not counted.
-A record with no aired count counts out of its episode count, every regular episode TMDB lists.
-It is "12 watched" when the record has neither count, or a count of zero, and "Not started" when no regular episode is watched; specials are not counted.
-A show is never counted out of fewer episodes than the user has watched: a watched episode has aired, though a record fetched days ago may not know it yet, so a user who has watched nine episodes of a show whose record says eight have aired reads "9 of 9 watched".
-The watchlist page reads the stored record without fetching it, so a record from an older build counts as that build did until it is fetched again: when the title's page is opened, or at the next daily refresh, which fetches such a record however young it is (`titles.md`).
-That line gives the day the entry was added once, and ends with how it got there (`origin_text`): "On your list since 2 Nov, added here.", and in place of "added here", "added when you started watching it", "added from Trakt", "added when DMM was set up" or "because it was added at the debrid service".
-"Added here" names nobody, because an admin can add an entry to another user's list and the entry does not record who added it.
-`origin_text` takes whose entry it is (`Whose`): for another user's entry, a title's page says "added when they started watching it", and every other ending is the same.
+The page shows the signed-in user's entries with the view switch and the number of titles, in four groups, each under a heading of its own (`section.group` with an `h2`) and drawn in that order:
+"Continue watching", "Not started", "Up to date" and "Watched" (`model::Stage::IN_ORDER`).
+A group with no entry in it is not drawn, and each group's cards are a title list of their own, in the library's order, which is alphabetical by name.
+Every card carries the user's progress (above), and a card's group comes from the same call (`model::progress`), so the progress line and the group always agree:
+
+| Group | A film | A show |
+|---|---|---|
+| Continue watching | partway through | some regular episodes watched and fewer than its count ("3 of 10 watched"), or some watched when its record has no count ("3 watched") |
+| Not started | nothing watched | no regular episode watched |
+| Up to date | | every episode of its count watched ("10 of 10 watched"), not ended by TMDB's status |
+| Watched | watched | every episode of its count watched, ended by TMDB's status |
+
+The count is the aired count, else the episode count, as the progress line counts.
+A show TMDB lists as planned, or whose record has no status, is not known to have ended, so it is up to date when every aired episode is watched.
+A show whose record has an episode count but no aired count is under "Continue watching" while fewer than that count are watched; once every episode TMDB lists is watched, every aired one is too, so it is up to date or watched.
+A title DMM is still fetching, or has not found, is in the group its progress gives, with its ribbon: with nothing of it watched, under "Not started".
+A watched title is on a list only while someone keeps it, or when its entry counts plays from a later time (`counts_from`), as one made at setup for a title already finished does.
+A card on this page says nothing of when or how the entry was added; the title's page says it under "Why it is here" (below).
+The page takes the user's watch state and the title records from the one read `model::load_library` makes, and reads nothing for each card.
 A kept entry whose user has finished the title adds "Finished. It stays because it is kept forever."
 The sentence shows exactly when clearing the mark would let the next list maintenance or episode monitor run take the entry off, so both judgments count the plays those jobs count.
 A movie is judged with `watchlist::movie_entry_finished`: an entry made when the user started the film counts the plays at or after its `counts_from`, and any other entry only the plays at or after both its `added_at` and its `counts_from`.
@@ -703,7 +730,7 @@ A show is judged with `watchlist::show_probably_finished_from`: the show has end
 A show added again to watch again therefore carries no sentence until its episodes are watched again.
 A list with no entries says "Nothing is on your list yet. Search for a film or show to add it.", with "Search" a link to `/ui/search`.
 
-Below the entries, "Left your list in the last 7 days" lists the user's left records from the last seven days, newest first.
+Below the groups, "Left your list in the last 7 days" lists the user's left records from the last seven days, newest first.
 Each line names the title, says "You removed it on 20 Nov." or "You finished it on 20 Nov.", and ends with what happens to the title now:
 
 | The title now | The line ends | "Put back" |
@@ -726,9 +753,11 @@ The type and the id are read as `Form::title` reads them, and any other path und
 The page answers 404 when `titles::ensure_title_for_page` returns nothing and the library neither holds nor lists the title.
 A title the library holds or a list names is shown without a title record, named as the library page names it.
 When the lists cannot be read, the page answers 503 with "The library could not be read. Try again."
-It shows the poster, the name and year, whether the title is a movie or a show, the card's reason as its status, and the overview.
+It shows the poster, the name and year, whether the title is a movie or a show, how far the viewer has got, the card's reason as its status, and the overview.
 The line under the name reads "Film", "Show (ended)" (TMDB's ended or cancelled), a running show's line (returning, or in production), or "Show" alone for a show TMDB lists as planned or as a pilot, one with a status the service does not read, and one with no status in its record.
-A running show's line says which season is coming, from the record's next episode and the season of its last episode to air (`kind_lines` and `season_coming`), taking the first case that holds:
+Under it a line for the viewer alone gives their progress as a card gives it (`model::progress`, from the page's title record and the viewer's watch state that `model::load_library` read): "Not started", "Partway through", "4 of 10 watched" or "Watched", in the text colour.
+It is there when the viewer lists the title or has watched any of it, which a progress other than "Not started" shows, and is left out otherwise.
+A running show's line says which season is coming, from the record's next episode and the season of its last episode to air (`kind_lines` and `model::season_coming`), taking the first case that holds:
 
 1. The next episode is in a season after the last episode's. On a later day, by the date in UTC, the line reads "Show (season 2 coming on 14 Jan 2027)", and on the day itself "Show (season 2 starts today)".
    A show with nothing aired yet waits for season 1, so its first episode's day gives "Show (season 1 coming on 1 Feb 2027)".
@@ -738,14 +767,18 @@ A running show's line says which season is coming, from the record's next episod
 3. Otherwise a season is under way, and the line reads "Show (still running)".
 
 The line reads "Show (still running)" too when the record holds no last season, so it cannot tell which case holds: a record fetched before it held one, or one for which TMDB's answer gave none, such as a last episode without an episode number (`tmdb_client.md`).
-A show whose record names a next episode gets a second line: "S01E05 airs on 30 Nov 2026", or "S01E05 airs today"; once the episode's day has passed, by the date in UTC, the line is gone.
-It is left out when the line above names the day a season starts.
+A show whose record names a next episode gets a line under the viewer's: "S01E05 airs on 30 Nov 2026", or "S01E05 airs today"; once the episode's day has passed, by the date in UTC, the line is gone.
+It is left out when the kind line names the day a season starts.
 A title whose record has a trailer links to it under the overview, "Trailer on YouTube", opening `https://www.youtube.com/watch?v={key}` in a new tab with `rel="noopener noreferrer"`.
 A stored key that is no YouTube id (`tmdb_client::is_youtube_key`) is never put in the link.
 A viewer who does not list the title gets "Add to my list".
 
 "Why it is here" has one line per user who lists the title, the viewer's first and then the others by name.
-Each gives its date once: the viewer's line reads "On your list since 21 Nov, added here. Watched.", and another user's "On Jo's list since 21 Nov, added when they started watching it. 3 of 10 watched.", from `listed_since` and `progress_text`.
+Each gives the day the entry was added once, and how it got there (`listed_since` and `origin_text`, in `pages/watchlist.rs`): the viewer's line reads "On your list since 21 Nov, added here.", and another user's "On Jo's list since 21 Nov, added when they started watching it. 3 of 10 watched.", which adds that user's progress (`model::progress_text`).
+The viewer's line leaves out their progress, which has its line under the kind line.
+In place of "added here" a line can end "added when you started watching it", "added from Trakt", "added when DMM was set up" or "because it was added at the debrid service".
+"Added here" names nobody, because an admin can add an entry to another user's list and the entry does not record who added it.
+`origin_text` takes whose entry it is (`Whose`): for another user's entry the page says "added when they started watching it", and every other ending is the same.
 Then comes one line per user whose entry left in the last seven days, newest first.
 The viewer's reads "You finished it on 20 Nov, so it left your list." or "You removed it on 20 Nov.", and another user's "Alex finished it on 20 Nov, so it left their list." or "Kim removed it on 20 Nov."
 When nobody lists the title, a last line says where it stands in the words of the watchlist page (`watchlist::fate_of`), such as "It is on no list and leaves on 3 Dec."
@@ -799,7 +832,7 @@ An empty query shows only the form and asks TMDB nothing.
 The page reads the library first, so a failed read answers 503 with "The library could not be read. Try again." and no TMDB request is made.
 It then searches movies and shows, merges the two sets by `popularity`, highest first, and shows the first 20 through `title_list`.
 When either search is unavailable the page says "Search got no answer from TMDB. Try again in a minute." and shows no results, and when both answer with nothing it says "Nothing matches that. Try the title in its original language."
-A result the library holds or a list names gets the library's own card.
+A result the library holds or a list names gets the library's own card, so a result the viewer lists shows their progress as it does in the library.
 Any other result gets a card with the status `NotInLibrary`, built from the result, and its poster goes through `model::poster_file` as a stored record's does.
 A result with no title record gets one written from the result: title, year, poster path and overview, with `fetched_at` 0, so its page and poster work and `ensure_title` refreshes it on first use.
 A record that exists is never written over: the stub goes through `Store::put_title_if_absent`, which checks in its own write transaction, so a record a refresh wrote meanwhile stays.
@@ -841,7 +874,7 @@ A list route's leads to the form's `back`, "Back to the page you came from.", wh
 ## Page frame
 
 `html::layout(title, user, active, body)` renders a whole page: the stylesheet and the deferred script, the navigation, `body` in `<main>`, and a footer that links to the About page.
-With a signed-in user the navigation lists Library, My watchlist and Search, plus Users, Finished titles and Settings for an admin, then the user's name and a Sign out button.
+With a signed-in user the navigation lists My watchlist first, then Library and Search, plus Users, Finished titles and Settings for an admin, then the user's name and a Sign out button.
 The entry for `active` is marked `aria-current="page"`.
 A page without a user, such as sign-in, has no navigation.
 `maud` escapes every value, and no page passes anything from a request, a user name or a title through `PreEscaped`.
@@ -863,8 +896,9 @@ The Settings page, setup's connections screen and the About page may name Real-D
 The Settings page also says "token" and "account", since those are what the admin types; the users page speaks of Jellyfin accounts in the same way.
 The library, watchlist, title, finished titles and setup library pages say "account" nowhere.
 `html::wording::assert_wording` checks these rules on what a person reads of a page: its text, and the `title`, `alt`, `aria-label` and `placeholder` of its elements, with addresses, classes and form values left out.
-It refuses "provider" in any form, and lets a page use no name that holds one of the words it refuses.
-`assert_wording_naming` takes the names a page may use: `SETTINGS_NAMES` (Real-Debrid) for the Settings page and setup's connections screen, and `ABOUT_NAMES` (DebridMovieMapper, Real-Debrid and Torrentio) for the About page.
+It refuses "provider" in any form, accepts "debrid" only in "debrid service", with "the" before it or without, as a heading or a label has it, and refuses TorBox and Real-Debrid on every page that is given no names.
+It lets a page use no name that is, or holds, one of the words it refuses.
+`assert_wording_naming` takes the names a page may use: `SETTINGS_NAMES` (Real-Debrid and TorBox) for the Settings page and setup's connections screen, and `ABOUT_NAMES` (DebridMovieMapper, Real-Debrid, TorBox and Torrentio) for the About page.
 The tests of every page call one of them on the pages they draw, the pages that answer a failure included.
 
 ## The browser suite
@@ -879,17 +913,20 @@ The answer is JSON that always holds the scenario's address.
 For the household it also holds the users with their passwords, a session for the admin and one for a member, each title's page and name, and the three searches; for setup, the stored Trakt name and the film its finished titles screen offers.
 Each scenario is the real `UiService` on a loopback port of its own, over an in-memory store built in code with the page tests' helpers, and a state built as the service builds its own: the configuration from the stored settings record, and one set of clients in `Connections` that the pages and the engine share.
 Every outside service is a stub on loopback: TMDB and its image host; the release search, which the stored record names as the release search's address and as its proxy; and the debrid service and TMDB that a connection's test reaches.
-Every provider client and every release search client a save builds is sent to the stubs too (`Connections::send_to`, `Connections::send_search_to`, `connections.md`), so no client of a fixture can reach an outside service, whatever a spec saves or clears.
+Every provider client and every release search client a save builds is sent to the stubs too (`Connections::send_to`, `Connections::send_search_to`, `connections.md`), so no save a spec makes without typing an address gives a fixture a client that reaches an outside service.
+A Jellyfin save is the exception: it tests the address the spec types, and no fixture sends that elsewhere.
 A scenario reads nothing from the environment or `.env`.
-`every_client_of_a_scenario_sends_to_loopback_only` checks where each client sends, before and after each save a spec can make without typing an address, the release search's address and proxy cleared among them.
+`every_client_of_a_scenario_sends_to_loopback_only` first reads where each client would send, with `Connections::redirects` and `TmdbClient::addresses`, both test-only, and fails before any request is sent when one is not on loopback, naming the client and never its address.
+It then sends each a request, and checks again after each save a spec can make without typing an address: another token, a switch to Real-Debrid with a token typed, another interval, another TMDB key, and the release search's address, its proxy or both cleared.
+The debrid service stub answers Real-Debrid's account read for a token that starts with `rd`, as it answers TorBox's for one that starts with `tb`.
 The browsers ask for `127.0.0.1`, an IP literal, which the `Host` check always accepts, so the scenarios set no `UI_ALLOWED_HOSTS`.
 A path outside `/ui` answers 404 there.
 
 The `household` scenario has setup finished and three users: the admin Alex and the members Jo and James, two names with one initial.
 Its library holds a film all three list; one Alex took off their list yesterday, which is on no list and leaving; one Jo listed that the library does not hold yet; one a search has not found; one Alex keeps forever; a copy that holds three films; an item DMM could not identify; a film with a very long name, one with no poster and one whose poster answers 404.
-It also holds an ended show Alex had watched to the end before setup put it on Alex's list, as setup writes such an entry, counting from setup, so it stays there and is a row of the Finished titles page; a show under way with 6 of its 12 aired episodes watched; a running show whose next season has a day; and a show whose one copy is still downloading, at 42%.
+It also holds an ended show Alex had watched to the end before setup put it on Alex's list, as setup writes such an entry, counting from setup, so it stays there and is a row of the Finished titles page; a show under way with 6 of its 12 aired episodes watched; a running show whose next season has a day; a show whose one copy is still downloading, at 42%; a running show Alex is up to date with, all 9 of its aired episodes watched and the next in three days; and a film Alex stopped 40 minutes in.
 Each copy the debrid service lists has its files: one for a film, one for each episode of a show, three for the copy of three films.
-Alex's watchlist has an entry in "Left your list in the last 7 days".
+Alex's watchlist has a title in each of its four groups, and an entry in "Left your list in the last 7 days".
 The stub of TMDB finds five titles for "harbour", none for "zzzz", and refuses "fail" with a 401, which the client does not retry.
 It answers the details of the titles the library does not hold, and its image host draws every poster as a plain coloured rectangle, a PNG the module writes itself, and answers 404 for `missing.jpg`.
 The release search stub finds one 1080p release for any title, so a title's availability box has an answer.
@@ -902,9 +939,11 @@ The `setup-reading` scenario is the same at the library step while the first rea
 The specs check, in each of the four projects, that:
 
 - every page of the household, as the admin and as a member, loads with status 200 and the content security policy above, with no console error, no refused request and no violation of the policy, and with the stylesheet and the script from their fingerprinted addresses;
-- a wrong password is refused, the right one leads to `/ui/library` or to the page asked for, and signing out leads back to sign-in;
+- a wrong password is refused, the right one leads to the user's own watchlist, whose link comes first in the navigation, or to the page asked for, and signing out leads back to sign-in;
 - a search finds titles, a title added is on My watchlist, removed it is under "Left your list in the last 7 days", and "Put back" returns it;
-- the Grid and Rows switch changes the view, and the choice survives a reload;
+- the admin's watchlist shows its four groups in order, each with its titles in alphabetical order, in the grid and in the rows;
+- a library card of a title the viewer lists shows the viewer's progress in the grid, first under the name and in the name's colour, and a card of a title they do not list shows nobody's;
+- the Grid and Rows switch changes the view, on every list of the page, and the choice survives a reload;
 - a title's page fills its "What is available to download" box from the fragment route;
 - a poster whose address fails becomes the plain block with the title's name, on a title's page and on a card;
 - a second press of a submit button, while the first form is held on its way, sends no second request, and without `app.js` the same two presses send it twice;

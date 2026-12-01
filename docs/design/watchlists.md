@@ -18,6 +18,10 @@ It records when it was added, how it got there, a "keep forever" mark and an opt
 Nothing but setup writes `EntryOrigin::Trakt`.
 The page for a title says "added here" for every `Ui` entry, because an admin can add to another user's list and the entry does not record who added it.
 
+A person who signs in lands on their own list, My watchlist, which puts their entries in four groups by how far they have got: "Continue watching", "Not started", "Up to date" and "Watched".
+Each card of a title they list, on that page, in the library and in the search results, says their own progress first, and never anyone else's.
+A title's page says the viewer's progress under the title's kind, and gives each other lister's under "Why it is here" (`docs/modules/ui.md`).
+
 ## The rules
 
 1. A title is kept while it is on at least one user's list.

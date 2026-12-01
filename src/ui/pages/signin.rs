@@ -1,6 +1,6 @@
 //! The sign-in page, signing in, and signing out.
 
-use super::form_error;
+use super::{form_error, HOME};
 use crate::auth::{sign_in, SignIn, SESSION_TTL_SECS};
 use crate::store::Store;
 use crate::ui::html::{layout, Nav};
@@ -18,9 +18,6 @@ const WRONG: &str = "Wrong name or password.";
 const THROTTLED: &str = "Too many attempts. Try again in a minute.";
 const UNREACHABLE: &str = "Jellyfin could not be reached, so your password could not be checked.";
 const NOT_STORED: &str = "Signing in did not finish. Try again.";
-
-/// Where a user goes after signing in when no safe `next` says otherwise.
-const HOME: &str = "/ui/library";
 
 /// The sign-in form. `name` is filled in, `next` is carried along when it is a safe way back,
 /// and `message` says why the last attempt failed. The hint about Jellyfin passwords shows only
@@ -66,7 +63,7 @@ fn form_page(
     )
 }
 
-/// `GET /ui/signin`: the form, or for a signed-in user a redirect to `next` or the library.
+/// `GET /ui/signin`: the form, or for a signed-in user a redirect to `next` or their watchlist.
 pub(crate) fn show(query: Option<&str>, signed_in: bool, jellyfin: bool) -> Response<Body> {
     let query = Form::parse(query.unwrap_or_default().as_bytes()).ok();
     let next = query.as_ref().and_then(|q| q.get("next"));
@@ -77,7 +74,7 @@ pub(crate) fn show(query: Option<&str>, signed_in: bool, jellyfin: bool) -> Resp
 }
 
 /// `POST /ui/signin`: check the name and password, and on success set the session cookie and go to
-/// `next` or the library.
+/// `next` or the user's own watchlist ([`HOME`]).
 pub(crate) async fn submit<B>(ui: &UiService, req: Request<B>, now: u64) -> Response<Body>
 where
     B: hyper::body::Body,

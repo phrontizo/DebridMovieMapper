@@ -526,6 +526,93 @@ pub(crate) mod test_support {
         resp.headers()["location"].to_str().unwrap()
     }
 
+    /// The part of `body` from the first card that holds `name` to the end of that card.
+    pub(crate) fn card_of<'a>(body: &'a str, name: &str) -> &'a str {
+        let at = body
+            .match_indices("<article")
+            .map(|(at, _)| at)
+            .find(|at| {
+                body[*at..]
+                    .split("</article>")
+                    .next()
+                    .unwrap()
+                    .contains(name)
+            })
+            .unwrap_or_else(|| panic!("no card for {name} in {body}"));
+        body[at..].split("</article>").next().unwrap()
+    }
+
+    /// Each group of a watchlist page, in order: its heading, and the names on its cards in order.
+    pub(crate) fn groups(body: &str) -> Vec<(String, Vec<String>)> {
+        body.split(r#"<section class="group">"#)
+            .skip(1)
+            .map(|section| {
+                let section = section.split("</section>").next().unwrap();
+                let heading = section
+                    .split("<h2>")
+                    .nth(1)
+                    .and_then(|h| h.split("</h2>").next())
+                    .unwrap_or_else(|| panic!("no heading in {section}"))
+                    .to_string();
+                let names = section
+                    .split(r#"<h3 class="name">"#)
+                    .skip(1)
+                    .map(|h3| {
+                        // The name is the text of the link in the heading.
+                        let name = h3.split("</a>").next().unwrap();
+                        name.rsplit('>').next().unwrap().to_string()
+                    })
+                    .collect();
+                (heading, names)
+            })
+            .collect()
+    }
+
+    /// A watch state change: `user` played `items` of the title to the end at `at`.
+    pub(crate) async fn played(
+        store: &Store,
+        user: &UserRecord,
+        media_type: crate::vfs::MediaType,
+        id: u64,
+        items: &[(u32, u32)],
+        at: u64,
+    ) {
+        let updates = items
+            .iter()
+            .map(|(season, episode)| crate::watch_state::WatchUpdate {
+                media_type: media_type.clone(),
+                tmdb_id: id,
+                item: crate::watch_state::ItemWatch {
+                    season: *season,
+                    episode: *episode,
+                    played: true,
+                    position_secs: 0,
+                    last_played_at: Some(at),
+                },
+            })
+            .collect();
+        store.merge_watch(user.id.clone(), updates).await.unwrap();
+    }
+
+    /// A watch state change: `user` stopped the film `id` ten minutes in, at 1000.
+    pub(crate) async fn partway(store: &Store, user: &UserRecord, id: u64) {
+        let update = crate::watch_state::WatchUpdate {
+            media_type: crate::vfs::MediaType::Movie,
+            tmdb_id: id,
+            item: crate::watch_state::ItemWatch {
+                season: 0,
+                episode: 0,
+                played: false,
+                position_secs: 600,
+                last_played_at: Some(1_000),
+            },
+        };
+        store
+            .merge_watch(user.id.clone(), vec![update])
+            .await
+            .unwrap();
+    }
+
     /// A user with the password "password1".
     pub(crate) async fn person(store: &Store, name: &str, role: Role) -> UserRecord {
         let new = NewUser {
@@ -1000,7 +1087,8 @@ mod tests {
             .handle(post("/ui/signin", "name=Sam&password=password1"))
             .await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-        assert_eq!(location(&resp), "/ui/library");
+        // Signing in lands on the user's own watchlist (finding 16).
+        assert_eq!(location(&resp), "/ui/watchlist");
         let cookie = resp.headers()["set-cookie"].to_str().unwrap().to_string();
         assert!(
             cookie.starts_with("dmm_session=")
@@ -1015,7 +1103,7 @@ mod tests {
             ui.handle(with_session(get("/ui/signin"), token))
                 .await
                 .headers()["location"],
-            "/ui/library"
+            "/ui/watchlist"
         );
         let stored = f.store.get_session(token.to_string()).await.unwrap();
         assert_eq!(stored.user_id, f.sam.id);
@@ -1160,15 +1248,15 @@ mod tests {
     async fn next_is_followed_only_when_it_is_a_ui_path() {
         let f = fixture(None).await;
         for (next, to) in [
-            ("https%3A%2F%2Fevil.example", "/ui/library"),
-            ("https://evil.example", "/ui/library"),
-            ("%2F%2Fevil.example", "/ui/library"),
-            ("%2Fui%2F%2Fevil.example", "/ui/library"),
-            ("%2Fui%2F%5Cevil.example", "/ui/library"),
-            ("%2Fui", "/ui/library"),
+            ("https%3A%2F%2Fevil.example", "/ui/watchlist"),
+            ("https://evil.example", "/ui/watchlist"),
+            ("%2F%2Fevil.example", "/ui/watchlist"),
+            ("%2Fui%2F%2Fevil.example", "/ui/watchlist"),
+            ("%2Fui%2F%5Cevil.example", "/ui/watchlist"),
+            ("%2Fui", "/ui/watchlist"),
             // A dot segment could lead out of the UI, so it is no way back (L-M4 of round 1).
-            ("%2Fui%2F..%2Fx", "/ui/library"),
-            ("%2Fui%2Fwatchlist", "/ui/watchlist"),
+            ("%2Fui%2F..%2Fx", "/ui/watchlist"),
+            ("%2Fui%2Flibrary", "/ui/library"),
         ] {
             let resp =
                 f.ui.handle(post(
@@ -1186,14 +1274,11 @@ mod tests {
                 &token,
             ))
             .await;
-        assert_eq!(location(&resp), "/ui/library");
-        let resp =
-            f.ui.handle(with_session(
-                get("/ui/signin?next=%2Fui%2Fwatchlist"),
-                &token,
-            ))
-            .await;
         assert_eq!(location(&resp), "/ui/watchlist");
+        let resp =
+            f.ui.handle(with_session(get("/ui/signin?next=%2Fui%2Flibrary"), &token))
+                .await;
+        assert_eq!(location(&resp), "/ui/library");
     }
 
     #[tokio::test]
@@ -1518,16 +1603,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_signed_in_user_is_sent_from_ui_to_the_library_and_gets_404_elsewhere() {
+    async fn a_signed_in_user_is_sent_from_ui_to_their_watchlist_and_gets_404_elsewhere() {
         let f = fixture(None).await;
         let token = sign_in_sam(&f.ui).await;
-        let resp = f.ui.handle(with_session(get("/ui"), &token)).await;
-        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-        assert_eq!(location(&resp), "/ui/library");
+        for path in ["/ui", "/ui/"] {
+            let resp = f.ui.handle(with_session(get(path), &token)).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(location(&resp), "/ui/watchlist", "{path}");
+        }
         let resp = f.ui.handle(with_session(get("/ui/nope"), &token)).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let body = body_text(resp).await;
         assert!(body.contains("Sam") && body.contains("action=\"/ui/signout\""));
+        // The way on from a page that is not there is the user's own watchlist (finding 16).
+        assert!(
+            body.contains(
+                r#"<p>There is no page at this address. <a href="/ui/watchlist">Go to your watchlist.</a></p>"#
+            ),
+            "{body}"
+        );
+        super::html::wording::assert_wording(&body);
     }
 
     #[tokio::test]
@@ -1631,6 +1726,29 @@ mod tests {
         ] {
             assert!(page.contains(link), "{link}");
         }
+        // The user's own list comes first in the navigation, and the library second (finding 16).
+        let nav = page
+            .split(r#"<nav aria-label="Main">"#)
+            .nth(1)
+            .and_then(|rest| rest.split("</nav>").next())
+            .unwrap_or_else(|| panic!("no navigation in {page}"));
+        let labels: Vec<&str> = nav
+            .split("</a>")
+            .filter_map(|link| link.rsplit('>').next())
+            .filter(|label| !label.is_empty())
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "My watchlist",
+                "Library",
+                "Search",
+                "Users",
+                "Finished titles",
+                "Settings"
+            ],
+            "{nav}"
+        );
         assert!(page.contains("action=\"/ui/signout\""));
         let css = format!(
             "href=\"/ui/static/app.css?v={}\"",

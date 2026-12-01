@@ -1,5 +1,6 @@
 // Signing in and out: a wrong password is refused, the right one lands where the code sends a
-// signed-in user (`/ui/library`, or the page asked for), and signing out returns to sign-in.
+// signed-in user (their own watchlist, `/ui/watchlist`, or the page asked for), and signing out
+// returns to sign-in.
 import { test, expect } from '@playwright/test';
 import { at, scenario } from '../lib/scenario.js';
 
@@ -23,9 +24,14 @@ test('a wrong password is refused, the right one signs in, and signing out ends 
 
   await page.getByLabel('Password').fill(admin.password);
   await page.getByRole('button', { name: 'Sign in' }).click();
-  await expect(page).toHaveURL(at(s, '/ui/library'));
-  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Library');
+  await expect(page).toHaveURL(at(s, '/ui/watchlist'));
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('My watchlist');
   await expect(page.getByRole('banner')).toContainText(admin.name);
+  // The navigation puts the user's own list first, and the library second.
+  const links = page.getByRole('navigation', { name: 'Main' }).getByRole('link');
+  await expect(links.nth(0)).toHaveText('My watchlist');
+  await expect(links.nth(0)).toHaveAttribute('aria-current', 'page');
+  await expect(links.nth(1)).toHaveText('Library');
 
   await page.getByRole('button', { name: 'Sign out' }).click();
   await expect(page).toHaveURL(at(s, '/ui/signin'));
@@ -36,10 +42,10 @@ test('a wrong password is refused, the right one signs in, and signing out ends 
 
 test('a page asked for while signed out is where signing in leads', async ({ page }) => {
   const member = s.users.member;
-  await page.goto(at(s, '/ui/watchlist'));
-  await expect(page).toHaveURL(at(s, '/ui/signin?next=%2Fui%2Fwatchlist'));
+  await page.goto(at(s, '/ui/library'));
+  await expect(page).toHaveURL(at(s, '/ui/signin?next=%2Fui%2Flibrary'));
   await fillIn(page, member.name, member.password);
   await page.getByRole('button', { name: 'Sign in' }).click();
-  await expect(page).toHaveURL(at(s, '/ui/watchlist'));
-  await expect(page.getByRole('heading', { level: 1 })).toHaveText('My watchlist');
+  await expect(page).toHaveURL(at(s, '/ui/library'));
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Library');
 });

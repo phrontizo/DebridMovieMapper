@@ -24,6 +24,8 @@ export const TITLES = [
   'under_way',
   'season_coming',
   'downloading',
+  'up_to_date',
+  'partway',
   'search_only',
 ];
 

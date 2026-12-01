@@ -4,11 +4,14 @@
 //! WebKit. The pages it loads are served from here: each scenario is the real [`UiService`] on a
 //! loopback port, over an in-memory store built in code as the page tests build theirs, with every
 //! outside service a stub on loopback: TMDB and its image host, the release search, and the
-//! debrid service and TMDB that a connection's test reaches. Every client a save builds goes to the
-//! stubs as well (`Connections::send_to`, `Connections::send_search_to`), so no client of a
-//! fixture can reach an outside service, whatever a spec saves; nothing here reads the environment
-//! or `.env`, or holds a real token. `every_client_of_a_scenario_sends_to_loopback_only` checks
-//! where each client sends, before and after each save a spec can make.
+//! debrid service and TMDB that a connection's test reaches. Every provider client and release
+//! search a save builds goes to the stubs as well (`Connections::send_to`,
+//! `Connections::send_search_to`), so no save a spec makes without typing an address gives a
+//! fixture a client that reaches an outside service. A Jellyfin save is the exception: it tests
+//! the address the spec types, which no fixture sends elsewhere. Nothing here reads the
+//! environment or `.env`, or holds a real token. `every_client_of_a_scenario_sends_to_loopback_only`
+//! reads where each client sends before it sends anything, then checks it again after each save a
+//! spec can make without typing an address.
 //!
 //! The specs ask the control endpoint for a fresh scenario, once for each spec file in each
 //! worker, so each file starts from a known state whatever ran before it and in whichever
@@ -464,17 +467,26 @@ async fn tmdb_stub() -> Stub {
 
 // ── the debrid service and the release search ──────────────────────────────────
 
-/// The stub of TorBox that a token's test and a new provider client reach: a token that starts
-/// with `tb` belongs to the account [`ACCOUNT`], which holds nothing, and any other is refused.
+/// The stub of the debrid service that a token's test and a new provider client reach. A TorBox
+/// token that starts with `tb` belongs to the account [`ACCOUNT`], which holds nothing, and so
+/// does a Real-Debrid token that starts with `rd`, whose account read is Real-Debrid's `/user`;
+/// any other token is refused.
 async fn torbox_stub() -> Stub {
     Stub::start(|req: Request<Incoming>| async move {
-        let ours = req
+        let bearer = req
             .headers()
             .get(hyper::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.starts_with("Bearer tb"));
+            .unwrap_or_default()
+            .to_string();
         let path = req.uri().path().to_string();
-        if !ours {
+        if bearer.starts_with("Bearer rd") && path == "/user" {
+            return json_reply(
+                StatusCode::OK,
+                &json!({"id": ACCOUNT.parse::<u64>().unwrap(), "type": "premium"}),
+            );
+        }
+        if !bearer.starts_with("Bearer tb") {
             return json_reply(
                 StatusCode::UNAUTHORIZED,
                 &json!({"success": false, "error": "BAD_TOKEN", "detail": "", "data": null}),
@@ -1237,6 +1249,75 @@ async fn household() -> Scenario {
         .note_download_progress(&hash_of(&downloading), 42.5);
     titles.insert("downloading".into(), title_json(&downloading, "Deep Field"));
 
+    // A running show Alex is up to date with: all 9 of its aired episodes watched, and the next
+    // airs in three days.
+    let up_to_date = show(205);
+    let aired = episodes(&[(1, 6), (2, 3)]);
+    put(
+        up_to_date.clone(),
+        TitleRecord {
+            status: Some(ShowStatus::Returning),
+            episode_count: Some(12),
+            aired_episode_count: Some(9),
+            last_season: Some(LastSeason {
+                season: 2,
+                more_to_air: true,
+                next_season_listed: false,
+            }),
+            next_episode: Some(NextEpisode {
+                season: 2,
+                episode: 4,
+                air_date: utc_date(now + 3 * DAY),
+            }),
+            ..record(
+                "Tidewater",
+                "2024",
+                Some("/tidewater.png"),
+                Some(imdb_of(205)),
+                now,
+            )
+        },
+    )
+    .await;
+    hold(
+        &store,
+        up_to_date.clone(),
+        "Tidewater",
+        Copy {
+            provides: aired.clone(),
+            ..Copy::held()
+        },
+        now,
+    )
+    .await;
+    list(&store, &alex, &up_to_date, EntryOrigin::Ui, false, ago(30)).await;
+    watched(&store, &alex, &up_to_date, &aired, ago(2)).await;
+    titles.insert("up_to_date".into(), title_json(&up_to_date, "Tidewater"));
+
+    // A film Alex stopped 40 minutes in.
+    let partway = movie(110);
+    film(110, "Night Ferry", "2015", Some("/night-ferry.png")).await;
+    hold(&store, partway.clone(), "Night Ferry", Copy::held(), now).await;
+    list(&store, &alex, &partway, EntryOrigin::Ui, false, ago(5)).await;
+    store
+        .merge_watch(
+            alex.id.clone(),
+            vec![WatchUpdate {
+                media_type: partway.0.clone(),
+                tmdb_id: partway.1,
+                item: ItemWatch {
+                    season: 0,
+                    episode: 0,
+                    played: false,
+                    position_secs: 40 * 60,
+                    last_played_at: Some(ago(1)),
+                },
+            }],
+        )
+        .await
+        .unwrap();
+    titles.insert("partway".into(), title_json(&partway, "Night Ferry"));
+
     // A film the library neither holds nor lists, which only TMDB knows.
     titles.insert(
         "search_only".into(),
@@ -1555,6 +1636,18 @@ mod tests {
             "{library}"
         );
 
+        // The admin's library card of a show they list says how far they have got and what airs
+        // next; a card of a title they do not list says nothing of anyone's progress.
+        let slow_rivers = crate::ui::test_support::card_of(&library, "Slow Rivers");
+        assert!(
+            slow_rivers.contains(
+                r#"<p class="progress">6 of 12 watched</p><p class="coming">S02E05 airs on "#
+            ),
+            "{slow_rivers}"
+        );
+        let winter_line = crate::ui::test_support::card_of(&library, "Winter Line");
+        assert!(!winter_line.contains("progress"), "{winter_line}");
+
         let watchlist = page_of(&s, "admin", "/ui/watchlist").await;
         assert!(
             watchlist.contains("Left your list in the last 7 days"),
@@ -1562,6 +1655,32 @@ mod tests {
         );
         assert!(watchlist.contains("10 of 10 watched"), "{watchlist}");
         assert!(watchlist.contains("6 of 12 watched"), "{watchlist}");
+        assert!(watchlist.contains("9 of 9 watched"), "{watchlist}");
+        assert!(watchlist.contains("Partway through"), "{watchlist}");
+        // The admin's list has a title in each of the four groups, in their order.
+        let name = |key: &str| s.json["titles"][key]["name"].as_str().unwrap().to_string();
+        let names = |keys: &[&str]| keys.iter().map(|k| name(k)).collect::<Vec<_>>();
+        assert_eq!(
+            crate::ui::test_support::groups(&watchlist),
+            vec![
+                (
+                    "Continue watching".to_string(),
+                    names(&["partway", "under_way"])
+                ),
+                (
+                    "Not started".to_string(),
+                    names(&[
+                        "downloading",
+                        "kept",
+                        "not_found",
+                        "broken_poster",
+                        "listed"
+                    ])
+                ),
+                ("Up to date".to_string(), names(&["up_to_date"])),
+                ("Watched".to_string(), names(&["ended"])),
+            ]
+        );
         let finished = page_of(&s, "admin", "/ui/finished").await;
         assert!(finished.contains("Harbour Lights"), "{finished}");
 
@@ -1741,20 +1860,44 @@ mod tests {
 
     /// Every client of a scenario sends its requests to a stub on loopback, and so does every
     /// client each save the pages can make without an address typed builds: TMDB and its image
-    /// host, the tests of a token and of a key, the provider client a new token builds, and the
-    /// release search, as stored, rebuilt, or with its address, its proxy or both cleared.
+    /// host, the tests of a token and of a key, the provider client a new token builds, for TorBox
+    /// or for Real-Debrid, and the release search, as stored, rebuilt, or with its address, its
+    /// proxy or both cleared. Where each would send is read before any request is sent, so a
+    /// scenario that has lost a redirect fails before it sends made-up credentials to a real
+    /// service. A failure names the client, never its address.
     #[tokio::test]
     async fn every_client_of_a_scenario_sends_to_loopback_only() {
         for s in [household().await, setup().await] {
             let app = &s.app;
+            let clients = [
+                "the provider clients and a token's test",
+                "a TMDB key's test",
+                "the release search a save builds",
+            ];
+            for (client, address) in clients.iter().zip(app.connections.redirects()) {
+                assert!(
+                    address.as_deref().is_some_and(on_loopback),
+                    "{client} is not sent to loopback"
+                );
+            }
+            assert!(Arc::ptr_eq(&app.tmdb_client, &app.connections.tmdb));
+            for address in app.tmdb_client.addresses() {
+                assert!(on_loopback(address), "TMDB's client is not on loopback");
+            }
+            let stored = app.scraper.base_url().unwrap();
+            assert!(
+                on_loopback(&stored),
+                "the release search is not on loopback"
+            );
             assert!(on_loopback(
                 s.settings.debrid.scraper_addon_url.as_deref().unwrap()
             ));
             assert!(on_loopback(
                 s.settings.debrid.scraper_proxy_url.as_deref().unwrap()
             ));
+
+            // Then each is sent a request, and the stubs see them.
             searches_the_stub(&s, "as stored").await;
-            assert!(Arc::ptr_eq(&app.tmdb_client, &app.connections.tmdb));
             app.tmdb_client.check_key().await.unwrap();
             assert!(s
                 .stubs
@@ -1776,12 +1919,14 @@ mod tests {
                 .tmdb
                 .seen()
                 .contains(&"/authentication?api_key=k2".to_string()));
-            let stored = app.scraper.base_url().unwrap();
-            assert!(on_loopback(&stored), "{stored}");
 
             type Change = fn(&mut Settings);
-            let saves: [(&str, Change); 6] = [
+            let saves: [(&str, Change); 7] = [
                 ("another token", |s| s.debrid.token = Some("tb2".into())),
+                ("a switch to Real-Debrid with a token typed", |s| {
+                    s.debrid.provider = Some("realdebrid".into());
+                    s.debrid.token = Some("rd2".into());
+                }),
                 ("another interval", |s| {
                     s.debrid.scraper_min_interval_ms = 1_200
                 }),

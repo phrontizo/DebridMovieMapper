@@ -9,8 +9,8 @@
 //! redirects to the page; one a rule refuses shows the page again with the rule's message.
 
 use super::{
-    chosen_link, form_error, jellyfin_field, jellyfin_users, message, not_found,
-    user_error_message, JellyfinUsers, JELLYFIN_UNREADABLE,
+    chosen_link, form_error, home_link, jellyfin_field, jellyfin_users, message, not_found,
+    user_error_message, JellyfinUsers, HOME, JELLYFIN_UNREADABLE,
 };
 use crate::auth::MIN_PASSWORD_CHARS;
 use crate::jellyfin_sync::{sync_user, WEBHOOK_SECRET};
@@ -96,7 +96,7 @@ where
             StatusCode::FORBIDDEN,
             Some(&ctx.user),
             "Admins only",
-            html! { "Only an admin can manage users. " a href="/ui/library" { "Go to the library." } },
+            html! { "Only an admin can manage users. " (home_link()) },
         );
     }
     let path = req.uri().path().to_string();
@@ -252,7 +252,7 @@ async fn end_other_sessions(
 }
 
 /// `POST /ui/users/{id}/role`: make the user an admin or a user. An admin who demotes themselves
-/// goes to the library, as this page is no longer theirs.
+/// goes to their own watchlist, as this page is no longer theirs.
 async fn post_role(ctx: &Ctx, id: &str, form: &Form) -> Response<Body> {
     let role = match form.get("role") {
         Some("admin") => Role::Admin,
@@ -260,7 +260,7 @@ async fn post_role(ctx: &Ctx, id: &str, form: &Form) -> Response<Body> {
         _ => return form_error(FormError::Malformed, Some(&ctx.user), USERS, BACK_TO_USERS),
     };
     match users::set_role(&ctx.app.store, id, role).await {
-        Ok(()) if id == ctx.user.id && role == Role::User => redirect("/ui/library"),
+        Ok(()) if id == ctx.user.id && role == Role::User => redirect(HOME),
         Ok(()) => redirect(USERS),
         Err(e) => refused(ctx, &e, "").await,
     }
@@ -860,6 +860,15 @@ mod tests {
             let what = format!("{} {}", req.method(), req.uri());
             let resp = f.ui.handle(signed(req, &jo_token)).await;
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{what}");
+            // The refusal leads to the user's own watchlist (finding 16).
+            let body = body_text(resp).await;
+            assert!(
+                body.contains(
+                    r#"Only an admin can manage users. <a href="/ui/watchlist">Go to your watchlist.</a>"#
+                ),
+                "{what}: {body}"
+            );
+            assert_wording(&body);
         }
         assert_eq!(
             (
@@ -892,6 +901,23 @@ mod tests {
         assert_eq!(location(&resp), "/ui/users");
         let resp = f.ui.handle(signed(get("/ui/users"), &kim_token)).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// An admin who demotes themselves has lost this page, and goes to their own watchlist, where
+    /// signing in lands (finding 16).
+    #[tokio::test]
+    async fn an_admin_who_demotes_themselves_goes_to_their_watchlist() {
+        let f = fixture(None).await;
+        person(&f.store, "Kim", Role::Admin).await;
+        let resp = f
+            .post(&format!("/ui/users/{}/role", f.alex.id), "role=user")
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), "/ui/watchlist");
+        assert_eq!(
+            f.store.get_user(f.alex.id.clone()).await.unwrap().role,
+            Role::User
+        );
     }
 
     #[tokio::test]

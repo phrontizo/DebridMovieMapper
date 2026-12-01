@@ -1476,8 +1476,12 @@ mod tests {
             "Whatever the new account already holds joins the library, as a copy added at the \
              debrid service does."
         );
+        // The Settings page may name the debrid service, as these points do.
         for point in &points {
-            crate::ui::html::wording::assert_wording(&format!("<p>{point}</p>"));
+            crate::ui::html::wording::assert_wording_naming(
+                &format!("<p>{point}</p>"),
+                crate::ui::html::wording::SETTINGS_NAMES,
+            );
         }
     }
 

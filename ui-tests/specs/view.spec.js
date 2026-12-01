@@ -24,11 +24,13 @@ test('the view switch changes the view and the choice survives a reload', async 
   await page.reload();
   await expect(titles).toHaveClass(/\brows\b/);
   await expect(view.getByRole('button', { name: 'Rows' })).toHaveAttribute('aria-pressed', 'true');
-  // The choice holds on every page with the list.
+  // The choice holds on every page with the list, and on My watchlist for the list of each group.
   await page.goto(at(s, '/ui/watchlist'));
-  await expect(page.locator('.titles')).toHaveClass(/\brows\b/);
+  const lists = await page.locator('.titles').all();
+  expect(lists.length).toBeGreaterThan(0);
+  for (const list of lists) await expect(list).toHaveClass(/\brows\b/);
 
   await page.getByRole('group', { name: 'View' }).getByRole('button', { name: 'Grid' }).click();
   await page.reload();
-  await expect(page.locator('.titles')).toHaveClass(/\bgrid\b/);
+  for (const list of await page.locator('.titles').all()) await expect(list).toHaveClass(/\bgrid\b/);
 });

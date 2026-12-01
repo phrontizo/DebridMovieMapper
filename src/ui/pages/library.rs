@@ -261,7 +261,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         .and_then(|q| Form::parse(q.as_bytes()).ok())
         .and_then(|form| form.get("show").map(str::to_string));
     let filter = Filter::from_value(value.as_deref());
-    let library = match load_library(&ctx.app, &ctx.config).await {
+    let library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
         Ok(library) => library,
         Err(e) => {
             warn!("The library page could not read the library: {e}");
@@ -274,7 +274,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         }
     };
     let cards: Vec<Card> = library
-        .cards(&ctx.user)
+        .cards()
         .into_iter()
         .filter(|card| filter.keeps(card))
         .collect();
@@ -452,6 +452,96 @@ mod tests {
             mine.contains(r#"data-back="/ui/library?show=mine""#),
             "{mine}"
         );
+    }
+
+    /// A card shows the viewer's progress, first under the title's name, on a title they list, and
+    /// on no other, so never another person's progress; a running show's card also says what is
+    /// coming (finding 17).
+    #[tokio::test]
+    async fn a_card_shows_the_viewers_progress_on_a_title_they_list_and_on_no_other() {
+        let f = fixture(None).await;
+        seed(&f).await;
+        let jo = f
+            .store
+            .all_users()
+            .await
+            .into_iter()
+            .find(|u| u.name == "Jo")
+            .unwrap();
+        // Sam watched Alpha, which Sam lists; Jo and Sam each watched episodes of Bravo, which only
+        // Jo lists.
+        played(&f.store, &f.sam, MediaType::Movie, 1, &[(0, 0)], 1_000).await;
+        played(&f.store, &jo, MediaType::Show, 2, &[(1, 1)], 1_000).await;
+        played(
+            &f.store,
+            &f.sam,
+            MediaType::Show,
+            2,
+            &[(1, 1), (1, 2)],
+            1_000,
+        )
+        .await;
+        // A running show Sam lists and is up to date with, whose next season has a day.
+        let now = crate::now_unix_secs();
+        let starts = crate::titles::utc_date(now + 45 * 86_400);
+        let day = chrono::NaiveDate::parse_from_str(&starts, "%Y-%m-%d")
+            .unwrap()
+            .format("%-d %b %Y")
+            .to_string();
+        let echo = crate::titles::TitleRecord {
+            title: "Echo".into(),
+            status: Some(crate::tmdb_client::ShowStatus::Returning),
+            episode_count: Some(8),
+            aired_episode_count: Some(8),
+            last_season: Some(crate::tmdb_client::LastSeason {
+                season: 1,
+                more_to_air: false,
+                next_season_listed: true,
+            }),
+            next_episode: Some(crate::tmdb_client::NextEpisode {
+                season: 2,
+                episode: 1,
+                air_date: starts,
+            }),
+            fetched_at: now,
+            ..Default::default()
+        };
+        f.store.put_title(MediaType::Show, 5, echo).await.unwrap();
+        hold(&f.store, MediaType::Show, 5).await;
+        list(&f.store, &f.sam, MediaType::Show, 5, false).await;
+        let eight: Vec<(u32, u32)> = (1..=8).map(|e| (1, e)).collect();
+        played(&f.store, &f.sam, MediaType::Show, 5, &eight, 1_000).await;
+
+        let (_, body) = f.get("/ui/library").await;
+
+        assert!(
+            card_of(&body, "Alpha").contains(
+                r#"</h3><p class="progress">Watched</p><p class="reason">On your list</p>"#
+            ),
+            "{body}"
+        );
+        assert!(
+            card_of(&body, "Echo").contains(&format!(
+                r#"</h3><p class="progress">8 of 8 watched</p><p class="coming">Season 2 coming on {day}</p>"#
+            )),
+            "{body}"
+        );
+        for name in ["Bravo", "Charlie", "Delta"] {
+            let card = card_of(&body, name);
+            assert!(!card.contains(r#"class="progress""#), "{name}: {card}");
+            assert!(!card.contains(r#"class="coming""#), "{name}: {card}");
+        }
+        assert_wording(&body);
+
+        // Jo sees Jo's own progress on Bravo, and none on Alpha, which Jo does not list.
+        let jo_token = session(&f.store, &jo).await;
+        let resp = f.ui.handle(signed(get("/ui/library"), &jo_token)).await;
+        let body = body_text(resp).await;
+        assert!(
+            card_of(&body, "Bravo").contains(r#"</h3><p class="progress">1 watched</p>"#),
+            "{body}"
+        );
+        assert!(!card_of(&body, "Alpha").contains(r#"class="progress""#));
     }
 
     #[tokio::test]

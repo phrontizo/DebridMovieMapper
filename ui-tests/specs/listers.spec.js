@@ -23,7 +23,10 @@ test('finding 4: in grid view each lister is named in what assistive technology 
     const viewer = s.users[who].name;
     for (const path of ['/ui/library', '/ui/watchlist', `/ui/search?q=${s.searches.several}`]) {
       await page.goto(at(s, path));
-      await expect(page.locator('.titles')).toHaveClass(/\bgrid\b/);
+      // My watchlist has a list for each of its groups; every one is in the grid.
+      const lists = await page.locator('.titles').all();
+      expect(lists.length, path).toBeGreaterThan(0);
+      for (const list of lists) await expect(list).toHaveClass(/\bgrid\b/);
       for (const card of await page.locator('.titles .card').filter({ has: page.locator('.initial') }).all()) {
         const read = await card.ariaSnapshot();
         const title = (await card.locator('.name').innerText()).trim();

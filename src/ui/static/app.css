@@ -689,8 +689,16 @@ form.row input[type="password"] {
   font-weight: 400;
 }
 
+/* The viewer's progress with a title they list: the card's main fact, in the text colour, and
+   shown in the grid as in the rows. */
+.titles .progress {
+  margin: 0.1rem 0 0;
+  font-size: 0.85rem;
+}
+
 .titles .reason,
-.titles .detail {
+.titles .detail,
+.titles .coming {
   margin: 0;
   color: var(--text-dim);
   font-size: 0.8rem;
@@ -721,7 +729,8 @@ form.row input[type="password"] {
   outline-offset: -2px;
 }
 
-/* The grid: posters with the name and who lists them below; the reason is a ribbon. */
+/* The grid: posters with the name, the viewer's progress and who lists them below; the reason is
+   a ribbon. */
 .titles.grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr));
@@ -760,14 +769,18 @@ form.row input[type="password"] {
   margin-top: 0.15rem;
 }
 
-/* The lines a page adds to a card: the first plain, the others dimmed. */
+/* The lines a page adds to a card, such as a kept title's that it is finished: bookkeeping,
+   dimmed. */
 .titles .note {
   margin: 0;
+  color: var(--text-dim);
   font-size: 0.8rem;
 }
 
-.titles .note + .note {
-  color: var(--text-dim);
+/* My watchlist: each group of titles under a plain heading. */
+.group h2 {
+  margin: 1.5rem 0 0.6rem;
+  font-size: 1.05rem;
 }
 
 /* The small forms on a card that change the viewer's list. */
@@ -882,7 +895,9 @@ form.row input[type="password"] {
   font-weight: 400;
 }
 
+/* The viewer's progress, under the kind line, keeps the text colour. */
 .title-page .kind,
+.title-page .progress,
 .title-page .next-episode,
 .title-page .status {
   margin: 0;

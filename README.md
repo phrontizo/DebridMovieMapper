@@ -349,16 +349,24 @@ Set `UI_ALLOWED_HOSTS` to its host name, have it forward the browser's `Host` he
 
 ### The library and your watchlist
 
-The navigation has Library, My watchlist, Search and, for an admin, Users, Finished titles and Settings.
+Signing in, and opening `/ui`, takes you to My watchlist.
+The navigation has My watchlist, Library, Search and, for an admin, Users, Finished titles and Settings.
 
+- My watchlist lists your entries in four groups, in this order: "Continue watching" (a show with an aired episode you have watched and one you have not, or a film you stopped partway through), "Not started", "Up to date" (a running show with every aired episode watched) and "Watched" (a film you have watched, or a show that has ended that you watched to the end).
+  Each group is in alphabetical order, and a group with nothing in it is left out.
+  A show whose record has no count of aired episodes is under "Continue watching" once you have watched any of it.
+  Below the groups are the titles that left your list in the last 7 days.
+  With nothing on your list, it says so and links to Search.
 - Library lists every title the library holds and every listed title, with the filters "Films", "Shows", "On my list" and "Leaving".
   A library or a filter with nothing to show says why, and where a search is the next step it links to Search.
   Each card shows a poster, a status, the reason, the quality of the best copy and the initials of the users who list it.
   The poster and the name both open the title's page.
   A switch changes between a grid of posters and rows, and the browser remembers the choice.
-- My watchlist lists your entries with your progress and since when and how each got on the list, and below them the titles that left your list in the last 7 days.
-  With nothing on your list, it says so and links to Search.
-- A title's page shows who lists it and why, what the library holds and, for a title it does not hold, what is available to download.
+- On every card of a title you list, on My watchlist, in the library and in the search results, the first line under the name is your progress: "Not started", "Partway through", "4 of 10 watched" or "Watched".
+  A card of a running show also says what is coming next, such as "S01E05 airs on 30 Nov 2026" or "Season 2 coming on 14 Jan 2027".
+  A card never shows anyone else's progress, and shows none on a title you do not list.
+- A title's page says under its kind how far you have got, when you list the title or have watched any of it.
+  It also shows who lists it and why, since when and how each entry got on its list, what the library holds and, for a title it does not hold, what is available to download.
   A copy still being fetched says so, with how far its download had got when the last scan saw it downloading.
   A listed title the library holds no copy of yet says DMM looks for it at its next run, unless a search has already found nothing for it or it has no IMDB id to search by.
   A show's page says whether the show has ended or is still running and, when TMDB lists one, when its next episode airs.
