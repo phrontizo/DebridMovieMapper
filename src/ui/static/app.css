@@ -20,7 +20,8 @@
   --accent: #1a5f7a;
 
   /* The states. */
-  --problem: #b0352b; /* Not found yet, a refusal, and a button that deletes */
+  /* Not found yet, a refusal, a failure to read another service, and a button that deletes. */
+  --problem: #b0352b;
   --caution: #8a5806; /* Leaving, and a note of caution */
   --good: #2e6a3c; /* Kept forever, and a notice that something worked */
 
@@ -219,10 +220,16 @@ select {
 }
 
 input:focus-visible,
+select:focus-visible,
 button:focus-visible,
 a:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+/* A ticked box is in ink: a table can hold dozens. */
+input[type="checkbox"] {
+  accent-color: var(--text);
 }
 
 /* A button is plain. */
@@ -350,7 +357,7 @@ form.inline {
 form.search {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: stretch;
   gap: var(--space-2) var(--space-2);
   margin: var(--space-3) 0 var(--space-4);
 }
@@ -449,7 +456,7 @@ table.list td {
 form.row {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: stretch;
   gap: var(--space-2);
   margin: var(--space-1) 0;
 }
@@ -518,10 +525,11 @@ form.row input[type="password"] {
   font-size: var(--size-mark);
 }
 
-/* A note beside a value the service takes, with the warning it logs about it, and above a
-   connection that is set but cannot be used. */
+/* A note beside a value the service takes, with the warning it logs about it, above a connection
+   that is set but cannot be used, and on the page that confirms a move. */
 .settings .field .caution,
-.settings section > .caution {
+.settings section > .caution,
+.settings > .caution {
   margin: 0;
   color: var(--caution);
   font-size: var(--size-small);
@@ -529,6 +537,11 @@ form.row input[type="password"] {
 
 .settings section > .caution {
   margin-bottom: var(--space-2);
+}
+
+/* On the page that confirms a move, the caution is a paragraph among paragraphs. */
+.settings > .caution {
+  margin: var(--space-4) 0;
 }
 
 /* What a move to another account or server does, on the page that asks to confirm it. */
@@ -754,10 +767,11 @@ form.row input[type="password"] {
   font-weight: 600;
 }
 
-/* A title the signed-in user lists carries an accent edge. */
-.titles .card.mine .poster {
+/* A title the signed-in user lists carries an accent edge, set off from the poster by a band of
+   the page; My watchlist, where every card is theirs, draws none. */
+.titles .card.mine .poster:not(.watchlist *) {
   outline: 2px solid var(--accent);
-  outline-offset: -2px;
+  outline-offset: 2px;
 }
 
 /* The grid: posters with the name, the viewer's progress and who lists them below; the reason is

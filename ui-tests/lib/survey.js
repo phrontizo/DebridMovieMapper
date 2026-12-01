@@ -1,8 +1,8 @@
 // Every page of the scenarios, one after another in one tab: the sign-in page signed out, every
-// page of the household as its admin, the page an unknown address answers, the two pages a member
-// sees differently, every setup screen of a fresh setup scenario, and setup's library step while
-// the first read of the library runs. The specs that measure the whole UI and the screenshots use
-// it.
+// page of the household as its admin, the page an unknown address answers, the two confirmation
+// pages, the two pages a member sees differently, every setup screen of a fresh setup scenario, and
+// setup's library step while the first read of the library runs. The specs that measure the whole
+// UI and the screenshots use it.
 import { householdPages, notFoundPage, signInPage } from './pages.js';
 import { at, signIn, start } from './scenario.js';
 import { walkSetup } from './setup.js';
@@ -15,7 +15,8 @@ export const SURVEY_TIMEOUT = 600_000;
 
 /**
  * Load every page in `page`, call `visit(name)` on each, and return the names, in order: the
- * household's pages as the admin sees them, then the two a member sees differently, their
+ * household's pages as the admin sees them, the page that confirms removing the member and the one
+ * that confirms a move to another account, then the two a member sees differently, their
  * watchlist and a title's page with no admin's controls, then setup's screens.
  *
  * Setup's library step during the first read asks the browser to load it again every five
@@ -36,6 +37,20 @@ export async function surveyEveryPage(page, context, household, visit) {
     await page.goto(at(household, p.path(household)));
     await shown(p.name);
   }
+  // The two pages that ask to confirm, which only a link or a form reaches: removing the member,
+  // and moving the library to another account. Neither changes anything until it is confirmed.
+  await page.goto(at(household, '/ui/users'));
+  const member = page.locator('tr').filter({ has: page.locator('td', { hasText: new RegExp(`^${household.users.member.name}$`) }) });
+  await member.getByRole('link', { name: 'Remove' }).click();
+  await page.getByRole('heading', { level: 1, name: `Remove ${household.users.member.name}` }).waitFor();
+  await shown('user-remove');
+  await page.goto(at(household, '/ui/settings'));
+  await page.getByLabel('API token').fill(household.another_account_token);
+  // The stored release search address can hold the old token, so a new token needs it cleared.
+  await page.getByLabel('Clear the release search address').check();
+  await page.getByRole('button', { name: 'Save debrid service and release search' }).click();
+  await page.getByRole('heading', { level: 1, name: 'Move the library to another account?' }).waitFor();
+  await shown('settings-move');
   await context.clearCookies();
   await signIn(context, household, 'member');
   for (const [name, path] of [

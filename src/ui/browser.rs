@@ -61,8 +61,16 @@ const IMAGE: &str = "dmm-ui-tests";
 /// A day, in seconds.
 const DAY: u64 = 86_400;
 
-/// The account the debrid service stub says every `tb…` token belongs to.
+/// The account the debrid service stub says every `tb…` token belongs to, but
+/// [`ANOTHER_ACCOUNT_TOKEN`].
 const ACCOUNT: &str = "7340001";
+
+/// A TorBox token the stub says belongs to another account than [`ACCOUNT`], so that saving it
+/// asks to confirm a move of the library, which the survey visits and never confirms.
+const ANOTHER_ACCOUNT_TOKEN: &str = "tbmove-another";
+
+/// The account [`ANOTHER_ACCOUNT_TOKEN`] belongs to.
+const ANOTHER_ACCOUNT: &str = "7340002";
 
 // ── loopback servers ─────────────────────────────────────────────────────────
 
@@ -470,7 +478,8 @@ async fn tmdb_stub() -> Stub {
 /// The stub of the debrid service that a token's test and a new provider client reach. A TorBox
 /// token that starts with `tb` belongs to the account [`ACCOUNT`], which holds nothing, and so
 /// does a Real-Debrid token that starts with `rd`, whose account read is Real-Debrid's `/user`;
-/// any other token is refused.
+/// [`ANOTHER_ACCOUNT_TOKEN`] belongs to [`ANOTHER_ACCOUNT`], which holds nothing either; any other
+/// token is refused.
 async fn torbox_stub() -> Stub {
     Stub::start(|req: Request<Incoming>| async move {
         let bearer = req
@@ -492,10 +501,15 @@ async fn torbox_stub() -> Stub {
                 &json!({"success": false, "error": "BAD_TOKEN", "detail": "", "data": null}),
             );
         }
+        let account = if bearer == format!("Bearer {ANOTHER_ACCOUNT_TOKEN}") {
+            ANOTHER_ACCOUNT
+        } else {
+            ACCOUNT
+        };
         match path.as_str() {
             "/user/me" => json_reply(
                 StatusCode::OK,
-                &json!({"success": true, "data": {"id": ACCOUNT.parse::<u64>().unwrap()}}),
+                &json!({"success": true, "data": {"id": account.parse::<u64>().unwrap()}}),
             ),
             p if p.starts_with("/torrents/mylist") => {
                 json_reply(StatusCode::OK, &json!({"success": true, "data": []}))
@@ -1335,6 +1349,7 @@ async fn household() -> Scenario {
         "unmatched": "Holiday Video 2019",
         "searches": {"several": SEARCH_SEVERAL, "none": SEARCH_NONE, "failing": SEARCH_FAILING},
         "broken_poster": "/ui/posters/w342/missing.jpg",
+        "another_account_token": ANOTHER_ACCOUNT_TOKEN,
     });
     Scenario {
         ui: UiService::new(app.clone()),
@@ -1610,6 +1625,107 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string()
+    }
+
+    /// The ribbon of the first card or title page in `body`, as its class and its words.
+    fn ribbon_in(body: &str) -> Option<(String, String)> {
+        regex::Regex::new(r#"<span class="(ribbon ribbon-[a-z]+)"[^>]*>([^<]*)</span>"#)
+            .unwrap()
+            .captures(body)
+            .map(|c| (c[1].to_string(), c[2].to_string()))
+    }
+
+    /// Round 1, C-I4: a title's page shows the title's state as the ribbon on its poster, the
+    /// same mark, words and colour class its card carries, for each of the four states and for a
+    /// plain fact; a title in no state carries none, and one the library neither holds nor lists
+    /// carries "Not in the library". The page's ribbon is hidden from a screen reader, since the
+    /// status line under the name says the same.
+    #[tokio::test]
+    async fn a_titles_page_carries_the_ribbon_its_card_carries() {
+        let s = household().await;
+        let library = page_of(&s, "admin", "/ui/library").await;
+        let poster_of = |page: &str| -> String {
+            let at = page
+                .find(r#"<article class="title-page">"#)
+                .unwrap_or_else(|| panic!("no title page: {page}"));
+            let rest = &page[at..];
+            rest[..rest.find(r#"<div class="about">"#).unwrap()].to_string()
+        };
+        for key in ["leaving", "not_found", "kept", "fetching", "collection"] {
+            let name = s.json["titles"][key]["name"].as_str().unwrap();
+            let card = crate::ui::test_support::card_of(&library, name);
+            let want = ribbon_in(card).unwrap_or_else(|| panic!("{key}: no ribbon on {card}"));
+            let page = page_of(&s, "admin", &path_of(&s, key)).await;
+            let poster = poster_of(&page);
+            assert_eq!(ribbon_in(&poster), Some(want), "{key}: {poster}");
+            assert!(
+                poster.contains(r#" aria-hidden="true">"#),
+                "{key}: {poster}"
+            );
+        }
+        let poster = poster_of(&page_of(&s, "admin", &path_of(&s, "search_only")).await);
+        assert_eq!(
+            ribbon_in(&poster),
+            Some((
+                "ribbon ribbon-other".to_string(),
+                "Not in the library".to_string()
+            )),
+            "{poster}"
+        );
+        let poster = poster_of(&page_of(&s, "admin", &path_of(&s, "listed")).await);
+        assert_eq!(ribbon_in(&poster), None, "{poster}");
+    }
+
+    /// Round 1, T-M2: the survey can reach the two confirmation pages: the one that removes a user,
+    /// by its link on the users page, and the one that moves the library, by a token of the
+    /// debrid service form that the stub says belongs to another account. Neither changes
+    /// anything until it is confirmed.
+    #[tokio::test]
+    async fn the_household_reaches_both_confirmations() {
+        let s = household().await;
+        let users = page_of(&s, "admin", "/ui/users").await;
+        let jo = s
+            .app
+            .store
+            .all_users()
+            .await
+            .into_iter()
+            .find(|u| u.name == "Jo")
+            .unwrap();
+        let remove = format!("/ui/users/{}/remove", jo.id);
+        assert!(
+            users.contains(&format!(r#"<a href="{remove}">Remove</a>"#)),
+            "{users}"
+        );
+        let page = page_of(&s, "admin", &remove).await;
+        assert!(page.contains("<h1>Remove Jo</h1>"), "{page}");
+
+        let token = s.json["users"]["admin"]["session"].as_str().unwrap();
+        let another = s.json["another_account_token"].as_str().unwrap();
+        let resp =
+            s.ui.handle(signed(
+                // The stored release search address can hold the old token, so a new token
+                // needs it typed again or cleared.
+                crate::ui::test_support::post(
+                    "/ui/settings/debrid",
+                    &format!("provider=torbox&token={another}&scraper_addon_url_clear=on"),
+                ),
+                token,
+            ))
+            .await;
+        let status = resp.status();
+        let page = body_text(resp).await;
+        assert_eq!(status, hyper::StatusCode::OK, "{page}");
+        assert!(
+            page.contains("<h1>Move the library to another account?</h1>"),
+            "{page}"
+        );
+        assert!(s.app.store.get_user(jo.id).await.is_some());
+        assert_eq!(
+            s.app.provider.account_id().await.unwrap(),
+            ACCOUNT,
+            "nothing moved"
+        );
     }
 
     /// The household holds every state a card and a title's page can be in, so the browser suite

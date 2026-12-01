@@ -74,6 +74,22 @@ fn nav_link(href: &str, label: &str, current: bool) -> Markup {
     }
 }
 
+/// The ribbon over a title's poster, as a card and the title's page both draw it: the state's
+/// words, in the class that gives the state its colour. A plain listed title has none. On a
+/// title's page, whose status line under the name says the same, `hidden` keeps it from a screen
+/// reader.
+pub(crate) fn ribbon_mark(status: &CardStatus, hidden: bool) -> Markup {
+    html! {
+        @if let Some((text, class)) = ribbon(status) {
+            @if hidden {
+                span class=(format!("ribbon ribbon-{class}")) aria-hidden="true" { (text) }
+            } @else {
+                span class=(format!("ribbon ribbon-{class}")) { (text) }
+            }
+        }
+    }
+}
+
 /// The ribbon over a poster: its text and the style class that colours it. A plain listed title
 /// has none.
 fn ribbon(status: &CardStatus) -> Option<(String, &'static str)> {
@@ -210,9 +226,7 @@ fn card_markup(card: &Card, back: &str) -> Markup {
                 width="342" height="513" loading="lazy";
         }
         span.fallback { (card.title) }
-        @if let Some((text, class)) = ribbon(&card.status) {
-            span class=(format!("ribbon ribbon-{class}")) { (text) }
-        }
+        (ribbon_mark(&card.status, false))
     };
     html! {
         article class=(class) {
@@ -583,6 +597,19 @@ mod tests {
             .all(|f| f.contains(r#"name="back" value="/ui/library""#)));
     }
 
+    /// The tests' reader of filled buttons finds one however its class is written: after other
+    /// attributes, among other classes, or with markup in its label, and no plain button.
+    #[test]
+    fn filled_buttons_finds_a_filled_button_however_its_class_is_written() {
+        let page = r#"<button type="submit" class="wide primary" name="a">Go <b>on</b></button>
+            <button class="deletes">Remove Jo</button><button type="submit">Back</button>
+            <button class="primaryish">Not one</button>"#;
+        assert_eq!(
+            crate::ui::test_support::filled_buttons(page),
+            ["Go on", "Remove Jo"]
+        );
+    }
+
     /// Finding 13: a card's buttons are plain, whatever the card, so a grid of titles has no
     /// filled button; the form a page draws as its main action has one.
     #[test]
@@ -797,67 +824,92 @@ mod tests {
         items.iter().map(|s| s.to_string()).collect()
     }
 
-    /// Whether `property` can hold a colour.
-    fn holds_colour(property: &str) -> bool {
-        property == "color"
-            || property.ends_with("-color")
-            || [
-                "background",
-                "border",
-                "border-top",
-                "border-right",
-                "border-bottom",
-                "border-left",
-                "outline",
-                "box-shadow",
-                "text-decoration",
-                "fill",
-                "stroke",
-                "column-rule",
-            ]
-            .contains(&property)
+    /// The colours CSS names, its system colours and `currentcolor`: none of them may stand in a
+    /// rule outside the tokens, whatever the property.
+    const NAMED_COLOURS: &str = "aliceblue antiquewhite aqua aquamarine azure beige bisque black \
+        blanchedalmond blue blueviolet brown burlywood cadetblue chartreuse chocolate coral \
+        cornflowerblue cornsilk crimson cyan darkblue darkcyan darkgoldenrod darkgray darkgreen \
+        darkgrey darkkhaki darkmagenta darkolivegreen darkorange darkorchid darkred darksalmon \
+        darkseagreen darkslateblue darkslategray darkslategrey darkturquoise darkviolet deeppink \
+        deepskyblue dimgray dimgrey dodgerblue firebrick floralwhite forestgreen fuchsia gainsboro \
+        ghostwhite gold goldenrod gray green greenyellow grey honeydew hotpink indianred indigo \
+        ivory khaki lavender lavenderblush lawngreen lemonchiffon lightblue lightcoral lightcyan \
+        lightgoldenrodyellow lightgray lightgreen lightgrey lightpink lightsalmon lightseagreen \
+        lightskyblue lightslategray lightslategrey lightsteelblue lightyellow lime limegreen linen \
+        magenta maroon mediumaquamarine mediumblue mediumorchid mediumpurple mediumseagreen \
+        mediumslateblue mediumspringgreen mediumturquoise mediumvioletred midnightblue mintcream \
+        mistyrose moccasin navajowhite navy oldlace olive olivedrab orange orangered orchid \
+        palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink plum \
+        powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon sandybrown \
+        seagreen seashell sienna silver skyblue slateblue slategray slategrey snow springgreen \
+        steelblue tan teal thistle tomato turquoise violet wheat white whitesmoke yellow \
+        yellowgreen canvas canvastext linktext visitedtext activetext buttonface buttontext \
+        buttonborder field fieldtext highlight highlighttext selecteditem selecteditemtext mark \
+        marktext graytext accentcolor accentcolortext currentcolor";
+
+    /// The colours `value` names: a hex value, a colour function, or a word of
+    /// [`NAMED_COLOURS`]. A token's name inside `var()` and a quoted string are not read.
+    fn colours_named(value: &str) -> Vec<String> {
+        let function = regex::Regex::new(
+            r"(?i)#[0-9a-f]{3,8}\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix)\(",
+        )
+        .unwrap();
+        let unread = regex::Regex::new(r#"var\([^)]*\)|"[^"]*""#).unwrap();
+        let value = unread.replace_all(value, " ").to_lowercase();
+        let named: BTreeSet<&str> = NAMED_COLOURS.split_whitespace().collect();
+        function
+            .find_iter(&value)
+            .map(|m| m.as_str().to_string())
+            .chain(
+                value
+                    .split(|c: char| !c.is_ascii_alphabetic())
+                    .filter(|word| named.contains(word))
+                    .map(str::to_string),
+            )
+            .collect()
+    }
+
+    /// The reader of colours finds a colour in any property, by hex, function or name, and
+    /// `currentcolor` too, and reads neither a token's name nor a quoted face.
+    #[test]
+    fn the_reader_of_colours_finds_one_in_any_property() {
+        for value in [
+            "0 1px red",
+            "linear-gradient(white, var(--bg))",
+            "1px solid currentColor",
+            "#abc",
+            "rgb(1 2 3)",
+            "Canvas",
+        ] {
+            assert!(!colours_named(value).is_empty(), "{value}");
+        }
+        for value in [
+            "var(--text-dim)",
+            r#"system-ui, -apple-system, "Segoe UI", Roboto, sans-serif"#,
+            "1px solid var(--border-control)",
+            "transparent",
+            "inline-flex",
+        ] {
+            assert_eq!(colours_named(value), Vec::<String>::new(), "{value}");
+        }
     }
 
     /// Findings 15 and 19: every colour of the pages is a token, defined once for the light theme
     /// and once for the dark one as a `#rrggbb` value of the pages' own. No rule outside the tokens
-    /// names a colour, so a later rule cannot bring in a stray one, every token is used, and no
+    /// names a colour in any property, by hex, function or name, so a later rule cannot bring in a
+    /// stray one; every other token is a radius, a space or a size; every token is used; and no
     /// value is one of the palette the pages had before, which was GitHub's.
     #[test]
     fn every_colour_is_a_token_of_the_pages_own() {
-        let colour = regex::Regex::new(
-            r"(?i)#[0-9a-f]{3,8}\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix)\(",
-        )
-        .unwrap();
         let var = regex::Regex::new(r"var\((--[a-z0-9-]+)\)").unwrap();
-        let length = regex::Regex::new(r"^-?\d+(\.\d+)?(px|rem|em)?$").unwrap();
         for rule in outside_tokens() {
-            assert!(
-                !colour.is_match(&rule.body),
-                "{} names a colour: {}",
-                rule.selectors,
-                rule.body
-            );
             for (property, value) in rule.declarations() {
-                if !holds_colour(property) {
-                    continue;
-                }
-                for word in var.replace_all(value, " ").split_whitespace() {
-                    let word = word.to_lowercase();
-                    assert!(
-                        [
-                            "transparent",
-                            "inherit",
-                            "currentcolor",
-                            "none",
-                            "solid",
-                            "underline"
-                        ]
-                        .contains(&word.as_str())
-                            || length.is_match(&word),
-                        "{} sets {property} to {value}",
-                        rule.selectors
-                    );
-                }
+                assert_eq!(
+                    colours_named(value),
+                    Vec::<String>::new(),
+                    "{} sets {property} to {value}",
+                    rule.selectors
+                );
             }
         }
 
@@ -865,9 +917,17 @@ mod tests {
         let hex = regex::Regex::new(r"^#[0-9a-f]{6}$").unwrap();
         let colours: BTreeSet<&String> = light
             .iter()
-            .filter(|(_, v)| v.starts_with('#'))
+            .filter(|(_, v)| !colours_named(v).is_empty())
             .map(|(k, _)| k)
             .collect();
+        for name in light.keys().filter(|k| !colours.contains(k)) {
+            assert!(
+                ["--radius-", "--space-", "--size-"]
+                    .iter()
+                    .any(|family| name.starts_with(family)),
+                "{name} is neither a colour nor a step of a scale"
+            );
+        }
         assert!(!colours.is_empty());
         assert_eq!(
             colours,
@@ -900,8 +960,8 @@ mod tests {
     }
 
     /// Finding 13: the accent marks a link, the current page and the current filter, the focus
-    /// ring, the outline of the viewer's own titles, a screen's one main action, and "Fetching",
-    /// and nothing else.
+    /// ring (a select's too, which had the browser's own), the outline of the viewer's own titles
+    /// outside My watchlist, a screen's one main action, and "Fetching", and nothing else.
     #[test]
     fn the_accent_marks_only_its_own_things() {
         assert_eq!(
@@ -909,13 +969,81 @@ mod tests {
             set(&[
                 "a",
                 ".bar nav a.current",
-                "input:focus-visible, button:focus-visible, a:focus-visible",
+                "input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible",
                 "button.primary",
                 ".pill.on",
                 ".ribbon-fetch",
-                ".titles .card.mine .poster",
+                ".titles .card.mine .poster:not(.watchlist *)",
             ])
         );
+    }
+
+    /// Round 1, C-I1: the outline of the viewer's own titles stands two pixels off the poster, so
+    /// a band of the page lies between them and the line is read against the page. My watchlist,
+    /// where every card is the viewer's, draws none, and no other rule outlines a card's poster.
+    #[test]
+    fn the_viewers_own_titles_are_outlined_off_the_poster_and_not_on_their_own_list() {
+        let rules = css_rules(crate::ui::APP_CSS);
+        let mine = css_rule(&rules, ".titles .card.mine .poster:not(.watchlist *)");
+        assert_eq!(
+            mine.declarations(),
+            [
+                ("outline", "2px solid var(--accent)"),
+                ("outline-offset", "2px")
+            ]
+        );
+        for rule in outside_tokens() {
+            if rule.selectors.contains(".poster") && rule.body.contains("outline") {
+                assert_eq!(rule.selectors, mine.selectors);
+            }
+        }
+    }
+
+    /// Round 1, C-I3: a ticked box is in ink, `--text`, and not the browser's own blue nor the
+    /// accent, which a table of ticked boxes would put on a screen dozens of times. No other rule
+    /// sets the colour of a control's mark.
+    #[test]
+    fn a_ticked_box_is_ink() {
+        let rules = css_rules(crate::ui::APP_CSS);
+        assert_eq!(
+            css_rule(&rules, r#"input[type="checkbox"]"#).declarations(),
+            [("accent-color", "var(--text)")]
+        );
+        assert!(using("--text").contains(r#"input[type="checkbox"]"#));
+        let setting: Vec<String> = outside_tokens()
+            .iter()
+            .filter(|r| r.body.contains("accent-color"))
+            .map(CssRule::selector_list)
+            .collect();
+        assert_eq!(setting, [r#"input[type="checkbox"]"#]);
+    }
+
+    /// Round 1, C-M5: the move confirmation's caution takes the caution rule's colour and size,
+    /// and keeps the space of the paragraphs around it, which that rule takes from a note beside
+    /// a field, so it does not sit against the button below it.
+    #[test]
+    fn the_move_confirmations_caution_keeps_a_paragraphs_space() {
+        let rules = css_rules(crate::ui::APP_CSS);
+        assert_eq!(
+            css_rule(&rules, ".settings > .caution").declarations(),
+            [("margin", "var(--space-4) 0")]
+        );
+    }
+
+    /// Round 1, C-I2: the controls of a row, the search box and its button, or a users row's
+    /// select or password box and its button, stretch to the height of the line they share, so
+    /// they line up.
+    #[test]
+    fn a_rows_controls_stretch_to_one_height() {
+        let rules = css_rules(crate::ui::APP_CSS);
+        for row in ["form.search", "form.row"] {
+            let rule = css_rule(&rules, row);
+            assert!(
+                rule.declarations().contains(&("align-items", "stretch")),
+                "{row}: {}",
+                rule.body
+            );
+        }
     }
 
     /// Finding 19: each state has one colour everywhere, and each state's colour marks nothing
@@ -939,7 +1067,7 @@ mod tests {
             set(&[
                 ".leaves",
                 ".ribbon-leave",
-                ".settings .field .caution, .settings section > .caution",
+                ".settings .field .caution, .settings section > .caution, .settings > .caution",
             ])
         );
         assert_eq!(using("--good"), set(&[".ribbon-keep", ".notice.good"]));
@@ -1028,7 +1156,7 @@ mod tests {
                 && !["button.primary", "button.deletes"].contains(&rule.selectors.as_str())
             {
                 for (property, value) in rule.declarations() {
-                    if property == "background" {
+                    if property == "background" || property.starts_with("background-") {
                         assert!(
                             ["var(--bg)", "transparent", "var(--bg-bar)"].contains(&value),
                             "{}: {value}",

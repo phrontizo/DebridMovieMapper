@@ -97,7 +97,7 @@ The service learns of the change from Jellyfin at once through the Webhook plugi
 A kept title is a separate case.
 "Stop keeping" on a title its user has finished lets the entry come off as finished: a movie at the next list maintenance and a show at the next episode check.
 Beforehand the title is under "Watched" on My watchlist, where every kept card says "It stays because it is kept forever." (`ui/pages/watchlist.rs`, `grouped`).
-The group counts every play, while the list maintenance and the episode monitor count only the plays since `counts_from`, and for a film added by hand, since it was added, so the note can show on an entry those rules would keep, such as one added again to watch again, and their rules decide.
+The group counts every play, while the list maintenance and the episode monitor count only the plays since `counts_from`, and for a film the user did not start, since it was added, so the note can show on an entry those rules would keep, such as one added again to watch again, and their rules decide.
 
 ### Finished titles
 

@@ -854,14 +854,19 @@ pub(crate) mod test_support {
             .unwrap_or_else(|| panic!("no rule for {selector} alone"))
     }
 
-    /// The label of each filled button in `body`, in order: a screen's main action (`primary`)
-    /// and the confirming button of a confirmation that deletes (`deletes`). Every other button
-    /// is plain.
+    /// The label of each filled button in `body`, in order, its markup left out: a screen's main
+    /// action (`primary`) and the confirming button of a confirmation that deletes (`deletes`),
+    /// wherever the class stands among the button's attributes and its other classes. Every other
+    /// button is plain.
     pub(crate) fn filled_buttons(body: &str) -> Vec<String> {
-        regex::Regex::new(r#"<button class="(?:primary|deletes)"[^>]*>([^<]*)</button>"#)
-            .unwrap()
+        let button = regex::Regex::new(r#"(?s)<button\b([^>]*)>(.*?)</button>"#).unwrap();
+        let filled =
+            regex::Regex::new(r#"\bclass="(?:[^"]*\s)?(?:primary|deletes)(?:\s[^"]*)?""#).unwrap();
+        let tags = regex::Regex::new(r"<[^>]*>").unwrap();
+        button
             .captures_iter(body)
-            .map(|c| c[1].to_string())
+            .filter(|c| filled.is_match(&c[1]))
+            .map(|c| tags.replace_all(&c[2], "").trim().to_string())
             .collect()
     }
 }

@@ -559,7 +559,7 @@ Each ends "Nothing has been saved yet.", and none shows an id.
 A move to another account leaves in the present account each film's copy whose release holds several films (`account_move::plan`), so when the library holds any, a sentence after the list says how many, for example: "The library holds 2 copies that each hold several films. The move does not bring them over: they stay in the present account, and you can add them to the new account by hand, where DMM takes them up as it takes up anything already in an account." (`account_move::several_films_left_out`; a store read that fails answers as a save that failed does).
 A library with no such copy hears nothing of them (`a_move_says_how_many_copies_of_several_films_it_leaves_out`).
 Its form sends only an id, `move`, and the page holds neither the token nor the key, nor an account or a server id.
-Its button, "Move the library" or "Move to this server", is the page's one filled button, in the accent, since a move deletes nothing.
+Its button, "Move the library" or "Move to this server", is the page's one filled button, in the accent, since a move deletes nothing, and its sentence about copies that hold several films is in the caution colour.
 `PendingMoves`, on the UI service, holds the change under that id in memory: a random 64-hex-character id (`auth::new_token`), bound to the admin who made it, usable once, gone after ten minutes or a restart, never stored or logged, with a `Debug` that shows no secret and no id (`a_move_waits_for_its_admins_confirmation_once_and_for_ten_minutes`).
 An admin holds one at a time: a new move replaces the one they held.
 Each new move held, and each confirmation sent with an id, first drops every change older than ten minutes, so a typed token or key outlives its ten minutes only until some admin next asks for or confirms a move (`an_expired_move_is_dropped_when_any_confirmation_is_taken`).
@@ -645,7 +645,7 @@ One container holds both views of a list, and `app.js` switches every such conta
 The choice is kept in this browser under `dmm-view` in `localStorage`, every access guarded, and the grid is the default.
 A card shows the poster with a status ribbon, the name and year, the reason, the quality of the best copy, and the initials of the users who list it.
 A ribbon takes its state's colour, the same everywhere: "Kept" the good colour, "Leaving 3 Dec" the caution colour, "Not found yet" the problem colour and "Fetching" the accent, while "Collection", "Unmatched" and "Not in the library" state a plain fact and are neutral.
-The poster of a title the viewer lists has an outline in the accent.
+The poster of a title the viewer lists has an outline in the accent, two pixels off the poster so that a band of the page lies between them, in the library and the search results; My watchlist, whose page is a `.watchlist`, draws none, since every card there is the viewer's.
 A card of a title the viewer lists has two more lines, straight under the name: the viewer's progress (`Card::progress`, below), and for a show that has not ended, what is coming (`Card::coming`).
 A card of a title the viewer does not list has neither, so a card never shows anyone else's progress, and neither has any card when the viewer's watch state was not read.
 A card's name links to the title's page (`html::title_path`); an unmatched item's name is plain text.
@@ -743,7 +743,7 @@ That includes an ended show whose record lists more episodes than have aired, un
 On this page a card whose progress line is the words of its group's heading has no progress line, since the heading says it: every card under "Not started", and a film under "Watched".
 The library and the search results, which have no such headings, keep the line.
 Every kept card under "Watched", and no other, adds the note "It stays because it is kept forever."
-The note follows the card's group, which counts every play, and not the rules that take a finished entry off once the mark is cleared, which count only the plays since `counts_from`, and for a film added by hand, since it was added (`watchlist::movie_entry_finished`, `watchlist::show_finished`), so it can show on an entry those rules would keep, such as one added again to watch again.
+The note follows the card's group, which counts every play, and not the rules that take a finished entry off once the mark is cleared, which count only the plays since `counts_from`, and for a film the user did not start, since it was added (`watchlist::movie_entry_finished`, `watchlist::show_finished`), so it can show on an entry those rules would keep, such as one added again to watch again.
 A card on this page says nothing of when or how the entry was added; the title's page says it under "Why it is here" (below).
 The page takes the user's watch state and the title records from the one read `model::load_library` makes, and reads nothing for each card.
 When the user's watch state cannot be read, the page draws no groups: under the count and the view switch it says "Your progress could not be read just now." and draws every entry in one list, with no progress line, no line of what is coming and no note.
@@ -774,6 +774,7 @@ The page answers 404 when `titles::ensure_title_for_page` returns nothing and th
 A title the library holds or a list names is shown without a title record, named as the library page names it.
 When the lists cannot be read, the page answers 503 with "The library could not be read. Try again."
 It shows the poster, the name and year, whether the title is a movie or a show, how far the viewer has got, the card's reason as its status, and the overview.
+The poster carries the ribbon the title's card carries, with the same words and colour (`html::ribbon_mark`), and "Not in the library" for a title the library neither holds nor lists; the ribbon is hidden from a screen reader there, since the status line under the name says the same, and that line stays in ink.
 The line under the name reads "Film", "Show (ended)" (TMDB's ended or cancelled), a running show's line (returning, or in production), or "Show" alone for a show TMDB lists as planned or as a pilot, one with a status the service does not read, and one with no status in its record.
 Under it a line for the viewer alone gives their progress as a card gives it (`Library::viewer_progress`, from the page's title record and the viewer's watch state that `model::load_library` read): "Not started", "Partway through", "Partway through an episode", "4 of 10 watched", "4 watched" or "Watched", in the text colour and the strong weight, where the kind line above it and the next-episode line below it are dimmed and regular.
 It is there when the viewer lists the title or has watched any of it, which a progress other than "Not started" shows.
@@ -902,8 +903,12 @@ A page without a user, such as sign-in, has no navigation.
 A signed-in page is handed a `Ctx`: the `AppState`, the request's reading of the configuration (`config`), the user, the request's time, the scheme and host the browser used (`origin`), the poster cache and the availability checks.
 
 `app.css` gives the navigation bar, a centred sign-in card and readable defaults, and follows the browser's light or dark preference through `prefers-color-scheme`.
-Every colour, corner radius, space and text size is a token at its top, defined once for the light theme and once for the dark one; `DESIGN.md`, under Decisions, says what each marks and why.
-The unit tests in `html.rs` hold the stylesheet to them: no colour outside the tokens, every token used, each state's colour marking that state alone, the accent marking only its own things, and every radius, space and size a step of its scale.
+Every colour is a token at its top, defined once for the light theme and once for the dark one, and no rule below the tokens names a colour of its own.
+The radii, the spacing steps and the text sizes are tokens there too, defined once for both themes; below the tokens every radius is a radius token, 0, or `50%` for an initial's circle, every margin, padding, gap and inset a spacing step, 0 or `auto`, and every text size a step of the type scale, but for a form control, which takes the size of the text around it.
+A width, a height and a line height are written where they are used, and `DESIGN.md`, under Decisions, says what each token marks and why.
+The unit tests in `html.rs` hold the stylesheet to them: no colour outside the tokens in any property, by hex, function or name; every token used; each state's colour marking what `DESIGN.md` gives it and nothing else; the accent marking only its own things; a ticked box in `--text`; and every radius, space and size a step of its scale.
+A ticked box is in ink (`accent-color: var(--text)`), so a table of ticks puts no colour on the screen, and a select that has the keyboard's focus takes the pages' focus ring.
+In the search form and in a users row, the text box or select and its button stretch to the height of the line they share, so they line up; on a phone a users row's button can wrap under its select.
 A button is plain unless it is a screen's one main action, class `primary`, filled with the accent (Sign in, Search, the add of a title's page, the button that takes a setup step forward, and the confirmation of a move), or the confirmation of something that deletes, class `deletes`, filled with the problem colour (removing a user).
 The Settings, users and Finished titles pages draw the notice that follows a change with `html::Notice`: one that says what the person did was done has the class `good` and an edge in the good colour, and any other is plain.
 Setup's notice that the Jellyfin links were taken away and the Settings page's line about a move are plain too.
@@ -957,6 +962,7 @@ The stub of TMDB finds five titles for "harbour", none for "zzzz", and refuses "
 It answers the details of the titles the library does not hold, and its image host draws every poster as a plain coloured rectangle, a PNG the module writes itself, and answers 404 for `missing.jpg`.
 The release search stub finds one 1080p release for any title, so a title's availability box has an answer.
 The stored record names the account the stub says the token belongs to, as setup leaves it.
+One token, `tbmove-another` (`another_account_token` in the scenario's JSON), belongs to another account, so a save of it, with the release search address cleared, asks to confirm a move of the library; no spec confirms it.
 The `setup` scenario is a database in which setup has not started: the settings record an environment with the stubs' connections would seed, three films in the library with the first read done, and a stored Trakt name, `sam`, whose lists hold two of the films, one of them watched.
 Walked with its suggestions, setup shows each of its eight screens, and the finished titles screen offers that one film.
 The `setup-reading` scenario is the same at the library step while the first read of the library runs, 342 of 1,210 checked.
@@ -976,7 +982,12 @@ The specs check, in each of the four projects, that:
 - a second press of a submit button, while the first form is held on its way, sends no second request, and without `app.js` the same two presses send it twice;
 - with JavaScript off the pages load, a form posts and redirects, the view switch is absent and the availability link works as a plain link;
 - setup can be walked from its first screen to "Finish setup", after which its admin signs in;
-- a Settings save the page refuses marks the refused field and says why beside it.
+- a Settings save the page refuses marks the refused field and says why beside it;
+- in light and in dark, the outline of the viewer's own titles in the library stands two pixels off the poster in the accent, and My watchlist draws none;
+- a title's page carries on its poster the ribbon its card carries, with the same words and fill;
+- the search box and its button are one height, and so are the controls that stand side by side in a row of the users page;
+- a ticked box is in the text colour, in light and in dark;
+- the sentence of the move confirmation about copies of several films is in the caution colour.
 
 The pages keep the policy they send.
 Playwright's own scripts and axe run through each browser's debugging protocol, which the policy does not govern, so no spec loosens it.
@@ -984,9 +995,10 @@ A violation is caught with the `securitypolicyviolation` event, from a script Pl
 
 The specs for findings 1, 2, 3, 4, 9, 10 and 11 of the audit of 30 November 2026 measure what the audit could only work out from the stylesheet: the contrast of the text, the edges of the controls, the size of touch targets on a phone, the names behind the listers' initials, the focus outline of a refused Settings field, what a phone shows of a title's page on its first screen, and, at 320 and 360 pixels, the pages that scroll sideways and the controls a box that scrolls on its own hides.
 Each keeps what it measured in `target/ui-tests/measure/` and checks that it measured something.
-Findings 1 and 2 are mended, and their specs check that axe finds no contrast violation and that every text box, select and plain button has an edge of 3 to 1, on every page in light and in dark.
+Findings 1 and 2 are mended, and their specs check that axe finds no contrast violation and that every text box, select and plain button has an edge of 3 to 1, on every page the survey visits, in light and in dark; finding 2's file keeps the lowest ratio of each kind of control in each theme.
 Half of finding 11 is mended with them: the spacing and type scales of finding 20 narrowed setup's users table until only Firefox still scrolled the page at 320 pixels, by 4, so setup's users and Trakt tables went into boxes that scroll on their own, as the audit asked, and the first spec of finding 11 checks that no page scrolls sideways at either width.
 The specs of findings 3, 4, 9 and 10, and the second of finding 11, which finds controls that a box scrolling on its own hides, then mark themselves as expected to fail.
-The spec for finding 13 checks that no page, in light or in dark, has more than one filled button, and that sign-in, Search, a title's page the admin does not list and setup's admin step each have theirs.
+The spec for finding 13 checks that no page, in light or in dark, has more than one filled button, and that sign-in, Search, a title's page the admin does not list, setup's admin step and the two confirmation pages each have theirs.
 A screenshot spec saves every page of the scenarios in each project, in light and in dark.
-The specs that go through every page take setup's library step during the first read without its `Refresh` header, so it does not load again under a measurement.
+The specs that go through every page visit them in one tab (`ui-tests/lib/survey.js`): the sign-in page, every page of the household as its admin, the page an unknown address answers, the page that confirms removing Jo, reached by its link on the users page, and the one that confirms a move, reached by saving `tbmove-another`, then the two pages a member sees differently, every setup screen, and setup's library step during the first read.
+They take that last page without its `Refresh` header, so it does not load again under a measurement.

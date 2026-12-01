@@ -385,39 +385,43 @@ pub(crate) async fn handle(ctx: Ctx) -> Response<Body> {
             Some(&ctx.user),
             Nav::Watchlist,
             html! {
-                h1 { "My watchlist" }
-                @if count == 0 {
-                    p.dim {
-                        "Nothing is on your list yet. " a href="/ui/search" { "Search" }
-                        " for a film or show to add it."
-                    }
-                } @else {
-                    div.toolbar {
-                        span.dim { (count_text(count)) }
-                        (view_switch())
-                    }
-                    @for (stage, cards) in &groups {
-                        section.group {
-                            h2 { (stage.heading()) }
-                            (title_list(cards, WATCHLIST))
+                // Every card here is the viewer's, so the stylesheet draws no outline of the
+                // viewer's own titles inside `.watchlist`.
+                div.watchlist {
+                    h1 { "My watchlist" }
+                    @if count == 0 {
+                        p.dim {
+                            "Nothing is on your list yet. " a href="/ui/search" { "Search" }
+                            " for a film or show to add it."
+                        }
+                    } @else {
+                        div.toolbar {
+                            span.dim { (count_text(count)) }
+                            (view_switch())
+                        }
+                        @for (stage, cards) in &groups {
+                            section.group {
+                                h2 { (stage.heading()) }
+                                (title_list(cards, WATCHLIST))
+                            }
+                        }
+                        @if !ungrouped.is_empty() {
+                            p.problem { (PROGRESS_UNREAD) }
+                            (title_list(&ungrouped, WATCHLIST))
                         }
                     }
-                    @if !ungrouped.is_empty() {
-                        p.problem { (PROGRESS_UNREAD) }
-                        (title_list(&ungrouped, WATCHLIST))
-                    }
-                }
-                @if !left.is_empty() {
-                    section.left {
-                        h2 { "Left your list in the last 7 days" }
-                        ul {
-                            @for line in &left {
-                                li {
-                                    span.name { (line.name) }
-                                    " " (line.why) " " (line.fate)
-                                    @if line.put_back {
-                                        " "
-                                        (list_form("/ui/list/add", &line.title, &[], WATCHLIST, "Put back", false))
+                    @if !left.is_empty() {
+                        section.left {
+                            h2 { "Left your list in the last 7 days" }
+                            ul {
+                                @for line in &left {
+                                    li {
+                                        span.name { (line.name) }
+                                        " " (line.why) " " (line.fate)
+                                        @if line.put_back {
+                                            " "
+                                            (list_form("/ui/list/add", &line.title, &[], WATCHLIST, "Put back", false))
+                                        }
                                     }
                                 }
                             }
@@ -1492,7 +1496,12 @@ mod tests {
         let (status, body) = f.page().await;
 
         assert_eq!(status, StatusCode::OK);
-        assert!(body.contains("<h1>My watchlist</h1>"), "{body}");
+        // The page is one `.watchlist`, where every card is the viewer's, so the stylesheet draws
+        // no outline of the viewer's own titles there (round 1, C-I1).
+        assert!(
+            body.contains(r#"<main><div class="watchlist"><h1>My watchlist</h1>"#),
+            "{body}"
+        );
         assert!(body.contains("3 titles"), "{body}");
         assert!(
             body.contains(r#"<a class="current" href="/ui/watchlist" aria-current="page">"#),

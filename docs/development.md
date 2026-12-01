@@ -275,7 +275,7 @@ Everything the run writes goes under `target/ui-tests/` on the host.
 `report/index.html` is Playwright's HTML report, with a trace and a screenshot of each test that failed; open it in a browser.
 `results.json` holds the same in JSON, with the error of every test, also of one that failed as it was expected to.
 `results/` holds the traces and the screenshots of failed tests that the report links.
-`measure/<finding>-<project>.json` holds what the specs of the audit's findings measured: the failing colour pairs with their ratios, the controls under 44 pixels, the pages that scroll sideways and by how much, the controls a scrolling box hides, and each page's filled buttons.
+`measure/<finding>-<project>.json` holds what the specs of the audit's findings measured: the failing colour pairs with their ratios and the lowest edge of each kind of control, the controls under 44 pixels, the pages that scroll sideways and by how much, the controls a scrolling box hides, and each page's filled buttons.
 `shots/<project>/<light|dark>/<page>.png` is a full-length screenshot of every page of the scenarios, in light and in dark, for people to look at with any image viewer; nothing compares them with anything.
 `image-id` is the id of the image the run built.
 Each run first deletes the screenshots and the measurements the last run left.

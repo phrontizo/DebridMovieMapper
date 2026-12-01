@@ -93,11 +93,21 @@ test('finding 2: the edge of every text box, select and plain button has 3 to 1 
   const faint = edges.filter((e) => e.kind !== 'filled button' && e.ratio < 3);
   const measured = {};
   for (const e of edges) measured[e.kind] = (measured[e.kind] ?? 0) + 1;
+  // The lowest edge of each kind of control in each theme, so the file says how near 3 to 1 the
+  // pages come once nothing is faint.
+  const lowest = {};
+  for (const e of edges) {
+    const key = `${e.scheme} ${e.kind}`;
+    if (!lowest[key] || e.ratio < lowest[key].unrounded) {
+      lowest[key] = { unrounded: e.ratio, ratio: e.shown, page: e.page, control: e.name, border: e.border, fill: e.fill, behind: e.behind };
+    }
+  }
   await keep(testInfo, 'finding-2', {
     pairs: grouped(faint, (e) => `${e.scheme} ${e.kind} ${e.border} ${e.fill} ${e.behind}`).map(
       ({ name, ratio, ...pair }) => ({ ...pair, example: name }),
     ),
     measured,
+    lowest: Object.fromEntries(Object.entries(lowest).map(([key, { unrounded, ...rest }]) => [key, rest])),
     faint,
   });
   for (const kind of ['text box', 'select', 'plain button', 'filled button']) {
@@ -122,12 +132,15 @@ test('finding 13: no page has more than one filled button, in light and in dark'
   await keep(testInfo, 'finding-13', { crowded: Object.fromEntries(crowded), filled });
   expect(Object.keys(filled)).toHaveLength(visited.length * 2);
   // The screens whose main action is filled: sign-in, Search, a title the admin does not list,
-  // and every setup screen that takes setup forward.
+  // every setup screen that takes setup forward, and the two confirmations, the one that deletes
+  // in the problem colour.
   for (const [where, names] of [
     ['signin light', ['Sign in']],
     ['search dark', ['Search']],
     ['title-search-only light', ['Add to my list']],
     ['setup-admin dark', ['Next: connections']],
+    ['user-remove light', [`Remove ${s.users.member.name}`]],
+    ['settings-move dark', ['Move the library']],
   ]) {
     expect(filled[where], where).toEqual(names);
   }

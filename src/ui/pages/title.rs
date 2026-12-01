@@ -14,7 +14,7 @@ use crate::store::{ListSnapshot, OwnedRecord, OwnedStatus, ProvenanceEntry};
 use crate::tasks::{build_acquire_request, group_owned, group_owned_by_tmdb, RecordCoverage};
 use crate::titles::{ensure_title_for_page, TitleRecord};
 use crate::tmdb_client::{is_youtube_key, ShowStatus};
-use crate::ui::html::{layout, list_form, title_path, Nav};
+use crate::ui::html::{layout, list_form, ribbon_mark, title_path, Nav};
 use crate::ui::http::{media_code, page, safe_back, Form};
 use crate::ui::model::{
     is_poster_file, load_library, next_episode_text, possessives, progress_text, reason_text,
@@ -642,6 +642,12 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
         || reason_text(&CardStatus::NotInLibrary, &[], false),
         |c| c.reason.clone(),
     );
+    // The poster carries the ribbon the title's card carries, so a state has one mark everywhere.
+    let ribbon = ribbon_mark(
+        card.as_ref()
+            .map_or(&CardStatus::NotInLibrary, |c| &c.status),
+        true,
+    );
     let on_my_list = card.as_ref().is_some_and(|c: &Card| c.on_my_list);
     // The viewer's own line: how far they have got, as a card says it, when they list the title or
     // have watched any of it, and none when their watch state could not be read.
@@ -682,9 +688,10 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
                             img src=(format!("/ui/posters/w342/{file}")) alt=(name)
                                 width="342" height="513";
                             span.fallback { (name) }
+                            (ribbon)
                         }
                     } @else {
-                        div.poster.noposter { span.fallback { (name) } }
+                        div.poster.noposter { span.fallback { (name) } (ribbon) }
                     }
                     div.about {
                         h1 {
