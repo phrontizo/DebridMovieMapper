@@ -41,14 +41,18 @@ test('every form that waits on another service posts and redirects, in the house
   const putBack = await answer(page, 'POST', '/ui/list/add', () =>
     page.locator('.left').getByRole('button', { name: 'Put back' }).first().click(),
   );
-  expect(putBack).toEqual({ status: 303, location: '/ui/watchlist' });
+  // Back to the watchlist, with what the change did beside it (finding 33).
+  expect(putBack.status).toBe(303);
+  expect(putBack.location).toMatch(/^\/ui\/watchlist\?did=back&title=[ms]\.\d+$/);
 
-  // "Add to the list of" on the page of a title Alex alone lists.
+  // "Add to the list of" on the page of a title Alex alone lists, onto another user's list.
   await page.goto(at(h, h.titles.kept.path));
   const addedFor = await answer(page, 'POST', '/ui/list/add', () =>
     page.locator('form.add-for').getByRole('button', { name: 'Add' }).click(),
   );
-  expect(addedFor).toEqual({ status: 303, location: h.titles.kept.path });
+  expect(addedFor.status).toBe(303);
+  const kept = h.titles.kept.path.replace(/^\/ui\/title\/([ms])\/(\d+)$/, '$1.$2');
+  expect(addedFor.location).toMatch(new RegExp(`^${h.titles.kept.path}\\?did=added&title=${kept.replace('.', '\\.')}&user=[0-9a-f]{16}$`));
 
   await page.goto(at(h, '/ui/settings'));
   await page.getByLabel('TMDB API key').fill('k-typed');
@@ -175,8 +179,11 @@ test('a form posts and redirects', async ({ page, context }) => {
   await card.getByRole('button', { name: 'Add to my list' }).click();
   const answer = await posted;
   expect(answer.status()).toBe(303);
-  expect(answer.headers().location).toBe('/ui/library');
-  await expect(page).toHaveURL(at(s, '/ui/library'));
+  // Back to the library, with what the change did beside it, which the page says (finding 33).
+  const value = s.titles.collection.path.replace(/^\/ui\/title\/([ms])\/(\d+)$/, '$1.$2');
+  expect(answer.headers().location).toBe(`/ui/library?did=added&title=${value}`);
+  await expect(page).toHaveURL(at(s, `/ui/library?did=added&title=${value}`));
+  await expect(page.getByRole('status')).toHaveText(`${name} is on your list.`);
   await expect(card.getByRole('button', { name: 'Remove' })).toBeVisible();
 });
 

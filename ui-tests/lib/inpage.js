@@ -166,13 +166,15 @@ export function buttonLook(target) {
  * How each submit button of a form that waits (`data-busy`) changes while it waits. Each is
  * pressed with `requestSubmit` while the page cancels the sending, so that app.js shows the
  * waiting state with no navigation, and then the page is sent the event a restore from the
- * back-forward cache sends (`pageshow` with `persisted`). For each visible button: its own words,
- * the words it shows while it waits, its box at rest, while it waits and after the restore, whether
- * something at its left can give way to it (a text box or a select on its line, or the column of a
- * table it stands in), the least width and the row's wrapping left on the page after the restore,
- * and the controls and words of the form's parent block whose line changed while it waited. A field
- * the form requires is filled for the press and emptied again; a form that still would not be sent
- * is reported, not pressed.
+ * back-forward cache sends (`pageshow` with `persisted`). For each visible button: its form (method,
+ * address, whether it offers a Jellyfin account, and its buttons' words), its own words, the words
+ * it shows while it waits, its box at rest, while it waits and after the restore, whether a text box
+ * or a select at its left on its line can give way to it, the least width, the width and the row's
+ * wrapping left on the page after the restore, and the controls and words of its row whose line
+ * changed while it waited: the table's row it stands in, or else the form's parent block. A button
+ * in a cell laid out as a table's cell also has its form's box at rest and while it waits, and the
+ * cells of its table that start elsewhere while it waits. A field the form requires is filled for
+ * the press and emptied again; a form that still would not be sent is reported, not pressed.
  */
 export function waitingGrowth() {
   const boxOf = (el) => {
@@ -186,6 +188,8 @@ export function waitingGrowth() {
   };
   const describe = (el) =>
     el.tagName.toLowerCase() + [...el.classList].map((c) => `.${c}`).join('') + (el.textContent ? ` "${wordsOf(el).slice(0, 30)}"` : '');
+  // Where each cell of `table` starts.
+  const starts = (table) => [...table.querySelectorAll('td, th')].map((cell) => cell.getBoundingClientRect().left);
   const cancel = (event) => event.preventDefault();
   window.addEventListener('submit', cancel);
   const found = [];
@@ -194,6 +198,13 @@ export function waitingGrowth() {
       const buttons = [...form.elements].filter((el) => el.tagName === 'BUTTON' && el.type === 'submit' && visible(el));
       for (const button of buttons) {
         const action = form.getAttribute('action');
+        // The form as the spec's lists of forms know it.
+        const kind = {
+          method: (form.getAttribute('method') ?? 'get').toUpperCase(),
+          path: new URL(action ?? '', location.href).pathname,
+          jellyfin: !!form.querySelector('select[name="jellyfin"]'),
+          labels: [...form.querySelectorAll('button')].map((b) => wordsOf(b)),
+        };
         const filled = [];
         for (const field of form.querySelectorAll('input[required], select[required]')) {
           if (!field.value) {
@@ -202,13 +213,14 @@ export function waitingGrowth() {
           }
         }
         if (!form.checkValidity()) {
-          found.push({ action, own: wordsOf(button), skipped: 'the form would not be sent' });
+          found.push({ action, kind, own: wordsOf(button), skipped: 'the form would not be sent' });
           for (const field of filled) field.value = '';
           continue;
         }
         // The lines of what lies around the button: each control and each element that holds words
-        // directly, in the block that holds the form, but the button's own words.
-        const holder = form.parentElement;
+        // directly, in its row, but the button's own words. The row is the table's row the button
+        // stands in, as a table's or as a block, or else the block that holds the form.
+        const holder = button.closest('tr') ?? form.parentElement;
         const around = [...holder.querySelectorAll('*')].filter(
           (el) =>
             !button.contains(el) &&
@@ -219,25 +231,35 @@ export function waitingGrowth() {
         const before = around.map((el) => Math.round(el.getBoundingClientRect().top));
         const own = wordsOf(button);
         const rest = boxOf(button);
-        // Whether something at the button's left can give way to it: a text box or a select on its
-        // line, or the column of a table it stands in.
-        const givesWay =
-          !!button.closest('td') ||
-          [...form.querySelectorAll('select, input:not([type="hidden"]):not([type="checkbox"])')].some((control) => {
-            const r = control.getBoundingClientRect();
-            return r.width > 0 && r.right <= rest.left + 1 && r.top < rest.top + rest.height && r.bottom > rest.top;
-          });
+        // Whether something at the button's left can give way to it: a text box or a select of its
+        // form, on its line.
+        const givesWay = [...form.querySelectorAll('select, input:not([type="hidden"]):not([type="checkbox"])')].some((control) => {
+          const r = control.getBoundingClientRect();
+          return r.width > 0 && r.right <= rest.left + 1 && r.top < rest.top + rest.height && r.bottom > rest.top;
+        });
+        // A cell counts only while it is laid out as a table's cell, not where the table is drawn
+        // as blocks.
+        const cell = button.closest('td, th');
+        const table = cell && getComputedStyle(cell).display === 'table-cell' ? cell.closest('table') : null;
+        const formRest = boxOf(form);
+        const cellsRest = table ? starts(table) : [];
         form.requestSubmit(button);
         const waiting = boxOf(button);
         const shown = wordsOf(button);
+        const formWaiting = boxOf(form);
+        const cellsWaiting = table ? starts(table) : [];
         const moved = around
           .map((el, i) => ({ el, was: before[i], now: Math.round(el.getBoundingClientRect().top) }))
           .filter(({ el, was, now }) => el.isConnected && Math.abs(now - was) > 1)
           .map(({ el, was, now }) => ({ element: describe(el), by: now - was }));
+        const cellsMoved = cellsRest
+          .map((was, i) => ({ cell: i, by: Math.round((cellsWaiting[i] - was) * 10) / 10 }))
+          .filter(({ by }) => Math.abs(by) > 0.5);
         window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
         const restored = boxOf(button);
         found.push({
           action,
+          kind,
           own,
           busy: form.dataset.busy,
           shown,
@@ -247,8 +269,12 @@ export function waitingGrowth() {
           restored,
           growth: Math.round((waiting.width - rest.width) * 10) / 10,
           givesWay,
+          inTable: !!table,
+          form: table ? { rest: formRest, waiting: formWaiting } : null,
+          cellsMoved,
           leftOwnMinWidth: button.style.minWidth,
           leftFormWrap: form.style.flexWrap,
+          leftFormWidth: form.style.width + form.style.maxWidth,
           formBusyAfter: form.getAttribute('aria-busy'),
           disabledAfter: button.getAttribute('aria-disabled'),
           moved,

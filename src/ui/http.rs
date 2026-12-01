@@ -203,6 +203,54 @@ pub(crate) fn title_value(media_type: &MediaType, tmdb_id: u64) -> String {
     format!("{}.{tmdb_id}", media_code(media_type))
 }
 
+/// The title [`title_value`] names: `m.<id>` or `s.<id>`, with an id of digits. `None` for anything
+/// else.
+pub(crate) fn title_of_value(value: &str) -> Option<(MediaType, u64)> {
+    let (code, id) = value.split_once('.')?;
+    let media_type = match code {
+        "m" => MediaType::Movie,
+        "s" => MediaType::Show,
+        _ => return None,
+    };
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((media_type, id.parse().ok()?))
+}
+
+/// `back`, a way back [`safe_back`] gave, with `fields` added to its query in place of any field
+/// of theirs or of `names` it holds already: a notice that the page `back` leads to draws from its
+/// address travels beside it this way. Each name and value is form-encoded, so the address is as
+/// safe as `back` was.
+pub(crate) fn with_fields(back: &str, names: &[&str], fields: &[(&str, &str)]) -> String {
+    let (rest, fragment) = match back.split_once('#') {
+        Some((rest, fragment)) => (rest, Some(fragment)),
+        None => (back, None),
+    };
+    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let mut kept = form_urlencoded::Serializer::new(String::new());
+    for (name, value) in form_urlencoded::parse(query.as_bytes()) {
+        let replaced = names.contains(&name.as_ref()) || fields.iter().any(|(n, _)| *n == name);
+        if !replaced {
+            kept.append_pair(&name, &value);
+        }
+    }
+    for (name, value) in fields {
+        kept.append_pair(name, value);
+    }
+    let query = kept.finish();
+    let mut to = path.to_string();
+    if !query.is_empty() {
+        to.push('?');
+        to.push_str(&query);
+    }
+    if let Some(fragment) = fragment {
+        to.push('#');
+        to.push_str(fragment);
+    }
+    to
+}
+
 /// Read a request body of at most `max_bytes`. A body that declares a longer length is refused
 /// before any of it is read, and one that runs past the limit is refused at the chunk that crosses
 /// it, so a large body is never read to its end.
@@ -420,6 +468,56 @@ fn strip_default_port<'a>(scheme: &str, host_port: &'a str) -> &'a str {
 mod tests {
     use super::*;
     use hyper::Method;
+
+    /// A notice's fields go beside a way back, in place of any of theirs it held, and the address
+    /// stays one `safe_back` takes.
+    #[test]
+    fn a_notices_fields_go_beside_the_way_back() {
+        let names = ["did", "title", "user"];
+        for (back, fields, want) in [
+            (
+                "/ui/watchlist",
+                vec![("did", "added"), ("title", "m.1")],
+                "/ui/watchlist?did=added&title=m.1",
+            ),
+            (
+                "/ui/library?show=leaving",
+                vec![("did", "added"), ("title", "m.1")],
+                "/ui/library?show=leaving&did=added&title=m.1",
+            ),
+            (
+                "/ui/search?q=star%20wars&did=removed&user=abc",
+                vec![("did", "added"), ("title", "s.2")],
+                "/ui/search?q=star+wars&did=added&title=s.2",
+            ),
+            ("/ui/users", vec![("did", "a b:c")], "/ui/users?did=a+b%3Ac"),
+        ] {
+            let to = with_fields(back, &names, &fields);
+            assert_eq!(to, want, "{back}");
+            assert_eq!(safe_back(Some(&to), "/ui/no"), to);
+        }
+    }
+
+    /// A title's value reads back as the title, and nothing else does.
+    #[test]
+    fn a_title_value_reads_back_as_its_title() {
+        assert_eq!(
+            title_of_value(&title_value(&MediaType::Movie, 1)),
+            Some((MediaType::Movie, 1))
+        );
+        assert_eq!(title_of_value("s.22"), Some((MediaType::Show, 22)));
+        for value in [
+            "x.1",
+            "m.",
+            "m.1a",
+            "m-1",
+            "m.+1",
+            "",
+            "m.99999999999999999999999",
+        ] {
+            assert_eq!(title_of_value(value), None, "{value}");
+        }
+    }
 
     /// The same content gives the same fingerprint, and another content another one: 16 hex
     /// digits, which go into an address as they are.

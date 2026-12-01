@@ -53,7 +53,7 @@ where
         return library::handle(ctx, req).await;
     }
     if watchlist::is_watchlist_path(&path) && req.method() == Method::GET {
-        return watchlist::handle(ctx).await;
+        return watchlist::handle(ctx, req.uri().query()).await;
     }
     if watchlist::is_list_path(&path) && req.method() == Method::POST {
         return watchlist::change(ctx, req).await;

@@ -17,7 +17,9 @@
 //! worker, so each file starts from a known state whatever ran before it and in whichever
 //! browser: `POST /scenario/household`, `POST /scenario/household-jellyfin`,
 //! `POST /scenario/setup` or `POST /scenario/setup-reading` starts one and answers its address and
-//! what the specs need to know of it, as JSON.
+//! what the specs need to know of it, as JSON. `POST /end/{port}` ends the scenario whose pages are
+//! on that port, closing every port it opened, so that the walk that presses every control, which
+//! starts a scenario for each press, does not keep them all.
 
 use crate::acquire::{AcquisitionEngine, HttpProber, TmdbTitleValidator};
 use crate::app_state::{AppState, FirstScan};
@@ -75,7 +77,21 @@ const ANOTHER_ACCOUNT: &str = "7340002";
 
 // ── loopback servers ─────────────────────────────────────────────────────────
 
-/// Serve every connection on a new loopback port with `handler`, until the test ends. Returns
+/// What a scenario started on loopback: the task that listens on each of its ports, and the task
+/// that serves each connection one of them accepted.
+#[derive(Default)]
+struct Started {
+    listeners: Vec<tokio::task::AbortHandle>,
+    connections: Vec<tokio::task::AbortHandle>,
+}
+
+tokio::task_local! {
+    /// What the scenario being started has started so far, while [`start`] builds it.
+    static STARTED: Arc<Mutex<Started>>;
+}
+
+/// Serve every connection on a new loopback port with `handler`, until the test ends or, for a
+/// scenario the control endpoint started, until [`end`] ends the scenario. Returns
 /// `http://127.0.0.1:<port>`.
 async fn serve<H, F, B>(handler: H) -> String
 where
@@ -87,10 +103,12 @@ where
 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
+    let started = STARTED.try_with(Arc::clone).ok();
+    let kept = started.clone();
+    let listening = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let handler = handler.clone();
-            tokio::spawn(async move {
+            let connection = tokio::spawn(async move {
                 let service = service_fn(move |req| {
                     let answer = handler(req);
                     async move { Ok::<_, Infallible>(answer.await) }
@@ -100,8 +118,22 @@ where
                     .serve_connection(TokioIo::new(stream), service)
                     .await;
             });
+            if let Some(started) = &kept {
+                started
+                    .lock()
+                    .unwrap()
+                    .connections
+                    .push(connection.abort_handle());
+            }
         }
     });
+    if let Some(started) = started {
+        started
+            .lock()
+            .unwrap()
+            .listeners
+            .push(listening.abort_handle());
+    }
     base
 }
 
@@ -253,14 +285,22 @@ async fn image_host() -> Stub {
             return reply(StatusCode::NOT_FOUND, "text/plain", "Not found");
         }
         let pick = file.bytes().map(usize::from).sum::<usize>() % POSTER_COLOURS.len();
-        reply(
-            StatusCode::OK,
-            "image/png",
-            png(100, 150, POSTER_COLOURS[pick]),
-        )
+        // Each colour's poster is drawn once for the run: the walk loads every page afresh from a
+        // scenario of its own, many times over.
+        let poster = POSTERS
+            .lock()
+            .unwrap()
+            .entry(pick)
+            .or_insert_with(|| Bytes::from(png(100, 150, POSTER_COLOURS[pick])))
+            .clone();
+        reply(StatusCode::OK, "image/png", poster)
     })
     .await
 }
+
+/// The posters the image host has drawn, by their colour's place in [`POSTER_COLOURS`].
+static POSTERS: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, Bytes>>> =
+    std::sync::LazyLock::new(Mutex::default);
 
 // ── the TMDB stub ────────────────────────────────────────────────────────────
 
@@ -1469,9 +1509,9 @@ async fn household_of(jellyfin: bool) -> Scenario {
 
     let mut json = json!({
         "users": {
-            "admin": {"name": alex.name, "password": "password1", "session": session(&store, &alex).await},
-            "member": {"name": jo.name, "password": "password1", "session": session(&store, &jo).await},
-            "other": {"name": james.name, "password": "password1"},
+            "admin": {"name": alex.name, "id": alex.id, "password": "password1", "session": session(&store, &alex).await},
+            "member": {"name": jo.name, "id": jo.id, "password": "password1", "session": session(&store, &jo).await},
+            "other": {"name": james.name, "id": james.id, "password": "password1"},
         },
         "titles": titles,
         "unmatched": "Holiday Video 2019",
@@ -1574,48 +1614,75 @@ async fn setup_reading() -> Scenario {
 
 // ── the control endpoint and the run ────────────────────────────────────────
 
+/// The scenarios the control endpoint started and has not ended, by the port of their pages.
+static RUNNING: std::sync::LazyLock<Mutex<std::collections::HashMap<String, Arc<Mutex<Started>>>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
 /// Start the scenario `name` names on a port of its own, and answer its address and what the
 /// specs need to know of it. Any path outside `/ui` answers 404 there, as no page links one.
 async fn start(name: &str) -> Option<Value> {
-    let scenario = match name {
-        "household" => household().await,
-        "household-jellyfin" => household_jellyfin().await,
-        "setup" => setup().await,
-        "setup-reading" => setup_reading().await,
-        _ => return None,
-    };
-    let ui = scenario.ui;
-    let base = serve(move |req: Request<Incoming>| {
-        let ui = ui.clone();
-        async move {
-            if is_ui_path(req.uri().path()) {
-                ui.handle(req).await
-            } else {
-                let mut resp = Response::new(dav_server::body::Body::from("Not found".to_string()));
-                *resp.status_mut() = StatusCode::NOT_FOUND;
-                resp
-            }
-        }
-    })
-    .await;
-    let mut json = scenario.json;
+    let started = Arc::new(Mutex::new(Started::default()));
+    let (base, mut json) = STARTED
+        .scope(started.clone(), async move {
+            let scenario = match name {
+                "household" => household().await,
+                "household-jellyfin" => household_jellyfin().await,
+                "setup" => setup().await,
+                "setup-reading" => setup_reading().await,
+                _ => return None,
+            };
+            let ui = scenario.ui;
+            let base = serve(move |req: Request<Incoming>| {
+                let ui = ui.clone();
+                async move {
+                    if is_ui_path(req.uri().path()) {
+                        ui.handle(req).await
+                    } else {
+                        let mut resp =
+                            Response::new(dav_server::body::Body::from("Not found".to_string()));
+                        *resp.status_mut() = StatusCode::NOT_FOUND;
+                        resp
+                    }
+                }
+            })
+            .await;
+            Some((base, scenario.json))
+        })
+        .await?;
+    let port = base.rsplit(':').next().unwrap_or_default().to_string();
+    RUNNING.lock().unwrap().insert(port, started);
     json["base"] = Value::String(base);
     Some(json)
 }
 
-/// The control endpoint the specs ask for a fresh scenario: `POST /scenario/{name}`.
+/// End the scenario whose pages are on `port`: stop every port it listens on, its stubs' among
+/// them, and every connection those accepted, so that what it holds is freed. Returns how many
+/// ports were closed, or `None` when no running scenario has its pages there.
+fn end(port: &str) -> Option<usize> {
+    let started = RUNNING.lock().unwrap().remove(port)?;
+    let started = std::mem::take(&mut *started.lock().unwrap());
+    for task in started.listeners.iter().chain(&started.connections) {
+        task.abort();
+    }
+    Some(started.listeners.len())
+}
+
+/// The control endpoint the specs ask for a fresh scenario, `POST /scenario/{name}`, and tell that
+/// they are done with one, `POST /end/{port}`, where `port` is the port of its pages.
 async fn control() -> String {
     serve(|req: Request<Incoming>| async move {
-        let name = req
-            .uri()
-            .path()
-            .strip_prefix("/scenario/")
-            .unwrap_or_default()
-            .to_string();
         if req.method() != Method::POST {
             return reply(StatusCode::METHOD_NOT_ALLOWED, "text/plain", "POST only");
         }
-        match start(&name).await {
+        let path = req.uri().path().to_string();
+        if let Some(port) = path.strip_prefix("/end/") {
+            return match end(port) {
+                Some(_) => reply(StatusCode::OK, "text/plain", "Ended"),
+                None => reply(StatusCode::NOT_FOUND, "text/plain", "No such scenario"),
+            };
+        }
+        let name = path.strip_prefix("/scenario/").unwrap_or_default();
+        match start(name).await {
             Some(json) => json_reply(StatusCode::OK, &json),
             None => reply(StatusCode::NOT_FOUND, "text/plain", "No such scenario"),
         }
@@ -1655,10 +1722,43 @@ fn id(flag: &str) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
+/// Whether the record of every control pressed that a whole run of the suite wrote in `out`
+/// (`clickthrough.md`) is the page `docs` holds. `Err` says what to do: when the run's projects
+/// differ (`clickthrough-differences.txt`), where; when the run wrote no record, that the walk did
+/// not run; and when the record differs from the page, how to see the difference and bring the
+/// page up to date.
+fn record_in_step(out: &Path, docs: &Path) -> Result<(), String> {
+    if let Ok(differ) = std::fs::read_to_string(out.join("clickthrough-differences.txt")) {
+        let first: Vec<&str> = differ.lines().take(20).collect();
+        return Err(format!(
+            "The four projects' records of every control pressed differ, so no one record stands \
+             for them; target/ui-tests/clickthrough-differences.txt says where:\n{}",
+            first.join("\n")
+        ));
+    }
+    let Ok(made) = std::fs::read_to_string(out.join("clickthrough.md")) else {
+        return Err(
+            "The run made no record of every control pressed (target/ui-tests/clickthrough.md), \
+             so the walk, clickthrough.spec.js, did not run to its end."
+                .to_string(),
+        );
+    };
+    if std::fs::read_to_string(docs).is_ok_and(|kept| kept == made) {
+        return Ok(());
+    }
+    Err(
+        "docs/clickthrough.md is out of step with this run's record of every control pressed. \
+         See what changed with `diff -u docs/clickthrough.md target/ui-tests/clickthrough.md`; \
+         if the pages are meant to do what the new record says, bring the page up to date with \
+         `cp target/ui-tests/clickthrough.md docs/clickthrough.md` and commit it with the change."
+            .to_string(),
+    )
+}
+
 /// Build the suite's image from `suite` and run it on the host's network as `user`, with the
-/// control endpoint at `control` and `out` mounted for what it writes. `Err` says, in one
-/// sentence with the exit status, which step failed; Docker's and Playwright's own output is
-/// passed through above it.
+/// control endpoint at `control`, and `out` mounted for what it writes. `Err` says, in one sentence
+/// with the exit status, which step failed; Docker's and Playwright's own output is passed through
+/// above it.
 fn run_suite(
     suite: &Path,
     out: &Path,
@@ -1718,7 +1818,8 @@ fn run_suite(
 /// the invoking user, with the control endpoint's address. What it writes goes to
 /// `target/ui-tests/`. `UI_TESTS_ARGS` holds arguments for `playwright test`, split at spaces with
 /// no quotes read, such as `--project=firefox lists.spec.js`, to run part of the suite while
-/// working.
+/// working. A whole run, with no `UI_TESTS_ARGS`, also fails when its record of every control
+/// pressed differs from `docs/clickthrough.md` ([`record_in_step`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "runs Playwright in Docker: cargo test --lib ui::browser -- --ignored --show-output"]
 async fn the_pages_work_in_real_browsers() {
@@ -1726,9 +1827,13 @@ async fn the_pages_work_in_real_browsers() {
     let user = format!("{}:{}", id("-u"), id("-g"));
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let out = root.join("target").join("ui-tests");
-    // Screenshots and measurements a run no longer takes must not linger from an earlier one.
+    // The screenshots, the measurements and the record of every control pressed that an earlier
+    // run left must not pass for this run's.
     for earlier in ["shots", "measure"] {
         let _ = std::fs::remove_dir_all(out.join(earlier));
+    }
+    for earlier in ["clickthrough.md", "clickthrough-differences.txt"] {
+        let _ = std::fs::remove_file(out.join(earlier));
     }
     std::fs::create_dir_all(&out).unwrap();
     let control = control().await;
@@ -1737,12 +1842,24 @@ async fn the_pages_work_in_real_browsers() {
         .split_whitespace()
         .map(str::to_string)
         .collect();
+    let whole = args.is_empty();
     let suite = root.join("ui-tests");
+    let written = out.clone();
     let outcome =
-        tokio::task::spawn_blocking(move || run_suite(&suite, &out, &control, &user, &args))
+        tokio::task::spawn_blocking(move || run_suite(&suite, &written, &control, &user, &args))
             .await
             .expect("the thread that runs Docker finished");
     if let Err(why) = outcome {
+        panic!("{why}");
+    }
+    if !whole {
+        println!(
+            "This run was a part of the suite, so its record of every control pressed was not \
+             compared with docs/clickthrough.md."
+        );
+        return;
+    }
+    if let Err(why) = record_in_step(&out, &root.join("docs").join("clickthrough.md")) {
         panic!("{why}");
     }
 }
@@ -2172,6 +2289,89 @@ mod tests {
             body.contains("The library is being read for the first time: 342 of 1,210 checked."),
             "{body}"
         );
+    }
+
+    /// The browser suite's check of the record of every control pressed: a run whose record is the
+    /// page passes, and one whose record differs, has none, or whose projects differ, fails with a
+    /// sentence that says what to do.
+    #[test]
+    fn the_record_check_passes_only_a_record_in_step_with_the_page() {
+        let dir = std::env::temp_dir().join(format!("dmm-record-{}", crate::auth::random_hex(8)));
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let docs = dir.join("clickthrough.md");
+        std::fs::write(&docs, "# Every control pressed\n").unwrap();
+
+        let why = record_in_step(&out, &docs).unwrap_err();
+        assert!(why.contains("made no record"), "{why}");
+
+        std::fs::write(out.join("clickthrough.md"), "# Every control pressed\n").unwrap();
+        assert_eq!(record_in_step(&out, &docs), Ok(()));
+
+        std::fs::write(
+            out.join("clickthrough.md"),
+            "# Every control pressed\n\nmore\n",
+        )
+        .unwrap();
+        let why = record_in_step(&out, &docs).unwrap_err();
+        assert!(why.contains("out of step"), "{why}");
+        assert!(
+            why.contains("cp target/ui-tests/clickthrough.md docs/clickthrough.md"),
+            "{why}"
+        );
+
+        std::fs::write(
+            out.join("clickthrough-differences.txt"),
+            "library: firefox differs\n",
+        )
+        .unwrap();
+        let why = record_in_step(&out, &docs).unwrap_err();
+        assert!(why.contains("library: firefox differs"), "{why}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Whether a GET of `address` gets an answer.
+    async fn answers(address: &str) -> bool {
+        reqwest::Client::new()
+            .get(address)
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+            .is_ok()
+    }
+
+    /// A scenario the control endpoint started answers on its own port until it is ended, and then
+    /// every port it started, its stubs' among them, is closed: the walk that presses every control
+    /// starts a scenario for each press and ends it after.
+    #[tokio::test]
+    async fn an_ended_scenario_closes_every_port_it_started() {
+        for name in ["household", "household-jellyfin", "setup", "setup-reading"] {
+            let json = start(name).await.unwrap();
+            let base = json["base"].as_str().unwrap().to_string();
+            let page = format!("{base}/ui/signin");
+            assert!(answers(&page).await, "{name}");
+            let port = base.rsplit(':').next().unwrap().to_string();
+            // The UI's own port and the five stubs'.
+            assert_eq!(end(&port), Some(6), "{name}");
+            tokio::task::yield_now().await;
+            assert!(!answers(&page).await, "{name}");
+            assert_eq!(end(&port), None, "{name}: ended twice");
+        }
+        assert_eq!(end("1"), None);
+    }
+
+    /// The household names each of its users' ids, so that a spec can name a user in an address
+    /// by the user's name.
+    #[tokio::test]
+    async fn the_household_names_its_users_ids() {
+        for s in [household().await, household_jellyfin().await] {
+            let users = s.app.store.all_users().await;
+            for who in ["admin", "member", "other"] {
+                let name = s.json["users"][who]["name"].as_str().unwrap();
+                let id = s.json["users"][who]["id"].as_str().unwrap();
+                assert!(users.iter().any(|u| u.name == name && u.id == id), "{who}");
+            }
+        }
     }
 
     /// Whether `address` is on this machine's loopback.

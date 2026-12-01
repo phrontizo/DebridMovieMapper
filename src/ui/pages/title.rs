@@ -14,7 +14,7 @@ use crate::store::{ListSnapshot, OwnedRecord, OwnedStatus, ProvenanceEntry};
 use crate::tasks::{build_acquire_request, group_owned, group_owned_by_tmdb, RecordCoverage};
 use crate::titles::{ensure_title_for_page, TitleRecord};
 use crate::tmdb_client::{is_youtube_key, ShowStatus};
-use crate::ui::html::{layout, list_form, ribbon_mark, title_path, Nav, ADDING};
+use crate::ui::html::{layout, list_form, ribbon_mark, title_path, Nav, Notice, ADDING};
 use crate::ui::http::{media_code, page, safe_back, Form};
 use crate::ui::model::{
     is_poster_file, load_library, next_episode_text, possessives, progress_text, reason_text,
@@ -300,7 +300,8 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
                 .query()
                 .and_then(|q| Form::parse(q.as_bytes()).ok())
                 .is_some_and(|form| form.get("check") == Some("1"));
-            show(&ctx, title, check).await
+            let notice = super::watchlist::list_notice(&ctx, req.uri().query()).await;
+            show(&ctx, title, check, notice).await
         }
     }
 }
@@ -560,8 +561,14 @@ fn holds_lines(
 /// line for the viewer alone says how far they have got, when they list it or have watched any of
 /// it. The second box says what the library holds, or, for a title it does not hold, what is
 /// available: checked here with `check`, else by `app.js` from the fragment route, with a link to
-/// check for a browser without the script.
-async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body> {
+/// check for a browser without the script. `notice`, what a list change made here did, stands under
+/// the title's name.
+async fn show(
+    ctx: &Ctx,
+    title: (MediaType, u64),
+    check: bool,
+    notice: Option<Notice>,
+) -> Response<Body> {
     let path = title_path(&title);
     let library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
         Ok(library) => library,
@@ -695,6 +702,9 @@ async fn show(ctx: &Ctx, title: (MediaType, u64), check: bool) -> Response<Body>
                         @if let Some(year) = &year {
                             " " span.year { "(" (year) ")" }
                         }
+                    }
+                    @if let Some(notice) = &notice {
+                        (notice)
                     }
                     @if let Some(file) = &poster {
                         div.poster {
@@ -1949,7 +1959,10 @@ mod tests {
                 &alex_token,
             ))
             .await;
-        assert_eq!(location(&resp), "/ui/title/m/1");
+        assert_eq!(
+            location(&resp),
+            format!("/ui/title/m/1?did=removed&title=m.1&user={}", jo.id)
+        );
         assert!(store
             .all_list_entries()
             .await

@@ -120,6 +120,10 @@ Everything that can be pressed has a least height, in one of two tokens:
 
 The two hold for a button, a text box, a select, a navigation link, a filter, the view switch, the label of a tick, and a link that stands alone outside a sentence, such as a card's name, the users table's Remove or the footer's About.
 A target gets its height from that least height and its padding, never from a larger text, so the type scale stays as it is.
+A button that waits on another service keeps at least the width and the height it has at rest, and grows to hold its waiting words.
+The script sets that width and height from code at the press, so that the page keeps no room for words a person may never see.
+What gives way is the control beside the button in its own row, a select or a text box, and the script holds that row's form at no more than the width its controls take on one line at rest, so that nothing outside the row moves, a table's columns among them.
+So while "Link" waits on the users page, or an admin's "Add" to another user's list on a title's page, the select beside it is about 30 pixels narrower, and the button's left edge moves left by as much; nothing else on the page moves.
 Two buttons side by side on a card or in a line of a box stand 0.5 rem apart (`--space-2`), 8 pixels, and so do the rows the admin's navigation wraps into, so that a thumb presses one and not both.
 Under a thumb a filter's sides are a step wider, 1 rem, so that the shortest, "All", is wider than it is high and stays a pill, not a circle, which is an initial's shape.
 A switch's or a tick's box on the Settings page and on setup's screens stands level with the first line of its words, also when they wrap; under a thumb a single line of words sits in the middle of its 45 pixels, and with a mouse a pixel and a half above the middle of its 32.

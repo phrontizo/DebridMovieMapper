@@ -1112,18 +1112,24 @@ code {
   text-decoration: underline;
 }
 
-/* A title's page: the poster beside the name, the lines about the title with the add button, and
-   the overview, then the boxes. */
+/* A title's page: the poster beside the name, the notice of a change made here under the name, as
+   on every page that has one, the lines about the title with the add button, and the overview,
+   then the boxes. Without a notice its row is empty and takes no room. */
 .title-page {
   display: grid;
   grid-template-columns: minmax(8rem, 14rem) 1fr;
   grid-template-areas:
     "poster name"
+    "poster notice"
     "poster about"
     "poster more";
-  grid-template-rows: auto auto 1fr;
+  grid-template-rows: auto auto auto 1fr;
   column-gap: var(--space-4);
   align-items: start;
+}
+
+.title-page .notice {
+  grid-area: notice;
 }
 
 .title-page .about {
@@ -1187,6 +1193,7 @@ code {
     grid-template-columns: 7rem 1fr;
     grid-template-areas:
       "name name"
+      "notice notice"
       "poster about"
       "more more";
     grid-template-rows: auto;

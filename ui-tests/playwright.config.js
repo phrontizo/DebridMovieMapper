@@ -18,10 +18,13 @@ export default defineConfig({
   fullyParallel: true,
   forbidOnly: true,
   retries: 0,
-  // The whole run may take no more than 45 minutes. Its tests add up to about 36, which six workers
-  // on a machine of eight cores run in six and a half; a hosted runner's two workers need at least
-  // 18 at that machine's speed, and its cores may be about two and a half times slower.
+  // The whole run may take no more than 45 minutes. Six workers on a machine of eight cores run it
+  // in about 11, and two workers, as on a hosted runner, in about 13 at that machine's speed; a
+  // runner's cores may be about three and a half times slower.
   globalTimeout: 45 * 60_000,
+  // Once every test is over, the record of every control the walk pressed is joined into one file
+  // a project, and the page for people, clickthrough.md, is written from them (lib/record.js).
+  globalTeardown: './lib/record.js',
   workers,
   // The JSON report keeps the error of every test, also of one that failed as it was expected to.
   reporter: [

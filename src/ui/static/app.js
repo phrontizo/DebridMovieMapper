@@ -15,7 +15,10 @@
 // attribute; so it never shrinks, and grows by the difference for as long as it waits when its
 // waiting words are longer. A row whose controls all stand on the button's line holds that line
 // while it waits, and the control beside the button gives way (app.css); a row already on two
-// lines is left as it is. Its own words are kept aside and put back.
+// lines keeps its wrapping. A row with a select or a text box beside the button, and a form with
+// one in a table's cell, is held at no more than the width its controls take at rest, so that the
+// control gives way inside the form and nothing outside it moves. Its own words are kept aside and
+// put back.
 (function () {
   function buttonsOf(form) {
     return Array.prototype.filter.call(form.elements, function (el) {
@@ -35,6 +38,28 @@
     });
   }
 
+  // Whether `form` holds a select or a text box, which can give way to a button that grows.
+  function givesWay(form) {
+    return Array.prototype.some.call(form.elements, function (el) {
+      return el.tagName === "SELECT" || (el.tagName === "INPUT" && ["hidden", "checkbox", "radio", "submit"].indexOf(el.type) === -1);
+    });
+  }
+
+  // Whether `form` stands in a cell laid out as a table's cell, whose column takes its width from
+  // what the form's controls need.
+  function inTableCell(form) {
+    var cell = form.closest("td, th");
+    return !!cell && getComputedStyle(cell).display === "table-cell";
+  }
+
+  // The width `form`'s controls take on one line, as they are now.
+  function widest(form) {
+    form.style.width = "max-content";
+    var width = form.getBoundingClientRect().width;
+    form.style.removeProperty("width");
+    return width;
+  }
+
   // The words of each button that shows its waiting words, kept to be put back.
   var own = new WeakMap();
 
@@ -45,8 +70,16 @@
     var box = button.getBoundingClientRect();
     button.style.minWidth = box.width + "px";
     button.style.minHeight = box.height + "px";
-    if (button.form && oneRow(button.form, box)) {
-      button.form.style.flexWrap = "nowrap";
+    var form = button.form;
+    var row = !!form && oneRow(form, box);
+    if (row) {
+      form.style.flexWrap = "nowrap";
+    }
+    // A row with a control beside the button, and such a form in a table's cell, is held at no
+    // more than the width its controls take at rest, so that the control gives way inside the form
+    // and nothing outside it moves: a table shares its width out by what each cell's content needs.
+    if (form && givesWay(form) && (row || inTableCell(form))) {
+      form.style.maxWidth = widest(form) + "px";
     }
     own.set(button, Array.prototype.slice.call(button.childNodes));
     button.textContent = words;
@@ -65,6 +98,7 @@
     button.style.removeProperty("min-height");
     if (button.form) {
       button.form.style.removeProperty("flex-wrap");
+      button.form.style.removeProperty("max-width");
     }
     own.delete(button);
   }

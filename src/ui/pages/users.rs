@@ -47,6 +47,108 @@ fn is_user_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// What a change of the page did, which its redirect carries in `did`, with the id of the user it
+/// was made to in `user`, so that the page it leads back to says so (finding 32).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Done {
+    Added,
+    Removed,
+    Role,
+    RoleKept,
+    Password,
+    PasswordCleared,
+    Direct,
+    DirectKept,
+    Unlinked,
+    LinkKept,
+}
+
+impl Done {
+    const EVERY: [Done; 10] = [
+        Done::Added,
+        Done::Removed,
+        Done::Role,
+        Done::RoleKept,
+        Done::Password,
+        Done::PasswordCleared,
+        Done::Direct,
+        Done::DirectKept,
+        Done::Unlinked,
+        Done::LinkKept,
+    ];
+
+    /// The value of `did` that names it.
+    fn code(self) -> &'static str {
+        match self {
+            Done::Added => "added",
+            Done::Removed => "removed",
+            Done::Role => "role",
+            Done::RoleKept => "role-same",
+            Done::Password => "password",
+            Done::PasswordCleared => "password-cleared",
+            Done::Direct => "direct",
+            Done::DirectKept => "direct-same",
+            Done::Unlinked => "unlinked",
+            Done::LinkKept => "link-same",
+        }
+    }
+
+    fn from_code(code: &str) -> Option<Done> {
+        Done::EVERY.into_iter().find(|done| done.code() == code)
+    }
+
+    /// The page with its notice of this change to the user `id`, or to nobody named.
+    fn to(self, id: Option<&str>) -> String {
+        match id {
+            Some(id) => format!("{USERS}?did={}&user={id}", self.code()),
+            None => format!("{USERS}?did={}", self.code()),
+        }
+    }
+
+    /// What the page says of this change to `user`, read when the page is drawn, or with no name
+    /// when the user is no longer there: in the good colour when what was asked was done, plain
+    /// when nothing changed.
+    fn notice(self, user: Option<&UserRecord>) -> Notice {
+        let name = user.map(|u| u.name.as_str());
+        match (self, name) {
+            (Done::Added, Some(n)) => Notice::worked(format!("{n} is added.")),
+            (Done::Added, None) => Notice::worked("The user is added."),
+            (Done::Removed, _) => Notice::worked("The user is removed, with their watchlist."),
+            (Done::Role, Some(n)) => Notice::worked(match user.map(|u| u.role) {
+                Some(Role::Admin) => format!("{n} is now an admin."),
+                _ => format!("{n} is now a user."),
+            }),
+            (Done::Role, None) => Notice::worked("The role is changed."),
+            (Done::RoleKept, Some(n)) => Notice::plain(format!("{n}'s role was not changed.")),
+            (Done::RoleKept, None) => Notice::plain("The role was not changed."),
+            (Done::Password, Some(n)) => Notice::worked(format!("{n}'s password is set.")),
+            (Done::Password, None) => Notice::worked("The password is set."),
+            (Done::PasswordCleared, Some(n)) => Notice::worked(format!(
+                "{n}'s password is cleared, so they sign in with their Jellyfin password."
+            )),
+            (Done::PasswordCleared, None) => Notice::worked("The password is cleared."),
+            (Done::Direct, Some(n)) => Notice::worked(format!(
+                "Titles added at the debrid service now go on {n}'s list."
+            )),
+            (Done::Direct, None) => {
+                Notice::worked("Who receives titles added at the debrid service is changed.")
+            }
+            (Done::DirectKept, Some(n)) => Notice::plain(format!(
+                "Nothing was changed: titles added at the debrid service still go on {n}'s list."
+            )),
+            (Done::DirectKept, None) => Notice::plain("Nothing was changed."),
+            (Done::Unlinked, Some(n)) => {
+                Notice::worked(format!("{n} is no longer linked to a Jellyfin account."))
+            }
+            (Done::Unlinked, None) => Notice::worked("The Jellyfin link is taken away."),
+            (Done::LinkKept, Some(n)) => {
+                Notice::plain(format!("{n}'s Jellyfin account was not changed."))
+            }
+            (Done::LinkKept, None) => Notice::plain("The Jellyfin account was not changed."),
+        }
+    }
+}
+
 /// What a form under `/ui/users/{id}/` does to that user.
 #[derive(Clone, Copy)]
 enum Action {
@@ -186,7 +288,7 @@ async fn post_add(ctx: &Ctx, form: &Form) -> Response<Body> {
             return redirect(&format!("{USERS}?unread={}", user.id));
         }
     }
-    redirect(USERS)
+    redirect(&Done::Added.to(Some(&user.id)))
 }
 
 /// `POST /ui/users/{id}/password`: set a password, or clear it with `clear`. Either ends the
@@ -200,7 +302,18 @@ async fn post_password(ctx: &Ctx, id: &str, form: &Form, session: Option<&str>) 
     if let Err(e) = users::set_password(&ctx.app.store, id, password).await {
         return refused(ctx, &e, "").await;
     }
-    end_other_sessions(ctx, id, session, USERS, "The password was changed").await
+    let done = match password {
+        Some(_) => Done::Password,
+        None => Done::PasswordCleared,
+    };
+    end_other_sessions(
+        ctx,
+        id,
+        session,
+        &done.to(Some(id)),
+        "The password was changed",
+    )
+    .await
 }
 
 /// After a change to how user `id` signs in, which raised their credentials version and so ended
@@ -252,18 +365,31 @@ async fn end_other_sessions(
 }
 
 /// `POST /ui/users/{id}/role`: make the user an admin or a user. An admin who demotes themselves
-/// goes to their own watchlist, as this page is no longer theirs.
+/// goes to their own watchlist, as this page is no longer theirs, and it says so.
 async fn post_role(ctx: &Ctx, id: &str, form: &Form) -> Response<Body> {
     let role = match form.get("role") {
         Some("admin") => Role::Admin,
         Some("user") => Role::User,
         _ => return form_error(FormError::Malformed, Some(&ctx.user), USERS, BACK_TO_USERS),
     };
+    let before = ctx.app.store.get_user(id.to_string()).await.map(|u| u.role);
     match users::set_role(&ctx.app.store, id, role).await {
-        Ok(()) if id == ctx.user.id && role == Role::User => redirect(HOME),
-        Ok(()) => redirect(USERS),
+        Ok(()) if id == ctx.user.id && role == Role::User => {
+            redirect(&format!("{HOME}?did={DEMOTED}"))
+        }
+        Ok(()) if before == Some(role) => redirect(&Done::RoleKept.to(Some(id))),
+        Ok(()) => redirect(&Done::Role.to(Some(id))),
         Err(e) => refused(ctx, &e, "").await,
     }
+}
+
+/// The `did` of an admin's own watchlist after they made themselves a user, which the watchlist
+/// says only to a user who is not an admin.
+pub(crate) const DEMOTED: &str = "demoted";
+
+/// What the watchlist says to its viewer after they made themselves a user.
+pub(crate) fn demoted_notice() -> Notice {
+    Notice::worked("You are now a user.")
 }
 
 /// `POST /ui/users/{id}/link`: link the user to the Jellyfin account the form chose from the list
@@ -288,16 +414,17 @@ async fn post_link(ctx: &Ctx, id: &str, form: &Form, session: Option<&str>) -> R
     let posted = form.get("jellyfin").filter(|j| !j.is_empty());
     let held = ctx.app.jellyfin_client.get();
     let client = held.as_deref();
+    let kept = Done::LinkKept.to(Some(id));
     if current.as_ref().is_some_and(|c| c.as_deref() == posted) {
         if posted.is_none() {
-            return redirect(USERS);
+            return redirect(&kept);
         }
         return match chosen_link(client, form).await {
             Ok(Some(link)) => match users::refresh_jellyfin_name(store, id, link).await {
-                Ok(_) => redirect(USERS),
+                Ok(_) => redirect(&kept),
                 Err(e) => refused(ctx, &e, "").await,
             },
-            Ok(None) | Err(_) => redirect(USERS),
+            Ok(None) | Err(_) => redirect(&kept),
         };
     }
     let link = match chosen_link(client, form).await {
@@ -307,7 +434,7 @@ async fn post_link(ctx: &Ctx, id: &str, form: &Form, session: Option<&str>) -> R
     let result = match (link, client) {
         (None, _) => users::link_jellyfin(store, id, None, ctx.now)
             .await
-            .map(|()| USERS.to_string()),
+            .map(|()| Done::Unlinked.to(Some(id))),
         (Some(link), Some(client)) => {
             users::link_jellyfin_with_reading(store, client, id, link, ctx.now)
                 .await
@@ -345,22 +472,30 @@ async fn post_remove(ctx: &Ctx, id: &str, headers: &HeaderMap) -> Response<Body>
                 clear_session_cookie(&mut resp, headers);
                 return resp;
             }
-            redirect(USERS)
+            redirect(&Done::Removed.to(None))
         }
         Err(e) => refused(ctx, &e, "").await,
     }
 }
 
 /// `POST /ui/users/direct-add`: the user who receives titles added to the library directly. The
-/// form's `user` must name an existing user.
+/// form's `user` must name an existing user. The page says whether that changed who receives them.
 async fn post_direct_add(ctx: &Ctx, form: &Form) -> Response<Body> {
     let store = &ctx.app.store;
     let id = form.get("user").unwrap_or_default();
     if !is_user_id(id) || store.get_user(id.to_string()).await.is_none() {
         return refused(ctx, &UserError::NotFound, "").await;
     }
+    let users = store.all_users().await;
+    let setting = store.ui_setting(DIRECT_ADD_USER).await;
+    let before = designated_among(&users, setting.as_deref()).map(|u| u.id.clone());
+    let done = if before.as_deref() == Some(id) {
+        Done::DirectKept
+    } else {
+        Done::Direct
+    };
     match store.set_ui_setting(DIRECT_ADD_USER, id.to_string()).await {
-        Ok(()) => redirect(USERS),
+        Ok(()) => redirect(&done.to(Some(id))),
         Err(e) => refused(ctx, &UserError::from(e), "").await,
     }
 }
@@ -372,14 +507,24 @@ fn titles(n: usize) -> String {
     format!("{n} title{}", if n == 1 { "" } else { "s" })
 }
 
-/// What the page says after a change that succeeded, from the query its redirect carried: a link
-/// (`linked=<id>&finished=<n>&leaving=<m>`, said by [`link_notice`] with the leaving date the
-/// removal delay gives from now), which says that it was done, or a user added whose watch state
-/// could not be read (`unread=<id>`), which is plain. Either names a user who exists and has a
-/// Jellyfin link, so a URL made by hand cannot report a link that is not there; anything else says
+/// What the page says after a change, from the query its redirect carried: any change but a link
+/// made (`did=<what>&user=<id>`, said by [`Done::notice`], which names the user its id names when
+/// they are still there and no one otherwise); a link (`linked=<id>&finished=<n>&leaving=<m>`, said
+/// by [`link_notice`] with the leaving date the removal delay gives from now), which says that it
+/// was done; or a user added whose watch state could not be read (`unread=<id>`), which is plain.
+/// The last two name a user who exists and has a Jellyfin link, so a URL made by hand cannot
+/// report a link that is not there; a `did` the page does not know, and anything else, says
 /// nothing.
 async fn notice(ctx: &Ctx, query: Option<&str>) -> Option<Notice> {
     let query = Form::parse(query?.as_bytes()).ok()?;
+    if let Some(code) = query.get("did") {
+        let done = Done::from_code(code)?;
+        let user = match query.get("user").filter(|id| is_user_id(id)) {
+            Some(id) => ctx.app.store.get_user(id.to_string()).await,
+            None => None,
+        };
+        return Some(done.notice(user.as_ref()));
+    }
     let linked_user = |field: &str| {
         let id = query
             .get(field)
@@ -960,7 +1105,10 @@ mod tests {
         let resp = f
             .post(&format!("/ui/users/{}/role", kim.id), "role=user")
             .await;
-        assert_eq!(location(&resp), "/ui/users");
+        assert_eq!(
+            location(&resp),
+            format!("/ui/users?did=role&user={}", kim.id)
+        );
         let resp = f.ui.handle(signed(get("/ui/users"), &kim_token)).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
@@ -975,7 +1123,7 @@ mod tests {
             .post(&format!("/ui/users/{}/role", f.alex.id), "role=user")
             .await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-        assert_eq!(location(&resp), "/ui/watchlist");
+        assert_eq!(location(&resp), "/ui/watchlist?did=demoted");
         assert_eq!(
             f.store.get_user(f.alex.id.clone()).await.unwrap().role,
             Role::User
@@ -989,7 +1137,6 @@ mod tests {
             .post("/ui/users/add", "name=Jo&role=user&password=password2")
             .await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-        assert_eq!(location(&resp), "/ui/users");
         let jo = f
             .store
             .all_users()
@@ -997,6 +1144,10 @@ mod tests {
             .into_iter()
             .find(|u| u.name == "Jo")
             .expect("Jo was added");
+        assert_eq!(
+            location(&resp),
+            format!("/ui/users?did=added&user={}", jo.id)
+        );
         assert_eq!(jo.role, Role::User);
         assert!(crate::auth::verify_password(
             "password2",
@@ -1220,7 +1371,7 @@ mod tests {
         let resp = f.post(&format!("/ui/users/{}/remove", jo.id), "").await;
 
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-        assert_eq!(location(&resp), "/ui/users");
+        assert_eq!(location(&resp), "/ui/users?did=removed");
         assert!(f.store.get_user(jo.id.clone()).await.is_none());
         let left: Vec<String> = f
             .store
@@ -1289,7 +1440,10 @@ mod tests {
                 "password=new-password1",
             )
             .await;
-        assert_eq!(location(&resp), "/ui/users");
+        assert_eq!(
+            location(&resp),
+            format!("/ui/users?did=password&user={}", jo.id)
+        );
         for token in &jo_sessions {
             assert!(f.store.get_session(token.clone()).await.is_none());
         }
@@ -1305,7 +1459,10 @@ mod tests {
                 "password=new-password2",
             )
             .await;
-        assert_eq!(location(&resp), "/ui/users");
+        assert_eq!(
+            location(&resp),
+            format!("/ui/users?did=password&user={}", f.alex.id)
+        );
         assert!(f.store.get_session(f.token.clone()).await.is_some());
         assert!(f.store.get_session(alex_other).await.is_none());
         // Clearing a password ends the sessions too.
@@ -1317,7 +1474,10 @@ mod tests {
         let resp = f
             .post(&format!("/ui/users/{}/password", jo.id), "clear=1")
             .await;
-        assert_eq!(location(&resp), "/ui/users");
+        assert_eq!(
+            location(&resp),
+            format!("/ui/users?did=password-cleared&user={}", jo.id)
+        );
         assert_eq!(
             f.store.get_user(jo.id.clone()).await.unwrap().password_hash,
             None
@@ -1364,7 +1524,10 @@ mod tests {
 
         // An empty choice unlinks.
         let resp = f.post(&link, "jellyfin=").await;
-        assert_eq!(location(&resp), "/ui/users");
+        assert_eq!(
+            location(&resp),
+            format!("/ui/users?did=unlinked&user={}", jo.id)
+        );
         let unlinked = f.store.get_user(jo.id).await.unwrap();
         assert_eq!(unlinked.jellyfin_user_id, None);
         assert_eq!(unlinked.tracking_since, Some(since));
@@ -1397,7 +1560,10 @@ mod tests {
         let resp = f
             .post(&format!("/ui/users/{}/link", jo.id), "jellyfin=jf-jo")
             .await;
-        assert_eq!(location(&resp), "/ui/users");
+        assert_eq!(
+            location(&resp),
+            format!("/ui/users?did=link-same&user={}", jo.id)
+        );
         let refreshed = f.store.get_user(jo.id.clone()).await.unwrap();
         assert_eq!(refreshed.jellyfin_username.as_deref(), Some("jo"));
         assert_eq!(
@@ -1521,7 +1687,18 @@ mod tests {
         let resp = f
             .post("/ui/users/add", "name=Kim&role=user&jellyfin=jf-sam")
             .await;
-        assert_eq!(location(&resp), "/ui/users");
+        let kim_id = f
+            .store
+            .all_users()
+            .await
+            .into_iter()
+            .find(|u| u.name == "Kim")
+            .map(|u| u.id)
+            .expect("Kim was added");
+        assert_eq!(
+            location(&resp),
+            format!("/ui/users?did=added&user={kim_id}")
+        );
         let kim = f
             .store
             .all_users()
@@ -1591,7 +1768,10 @@ mod tests {
 
         let resp = f.post(&link, "jellyfin=jf-jo").await;
 
-        assert_eq!(location(&resp), "/ui/users");
+        assert_eq!(
+            location(&resp),
+            format!("/ui/users?did=link-same&user={}", jo.id)
+        );
         assert_eq!(readings(), asked, "no reading is taken again");
         assert_eq!(f.store.get_user(jo.id.clone()).await.unwrap(), linked);
         assert!(f.store.get_session(jo_token.clone()).await.is_some());
@@ -1601,7 +1781,10 @@ mod tests {
         let resp = f
             .post(&format!("/ui/users/{}/link", kim.id), "jellyfin=")
             .await;
-        assert_eq!(location(&resp), "/ui/users");
+        assert_eq!(
+            location(&resp),
+            format!("/ui/users?did=link-same&user={}", kim.id)
+        );
         assert_eq!(f.store.get_user(kim.id.clone()).await.unwrap(), kim);
         assert!(f.store.get_session(kim_token).await.is_some());
     }
@@ -1631,7 +1814,10 @@ mod tests {
         // Removed.
         let after_move = session(&f.store, &jo).await;
         let resp = f.post(&link, "jellyfin=").await;
-        assert_eq!(location(&resp), "/ui/users");
+        assert_eq!(
+            location(&resp),
+            format!("/ui/users?did=unlinked&user={}", jo.id)
+        );
         assert_eq!(
             f.store.get_user(jo.id).await.unwrap().jellyfin_user_id,
             None
@@ -1648,7 +1834,10 @@ mod tests {
         let resp = f
             .post(&format!("/ui/users/{}/link", f.alex.id), "jellyfin=")
             .await;
-        assert_eq!(location(&resp), "/ui/users");
+        assert_eq!(
+            location(&resp),
+            format!("/ui/users?did=unlinked&user={}", f.alex.id)
+        );
         assert!(f.store.get_session(alex_other).await.is_none());
         assert!(f.store.get_session(f.token.clone()).await.is_some());
     }
@@ -1672,6 +1861,256 @@ mod tests {
                 "{query}: {body}"
             );
         }
+    }
+
+    /// The one notice of `body`, as `(good, words)`: whether it is in the good colour, and what it
+    /// says. Fails when the page has no notice or more than one.
+    fn the_notice(body: &str) -> (bool, String) {
+        let notices: Vec<&str> = body.split(r#"<p class="notice"#).skip(1).collect();
+        assert_eq!(notices.len(), 1, "{body}");
+        let notice = notices[0];
+        let good = notice.starts_with(" good\"");
+        let words = notice.split_once(r#"role="status">"#).unwrap().1;
+        (good, words.split_once("</p>").unwrap().0.to_string())
+    }
+
+    /// Follow the redirect `resp` answers with, and return where it led and the page there.
+    async fn follow(
+        f: &Fixture,
+        resp: hyper::Response<dav_server::body::Body>,
+    ) -> (String, String) {
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let to = location(&resp).to_string();
+        let (status, body) = f.get(&to).await;
+        assert_eq!(status, StatusCode::OK, "{to}");
+        assert_wording(&body);
+        (to, body)
+    }
+
+    /// Finding 32: every change the users page makes comes back with one notice, which names the
+    /// user by a lookup of the id its address carries: in the good colour when what was asked was
+    /// done, and plain when nothing changed.
+    #[tokio::test]
+    async fn every_change_of_the_users_page_comes_back_with_one_notice() {
+        let f = fixture(None).await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        let id = jo.id.clone();
+        let (role, password) = (
+            format!("/ui/users/{id}/role"),
+            format!("/ui/users/{id}/password"),
+        );
+        for (path, form, did, good, words) in [
+            (
+                role.as_str(),
+                "role=user".to_string(),
+                "role-same",
+                false,
+                "Jo's role was not changed.",
+            ),
+            (
+                role.as_str(),
+                "role=admin".to_string(),
+                "role",
+                true,
+                "Jo is now an admin.",
+            ),
+            (
+                role.as_str(),
+                "role=user".to_string(),
+                "role",
+                true,
+                "Jo is now a user.",
+            ),
+            (
+                password.as_str(),
+                "password=password9".to_string(),
+                "password",
+                true,
+                "Jo's password is set.",
+            ),
+            (
+                "/ui/users/direct-add",
+                format!("user={id}"),
+                "direct",
+                true,
+                "Titles added at the debrid service now go on Jo's list.",
+            ),
+            (
+                "/ui/users/direct-add",
+                format!("user={id}"),
+                "direct-same",
+                false,
+                "Nothing was changed: titles added at the debrid service still go on Jo's list.",
+            ),
+        ] {
+            let (to, body) = follow(&f, f.post(path, &form).await).await;
+            assert_eq!(
+                to,
+                format!("/ui/users?did={did}&user={id}"),
+                "{path} {form}"
+            );
+            assert_eq!(
+                the_notice(&body),
+                (good, words.to_string()),
+                "{path} {form}"
+            );
+        }
+
+        let (to, body) = follow(
+            &f,
+            f.post("/ui/users/add", "name=Kim&role=user&password=password2")
+                .await,
+        )
+        .await;
+        let kim = f
+            .store
+            .all_users()
+            .await
+            .into_iter()
+            .find(|u| u.name == "Kim")
+            .unwrap();
+        assert_eq!(to, format!("/ui/users?did=added&user={}", kim.id));
+        assert_eq!(the_notice(&body), (true, "Kim is added.".to_string()));
+
+        // Removing a user names nobody, since the user is gone by the time the page is drawn.
+        let (to, body) = follow(
+            &f,
+            f.post(&format!("/ui/users/{}/remove", kim.id), "").await,
+        )
+        .await;
+        assert_eq!(to, "/ui/users?did=removed");
+        assert_eq!(
+            the_notice(&body),
+            (
+                true,
+                "The user is removed, with their watchlist.".to_string()
+            )
+        );
+    }
+
+    /// Finding 32, with Jellyfin: a link taken away, a link sent as it was, and a password cleared.
+    #[tokio::test]
+    async fn a_change_of_a_jellyfin_link_or_a_cleared_password_comes_back_with_one_notice() {
+        let jellyfin = fake_jellyfin(false).await;
+        let f = fixture(Some(&jellyfin.base)).await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        let id = jo.id.clone();
+        let link = format!("/ui/users/{id}/link");
+        let (to, body) = follow(&f, f.post(&link, "jellyfin=").await).await;
+        assert_eq!(to, format!("/ui/users?did=link-same&user={id}"));
+        assert_eq!(
+            the_notice(&body),
+            (false, "Jo's Jellyfin account was not changed.".to_string())
+        );
+
+        let resp = f.post(&link, "jellyfin=jf-jo").await;
+        assert!(location(&resp).starts_with(&format!("/ui/users?linked={id}&")));
+        let (to, body) = follow(&f, f.post(&link, "jellyfin=jf-jo").await).await;
+        assert_eq!(to, format!("/ui/users?did=link-same&user={id}"));
+        assert_eq!(
+            the_notice(&body),
+            (false, "Jo's Jellyfin account was not changed.".to_string())
+        );
+
+        let (to, body) = follow(&f, f.post(&link, "jellyfin=").await).await;
+        assert_eq!(to, format!("/ui/users?did=unlinked&user={id}"));
+        assert_eq!(
+            the_notice(&body),
+            (
+                true,
+                "Jo is no longer linked to a Jellyfin account.".to_string()
+            )
+        );
+
+        // Linked again, Jo can do without a password of their own.
+        f.post(&link, "jellyfin=jf-jo").await;
+        let (to, body) = follow(
+            &f,
+            f.post(&format!("/ui/users/{id}/password"), "clear=1").await,
+        )
+        .await;
+        assert_eq!(to, format!("/ui/users?did=password-cleared&user={id}"));
+        assert_eq!(
+            the_notice(&body),
+            (
+                true,
+                "Jo's password is cleared, so they sign in with their Jellyfin password."
+                    .to_string()
+            )
+        );
+    }
+
+    /// Finding 32: an address whose `user` names no user, or is no user id at all, still says what
+    /// was done, with no name; one whose `did` is not one the page knows says nothing.
+    #[tokio::test]
+    async fn a_notice_for_a_user_who_is_not_there_names_nobody() {
+        let f = fixture(None).await;
+        for (query, good, words) in [
+            (
+                "did=role-same&user=ffffffffffffffff",
+                false,
+                "The role was not changed.",
+            ),
+            ("did=password&user=not-an-id", true, "The password is set."),
+            (
+                "did=password-cleared&user=ffffffffffffffff",
+                true,
+                "The password is cleared.",
+            ),
+            (
+                "did=added&user=ffffffffffffffff",
+                true,
+                "The user is added.",
+            ),
+            (
+                "did=direct&user=ffffffffffffffff",
+                true,
+                "Who receives titles added at the debrid service is changed.",
+            ),
+            ("did=direct-same", false, "Nothing was changed."),
+            (
+                "did=unlinked&user=ffffffffffffffff",
+                true,
+                "The Jellyfin link is taken away.",
+            ),
+            (
+                "did=link-same&user=ffffffffffffffff",
+                false,
+                "The Jellyfin account was not changed.",
+            ),
+            (
+                "did=role&user=ffffffffffffffff",
+                true,
+                "The role is changed.",
+            ),
+        ] {
+            let (status, body) = f.get(&format!("/ui/users?{query}")).await;
+            assert_eq!(status, StatusCode::OK, "{query}");
+            assert_eq!(the_notice(&body), (good, words.to_string()), "{query}");
+            assert_wording(&body);
+        }
+        for query in ["did=gone", "did=", "did=Role&user=ffffffffffffffff"] {
+            let (_, body) = f.get(&format!("/ui/users?{query}")).await;
+            assert!(!body.contains(r#"<p class="notice"#), "{query}: {body}");
+        }
+    }
+
+    /// Finding 32: an admin who makes themselves a user goes to their own watchlist, which says so;
+    /// a watchlist asked to say it to an admin says nothing.
+    #[tokio::test]
+    async fn an_admin_who_makes_themselves_a_user_is_told_on_their_watchlist() {
+        let f = fixture(None).await;
+        person(&f.store, "Kim", Role::Admin).await;
+        let (_, body) = f.get("/ui/watchlist?did=demoted").await;
+        assert!(!body.contains(r#"<p class="notice"#), "{body}");
+        let (to, body) = follow(
+            &f,
+            f.post(&format!("/ui/users/{}/role", f.alex.id), "role=user")
+                .await,
+        )
+        .await;
+        assert_eq!(to, "/ui/watchlist?did=demoted");
+        assert_eq!(the_notice(&body), (true, "You are now a user.".to_string()));
     }
 
     /// Whether a user has a password of their own reads "Has one" or "None", so the status cannot
@@ -1815,7 +2254,10 @@ mod tests {
         let resp = f
             .post("/ui/users/direct-add", &format!("user={}", jo.id))
             .await;
-        assert_eq!(location(&resp), "/ui/users");
+        assert_eq!(
+            location(&resp),
+            format!("/ui/users?did=direct&user={}", jo.id)
+        );
         assert_eq!(
             f.store.ui_setting(DIRECT_ADD_USER).await,
             Some(jo.id.clone())

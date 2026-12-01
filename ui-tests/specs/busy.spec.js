@@ -2,7 +2,8 @@
 // pressed shows the words its form carries (`data-busy`) and cannot be pressed again; at rest it is
 // as wide as its own words need, and while it waits it keeps at least that width, its height and
 // its line, and grows by the difference when its waiting words are longer, its left edge moving
-// only where a text box, a select or a table's column at its left gives way; the form is marked
+// only where a text box or a select of its form gives way, and in a table only inside its own form,
+// so that no column of the table moves; the form is marked
 // busy for assistive technology; the request carries the pressed button's name and value; and only
 // a page the browser brings back from its back-forward cache has its buttons put back. Then every
 // form of every page the survey visits is held to two lists, the forms that wait and the forms that
@@ -141,6 +142,25 @@ async function linesOf(page, selectors) {
 /** The least height of what can be pressed, in this project. */
 const target = (isMobile) => (isMobile ? 44 : 32);
 
+/** Where each cell of each row of the page's tables starts, rounded to a tenth of a pixel. */
+function cellStarts() {
+  return [...document.querySelectorAll('table tr')].map((tr) =>
+    [...tr.cells].map((cell) => Math.round(cell.getBoundingClientRect().left * 10) / 10),
+  );
+}
+
+/** The cells of `now` that start more than half a pixel from where they start in `then`. */
+function cellsMoved(then, now) {
+  const moved = [];
+  then.forEach((row, r) =>
+    row.forEach((left, c) => {
+      const there = now[r]?.[c];
+      if (there === undefined || Math.abs(there - left) > 0.5) moved.push({ row: r, cell: c, rest: left, waiting: there ?? null });
+    }),
+  );
+  return moved;
+}
+
 test('finding 6: "Link" says it is saving while Jellyfin answers, grows by its words, and is sent once', async ({ page, context, isMobile }, testInfo) => {
   const s = await start('household-jellyfin');
   await signIn(context, s, 'admin');
@@ -184,6 +204,7 @@ test('finding 6: "Link" says it is saving while Jellyfin answers, grows by its w
   const row = [`form[action="${action}"] select`, selector];
   const rest = await button.evaluate(buttonLook);
   const restLines = await linesOf(page, row);
+  const restCells = await page.evaluate(cellStarts);
 
   // The look of the waiting state in each theme, on a press whose sending is cancelled.
   await cancelNextSend(page);
@@ -197,6 +218,7 @@ test('finding 6: "Link" says it is saving while Jellyfin answers, grows by its w
   }
   await theme(page, 'light');
   const busyLines = await linesOf(page, row);
+  const busyCells = await page.evaluate(cellStarts);
   // The page's own `pageshow`, as at the end of its first load, leaves the form waiting.
   await pageshow(page, false);
   const afterFirstShow = await button.evaluate(buttonLook);
@@ -243,6 +265,7 @@ test('finding 6: "Link" says it is saving while Jellyfin answers, grows by its w
     shownAgain,
     back,
     lines: { rest: restLines, busy: busyLines },
+    cells: { rest: restCells, busy: busyCells, moved: cellsMoved(restCells, busyCells) },
     restoredFromCache: restored,
     sent: held.sent,
     problems,
@@ -256,9 +279,8 @@ test('finding 6: "Link" says it is saving while Jellyfin answers, grows by its w
     expect(look.words, where).toBe('Saving…');
     expect(look.disabled, where).toBe('true');
     expect(look.formBusy, where).toBe('true');
-    // It keeps its height and grows to fit its waiting words. The select at its left, and the
-    // table's column it stands in, can give way: its left edge moves only leftward, by no more than
-    // it grew.
+    // It keeps its height and grows to fit its waiting words. The select at its left gives way
+    // inside the form: its left edge moves only leftward, by no more than it grew.
     expect(look.width, where).toBeGreaterThanOrEqual(rest.width - 0.5);
     expect(look.height, where).toBeCloseTo(rest.height, 1);
     expect(look.left, where).toBeLessThanOrEqual(rest.left + 0.5);
@@ -270,6 +292,12 @@ test('finding 6: "Link" says it is saving while Jellyfin answers, grows by its w
   }
   // Nothing in the row went to another line.
   expect(busyLines).toEqual(restLines);
+  // At a desktop's width, where the users table is a table, no column starts anywhere else: the
+  // form keeps its width and the select beside the button gives way inside it.
+  if (!isMobile) {
+    expect(restCells.length).toBeGreaterThan(1);
+    expect(cellsMoved(restCells, busyCells)).toEqual([]);
+  }
   expect(held.sent).toHaveLength(1);
   expect(held.sent[0]).toContain(`jellyfin=jf-${account}`);
   for (const look of [shownAgain, back]) {
@@ -395,6 +423,7 @@ test('finding 6: a press made before the page has loaded still waits once it has
   const s = await start('household');
   await signIn(context, s, 'admin');
   await lookFromInside(page);
+  const clicks = clicksOn(page);
   const button = '.title-page .buttons button';
   // What the page shows each time it is shown, from inside it.
   const shows = [];
@@ -416,18 +445,28 @@ test('finding 6: a press made before the page has loaded still waits once it has
   await page.goto(at(s, s.titles.leaving.path), { waitUntil: 'domcontentloaded' });
   await poster.first;
   await cancelNextSend(page);
-  const box = await press(page, page.locator(button));
+  await press(page, page.locator(button));
   const pressed = await page.evaluate((b) => window.dmmButtonLook(b), button);
   poster.release();
   await expect.poll(() => shows.length, { timeout: 15_000 }).toBeGreaterThan(0);
   // A second press after the page has loaded sends nothing: the spec gives a request two seconds to
-  // arrive.
+  // arrive. It is made where the button is now that the poster is in, and the point pressed is
+  // checked to lie on the button, as the click reports. Only that press counts.
+  clicks.length = 0;
+  const box = await page.locator(button).boundingBox();
+  const landing = await page.evaluate(
+    ([b, s]) => document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2)?.closest('button') === document.querySelector(s),
+    [box, button],
+  );
   const add = await hold(page, '**/ui/list/add');
   await press(page, null, box);
+  await expect.poll(() => clicks.length).toBe(1);
   await expect.poll(() => add.sent.length, { timeout: 2_000 }).toBe(1).catch(() => {});
   const sent = [...add.sent];
   add.release();
-  await keep(testInfo, 'finding-6-before-load', { pressed, shows, sent });
+  await keep(testInfo, 'finding-6-before-load', { pressed, shows, landing, clicks, sent });
+  expect(landing).toBe(true);
+  expect(clicks).toEqual(['Adding…']);
   expect(pressed.words).toBe('Adding…');
   expect(shows).toHaveLength(1);
   expect(shows[0].persisted).toBe(false);
@@ -475,6 +514,46 @@ const WAITS_ON_NOTHING = [
 const listed = (list, form) =>
   list.filter(([method, path, when]) => method === form.method && path.test(form.action) && (!when || when(form)));
 
+/** A kind of form that waits: its method, its address with a user's id as `{id}`, and its words. */
+const waitingKind = (method, path, words) => `${method} ${path.replace(/[0-9a-f]{16}/, '{id}')}: ${words}`;
+
+/**
+ * Every form of the page as the two lists know it: its method, its address, the words it carries,
+ * whether it offers a Jellyfin account, and its buttons' words. A form's `action` is read from its
+ * attribute: a button named "action", as setup's library step has, takes the place of the form's
+ * own property.
+ */
+function formKinds() {
+  return [...document.forms].map((f) => ({
+    method: (f.getAttribute('method') ?? 'get').toUpperCase(),
+    action: new URL(f.getAttribute('action') ?? '', location.href).pathname,
+    busy: f.getAttribute('data-busy'),
+    jellyfin: !!f.querySelector('select[name="jellyfin"]'),
+    labels: [...f.querySelectorAll('button')].map((b) => b.textContent.trim()),
+  }));
+}
+
+/**
+ * The fourteen kinds of form that wait which the survey draws, by address: every one of [`WAITS`]
+ * but setup's two that wait only with Jellyfin, which the setup scenario does not have.
+ */
+const WAITING_SEEN = [
+  'GET /ui/search: Searching…',
+  'POST /ui/signin: Signing in…',
+  'POST /ui/list/add: Adding…',
+  'POST /ui/list/add: Putting back…',
+  'POST /ui/settings/debrid: Saving…',
+  'POST /ui/settings/tmdb: Saving…',
+  'POST /ui/settings/jellyfin: Saving…',
+  'POST /ui/settings/confirm: Moving…',
+  'POST /ui/users/add: Adding…',
+  'POST /ui/users/{id}/link: Saving…',
+  'POST /ui/setup/connections: Testing the connections…',
+  'POST /ui/setup/library: Saving…',
+  'POST /ui/setup/finished: Saving…',
+  'POST /ui/setup/confirm: Finishing setup…',
+];
+
 test('finding 6: every form is on one of two lists, and carries the words its list gives', async ({ page, context }, testInfo) => {
   test.setTimeout(SURVEY_TIMEOUT);
   const household = await start('household');
@@ -482,17 +561,7 @@ test('finding 6: every form is on one of two lists, and carries the words its li
   const unknown = [];
   const seen = {};
   await surveyEveryPage(page, context, household, async (name) => {
-    // A form's `action` is read from its attribute: a button named "action", as setup's library
-    // step has, takes the place of the form's own property.
-    const forms = await page.evaluate(() =>
-      [...document.forms].map((f) => ({
-        method: (f.getAttribute('method') ?? 'get').toUpperCase(),
-        action: new URL(f.getAttribute('action') ?? '', location.href).pathname,
-        busy: f.getAttribute('data-busy'),
-        jellyfin: !!f.querySelector('select[name="jellyfin"]'),
-        labels: [...f.querySelectorAll('button')].map((b) => b.textContent.trim()),
-      })),
-    );
+    const forms = await page.evaluate(formKinds);
     for (const form of forms) {
       const waits = listed(WAITS, form);
       const not = listed(WAITS_ON_NOTHING, form);
@@ -502,16 +571,14 @@ test('finding 6: every form is on one of two lists, and carries the words its li
       }
       const [method, , , said] = waits[0] ?? not[0];
       const want = waits.length ? said : null;
-      const rule = `${method} ${form.action.replace(/[0-9a-f]{16}/, '{id}')}: ${waits.length ? said : `none (${said})`}`;
+      const rule = waitingKind(method, form.action, waits.length ? said : `none (${said})`);
       seen[rule] = (seen[rule] ?? 0) + 1;
       if (form.busy !== want) wrong.push({ page: name, ...form, want });
     }
   });
   await keep(testInfo, 'finding-6-forms', { seen, wrong, unknown });
-  // The forms that wait which the survey draws: every one but setup's two that wait only with
-  // Jellyfin, which the setup scenario does not have.
   const waitingSeen = Object.keys(seen).filter((rule) => !rule.includes(': none ('));
-  expect(waitingSeen).toHaveLength(14);
+  expect(waitingSeen.sort()).toEqual([...WAITING_SEEN].sort());
   expect(unknown).toEqual([]);
   expect(wrong).toEqual([]);
 });
@@ -528,10 +595,13 @@ const wraps = (m) => WRAPS.some(([own, width]) => own === m.own && width === m.w
 
 /**
  * What the ruling holds a waiting button to, broken in `m`: the words it shows and gets back, the
- * same height and no narrower than at rest; its line and the lines around it, but in a row listed in
- * [`WRAPS`]; the same left edge, unless something at its left can give way, when the edge moves
- * only leftward and by no more than the button grew; and after the restore, its width, no least
- * width, no wrapping set, no busy or disabled mark.
+ * same height and no narrower than at rest; its line and the lines of its row, but in a row listed
+ * in [`WRAPS`]; the same left edge, unless a text box or a select of its form at its left can give
+ * way, when the edge moves only leftward and by no more than the button grew; in a cell laid out as
+ * a table's cell, its form where it started and the button inside the form's box at rest, and
+ * every cell of the table where it started, so that the button moves only inside its own form; and
+ * after the restore, its width, no least width, no width or wrapping set on its form, no busy or
+ * disabled mark.
  */
 function breaks(m) {
   const broken = [];
@@ -546,8 +616,19 @@ function breaks(m) {
       broken.push('the left edge');
     }
   }
+  if (m.inTable) {
+    const { rest, waiting } = m.form;
+    if (['left', 'top'].some((side) => Math.abs(waiting[side] - rest[side]) > 0.5)) broken.push('its form');
+    const inside =
+      m.waiting.left >= rest.left - 0.5 &&
+      m.waiting.left + m.waiting.width <= rest.left + rest.width + 0.5 &&
+      m.waiting.top >= rest.top - 0.5 &&
+      m.waiting.top + m.waiting.height <= rest.top + rest.height + 0.5;
+    if (!inside) broken.push('inside its form');
+    if (m.cellsMoved.length) broken.push('the columns');
+  }
   if (Math.abs(m.restored.width - m.rest.width) > 0.5) broken.push('its width back');
-  if (m.leftOwnMinWidth !== '' || m.leftFormWrap !== '') broken.push('no style left');
+  if (m.leftOwnMinWidth !== '' || m.leftFormWrap !== '' || m.leftFormWidth !== '') broken.push('no style left');
   if (m.formBusyAfter !== null || m.disabledAfter !== null) broken.push('no mark left');
   return broken;
 }
@@ -558,7 +639,12 @@ test('finding 6: at every width each waiting button keeps its height, its line a
   const problems = await watchPage(page, { allow: [BROKEN_POSTER] });
   const size = page.viewportSize();
   const measured = [];
+  // The kinds of waiting form the pages draw.
+  const drawn = new Set();
   await surveyEveryPage(page, context, household, async (name) => {
+    for (const form of await page.evaluate(formKinds)) {
+      if (form.busy) drawn.add(waitingKind(form.method, form.action, form.busy));
+    }
     for (const width of WIDTHS) {
       await page.setViewportSize({ width, height: size.height });
       for (const m of await page.evaluate(waitingGrowth)) measured.push({ page: name, width, ...m });
@@ -566,8 +652,19 @@ test('finding 6: at every width each waiting button keeps its height, its line a
     await page.setViewportSize(size);
   });
   const pressed = measured.filter((m) => !m.skipped);
+  const pressedKinds = new Set(pressed.map((m) => waitingKind(m.kind.method, m.kind.path, m.busy)));
   const broken = pressed
-    .map((m) => ({ page: m.page, width: m.width, own: m.own, breaks: breaks(m), rest: m.rest, waiting: m.waiting, moved: m.moved }))
+    .map((m) => ({
+      page: m.page,
+      width: m.width,
+      own: m.own,
+      breaks: breaks(m),
+      rest: m.rest,
+      waiting: m.waiting,
+      moved: m.moved,
+      form: m.form,
+      cellsMoved: m.cellsMoved,
+    }))
     .filter((m) => m.breaks.length);
   // Each button that grows, by how much at each width, where its edge moved and where its row
   // wrapped.
@@ -585,14 +682,22 @@ test('finding 6: at every width each waiting button keeps its height, its line a
   }
   const listedSeen = WRAPS.map(([own, width]) => pressed.some((m) => m.own === own && m.width === width));
   const policy = problems.filter((p) => p.startsWith('policy violation'));
+  const skipped = measured.filter((m) => m.skipped);
   await keep(testInfo, 'finding-6-growth', {
     pressed: pressed.length,
-    skipped: measured.filter((m) => m.skipped),
+    skipped,
+    drawn: [...drawn].sort(),
+    pressedKinds: [...pressedKinds].sort(),
     grows,
     broken,
     policy,
   });
   expect(pressed.length).toBeGreaterThan(0);
+  // Every waiting button was pressed, and every kind of waiting form the survey draws was among
+  // them: a form the press would not send is skipped, and a skipped form fails the spec.
+  expect(skipped).toEqual([]);
+  expect(drawn.size).toBeGreaterThan(0);
+  expect([...pressedKinds].sort()).toEqual([...drawn].sort());
   expect(listedSeen.every(Boolean)).toBe(true);
   expect(policy).toEqual([]);
   expect(broken).toEqual([]);

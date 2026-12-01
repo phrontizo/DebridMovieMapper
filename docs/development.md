@@ -281,21 +281,47 @@ Everything the run writes goes under `target/ui-tests/` on the host.
 `results.json` holds the same in JSON, with the error of every test, also of one that failed as it was expected to.
 `results/` holds the traces and the screenshots of failed tests that the report links.
 `measure/<finding>-<project>.json` holds what the specs of the audit's findings measured: the failing colour pairs with their ratios, the nodes axe checked and those it could not by its reason, in each theme, and the lowest edge of each kind of control, the lowest height of each kind of control and the controls under 44 pixels on a phone or 32 on a desktop, the closest two buttons, what a phone shows of a title's page and how wide its poster is, the pages that scroll sideways and by how much, the controls a box that scrolls or clips sideways hides, the controls of the tables drawn as blocks that cannot be reached, how wide a window the users table needs, the fields of setup's connections screen, each page's filled buttons, how a button that waits looks and whether the page came back from the back-forward cache, the presses of setup's two-button form and of a title's add made before its page loaded, how many forms of each kind that waits were seen and any form on neither of the spec's lists, how much each waiting button grew at each width and where its edge moved or its row wrapped, each such button's width at rest with the script and without it, what the availability line showed while it waited, when it was answered and when each kind of failure put its link back (`finding-7` and `finding-7-failures`), which pages showed a footer link and where it led (`finding-8` and `finding-8-signed-in`), and how a button held down looks (`pressed-<project>.json`).
-`shots/<project>/<light|dark>/<page>.png` is a full-length screenshot of every page of the scenarios, in light and in dark, and on the two desktops `<page>-768.png` and `<page>-1024.png` are the two users pages, the Finished titles page and setup's library step at those widths; `users-jellyfin-linking.png` is the window of the users page with Jellyfin while "Link" waits.
+`shots/<project>/<light|dark>/<page>.png` is a full-length screenshot of every page of the scenarios, in light and in dark, and on the two desktops `<page>-768.png` and `<page>-1024.png` are the two users pages, the Finished titles page and setup's library step at those widths; `<page>-notice.png` is each page that draws the notice of a change, with one (`library`, `watchlist`, `search`, `title-listed` and `users`); `users-jellyfin-linking.png` is the window of the users page with Jellyfin while "Link" waits.
 That screenshot is taken on a page of its own, which the spec does not watch for violations of the content security policy: in WebKit, Playwright's screenshot adds a `<style>` element to the page, which the policy refuses, and the watch would report that refusal as the page's.
 Every press the spec measures is made on a page it watches.
 They are for people to look at with any image viewer, and nothing compares them with anything.
 `image-id` is the id of the image the run built.
-Each run first deletes the screenshots and the measurements the last run left.
+Each run first deletes the screenshots, the measurements and the record of every control pressed that the last run left.
+
+`clickthrough.spec.js` is the walk the audit's finding 12 asked for, and `docs/modules/ui.md` says what it presses and what fails it.
+It has a test for each page of the survey (`STOPS` in `lib/survey.js`), which presses every control of that page once, each from a scenario of its own.
+It walks in light only: a theme changes nothing a press does, and the surveys look at every page in both themes.
+The page's frame, the navigation with "Sign out" and the footer, is pressed on the first page of each scenario and person, and each other page of theirs is held to draw the same frame, by the words and addresses of its controls, rather than pressed again.
+Each test keeps a part, `measure/clickthrough/<project>/<page>.json`, and once the run is over Playwright's global teardown, `lib/record.js`, joins each project's parts into `measure/clickthrough-<project>.json` and writes `target/ui-tests/clickthrough.md` from them.
+For each press the file keeps the page, the control's kind, words and what it stands beside, what was sent (the method, the path with a user's id as their name, and the names of the fields, never their values), the fields the walk typed in or chose, the status of each answer, where the browser ended up, the page's heading, setup's step, notice and refusal there, the check the walk made and how the press ended, and how long it took.
+The four projects' records must agree, so the page is one record for all of them; where one differs, the teardown writes `clickthrough-differences.txt`, which says where, and fails the run.
+
+`docs/clickthrough.md` is that page, generated and never edited by hand.
+It names no run, and writes each date a page shows as `{date}`, since such a date is reckoned from the day of the run, so it is the same from run to run.
+A whole run of the suite, with no `UI_TESTS_ARGS`, fails when its record differs from `docs/clickthrough.md`, and says how to see the difference and bring the page up to date; a run of a part of the suite says that it did not compare its record.
+The check is in the browser suite, the Rust test's last step after Playwright's run, and not in the unit tests, which have no record to compare.
+To make the page again, run the whole suite and copy the page it writes over the old one:
+
+```bash
+cargo test --lib ui::browser -- --ignored --show-output
+diff -u docs/clickthrough.md target/ui-tests/clickthrough.md
+cp target/ui-tests/clickthrough.md docs/clickthrough.md
+```
+
+To write it again from the joined files a run kept, without pressing anything, run the script in the suite's image:
+
+```bash
+docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD":/w dmm-ui-tests node lib/record.js /w/target/ui-tests/measure /w/docs/clickthrough.md
+```
 
 To run part of the suite while working, put Playwright's arguments in `UI_TESTS_ARGS`.
 The value is split at spaces and no quotes are read, so each argument must hold no space.
 `UI_TESTS_ARGS='--project=firefox lists.spec.js' cargo test --lib ui::browser -- --ignored --show-output` runs one spec in one browser, `UI_TESTS_ARGS=--project=iphone` one browser, and `UI_TESTS_ARGS=--grep=second.press` the tests whose title matches a regular expression, with a dot where the title has a space.
-The whole suite runs in about six and a half minutes on a machine of eight cores, six browsers at a time, and its 440 tests add up to about 36 minutes (2,188 seconds on 1 December 2026, the sum of each test's `duration` in `results.json`).
-A machine of four cores, like a hosted CI runner, runs two at a time, so at this machine's speed it needs at least half that sum, about 18 minutes.
-Playwright stops a run that takes more than 45 minutes, which leaves room for a runner's cores to be about two and a half times slower than this machine's.
+The whole suite runs in about 11 minutes on a machine of eight cores, six browsers at a time, and its 616 tests add up to about 61 minutes (3,672 seconds on 1 December 2026, the sum of each test's `duration` in `results.json`), of which the walk takes 1,534: 311 in `chromium`, 487 in `firefox`, 465 in `iphone` and 272 in `android`.
+The tests are slower when six browsers share the cores, so that sum is no guide to two browsers at a time, which is what a machine of four cores, like a hosted CI runner, runs: on this machine `UI_TESTS_ARGS=--workers=2` ran the whole suite in 12.7 minutes, its tests adding up to 1,493 seconds.
+Playwright stops a run that takes more than 45 minutes, which leaves room for a runner's cores to be about three and a half times slower than this machine's.
 
-The specs of the audit's findings 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 13 and 22 carry the finding's number in their title.
+The specs of the audit's findings 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13 and 22 carry the finding's number in their title; the walk, finding 12's, keeps the record above.
 Each keeps what it measured and checks that it measured something before its final assertion.
 Every one of those findings is mended, and no spec is marked as expected to fail.
 

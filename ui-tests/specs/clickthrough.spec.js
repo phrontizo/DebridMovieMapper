@@ -1,0 +1,423 @@
+// Finding 12 of the audit: every page the survey visits, as the admin and as a member, in the
+// household, in the household with Jellyfin and through setup's screens, opened in a browser, with
+// every control on it pressed once, and what each press did kept.
+//
+// The controls are found on each page as it is drawn: every link, every button, and every submit
+// button of every form, so a control a page gains is pressed without anyone adding it here. The
+// page's frame, its navigation with "Sign out" and its footer, is pressed on the first page of each
+// scenario and person, and every other page of them is held to draw the same frame. Each press
+// starts from a scenario nothing else has touched, the page shown in it as the survey shows it,
+// signed in as the survey is there, and the scenario is ended once the press is kept. A form is
+// sent as the page draws it, but for the text boxes `typed` names, and a select that must have a
+// choice and has none gets its first. The walk is in light: a theme changes nothing a press does,
+// and the surveys look at every page in both. What each press sent, its answers, where the browser
+// ended up and what the page there shows are kept in
+// target/ui-tests/measure/clickthrough-<project>.json, and lib/record.js writes the page for people,
+// docs/clickthrough.md, from them.
+//
+// A press fails the spec when it could not be pressed, when anything answers 500 or more, when the
+// page it leads to has no heading, when a link leads to an address that does not exist, when the
+// console shows an error, a request is refused or fails, or the content security policy refuses
+// anything while it is pressed, when a request goes anywhere but loopback, and when the page it
+// leads to says nothing of what its words promise ([`LEADS_TO`]). A press that is refused for a
+// reason the page gives is kept and does not fail; nor does a link that leaves the pages, which is
+// kept with where it leads and never followed.
+import { test, expect } from '@playwright/test';
+import { BROKEN_POSTER } from '../lib/pages.js';
+import { keepPart } from '../lib/record.js';
+import { end, start } from '../lib/scenario.js';
+import { SETUP_ADMIN } from '../lib/setup.js';
+import { STOPS, SURVEY_TIMEOUT, signedIn } from '../lib/survey.js';
+import { CONTROLS, controlsInHtml, prepare, replacedLinks, walkFromInside } from '../lib/walk.js';
+import { watchPage } from '../lib/watch.js';
+
+/** How long a press may take to be made, and then to lead to a page that has loaded. */
+const PRESS = 5_000;
+const LOAD = 15_000;
+
+/**
+ * What the walk types into a text box the page draws empty, by the form's address. Every other
+ * field is sent as the page draws it.
+ * - Sign-in: the household's admin's name and password, so that the press signs in.
+ * - Search: the household's search that finds several titles, since an empty search draws the
+ *   search page again and finds nothing.
+ * - "Add user", on the users page and on setup's users step: a name no user of the scenario has,
+ *   and a password, which a user with no Jellyfin account needs.
+ * - "Set password": a password long enough to be taken.
+ * - Setup's admin step: the walk's admin's name and password, without which it does not go on.
+ */
+function typed(c, s) {
+  if (c.action === '/ui/signin') return { name: s.users.admin.name, password: s.users.admin.password };
+  if (c.action === '/ui/search') return { q: s.searches.several };
+  if (c.action === '/ui/users/add') return { name: 'Robin', password: 'password3' };
+  if (/^\/ui\/users\/[0-9a-f]{16}\/password$/.test(c.action)) return { password: 'password9' };
+  if (c.action === '/ui/setup/admin') return { name: SETUP_ADMIN.name, password: SETUP_ADMIN.password };
+  if (c.action === '/ui/setup/users/add') return { name: 'Kim', password: 'password3' };
+  return {};
+}
+
+const post = (path) => (c) => c.kind === 'submit' && c.method === 'POST' && (typeof path === 'string' ? c.action === path : path.test(c.action));
+const notice = (a) => !!a.notice || 'no notice says what happened';
+const step = (text) => Number.parseInt(text ?? '', 10);
+
+/**
+ * Whether the page `a` a list change led to says, in the good colour, that it was done, in the
+ * words `done` matches after the title's name (finding 33). The name is the one the scenario gives
+ * the title, when it gives one (`w.title`).
+ */
+const listNotice = (done) => (a, c, w) => {
+  const said = a.notice ?? '';
+  const named = w.title ? said.startsWith(`${w.title} `) : true;
+  return (a.noticeGood && named && done.test(said)) || `no notice says it: ${said || 'none'}`;
+};
+
+/**
+ * What each press should lead to, from what its handler does, by what the control sends: the
+ * first rule whose `when` holds for a control is its own. `holds(a, c, w)` reads the page the press
+ * led to (`a`, from `pageSays`), the control (`c`), and the press (`w`: the page before it, what
+ * was sent, and who was viewing), and gives true, or what the page lacks. A control no rule
+ * covers is kept with no check, and the record says so.
+ */
+const LEADS_TO = [
+  {
+    says: 'shows what is available',
+    when: (c) => c.kind === 'link' && /[?&]check=1(&|$)/.test(c.path),
+    holds: (a) => a.availability.some((t) => t && t !== 'Check what is available') || 'the box still offers its link',
+  },
+  { says: 'shows the page it names', when: (c) => c.kind === 'link', holds: () => true },
+  {
+    says: 'shows the titles in its view',
+    when: (c) => c.kind === 'button' && !!c.view,
+    holds: (a, c) =>
+      (a.views.length > 0 && a.views.every((v) => v === c.view) && a.pressedView.join() === c.view) ||
+      `the lists show ${a.views.join(', ')} and the switch presses ${a.pressedView.join(', ') || 'nothing'}`,
+  },
+  {
+    says: 'shows what was found',
+    when: (c) => c.kind === 'submit' && c.method === 'GET' && c.action === '/ui/search',
+    holds: (a) => a.cards > 0 || !!a.dim || !!a.refusal || 'no title and no sentence',
+  },
+  { says: 'signs in', when: post('/ui/signin'), holds: (a) => a.signedIn || 'nobody is signed in' },
+  { says: 'signs out', when: post('/ui/signout'), holds: (a) => (!a.signedIn && a.path.startsWith('/ui/signin')) || 'someone is still signed in' },
+  { says: 'says the title is on the list', when: post('/ui/list/add'), holds: listNotice(/ is (back )?on (your|.+'s) list\.$/) },
+  { says: 'says the title is off the list', when: post('/ui/list/remove'), holds: listNotice(/ is off (your|.+'s) list\.$/) },
+  {
+    says: 'says the title is kept forever',
+    when: (c) => post('/ui/list/keep')(c) && c.hidden.keep === '1',
+    holds: listNotice(/ is kept forever( on .+'s list)?\.$/),
+  },
+  {
+    says: 'says the title is no longer kept forever',
+    when: (c) => post('/ui/list/keep')(c) && c.hidden.keep === '0',
+    holds: listNotice(/ is no longer kept forever( on .+'s list)?\.$/),
+  },
+  { says: 'says whether the settings were saved', when: post(/^\/ui\/settings\/(debrid|tmdb|jellyfin|quality|library|upgrades|advanced)$/), holds: notice },
+  { says: 'says what the move did', when: post('/ui/settings/confirm'), holds: notice },
+  { says: 'says what came off the lists', when: post('/ui/finished'), holds: notice },
+  { says: 'shows the new user', when: post('/ui/users/add'), holds: (a, c, w) => a.rows.includes(w.sent.name) || `no row for ${w.sent.name}` },
+  { says: 'says who receives titles added directly', when: post('/ui/users/direct-add'), holds: notice },
+  { says: 'says what became of the role', when: post(/^\/ui\/users\/[0-9a-f]{16}\/role$/), holds: notice },
+  {
+    says: 'shows the password cleared',
+    when: (c) => post(/^\/ui\/users\/[0-9a-f]{16}\/password$/)(c) && c.words === 'Clear password',
+    holds: (a, c) => !a.forms.some((f) => f.action === c.action && f.buttons.includes('Clear password')) || 'the user still has Clear password',
+  },
+  { says: 'says the password is set', when: post(/^\/ui\/users\/[0-9a-f]{16}\/password$/), holds: notice },
+  { says: 'says what became of the Jellyfin link', when: post(/^\/ui\/users\/[0-9a-f]{16}\/link$/), holds: notice },
+  {
+    says: 'shows the user gone',
+    when: post(/^\/ui\/users\/[0-9a-f]{16}\/remove$/),
+    holds: (a, c) => !a.rows.includes(c.words.replace(/^Remove /, '')) || `${c.words.replace(/^Remove /, '')} is still in the table`,
+  },
+  { says: 'goes back a step', when: post('/ui/setup/back'), holds: (a, c, w) => step(a.step) < step(w.before.step) || `still on ${a.step}` },
+  {
+    says: "puts every title with no list on the admin's",
+    when: (c) => post('/ui/setup/library')(c) && c.button?.value === 'mine',
+    holds: (a) => (a.leaves === 0 && /Existing library$/.test(a.step ?? '')) || `${a.leaves} titles still on no list, on ${a.step}`,
+  },
+  { says: 'shows the new user', when: post('/ui/setup/users/add'), holds: (a, c, w) => a.rows.includes(w.sent.name) || `no row for ${w.sent.name}` },
+  { says: 'shows the user gone', when: post('/ui/setup/users/remove'), holds: (a, c) => !a.rows.includes(c.near) || `${c.near} is still in the table` },
+  { says: 'finishes setup', when: post('/ui/setup/confirm'), holds: (a) => !a.step || `still on setup's ${a.step}` },
+  {
+    says: 'goes on to the step it names',
+    when: (c) => c.kind === 'submit' && c.action.startsWith('/ui/setup/') && /^Next: /.test(c.words),
+    holds: (a, c) => (a.step ?? '').toLowerCase().endsWith(c.words.slice('Next: '.length).toLowerCase()) || `on ${a.step ?? 'no step'}`,
+  },
+];
+
+/** A request the press's leaving abandoned: a poster still loading on the page it left. */
+const LEFT_BEHIND = /^request failed: GET \S+\/ui\/posters\/\S+: (net::ERR_ABORTED|NS_BINDING_ABORTED|cancelled|Load request cancelled)$/;
+
+/** Whether `address` is on loopback, or is no address a request goes to. */
+const onLoopback = (address) => {
+  const url = new URL(address);
+  return !url.protocol.startsWith('http') || url.hostname === '127.0.0.1';
+};
+
+/**
+ * An address as the record keeps it: its path and query, each user's id as the user's name and
+ * any other user's id as `{id}`, and the value of each query field the walk typed as `…`.
+ */
+function kept(address, s, typedValues = []) {
+  const url = new URL(address);
+  let at = url.pathname;
+  const query = [...url.searchParams].map(([k, v]) => (typedValues.includes(v) ? `${k}=…` : `${k}=${v}`));
+  if (query.length) at += `?${query.join('&')}`;
+  for (const user of Object.values(s.users ?? {})) at = at.replaceAll(user.id, user.name);
+  return at.replace(/[0-9a-f]{16}/g, '{id}');
+}
+
+/** The names of the fields of a form body, in the order sent, each once. */
+function fieldNames(body) {
+  return [...new Set([...new URLSearchParams(body ?? '')].map(([name]) => name))];
+}
+
+/**
+ * Show `stop` in `page`, in scenario `s`, which nothing has touched, signed in as the survey is
+ * there, and return the HTML of the page as it was sent.
+ */
+async function reach(page, context, stop, s) {
+  await signedIn(context, s, stop.who);
+  let html = null;
+  const onResponse = (resp) => {
+    if (resp.request().isNavigationRequest() && resp.frame() === page.mainFrame()) html = resp;
+  };
+  page.on('response', onResponse);
+  try {
+    await stop.show(page, s, null);
+  } finally {
+    page.off('response', onResponse);
+  }
+  return html ? html.text() : '';
+}
+
+/**
+ * Watch `page` for the console errors a browser shows for a page's own answer, such as Chromium's
+ * "Failed to load resource" for a page that answers 404 or a form that is refused with 400. The
+ * walk judges each such answer by its status, as the watch of the page does a page's answer, so
+ * these are taken out of what the watch keeps. Returns the list they go into.
+ */
+function ownAnswers(page) {
+  const pages = new Set();
+  const said = [];
+  page.on('request', (r) => {
+    if (r.isNavigationRequest() && r.frame() === page.mainFrame()) pages.add(r.url());
+  });
+  page.on('console', (msg) => {
+    if (msg.type() === 'error' && msg.text().startsWith('Failed to load resource') && pages.has(msg.location()?.url)) {
+      said.push(`console error: ${msg.text()}`);
+    }
+  });
+  return said;
+}
+
+/** `problems` without one of each of `own` and without a poster the press left behind. */
+function without(problems, own) {
+  const left = [...problems];
+  for (const x of own) {
+    const i = left.indexOf(x);
+    if (i >= 0) left.splice(i, 1);
+  }
+  return left.filter((x) => !LEFT_BEHIND.test(x));
+}
+
+/**
+ * Press control `c` of `stop` in scenario `s`, which nothing has touched, and return what it did.
+ * The scenario `previous` press used is ended once this one's page has replaced its page.
+ * `watch` holds the watch of the page (`problems`), the console errors of pages' own answers
+ * (`own`) and the requests that went off loopback (`off`); `touch` presses with a tap rather than
+ * a click.
+ */
+async function press(page, context, stop, c, s, previous, watch, touch) {
+  const started = Date.now();
+  await reach(page, context, stop, s);
+  if (previous) await end(previous);
+  const p = { index: c.index, kind: c.kind, words: c.words, near: c.near, ariaHidden: c.ariaHidden, failures: [] };
+  const typedValues = [];
+  try {
+    const locator = page.locator(CONTROLS).nth(c.index);
+    const plan = c.kind === 'submit' ? typed(c, s) : {};
+    const ready = await locator.evaluate(prepare, [CONTROLS, plan]);
+    const same = (x) => x && `${x.kind} ${x.words} ${(x.path ?? x.action ?? '').replace(/[0-9a-f]{16}/g, '{id}')}`;
+    if (ready.at !== c.index || same(ready.control) !== same(c)) {
+      p.failures.push(`drawn differently in a fresh scenario: ${same(ready.control)}`);
+      return p;
+    }
+    if (c.external) {
+      p.outcome = 'left the pages';
+      p.ended = c.href;
+      return p;
+    }
+    const w = { before: ready.before, viewer: s.users?.[stop.who]?.id ?? null, sent: ready.sent };
+    // The name the scenario gives the title a list form sends, when it gives one.
+    const path = `/ui/title/${w.sent.media_type}/${w.sent.tmdb_id}`;
+    w.title = Object.values(s.titles ?? {}).find((t) => t.path === path)?.name ?? null;
+    if (ready.filled) {
+      p.typed = ready.filled.typed;
+      p.chose = ready.filled.chose;
+      for (const name of ready.filled.typed) typedValues.push(plan[name]);
+      if (ready.filled.unknown.length) p.failures.push(`the walk does not know what to type in ${ready.filled.unknown.join(', ')}`);
+      if (!ready.filled.valid) p.failures.push('the form would not be sent');
+      if (p.failures.length) return p;
+    }
+    const from = watch.problems.length;
+    const fromOwn = watch.own.length;
+    const navigations = [];
+    const onRequest = (r) => {
+      if (r.isNavigationRequest() && r.frame() === page.mainFrame()) navigations.push(r);
+    };
+    page.on('request', onRequest);
+    const navigates = c.kind !== 'button';
+    const loaded = navigates ? page.waitForEvent('load', { timeout: LOAD }).then(() => true, () => false) : null;
+    try {
+      if (touch) await locator.tap({ timeout: PRESS });
+      else await locator.click({ timeout: PRESS });
+    } catch (e) {
+      p.failures.push(`could not be pressed: ${e.message.split('\n')[0]}`);
+    }
+    if (loaded && !p.failures.length && !(await loaded)) p.failures.push('the press led to no page that loaded');
+    page.off('request', onRequest);
+    if (p.failures.length) return p;
+
+    // What was sent and what answered.
+    const first = navigations[0];
+    if (first) {
+      const method = first.method();
+      const fields = method === 'GET' && c.kind === 'submit' ? fieldNames(new URL(first.url()).search) : fieldNames(first.postData());
+      const address = c.kind === 'submit' ? kept(new URL(new URL(first.url()).pathname, first.url()).href, s) : kept(first.url(), s);
+      p.sent = { method, path: address, fields };
+    } else {
+      p.sent = null;
+    }
+    p.chain = [];
+    for (const r of navigations) p.chain.push((await r.response())?.status() ?? null);
+    p.answer = p.chain[0] ?? null;
+    p.ended = kept(page.url(), s, typedValues);
+    const a = { ...(await page.evaluate(() => window.dmmWalk.pageSays())), path: new URL(page.url()).pathname };
+    p.heading = a.heading;
+    p.step = a.step;
+    p.notice = a.notice;
+    p.refusal = a.refusal;
+    p.problems = without(watch.problems.slice(from), watch.own.slice(fromOwn));
+
+    // What fails the press.
+    if (p.chain.some((status) => status >= 500)) p.failures.push(`answered ${p.chain.join(', ')}`);
+    for (const x of p.problems) p.failures.push(x);
+    if (!a.heading) p.failures.push('the page it led to has no heading');
+    const last = p.chain.at(-1);
+    if (c.kind === 'link' && last === 404) p.failures.push('the link leads to an address that does not exist');
+    else if (c.kind === 'link' && last >= 400) p.failures.push(`the link leads to a page that answered ${last}`);
+    if (navigates && !first) p.failures.push('the press sent nothing');
+    const rule = LEADS_TO.find((r) => r.when(c));
+    p.leadsTo = rule?.says ?? null;
+    const held = rule ? rule.holds(a, c, w) : true;
+    if (held !== true) {
+      if (a.refusal && c.kind === 'submit') p.outcome = 'refused';
+      else p.failures.push(`says nothing of what it did: ${held}`);
+    }
+    p.outcome ??= 'done';
+    for (const address of watch.off.splice(0)) p.failures.push(`a request went off loopback: ${address}`);
+    return p;
+  } finally {
+    // The record keeps no password, token or session: neither the scenario's nor one typed.
+    const secrets = [
+      ...Object.values(s.users ?? {}).flatMap((u) => [u.password, u.session]),
+      s.another_account_token,
+      ...typedValues.filter((v, i) => p.typed?.[i]?.includes('password')),
+    ].filter(Boolean);
+    const body = JSON.stringify(p);
+    if (secrets.some((secret) => body.includes(secret))) p.failures.push('the record would hold a password, a token or a session');
+    p.ms = Date.now() - started;
+  }
+}
+
+/** Whether control `c` is part of the page's frame: the navigation, with "Sign out", or the footer. */
+const inFrame = (c) => c.near === 'navigation' || c.near === 'footer';
+
+/** The frame of a page as the walk holds pages to it: each control's kind, words and address. */
+const frameOf = (found) => found.filter(inFrame).map((c) => `${c.kind} "${c.words}" ${c.path ?? c.action ?? ''}`);
+
+/**
+ * The stop whose frame the walk presses for `stop`: the first of the survey's stops in the same
+ * scenario with the same person signed in. Every other such stop is held to draw the same frame.
+ */
+const frameStop = (stop) => STOPS.find((s) => s.scenario === stop.scenario && s.who === stop.who);
+
+/** Show `stop` in `page` from a fresh scenario, and return its controls as drawn and its HTML. */
+async function drawn(page, context, stop) {
+  const s = await start(stop.scenario);
+  const html = await reach(page, context, stop, s);
+  await page.evaluate(() => window.dmmWalk.settled());
+  const found = await page.evaluate((selector) => window.dmmWalk.controlsOf(selector), CONTROLS);
+  const inHtml = controlsInHtml(html) - (await page.evaluate(replacedLinks));
+  return { s, found, inHtml };
+}
+
+STOPS.forEach((stop, index) => {
+  test(`finding 12: every control of ${stop.name} pressed once, from a fresh scenario`, async ({ page, context }, testInfo) => {
+    test.setTimeout(SURVEY_TIMEOUT);
+    await walkFromInside(page);
+    const watch = { problems: await watchPage(page, { allow: [BROKEN_POSTER] }), own: ownAnswers(page), off: [] };
+    // Nothing the walk does may reach past loopback: a request that would is kept, and fails it.
+    page.on('request', (r) => {
+      if (!onLoopback(r.url())) watch.off.push(new URL(r.url()).origin);
+    });
+    const touch = !!testInfo.project.use.hasTouch;
+    // The controls of the page as it is drawn in a fresh scenario, held to the HTML it was sent,
+    // less the links the page's script replaces.
+    const shown = { problems: watch.problems.length, own: watch.own.length };
+    const { s: first, found, inHtml } = await drawn(page, context, stop);
+    const reaching = without(watch.problems.slice(shown.problems), watch.own.slice(shown.own));
+    // The frame is pressed on the first page of this scenario and person, and every other page is
+    // held to draw the same frame as that one.
+    const at = frameStop(stop);
+    let frameThere = frameOf(found);
+    if (at !== stop) {
+      await page.goto('about:blank');
+      await end(first);
+      const there = await drawn(page, context, at);
+      frameThere = frameOf(there.found);
+      await page.goto('about:blank');
+      await end(there.s);
+    }
+    const toPress = at === stop ? found : found.filter((c) => !inFrame(c));
+    const started = Date.now();
+    // Each press has a scenario of its own, the next one started while the press before it runs.
+    const presses = [];
+    let previous = at === stop ? first : null;
+    let next = start(stop.scenario);
+    for (const c of toPress) {
+      const s = await next;
+      next = start(stop.scenario);
+      presses.push(await press(page, context, stop, c, s, previous, watch, touch));
+      previous = s;
+    }
+    await page.goto('about:blank');
+    if (previous) await end(previous);
+    await end(await next);
+    const record = {
+      page: stop.name,
+      scenario: stop.scenario,
+      who: stop.who,
+      found: found.length,
+      inHtml,
+      reaching,
+      frame: frameOf(found),
+      frameAsOn: at === stop ? null : at.name,
+      ms: Date.now() - started,
+      presses,
+    };
+    await keepPart(testInfo, index, record);
+    expect(record.found, "controls drawn as many as the page's HTML holds").toBe(record.inHtml);
+    expect(record.found).toBeGreaterThan(0);
+    expect(record.reaching, 'showing the page').toEqual([]);
+    expect(record.frame, `the frame as on ${at.name}`).toEqual(frameThere);
+    // Every control found was pressed, but a frame pressed on the first page of the scenario and
+    // person and shown above to be the same here.
+    expect(presses.length).toBe(toPress.length);
+    expect(toPress.length + (at === stop ? 0 : record.frame.length)).toBe(record.found);
+    expect(presses.filter((p) => !p.outcome), 'every control pressed').toEqual([]);
+    const failed = presses.filter((p) => p.failures.length).map((p) => ({ control: `${p.kind} "${p.words}" (${p.near})`, failures: p.failures }));
+    expect(failed).toEqual([]);
+  });
+});

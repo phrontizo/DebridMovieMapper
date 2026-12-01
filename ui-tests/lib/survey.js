@@ -2,10 +2,11 @@
 // page of the household as its admin, the page an unknown address answers, the two confirmation
 // pages, the users page of the household with Jellyfin, the two pages a member sees differently,
 // every setup screen of a fresh setup scenario, and setup's library step while the first read of
-// the library runs. The specs that measure the whole UI and the screenshots use it.
+// the library runs. The specs that measure the whole UI, the screenshots and the walk that presses
+// every control use it.
 import { householdPages, notFoundPage, signInPage } from './pages.js';
 import { at, signIn, start } from './scenario.js';
-import { walkSetup } from './setup.js';
+import { SETUP_SCREENS, walkSetup } from './setup.js';
 
 /**
  * How long a test that surveys every page may take. Axe in Firefox takes about two and a half
@@ -13,75 +14,91 @@ import { walkSetup } from './setup.js';
  */
 export const SURVEY_TIMEOUT = 600_000;
 
+const stop = (name, scenario, who, show) => ({ name, scenario, who, show });
+
+/** Show `path`, or the path `path(s)` gives in scenario `s`. */
+const go = (path) => (page, s) => page.goto(at(s, typeof path === 'function' ? path(s) : path));
+
 /**
- * Load every page in `page`, call `visit(name)` on each, and return the names, in order: the
- * household's pages as the admin sees them, the page that confirms removing the member and the one
- * that confirms a move to another account, the users page of a fresh household with Jellyfin, as
- * its admin sees it, then the two a member sees differently, their watchlist and a title's page
- * with no admin's controls, then setup's screens.
+ * The survey's stops, in the order it visits them. Each is a page: its name, the scenario it is in
+ * (`household`, `household-jellyfin`, `setup` or `setup-reading`), who is signed in there (`admin`,
+ * `member`, or `null` for nobody), and `show(page, s, after)`, which shows it in `page`, signed in
+ * as `who` in scenario `s`. `after` is the name of the stop the page shows now, when that stop is
+ * the one before it in the same scenario, or `null` for a scenario nothing has been shown in.
  *
  * Setup's library step during the first read asks the browser to load it again every five
- * seconds (a `Refresh` header). The survey takes that page without the header, so it cannot load
- * again under a measurement; the page is otherwise as the service sends it.
+ * seconds (a `Refresh` header). Its stop takes that page without the header, so it cannot load
+ * again under a measurement or a press; the page is otherwise as the service sends it.
+ */
+export const STOPS = [
+  stop(signInPage.name, 'household', null, go(signInPage.path)),
+  ...[...householdPages, notFoundPage].map((p) => stop(p.name, 'household', 'admin', go(p.path))),
+  // The two pages that ask to confirm, which only a link or a form reaches: removing the member,
+  // and moving the library to another account. Neither changes anything until it is confirmed.
+  stop('user-remove', 'household', 'admin', async (page, s) => {
+    await page.goto(at(s, '/ui/users'));
+    const member = page.locator('tr').filter({ has: page.locator('td', { hasText: new RegExp(`^${s.users.member.name}$`) }) });
+    await member.getByRole('link', { name: 'Remove' }).click();
+    await page.getByRole('heading', { level: 1, name: `Remove ${s.users.member.name}` }).waitFor();
+  }),
+  stop('settings-move', 'household', 'admin', async (page, s) => {
+    await page.goto(at(s, '/ui/settings'));
+    await page.getByLabel('API token').fill(s.another_account_token);
+    // The stored release search address can hold the old token, so a new token needs it cleared.
+    await page.getByLabel('Clear the release search address').check();
+    await page.getByRole('button', { name: 'Save debrid service and release search' }).click();
+    await page.getByRole('heading', { level: 1, name: 'Move the library to another account?' }).waitFor();
+  }),
+  // The users page draws its Jellyfin column, its link forms, "Clear password" and the Jellyfin
+  // account of a new user only with Jellyfin.
+  stop('users-jellyfin', 'household-jellyfin', 'admin', go('/ui/users')),
+  stop('watchlist-member', 'household', 'member', go('/ui/watchlist')),
+  stop('title-listed-member', 'household', 'member', go((s) => s.titles.listed.path)),
+  // Each setup screen is walked to from the first, or from the screen before it.
+  ...SETUP_SCREENS.map(([name]) =>
+    stop(name, 'setup', null, (page, s, after) => walkSetup(page, s, async () => {}, name, after)),
+  ),
+  stop('setup-reading', 'setup-reading', null, async (page, s) => {
+    const address = at(s, '/ui/setup');
+    await page.route(address, async (route) => {
+      const response = await route.fetch();
+      const headers = { ...response.headers() };
+      delete headers.refresh;
+      await route.fulfill({ response, headers });
+    });
+    await page.goto(address);
+    await page.unroute(address);
+  }),
+];
+
+/**
+ * Sign `who` in to `context` in scenario `s`, or nobody: every scenario's cookie is for 127.0.0.1,
+ * so the cookies of the one before go first.
+ */
+export async function signedIn(context, s, who) {
+  await context.clearCookies();
+  if (who) await signIn(context, s, who);
+}
+
+/**
+ * Load every page of [`STOPS`] in `page`, call `visit(name)` on each, and return the names, in
+ * order. The household's stops are all in `household`; each other scenario is started fresh the
+ * first time the survey comes to it, and its stops follow one another in it.
  */
 export async function surveyEveryPage(page, context, household, visit) {
   const visited = [];
-  const shown = async (name) => {
-    visited.push(name);
-    await visit(name);
-  };
-  await context.clearCookies();
-  await page.goto(at(household, signInPage.path(household)));
-  await shown(signInPage.name);
-  await signIn(context, household, 'admin');
-  for (const p of [...householdPages, notFoundPage]) {
-    await page.goto(at(household, p.path(household)));
-    await shown(p.name);
+  const started = { household };
+  let here = null;
+  for (const next of STOPS) {
+    started[next.scenario] ??= await start(next.scenario);
+    const s = started[next.scenario];
+    const same = here?.scenario === next.scenario;
+    if (!same || here.who !== next.who) await signedIn(context, s, next.who);
+    await next.show(page, s, same ? here.name : null);
+    visited.push(next.name);
+    await visit(next.name);
+    here = next;
   }
-  // The two pages that ask to confirm, which only a link or a form reaches: removing the member,
-  // and moving the library to another account. Neither changes anything until it is confirmed.
-  await page.goto(at(household, '/ui/users'));
-  const member = page.locator('tr').filter({ has: page.locator('td', { hasText: new RegExp(`^${household.users.member.name}$`) }) });
-  await member.getByRole('link', { name: 'Remove' }).click();
-  await page.getByRole('heading', { level: 1, name: `Remove ${household.users.member.name}` }).waitFor();
-  await shown('user-remove');
-  await page.goto(at(household, '/ui/settings'));
-  await page.getByLabel('API token').fill(household.another_account_token);
-  // The stored release search address can hold the old token, so a new token needs it cleared.
-  await page.getByLabel('Clear the release search address').check();
-  await page.getByRole('button', { name: 'Save debrid service and release search' }).click();
-  await page.getByRole('heading', { level: 1, name: 'Move the library to another account?' }).waitFor();
-  await shown('settings-move');
-  // The users page draws its Jellyfin column, its link forms, "Clear password" and the Jellyfin
-  // account of a new user only with Jellyfin. Every scenario's cookie is for 127.0.0.1, so the
-  // household's member signs in again after it.
-  const withJellyfin = await start('household-jellyfin');
-  await context.clearCookies();
-  await signIn(context, withJellyfin, 'admin');
-  await page.goto(at(withJellyfin, '/ui/users'));
-  await shown('users-jellyfin');
-  await context.clearCookies();
-  await signIn(context, household, 'member');
-  for (const [name, path] of [
-    ['watchlist-member', '/ui/watchlist'],
-    ['title-listed-member', household.titles.listed.path],
-  ]) {
-    await page.goto(at(household, path));
-    await shown(name);
-  }
-  await walkSetup(page, await start('setup'), shown);
-
-  const reading = await start('setup-reading');
-  const address = at(reading, '/ui/setup');
-  await page.route(address, async (route) => {
-    const response = await route.fetch();
-    const headers = { ...response.headers() };
-    delete headers.refresh;
-    await route.fulfill({ response, headers });
-  });
-  await page.goto(address);
-  await shown('setup-reading');
-  await page.unroute(address);
   return visited;
 }
 

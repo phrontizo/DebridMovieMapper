@@ -283,6 +283,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
     } else {
         filter.href()
     };
+    let notice = super::watchlist::list_notice(&ctx, req.uri().query()).await;
     page(
         StatusCode::OK,
         layout(
@@ -291,6 +292,9 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
             Nav::Library,
             html! {
                 h1 { "Library" }
+                @if let Some(notice) = &notice {
+                    (notice)
+                }
                 div.toolbar {
                     nav.filters aria-label="Filter" {
                         @for f in Filter::EVERY {

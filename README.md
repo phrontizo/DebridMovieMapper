@@ -403,6 +403,10 @@ The navigation has My watchlist, Library, Search and, for an admin, Users, Finis
 - About, linked from the foot of every page once you are signed in, gives the version and the credits: TMDB's logo and notice, the other services the UI relies on, and where the licences of the built-in libraries are.
 - A button whose form waits on another service says what it is doing until the answer comes, such as "Searching…" while TMDB is asked or "Testing the connections…" on setup's connections screen, growing to fit those words if it must, and a second press sends nothing.
   A title's page says "Checking what can be downloaded…" while it asks.
+- Every change you make comes back with a line under the page's heading that says what it did, in green when it was done and plain when nothing changed.
+  A change to a list, from a card, a title's page or "Put back", names the title: "Northern Lights is on your list.", "… is back on your list.", "… is off your list.", "… is kept forever." or "… is no longer kept forever.", with "Jo's list" in place of "your list" when an admin changes Jo's; one that changed nothing says "… was already on your list.", "… is not on your list.", "… was already kept forever." or "… was not kept forever.".
+  On the users page: "Jo is added.", "The user is removed, with their watchlist.", "Jo is now an admin." or "Jo is now a user.", "Jo's role was not changed.", "Jo's password is set.", "Jo's password is cleared, so they sign in with their Jellyfin password.", "Titles added at the debrid service now go on Jo's list.", "Nothing was changed: titles added at the debrid service still go on Jo's list.", "Jo is linked to Jellyfin.", "Jo is no longer linked to a Jellyfin account." and "Jo's Jellyfin account was not changed.".
+  An admin who makes themselves a user lands on their own watchlist, which says "You are now a user.".
 
 A title shows one status: on a list, kept forever, leaving on a date, fetching, not found yet, collection or unmatched.
 "Not found yet" means the title is on a list and the last search found no usable copy; DMM tries again a day later, then weekly.

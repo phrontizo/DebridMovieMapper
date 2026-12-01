@@ -4,13 +4,17 @@
 //! Each route acts on the signed-in user's list, or on the list of the user its `user_id` names,
 //! which only an admin may name, judged from the user record read for the request. Every change
 //! goes through `Store::apply_list_changes`, which keeps the leaving table and the left records
-//! right, and a change that succeeds redirects to the form's `back` when `safe_back` accepts it.
+//! right, and a change that succeeds redirects to the form's `back` when `safe_back` accepts it,
+//! with what the change did beside it, which the page there says ([`list_notice`]).
 
 use super::{form_error, message, user_error_message};
 use crate::error::AppError;
 use crate::titles::ensure_title;
-use crate::ui::html::{layout, list_form, title_list, view_switch, Nav};
-use crate::ui::http::{page, read_form, redirect, safe_back, Form, FormError, MAX_FORM_BYTES};
+use crate::ui::html::{layout, list_form, title_list, view_switch, Nav, Notice};
+use crate::ui::http::{
+    page, read_form, redirect, safe_back, title_of_value, title_value, with_fields, Form,
+    FormError, MAX_FORM_BYTES,
+};
 use crate::ui::model::{
     load_library, possessives, short_date, Card, CardStatus, Library, Stage, UNKNOWN_TITLE,
 };
@@ -58,6 +62,130 @@ fn action_of(path: &str) -> Option<Action> {
     }
 }
 
+/// The fields of the address a list change leads back to that its notice travels in: what was
+/// done (`did`), the title (`title`, as [`title_value`] writes it), and, for another user's list,
+/// whose (`user`, their id) (finding 33).
+const NOTICE_FIELDS: [&str; 3] = ["did", "title", "user"];
+
+/// What a change of a list did, which the page it leads back to says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListDone {
+    Added,
+    Back,
+    Removed,
+    Kept,
+    Unkept,
+    Had,
+    Absent,
+    AlreadyKept,
+    NotKept,
+}
+
+impl ListDone {
+    const EVERY: [ListDone; 9] = [
+        ListDone::Added,
+        ListDone::Back,
+        ListDone::Removed,
+        ListDone::Kept,
+        ListDone::Unkept,
+        ListDone::Had,
+        ListDone::Absent,
+        ListDone::AlreadyKept,
+        ListDone::NotKept,
+    ];
+
+    /// The value of `did` that names it.
+    fn code(self) -> &'static str {
+        match self {
+            ListDone::Added => "added",
+            ListDone::Back => "back",
+            ListDone::Removed => "removed",
+            ListDone::Kept => "kept",
+            ListDone::Unkept => "unkept",
+            ListDone::Had => "had",
+            ListDone::Absent => "absent",
+            ListDone::AlreadyKept => "already-kept",
+            ListDone::NotKept => "not-kept",
+        }
+    }
+
+    fn from_code(code: &str) -> Option<ListDone> {
+        ListDone::EVERY.into_iter().find(|done| done.code() == code)
+    }
+
+    /// What the page says of this change of `list` ("your list", or another user's) for the title
+    /// `title`: in the good colour when what was asked was done, plain when nothing changed.
+    fn notice(self, title: &str, list: &str) -> Notice {
+        // A title kept forever is kept on the viewer's own list unless another's is named.
+        let on = if list == "your list" {
+            String::new()
+        } else {
+            format!(" on {list}")
+        };
+        match self {
+            ListDone::Added => Notice::worked(format!("{title} is on {list}.")),
+            ListDone::Back => Notice::worked(format!("{title} is back on {list}.")),
+            ListDone::Removed => Notice::worked(format!("{title} is off {list}.")),
+            ListDone::Kept => Notice::worked(format!("{title} is kept forever{on}.")),
+            ListDone::Unkept => Notice::worked(format!("{title} is no longer kept forever{on}.")),
+            ListDone::Had => Notice::plain(format!("{title} was already on {list}.")),
+            ListDone::Absent => Notice::plain(format!("{title} is not on {list}.")),
+            ListDone::AlreadyKept => {
+                Notice::plain(format!("{title} was already kept forever{on}."))
+            }
+            ListDone::NotKept => Notice::plain(format!("{title} was not kept forever{on}.")),
+        }
+    }
+}
+
+/// What a page a list change led back to says of it, from the fields [`NOTICE_FIELDS`] names in
+/// its address: the title by a lookup of its record, "Title not known yet" when it has none, and
+/// the list by a lookup of the user `user` names, the viewer's own when it names none or the
+/// viewer, and another user's when it names no user there is. A `did` or a `title` the pages do
+/// not know says nothing. The library, My watchlist, the search page and a title's page draw it.
+pub(crate) async fn list_notice(ctx: &Ctx, query: Option<&str>) -> Option<Notice> {
+    let query = Form::parse(query?.as_bytes()).ok()?;
+    let done = ListDone::from_code(query.get("did")?)?;
+    let (media_type, tmdb_id) = title_of_value(query.get("title")?)?;
+    let store = &ctx.app.store;
+    let title = store
+        .get_title(media_type, tmdb_id)
+        .await
+        .map(|r| r.title.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| UNKNOWN_TITLE.to_string());
+    let list = match query
+        .get("user")
+        .filter(|id| !id.is_empty() && *id != ctx.user.id)
+    {
+        None => "your list".to_string(),
+        Some(id) => match store.get_user(id.to_string()).await {
+            Some(user) => format!("{}'s list", user.name),
+            None => "another user's list".to_string(),
+        },
+    };
+    Some(done.notice(&title, &list))
+}
+
+/// What a change of `user`'s list did, from their entry for the title as it was before
+/// (`before`), for the action and the `keep` it asked for; for an add, `came_back` says whether the
+/// title had left their list.
+fn list_done(action: Action, keep: bool, before: Option<&ListEntry>, came_back: bool) -> ListDone {
+    match (action, before) {
+        (Action::Add, Some(_)) => ListDone::Had,
+        (Action::Add, None) if came_back => ListDone::Back,
+        (Action::Add, None) => ListDone::Added,
+        (Action::Remove, Some(_)) => ListDone::Removed,
+        (Action::Remove | Action::Keep, None) => ListDone::Absent,
+        (Action::Keep, Some(e)) => match (keep, e.keep_forever) {
+            (true, true) => ListDone::AlreadyKept,
+            (true, false) => ListDone::Kept,
+            (false, true) => ListDone::Unkept,
+            (false, false) => ListDone::NotKept,
+        },
+    }
+}
+
 /// Answer `POST /ui/list/add`, `/ui/list/remove` or `/ui/list/keep`. The form names the title
 /// (`media_type` and `tmdb_id`), `keep` is `0` or `1` for the keep route, and `user_id` and `back`
 /// are optional. A title or `keep` the form gets wrong answers 400 before anything is read.
@@ -91,10 +219,19 @@ where
         Err(why) => return refused(&ctx, why),
     };
     let title = format!("{} {tmdb_id}", kind(&media_type));
+    // What the user's list held for the title before the change, and, for an add, whether the
+    // title had left it, so that the page it leads back to can say what the change did.
+    let before = stored_entry(&ctx, &user, &media_type, tmdb_id).await;
+    let came_back =
+        matches!(action, Action::Add)
+            && ctx.app.store.all_left().await.iter().any(|l| {
+                l.user_id == user.id && l.media_type == media_type && l.tmdb_id == tmdb_id
+            });
+    let did = list_done(action, keep, before.as_ref(), came_back);
+    let value = title_value(&media_type, tmdb_id);
     let done = match action {
         Action::Add => add(&ctx, &user, media_type, tmdb_id).await,
         Action::Remove => {
-            let before = stored_entry(&ctx, &user, &media_type, tmdb_id).await;
             let change = ListChange::Remove {
                 user_id: user.id.clone(),
                 media_type,
@@ -111,7 +248,6 @@ where
             done
         }
         Action::Keep => {
-            let before = stored_entry(&ctx, &user, &media_type, tmdb_id).await;
             let change = ListChange::SetKeep {
                 user_id: user.id.clone(),
                 media_type,
@@ -119,7 +255,7 @@ where
                 keep,
             };
             let done = apply(&ctx, change).await;
-            if done.is_ok() && before.is_some_and(|e| e.keep_forever != keep) {
+            if done.is_ok() && before.as_ref().is_some_and(|e| e.keep_forever != keep) {
                 if keep {
                     info!(
                         "User {} kept {title} forever on the list of {}",
@@ -136,7 +272,16 @@ where
         }
     };
     match done {
-        Ok(()) => redirect(safe_back(form.get("back"), WATCHLIST)),
+        Ok(()) => {
+            // The way back still goes through `safe_back`; what the page there says travels
+            // beside it, and names only the title, what was done, and whose list.
+            let mut fields = vec![("did", did.code()), ("title", value.as_str())];
+            if user.id != ctx.user.id {
+                fields.push(("user", user.id.as_str()));
+            }
+            let back = safe_back(form.get("back"), WATCHLIST);
+            redirect(&with_fields(back, &NOTICE_FIELDS, &fields))
+        }
         Err(why) => refused(&ctx, why),
     }
 }
@@ -356,8 +501,18 @@ struct LeftLine {
 /// Answer `GET /ui/watchlist`: the signed-in user's entries in the shared title list, each with
 /// their progress, in four groups by how far they have got ([`Stage`]), then the titles that left
 /// their list in the last seven days. When the user's watch state cannot be read, the page says so
-/// and draws the entries as one list, with no group and nothing said of progress.
-pub(crate) async fn handle(ctx: Ctx) -> Response<Body> {
+/// and draws the entries as one list, with no group and nothing said of progress. Its address can
+/// carry what a list change did ([`list_notice`]), or that the viewer, once an admin, made
+/// themselves a user, which the page says only to a viewer who is not an admin.
+pub(crate) async fn handle(ctx: Ctx, query: Option<&str>) -> Response<Body> {
+    let demoted = query
+        .and_then(|q| Form::parse(q.as_bytes()).ok())
+        .is_some_and(|q| q.get("did") == Some(super::users::DEMOTED));
+    let notice = if demoted && ctx.user.role == Role::User {
+        Some(super::users::demoted_notice())
+    } else {
+        list_notice(&ctx, query).await
+    };
     let library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
         Ok(library) => library,
         Err(e) => {
@@ -389,6 +544,9 @@ pub(crate) async fn handle(ctx: Ctx) -> Response<Body> {
                 // viewer's own titles inside `.watchlist`.
                 div.watchlist {
                     h1 { "My watchlist" }
+                    @if let Some(notice) = &notice {
+                        (notice)
+                    }
                     @if count == 0 {
                         p.dim {
                             "Nothing is on your list yet. " a href="/ui/search" { "Search" }
@@ -805,6 +963,222 @@ mod tests {
         assert!(!logs.contains("removed movie 1"), "already gone: {logs}");
     }
 
+    /// The notices of `body`, each as `(good, words)`: whether it is in the good colour, and what
+    /// it says.
+    fn notices(body: &str) -> Vec<(bool, String)> {
+        body.split(r#"<p class="notice"#)
+            .skip(1)
+            .map(|notice| {
+                let words = notice.split_once(r#"role="status">"#).unwrap().1;
+                (
+                    notice.starts_with(" good\""),
+                    words.split_once("</p>").unwrap().0.to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// Finding 33: every change of a list comes back to the page it was made on with one notice,
+    /// which names the title by a lookup of the key its address carries: in the good colour when
+    /// what was asked was done, plain when nothing changed. Each of the pages a list can be
+    /// changed on draws it: the library, My watchlist, the search page and a title's page.
+    #[tokio::test]
+    async fn every_change_of_a_list_comes_back_with_one_notice_that_names_the_title() {
+        let f = fixture().await;
+        known(&f.store, MediaType::Movie, 1, "Alpha", None, None).await;
+        let token = f.token.clone();
+        for (path, form, back, did, good, words) in [
+            (
+                "/ui/list/add",
+                "",
+                "/ui/library?show=leaving",
+                "added",
+                true,
+                "Alpha is on your list.",
+            ),
+            (
+                "/ui/list/add",
+                "",
+                "/ui/watchlist",
+                "had",
+                false,
+                "Alpha was already on your list.",
+            ),
+            (
+                "/ui/list/keep",
+                "&keep=1",
+                "/ui/search",
+                "kept",
+                true,
+                "Alpha is kept forever.",
+            ),
+            (
+                "/ui/list/keep",
+                "&keep=1",
+                "/ui/title/m/1",
+                "already-kept",
+                false,
+                "Alpha was already kept forever.",
+            ),
+            (
+                "/ui/list/keep",
+                "&keep=0",
+                "/ui/library",
+                "unkept",
+                true,
+                "Alpha is no longer kept forever.",
+            ),
+            (
+                "/ui/list/keep",
+                "&keep=0",
+                "/ui/watchlist",
+                "not-kept",
+                false,
+                "Alpha was not kept forever.",
+            ),
+            (
+                "/ui/list/remove",
+                "",
+                "/ui/title/m/1",
+                "removed",
+                true,
+                "Alpha is off your list.",
+            ),
+            (
+                "/ui/list/remove",
+                "",
+                "/ui/search",
+                "absent",
+                false,
+                "Alpha is not on your list.",
+            ),
+            (
+                "/ui/list/add",
+                "",
+                "/ui/watchlist",
+                "back",
+                true,
+                "Alpha is back on your list.",
+            ),
+        ] {
+            let resp = f
+                .post(path, &format!("media_type=m&tmdb_id=1{form}&back={back}"))
+                .await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{path}{form}");
+            let to = location(&resp).to_string();
+            let joined = if back.contains('?') { '&' } else { '?' };
+            assert_eq!(
+                to,
+                format!("{back}{joined}did={did}&title=m.1"),
+                "{path}{form}"
+            );
+            let resp = f.ui.handle(signed(get(&to), &token)).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{to}");
+            let body = body_text(resp).await;
+            assert_eq!(notices(&body), [(good, words.to_string())], "{to}");
+            crate::ui::html::wording::assert_wording(&body);
+        }
+    }
+
+    /// Finding 33: an admin's change of another user's list names that user, by a lookup of the id
+    /// its address carries.
+    #[tokio::test]
+    async fn a_change_of_another_users_list_names_whose_list_it_is() {
+        let f = fixture().await;
+        known(&f.store, MediaType::Movie, 1, "Alpha", None, None).await;
+        let alex = person(&f.store, "Alex", Role::Admin).await;
+        let alex_token = session(&f.store, &alex).await;
+        let sam = f.sam.id.clone();
+        for (path, form, did, words) in [
+            ("/ui/list/add", "", "added", "Alpha is on Sam's list."),
+            (
+                "/ui/list/keep",
+                "&keep=1",
+                "kept",
+                "Alpha is kept forever on Sam's list.",
+            ),
+            (
+                "/ui/list/keep",
+                "&keep=0",
+                "unkept",
+                "Alpha is no longer kept forever on Sam's list.",
+            ),
+            ("/ui/list/remove", "", "removed", "Alpha is off Sam's list."),
+        ] {
+            let resp = f
+                .post_as(
+                    &alex_token,
+                    path,
+                    &format!("media_type=m&tmdb_id=1&user_id={sam}{form}&back=/ui/title/m/1"),
+                )
+                .await;
+            let to = location(&resp).to_string();
+            assert_eq!(
+                to,
+                format!("/ui/title/m/1?did={did}&title=m.1&user={sam}"),
+                "{path}{form}"
+            );
+            let body = body_text(f.ui.handle(signed(get(&to), &alex_token)).await).await;
+            assert_eq!(notices(&body), [(true, words.to_string())], "{to}");
+        }
+        // The admin's own list names nobody, though the form named the admin.
+        let resp = f
+            .post_as(
+                &alex_token,
+                "/ui/list/add",
+                &format!(
+                    "media_type=m&tmdb_id=1&user_id={}&back=/ui/watchlist",
+                    alex.id
+                ),
+            )
+            .await;
+        assert_eq!(location(&resp), "/ui/watchlist?did=added&title=m.1");
+    }
+
+    /// Finding 33: an address whose title has no record names it "Title not known yet", one whose
+    /// user is not there names another user's list, and one whose `did` or `title` the pages do not
+    /// know says nothing. A way back that is not one goes to the watchlist, as before, with the
+    /// notice beside it.
+    #[tokio::test]
+    async fn a_list_notice_for_a_title_or_a_user_that_is_not_there() {
+        let f = fixture().await;
+        known(&f.store, MediaType::Movie, 1, "Alpha", None, None).await;
+        for (query, words) in [
+            (
+                "did=added&title=m.999",
+                Some("Title not known yet is on your list."),
+            ),
+            (
+                "did=removed&title=m.1&user=ffffffffffffffff",
+                Some("Alpha is off another user's list."),
+            ),
+            (
+                "did=added&title=m.1&user=not-an-id",
+                Some("Alpha is on another user's list."),
+            ),
+            ("did=added&title=x.1", None),
+            ("did=added&title=m.one", None),
+            ("did=added", None),
+            ("did=listed&title=m.1", None),
+            ("title=m.1", None),
+        ] {
+            let resp =
+                f.ui.handle(signed(get(&format!("/ui/watchlist?{query}")), &f.token))
+                    .await;
+            let body = body_text(resp).await;
+            let want: Vec<(bool, String)> =
+                words.map(|w| (true, w.to_string())).into_iter().collect();
+            assert_eq!(notices(&body), want, "{query}");
+        }
+        let resp = f
+            .post(
+                "/ui/list/add",
+                "media_type=m&tmdb_id=1&back=https://evil.example",
+            )
+            .await;
+        assert_eq!(location(&resp), "/ui/watchlist?did=added&title=m.1");
+    }
+
     #[tokio::test]
     async fn adding_a_title_lists_it_as_a_ui_entry_and_wakes_the_reconcile_job() {
         let f = fixture().await;
@@ -817,7 +1191,10 @@ mod tests {
             )
             .await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-        assert_eq!(resp.headers()["location"], "/ui/search?q=inception");
+        assert_eq!(
+            resp.headers()["location"],
+            "/ui/search?q=inception&did=added&title=m.27205"
+        );
         tokio::time::timeout(Duration::from_secs(1), woken.changed())
             .await
             .expect("the reconcile job is woken")
@@ -1161,7 +1538,10 @@ mod tests {
                 .post("/ui/list/remove", &format!("media_type=m&tmdb_id={id}"))
                 .await;
             assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-            assert_eq!(location(&resp), "/ui/watchlist");
+            assert_eq!(
+                location(&resp),
+                format!("/ui/watchlist?did=removed&title=m.{id}")
+            );
         }
         let after = crate::now_unix_secs();
         let (entries, left, leaving) = f.lists().await;
@@ -1236,7 +1616,7 @@ mod tests {
         let resp = f
             .post("/ui/list/add", "media_type=m&tmdb_id=1&back=/ui/watchlist")
             .await;
-        assert_eq!(location(&resp), "/ui/watchlist");
+        assert_eq!(location(&resp), "/ui/watchlist?did=back&title=m.1");
         let (entries, left, leaving) = f.lists().await;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].origin, EntryOrigin::Ui);
@@ -1266,7 +1646,16 @@ mod tests {
                     .post(path, &format!("media_type=m&tmdb_id=1{extra}{back}"))
                     .await;
                 assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{path}{back}");
-                assert_eq!(location(&resp), "/ui/watchlist", "{path}{back}");
+                // The watchlist, with nothing beside it but what the change did (finding 33).
+                let to = location(&resp);
+                let (at, query) = to.split_once('?').unwrap();
+                assert_eq!(at, "/ui/watchlist", "{path}{back}");
+                let fields: Vec<(String, String)> = form_urlencoded::parse(query.as_bytes())
+                    .into_owned()
+                    .collect();
+                assert_eq!(fields.len(), 2, "{path}{back}: {to}");
+                assert_eq!(fields[0].0, "did", "{path}{back}: {to}");
+                assert_eq!(fields[1], ("title".into(), "m.1".into()), "{path}{back}");
             }
         }
         let resp = f
@@ -1275,7 +1664,7 @@ mod tests {
                 "media_type=m&tmdb_id=1&back=/ui/library?show=mine",
             )
             .await;
-        assert_eq!(location(&resp), "/ui/library?show=mine");
+        assert_eq!(location(&resp), "/ui/library?show=mine&did=back&title=m.1");
     }
 
     #[tokio::test]
@@ -2101,7 +2490,7 @@ mod tests {
         let resp = f
             .post("/ui/list/add", "media_type=s&tmdb_id=4&back=/ui/watchlist")
             .await;
-        assert_eq!(location(&resp), "/ui/watchlist");
+        assert_eq!(location(&resp), "/ui/watchlist?did=back&title=s.4");
         let (_, body) = f.page().await;
         assert!(left_line(&body, "Delta").is_none(), "{body}");
         assert!(card_of(&body, "Delta").contains(">Remove</button>"));
@@ -2162,7 +2551,7 @@ mod tests {
         let resp = f
             .post("/ui/list/keep", "media_type=m&tmdb_id=1&keep=0")
             .await;
-        assert_eq!(location(&resp), "/ui/watchlist");
+        assert_eq!(location(&resp), "/ui/watchlist?did=unkept&title=m.1");
         let entries = f.store.all_list_entries().await;
         let alpha = f
             .entry_of(&entries, &f.sam, 1)

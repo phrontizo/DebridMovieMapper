@@ -7,17 +7,70 @@ import { at } from './scenario.js';
 export const SETUP_ADMIN = { name: 'Sam', password: 'password1' };
 export const SETUP_USER = { name: 'Robin', password: 'password2' };
 
-/** The screens in the order the walk shows them, each with the step the list at the top marks. */
-export const SETUP_SCREENS = [
-  ['setup-admin', 'Admin'],
-  ['setup-connections', 'Connections'],
-  ['setup-users', 'Users'],
-  ['setup-trakt', 'Trakt lists'],
-  ['setup-library', 'Existing library'],
-  ['setup-finished', 'Finished titles'],
-  ['setup-settings', 'Settings'],
-  ['setup-confirm', 'Confirm'],
+/**
+ * The screens in the order the walk shows them, each with the step the list at the top marks, what
+ * the walk does on arriving before the screen is shown (`arrive`), and what takes it on to the next
+ * screen (`leave`), for setup scenario `s`.
+ */
+const SCREENS = [
+  {
+    name: 'setup-admin',
+    step: 'Admin',
+    leave: async (page) => {
+      await page.getByLabel('Name').fill(SETUP_ADMIN.name);
+      await page.getByLabel('Password', { exact: true }).fill(SETUP_ADMIN.password);
+      await page.getByRole('button', { name: 'Next: connections' }).click();
+    },
+  },
+  {
+    name: 'setup-connections',
+    step: 'Connections',
+    // The settings record holds the token and the key, so going on tests those, with nothing typed.
+    leave: (page) => page.getByRole('button', { name: 'Next: users' }).click(),
+  },
+  {
+    name: 'setup-users',
+    step: 'Users',
+    // Shown with a second user, whose row has a Remove button the first user's has not.
+    arrive: async (page) => {
+      await page.getByLabel('Name').fill(SETUP_USER.name);
+      await page.getByLabel('Password (optional with a Jellyfin account)').fill(SETUP_USER.password);
+      await page.getByRole('button', { name: 'Add user' }).click();
+      await expect(page.getByRole('cell', { name: SETUP_USER.name, exact: true })).toBeVisible();
+    },
+    leave: (page) => page.getByRole('button', { name: 'Next: Trakt lists' }).click(),
+  },
+  {
+    name: 'setup-trakt',
+    step: 'Trakt lists',
+    leave: async (page, s) => {
+      await page.getByLabel(s.trakt, { exact: true }).selectOption({ label: SETUP_ADMIN.name });
+      await page.getByRole('button', { name: 'Next: existing library' }).click();
+    },
+  },
+  {
+    name: 'setup-library',
+    step: 'Existing library',
+    leave: (page) => page.getByRole('button', { name: 'Next: finished titles' }).click(),
+  },
+  {
+    name: 'setup-finished',
+    step: 'Finished titles',
+    leave: async (page, s) => {
+      await expect(page.getByRole('checkbox', { name: `Take ${s.finished} off the lists` })).toBeChecked();
+      await page.getByRole('button', { name: 'Next: settings' }).click();
+    },
+  },
+  {
+    name: 'setup-settings',
+    step: 'Settings',
+    leave: (page) => page.getByRole('button', { name: 'Next: confirm' }).click(),
+  },
+  { name: 'setup-confirm', step: 'Confirm' },
 ];
+
+/** The screens in the order the walk shows them, each with the step the list at the top marks. */
+export const SETUP_SCREENS = SCREENS.map(({ name, step }) => [name, step]);
 
 async function onStep(page, label) {
   await expect(page.locator('[aria-current="step"]')).toHaveText(new RegExp(`^\\d+ ${label}$`));
@@ -27,56 +80,27 @@ async function onStep(page, label) {
  * Walk setup scenario `s` from its first screen to the confirmation, calling `visit(name)` on each
  * screen once it is shown. `visit` may measure, change the theme or the window, or take a
  * screenshot, and must leave the page as it found it. With `until`, the name of a screen, the walk
- * stops once that screen is shown and visited.
+ * stops once that screen is shown and visited. With `from`, the name of the screen the page shows
+ * now, as an earlier walk of `s` left it, the walk goes on from there instead of from the first
+ * screen, and visits only the screens after it.
  */
-export async function walkSetup(page, s, visit = async () => {}, until = null) {
-  const steps = new Map(SETUP_SCREENS);
-  let stop = false;
-  const shown = async (name) => {
-    await onStep(page, steps.get(name));
-    await visit(name);
-    stop = name === until;
-  };
-
-  await page.goto(at(s, '/ui/setup'));
-  await shown('setup-admin');
-  if (stop) return;
-  await page.getByLabel('Name').fill(SETUP_ADMIN.name);
-  await page.getByLabel('Password', { exact: true }).fill(SETUP_ADMIN.password);
-  await page.getByRole('button', { name: 'Next: connections' }).click();
-
-  await shown('setup-connections');
-  if (stop) return;
-  // The settings record holds the token and the key, so going on tests those, with nothing typed.
-  await page.getByRole('button', { name: 'Next: users' }).click();
-
-  await onStep(page, steps.get('setup-users'));
-  await page.getByLabel('Name').fill(SETUP_USER.name);
-  await page.getByLabel('Password (optional with a Jellyfin account)').fill(SETUP_USER.password);
-  await page.getByRole('button', { name: 'Add user' }).click();
-  await expect(page.getByRole('cell', { name: SETUP_USER.name, exact: true })).toBeVisible();
-  // Shown with a second user, whose row has a Remove button the first user's has not.
-  await shown('setup-users');
-  if (stop) return;
-  await page.getByRole('button', { name: 'Next: Trakt lists' }).click();
-
-  await shown('setup-trakt');
-  if (stop) return;
-  await page.getByLabel(s.trakt, { exact: true }).selectOption({ label: SETUP_ADMIN.name });
-  await page.getByRole('button', { name: 'Next: existing library' }).click();
-
-  await shown('setup-library');
-  if (stop) return;
-  await page.getByRole('button', { name: 'Next: finished titles' }).click();
-
-  await shown('setup-finished');
-  if (stop) return;
-  await expect(page.getByRole('checkbox', { name: `Take ${s.finished} off the lists` })).toBeChecked();
-  await page.getByRole('button', { name: 'Next: settings' }).click();
-
-  await shown('setup-settings');
-  if (stop) return;
-  await page.getByRole('button', { name: 'Next: confirm' }).click();
-
-  await shown('setup-confirm');
+export async function walkSetup(page, s, visit = async () => {}, until = null, from = null) {
+  const start = from ? SCREENS.findIndex((screen) => screen.name === from) : -1;
+  if (from) {
+    if (start < 0 || !SCREENS[start].leave) throw new Error(`setup has no screen ${from} to go on from`);
+    await onStep(page, SCREENS[start].step);
+    await SCREENS[start].leave(page, s);
+  } else {
+    await page.goto(at(s, '/ui/setup'));
+  }
+  for (const screen of SCREENS.slice(start + 1)) {
+    if (screen.arrive) {
+      await onStep(page, screen.step);
+      await screen.arrive(page, s);
+    }
+    await onStep(page, screen.step);
+    await visit(screen.name);
+    if (screen.name === until || !screen.leave) return;
+    await screen.leave(page, s);
+  }
 }

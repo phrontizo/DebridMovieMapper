@@ -18,6 +18,16 @@ export async function start(name) {
 }
 
 /**
+ * End scenario `s`, which the spec is done with: the control endpoint closes every port it opened
+ * and frees what it holds. A spec that starts a scenario for each of many presses ends each one.
+ */
+export async function end(s) {
+  const port = new URL(s.base).port;
+  const resp = await fetch(`${control}/end/${port}`, { method: 'POST' });
+  if (!resp.ok) throw new Error(`The control endpoint answered ${resp.status} to the end of the scenario on ${port}.`);
+}
+
+/**
  * A scenario for one spec file, started before the file's first test in each worker, so the file
  * starts from a known state whatever ran before it and in whichever project. The tests of a file
  * share it, so a test that changes a list changes a title no other test of the file looks at.

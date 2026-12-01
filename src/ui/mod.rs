@@ -1045,7 +1045,10 @@ mod tests {
                 &token,
             ))
             .await;
-        assert_eq!(location(&resp), "/ui/users");
+        assert_eq!(
+            location(&resp),
+            format!("/ui/users?did=password&user={}", f.sam.id)
+        );
 
         let resp = f.ui.handle(with_session(get("/ui/users"), &token)).await;
         assert_eq!(resp.status(), StatusCode::OK);

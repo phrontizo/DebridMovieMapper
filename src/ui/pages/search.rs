@@ -1,6 +1,7 @@
 //! The search page: a form, and TMDB's results for movies and shows through the shared title list.
 //!
-//! The page changes no list. Each card's add button posts to the list route and comes back here.
+//! The page changes no list. Each card's add button posts to the list route and comes back here,
+//! where the page says what the change did.
 //! A result with no stored title record gets one written from the result, with `fetched_at` 0, so
 //! its page and poster work and the first use of the title fetches it afresh. A record that exists
 //! is never written over.
@@ -9,7 +10,7 @@ use super::message;
 use crate::store::Store;
 use crate::titles::TitleRecord;
 use crate::tmdb_client::{SearchOutcome, TmdbSearchResult};
-use crate::ui::html::{layout, title_list, view_switch, Nav};
+use crate::ui::html::{layout, title_list, view_switch, Nav, Notice};
 use crate::ui::http::{page, Form};
 use crate::ui::model::{load_library, poster_file, reason_text, Card, CardStatus, Library};
 use crate::ui::Ctx;
@@ -139,7 +140,8 @@ fn form(query: &str) -> Markup {
     }
 }
 
-fn search_page(ctx: &Ctx, query: &str, results: Markup) -> Response<Body> {
+/// The search page, with the notice of a list change made on it, if any, under its heading.
+fn search_page(ctx: &Ctx, notice: Option<&Notice>, query: &str, results: Markup) -> Response<Body> {
     page(
         StatusCode::OK,
         layout(
@@ -148,6 +150,9 @@ fn search_page(ctx: &Ctx, query: &str, results: Markup) -> Response<Body> {
             Nav::Search,
             html! {
                 h1 { "Search" }
+                @if let Some(notice) = notice {
+                    (notice)
+                }
                 (form(query))
                 (results)
             },
@@ -173,9 +178,11 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         .and_then(|q| Form::parse(q.as_bytes()).ok())
         .and_then(|form| form.get("q").map(str::to_string));
     let query = query_of(raw.as_deref());
+    let notice = super::watchlist::list_notice(&ctx, req.uri().query()).await;
+    let notice = notice.as_ref();
     // With nothing searched for there are no cards, so nothing is read.
     if query.is_empty() {
-        return search_page(&ctx, &query, html! {});
+        return search_page(&ctx, notice, &query, html! {});
     }
     let mut library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
         Ok(library) => library,
@@ -187,7 +194,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         tmdb.search_tv(&query, None)
     );
     let (SearchOutcome::Results(movies), SearchOutcome::Results(shows)) = (movies, shows) else {
-        return search_page(&ctx, &query, html! { p.problem { (UNAVAILABLE) } });
+        return search_page(&ctx, notice, &query, html! { p.problem { (UNAVAILABLE) } });
     };
     let hits = merged(movies, shows);
     if store_stubs(&ctx.app.store, &hits).await {
@@ -198,13 +205,14 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         };
     }
     if hits.is_empty() {
-        return search_page(&ctx, &query, html! { p.dim { (NO_MATCH) } });
+        return search_page(&ctx, notice, &query, html! { p.dim { (NO_MATCH) } });
     }
     let cards: Vec<Card> = hits.iter().map(|hit| card_for(hit, &library)).collect();
     let encoded: String = form_urlencoded::byte_serialize(query.as_bytes()).collect();
     let back = format!("/ui/search?q={encoded}");
     search_page(
         &ctx,
+        notice,
         &query,
         html! {
             div.toolbar { (view_switch()) }

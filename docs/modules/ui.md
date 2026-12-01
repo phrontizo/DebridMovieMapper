@@ -296,7 +296,24 @@ The `{id}` in a path is a user id, 16 lowercase hex characters, and any other id
 | `POST /ui/users/direct-add` | Stores who receives titles added to the library directly. |
 
 The page changes a user only through those `users::` functions and never writes a user record itself.
-A POST that succeeds redirects to `/ui/users`.
+A POST that succeeds redirects to `/ui/users` with what it did, and the page then says so in one notice under its heading, drawn with `html::Notice` (finding 32): in the good colour when what the admin asked for was done, and plain when nothing changed.
+The redirect carries `did=<what>&user=<id>`, and the notice names the user by a lookup of that id when the page is drawn, never by words from the request; when no user has that id, as after a removal, it says what was done with no name, and a `did` the page does not know says nothing.
+
+| `did` | Notice |
+|---|---|
+| `added` | "Jo is added." (good) |
+| `removed` | "The user is removed, with their watchlist." (good) |
+| `role` | "Jo is now an admin." or "Jo is now a user.", by the role the user has (good) |
+| `role-same` | "Jo's role was not changed." (plain) |
+| `password` | "Jo's password is set." (good) |
+| `password-cleared` | "Jo's password is cleared, so they sign in with their Jellyfin password." (good) |
+| `direct` | "Titles added at the debrid service now go on Jo's list." (good) |
+| `direct-same` | "Nothing was changed: titles added at the debrid service still go on Jo's list." (plain) |
+| `unlinked` | "Jo is no longer linked to a Jellyfin account." (good) |
+| `link-same` | "Jo's Jellyfin account was not changed." (plain) |
+
+With no name they read "The user is added.", "The role is changed.", "The role was not changed.", "The password is set.", "The password is cleared.", "Who receives titles added at the debrid service is changed.", "Nothing was changed.", "The Jellyfin link is taken away." and "The Jellyfin account was not changed.".
+A link made says what `link_notice` says (below).
 One that a rule refuses shows the page again with status 400, the rule's sentence from `pages::user_error_message` and the name typed into the add form, and changes nothing.
 Removing or demoting the only admin with a password says "The last admin cannot be removed or demoted." when no other admin exists, and "At least one admin must keep a password of their own." when other admins exist without one.
 "Jellyfin could not be read, so the link was not made. Try again." answers 503 instead, and a store failure 500 with "The change could not be saved. Try again.", the store's own text going to the log at warn.
@@ -319,14 +336,14 @@ The reading is the truth: an entry with no `counts_from`, not kept forever, whos
 A user whose watch state was read from another server than the one the settings record names has their stored marks noted at the link as still to be written to this one (rule 44), so its reading clears none of them and `jellyfin_move::write_outstanding` writes them; a user linked again on the same server gets no writing (`a_link_on_another_server_gets_the_writing_and_a_link_again_on_the_same_gets_none`).
 The link and the add of a linked user hold `AppState::jellyfin_gate` for reading from the read of Jellyfin's users to the last write, so no move to another server comes between the account chosen and the reading stored.
 A user changed by another request while the link read Jellyfin is refused with "That user was changed while the link was being made, so it was not made. Try again." and status 400.
-Sending the form with no account for a user who has none changes nothing and redirects to `/ui/users`.
-Sending it with the account the user already has takes no reading, ends no session and redirects to `/ui/users`, so a second press of "Link" takes nothing off.
+Sending the form with no account for a user who has none changes nothing and redirects to `/ui/users` with `did=link-same`.
+Sending it with the account the user already has takes no reading, ends no session and redirects the same way, so a second press of "Link" takes nothing off.
 When the name the list read for the request gives that account differs from the stored one, the stored name follows it (`users::refresh_jellyfin_name`); a name another user has is refused with the rule's sentence, and an unreadable list changes nothing.
 A link's redirect carries `linked=<id>&finished=<n>&leaving=<m>`, and the page then says "{Name} is linked to Jellyfin.", followed, when `n` is not 0, by how many titles on their list were already finished and have come off it, and by how many of those are on no other list and leave the library on the date the removal delay gives from the page's time (`link_notice`).
 With one title the sentences read "1 title on their list was already finished and has come off it. It is on no other list and leaves the library on 3 Dec."; with several, "3 titles on their list were already finished and have come off it. 2 of them are on no other list and leave the library on 3 Dec." ("1 of them is ... and leaves" for one), and the last sentence is left out when none leaves.
 A user added with a link has their watch state read once, with `jellyfin_sync::sync_user`, straight after `users::add_user`; a new user has no entries to protect.
 When that read fails, the user stays, the redirect carries `unread=<id>`, and the page says their watch state is read at the next sync.
-Either notice shows only for a user who exists and has a Jellyfin link, so a URL made by hand cannot report a link that is not there.
+Either of these two notices shows only for a user who exists and has a Jellyfin link, so a URL made by hand cannot report a link that is not there.
 The link's notice says that what the admin did was done, so it is edged in the good colour; the notice of a read that failed is plain (`html::Notice`).
 
 Setting or clearing a password raises the user's credentials version, which ends every session opened before it, so a session opened with a leaked password does not survive the reset.
@@ -334,7 +351,7 @@ Removing a user's Jellyfin link, or moving it to another account, does the same,
 When the change is the signed-in user's own, the session that sent the form is rewritten with the new version, so they stay signed in.
 The rows of the user's other sessions are then removed (`Store::remove_sessions_of`) as tidying.
 When the own session cannot be kept or the other rows cannot be removed, the failure is logged at warn and the page goes on as after a success, since the old sessions no longer sign in.
-An admin who demotes themselves is sent to their own watchlist, `/ui/watchlist`, since the users page is no longer theirs.
+An admin who demotes themselves is sent to their own watchlist, `/ui/watchlist?did=demoted`, since the users page is no longer theirs, and the watchlist says "You are now a user." in the good colour, which it says only to a viewer who is not an admin.
 
 The remove page says how many titles in the library are on no other list and will start leaving, as "3 titles are on no other list and will start leaving."
 A title on no other list that the library does not hold yet is counted apart, as "2 more are not in the library yet and will no longer be fetched." (or "1 more is not in the library yet and will no longer be fetched."), and the sentence is left out when there are none.
@@ -345,7 +362,7 @@ When the lists cannot be read, it answers 503 with a link to try again, and show
 The button, "Remove Jo", is the page's one filled button, in the problem colour, since it deletes.
 It also says when the user is the one who receives titles added to the library directly, and who receives them once the user is removed, as "Jo receives the titles added at the debrid service. Once Jo is removed, Alex receives them."
 Removing a user removes their sessions with them, so they are signed out.
-An admin who removes themselves, when the rules allow it, gets a response that clears the session cookie and redirects to `/ui/signin`.
+An admin who removes themselves, when the rules allow it, gets a response that clears the session cookie and redirects to `/ui/signin`, which says nothing of it: a page shown to anyone cannot check a claim its address makes, and the confirmation page said before the press that they would be signed out.
 
 The page names who receives titles added to the library directly as `watchlist::designated_among` resolves it: the user the `DIRECT_ADD_USER` setting names while that user exists, else the admin created first.
 Its section, "Titles added at the debrid service", says "When someone adds a title at the debrid service and it is on no list, DMM puts it on one user's list. These titles go on Alex's list.", or "There is no admin, so these titles go on no list." in place of the last sentence.
@@ -721,6 +738,24 @@ None of these refusals changes anything.
 The buttons on the library and the watchlist send no `user_id`, so they act on the signed-in user's own list.
 The controls on a title's page send the `user_id` of the entry they change (below).
 A change that succeeds redirects to `back` when `safe_back` accepts it, and to `/ui/watchlist` otherwise.
+Beside the way back its address carries what the change did (finding 33), in `did`, the title, in `title` (`m.<id>` or `s.<id>`, as `http::title_value` writes it), and, for another user's list, whose, in `user`, put on the way back's query by `http::with_fields` in place of any it held, so the notice travels beside the way back and can name only a title, one of a fixed set of things done, and a list.
+Each page a list can be changed on, the library, My watchlist, the search page and a title's page, then draws one notice under its heading (`watchlist::list_notice`, drawn with `html::Notice`), which names the title by a lookup of its record, "Title not known yet" when it has none, and the list by a lookup of the user, "your list" when the address names none or the viewer, and "another user's list" when it names no user there is; a `did` or a `title` the pages do not know says nothing.
+The notice is in the good colour when the change was made, and plain when it found nothing to change:
+
+| `did` | Notice |
+|---|---|
+| `added` | "Northern Lights is on your list." (good) |
+| `back` | "Northern Lights is back on your list.", for a title that had left the list (good) |
+| `removed` | "Northern Lights is off your list." (good) |
+| `kept` | "Northern Lights is kept forever." (good) |
+| `unkept` | "Northern Lights is no longer kept forever." (good) |
+| `had` | "Northern Lights was already on your list." (plain) |
+| `absent` | "Northern Lights is not on your list.", for a removal or a keep of a title not on it (plain) |
+| `already-kept` | "Northern Lights was already kept forever." (plain) |
+| `not-kept` | "Northern Lights was not kept forever." (plain) |
+
+An admin's change of Jo's list reads "Jo's list" in place of "your list", and its keeps end "… kept forever on Jo's list.".
+The route reads the user's entry and the titles that left their list before the change to know which it was; what it writes, and what a refusal says, are as before.
 A store failure answers 500 with "The change could not be saved. Try again.", and the store's own text goes to the log at warn.
 
 Every change goes through `Store::apply_list_changes`, which keeps the leaving table and the left records right (`store.md`).
@@ -953,8 +988,10 @@ No other form carries them, since none of these waits on anything outside DMM: s
 While a button waits it shows those words at the height it had and at least as wide; "Page frame" below says how.
 Seven buttons have waiting words longer than their own, and each grows by the same amount at every width and in every project, to within a tenth of a pixel: Search by 37 pixels, an admin's "Add" to another user's list by 28, "Link" by 31, "Put back" by 31, the users page's "Add user" by 2, setup's "Next: users" by 102 and "Finish setup" by 37.
 The others keep their width.
-Where nothing at a button's left can give way, its left edge stays where it was; where something can, the edge moves left by no more than the button grew.
-The search box gives way by 37 pixels at 320, 360 and 480 pixels wide and by 10 at 600; "Add"'s select at 320, by 27 in Firefox and 5 in WebKit; a users row's select at 320, by 29; and above 48 rem, where the users table is a table, its Jellyfin column starts earlier, as the table shares its spare width among its columns again: "Link" moves left by 1 to 5 pixels at 769, 10 to 16 at 900 and 19 to 20 at 1024, and the Role and Own password columns move left by less, in every row.
+Where nothing at a button's left can give way, its left edge stays where it was; where a select or a text box of its form can, the edge moves left by no more than the button grew.
+The search box gives way by 37 pixels at 320, 360 and 480 pixels wide and by 10 at 600, and the select of an admin's "Add to the list of" by 28 at every width.
+A users row's select gives way by 31 wherever "Link" stands beside it, as at 320 to 768 pixels, where the table is drawn as blocks, and on a desktop's window of 1280; from 769 to 1024 "Link" is on a line of its own under the select at rest, and grows to its right.
+Nothing outside the form moves: in the users table every cell starts where it did, in every row, since the form of "Link" is held at no more than the width its controls take at rest.
 One row still wraps for the wait, in all four projects: "Put back" on My watchlist at 360 pixels, which stands in a line of running text and goes to the next line as a word would.
 The browser suite measures each of these at 320, 360, 480, 600, 768, 769, 900 and 1024 pixels.
 
@@ -995,7 +1032,8 @@ The stylesheet has no gradient and no shadow (`the_stylesheet_has_no_gradient_an
 `code` takes the small step of the type scale.
 A button is plain unless it is a screen's one main action, class `primary`, filled with the accent (Sign in, Search, the add of a title's page, the button that takes a setup step forward, and the confirmation of a move), or the confirmation of something that deletes, class `deletes`, filled with the problem colour (removing a user).
 A button held down (`button:active`) takes `--bg-bar` with its words in `--text`, filled or plain, and nothing moves; a button marked as one that cannot be pressed (`aria-disabled="true"`) shows no press, and the pointer over it is `progress`.
-The Settings, users and Finished titles pages draw the notice that follows a change with `html::Notice`: one that says what the person did was done has the class `good` and an edge in the good colour, and any other is plain.
+The Settings, users and Finished titles pages, and the library, My watchlist, the search page and a title's page, draw the notice that follows a change with `html::Notice`: one that says what the person did was done has the class `good` and an edge in the good colour, and any other is plain.
+Every press that changes something comes back with one, announced (`role="status"`), under the page's heading; on a title's page, whose parts stand in a grid of named areas, it has an area of its own, `notice`, under the name, across the width on a phone, which takes no room when there is none.
 Setup's notice that the Jellyfin links were taken away and the Settings page's line about a move are plain too.
 `app.js` also switches the title list between its views, loads what is available on a title's page (under "A title's page" above), and stops a form being sent twice, so a double click on "Sign in" counts as one attempt.
 A form that waits on another service (under "Forms that wait" above) says so while it waits (finding 6 of the audit).
@@ -1005,10 +1043,12 @@ Before it changes the words, it sets the pressed button's least width and height
 Seven buttons have waiting words longer than their own; "Forms that wait" above says by how much each grows, and which rows still wrap.
 A form laid out as a row whose controls all stand on the button's line (`display: flex`) keeps that line while it waits: the script sets its `flex-wrap` to `nowrap`, a waiting button does not shrink (`flex-shrink: 0`), and the control beside it gives way.
 The search box starts from nothing while its form is busy (`flex-basis: 0`), and an admin's "Add to the list of" lets its select shrink below its words (`min-width: 0`) and keeps its label on one line; a users row's select already gives way down to 8 rem.
-A row already on two lines at rest is left as it is.
+A row already on two lines at rest keeps its wrapping.
+Such a row with a select or a text box beside the button, and any form with one in a cell laid out as a table's cell, is also held at no more than the width its controls take on one line at rest (`style.maxWidth`, which the script reads by setting the form's width to `max-content` for a moment), so that the control gives way inside the form and nothing outside it moves.
+A table shares its width out among its columns by what each cell's content needs, so a form held at its own box's width, which in a wide table is more than its controls need, would still move the columns: on a window of 1280 the Jellyfin column then started 15 pixels earlier in Chromium and 17 in Firefox.
 It does not make a button `disabled`, since a button disabled before the browser collects the form's data leaves its name and value out of the request, as the value `mine` or `next` of setup's library step.
 The script holds no sentence of its own, and a form without `data-busy` only ignores the second press.
-A page the browser brings back from its back-forward cache (a `pageshow` whose `persisted` is true) has its forms as before the press: no busy mark, no disabled mark, each button's own words, least width and height and the row's wrapping as they were, and each form can be sent again.
+A page the browser brings back from its back-forward cache (a `pageshow` whose `persisted` is true) has its forms as before the press: no busy mark, no disabled mark, each button's own words, least width and height and the form's wrapping and greatest width as they were, and each form can be sent again.
 A `pageshow` that is not from the cache changes nothing, so a press made before the page's own `pageshow` keeps waiting and a second press still sends nothing.
 In none of the four projects does a page fire its `load` or a `pageshow` once one of its forms has been sent, so no real press reaches that case; the browser suite sends such a `pageshow` itself, so that a later change cannot open it either.
 The script also listens for touches, with a listener that does nothing, since Safari on an iPhone has shown `:active` only on a page that does; the browser suite cannot check that (under "Browser suite" in `docs/development.md`).
@@ -1040,7 +1080,8 @@ Its specs are in `ui-tests/`, and `browser.rs`, a test-only module (`#[cfg(test)
 `browser.rs` holds one ignored test, `the_pages_work_in_real_browsers`, which builds the suite's Docker image and runs Playwright in it against a control endpoint on loopback.
 A spec file asks that endpoint for a fresh scenario before its first test in each worker, with `POST /scenario/household`, `POST /scenario/household-jellyfin`, `POST /scenario/setup` or `POST /scenario/setup-reading`, so it starts from a known state whatever ran before it and in whichever browser.
 The answer is JSON that always holds the scenario's address.
-For the household it also holds the users with their passwords, a session for the admin and one for a member, each title's page and name and the names of the users who list it, and the three searches; for the household with Jellyfin also the Jellyfin account each user can be linked to, who is linked, and the longest account name; for setup, the stored Trakt name and the film its finished titles screen offers.
+For the household it also holds the users with their ids and passwords, a session for the admin and one for a member, each title's page and name and the names of the users who list it, and the three searches; for the household with Jellyfin also the Jellyfin account each user can be linked to, who is linked, and the longest account name; for setup, the stored Trakt name and the film its finished titles screen offers.
+A scenario lives until the run ends, or until a spec that is done with it sends `POST /end/{port}` with the port of its pages, which closes every port the scenario opened, its stubs' among them, and every connection they accepted, so that what it holds is freed; the walk of finding 12, which starts a scenario for each press, ends each one (`an_ended_scenario_closes_every_port_it_started`).
 Each scenario is the real `UiService` on a loopback port of its own, over an in-memory store built in code with the page tests' helpers, and a state built as the service builds its own: the configuration from the stored settings record, and one set of clients in `Connections` that the pages and the engine share.
 Every outside service is a stub on loopback: TMDB and its image host; the release search, which the stored record names as the release search's address and as its proxy; Jellyfin, which only the household with Jellyfin names; and the debrid service and TMDB that a connection's test reaches.
 Every provider client and every release search client a save builds is sent to the stubs too (`Connections::send_to`, `Connections::send_search_to`, `connections.md`), so no save a spec makes without typing an address gives a fixture a client that reaches an outside service.
@@ -1077,7 +1118,7 @@ The specs check, in each of the four projects, that:
 
 - every page of the household, as the admin and as a member, and the users page of the household with Jellyfin load with status 200 and the content security policy above, with no console error, no refused request and no violation of the policy, and with the stylesheet and the script from their fingerprinted addresses;
 - a wrong password is refused, the right one leads to the user's own watchlist, whose link comes first in the navigation, or to the page asked for, and signing out leads back to sign-in;
-- a search finds titles, a title added is on My watchlist, removed it is under "Left your list in the last 7 days", and "Put back" returns it;
+- a search finds titles, a title added is on My watchlist, removed it is under "Left your list in the last 7 days", and "Put back" returns it, each change coming back to its page with the notice that names the title (finding 33);
 - the admin's watchlist shows its four groups in order, each with its titles in alphabetical order, in the grid and in the rows, with no progress line on a card under "Not started";
 - a library card of a title the viewer lists shows the viewer's progress in the grid, first under the name and in the name's colour, and a card of a title they do not list shows nobody's;
 - the card of the title the admin keeps and has not started reads "Not started" in the library, where My watchlist leaves that to its group's heading;
@@ -1086,11 +1127,11 @@ The specs check, in each of the four projects, that:
 - on a desktop, an admin's "Add to the list of" is one line: the label, a select narrower than half its box, and the button, one height with the select;
 - a poster whose address fails becomes the plain block with the title's name, on a title's page and on a card;
 - a second press of a submit button, while the first form is held on its way, sends no second request, and without `app.js` the same two presses send it twice;
-- "Link", in the household with Jellyfin, is as wide at rest as without the script, and while it waits shows "Saving…", marked as one that cannot be pressed in a form marked busy, as high as before and no narrower, its left edge moved only leftward and by no more than it grew, nothing in its row on another line, at least as high as its target, with words of 4.5 to 1 and an edge of 3 to 1 in light and in dark, and with no violation of the content security policy; a `pageshow` whose `persisted` is false leaves it waiting and one whose `persisted` is true puts its own words and width back; a second press sends nothing; the request carries the account chosen; and back in the history the button reads "Link" and sends again (finding 6);
+- "Link", in the household with Jellyfin, is as wide at rest as without the script, and while it waits shows "Saving…", marked as one that cannot be pressed in a form marked busy, as high as before and no narrower, its left edge moved only leftward and by no more than it grew, nothing in its row on another line, on the two desktops no cell of the users table started anywhere else, at least as high as its target, with words of 4.5 to 1 and an edge of 3 to 1 in light and in dark, and with no violation of the content security policy; a `pageshow` whose `persisted` is false leaves it waiting and one whose `persisted` is true puts its own words and width back; a second press sends nothing; the request carries the account chosen; and back in the history the button reads "Link" and sends again (finding 6);
 - on setup's library step, each of the form's two submit buttons is where a press at its middle lands; the one pressed shows "Saving…" and the other keeps its words, both marked and unmoved, a press of the other sends nothing, and the request carries `action=mine` or `action=next`, whichever was pressed; without the script the same two presses send the form twice, once with each value (finding 6);
-- a press of a title page's add, made before the page's `load`, still shows "Adding…" once the page has loaded and fired its one `pageshow`, whose `persisted` is false, and a second press then sends nothing (finding 6);
-- on every page the survey visits, each form is on one of two lists in the spec, the forms that wait, with their words, and the forms that wait on nothing; each carries in `data-busy` what its list says, a form on neither list fails, and every kind of form that waits, but setup's two that wait only with Jellyfin, was seen (finding 6);
-- on every page the survey visits, at 320, 360, 480, 600, 768, 769, 900 and 1024 pixels, a press of each button whose form waits, cancelled once `app.js` has handled it, shows the form's words at the button's height and no narrower; its left edge stays where it was, or, where a text box, a select or a table's column at its left can give way, moves only leftward and by no more than the button grew; nothing in the form's block goes to another line, but in the rows listed as wrapping for the wait (under "Forms that wait" above); a `pageshow` from the back-forward cache then leaves no busy mark, no least width and no wrapping of its own; and the content security policy refuses nothing (finding 6);
+- a press of a title page's add, made before the page's `load`, still shows "Adding…" once the page has loaded and fired its one `pageshow`, whose `persisted` is false, and a second press then sends nothing, made at a point the spec checks lies on the button, where the click lands (finding 6);
+- on every page the survey visits, each form is on one of two lists in the spec, the forms that wait, with their words, and the forms that wait on nothing; each carries in `data-busy` what its list says, a form on neither list fails, and the fourteen kinds of form that wait which the survey draws, every one but setup's two that wait only with Jellyfin, are the fourteen the spec names (finding 6);
+- on every page the survey visits, at 320, 360, 480, 600, 768, 769, 900 and 1024 pixels, a press of each button whose form waits, cancelled once `app.js` has handled it, shows the form's words at the button's height and no narrower; its left edge stays where it was, or, where a text box or a select of its form at its left can give way, moves only leftward and by no more than the button grew; in a cell laid out as a table's cell the button stays inside its form's box at rest, the form does not move and no cell of the table starts anywhere else; nothing in its row, the table's row it stands in or else the form's block, goes to another line, but in the rows listed as wrapping for the wait (under "Forms that wait" above); a `pageshow` from the back-forward cache then leaves no busy mark, no least width and no wrapping or width of its own on the form; the content security policy refuses nothing; and every waiting button was pressed, none left out because its form would not be sent, with every kind of waiting form the survey draws among them (finding 6);
 - on the pages that hold them, each button whose waiting words are longer than its own is as wide at rest as without the script (finding 6);
 - every button that can be pressed, a filled one, a plain one and the view switch, held down takes `--bg-bar` with its words in `--text`, keeps 4.5 to 1 for its words and 3 to 1 for its edge, and moves nothing, in light and in dark;
 - the sign-in page, a setup screen and the page a GET of the webhook's address answers to nobody have no footer link, and a signed-in user's footer links to the About page (finding 8);
@@ -1132,5 +1173,17 @@ Finding 22: on setup's connections screen the API token's field is at most 20 re
 The users page of the household with Jellyfin is among the pages the survey visits, so its Jellyfin column, its link forms, "Clear password" and the Jellyfin account of the form that adds a user are measured with every other page.
 The spec for finding 13 checks that no page, in light or in dark, has more than one filled button, and that sign-in, Search, a title's page the admin does not list, setup's admin step and the two confirmation pages each have theirs.
 A screenshot spec saves every page of the scenarios in each project, in light and in dark, and on the two desktops the two users pages, the Finished titles page and setup's library step also at 768 and 1024 pixels.
+It also saves each page that draws the notice of a change with one, after a change made with one of its own buttons in a household of its own: the library's Leaving filter, My watchlist, the search page, a title's page and the users page.
 The specs that go through every page visit them in one tab (`ui-tests/lib/survey.js`): the sign-in page, every page of the household as its admin, the page an unknown address answers, the page that confirms removing Jo, reached by its link on the users page, and the one that confirms a move, reached by saving `tbmove-another`, then the users page of a fresh household with Jellyfin as its admin, the two pages a member of the household sees differently, every setup screen, and setup's library step during the first read.
 They take that last page without its `Refresh` header, so it does not load again under a measurement.
+Each page of that survey (`STOPS`) also says how to show it from a fresh scenario, and the survey walks the list in one tab.
+
+The walk of finding 12 (`clickthrough.spec.js`) opens each page the survey visits and presses every link, button and submit button the page draws, each once, from a scenario of its own that nothing else has touched; `docs/clickthrough.md` is the record of what each did, and a whole run of the suite fails when its record differs from that page.
+It finds the controls on the page as it is drawn, and holds their number to the page's HTML, less a title's availability link, which the script replaces with its answer, so a control a page gains is pressed without anyone adding it.
+The frame of a page, its navigation with "Sign out" and its footer, is pressed on the first page of each scenario and person the survey visits, and every other page of theirs must draw the same frame, the same controls with the same words and addresses.
+It presses with the pointer on the desktops and with a tap on the phones, in light in all four projects: a theme changes nothing a press does, and the surveys look at every page in both.
+A form is sent as the page draws it, but for the empty text boxes the spec names (the admin's name and password on sign-in, a search, a new user, a password to set, setup's admin) and a select that must have a choice and has none.
+A press fails it when it cannot be made, when anything answers 500 or more, when the page it leads to has no heading, when a link leads to an address that does not exist, when the console shows an error, a request is refused or fails, the content security policy refuses something, or a request leaves loopback while it is pressed, and when the page it leads to says nothing of what the control's words promise, by a check the spec holds for each handler: a change of a list must come back with a notice in the good colour that names the title, and a change on the users page with a notice.
+A press refused for a reason the page gives is kept and does not fail, and a link that leaves the pages, TMDB's on the About page, is kept with where it leads and never followed.
+The walk cannot stand for a real phone, since the phones are a desktop engine with a phone's screen and touch, nor for a screen reader, which it does not run; and it never goes back in a browser's history, so the back-forward cache is not part of it, where the spec of finding 6 sends the event a page brought back from that cache receives.
+It sends each form once, as drawn, and so tries no other choice and no wrong words.
