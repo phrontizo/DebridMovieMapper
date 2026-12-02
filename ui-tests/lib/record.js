@@ -71,13 +71,29 @@ function byProject(a, b) {
 const steady = (text) => String(text ?? '').replace(/\b\d{1,2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b/g, '{date}');
 
 /** A cell of a Markdown table: one line, with no bar that would end it, and no date of the run. */
-const cell = (text) => steady(text).replace(/\s+/g, ' ').replaceAll('|', '\\|').trim();
+export const cell = (text) => steady(text).replace(/\s+/g, ' ').replaceAll('|', '\\|').trim();
+
+/**
+ * `text` cut to at most `most` characters at the end of a word, with "…" where it was cut, or one
+ * long word cut where it reaches `most`. The walk keeps each text whole, and the record cuts it
+ * only after `steady` has written its dates, so the cut falls in the same place on any day.
+ */
+function clip(text, most) {
+  if (text.length <= most) return text;
+  const end = text.lastIndexOf(' ', most);
+  return `${(end > 0 ? text.slice(0, end) : text.slice(0, most)).replace(/[\s,;:]+$/, '')}…`;
+}
+
+/** The most characters of a control's words, and of what it stands beside, the page shows. */
+const WORDS = 80;
+const NEAR = 60;
 
 /** A control as the page names it: its kind, its words, and what it stands beside. */
-function control(p) {
+export function control(p) {
   const kind = { link: 'Link', submit: 'Button', button: 'Button' }[p.kind] ?? p.kind;
-  const words = p.words ? `"${p.words}"` : '(no words)';
-  const beside = [p.near, p.ariaHidden ? 'hidden from a screen reader' : ''].filter(Boolean).join(', ');
+  const words = p.words ? `"${clip(steady(p.words), WORDS)}"` : '(no words)';
+  const near = p.near ? clip(steady(p.near), NEAR) : '';
+  const beside = [near, p.ariaHidden ? 'hidden from a screen reader' : ''].filter(Boolean).join(', ');
   return `${kind} ${words}${beside ? ` (${beside})` : ''}`;
 }
 

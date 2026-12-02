@@ -297,22 +297,26 @@ The `{id}` in a path is a user id, 16 lowercase hex characters, and any other id
 
 The page changes a user only through those `users::` functions and never writes a user record itself.
 A POST that succeeds redirects to `/ui/users` with what it did, and the page then says so in one notice under its heading, drawn with `html::Notice` (finding 32): in the good colour when what the admin asked for was done, and plain when nothing changed.
-The redirect carries `did=<what>&user=<id>`, and the notice names the user by a lookup of that id when the page is drawn, never by words from the request; when no user has that id, as after a removal, it says what was done with no name, and a `did` the page does not know says nothing.
+The redirect carries `did=<what>&user=<id>`, a removal's too.
+The page draws the notice only when `user` has the shape of a user's id and the store agrees with the notice as the page is drawn, and it names the user by that lookup, never by words from the request (fix round 1 of task 7, N-I1).
+It reads the store through calls that report a failure (`Store::try_get_user`, and for "Give them to" `Store::try_all_users` and `Store::try_ui_setting`), and draws nothing when one fails, when the store disagrees, or for a `did` the page does not know.
+An address made by hand, a reload or the back button therefore cannot report a change the table does not show.
 
-| `did` | Notice |
-|---|---|
-| `added` | "Jo is added." (good) |
-| `removed` | "The user is removed, with their watchlist." (good) |
-| `role` | "Jo is now an admin." or "Jo is now a user.", by the role the user has (good) |
-| `role-same` | "Jo's role was not changed." (plain) |
-| `password` | "Jo's password is set." (good) |
-| `password-cleared` | "Jo's password is cleared, so they sign in with their Jellyfin password." (good) |
-| `direct` | "Titles added at the debrid service now go on Jo's list." (good) |
-| `direct-same` | "Nothing was changed: titles added at the debrid service still go on Jo's list." (plain) |
-| `unlinked` | "Jo is no longer linked to a Jellyfin account." (good) |
-| `link-same` | "Jo's Jellyfin account was not changed." (plain) |
+| `did` | Notice | Drawn while |
+|---|---|---|
+| `user-added` | "Jo is added." (good) | the user exists |
+| `user-removed` | "The user is removed, with their watchlist." (good) | no user has the id |
+| `role` | "Jo is now an admin." or "Jo is now a user.", by the role the user has (good) | the user exists |
+| `role-same` | "Jo's role was not changed." (plain) | the user exists |
+| `password` | "Jo's password is set." (good) | the user has a password |
+| `password-cleared` | "Jo's password is cleared, so they sign in with their Jellyfin password." (good) | the user has none |
+| `direct` | "Titles added at the debrid service now go on Jo's list." (good) | the user is the one who receives them |
+| `direct-same` | "Nothing was changed: titles added at the debrid service still go on Jo's list." (plain) | the user is the one who receives them |
+| `unlinked` | "Jo is no longer linked to a Jellyfin account." (good) | the user has no link |
+| `link-same` | "Jo's Jellyfin account was not changed." (plain) | the user exists |
 
-With no name they read "The user is added.", "The role is changed.", "The role was not changed.", "The password is set.", "The password is cleared.", "Who receives titles added at the debrid service is changed.", "Nothing was changed.", "The Jellyfin link is taken away." and "The Jellyfin account was not changed.".
+The add and the removal have codes of their own, so a way back that points at the users page cannot pick up a list page's `added` or `removed` and say a user was added.
+"Change" beside a role and "Save" beside "Give them to" decide between a change and none from what they read before it, through the same calls; when that read fails, the change is still made and the redirect carries no notice.
 A link made says what `link_notice` says (below).
 One that a rule refuses shows the page again with status 400, the rule's sentence from `pages::user_error_message` and the name typed into the add form, and changes nothing.
 Removing or demoting the only admin with a password says "The last admin cannot be removed or demoted." when no other admin exists, and "At least one admin must keep a password of their own." when other admins exist without one.
@@ -343,7 +347,7 @@ A link's redirect carries `linked=<id>&finished=<n>&leaving=<m>`, and the page t
 With one title the sentences read "1 title on their list was already finished and has come off it. It is on no other list and leaves the library on 3 Dec."; with several, "3 titles on their list were already finished and have come off it. 2 of them are on no other list and leave the library on 3 Dec." ("1 of them is ... and leaves" for one), and the last sentence is left out when none leaves.
 A user added with a link has their watch state read once, with `jellyfin_sync::sync_user`, straight after `users::add_user`; a new user has no entries to protect.
 When that read fails, the user stays, the redirect carries `unread=<id>`, and the page says their watch state is read at the next sync.
-Either of these two notices shows only for a user who exists and has a Jellyfin link, so a URL made by hand cannot report a link that is not there.
+Like every notice of the page, each of these two is drawn only when the store agrees with it: for a user who exists and has a Jellyfin link, so a URL made by hand cannot report a link that is not there.
 The link's notice says that what the admin did was done, so it is edged in the good colour; the notice of a read that failed is plain (`html::Notice`).
 
 Setting or clearing a password raises the user's credentials version, which ends every session opened before it, so a session opened with a leaked password does not survive the reset.
@@ -470,7 +474,9 @@ A save that goes through redirects to `/ui/settings?saved=<group>`, and the page
 | upgrades | "The upgrade and clean-up settings are saved. They apply from the next run of each job, and the interval from the next wait." |
 | advanced | "The advanced settings are saved. They apply from the next run of each job, the intervals from the next wait, and the first read's size from the next file opened." |
 
-A connection's form that changes nothing saves and tests nothing, and redirects to `/ui/settings?unchanged=<group>`, which says "Nothing in the TMDB settings was changed, so nothing was saved." with the group's name.
+A form that changes nothing saves and tests nothing, and redirects to `/ui/settings?unchanged=<group>`, which says "Nothing in the TMDB settings was changed, so nothing was saved." with the group's name.
+A connection's form judges that by its own rules (below); a group of values judges it under the settings lock, by comparing the record it read with the one the form would make, so its save writes nothing and wakes no job (`a_save_of_values_that_changes_nothing_says_so_and_writes_nothing`).
+Setup's settings screen saves its four groups as one and has no such answer.
 Clearing Jellyfin redirects to `/ui/settings?cleared=jellyfin`, which says "The Jellyfin connection is cleared, and DMM no longer uses Jellyfin."
 Any other query says nothing.
 A save's notice and the cleared one are edged in the good colour, and the notice that nothing changed and the one of a confirmation that is gone are plain.
@@ -739,23 +745,27 @@ The buttons on the library and the watchlist send no `user_id`, so they act on t
 The controls on a title's page send the `user_id` of the entry they change (below).
 A change that succeeds redirects to `back` when `safe_back` accepts it, and to `/ui/watchlist` otherwise.
 Beside the way back its address carries what the change did (finding 33), in `did`, the title, in `title` (`m.<id>` or `s.<id>`, as `http::title_value` writes it), and, for another user's list, whose, in `user`, put on the way back's query by `http::with_fields` in place of any it held, so the notice travels beside the way back and can name only a title, one of a fixed set of things done, and a list.
-Each page a list can be changed on, the library, My watchlist, the search page and a title's page, then draws one notice under its heading (`watchlist::list_notice`, drawn with `html::Notice`), which names the title by a lookup of its record, "Title not known yet" when it has none, and the list by a lookup of the user, "your list" when the address names none or the viewer, and "another user's list" when it names no user there is; a `did` or a `title` the pages do not know says nothing.
+Each page a list can be changed on, the library, My watchlist, the search page and a title's page, then draws one notice under its heading (`watchlist::list_notice`, drawn with `html::Notice`).
+The notice names the title by a lookup of its record, "Title not known yet" for a record with no name, and the list by a lookup of the user, "your list" when the address names none or the viewer.
+It is drawn only when the lists agree with it as the page is drawn, read with `Store::list_snapshot` (fix round 1 of task 7, N-I1), so a link sent to someone, a reload or the back button cannot say a title is on a list it has left or is kept when it is not.
+A title with no record, a `user` that is not shaped as a user's id (`users::is_user_id`) or names no user, a read that fails, and a `did` or a `title` the pages do not know draw nothing.
 The notice is in the good colour when the change was made, and plain when it found nothing to change:
 
-| `did` | Notice |
-|---|---|
-| `added` | "Northern Lights is on your list." (good) |
-| `back` | "Northern Lights is back on your list.", for a title that had left the list (good) |
-| `removed` | "Northern Lights is off your list." (good) |
-| `kept` | "Northern Lights is kept forever." (good) |
-| `unkept` | "Northern Lights is no longer kept forever." (good) |
-| `had` | "Northern Lights was already on your list." (plain) |
-| `absent` | "Northern Lights is not on your list.", for a removal or a keep of a title not on it (plain) |
-| `already-kept` | "Northern Lights was already kept forever." (plain) |
-| `not-kept` | "Northern Lights was not kept forever." (plain) |
+| `did` | Notice | Drawn while the user's entry for the title |
+|---|---|---|
+| `added` | "Northern Lights is on your list." (good) | is there |
+| `back` | "Northern Lights is back on your list.", for a title that had left the list (good) | is there |
+| `removed` | "Northern Lights is off your list." (good) | is not there |
+| `kept` | "Northern Lights is kept forever." (good) | is there and kept forever |
+| `unkept` | "Northern Lights is no longer kept forever." (good) | is there and not kept forever |
+| `had` | "Northern Lights was already on your list, so nothing changed." (plain) | is there |
+| `absent` | "Northern Lights is not on your list, so nothing changed.", for a removal or a keep of a title not on it (plain) | is not there |
+| `already-kept` | "Northern Lights was already kept forever, so nothing changed." (plain) | is there and kept forever |
+| `not-kept` | "Northern Lights was not kept forever, so nothing changed." (plain) | is there and not kept forever |
 
-An admin's change of Jo's list reads "Jo's list" in place of "your list", and its keeps end "… kept forever on Jo's list.".
-The route reads the user's entry and the titles that left their list before the change to know which it was; what it writes, and what a refusal says, are as before.
+An admin's change of Jo's list reads "Jo's list" in place of "your list", and its keeps end "kept forever on Jo's list".
+The route decides which it was under `users::user_changes_guard`, the lock the change is made under, from the lists read with `Store::list_snapshot`: an add from the snapshot it already reads there, whose left records tell `back` from `added`, and a removal or a keep from one read just before it.
+When a removal's or a keep's read fails, the change is still made and the way back carries no notice; what the route writes, and what a refusal says, are as before.
 A store failure answers 500 with "The change could not be saved. Try again.", and the store's own text goes to the log at warn.
 
 Every change goes through `Store::apply_list_changes`, which keeps the leaving table and the left records right (`store.md`).
@@ -1033,7 +1043,11 @@ The stylesheet has no gradient and no shadow (`the_stylesheet_has_no_gradient_an
 A button is plain unless it is a screen's one main action, class `primary`, filled with the accent (Sign in, Search, the add of a title's page, the button that takes a setup step forward, and the confirmation of a move), or the confirmation of something that deletes, class `deletes`, filled with the problem colour (removing a user).
 A button held down (`button:active`) takes `--bg-bar` with its words in `--text`, filled or plain, and nothing moves; a button marked as one that cannot be pressed (`aria-disabled="true"`) shows no press, and the pointer over it is `progress`.
 The Settings, users and Finished titles pages, and the library, My watchlist, the search page and a title's page, draw the notice that follows a change with `html::Notice`: one that says what the person did was done has the class `good` and an edge in the good colour, and any other is plain.
-Every press that changes something comes back with one, announced (`role="status"`), under the page's heading; on a title's page, whose parts stand in a grid of named areas, it has an area of its own, `notice`, under the name, across the width on a phone, which takes no room when there is none.
+The presses answered with a notice are every change made on the users page, the Settings page's saves, "Take these off the lists" on the Finished titles page and every change to a list, from a card, a title's page or "Put back"; each comes back with one, announced (`role="status"`), under the page's heading.
+Other presses that change something come back with none: the Settings page's "Dismiss", which takes the line of a finished move away, setup's "Add user", "Remove" and "Put everything with no list on mine", whose screen shows the change itself, and an admin's removal of themselves, which signs them out.
+The notices of the users page and of a change to a list are drawn only when the store agrees with them as the page is drawn, and not when it disagrees or cannot be read (under "Users" and "Watchlist page and list routes" above), so a reload, the back button or an address made by hand cannot draw one that is not so.
+On a title's page, whose parts stand in a grid of named areas, the notice has an area of its own, `notice`, under the name, across the width on a phone, which takes no room when there is none.
+A notice breaks a long word anywhere (`overflow-wrap: anywhere`), since it can hold a user's name or a title's.
 Setup's notice that the Jellyfin links were taken away and the Settings page's line about a move are plain too.
 `app.js` also switches the title list between its views, loads what is available on a title's page (under "A title's page" above), and stops a form being sent twice, so a double click on "Sign in" counts as one attempt.
 A form that waits on another service (under "Forms that wait" above) says so while it waits (finding 6 of the audit).
@@ -1078,7 +1092,7 @@ The browser suite loads the pages in Chromium, Firefox and WebKit, so it also ch
 Its specs are in `ui-tests/`, and `browser.rs`, a test-only module (`#[cfg(test)] mod browser`), serves the pages they load; `docs/development.md` says how to run it.
 
 `browser.rs` holds one ignored test, `the_pages_work_in_real_browsers`, which builds the suite's Docker image and runs Playwright in it against a control endpoint on loopback.
-A spec file asks that endpoint for a fresh scenario before its first test in each worker, with `POST /scenario/household`, `POST /scenario/household-jellyfin`, `POST /scenario/setup` or `POST /scenario/setup-reading`, so it starts from a known state whatever ran before it and in whichever browser.
+A spec file asks that endpoint for a fresh scenario before its first test in each worker, with `POST /scenario/household`, `POST /scenario/household-jellyfin`, `POST /scenario/household-moved`, `POST /scenario/setup` or `POST /scenario/setup-reading`, so it starts from a known state whatever ran before it and in whichever browser.
 The answer is JSON that always holds the scenario's address.
 For the household it also holds the users with their ids and passwords, a session for the admin and one for a member, each title's page and name and the names of the users who list it, and the three searches; for the household with Jellyfin also the Jellyfin account each user can be linked to, who is linked, and the longest account name; for setup, the stored Trakt name and the film its finished titles screen offers.
 A scenario lives until the run ends, or until a spec that is done with it sends `POST /end/{port}` with the port of its pages, which closes every port the scenario opened, its stubs' among them, and every connection they accepted, so that what it holds is freed; the walk of finding 12, which starts a scenario for each press, ends each one (`an_ended_scenario_closes_every_port_it_started`).
@@ -1171,19 +1185,27 @@ Finding 11, at 320, 360, 480, 600, 768, 769, 900 and 1024 pixels, 769 being the 
 On the two desktops, finding 11's fourth spec measures the users table with and without the Jellyfin column at 769 and 1024 pixels: at 769 each row is a table's row and the table does not scroll inside its box, the window it needs at its narrowest is no wider than 769, each select that links a Jellyfin account offers the thirty-character name and is no wider than its greatest width, and James's linked name, drawn above his select, can be drawn no wider than that; its file keeps the table's narrowest and widest widths and the windows they need (under "Page frame" above).
 Finding 22: on setup's connections screen the API token's field is at most 20 rem wide, as on the Settings page, and no wider than there on a desktop, a group's fields are no wider than a section of the Settings page, its "Set" badge has a one-pixel frame, the note at the top is in the caution colour, and a field the screen refuses has an edge and a one-pixel outline in the problem colour.
 The users page of the household with Jellyfin is among the pages the survey visits, so its Jellyfin column, its link forms, "Clear password" and the Jellyfin account of the form that adds a user are measured with every other page.
+The `household-moved` scenario is the household after a move of the library to another account has finished, 3 releases brought over and 1 given up, as `account_move::save_state` leaves it, so the Settings page draws the move's line and its "Dismiss", which no other scenario draws; its Settings page is among the pages the survey visits.
 The spec for finding 13 checks that no page, in light or in dark, has more than one filled button, and that sign-in, Search, a title's page the admin does not list, setup's admin step and the two confirmation pages each have theirs.
 A screenshot spec saves every page of the scenarios in each project, in light and in dark, and on the two desktops the two users pages, the Finished titles page and setup's library step also at 768 and 1024 pixels.
 It also saves each page that draws the notice of a change with one, after a change made with one of its own buttons in a household of its own: the library's Leaving filter, My watchlist, the search page, a title's page and the users page.
-The specs that go through every page visit them in one tab (`ui-tests/lib/survey.js`): the sign-in page, every page of the household as its admin, the page an unknown address answers, the page that confirms removing Jo, reached by its link on the users page, and the one that confirms a move, reached by saving `tbmove-another`, then the users page of a fresh household with Jellyfin as its admin, the two pages a member of the household sees differently, every setup screen, and setup's library step during the first read.
+The specs that go through every page visit them in one tab (`ui-tests/lib/survey.js`): the sign-in page, every page of the household as its admin, the page an unknown address answers, the page that confirms removing Jo, reached by its link on the users page, and the one that confirms a move, reached by saving `tbmove-another`, then the users page of a fresh household with Jellyfin as its admin, the Settings page of a household whose move has finished, the two pages a member of the household sees differently, every setup screen, and setup's library step during the first read.
 They take that last page without its `Refresh` header, so it does not load again under a measurement.
 Each page of that survey (`STOPS`) also says how to show it from a fresh scenario, and the survey walks the list in one tab.
 
-The walk of finding 12 (`clickthrough.spec.js`) opens each page the survey visits and presses every link, button and submit button the page draws, each once, from a scenario of its own that nothing else has touched; `docs/clickthrough.md` is the record of what each did, and a whole run of the suite fails when its record differs from that page.
-It finds the controls on the page as it is drawn, and holds their number to the page's HTML, less a title's availability link, which the script replaces with its answer, so a control a page gains is pressed without anyone adding it.
+The walk of finding 12 (`clickthrough.spec.js`) opens each page the survey visits and presses every control the page draws, each once, from a scenario of its own that nothing else has touched; `docs/clickthrough.md` is the record of what each did, and a whole run of the suite fails when its record differs from that page.
+A control is a link with an address, a button, an `input` of type `submit`, `image`, `button` or `reset`, a `summary`, or anything else given the role of a button (`CONTROLS` in `lib/walk.js`); the pages draw only the first three today.
+It finds the controls on the page as it is drawn, once the page has settled, and holds their number to the same count of the page's HTML, less a title's availability link, which the script replaces with its answer, so a control a page gains is pressed without anyone adding it.
+A control drawn only in a state no page of the survey shows is outside the walk; "Dismiss" after a finished move was one, and the survey's Settings page of the `household-moved` scenario now shows it.
 The frame of a page, its navigation with "Sign out" and its footer, is pressed on the first page of each scenario and person the survey visits, and every other page of theirs must draw the same frame, the same controls with the same words and addresses.
 It presses with the pointer on the desktops and with a tap on the phones, in light in all four projects: a theme changes nothing a press does, and the surveys look at every page in both.
 A form is sent as the page draws it, but for the empty text boxes the spec names (the admin's name and password on sign-in, a search, a new user, a password to set, setup's admin) and a select that must have a choice and has none.
-A press fails it when it cannot be made, when anything answers 500 or more, when the page it leads to has no heading, when a link leads to an address that does not exist, when the console shows an error, a request is refused or fails, the content security policy refuses something, or a request leaves loopback while it is pressed, and when the page it leads to says nothing of what the control's words promise, by a check the spec holds for each handler: a change of a list must come back with a notice in the good colour that names the title, and a change on the users page with a notice.
+A press fails it when it cannot be made, when anything answers 500 or more, when the page it leads to has no heading, when a link leads to an address that does not exist, when the console shows an error, a request is refused or fails, the content security policy refuses something, or a request would leave loopback while it is pressed, and when the page it leads to says nothing of what the control's words promise, by a check the spec holds for each handler.
+A change of a list must come back with a notice in the good colour that names the title; a change on the users page, a save on the Settings page and "Take these off the lists" with a notice; and each such notice must differ from the one the page showed before the press.
+A press on the users page must also lead back to the users page, and setup's "Add user" and "Remove" to its users step; a user added must be in the table and one removed gone from it; setup's "Back" must lead to the step `Setup::previous` goes back to, by the step the press was made on; and "Dismiss" must lead to the Settings page without the move's line.
+A search that TMDB does not answer is kept as refused.
+The walk routes every request: one to an address that is not loopback is refused before it leaves, kept, and fails the press that made it, or the page's test when no press did.
+The other specs share no fixture this could go in, and they do not route their requests; the pages' content security policy lets a page load nothing and send no form to another address.
 A press refused for a reason the page gives is kept and does not fail, and a link that leaves the pages, TMDB's on the About page, is kept with where it leads and never followed.
 The walk cannot stand for a real phone, since the phones are a desktop engine with a phone's screen and touch, nor for a screen reader, which it does not run; and it never goes back in a browser's history, so the back-forward cache is not part of it, where the spec of finding 6 sends the event a page brought back from that cache receives.
 It sends each form once, as drawn, and so tries no other choice and no wrong words.

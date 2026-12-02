@@ -719,7 +719,9 @@ pub(super) async fn post_settings(ui: &UiService, mut s: Setup, form: &Form) -> 
         })
         .await;
     match saved {
-        Ok(()) => {
+        // The change above never refuses as unchanged, which only the Settings page's saves of one
+        // group do; values that are as stored are as good as saved.
+        Ok(()) | Err(SettingsNotChanged::Refused(GroupRefusal::Unchanged)) => {
             info!("Setup saved the quality, library, upgrade and advanced settings");
             s.draft.settings_done = true;
             save(ui, &s.draft).await

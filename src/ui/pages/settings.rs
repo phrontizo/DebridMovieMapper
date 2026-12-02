@@ -1198,6 +1198,9 @@ async fn save(ctx: &Ctx, values: Values, form: &Form) -> Response<Body> {
             };
             show(ctx, StatusCode::BAD_REQUEST, None, Some(refused)).await
         }
+        Err(SettingsNotChanged::Refused(GroupRefusal::Unchanged)) => {
+            redirect(&format!("{SETTINGS}?unchanged={}", group.slug()))
+        }
         Err(SettingsNotChanged::Refused(
             refusal @ (GroupRefusal::Stale | GroupRefusal::Unmarked),
         )) => {
@@ -1242,6 +1245,9 @@ pub(crate) enum GroupRefusal {
     Stale,
     /// The form carried no fingerprint, or an empty one ([`carries_no_fingerprint`], 409).
     Unmarked,
+    /// The form's values would leave the record as it is, so nothing is written and the page says
+    /// that nothing was changed.
+    Unchanged,
 }
 
 /// The answer when a save could not read or write the record, or build a client: nothing was
@@ -1282,7 +1288,12 @@ async fn change_group<T: Send + 'static>(
                 if drawn_stale(group, drawn.as_deref(), s) {
                     return Err(GroupRefusal::Stale);
                 }
-                change(s, values).map_err(GroupRefusal::Fields)
+                let before = s.clone();
+                change(s, values).map_err(GroupRefusal::Fields)?;
+                if *s == before {
+                    return Err(GroupRefusal::Unchanged);
+                }
+                Ok(())
             })
             .await
         }
@@ -1913,6 +1924,30 @@ mod tests {
             "{body}"
         );
         assert_page_wording(&body);
+    }
+
+    /// Fix round 1: a save of values that would leave the record as it is writes nothing, wakes
+    /// no job, and the page says plainly that nothing was changed, as a save of a connection does.
+    #[tokio::test]
+    async fn a_save_of_values_that_changes_nothing_says_so_and_writes_nothing() {
+        let f = fixture().await;
+        let form = "max_resolution=2160p&audio_language=ENG&subtitle_language=en&prefer_hdr=on";
+        let resp = f.post_as_drawn("/ui/settings/quality", form).await;
+        assert_eq!(location(&resp), "/ui/settings?saved=quality");
+        let before = f.stored().await;
+        let changed = f.app.config.changed();
+        let resp = f.post_as_drawn("/ui/settings/quality", form).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), "/ui/settings?unchanged=quality");
+        assert_eq!(f.stored().await, before);
+        assert!(!changed.has_changed().unwrap(), "no job is woken");
+        let (_, body) = f.get(location(&resp)).await;
+        assert!(
+            body.contains(
+                r#"<p class="notice" role="status">Nothing in the quality settings was changed, so nothing was saved.</p>"#
+            ),
+            "{body}"
+        );
     }
 
     #[tokio::test]

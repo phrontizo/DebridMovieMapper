@@ -41,18 +41,21 @@ test('every form that waits on another service posts and redirects, in the house
   const putBack = await answer(page, 'POST', '/ui/list/add', () =>
     page.locator('.left').getByRole('button', { name: 'Put back' }).first().click(),
   );
-  // Back to the watchlist, with what the change did beside it (finding 33).
-  expect(putBack.status).toBe(303);
-  expect(putBack.location).toMatch(/^\/ui\/watchlist\?did=back&title=[ms]\.\d+$/);
+  // Back to the watchlist, with what the change did beside it (finding 33). The one title the
+  // watchlist offers to put back is the one leaving.
+  const value = (path) => path.replace(/^\/ui\/title\/([ms])\/(\d+)$/, '$1.$2');
+  expect(putBack).toEqual({ status: 303, location: `/ui/watchlist?did=back&title=${value(h.titles.leaving.path)}` });
 
-  // "Add to the list of" on the page of a title Alex alone lists, onto another user's list.
+  // "Add to the list of" on the page of a title Alex alone lists, onto the list of the user its
+  // select offers first, James.
   await page.goto(at(h, h.titles.kept.path));
   const addedFor = await answer(page, 'POST', '/ui/list/add', () =>
     page.locator('form.add-for').getByRole('button', { name: 'Add' }).click(),
   );
-  expect(addedFor.status).toBe(303);
-  const kept = h.titles.kept.path.replace(/^\/ui\/title\/([ms])\/(\d+)$/, '$1.$2');
-  expect(addedFor.location).toMatch(new RegExp(`^${h.titles.kept.path}\\?did=added&title=${kept.replace('.', '\\.')}&user=[0-9a-f]{16}$`));
+  expect(addedFor).toEqual({
+    status: 303,
+    location: `${h.titles.kept.path}?did=added&title=${value(h.titles.kept.path)}&user=${h.users.other.id}`,
+  });
 
   await page.goto(at(h, '/ui/settings'));
   await page.getByLabel('TMDB API key').fill('k-typed');

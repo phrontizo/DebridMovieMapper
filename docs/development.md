@@ -292,12 +292,13 @@ Each run first deletes the screenshots, the measurements and the record of every
 It has a test for each page of the survey (`STOPS` in `lib/survey.js`), which presses every control of that page once, each from a scenario of its own.
 It walks in light only: a theme changes nothing a press does, and the surveys look at every page in both themes.
 The page's frame, the navigation with "Sign out" and the footer, is pressed on the first page of each scenario and person, and each other page of theirs is held to draw the same frame, by the words and addresses of its controls, rather than pressed again.
-Each test keeps a part, `measure/clickthrough/<project>/<page>.json`, and once the run is over Playwright's global teardown, `lib/record.js`, joins each project's parts into `measure/clickthrough-<project>.json` and writes `target/ui-tests/clickthrough.md` from them.
-For each press the file keeps the page, the control's kind, words and what it stands beside, what was sent (the method, the path with a user's id as their name, and the names of the fields, never their values), the fields the walk typed in or chose, the status of each answer, where the browser ended up, the page's heading, setup's step, notice and refusal there, the check the walk made and how the press ended, and how long it took.
+Each test keeps a part, `measure/clickthrough/<project>/NN-<page>.json`, where `NN` is the page's place in the survey, and once the run is over Playwright's global teardown, `lib/record.js`, joins each project's parts into `measure/clickthrough-<project>.json` and writes `target/ui-tests/clickthrough.md` from them.
+For each press the file keeps the page, the control's kind, its whole words and what it stands beside, what was sent (the method, the path with a user's id as their name, and the names of the fields, never their values), the fields the walk typed in or chose, the status of each answer, where the browser ended up, the page's heading, setup's step, notice and refusal there, the check the walk made and how the press ended, and how long it took.
 The four projects' records must agree, so the page is one record for all of them; where one differs, the teardown writes `clickthrough-differences.txt`, which says where, and fails the run.
 
 `docs/clickthrough.md` is that page, generated and never edited by hand.
 It names no run, and writes each date a page shows as `{date}`, since such a date is reckoned from the day of the run, so it is the same from run to run.
+It writes the dates first and then cuts a control's words to 80 characters and what it stands beside to 60, at the end of a word and with "…" where it cut, so a day of one digit or two moves no cut (`specs/record.spec.js`).
 A whole run of the suite, with no `UI_TESTS_ARGS`, fails when its record differs from `docs/clickthrough.md`, and says how to see the difference and bring the page up to date; a run of a part of the suite says that it did not compare its record.
 The check is in the browser suite, the Rust test's last step after Playwright's run, and not in the unit tests, which have no record to compare.
 To make the page again, run the whole suite and copy the page it writes over the old one:
@@ -317,9 +318,9 @@ docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD":/w dmm-ui-te
 To run part of the suite while working, put Playwright's arguments in `UI_TESTS_ARGS`.
 The value is split at spaces and no quotes are read, so each argument must hold no space.
 `UI_TESTS_ARGS='--project=firefox lists.spec.js' cargo test --lib ui::browser -- --ignored --show-output` runs one spec in one browser, `UI_TESTS_ARGS=--project=iphone` one browser, and `UI_TESTS_ARGS=--grep=second.press` the tests whose title matches a regular expression, with a dot where the title has a space.
-The whole suite runs in about 11 minutes on a machine of eight cores, six browsers at a time, and its 616 tests add up to about 61 minutes (3,672 seconds on 1 December 2026, the sum of each test's `duration` in `results.json`), of which the walk takes 1,534: 311 in `chromium`, 487 in `firefox`, 465 in `iphone` and 272 in `android`.
-The tests are slower when six browsers share the cores, so that sum is no guide to two browsers at a time, which is what a machine of four cores, like a hosted CI runner, runs: on this machine `UI_TESTS_ARGS=--workers=2` ran the whole suite in 12.7 minutes, its tests adding up to 1,493 seconds.
-Playwright stops a run that takes more than 45 minutes, which leaves room for a runner's cores to be about three and a half times slower than this machine's.
+The whole suite runs in about 12 minutes on a machine of eight cores, six browsers at a time, and its 632 tests add up to about 67 minutes (4,036 seconds on 1 December 2026, the sum of each test's `duration` in `results.json`), of which the walk takes 1,820: 411 in `chromium`, 558 in `firefox`, 513 in `iphone` and 338 in `android`.
+The tests are slower when six browsers share the cores, so that sum is no guide to two browsers at a time, which is what a machine of four cores, like a hosted CI runner, runs: on this machine `UI_TESTS_ARGS=--workers=2` ran the whole suite in 13.6 minutes, its tests adding up to 1,604 seconds, the walk's to 625.
+Playwright stops a run that takes more than 45 minutes, which leaves room for a runner's cores to be about three times slower than this machine's.
 
 The specs of the audit's findings 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13 and 22 carry the finding's number in their title; the walk, finding 12's, keeps the record above.
 Each keeps what it measured and checks that it measured something before its final assertion.

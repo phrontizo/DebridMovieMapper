@@ -14,7 +14,7 @@ Each table is a page and each row a control.
 "Result" says whether the press did what its words promise, by the check the walk makes for it, whether it was refused for a reason the page gives, or whether it failed.
 A link that leaves the pages is listed with where it leads, and not followed.
 
-43 pages, 533 controls on them, 296 presses.
+44 pages, 549 controls on them, 312 presses.
 
 ## signin
 
@@ -45,11 +45,11 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Link "Leaving" | GET /ui/library?show=leaving | 200 | /ui/library?show=leaving | "Library" | Done: shows the page it names |
 | Button "Grid" | nothing |  | /ui/library | "Library" | Done: shows the titles in its view |
 | Button "Rows" | nothing |  | /ui/library | "Library" | Done: shows the titles in its view |
-| Link "Deep FieldFetching" (Deep Field (2025), hidden from a screen reader) | GET /ui/title/s/204 | 200 | /ui/title/s/204 | "Deep Field (2025)" | Done: shows the page it names |
+| Link "Deep Field Fetching" (Deep Field (2025), hidden from a screen reader) | GET /ui/title/s/204 | 200 | /ui/title/s/204 | "Deep Field (2025)" | Done: shows the page it names |
 | Link "Deep Field" (Deep Field (2025)) | GET /ui/title/s/204 | 200 | /ui/title/s/204 | "Deep Field (2025)" | Done: shows the page it names |
 | Button "Keep forever" (Deep Field (2025)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=s.204 | "Library"; notice: "Deep Field is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Deep Field (2025)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=s.204 | "Library"; notice: "Deep Field is off your list." | Done: says the title is off the list |
-| Link "EvergreenKept" (Evergreen (2012), hidden from a screen reader) | GET /ui/title/m/105 | 200 | /ui/title/m/105 | "Evergreen (2012)" | Done: shows the page it names |
+| Link "Evergreen Kept" (Evergreen (2012), hidden from a screen reader) | GET /ui/title/m/105 | 200 | /ui/title/m/105 | "Evergreen (2012)" | Done: shows the page it names |
 | Link "Evergreen" (Evergreen (2012)) | GET /ui/title/m/105 | 200 | /ui/title/m/105 | "Evergreen (2012)" | Done: shows the page it names |
 | Button "Stop keeping" (Evergreen (2012)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=unkept&title=m.105 | "Library"; notice: "Evergreen is no longer kept forever." | Done: says the title is no longer kept forever |
 | Button "Remove" (Evergreen (2012)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.105 | "Library"; notice: "Evergreen is off your list." | Done: says the title is off the list |
@@ -57,7 +57,7 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Link "Harbour Lights" (Harbour Lights (2014)) | GET /ui/title/s/201 | 200 | /ui/title/s/201 | "Harbour Lights (2014)" | Done: shows the page it names |
 | Button "Keep forever" (Harbour Lights (2014)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=s.201 | "Library"; notice: "Harbour Lights is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Harbour Lights (2014)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=s.201 | "Library"; notice: "Harbour Lights is off your list." | Done: says the title is off the list |
-| Link "Lost SignalNot found yet" (Lost Signal (2003), hidden from a screen reader) | GET /ui/title/m/104 | 200 | /ui/title/m/104 | "Lost Signal (2003)" | Done: shows the page it names |
+| Link "Lost Signal Not found yet" (Lost Signal (2003), hidden from a screen reader) | GET /ui/title/m/104 | 200 | /ui/title/m/104 | "Lost Signal (2003)" | Done: shows the page it names |
 | Link "Lost Signal" (Lost Signal (2003)) | GET /ui/title/m/104 | 200 | /ui/title/m/104 | "Lost Signal (2003)" | Done: shows the page it names |
 | Button "Keep forever" (Lost Signal (2003)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.104 | "Library"; notice: "Lost Signal is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Lost Signal (2003)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.104 | "Library"; notice: "Lost Signal is off your list." | Done: says the title is off the list |
@@ -65,10 +65,10 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Link "Night Ferry" (Night Ferry (2015)) | GET /ui/title/m/110 | 200 | /ui/title/m/110 | "Night Ferry (2015)" | Done: shows the page it names |
 | Button "Keep forever" (Night Ferry (2015)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.110 | "Library"; notice: "Night Ferry is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Night Ferry (2015)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.110 | "Library"; notice: "Night Ferry is off your list." | Done: says the title is off the list |
-| Link "Northern LightsLeaving {date}" (Northern Lights (2016), hidden from a screen reader) | GET /ui/title/m/102 | 200 | /ui/title/m/102 | "Northern Lights (2016)" | Done: shows the page it names |
+| Link "Northern Lights Leaving {date}" (Northern Lights (2016), hidden from a screen reader) | GET /ui/title/m/102 | 200 | /ui/title/m/102 | "Northern Lights (2016)" | Done: shows the page it names |
 | Link "Northern Lights" (Northern Lights (2016)) | GET /ui/title/m/102 | 200 | /ui/title/m/102 | "Northern Lights (2016)" | Done: shows the page it names |
 | Button "Add to my list" (Northern Lights (2016)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=back&title=m.102 | "Library"; notice: "Northern Lights is back on your list." | Done: says the title is on the list |
-| Link "Paper KitesFetching" (Paper Kites (2021), hidden from a screen reader) | GET /ui/title/m/103 | 200 | /ui/title/m/103 | "Paper Kites (2021)" | Done: shows the page it names |
+| Link "Paper Kites Fetching" (Paper Kites (2021), hidden from a screen reader) | GET /ui/title/m/103 | 200 | /ui/title/m/103 | "Paper Kites (2021)" | Done: shows the page it names |
 | Link "Paper Kites" (Paper Kites (2021)) | GET /ui/title/m/103 | 200 | /ui/title/m/103 | "Paper Kites (2021)" | Done: shows the page it names |
 | Button "Add to my list" (Paper Kites (2021)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.103 | "Library"; notice: "Paper Kites is on your list." | Done: says the title is on the list |
 | Link "Slow Rivers" (Slow Rivers (2022), hidden from a screen reader) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
@@ -82,10 +82,10 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Link "Static" (Static (2018)) | GET /ui/title/m/109 | 200 | /ui/title/m/109 | "Static (2018)" | Done: shows the page it names |
 | Button "Keep forever" (Static (2018)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.109 | "Library"; notice: "Static is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Static (2018)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.109 | "Library"; notice: "Static is off your list." | Done: says the title is off the list |
-| Link "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every " (The Extraordinarily Long and Winding Chronicle of the Family, hidden from a screen reader) | GET /ui/title/m/107 | 200 | /ui/title/m/107 | "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives (2017)" | Done: shows the page it names |
-| Link "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every " (The Extraordinarily Long and Winding Chronicle of the Family) | GET /ui/title/m/107 | 200 | /ui/title/m/107 | "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives (2017)" | Done: shows the page it names |
-| Button "Add to my list" (The Extraordinarily Long and Winding Chronicle of the Family) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.107 | "Library"; notice: "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives is on your list." | Done: says the title is on the list |
-| Link "The Lighthouse TrilogyCollection" (The Lighthouse Trilogy (2001), hidden from a screen reader) | GET /ui/title/m/106 | 200 | /ui/title/m/106 | "The Lighthouse Trilogy (2001)" | Done: shows the page it names |
+| Link "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every…" (The Extraordinarily Long and Winding Chronicle of the Family…, hidden from a screen reader) | GET /ui/title/m/107 | 200 | /ui/title/m/107 | "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives (2017)" | Done: shows the page it names |
+| Link "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every…" (The Extraordinarily Long and Winding Chronicle of the Family…) | GET /ui/title/m/107 | 200 | /ui/title/m/107 | "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives (2017)" | Done: shows the page it names |
+| Button "Add to my list" (The Extraordinarily Long and Winding Chronicle of the Family…) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.107 | "Library"; notice: "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives is on your list." | Done: says the title is on the list |
+| Link "The Lighthouse Trilogy Collection" (The Lighthouse Trilogy (2001), hidden from a screen reader) | GET /ui/title/m/106 | 200 | /ui/title/m/106 | "The Lighthouse Trilogy (2001)" | Done: shows the page it names |
 | Link "The Lighthouse Trilogy" (The Lighthouse Trilogy (2001)) | GET /ui/title/m/106 | 200 | /ui/title/m/106 | "The Lighthouse Trilogy (2001)" | Done: shows the page it names |
 | Button "Add to my list" (The Lighthouse Trilogy (2001)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.106 | "Library"; notice: "The Lighthouse Trilogy is on your list." | Done: says the title is on the list |
 | Link "The Quiet Harbour" (The Quiet Harbour (2019), hidden from a screen reader) | GET /ui/title/m/101 | 200 | /ui/title/m/101 | "The Quiet Harbour (2019)" | Done: shows the page it names |
@@ -115,7 +115,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 | Link "Leaving" | GET /ui/library?show=leaving | 200 | /ui/library?show=leaving | "Library" | Done: shows the page it names |
 | Button "Grid" | nothing |  | /ui/library?show=leaving | "Library" | Done: shows the titles in its view |
 | Button "Rows" | nothing |  | /ui/library?show=leaving | "Library" | Done: shows the titles in its view |
-| Link "Northern LightsLeaving {date}" (Northern Lights (2016), hidden from a screen reader) | GET /ui/title/m/102 | 200 | /ui/title/m/102 | "Northern Lights (2016)" | Done: shows the page it names |
+| Link "Northern Lights Leaving {date}" (Northern Lights (2016), hidden from a screen reader) | GET /ui/title/m/102 | 200 | /ui/title/m/102 | "Northern Lights (2016)" | Done: shows the page it names |
 | Link "Northern Lights" (Northern Lights (2016)) | GET /ui/title/m/102 | 200 | /ui/title/m/102 | "Northern Lights (2016)" | Done: shows the page it names |
 | Button "Add to my list" (Northern Lights (2016)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?show=leaving&did=back&title=m.102 | "Library"; notice: "Northern Lights is back on your list." | Done: says the title is on the list |
 
@@ -136,15 +136,15 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 | Link "Slow Rivers" (Slow Rivers (2022)) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
 | Button "Keep forever" (Slow Rivers (2022)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.202 | "My watchlist"; notice: "Slow Rivers is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Slow Rivers (2022)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.202 | "My watchlist"; notice: "Slow Rivers is off your list." | Done: says the title is off the list |
-| Link "Deep FieldFetching" (Deep Field (2025), hidden from a screen reader) | GET /ui/title/s/204 | 200 | /ui/title/s/204 | "Deep Field (2025)" | Done: shows the page it names |
+| Link "Deep Field Fetching" (Deep Field (2025), hidden from a screen reader) | GET /ui/title/s/204 | 200 | /ui/title/s/204 | "Deep Field (2025)" | Done: shows the page it names |
 | Link "Deep Field" (Deep Field (2025)) | GET /ui/title/s/204 | 200 | /ui/title/s/204 | "Deep Field (2025)" | Done: shows the page it names |
 | Button "Keep forever" (Deep Field (2025)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.204 | "My watchlist"; notice: "Deep Field is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Deep Field (2025)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.204 | "My watchlist"; notice: "Deep Field is off your list." | Done: says the title is off the list |
-| Link "EvergreenKept" (Evergreen (2012), hidden from a screen reader) | GET /ui/title/m/105 | 200 | /ui/title/m/105 | "Evergreen (2012)" | Done: shows the page it names |
+| Link "Evergreen Kept" (Evergreen (2012), hidden from a screen reader) | GET /ui/title/m/105 | 200 | /ui/title/m/105 | "Evergreen (2012)" | Done: shows the page it names |
 | Link "Evergreen" (Evergreen (2012)) | GET /ui/title/m/105 | 200 | /ui/title/m/105 | "Evergreen (2012)" | Done: shows the page it names |
 | Button "Stop keeping" (Evergreen (2012)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=unkept&title=m.105 | "My watchlist"; notice: "Evergreen is no longer kept forever." | Done: says the title is no longer kept forever |
 | Button "Remove" (Evergreen (2012)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.105 | "My watchlist"; notice: "Evergreen is off your list." | Done: says the title is off the list |
-| Link "Lost SignalNot found yet" (Lost Signal (2003), hidden from a screen reader) | GET /ui/title/m/104 | 200 | /ui/title/m/104 | "Lost Signal (2003)" | Done: shows the page it names |
+| Link "Lost Signal Not found yet" (Lost Signal (2003), hidden from a screen reader) | GET /ui/title/m/104 | 200 | /ui/title/m/104 | "Lost Signal (2003)" | Done: shows the page it names |
 | Link "Lost Signal" (Lost Signal (2003)) | GET /ui/title/m/104 | 200 | /ui/title/m/104 | "Lost Signal (2003)" | Done: shows the page it names |
 | Button "Keep forever" (Lost Signal (2003)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.104 | "My watchlist"; notice: "Lost Signal is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Lost Signal (2003)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.104 | "My watchlist"; notice: "Lost Signal is off your list." | Done: says the title is off the list |
@@ -164,7 +164,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 | Link "Harbour Lights" (Harbour Lights (2014)) | GET /ui/title/s/201 | 200 | /ui/title/s/201 | "Harbour Lights (2014)" | Done: shows the page it names |
 | Button "Keep forever" (Harbour Lights (2014)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.201 | "My watchlist"; notice: "Harbour Lights is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Harbour Lights (2014)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.201 | "My watchlist"; notice: "Harbour Lights is off your list." | Done: says the title is off the list |
-| Button "Put back" (Northern Lights You removed it on {date}. It is on no list a) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=back&title=m.102 | "My watchlist"; notice: "Northern Lights is back on your list." | Done: says the title is on the list |
+| Button "Put back" (Northern Lights You removed it on {date}. It is on no list…) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=back&title=m.102 | "My watchlist"; notice: "Northern Lights is back on your list." | Done: says the title is on the list |
 
 ## search
 
@@ -189,17 +189,17 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 | Link "The Quiet Harbour" (The Quiet Harbour (2019)) | GET /ui/title/m/101 | 200 | /ui/title/m/101 | "The Quiet Harbour (2019)" | Done: shows the page it names |
 | Button "Keep forever" (The Quiet Harbour (2019)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/search?q=harbour&did=kept&title=m.101 | "Search"; notice: "The Quiet Harbour is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (The Quiet Harbour (2019)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/search?q=harbour&did=removed&title=m.101 | "Search"; notice: "The Quiet Harbour is off your list." | Done: says the title is off the list |
-| Link "Harbour MasterNot in the library" (Harbour Master (2018), hidden from a screen reader) | GET /ui/title/m/301 | 200 | /ui/title/m/301 | "Harbour Master (2018)" | Done: shows the page it names |
+| Link "Harbour Master Not in the library" (Harbour Master (2018), hidden from a screen reader) | GET /ui/title/m/301 | 200 | /ui/title/m/301 | "Harbour Master (2018)" | Done: shows the page it names |
 | Link "Harbour Master" (Harbour Master (2018)) | GET /ui/title/m/301 | 200 | /ui/title/m/301 | "Harbour Master (2018)" | Done: shows the page it names |
 | Button "Add to my list" (Harbour Master (2018)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/search?q=harbour&did=added&title=m.301 | "Search"; notice: "Harbour Master is on your list." | Done: says the title is on the list |
 | Link "Harbour Lights" (Harbour Lights (2014), hidden from a screen reader) | GET /ui/title/s/201 | 200 | /ui/title/s/201 | "Harbour Lights (2014)" | Done: shows the page it names |
 | Link "Harbour Lights" (Harbour Lights (2014)) | GET /ui/title/s/201 | 200 | /ui/title/s/201 | "Harbour Lights (2014)" | Done: shows the page it names |
 | Button "Keep forever" (Harbour Lights (2014)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/search?q=harbour&did=kept&title=s.201 | "Search"; notice: "Harbour Lights is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Harbour Lights (2014)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/search?q=harbour&did=removed&title=s.201 | "Search"; notice: "Harbour Lights is off your list." | Done: says the title is off the list |
-| Link "A Harbour in WinterNot in the library" (A Harbour in Winter (2020), hidden from a screen reader) | GET /ui/title/s/302 | 200 | /ui/title/s/302 | "A Harbour in Winter (2020)" | Done: shows the page it names |
+| Link "A Harbour in Winter Not in the library" (A Harbour in Winter (2020), hidden from a screen reader) | GET /ui/title/s/302 | 200 | /ui/title/s/302 | "A Harbour in Winter (2020)" | Done: shows the page it names |
 | Link "A Harbour in Winter" (A Harbour in Winter (2020)) | GET /ui/title/s/302 | 200 | /ui/title/s/302 | "A Harbour in Winter (2020)" | Done: shows the page it names |
 | Button "Add to my list" (A Harbour in Winter (2020)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/search?q=harbour&did=added&title=s.302 | "Search"; notice: "A Harbour in Winter is on your list." | Done: says the title is on the list |
-| Link "Harbour of GlassNot in the library" (Harbour of Glass (1998), hidden from a screen reader) | GET /ui/title/m/303 | 200 | /ui/title/m/303 | "Harbour of Glass (1998)" | Done: shows the page it names |
+| Link "Harbour of Glass Not in the library" (Harbour of Glass (1998), hidden from a screen reader) | GET /ui/title/m/303 | 200 | /ui/title/m/303 | "Harbour of Glass (1998)" | Done: shows the page it names |
 | Link "Harbour of Glass" (Harbour of Glass (1998)) | GET /ui/title/m/303 | 200 | /ui/title/m/303 | "Harbour of Glass (1998)" | Done: shows the page it names |
 | Button "Add to my list" (Harbour of Glass (1998)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/search?q=harbour&did=added&title=m.303 | "Search"; notice: "Harbour of Glass is on your list." | Done: says the title is on the list |
 
@@ -219,7 +219,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
-| Button "Search" (Search for a film or show) | GET /ui/search (q) | 200 | /ui/search?q=fail | "Search"; refusal: "Search got no answer from TMDB. Try again in a minute." | Done: shows what was found |
+| Button "Search" (Search for a film or show) | GET /ui/search (q) | 200 | /ui/search?q=fail | "Search"; refusal: "Search got no answer from TMDB. Try again in a minute." | Refused (shows what was found) |
 
 ## title-listed
 
@@ -230,8 +230,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 |---|---|---|---|---|---|
 | Button "Keep forever" (On your list since {date}, added here.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/m/101?did=kept&title=m.101 | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (On your list since {date}, added here.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/101?did=removed&title=m.101 | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is off your list." | Done: says the title is off the list |
-| Button "Keep forever" (On James's list since {date}, added when they started watchi) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/m/101?did=kept&title=m.101&user=James | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is kept forever on James's list." | Done: says the title is kept forever |
-| Button "Remove" (On James's list since {date}, added when they started watchi) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/101?did=removed&title=m.101&user=James | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is off James's list." | Done: says the title is off the list |
+| Button "Keep forever" (On James's list since {date}, added when they started…) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/m/101?did=kept&title=m.101&user=James | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is kept forever on James's list." | Done: says the title is kept forever |
+| Button "Remove" (On James's list since {date}, added when they started…) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/101?did=removed&title=m.101&user=James | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is off James's list." | Done: says the title is off the list |
 | Button "Keep forever" (On Jo's list since {date}, added from Trakt. Not started.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/m/101?did=kept&title=m.101&user=Jo | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is kept forever on Jo's list." | Done: says the title is kept forever |
 | Button "Remove" (On Jo's list since {date}, added from Trakt. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/101?did=removed&title=m.101&user=Jo | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is off Jo's list." | Done: says the title is off the list |
 
@@ -420,7 +420,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 | Button "Change" (Jo) | POST /ui/users/Jo/role (role) | 303, 200 | /ui/users?did=role-same&user=Jo | "Users"; notice: "Jo's role was not changed." | Done: says what became of the role |
 | Button "Set password" (Jo) | POST /ui/users/Jo/password (password); typed: password | 303, 200 | /ui/users?did=password&user=Jo | "Users"; notice: "Jo's password is set." | Done: says the password is set |
 | Link "Remove" (Jo) | GET /ui/users/Jo/remove | 200 | /ui/users/Jo/remove | "Remove Jo" | Done: shows the page it names |
-| Button "Add user" | POST /ui/users/add (name, role, password); typed: name, password | 303, 200 | /ui/users?did=added&user={id} | "Users"; notice: "Robin is added." | Done: shows the new user |
+| Button "Add user" | POST /ui/users/add (name, role, password); typed: name, password | 303, 200 | /ui/users?did=user-added&user={id} | "Users"; notice: "Robin is added." | Done: shows the new user |
 | Button "Save" (Give them to) | POST /ui/users/direct-add (user) | 303, 200 | /ui/users?did=direct-same&user=Alex | "Users"; notice: "Nothing was changed: titles added at the debrid service still go on Alex's list." | Done: says who receives titles added directly |
 
 ## finished
@@ -443,10 +443,10 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 | Button "Save debrid service and release search" (Debrid service and release search) | POST /ui/settings/debrid (provider, token, scraper_addon_url, scraper_proxy_url, scraper_min_interval_ms) | 303, 200 | /ui/settings?unchanged=debrid | "Settings"; notice: "Nothing in the debrid service and release search settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 | Button "Save TMDB key" (TMDB) | POST /ui/settings/tmdb (tmdb_api_key) | 303, 200 | /ui/settings?unchanged=tmdb | "Settings"; notice: "Nothing in the TMDB settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 | Button "Save Jellyfin" (Jellyfin) | POST /ui/settings/jellyfin (jellyfin_url, jellyfin_api_key, jellyfin_rclone_mount_path) | 303, 200 | /ui/settings?unchanged=jellyfin | "Settings"; notice: "Nothing in the Jellyfin settings was changed, so nothing was saved." | Done: says whether the settings were saved |
-| Button "Save quality" (Quality) | POST /ui/settings/quality (max_resolution, audio_language, subtitle_language, prefer_hevc, quality_drawn) | 303, 200 | /ui/settings?saved=quality | "Settings"; notice: "The quality settings are saved. They apply from the next run of each job." | Done: says whether the settings were saved |
-| Button "Save library" (Library) | POST /ui/settings/library (removal_delay_secs, fetch_budget_per_run, episode_file_names, library_drawn) | 303, 200 | /ui/settings?saved=library | "Settings"; notice: "The library settings are saved. They apply from the next run of each job, and new episode file names once nothing in the library has been read for the idle time." | Done: says whether the settings were saved |
-| Button "Save upgrades and clean-up" (Upgrades and clean-up) | POST /ui/settings/upgrades (upgrade_interval_secs, upgrade_budget_per_tick, upgrade_idle_secs, dedup_remove_duplicates, upgrades_drawn) | 303, 200 | /ui/settings?saved=upgrades | "Settings"; notice: "The upgrade and clean-up settings are saved. They apply from the next run of each job, and the interval from the next wait." | Done: says whether the settings were saved |
-| Button "Save advanced" (Advanced) | POST /ui/settings/advanced (scan_interval_secs, watchlist_sync_interval_secs, episode_check_interval_secs, jellyfin_sync_interval_secs, stall_timeout_secs, acquire_dead_timeout_secs, max_acquire_attempts, cdn_first_read_mb, advanced_drawn) | 303, 200 | /ui/settings?saved=advanced | "Settings"; notice: "The advanced settings are saved. They apply from the next run of each job, the intervals from the next wait, and the first read's size from the next file opened." | Done: says whether the settings were saved |
+| Button "Save quality" (Quality) | POST /ui/settings/quality (max_resolution, audio_language, subtitle_language, prefer_hevc, quality_drawn) | 303, 200 | /ui/settings?unchanged=quality | "Settings"; notice: "Nothing in the quality settings was changed, so nothing was saved." | Done: says whether the settings were saved |
+| Button "Save library" (Library) | POST /ui/settings/library (removal_delay_secs, fetch_budget_per_run, episode_file_names, library_drawn) | 303, 200 | /ui/settings?unchanged=library | "Settings"; notice: "Nothing in the library settings was changed, so nothing was saved." | Done: says whether the settings were saved |
+| Button "Save upgrades and clean-up" (Upgrades and clean-up) | POST /ui/settings/upgrades (upgrade_interval_secs, upgrade_budget_per_tick, upgrade_idle_secs, dedup_remove_duplicates, upgrades_drawn) | 303, 200 | /ui/settings?unchanged=upgrades | "Settings"; notice: "Nothing in the upgrade and clean-up settings was changed, so nothing was saved." | Done: says whether the settings were saved |
+| Button "Save advanced" (Advanced) | POST /ui/settings/advanced (scan_interval_secs, watchlist_sync_interval_secs, episode_check_interval_secs, jellyfin_sync_interval_secs, stall_timeout_secs, acquire_dead_timeout_secs, max_acquire_attempts, cdn_first_read_mb, advanced_drawn) | 303, 200 | /ui/settings?unchanged=advanced | "Settings"; notice: "Nothing in the advanced settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 
 ## about
 
@@ -473,7 +473,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
-| Button "Remove Jo" | POST /ui/users/Jo/remove | 303, 200 | /ui/users?did=removed | "Users"; notice: "The user is removed, with their watchlist." | Done: shows the user gone |
+| Button "Remove Jo" | POST /ui/users/Jo/remove | 303, 200 | /ui/users?did=user-removed&user=Jo | "Users"; notice: "The user is removed, with their watchlist." | Done: shows the user gone |
 | Link "Keep Jo" | GET /ui/users | 200 | /ui/users | "Users" | Done: shows the page it names |
 
 ## settings-move
@@ -513,8 +513,32 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Button "Set password" (Jo) | POST /ui/users/Jo/password (password); typed: password | 303, 200 | /ui/users?did=password&user=Jo | "Users"; notice: "Jo's password is set." | Done: says the password is set |
 | Button "Link" (Jo) | POST /ui/users/Jo/link (jellyfin) | 303, 200 | /ui/users?did=link-same&user=Jo | "Users"; notice: "Jo's Jellyfin account was not changed." | Done: says what became of the Jellyfin link |
 | Link "Remove" (Jo) | GET /ui/users/Jo/remove | 200 | /ui/users/Jo/remove | "Remove Jo" | Done: shows the page it names |
-| Button "Add user" | POST /ui/users/add (name, role, password, jellyfin); typed: name, password | 303, 200 | /ui/users?did=added&user={id} | "Users"; notice: "Robin is added." | Done: shows the new user |
+| Button "Add user" | POST /ui/users/add (name, role, password, jellyfin); typed: name, password | 303, 200 | /ui/users?did=user-added&user={id} | "Users"; notice: "Robin is added." | Done: shows the new user |
 | Button "Save" (Give them to) | POST /ui/users/direct-add (user) | 303, 200 | /ui/users?did=direct-same&user=Alex | "Users"; notice: "Nothing was changed: titles added at the debrid service still go on Alex's list." | Done: says who receives titles added directly |
+| Link "About" (footer) | GET /ui/about | 200 | /ui/about | "About" | Done: shows the page it names |
+
+## settings-moved
+
+In the `household-moved` scenario, signed in as the admin: 16 controls, 16 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 8 controls.
+
+| Control | Sent | Answer | Ended on | The page there | Result |
+|---|---|---|---|---|---|
+| Link "My watchlist" (navigation) | GET /ui/watchlist | 200 | /ui/watchlist | "My watchlist" | Done: shows the page it names |
+| Link "Library" (navigation) | GET /ui/library | 200 | /ui/library | "Library" | Done: shows the page it names |
+| Link "Search" (navigation) | GET /ui/search | 200 | /ui/search | "Search" | Done: shows the page it names |
+| Link "Users" (navigation) | GET /ui/users | 200 | /ui/users | "Users" | Done: shows the page it names |
+| Link "Finished titles" (navigation) | GET /ui/finished | 200 | /ui/finished | "Finished titles" | Done: shows the page it names |
+| Link "Settings" (navigation) | GET /ui/settings | 200 | /ui/settings | "Settings"; notice: "The library has moved to the new account: 3 brought over and 1 given up. A listed title whose release was given up is searched for as any title the library lacks." | Done: shows the page it names |
+| Button "Sign out" (navigation) | POST /ui/signout | 303, 200 | /ui/signin | "Sign in" | Done: signs out |
+| Button "Dismiss" | POST /ui/settings/move-seen | 303, 200 | /ui/settings | "Settings" | Done: takes the line of the finished move away |
+| Button "Save debrid service and release search" (Debrid service and release search) | POST /ui/settings/debrid (provider, token, scraper_addon_url, scraper_proxy_url, scraper_min_interval_ms) | 303, 200 | /ui/settings?unchanged=debrid | "Settings"; notice: "Nothing in the debrid service and release search settings was changed, so nothing was saved." | Done: says whether the settings were saved |
+| Button "Save TMDB key" (TMDB) | POST /ui/settings/tmdb (tmdb_api_key) | 303, 200 | /ui/settings?unchanged=tmdb | "Settings"; notice: "Nothing in the TMDB settings was changed, so nothing was saved." | Done: says whether the settings were saved |
+| Button "Save Jellyfin" (Jellyfin) | POST /ui/settings/jellyfin (jellyfin_url, jellyfin_api_key, jellyfin_rclone_mount_path) | 303, 200 | /ui/settings?unchanged=jellyfin | "Settings"; notice: "Nothing in the Jellyfin settings was changed, so nothing was saved." | Done: says whether the settings were saved |
+| Button "Save quality" (Quality) | POST /ui/settings/quality (max_resolution, audio_language, subtitle_language, prefer_hevc, quality_drawn) | 303, 200 | /ui/settings?unchanged=quality | "Settings"; notice: "Nothing in the quality settings was changed, so nothing was saved." | Done: says whether the settings were saved |
+| Button "Save library" (Library) | POST /ui/settings/library (removal_delay_secs, fetch_budget_per_run, episode_file_names, library_drawn) | 303, 200 | /ui/settings?unchanged=library | "Settings"; notice: "Nothing in the library settings was changed, so nothing was saved." | Done: says whether the settings were saved |
+| Button "Save upgrades and clean-up" (Upgrades and clean-up) | POST /ui/settings/upgrades (upgrade_interval_secs, upgrade_budget_per_tick, upgrade_idle_secs, dedup_remove_duplicates, upgrades_drawn) | 303, 200 | /ui/settings?unchanged=upgrades | "Settings"; notice: "Nothing in the upgrade and clean-up settings was changed, so nothing was saved." | Done: says whether the settings were saved |
+| Button "Save advanced" (Advanced) | POST /ui/settings/advanced (scan_interval_secs, watchlist_sync_interval_secs, episode_check_interval_secs, jellyfin_sync_interval_secs, stall_timeout_secs, acquire_dead_timeout_secs, max_acquire_attempts, cdn_first_read_mb, advanced_drawn) | 303, 200 | /ui/settings?unchanged=advanced | "Settings"; notice: "Nothing in the advanced settings was changed, so nothing was saved." | Done: says whether the settings were saved |
 | Link "About" (footer) | GET /ui/about | 200 | /ui/about | "About" | Done: shows the page it names |
 
 ## watchlist-member
@@ -530,7 +554,7 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Button "Sign out" (navigation) | POST /ui/signout | 303, 200 | /ui/signin | "Sign in" | Done: signs out |
 | Button "Grid" | nothing |  | /ui/watchlist | "My watchlist" | Done: shows the titles in its view |
 | Button "Rows" | nothing |  | /ui/watchlist | "My watchlist" | Done: shows the titles in its view |
-| Link "Paper KitesFetching" (Paper Kites (2021), hidden from a screen reader) | GET /ui/title/m/103 | 200 | /ui/title/m/103 | "Paper Kites (2021)" | Done: shows the page it names |
+| Link "Paper Kites Fetching" (Paper Kites (2021), hidden from a screen reader) | GET /ui/title/m/103 | 200 | /ui/title/m/103 | "Paper Kites (2021)" | Done: shows the page it names |
 | Link "Paper Kites" (Paper Kites (2021)) | GET /ui/title/m/103 | 200 | /ui/title/m/103 | "Paper Kites (2021)" | Done: shows the page it names |
 | Button "Keep forever" (Paper Kites (2021)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.103 | "My watchlist"; notice: "Paper Kites is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Paper Kites (2021)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.103 | "My watchlist"; notice: "Paper Kites is off your list." | Done: says the title is off the list |
@@ -577,7 +601,7 @@ In the `setup` scenario, with nobody signed in: 2 controls, 2 controls pressed h
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
 | Button "Next: users" | POST /ui/setup/connections (provider, token, scraper_addon_url, scraper_proxy_url, scraper_min_interval_ms, tmdb_api_key, jellyfin_url, jellyfin_api_key, jellyfin_rclone_mount_path) | 303, 200 | /ui/setup | "First-start setup"; step "3 Users" | Done: goes on to the step it names |
-| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "1 Admin" | Done: goes back a step |
+| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "1 Admin" | Done: goes back to the step before |
 
 ## setup-users
 
@@ -587,7 +611,7 @@ In the `setup` scenario, with nobody signed in: 4 controls, 4 controls pressed h
 |---|---|---|---|---|---|
 | Button "Remove" (Robin) | POST /ui/setup/users/remove (id) | 303, 200 | /ui/setup | "First-start setup"; step "3 Users" | Done: shows the user gone |
 | Button "Add user" | POST /ui/setup/users/add (name, role, password); typed: name, password | 303, 200 | /ui/setup | "First-start setup"; step "3 Users" | Done: shows the new user |
-| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "1 Admin" | Done: goes back a step |
+| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "1 Admin" | Done: goes back to the step before |
 | Button "Next: Trakt lists" | POST /ui/setup/users/done | 303, 200 | /ui/setup | "First-start setup"; step "4 Trakt lists" | Done: goes on to the step it names |
 
 ## setup-trakt
@@ -597,7 +621,7 @@ In the `setup` scenario, with nobody signed in: 2 controls, 2 controls pressed h
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
 | Button "Next: existing library" (sam) | POST /ui/setup/trakt (trakt.sam-trakt) | 303, 200 | /ui/setup | "First-start setup"; step "5 Existing library" | Done: goes on to the step it names |
-| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "3 Users" | Done: goes back a step |
+| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "3 Users" | Done: goes back to the step before |
 
 ## setup-library
 
@@ -607,7 +631,7 @@ In the `setup` scenario, with nobody signed in: 3 controls, 3 controls pressed h
 |---|---|---|---|---|---|
 | Button "Put everything with no list on mine" | POST /ui/setup/library (action, row, on) | 303, 200 | /ui/setup | "First-start setup"; step "5 Existing library" | Done: puts every title with no list on the admin's |
 | Button "Next: finished titles" | POST /ui/setup/library (row, on, action) | 303, 200 | /ui/setup | "First-start setup"; step "6 Finished titles" | Done: goes on to the step it names |
-| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "4 Trakt lists" | Done: goes back a step |
+| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "4 Trakt lists" | Done: goes back to the step before |
 
 ## setup-finished
 
@@ -616,7 +640,7 @@ In the `setup` scenario, with nobody signed in: 2 controls, 2 controls pressed h
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
 | Button "Next: settings" | POST /ui/setup/finished (title) | 303, 200 | /ui/setup | "First-start setup"; step "7 Settings" | Done: goes on to the step it names |
-| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "5 Existing library" | Done: goes back a step |
+| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "5 Existing library" | Done: goes back to the step before |
 
 ## setup-settings
 
@@ -625,7 +649,7 @@ In the `setup` scenario, with nobody signed in: 2 controls, 2 controls pressed h
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
 | Button "Next: confirm" | POST /ui/setup/settings (max_resolution, audio_language, subtitle_language, prefer_hevc, quality_drawn, removal_delay_secs, fetch_budget_per_run, episode_file_names, library_drawn, upgrade_interval_secs, upgrade_budget_per_tick, upgrade_idle_secs, dedup_remove_duplicates, upgrades_drawn, scan_interval_secs, watchlist_sync_interval_secs, episode_check_interval_secs, jellyfin_sync_interval_secs, stall_timeout_secs, acquire_dead_timeout_secs, max_acquire_attempts, cdn_first_read_mb, advanced_drawn) | 303, 200 | /ui/setup | "First-start setup"; step "8 Confirm" | Done: goes on to the step it names |
-| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "5 Existing library" | Done: goes back a step |
+| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "5 Existing library" | Done: goes back to the step before |
 
 ## setup-confirm
 
@@ -636,7 +660,7 @@ In the `setup` scenario, with nobody signed in: 4 controls, 4 controls pressed h
 | Link "connections" | GET /ui/setup/connections | 200 | /ui/setup/connections | "First-start setup"; step "2 Connections" | Done: shows the page it names |
 | Link "settings" | GET /ui/setup/settings | 200 | /ui/setup/settings | "First-start setup"; step "7 Settings" | Done: shows the page it names |
 | Button "Finish setup" | POST /ui/setup/confirm (revision) | 303, 303, 200 | /ui/signin?next=/ui/library | "Sign in" | Done: finishes setup |
-| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "5 Existing library" | Done: goes back a step |
+| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "5 Existing library" | Done: goes back to the step before |
 
 ## setup-reading
 
@@ -644,4 +668,4 @@ In the `setup-reading` scenario, with nobody signed in: 1 control, 1 control pre
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
-| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "4 Trakt lists" | Done: goes back a step |
+| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "4 Trakt lists" | Done: goes back to the step before |

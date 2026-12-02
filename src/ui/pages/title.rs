@@ -2998,6 +2998,25 @@ mod tests {
         assert!(!body.contains(r#"class="more""#), "{body}");
     }
 
+    /// Fix round 1, N-M1: a notice holds a title's name or a user's, so a long word in it breaks
+    /// anywhere, as the title's name does on this page; and on this page the notice has its own
+    /// place under the name.
+    #[test]
+    fn a_notice_breaks_a_long_word_and_stands_under_a_titles_name() {
+        let rules = css_rules(crate::ui::APP_CSS);
+        assert!(
+            css_rule(&rules, ".notice")
+                .declarations()
+                .contains(&("overflow-wrap", "anywhere")),
+            "{}",
+            css_rule(&rules, ".notice").body
+        );
+        assert_eq!(
+            css_rule(&rules, ".title-page .notice").declarations(),
+            [("grid-area", "notice")]
+        );
+    }
+
     /// An admin's "Add to the list of" is a label, a select as wide as its names and its button in
     /// one row (`add-for`), the select and the button one height and the label's words level with
     /// theirs.

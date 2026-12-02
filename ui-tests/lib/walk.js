@@ -3,42 +3,53 @@
 // helper it uses, or is put into every page as `window.dmmWalk` ([`walkFromInside`]) and called
 // from there.
 
-/** What can be pressed on a page: every link, every button, and a form's submit input. */
-export const CONTROLS = 'a[href], button, input[type="submit"], input[type="image"]';
+/**
+ * What can be pressed on a page: every link, every button, a form's submit, image, button and
+ * reset input, a details' summary, and any element given the role of a button.
+ */
+export const CONTROLS =
+  'a[href], button, input[type="submit"], input[type="image"], input[type="button"], input[type="reset"], summary, [role="button"]';
 
 /**
  * Each control `selector` finds on the page, in the order of the document: its place in that
  * order, its kind (`link`, `submit` for a button that sends its form, or `button`), the words a
  * person reads on it, what it stands beside (the navigation, the footer, a card's title, a table
- * row's first cell, a line of a box, a section's heading, or its form's one label), whether assistive
- * technology is told to skip it (`ariaHidden`, as a card's poster link is), and what it does: a
- * link's address and whether it leaves the pages; a submit button's form, by its method, its
- * address, and the name and value of each of its hidden fields and of the button; a button's view,
- * for the view switch.
+ * row's first cell, a line of a box, a section's heading, or its form's one label), whether
+ * assistive technology is told to skip it (`ariaHidden`, as a card's poster link is), and what it
+ * does: a link's address and whether it leaves the pages; a submit button's form, by its method,
+ * its address, and the name and value of each of its hidden fields and of the button; a button's
+ * view, for the view switch. Words are whole, each element's words apart from the next by a space:
+ * the record cuts them once it has written what moves from day to day (`lib/record.js`).
  */
 export function controlsOf(selector) {
   const said = (el) => {
     const copy = el.cloneNode(true);
     copy.querySelectorAll('[aria-hidden="true"]').forEach((n) => n.remove());
-    return copy.textContent.replace(/\s+/g, ' ').trim();
+    const words = [];
+    const walker = document.createTreeWalker(copy, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const text = node.textContent.trim();
+      if (text) words.push(text);
+    }
+    return words.join(' ').replace(/\s+/g, ' ');
   };
   const named = (el) =>
-    (el.getAttribute('aria-label') || said(el) || [...el.querySelectorAll('img')].map((i) => i.alt).find(Boolean) || el.value || '').slice(0, 80);
+    el.getAttribute('aria-label') || said(el) || [...el.querySelectorAll('img')].map((i) => i.alt).find(Boolean) || el.value || '';
   const near = (el) => {
     if (el.closest('header')) return 'navigation';
     if (el.closest('footer')) return 'footer';
     const card = el.closest('.card');
-    if (card) return said(card.querySelector('.name') ?? card).slice(0, 60);
+    if (card) return said(card.querySelector('.name') ?? card);
     const row = el.closest('tr');
-    if (row) return said(row.querySelector('td, th') ?? row).slice(0, 60);
+    if (row) return said(row.querySelector('td, th') ?? row);
     const line = el.closest('li');
-    if (line) return said(line.querySelector('.line') ?? line).slice(0, 60);
+    if (line) return said(line.querySelector('.line') ?? line);
     const section = el.closest('section');
     const heading = section?.querySelector('h2, h3');
-    if (heading) return said(heading).slice(0, 60);
+    if (heading) return said(heading);
     // A form's label names what its button changes only when the form has one.
     const labels = el.form?.querySelectorAll('label') ?? [];
-    if (labels.length === 1) return said(labels[0]).slice(0, 60);
+    if (labels.length === 1) return said(labels[0]);
     return '';
   };
   return [...document.querySelectorAll(selector)].map((el, index) => {
@@ -186,16 +197,23 @@ export async function prepare(el, [selector, plan]) {
 }
 
 /**
- * How many controls the HTML `html` holds, counted from its tags: each link with an address, each
- * button and each submit input. The walk holds what it finds in the page as drawn to this count,
- * less each link of a title's availability box, which the page's script replaces with the box's
- * answer.
+ * How many controls the HTML `html` holds, counted from its tags as [`CONTROLS`] finds them in the
+ * page: each link with an address, each button, each submit, image, button and reset input, each
+ * summary, and each other element given the role of a button. The walk holds what it finds in the
+ * page as drawn to this count, less each link of a title's availability box, which the page's
+ * script replaces with the box's answer.
  */
 export function controlsInHtml(html) {
-  const links = html.match(/<a\s[^>]*\bhref=/g) ?? [];
-  const buttons = html.match(/<button\b/g) ?? [];
-  const inputs = html.match(/<input\s[^>]*\btype="(submit|image)"/g) ?? [];
-  return links.length + buttons.length + inputs.length;
+  const count = (pattern) => (html.match(pattern) ?? []).length;
+  return (
+    count(/<a\s[^>]*\bhref=/g) +
+    count(/<button\b/g) +
+    count(/<input\s[^>]*\btype="(submit|image|button|reset)"/g) +
+    count(/<summary\b/g) +
+    // An element counted above for its tag, in either order of its attributes, is not counted
+    // again for its role.
+    count(/<(?!a\s[^>]*\bhref=|button\b|summary\b|input\s[^>]*\btype="(submit|image|button|reset)")[a-z][a-z0-9-]*\s[^>]*\brole="button"/g)
+  );
 }
 
 /**

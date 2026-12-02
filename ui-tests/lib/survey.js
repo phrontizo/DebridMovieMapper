@@ -1,6 +1,7 @@
 // Every page of the scenarios, one after another in one tab: the sign-in page signed out, every
 // page of the household as its admin, the page an unknown address answers, the two confirmation
-// pages, the users page of the household with Jellyfin, the two pages a member sees differently,
+// pages, the users page of the household with Jellyfin, the Settings page after a finished move,
+// the two pages a member sees differently,
 // every setup screen of a fresh setup scenario, and setup's library step while the first read of
 // the library runs. The specs that measure the whole UI, the screenshots and the walk that presses
 // every control use it.
@@ -21,10 +22,11 @@ const go = (path) => (page, s) => page.goto(at(s, typeof path === 'function' ? p
 
 /**
  * The survey's stops, in the order it visits them. Each is a page: its name, the scenario it is in
- * (`household`, `household-jellyfin`, `setup` or `setup-reading`), who is signed in there (`admin`,
- * `member`, or `null` for nobody), and `show(page, s, after)`, which shows it in `page`, signed in
- * as `who` in scenario `s`. `after` is the name of the stop the page shows now, when that stop is
- * the one before it in the same scenario, or `null` for a scenario nothing has been shown in.
+ * (`household`, `household-jellyfin`, `household-moved`, `setup` or `setup-reading`), who is
+ * signed in there (`admin`, `member`, or `null` for nobody), and `show(page, s, after)`, which
+ * shows it in `page`, signed in as `who` in scenario `s`. `after` is the name of the stop the page
+ * shows now, when that stop is the one before it in the same scenario, or `null` for a scenario
+ * nothing has been shown in.
  *
  * Setup's library step during the first read asks the browser to load it again every five
  * seconds (a `Refresh` header). Its stop takes that page without the header, so it cannot load
@@ -52,6 +54,8 @@ export const STOPS = [
   // The users page draws its Jellyfin column, its link forms, "Clear password" and the Jellyfin
   // account of a new user only with Jellyfin.
   stop('users-jellyfin', 'household-jellyfin', 'admin', go('/ui/users')),
+  // The Settings page draws the line of a finished move, with its "Dismiss", only after a move.
+  stop('settings-moved', 'household-moved', 'admin', go('/ui/settings')),
   stop('watchlist-member', 'household', 'member', go('/ui/watchlist')),
   stop('title-listed-member', 'household', 'member', go((s) => s.titles.listed.path)),
   // Each setup screen is walked to from the first, or from the screen before it.

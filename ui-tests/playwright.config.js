@@ -19,8 +19,8 @@ export default defineConfig({
   forbidOnly: true,
   retries: 0,
   // The whole run may take no more than 45 minutes. Six workers on a machine of eight cores run it
-  // in about 11, and two workers, as on a hosted runner, in about 13 at that machine's speed; a
-  // runner's cores may be about three and a half times slower.
+  // in about 12, and two workers, as on a hosted runner, in about 14 at that machine's speed; a
+  // runner's cores may be about three times slower.
   globalTimeout: 45 * 60_000,
   // Once every test is over, the record of every control the walk pressed is joined into one file
   // a project, and the page for people, clickthrough.md, is written from them (lib/record.js).

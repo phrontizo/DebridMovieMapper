@@ -7,8 +7,10 @@
 //! right, and a change that succeeds redirects to the form's `back` when `safe_back` accepts it,
 //! with what the change did beside it, which the page there says ([`list_notice`]).
 
+use super::users::is_user_id;
 use super::{form_error, message, user_error_message};
 use crate::error::AppError;
+use crate::store::ListSnapshot;
 use crate::titles::ensure_title;
 use crate::ui::html::{layout, list_form, title_list, view_switch, Nav, Notice};
 use crate::ui::http::{
@@ -128,56 +130,89 @@ impl ListDone {
             ListDone::Removed => Notice::worked(format!("{title} is off {list}.")),
             ListDone::Kept => Notice::worked(format!("{title} is kept forever{on}.")),
             ListDone::Unkept => Notice::worked(format!("{title} is no longer kept forever{on}.")),
-            ListDone::Had => Notice::plain(format!("{title} was already on {list}.")),
-            ListDone::Absent => Notice::plain(format!("{title} is not on {list}.")),
-            ListDone::AlreadyKept => {
-                Notice::plain(format!("{title} was already kept forever{on}."))
+            ListDone::Had => Notice::plain(format!(
+                "{title} was already on {list}, so nothing changed."
+            )),
+            ListDone::Absent => {
+                Notice::plain(format!("{title} is not on {list}, so nothing changed."))
             }
-            ListDone::NotKept => Notice::plain(format!("{title} was not kept forever{on}.")),
+            ListDone::AlreadyKept => Notice::plain(format!(
+                "{title} was already kept forever{on}, so nothing changed."
+            )),
+            ListDone::NotKept => Notice::plain(format!(
+                "{title} was not kept forever{on}, so nothing changed."
+            )),
+        }
+    }
+
+    /// Whether `entry`, the list's entry for the title as the store holds it now, or none, is as
+    /// this notice says: "is on", "is back on" and "was already on" need the entry; "is off" and
+    /// "is not on" need none; "is kept forever" and "was already kept" need it kept, and "is no
+    /// longer kept" and "was not kept" need it not kept.
+    fn agrees_with(self, entry: Option<&ListEntry>) -> bool {
+        match self {
+            ListDone::Added | ListDone::Back | ListDone::Had => entry.is_some(),
+            ListDone::Removed | ListDone::Absent => entry.is_none(),
+            ListDone::Kept | ListDone::AlreadyKept => entry.is_some_and(|e| e.keep_forever),
+            ListDone::Unkept | ListDone::NotKept => entry.is_some_and(|e| !e.keep_forever),
         }
     }
 }
 
+/// The entry of user `user_id` in `lists` for the title, if they list it.
+fn entry_in<'a>(
+    lists: &'a ListSnapshot,
+    user_id: &str,
+    media_type: &MediaType,
+    tmdb_id: u64,
+) -> Option<&'a ListEntry> {
+    lists
+        .entries
+        .iter()
+        .find(|e| e.user_id == user_id && e.media_type == *media_type && e.tmdb_id == tmdb_id)
+}
+
 /// What a page a list change led back to says of it, from the fields [`NOTICE_FIELDS`] names in
-/// its address: the title by a lookup of its record, "Title not known yet" when it has none, and
-/// the list by a lookup of the user `user` names, the viewer's own when it names none or the
-/// viewer, and another user's when it names no user there is. A `did` or a `title` the pages do
-/// not know says nothing. The library, My watchlist, the search page and a title's page draw it.
+/// its address, when the store agrees with it as the page is drawn ([`ListDone::agrees_with`]),
+/// so that an address made by hand cannot say a title is on a list it is not on: the title by its
+/// record ("Title not known yet" for a record with no name), and the list by a lookup of the user
+/// `user` names, the viewer's own when it names none or the viewer. A title with no record, a
+/// `user` that is not shaped as a user id or names no user, a read that fails, and a `did` or a
+/// `title` the pages do not know, draw nothing. The library, My watchlist, the search page and a
+/// title's page draw it.
 pub(crate) async fn list_notice(ctx: &Ctx, query: Option<&str>) -> Option<Notice> {
     let query = Form::parse(query?.as_bytes()).ok()?;
     let done = ListDone::from_code(query.get("did")?)?;
     let (media_type, tmdb_id) = title_of_value(query.get("title")?)?;
     let store = &ctx.app.store;
-    let title = store
-        .get_title(media_type, tmdb_id)
-        .await
-        .map(|r| r.title.trim().to_string())
+    let record = store.get_title(media_type.clone(), tmdb_id).await?;
+    let title = Some(record.title.trim())
         .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| UNKNOWN_TITLE.to_string());
-    let list = match query
+        .unwrap_or(UNKNOWN_TITLE);
+    let (user_id, list) = match query
         .get("user")
         .filter(|id| !id.is_empty() && *id != ctx.user.id)
     {
-        None => "your list".to_string(),
-        Some(id) => match store.get_user(id.to_string()).await {
-            Some(user) => format!("{}'s list", user.name),
-            None => "another user's list".to_string(),
-        },
+        None => (ctx.user.id.clone(), "your list".to_string()),
+        Some(id) if is_user_id(id) => {
+            let user = store.try_get_user(id.to_string()).await.ok()??;
+            let list = format!("{}'s list", user.name);
+            (user.id, list)
+        }
+        Some(_) => return None,
     };
-    Some(done.notice(&title, &list))
+    let lists = store.list_snapshot().await.ok()?;
+    let entry = entry_in(&lists, &user_id, &media_type, tmdb_id);
+    done.agrees_with(entry).then(|| done.notice(title, &list))
 }
 
-/// What a change of `user`'s list did, from their entry for the title as it was before
-/// (`before`), for the action and the `keep` it asked for; for an add, `came_back` says whether the
-/// title had left their list.
-fn list_done(action: Action, keep: bool, before: Option<&ListEntry>, came_back: bool) -> ListDone {
-    match (action, before) {
-        (Action::Add, Some(_)) => ListDone::Had,
-        (Action::Add, None) if came_back => ListDone::Back,
-        (Action::Add, None) => ListDone::Added,
-        (Action::Remove, Some(_)) => ListDone::Removed,
-        (Action::Remove | Action::Keep, None) => ListDone::Absent,
-        (Action::Keep, Some(e)) => match (keep, e.keep_forever) {
+/// What a removal (`keep` is `None`) or a keep (`Some`, with what it asked for) of a user's list
+/// did, from their entry for the title as it was just before (`before`).
+fn list_done(keep: Option<bool>, before: Option<&ListEntry>) -> ListDone {
+    match (keep, before) {
+        (_, None) => ListDone::Absent,
+        (None, Some(_)) => ListDone::Removed,
+        (Some(keep), Some(e)) => match (keep, e.keep_forever) {
             (true, true) => ListDone::AlreadyKept,
             (true, false) => ListDone::Kept,
             (false, true) => ListDone::Unkept,
@@ -219,67 +254,72 @@ where
         Err(why) => return refused(&ctx, why),
     };
     let title = format!("{} {tmdb_id}", kind(&media_type));
-    // What the user's list held for the title before the change, and, for an add, whether the
-    // title had left it, so that the page it leads back to can say what the change did.
-    let before = stored_entry(&ctx, &user, &media_type, tmdb_id).await;
-    let came_back =
-        matches!(action, Action::Add)
-            && ctx.app.store.all_left().await.iter().any(|l| {
-                l.user_id == user.id && l.media_type == media_type && l.tmdb_id == tmdb_id
-            });
-    let did = list_done(action, keep, before.as_ref(), came_back);
     let value = title_value(&media_type, tmdb_id);
-    let done = match action {
-        Action::Add => add(&ctx, &user, media_type, tmdb_id).await,
-        Action::Remove => {
-            let change = ListChange::Remove {
-                user_id: user.id.clone(),
-                media_type,
-                tmdb_id,
-                reason: LeftReason::Removed,
+    // What the change did, decided under the guard the change is made under, from the lists read
+    // through a call that reports its failure: `None` when that read failed, and the page then
+    // says nothing of the change.
+    let done: Result<Option<ListDone>, Refused> = match action {
+        Action::Add => add(&ctx, &user, media_type, tmdb_id).await.map(Some),
+        Action::Remove | Action::Keep => {
+            let _guard = user_changes_guard().await;
+            let before = match ctx.app.store.list_snapshot().await {
+                Ok(lists) => Some(entry_in(&lists, &user.id, &media_type, tmdb_id).cloned()),
+                Err(e) => {
+                    warn!("The lists could not be read before a change of one: {e}");
+                    None
+                }
+            };
+            let removal = matches!(action, Action::Remove);
+            let change = if removal {
+                ListChange::Remove {
+                    user_id: user.id.clone(),
+                    media_type,
+                    tmdb_id,
+                    reason: LeftReason::Removed,
+                }
+            } else {
+                ListChange::SetKeep {
+                    user_id: user.id.clone(),
+                    media_type,
+                    tmdb_id,
+                    keep,
+                }
             };
             let done = apply(&ctx, change).await;
-            if done.is_ok() && before.is_some() {
-                info!(
-                    "User {} removed {title} from the list of {}",
-                    ctx.user.id, user.id
-                );
-            }
-            done
-        }
-        Action::Keep => {
-            let change = ListChange::SetKeep {
-                user_id: user.id.clone(),
-                media_type,
-                tmdb_id,
-                keep,
-            };
-            let done = apply(&ctx, change).await;
-            if done.is_ok() && before.as_ref().is_some_and(|e| e.keep_forever != keep) {
-                if keep {
-                    info!(
+            if done.is_ok() {
+                let changed = before.as_ref().and_then(Option::as_ref);
+                match (removal, changed) {
+                    (true, Some(_)) => info!(
+                        "User {} removed {title} from the list of {}",
+                        ctx.user.id, user.id
+                    ),
+                    (false, Some(e)) if e.keep_forever != keep && keep => info!(
                         "User {} kept {title} forever on the list of {}",
                         ctx.user.id, user.id
-                    );
-                } else {
-                    info!(
+                    ),
+                    (false, Some(e)) if e.keep_forever != keep => info!(
                         "User {} stopped keeping {title} on the list of {}",
                         ctx.user.id, user.id
-                    );
+                    ),
+                    _ => {}
                 }
             }
-            done
+            let keep = (!removal).then_some(keep);
+            done.map(|()| before.map(|before| list_done(keep, before.as_ref())))
         }
     };
     match done {
-        Ok(()) => {
+        Ok(did) => {
             // The way back still goes through `safe_back`; what the page there says travels
             // beside it, and names only the title, what was done, and whose list.
+            let back = safe_back(form.get("back"), WATCHLIST);
+            let Some(did) = did else {
+                return redirect(&with_fields(back, &NOTICE_FIELDS, &[]));
+            };
             let mut fields = vec![("did", did.code()), ("title", value.as_str())];
             if user.id != ctx.user.id {
                 fields.push(("user", user.id.as_str()));
             }
-            let back = safe_back(form.get("back"), WATCHLIST);
             redirect(&with_fields(back, &NOTICE_FIELDS, &fields))
         }
         Err(why) => refused(&ctx, why),
@@ -300,23 +340,6 @@ fn kind(media_type: &MediaType) -> &'static str {
         MediaType::Movie => "movie",
         MediaType::Show => "show",
     }
-}
-
-/// `user`'s entry for the title as the store holds it just before a change, so the change's log
-/// line is written only when it changed something. A change another request makes in between can
-/// make that line wrong; the change itself is applied by the store either way.
-async fn stored_entry(
-    ctx: &Ctx,
-    user: &UserRecord,
-    media_type: &MediaType,
-    tmdb_id: u64,
-) -> Option<ListEntry> {
-    ctx.app
-        .store
-        .all_list_entries()
-        .await
-        .into_iter()
-        .find(|e| e.user_id == user.id && e.media_type == *media_type && e.tmdb_id == tmdb_id)
 }
 
 /// Why a list change was not made.
@@ -407,28 +430,35 @@ async fn apply(ctx: &Ctx, change: ListChange) -> Result<(), Refused> {
 /// reading cannot fall between the two. When that watch state cannot be read the add is refused
 /// ([`Refused::Unreadable`]) and writes nothing. A title already on the list changes nothing. A
 /// new entry clears the title's fetch misses and wakes the reconcile job and the episode monitor,
-/// so the fetch starts at once.
+/// so the fetch starts at once. What it did is decided from the lists it reads under that lock:
+/// nothing for a title already on the list ([`ListDone::Had`]), and for a new entry whether the
+/// title had left the list ([`ListDone::Back`]) or not ([`ListDone::Added`]).
 async fn add(
     ctx: &Ctx,
     user: &UserRecord,
     media_type: MediaType,
     tmdb_id: u64,
-) -> Result<(), Refused> {
+) -> Result<ListDone, Refused> {
     let store = &ctx.app.store;
     let tmdb = &ctx.app.tmdb_client;
     let Some(record) = ensure_title(store, tmdb, media_type.clone(), tmdb_id, ctx.now).await else {
         return Err(Refused::NoTitle);
     };
-    let counts_from = {
+    let (counts_from, done) = {
         let _guard = user_changes_guard().await;
         let lists = store.list_snapshot().await.map_err(|e| unsaved(&e))?;
-        let listed = lists
-            .entries
-            .iter()
-            .any(|e| e.user_id == user.id && e.media_type == media_type && e.tmdb_id == tmdb_id);
-        if listed {
-            return Ok(());
+        if entry_in(&lists, &user.id, &media_type, tmdb_id).is_some() {
+            return Ok(ListDone::Had);
         }
+        let came_back = lists
+            .left
+            .iter()
+            .any(|l| l.user_id == user.id && l.media_type == media_type && l.tmdb_id == tmdb_id);
+        let done = if came_back {
+            ListDone::Back
+        } else {
+            ListDone::Added
+        };
         // An unread watch state taken for none would make a finished title look unwatched.
         let watch = store
             .try_get_watch(user.id.clone(), media_type.clone(), tmdb_id)
@@ -448,7 +478,7 @@ async fn add(
         );
         let counts_from = entry.counts_from;
         apply(ctx, ListChange::Add(entry)).await?;
-        counts_from
+        (counts_from, done)
     };
     info!(
         "User {} added {} {tmdb_id} to the list of {}{}",
@@ -467,7 +497,7 @@ async fn add(
     ctx.app
         .reconcile_nudge
         .send_modify(|n| *n = n.wrapping_add(1));
-    Ok(())
+    Ok(done)
 }
 
 // ── the page ─────────────────────────────────────────────────────────────────
@@ -1002,7 +1032,7 @@ mod tests {
                 "/ui/watchlist",
                 "had",
                 false,
-                "Alpha was already on your list.",
+                "Alpha was already on your list, so nothing changed.",
             ),
             (
                 "/ui/list/keep",
@@ -1018,7 +1048,7 @@ mod tests {
                 "/ui/title/m/1",
                 "already-kept",
                 false,
-                "Alpha was already kept forever.",
+                "Alpha was already kept forever, so nothing changed.",
             ),
             (
                 "/ui/list/keep",
@@ -1034,7 +1064,7 @@ mod tests {
                 "/ui/watchlist",
                 "not-kept",
                 false,
-                "Alpha was not kept forever.",
+                "Alpha was not kept forever, so nothing changed.",
             ),
             (
                 "/ui/list/remove",
@@ -1050,7 +1080,7 @@ mod tests {
                 "/ui/search",
                 "absent",
                 false,
-                "Alpha is not on your list.",
+                "Alpha is not on your list, so nothing changed.",
             ),
             (
                 "/ui/list/add",
@@ -1135,48 +1165,92 @@ mod tests {
         assert_eq!(location(&resp), "/ui/watchlist?did=added&title=m.1");
     }
 
-    /// Finding 33: an address whose title has no record names it "Title not known yet", one whose
-    /// user is not there names another user's list, and one whose `did` or `title` the pages do not
-    /// know says nothing. A way back that is not one goes to the watchlist, as before, with the
-    /// notice beside it.
+    /// Fix round 1, N-I1: a list page draws a notice only when the lists agree with it as the page
+    /// is drawn, so an address made by hand cannot say a title is on a list it is not on: "is on",
+    /// "is back on" and "was already on" need the entry, "is off" and "is not on" need none, "is
+    /// kept forever" and "was already kept" need the entry kept, "is no longer kept" and "was not
+    /// kept" need it not kept. A title with no record, a `user` that is not shaped as a user id or
+    /// names no user, and a `did` or a `title` the pages do not know draw nothing. A way back that
+    /// is not one goes to the watchlist, as before, with the notice beside it.
     #[tokio::test]
-    async fn a_list_notice_for_a_title_or_a_user_that_is_not_there() {
+    async fn a_list_notice_draws_only_when_the_lists_agree_with_it() {
         let f = fixture().await;
         known(&f.store, MediaType::Movie, 1, "Alpha", None, None).await;
-        for (query, words) in [
-            (
-                "did=added&title=m.999",
-                Some("Title not known yet is on your list."),
-            ),
-            (
-                "did=removed&title=m.1&user=ffffffffffffffff",
-                Some("Alpha is off another user's list."),
-            ),
-            (
-                "did=added&title=m.1&user=not-an-id",
-                Some("Alpha is on another user's list."),
-            ),
-            ("did=added&title=x.1", None),
-            ("did=added&title=m.one", None),
-            ("did=added", None),
-            ("did=listed&title=m.1", None),
-            ("title=m.1", None),
+        let page = |query: String| {
+            let req = signed(get(&format!("/ui/watchlist?{query}")), &f.token);
+            async { body_text(f.ui.handle(req).await).await }
+        };
+        let off = ["removed", "absent"];
+        let on = ["added", "back", "had"];
+        let kept = ["kept", "already-kept"];
+        let unkept = ["unkept", "not-kept"];
+        // Alpha on no list, then on Sam's, then kept forever there.
+        for (state, agree) in [
+            ("on no list", off.to_vec()),
+            ("listed", [&on[..], &unkept[..]].concat()),
+            ("kept", [&on[..], &kept[..]].concat()),
         ] {
-            let resp =
-                f.ui.handle(signed(get(&format!("/ui/watchlist?{query}")), &f.token))
-                    .await;
-            let body = body_text(resp).await;
-            let want: Vec<(bool, String)> =
-                words.map(|w| (true, w.to_string())).into_iter().collect();
-            assert_eq!(notices(&body), want, "{query}");
+            match state {
+                "listed" => list(&f.store, &f.sam, MediaType::Movie, 1, false).await,
+                "kept" => {
+                    f.post("/ui/list/keep", "media_type=m&tmdb_id=1&keep=1")
+                        .await;
+                }
+                _ => {}
+            }
+            for did in [&on[..], &off[..], &kept[..], &unkept[..]].concat() {
+                let body = page(format!("did={did}&title=m.1")).await;
+                assert_eq!(
+                    notices(&body).len(),
+                    usize::from(agree.contains(&did)),
+                    "{state}: {did}"
+                );
+            }
         }
+        for query in [
+            "did=added&title=m.999",
+            "did=added&title=m.1&user=not-an-id",
+            "did=added&title=m.1&user=ffffffffffffffff",
+            "did=removed&title=m.1&user=ffffffffffffffff",
+            "did=added&title=x.1",
+            "did=added&title=m.one",
+            "did=added",
+            "did=listed&title=m.1",
+            "did=user-added&title=m.1",
+            "title=m.1",
+        ] {
+            assert_eq!(notices(&page(query.to_string()).await), [], "{query}");
+        }
+        // Alpha is on Sam's list by now, so the add changes nothing.
         let resp = f
             .post(
                 "/ui/list/add",
                 "media_type=m&tmdb_id=1&back=https://evil.example",
             )
             .await;
-        assert_eq!(location(&resp), "/ui/watchlist?did=added&title=m.1");
+        assert_eq!(location(&resp), "/ui/watchlist?did=had&title=m.1");
+    }
+
+    /// Fix round 1, N-M3: what a removal or a keep did is decided from the lists read through a
+    /// call that reports its failure; when that read fails, the change is still made and its way
+    /// back carries no notice, rather than one chosen from an empty answer.
+    #[tokio::test]
+    async fn a_change_whose_lists_could_not_be_read_first_comes_back_with_no_notice() {
+        let f = fixture().await;
+        known(&f.store, MediaType::Movie, 1, "Alpha", None, None).await;
+        list(&f.store, &f.sam, MediaType::Movie, 1, false).await;
+        f.store
+            .put_undecodable_list_row(crate::store::ListTable::Left);
+        let resp = f
+            .post(
+                "/ui/list/keep",
+                "media_type=m&tmdb_id=1&keep=1&back=/ui/library",
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), "/ui/library");
+        let entries = f.store.all_list_entries().await;
+        assert!(f.entry_of(&entries, &f.sam, 1).unwrap().keep_forever);
     }
 
     #[tokio::test]

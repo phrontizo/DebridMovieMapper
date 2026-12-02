@@ -123,7 +123,7 @@ A target gets its height from that least height and its padding, never from a la
 A button that waits on another service keeps at least the width and the height it has at rest, and grows to hold its waiting words.
 The script sets that width and height from code at the press, so that the page keeps no room for words a person may never see.
 What gives way is the control beside the button in its own row, a select or a text box, and the script holds that row's form at no more than the width its controls take on one line at rest, so that nothing outside the row moves, a table's columns among them.
-So while "Link" waits on the users page, or an admin's "Add" to another user's list on a title's page, the select beside it is about 30 pixels narrower, and the button's left edge moves left by as much; nothing else on the page moves.
+Where the button stands beside its select, as "Link" does on the users page and an admin's "Add" to another user's list does on a title's page, the select is about 30 pixels narrower while the button waits, and the button's left edge moves left by as much; nothing else on the page moves.
 Two buttons side by side on a card or in a line of a box stand 0.5 rem apart (`--space-2`), 8 pixels, and so do the rows the admin's navigation wraps into, so that a thumb presses one and not both.
 Under a thumb a filter's sides are a step wider, 1 rem, so that the shortest, "All", is wider than it is high and stays a pill, not a circle, which is an initial's shape.
 A switch's or a tick's box on the Settings page and on setup's screens stands level with the first line of its words, also when they wrap; under a thumb a single line of words sits in the middle of its 45 pixels, and with a mouse a pixel and a half above the middle of its 32.

@@ -16,7 +16,8 @@
 //! The specs ask the control endpoint for a fresh scenario, once for each spec file in each
 //! worker, so each file starts from a known state whatever ran before it and in whichever
 //! browser: `POST /scenario/household`, `POST /scenario/household-jellyfin`,
-//! `POST /scenario/setup` or `POST /scenario/setup-reading` starts one and answers its address and
+//! `POST /scenario/household-moved`, `POST /scenario/setup` or `POST /scenario/setup-reading`
+//! starts one and answers its address and
 //! what the specs need to know of it, as JSON. `POST /end/{port}` ends the scenario whose pages are
 //! on that port, closing every port it opened, so that the walk that presses every control, which
 //! starts a scenario for each press, does not keep them all.
@@ -1012,6 +1013,23 @@ async fn household_jellyfin() -> Scenario {
     household_of(true).await
 }
 
+/// The household after a move of the library to another account has finished, 3 releases brought
+/// over and 1 given up, as the move leaves its state (`account_move::save_state`), so the Settings
+/// page draws the move's line and the "Dismiss" that takes it away, which no other scenario draws.
+async fn household_moved() -> Scenario {
+    let s = household_of(false).await;
+    let finished = crate::account_move::MoveState {
+        waiting: Vec::new(),
+        brought_over: 3,
+        given_up: 1,
+        several_films_left: 0,
+    };
+    crate::account_move::save_state(&s.app.store, &finished)
+        .await
+        .unwrap();
+    s
+}
+
 /// The household, with Jellyfin when `jellyfin` is set.
 async fn household_of(jellyfin: bool) -> Scenario {
     let now = crate::now_unix_secs();
@@ -1627,6 +1645,7 @@ async fn start(name: &str) -> Option<Value> {
             let scenario = match name {
                 "household" => household().await,
                 "household-jellyfin" => household_jellyfin().await,
+                "household-moved" => household_moved().await,
                 "setup" => setup().await,
                 "setup-reading" => setup_reading().await,
                 _ => return None,
@@ -1930,6 +1949,38 @@ mod tests {
         );
         let poster = poster_of(&page_of(&s, "admin", &path_of(&s, "listed")).await);
         assert_eq!(ribbon_in(&poster), None, "{poster}");
+    }
+
+    /// Fix round 1 of task 7: the household with a finished move draws, on the Settings page, the
+    /// line of that move and the "Dismiss" that takes it away, which no other scenario draws; a
+    /// press of it leads back to the page without the line.
+    #[tokio::test]
+    async fn the_household_with_a_finished_move_draws_its_line_and_dismiss() {
+        let s = household_moved().await;
+        let body = page_of(&s, "admin", "/ui/settings").await;
+        assert!(
+            body.contains(
+                "The library has moved to the new account: 3 brought over and 1 given up."
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"<form method="post" action="/ui/settings/move-seen"><button type="submit">Dismiss</button></form>"#),
+            "{body}"
+        );
+        let token = s.json["users"]["admin"]["session"].as_str().unwrap();
+        let resp =
+            s.ui.handle(signed(
+                crate::ui::test_support::post("/ui/settings/move-seen", ""),
+                token,
+            ))
+            .await;
+        assert_eq!(resp.status(), hyper::StatusCode::SEE_OTHER);
+        let body = page_of(&s, "admin", "/ui/settings").await;
+        assert!(!body.contains("Dismiss"), "{body}");
+        assert!(!page_of(&household().await, "admin", "/ui/settings")
+            .await
+            .contains("Dismiss"));
     }
 
     /// Round 1, T-M2: the survey can reach the two confirmation pages: the one that removes a user,
@@ -2345,7 +2396,13 @@ mod tests {
     /// starts a scenario for each press and ends it after.
     #[tokio::test]
     async fn an_ended_scenario_closes_every_port_it_started() {
-        for name in ["household", "household-jellyfin", "setup", "setup-reading"] {
+        for name in [
+            "household",
+            "household-jellyfin",
+            "household-moved",
+            "setup",
+            "setup-reading",
+        ] {
             let json = start(name).await.unwrap();
             let base = json["base"].as_str().unwrap().to_string();
             let page = format!("{base}/ui/signin");
@@ -2406,7 +2463,12 @@ mod tests {
     /// real service. A failure names the client, never its address.
     #[tokio::test]
     async fn every_client_of_a_scenario_sends_to_loopback_only() {
-        for s in [household().await, setup().await, household_jellyfin().await] {
+        for s in [
+            household().await,
+            setup().await,
+            household_jellyfin().await,
+            household_moved().await,
+        ] {
             let app = &s.app;
             let clients = [
                 "the provider clients and a token's test",

@@ -491,6 +491,19 @@ mod tests {
                 "/ui/search?q=star+wars&did=added&title=s.2",
             ),
             ("/ui/users", vec![("did", "a b:c")], "/ui/users?did=a+b%3Ac"),
+            // Fix round 1, N-M7: a fragment stays at the end, a field held twice goes, and so
+            // does a field of `names` the new fields leave out.
+            (
+                "/ui/title/m/1#top",
+                vec![("did", "added"), ("title", "m.1")],
+                "/ui/title/m/1?did=added&title=m.1#top",
+            ),
+            (
+                "/ui/watchlist?did=added&did=removed&title=m.2&user=abc&show=x",
+                vec![("did", "back"), ("title", "m.1")],
+                "/ui/watchlist?show=x&did=back&title=m.1",
+            ),
+            ("/ui/library?did=added&title=m.1", vec![], "/ui/library"),
         ] {
             let to = with_fields(back, &names, &fields);
             assert_eq!(to, want, "{back}");

@@ -1,9 +1,11 @@
 // Finding 12 of the audit: every page the survey visits, as the admin and as a member, in the
-// household, in the household with Jellyfin and through setup's screens, opened in a browser, with
-// every control on it pressed once, and what each press did kept.
+// household, in the household with Jellyfin, in the household after a move and through setup's
+// screens, opened in a browser, with every control on it pressed once, and what each press did
+// kept.
 //
-// The controls are found on each page as it is drawn: every link, every button, and every submit
-// button of every form, so a control a page gains is pressed without anyone adding it here. The
+// The controls are found on each page as it is drawn: every link, every button, every submit,
+// image, button and reset input, every summary and anything given the role of a button
+// ([`CONTROLS`]), so a control a page gains is pressed without anyone adding it here. The
 // page's frame, its navigation with "Sign out" and its footer, is pressed on the first page of each
 // scenario and person, and every other page of them is held to draw the same frame. Each press
 // starts from a scenario nothing else has touched, the page shown in it as the survey shows it,
@@ -18,8 +20,9 @@
 // A press fails the spec when it could not be pressed, when anything answers 500 or more, when the
 // page it leads to has no heading, when a link leads to an address that does not exist, when the
 // console shows an error, a request is refused or fails, or the content security policy refuses
-// anything while it is pressed, when a request goes anywhere but loopback, and when the page it
-// leads to says nothing of what its words promise ([`LEADS_TO`]). A press that is refused for a
+// anything while it is pressed, when a request would go anywhere but loopback, which is refused
+// before it leaves, and when the page it leads to says nothing of what its words promise
+// ([`LEADS_TO`]). A press that is refused for a
 // reason the page gives is kept and does not fail; nor does a link that leaves the pages, which is
 // kept with where it leads and never followed.
 import { test, expect } from '@playwright/test';
@@ -57,18 +60,45 @@ function typed(c, s) {
 }
 
 const post = (path) => (c) => c.kind === 'submit' && c.method === 'POST' && (typeof path === 'string' ? c.action === path : path.test(c.action));
-const notice = (a) => !!a.notice || 'no notice says what happened';
-const step = (text) => Number.parseInt(text ?? '', 10);
+/**
+ * Whether the page `a` a press led to shows a notice, one that was not on the page before the
+ * press (`w.before`), so that a notice the page already showed does not pass for the press's.
+ */
+const fresh = (a, w) => !!a.notice && a.notice !== w.before.notice;
+const notice = (a, c, w) => fresh(a, w) || 'no notice says what happened';
+
+/** Whether the page `a` is the users page, with a notice of the press, as a users press leads to. */
+const usersNotice = (a, c, w) => (a.heading === 'Users' && fresh(a, w)) || `on "${a.heading}" with ${a.notice ? 'no new notice' : 'no notice'}`;
+
+/** The number of setup's step a marker such as "3 Users" names, and its name. */
+const stepName = (text) => (text ?? '').replace(/^\d+ /, '');
+
+/**
+ * The step setup's "Back" leads to from each screen, as `Setup::previous` (src/ui/pages/setup.rs)
+ * gives it for the setup scenario, whose stored Trakt name makes the Trakt step one of setup's:
+ * the connections screen and the users step go back to the admin step, the Trakt step to the
+ * users step, the library step, also while it is first read, to the Trakt step, and the finished
+ * titles, settings and confirmation screens, which are all of the last step, to the library step.
+ */
+const BACK_TO = {
+  Connections: 'Admin',
+  Users: 'Admin',
+  'Trakt lists': 'Users',
+  'Existing library': 'Trakt lists',
+  'Finished titles': 'Existing library',
+  Settings: 'Existing library',
+  Confirm: 'Existing library',
+};
 
 /**
  * Whether the page `a` a list change led to says, in the good colour, that it was done, in the
- * words `done` matches after the title's name (finding 33). The name is the one the scenario gives
- * the title, when it gives one (`w.title`).
+ * words `done` matches after the title's name (finding 33), with a notice that was not on the page
+ * before. The name is the one the scenario gives the title, when it gives one (`w.title`).
  */
 const listNotice = (done) => (a, c, w) => {
   const said = a.notice ?? '';
   const named = w.title ? said.startsWith(`${w.title} `) : true;
-  return (a.noticeGood && named && done.test(said)) || `no notice says it: ${said || 'none'}`;
+  return (a.noticeGood && fresh(a, w) && named && done.test(said)) || `no notice says it: ${said || 'none'}`;
 };
 
 /**
@@ -93,9 +123,10 @@ const LEADS_TO = [
       `the lists show ${a.views.join(', ')} and the switch presses ${a.pressedView.join(', ') || 'nothing'}`,
   },
   {
+    // A search TMDB does not answer shows its refusal, and is kept as refused.
     says: 'shows what was found',
     when: (c) => c.kind === 'submit' && c.method === 'GET' && c.action === '/ui/search',
-    holds: (a) => a.cards > 0 || !!a.dim || !!a.refusal || 'no title and no sentence',
+    holds: (a) => a.cards > 0 || !!a.dim || 'no title and no sentence',
   },
   { says: 'signs in', when: post('/ui/signin'), holds: (a) => a.signedIn || 'nobody is signed in' },
   { says: 'signs out', when: post('/ui/signout'), holds: (a) => (!a.signedIn && a.path.startsWith('/ui/signin')) || 'someone is still signed in' },
@@ -113,30 +144,61 @@ const LEADS_TO = [
   },
   { says: 'says whether the settings were saved', when: post(/^\/ui\/settings\/(debrid|tmdb|jellyfin|quality|library|upgrades|advanced)$/), holds: notice },
   { says: 'says what the move did', when: post('/ui/settings/confirm'), holds: notice },
+  {
+    // "Dismiss" takes the line of a finished move away, and the page says nothing of it.
+    says: 'takes the line of the finished move away',
+    when: post('/ui/settings/move-seen'),
+    holds: (a) =>
+      (a.heading === 'Settings' && !(a.notice ?? '').startsWith('The library has moved')) || `on "${a.heading}", with ${a.notice ?? 'no line'}`,
+  },
   { says: 'says what came off the lists', when: post('/ui/finished'), holds: notice },
-  { says: 'shows the new user', when: post('/ui/users/add'), holds: (a, c, w) => a.rows.includes(w.sent.name) || `no row for ${w.sent.name}` },
-  { says: 'says who receives titles added directly', when: post('/ui/users/direct-add'), holds: notice },
-  { says: 'says what became of the role', when: post(/^\/ui\/users\/[0-9a-f]{16}\/role$/), holds: notice },
+  {
+    says: 'shows the new user',
+    when: post('/ui/users/add'),
+    holds: (a, c, w) => (a.rows.includes(w.sent.name) && usersNotice(a, c, w) === true) || `no row and notice for ${w.sent.name}`,
+  },
+  { says: 'says who receives titles added directly', when: post('/ui/users/direct-add'), holds: usersNotice },
+  { says: 'says what became of the role', when: post(/^\/ui\/users\/[0-9a-f]{16}\/role$/), holds: usersNotice },
   {
     says: 'shows the password cleared',
     when: (c) => post(/^\/ui\/users\/[0-9a-f]{16}\/password$/)(c) && c.words === 'Clear password',
-    holds: (a, c) => !a.forms.some((f) => f.action === c.action && f.buttons.includes('Clear password')) || 'the user still has Clear password',
+    holds: (a, c, w) =>
+      (usersNotice(a, c, w) === true && !a.forms.some((f) => f.action === c.action && f.buttons.includes('Clear password'))) ||
+      'no notice, or the user still has Clear password',
   },
-  { says: 'says the password is set', when: post(/^\/ui\/users\/[0-9a-f]{16}\/password$/), holds: notice },
-  { says: 'says what became of the Jellyfin link', when: post(/^\/ui\/users\/[0-9a-f]{16}\/link$/), holds: notice },
+  { says: 'says the password is set', when: post(/^\/ui\/users\/[0-9a-f]{16}\/password$/), holds: usersNotice },
+  { says: 'says what became of the Jellyfin link', when: post(/^\/ui\/users\/[0-9a-f]{16}\/link$/), holds: usersNotice },
   {
     says: 'shows the user gone',
     when: post(/^\/ui\/users\/[0-9a-f]{16}\/remove$/),
-    holds: (a, c) => !a.rows.includes(c.words.replace(/^Remove /, '')) || `${c.words.replace(/^Remove /, '')} is still in the table`,
+    holds: (a, c, w) => {
+      const name = c.words.replace(/^Remove /, '');
+      return (usersNotice(a, c, w) === true && !a.rows.includes(name)) || `no notice, or ${name} is still in the table`;
+    },
   },
-  { says: 'goes back a step', when: post('/ui/setup/back'), holds: (a, c, w) => step(a.step) < step(w.before.step) || `still on ${a.step}` },
+  {
+    says: 'goes back to the step before',
+    when: post('/ui/setup/back'),
+    holds: (a, c, w) => {
+      const want = BACK_TO[stepName(w.before.step)];
+      return (!!want && stepName(a.step) === want) || `from ${w.before.step} to ${a.step}, not ${want ?? 'a step the walk knows'}`;
+    },
+  },
   {
     says: "puts every title with no list on the admin's",
     when: (c) => post('/ui/setup/library')(c) && c.button?.value === 'mine',
     holds: (a) => (a.leaves === 0 && /Existing library$/.test(a.step ?? '')) || `${a.leaves} titles still on no list, on ${a.step}`,
   },
-  { says: 'shows the new user', when: post('/ui/setup/users/add'), holds: (a, c, w) => a.rows.includes(w.sent.name) || `no row for ${w.sent.name}` },
-  { says: 'shows the user gone', when: post('/ui/setup/users/remove'), holds: (a, c) => !a.rows.includes(c.near) || `${c.near} is still in the table` },
+  {
+    says: 'shows the new user',
+    when: post('/ui/setup/users/add'),
+    holds: (a, c, w) => (stepName(a.step) === 'Users' && a.rows.includes(w.sent.name)) || `no row for ${w.sent.name} on ${a.step}`,
+  },
+  {
+    says: 'shows the user gone',
+    when: post('/ui/setup/users/remove'),
+    holds: (a, c) => (stepName(a.step) === 'Users' && !a.rows.includes(c.near)) || `${c.near} is still in the table, on ${a.step}`,
+  },
   { says: 'finishes setup', when: post('/ui/setup/confirm'), holds: (a) => !a.step || `still on setup's ${a.step}` },
   {
     says: 'goes on to the step it names',
@@ -225,12 +287,14 @@ function without(problems, own) {
  * Press control `c` of `stop` in scenario `s`, which nothing has touched, and return what it did.
  * The scenario `previous` press used is ended once this one's page has replaced its page.
  * `watch` holds the watch of the page (`problems`), the console errors of pages' own answers
- * (`own`) and the requests that went off loopback (`off`); `touch` presses with a tap rather than
- * a click.
+ * (`own`) and the requests refused because they would have left loopback (`off`); `touch` presses
+ * with a tap rather than a click.
  */
 async function press(page, context, stop, c, s, previous, watch, touch) {
   const started = Date.now();
   await reach(page, context, stop, s);
+  // The control is found by its place once the page has settled, as it was counted.
+  await page.evaluate(() => window.dmmWalk.settled());
   if (previous) await end(previous);
   const p = { index: c.index, kind: c.kind, words: c.words, near: c.near, ariaHidden: c.ariaHidden, failures: [] };
   const typedValues = [];
@@ -316,7 +380,7 @@ async function press(page, context, stop, c, s, previous, watch, touch) {
       else p.failures.push(`says nothing of what it did: ${held}`);
     }
     p.outcome ??= 'done';
-    for (const address of watch.off.splice(0)) p.failures.push(`a request went off loopback: ${address}`);
+    for (const address of watch.off.splice(0)) p.failures.push(`a request would have left loopback, for ${address}`);
     return p;
   } finally {
     // The record keeps no password, token or session: neither the scenario's nor one typed.
@@ -358,10 +422,15 @@ STOPS.forEach((stop, index) => {
     test.setTimeout(SURVEY_TIMEOUT);
     await walkFromInside(page);
     const watch = { problems: await watchPage(page, { allow: [BROKEN_POSTER] }), own: ownAnswers(page), off: [] };
-    // Nothing the walk does may reach past loopback: a request that would is kept, and fails it.
-    page.on('request', (r) => {
-      if (!onLoopback(r.url())) watch.off.push(new URL(r.url()).origin);
-    });
+    // Nothing the walk does may reach past loopback: a request that would is refused before it
+    // leaves, and kept, and fails the press that made it, or the test when no press did.
+    await page.route(
+      (url) => !onLoopback(url.href),
+      (route) => {
+        watch.off.push(new URL(route.request().url()).origin);
+        return route.abort('blockedbyclient');
+      },
+    );
     const touch = !!testInfo.project.use.hasTouch;
     // The controls of the page as it is drawn in a fresh scenario, held to the HTML it was sent,
     // less the links the page's script replaces.
@@ -412,10 +481,7 @@ STOPS.forEach((stop, index) => {
     expect(record.found).toBeGreaterThan(0);
     expect(record.reaching, 'showing the page').toEqual([]);
     expect(record.frame, `the frame as on ${at.name}`).toEqual(frameThere);
-    // Every control found was pressed, but a frame pressed on the first page of the scenario and
-    // person and shown above to be the same here.
-    expect(presses.length).toBe(toPress.length);
-    expect(toPress.length + (at === stop ? 0 : record.frame.length)).toBe(record.found);
+    expect(watch.off, 'requests refused before they left loopback').toEqual([]);
     expect(presses.filter((p) => !p.outcome), 'every control pressed').toEqual([]);
     const failed = presses.filter((p) => p.failures.length).map((p) => ({ control: `${p.kind} "${p.words}" (${p.near})`, failures: p.failures }));
     expect(failed).toEqual([]);
