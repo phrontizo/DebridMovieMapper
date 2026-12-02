@@ -315,11 +315,15 @@ To write it again from the joined files a run kept, without pressing anything, r
 docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD":/w dmm-ui-tests node lib/record.js /w/target/ui-tests/measure /w/docs/clickthrough.md
 ```
 
+Every browser of the suite sends what is not for 127.0.0.1 or localhost to a proxy on port 9 of loopback, where nothing listens (`use.proxy` in `playwright.config.js`), so a request to an outside address fails at once and never leaves the machine, in every spec.
+`specs/loopback.spec.js` asks for 192.0.2.1, an address kept for documentation, and fails in any engine that does not answer with its own words for a proxy it cannot reach; `docs/modules/ui.md` gives those words.
+If something on the machine listens on port 9, the suite's requests off loopback go to it instead.
+
 To run part of the suite while working, put Playwright's arguments in `UI_TESTS_ARGS`.
 The value is split at spaces and no quotes are read, so each argument must hold no space.
 `UI_TESTS_ARGS='--project=firefox lists.spec.js' cargo test --lib ui::browser -- --ignored --show-output` runs one spec in one browser, `UI_TESTS_ARGS=--project=iphone` one browser, and `UI_TESTS_ARGS=--grep=second.press` the tests whose title matches a regular expression, with a dot where the title has a space.
-The whole suite runs in about 12 minutes on a machine of eight cores, six browsers at a time, and its 632 tests add up to about 67 minutes (4,036 seconds on 1 December 2026, the sum of each test's `duration` in `results.json`), of which the walk takes 1,820: 411 in `chromium`, 558 in `firefox`, 513 in `iphone` and 338 in `android`.
-The tests are slower when six browsers share the cores, so that sum is no guide to two browsers at a time, which is what a machine of four cores, like a hosted CI runner, runs: on this machine `UI_TESTS_ARGS=--workers=2` ran the whole suite in 13.6 minutes, its tests adding up to 1,604 seconds, the walk's to 625.
+The whole suite runs in about 12 minutes on a machine of eight cores, six browsers at a time, and its 636 tests add up to about 68 minutes (4,072 seconds on 2 December 2026, the sum of each test's `duration` in `results.json`), of which the walk takes 1,852: 419 in `chromium`, 576 in `firefox`, 526 in `iphone` and 331 in `android`.
+The tests are slower when six browsers share the cores, so that sum is no guide to two browsers at a time, which is what a machine of four cores, like a hosted CI runner, runs: on this machine `UI_TESTS_ARGS=--workers=2` ran the whole suite, then 632 tests, in 13.6 minutes on 1 December 2026, its tests adding up to 1,604 seconds, the walk's to 625.
 Playwright stops a run that takes more than 45 minutes, which leaves room for a runner's cores to be about three times slower than this machine's.
 
 The specs of the audit's findings 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13 and 22 carry the finding's number in their title; the walk, finding 12's, keeps the record above.

@@ -173,22 +173,26 @@ fn entry_in<'a>(
 }
 
 /// What a page a list change led back to says of it, from the fields [`NOTICE_FIELDS`] names in
-/// its address, when the store agrees with it as the page is drawn ([`ListDone::agrees_with`]),
-/// so that an address made by hand cannot say a title is on a list it is not on: the title by its
-/// record ("Title not known yet" for a record with no name), and the list by a lookup of the user
-/// `user` names, the viewer's own when it names none or the viewer. A title with no record, a
-/// `user` that is not shaped as a user id or names no user, a read that fails, and a `did` or a
-/// `title` the pages do not know, draw nothing. The library, My watchlist, the search page and a
-/// title's page draw it.
-pub(crate) async fn list_notice(ctx: &Ctx, query: Option<&str>) -> Option<Notice> {
+/// its address, when the lists of `library`, the library the page loaded, agree with it
+/// ([`ListDone::agrees_with`]), so that an address made by hand cannot say a title is on a list
+/// it is not on. "Is off" also needs the record a removal leaves of the title having left that
+/// list, and "is not on" a title the library knows, so that a key made up by hand draws nothing.
+/// The title is named as its card names it ([`Library::name_of`]), by its record or its
+/// identified copy, and "The title" when neither gives a name, as for a title added at the debrid
+/// service or one a person started watching before its details are read. The list is named by a
+/// lookup of the user `user` names, the viewer's own when it names none or the viewer. A `user`
+/// that is not shaped as a user id or names no user, a read that fails, and a `did` or a `title`
+/// the pages do not know, draw nothing. The library, My watchlist, the search page and a title's
+/// page draw it.
+pub(crate) async fn list_notice(
+    ctx: &Ctx,
+    query: Option<&str>,
+    library: &Library,
+) -> Option<Notice> {
     let query = Form::parse(query?.as_bytes()).ok()?;
     let done = ListDone::from_code(query.get("did")?)?;
     let (media_type, tmdb_id) = title_of_value(query.get("title")?)?;
     let store = &ctx.app.store;
-    let record = store.get_title(media_type.clone(), tmdb_id).await?;
-    let title = Some(record.title.trim())
-        .filter(|t| !t.is_empty())
-        .unwrap_or(UNKNOWN_TITLE);
     let (user_id, list) = match query
         .get("user")
         .filter(|id| !id.is_empty() && *id != ctx.user.id)
@@ -201,10 +205,26 @@ pub(crate) async fn list_notice(ctx: &Ctx, query: Option<&str>) -> Option<Notice
         }
         Some(_) => return None,
     };
-    let lists = store.list_snapshot().await.ok()?;
-    let entry = entry_in(&lists, &user_id, &media_type, tmdb_id);
-    done.agrees_with(entry).then(|| done.notice(title, &list))
+    let lists = library.lists();
+    if !done.agrees_with(entry_in(lists, &user_id, &media_type, tmdb_id)) {
+        return None;
+    }
+    let key = (media_type, tmdb_id);
+    let vouched = match done {
+        ListDone::Removed => lists.left.iter().any(|l| {
+            l.user_id == user_id
+                && l.media_type == key.0
+                && l.tmdb_id == key.1
+                && l.reason == LeftReason::Removed
+        }),
+        ListDone::Absent => library.knows(&key),
+        _ => true,
+    };
+    vouched.then(|| done.notice(library.name_of(&key).unwrap_or(NAMELESS), &list))
 }
+
+/// What a notice calls a title that neither its record nor an identified copy names.
+const NAMELESS: &str = "The title";
 
 /// What a removal (`keep` is `None`) or a keep (`Some`, with what it asked for) of a user's list
 /// did, from their entry for the title as it was just before (`before`).
@@ -538,11 +558,6 @@ pub(crate) async fn handle(ctx: Ctx, query: Option<&str>) -> Response<Body> {
     let demoted = query
         .and_then(|q| Form::parse(q.as_bytes()).ok())
         .is_some_and(|q| q.get("did") == Some(super::users::DEMOTED));
-    let notice = if demoted && ctx.user.role == Role::User {
-        Some(super::users::demoted_notice())
-    } else {
-        list_notice(&ctx, query).await
-    };
     let library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
         Ok(library) => library,
         Err(e) => {
@@ -554,6 +569,11 @@ pub(crate) async fn handle(ctx: Ctx, query: Option<&str>) -> Response<Body> {
                 html! { "The library could not be read. Try again. " a href=(WATCHLIST) { "Back to your watchlist." } },
             );
         }
+    };
+    let notice = if demoted && ctx.user.role == Role::User {
+        Some(super::users::demoted_notice())
+    } else {
+        list_notice(&ctx, query, &library).await
     };
     let cards = my_cards(&library);
     let count = cards.len();
@@ -1184,17 +1204,22 @@ mod tests {
         let on = ["added", "back", "had"];
         let kept = ["kept", "already-kept"];
         let unkept = ["unkept", "not-kept"];
-        // Alpha on no list, then on Sam's, then kept forever there.
+        // Alpha on no list, then on Sam's, then kept forever there, then taken off it. "Is off"
+        // needs the left record a removal leaves, so it is drawn only after the removal.
         for (state, agree) in [
-            ("on no list", off.to_vec()),
+            ("on no list", vec!["absent"]),
             ("listed", [&on[..], &unkept[..]].concat()),
             ("kept", [&on[..], &kept[..]].concat()),
+            ("removed", off.to_vec()),
         ] {
             match state {
                 "listed" => list(&f.store, &f.sam, MediaType::Movie, 1, false).await,
                 "kept" => {
                     f.post("/ui/list/keep", "media_type=m&tmdb_id=1&keep=1")
                         .await;
+                }
+                "removed" => {
+                    f.post("/ui/list/remove", "media_type=m&tmdb_id=1").await;
                 }
                 _ => {}
             }
@@ -1207,8 +1232,12 @@ mod tests {
                 );
             }
         }
+        // A key made up by hand, which the library does not know, draws no sentence.
+        for did in [&on[..], &off[..], &kept[..], &unkept[..]].concat() {
+            let query = format!("did={did}&title=m.999");
+            assert_eq!(notices(&page(query.clone()).await), [], "{query}");
+        }
         for query in [
-            "did=added&title=m.999",
             "did=added&title=m.1&user=not-an-id",
             "did=added&title=m.1&user=ffffffffffffffff",
             "did=removed&title=m.1&user=ffffffffffffffff",
@@ -1221,14 +1250,50 @@ mod tests {
         ] {
             assert_eq!(notices(&page(query.to_string()).await), [], "{query}");
         }
-        // Alpha is on Sam's list by now, so the add changes nothing.
+        // Alpha has left Sam's list by now, so the add puts it back.
         let resp = f
             .post(
                 "/ui/list/add",
                 "media_type=m&tmdb_id=1&back=https://evil.example",
             )
             .await;
-        assert_eq!(location(&resp), "/ui/watchlist?did=had&title=m.1");
+        assert_eq!(location(&resp), "/ui/watchlist?did=back&title=m.1");
+    }
+
+    /// Fix round 2, NB-I1: a title can be on a list with no title record, as one added at the
+    /// debrid service or one a person started watching is until its details are read. Its notice
+    /// is drawn all the same, the title named as its card names it, from the library the page
+    /// loaded: by the copy that was identified, or "The title" when nothing gives a name. Movie 2
+    /// has an identified copy and movie 3 has neither; each is kept forever, stopped keeping and
+    /// taken off Sam's list.
+    #[tokio::test]
+    async fn a_title_with_no_record_is_named_in_its_notice_as_its_card_names_it() {
+        let f = fixture().await;
+        hold(&f.store, MediaType::Movie, 2).await;
+        list(&f.store, &f.sam, MediaType::Movie, 2, false).await;
+        list(&f.store, &f.sam, MediaType::Movie, 3, false).await;
+        for (id, name) in [(2, "Identified 2"), (3, "The title")] {
+            assert!(f.store.get_title(MediaType::Movie, id).await.is_none());
+            for (path, form, words) in [
+                ("keep", "keep=1", format!("{name} is kept forever.")),
+                (
+                    "keep",
+                    "keep=0",
+                    format!("{name} is no longer kept forever."),
+                ),
+                ("remove", "", format!("{name} is off your list.")),
+            ] {
+                let resp = f
+                    .post(
+                        &format!("/ui/list/{path}"),
+                        &format!("media_type=m&tmdb_id={id}&{form}"),
+                    )
+                    .await;
+                let req = signed(get(location(&resp)), &f.token);
+                let body = body_text(f.ui.handle(req).await).await;
+                assert_eq!(notices(&body), [(true, words.clone())], "{id}: {words}");
+            }
+        }
     }
 
     /// Fix round 1, N-M3: what a removal or a keep did is decided from the lists read through a

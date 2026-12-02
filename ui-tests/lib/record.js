@@ -186,7 +186,7 @@ export function render(records) {
   lines.push('# Every control pressed');
   lines.push('');
   lines.push('This page is generated: do not edit it by hand.');
-  lines.push('`ui-tests/lib/record.js` makes it from the walk of the browser suite (`ui-tests/specs/clickthrough.spec.js`), which opens every page the survey visits and presses every link, button and submit button on it once, each from a scenario nothing else has touched.');
+  lines.push('`ui-tests/lib/record.js` makes it from the walk of the browser suite (`ui-tests/specs/clickthrough.spec.js`), which opens every page the survey visits and presses every control on it once, each from a scenario nothing else has touched.');
   lines.push(`It walked in light in ${projects.join(', ')}, and their records agree on every row, so one table stands for all of them; a run whose projects differ fails and says where.`);
   lines.push('A page\'s frame, its navigation with "Sign out" and its footer, is pressed on the first page of each scenario and person, and every other page of theirs is held to draw the same frame.');
   lines.push('A date a page shows is written `{date}`, since it is reckoned from the day of the run, so the page is the same from run to run.');

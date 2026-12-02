@@ -13,6 +13,7 @@ A session whose version is not its user's is no session (`ui.md`), so every sess
 
 The functions `add_user`, `remove_user`, `set_password`, `set_role`, `link_jellyfin` and `link_jellyfin_with_reading` check the rules before they write.
 They return a `UserError`; its `Store` variant carries only the store error's text.
+`set_role` gives back the role it replaced, read under the lock it sets the role under, so the users page tells a change from none without a read of its own.
 A name is 1 to 40 characters after trimming and is unique without regard to case; the stored name keeps the case the admin typed.
 A user needs a password (at least 8 characters) or a Jellyfin link, and a Jellyfin account links to one user, by its id and by its user name.
 One user's name is never another user's Jellyfin user name, and a link's user name is never another user's name: sign-in looks a typed name up as a name first and as a Jellyfin user name second, so either would let one user take over the name another signs in with.

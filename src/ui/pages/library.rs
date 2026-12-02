@@ -283,7 +283,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
     } else {
         filter.href()
     };
-    let notice = super::watchlist::list_notice(&ctx, req.uri().query()).await;
+    let notice = super::watchlist::list_notice(&ctx, req.uri().query(), &library).await;
     page(
         StatusCode::OK,
         layout(

@@ -467,6 +467,9 @@ pub(crate) fn poster_file(path: Option<&str>) -> Option<String> {
 struct TitleEntry {
     key: (MediaType, u64),
     name: String,
+    /// Whether `name` came from the title's record or an identified copy, rather than standing
+    /// for a title whose name is not known.
+    named: bool,
     year: Option<String>,
     poster: Option<String>,
     facts: TitleFacts,
@@ -600,6 +603,7 @@ async fn read_library(
             .iter()
             .map(|(_, r)| &r.request.metadata)
             .find(|m| !m.title.trim().is_empty());
+        let named = record.is_some() || identified.is_some();
         let (name, year) = match (record, identified) {
             (Some(r), _) => (r.title.clone(), r.year.clone()),
             (None, Some(m)) => (m.title.clone(), m.year.clone()),
@@ -633,6 +637,7 @@ async fn read_library(
         titles.push(TitleEntry {
             key,
             name,
+            named,
             year,
             poster,
             facts,
@@ -691,6 +696,25 @@ impl Library {
     /// The entries, left records and leaving times the cards were built from, read in one go.
     pub fn lists(&self) -> &ListSnapshot {
         &self.lists
+    }
+
+    /// The name of `title` as its card gives it: the record's, or else the identified copy's.
+    /// `None` when neither gives one, where the card reads "Title not known yet", and for a title
+    /// the library does not know.
+    pub fn name_of(&self, title: &(MediaType, u64)) -> Option<&str> {
+        if let Some(&at) = self.index.get(title) {
+            let entry = &self.titles[at];
+            return entry.named.then_some(entry.name.as_str());
+        }
+        self.records
+            .get(title)
+            .map(|r| r.title.as_str())
+            .filter(|name| !name.trim().is_empty())
+    }
+
+    /// Whether the library knows `title`: a card is drawn for it, or its record is stored.
+    pub fn knows(&self, title: &(MediaType, u64)) -> bool {
+        self.index.contains_key(title) || self.records.contains_key(title)
     }
 
     /// Whether the viewer's watch state was read, so that the cards can say how far they have

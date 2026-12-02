@@ -313,7 +313,10 @@ pub async fn set_password(
     Ok(())
 }
 
-pub async fn set_role(store: &Store, id: &str, role: Role) -> Result<(), UserError> {
+/// Give the user `id` the role `role`, and give back the role it replaced, read under the lock the
+/// role is set under, so a caller can tell a change from none. Demoting the last admin with a
+/// password is refused.
+pub async fn set_role(store: &Store, id: &str, role: Role) -> Result<Role, UserError> {
     let _guard = USER_CHANGES.lock().await;
     let mut user = find(store, id).await?;
     if user.role == Role::Admin && role == Role::User && user.password_hash.is_some() {
@@ -322,9 +325,9 @@ pub async fn set_role(store: &Store, id: &str, role: Role) -> Result<(), UserErr
             return Err(last_admin_refusal(&users, id));
         }
     }
-    user.role = role;
+    let replaced = std::mem::replace(&mut user.role, role);
     store.put_user(user).await?;
-    Ok(())
+    Ok(replaced)
 }
 
 /// The checks a link makes: the user as they would be with `link`, against everyone else.
@@ -1075,6 +1078,23 @@ mod tests {
             remove_user(&st, &sam.id, 4).await.unwrap_err(),
             UserError::LastAdmin
         );
+    }
+
+    /// Fix round 2 of task 7: `set_role` gives back the role it replaced, read under the lock it
+    /// sets the role under, so the users page says "was not changed" only when it was not.
+    #[tokio::test]
+    async fn set_role_gives_back_the_role_it_replaced() {
+        let st = Store::in_memory();
+        add_user(&st, new_admin("Sam", Some("password1"), None), 1)
+            .await
+            .unwrap();
+        let jo = add_user(&st, new_user("Jo", Some("password2")), 1)
+            .await
+            .unwrap();
+        assert_eq!(set_role(&st, &jo.id, Role::User).await, Ok(Role::User));
+        assert_eq!(set_role(&st, &jo.id, Role::Admin).await, Ok(Role::User));
+        assert_eq!(set_role(&st, &jo.id, Role::Admin).await, Ok(Role::Admin));
+        assert_eq!(set_role(&st, &jo.id, Role::User).await, Ok(Role::Admin));
     }
 
     #[tokio::test]

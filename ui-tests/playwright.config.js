@@ -35,6 +35,11 @@ export default defineConfig({
   use: {
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
+    // Every browser sends what is not for loopback to a proxy on a closed port of loopback, so a
+    // request to any other address fails at once, before it leaves the machine, in every spec;
+    // the scenarios and their stubs, all on 127.0.0.1, are let through. specs/loopback.spec.js
+    // shows it holds in each engine.
+    proxy: { server: 'http://127.0.0.1:9', bypass: '127.0.0.1,localhost' },
   },
   projects: [
     { name: 'chromium', use: { ...devices['Desktop Chrome'], viewport: desktop } },

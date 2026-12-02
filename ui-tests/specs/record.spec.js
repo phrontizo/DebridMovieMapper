@@ -30,12 +30,15 @@ test('the record cuts a long text at the end of a word', () => {
 });
 
 // X-M9: the words of a poster's link are its title's and its ribbon's, a space apart, rather than
-// run together.
-test("a poster link's words are its title and its ribbon, a space apart", async ({ page }) => {
+// run together; and the walk keeps them whole, longer than the record's cuts of 80 and 60
+// characters, since the record cuts them only once it has written its dates.
+test("a poster link's words are its title and its ribbon, a space apart and whole", async ({ page }) => {
+  const name = 'The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Evening';
+  expect(name.length).toBeGreaterThan(80);
   await page.setContent(
-    '<div class="card"><a href="http://127.0.0.1/ui/title/m/1"><img alt=""><span class="name">Deep Field</span><span class="ribbon">Fetching</span></a></div>',
+    `<div class="card"><a href="http://127.0.0.1/ui/title/m/1"><img alt=""><span class="name">${name}</span><span class="ribbon">Fetching</span></a></div>`,
   );
   const [link] = await page.evaluate(controlsOf, 'a[href]');
-  expect(link.words).toBe('Deep Field Fetching');
-  expect(link.near).toBe('Deep Field');
+  expect(link.words).toBe(`${name} Fetching`);
+  expect(link.near).toBe(name);
 });

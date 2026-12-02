@@ -377,16 +377,13 @@ async fn post_role(ctx: &Ctx, id: &str, form: &Form) -> Response<Body> {
         Some("user") => Role::User,
         _ => return form_error(FormError::Malformed, Some(&ctx.user), USERS, BACK_TO_USERS),
     };
-    let before = ctx.app.store.try_get_user(id.to_string()).await;
+    // `set_role` gives back the role it replaced, read under the lock it sets the role under.
     match users::set_role(&ctx.app.store, id, role).await {
-        Ok(()) if id == ctx.user.id && role == Role::User => {
+        Ok(_) if id == ctx.user.id && role == Role::User => {
             redirect(&format!("{HOME}?did={DEMOTED}"))
         }
-        Ok(()) => match before {
-            Ok(Some(user)) if user.role == role => redirect(&Done::RoleKept.to(id)),
-            Ok(Some(_)) => redirect(&Done::Role.to(id)),
-            Ok(None) | Err(_) => redirect(USERS),
-        },
+        Ok(replaced) if replaced == role => redirect(&Done::RoleKept.to(id)),
+        Ok(_) => redirect(&Done::Role.to(id)),
         Err(e) => refused(ctx, &e, "").await,
     }
 }
@@ -2057,18 +2054,31 @@ mod tests {
         );
     }
 
-    /// Fix round 1, N-I1: the page draws a notice only when the store agrees with it as the page is
-    /// drawn, so an address made by hand cannot report a change that is not so: a password set
-    /// needs one, a password cleared none, a link taken away no link, "Give them to" that user to
-    /// receive the titles, a removal no user with the id, and every other notice the user. A
-    /// `user` that is not shaped as a user id is not looked up, and the list pages' codes, and the
-    /// page's own from before fix round 1 (`added`, `removed`), say nothing here.
+    /// Fix round 2: "Change" decides between "is now" and "was not changed" from the role
+    /// `users::set_role` replaced, read under the lock it sets the role under. When that read
+    /// fails, here on a user's row that does not decode, nothing is set, and the page says why
+    /// with no notice.
+    #[tokio::test]
+    async fn a_role_change_whose_user_could_not_be_read_sets_nothing_and_draws_no_notice() {
+        let f = fixture(None).await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        f.store.put_raw_user_row(&jo.id, b"not a user");
+        let resp = f
+            .post(&format!("/ui/users/{}/role", jo.id), "role=admin")
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(resp).await;
+        assert!(body.contains("That user no longer exists."), "{body}");
+        assert!(!body.contains(r#"<p class="notice"#), "{body}");
+        assert!(f.store.try_get_user(jo.id.clone()).await.is_err());
+    }
+
+    /// Fix round 1, N-M3: "Give them to" decides between a change and none from who received the
+    /// titles before, read through calls that report their failure; when that read fails, here on
+    /// a stored choice that does not decode, the change is made and the way back carries no
+    /// notice.
     #[tokio::test]
     async fn a_direct_add_whose_choice_before_could_not_be_read_comes_back_with_no_notice() {
-        // Fix round 1, N-M3: "Give them to" decides between a change and none from who received
-        // the titles before, read through calls that report their failure; when that read fails,
-        // here on a stored choice that does not decode, the change is made and the way back
-        // carries no notice.
         let f = fixture(None).await;
         let jo = person(&f.store, "Jo", Role::User).await;
         f.store
@@ -2084,6 +2094,13 @@ mod tests {
         );
     }
 
+    /// Fix round 1, N-I1: the page draws a notice only when the store agrees with it as the page is
+    /// drawn, so an address made by hand cannot report a change that is not so: a password set
+    /// needs one, a password cleared none, a link taken away no link, "Give them to" that user to
+    /// receive the titles, a removal no user with the id, and every other notice the user. A
+    /// `user` that is not shaped as a user id is not looked up, and the list pages' codes, and the
+    /// page's own from before fix round 1 (`added`, `removed`), say nothing here. Fix round 2: Lee
+    /// has only a Jellyfin link, so "password is set" is not drawn for him, and "cleared" is.
     #[tokio::test]
     async fn a_notice_draws_only_when_the_store_agrees_with_it() {
         let jellyfin = fake_jellyfin(false).await;
@@ -2095,9 +2112,21 @@ mod tests {
             .post(&format!("/ui/users/{kim_id}/link"), "jellyfin=jf-sam")
             .await;
         assert!(location(&resp).starts_with(&format!("/ui/users?linked={kim_id}&")));
+        let lee = person(&f.store, "Lee", Role::User).await;
+        let mut lee = f.store.get_user(lee.id).await.unwrap();
+        lee.password_hash = None;
+        lee.jellyfin_user_id = Some("jf-lee".into());
+        lee.jellyfin_username = Some("lee".into());
+        let lee_id = lee.id.clone();
+        f.store.put_user(lee).await.unwrap();
         let none = "ffffffffffffffff";
-        // Jo has a password and no link, Kim a password and a link, Alex receives the titles.
+        // Jo has a password and no link, Kim a password and a link, Lee only a link, and Alex
+        // receives the titles.
         let drawn = [
+            (
+                format!("did=password-cleared&user={lee_id}"),
+                "Lee's password is cleared, so they sign in with their Jellyfin password.",
+            ),
             (
                 format!("did=password&user={jo_id}"),
                 "Jo's password is set.",
@@ -2132,6 +2161,7 @@ mod tests {
             assert_wording(&body);
         }
         for query in [
+            format!("did=password&user={lee_id}"),
             format!("did=password-cleared&user={jo_id}"),
             format!("did=unlinked&user={kim_id}"),
             format!("did=direct&user={jo_id}"),

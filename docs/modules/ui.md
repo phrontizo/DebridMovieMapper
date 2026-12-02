@@ -316,7 +316,8 @@ An address made by hand, a reload or the back button therefore cannot report a c
 | `link-same` | "Jo's Jellyfin account was not changed." (plain) | the user exists |
 
 The add and the removal have codes of their own, so a way back that points at the users page cannot pick up a list page's `added` or `removed` and say a user was added.
-"Change" beside a role and "Save" beside "Give them to" decide between a change and none from what they read before it, through the same calls; when that read fails, the change is still made and the redirect carries no notice.
+"Change" beside a role decides between a change and none from the role `users::set_role` gives back, the one it replaced, read under the lock it sets the role under; when that read fails, nothing is set, and the page answers 400 with "That user no longer exists." and no notice.
+"Save" beside "Give them to" decides from who received the titles before, read through `Store::try_all_users` and `Store::try_ui_setting`; when that read fails, the change is still made and the redirect carries no notice.
 A link made says what `link_notice` says (below).
 One that a rule refuses shows the page again with status 400, the rule's sentence from `pages::user_error_message` and the name typed into the add form, and changes nothing.
 Removing or demoting the only admin with a password says "The last admin cannot be removed or demoted." when no other admin exists, and "At least one admin must keep a password of their own." when other admins exist without one.
@@ -477,7 +478,7 @@ A save that goes through redirects to `/ui/settings?saved=<group>`, and the page
 A form that changes nothing saves and tests nothing, and redirects to `/ui/settings?unchanged=<group>`, which says "Nothing in the TMDB settings was changed, so nothing was saved." with the group's name.
 A connection's form judges that by its own rules (below); a group of values judges it under the settings lock, by comparing the record it read with the one the form would make, so its save writes nothing and wakes no job (`a_save_of_values_that_changes_nothing_says_so_and_writes_nothing`).
 Setup's settings screen saves its four groups as one and has no such answer.
-Clearing Jellyfin redirects to `/ui/settings?cleared=jellyfin`, which says "The Jellyfin connection is cleared, and DMM no longer uses Jellyfin."
+Clearing Jellyfin redirects to `/ui/settings?cleared=jellyfin`, which says "The Jellyfin connection is cleared, and DMM no longer uses Jellyfin." only while the record the page draws holds no Jellyfin connection, so an address made by hand cannot say so while Jellyfin is set up (fix round 2 of task 7).
 Any other query says nothing.
 A save's notice and the cleared one are edged in the good colour, and the notice that nothing changed and the one of a confirmation that is gone are plain.
 Each group's Save is a plain button, so the page has no filled button.
@@ -656,7 +657,7 @@ Every signed-in user sees every title and who lists it.
 `model::load_library` reads the lists with `Store::list_snapshot`, so a failed read gives a 503 page ("The library could not be read. Try again.") and no card, never titles shown as on no list.
 It reads the library for the signed-in user at the request's time, and reads each table it needs once, whatever the number of titles: the lists, the viewer's watch state (`Store::watch_of_user`), the owned records, the title records, the fetch misses, the identifications and the users.
 A library page of a few hundred titles therefore makes seven store reads, and no card makes one of its own.
-The Finished titles page, which draws no card, reads the library without the watch state (`model::load_library_without_progress`), and the search page with nothing searched for reads none of it.
+The Finished titles page, which draws no card, reads the library without the watch state (`model::load_library_without_progress`), and the search page with nothing searched for reads it only for the notice of a list change its address carries.
 When the viewer's watch state cannot be read, `load_library` logs the failure at warn and reads the rest (`Library::progress_read` is then false): no card carries a progress line or a line of what is coming, My watchlist draws its titles in one list (below), and a title's page leaves out the viewer's line.
 The page lists every title the library holds and every listed title, plus the items the library could not identify.
 A title with no title record is named as one of its copies was identified, as the setup table does, and "Title not known yet" (`titles::UNKNOWN_TITLE`, which `model` uses) when there is nothing, never by its TMDB number.
@@ -745,21 +746,24 @@ The buttons on the library and the watchlist send no `user_id`, so they act on t
 The controls on a title's page send the `user_id` of the entry they change (below).
 A change that succeeds redirects to `back` when `safe_back` accepts it, and to `/ui/watchlist` otherwise.
 Beside the way back its address carries what the change did (finding 33), in `did`, the title, in `title` (`m.<id>` or `s.<id>`, as `http::title_value` writes it), and, for another user's list, whose, in `user`, put on the way back's query by `http::with_fields` in place of any it held, so the notice travels beside the way back and can name only a title, one of a fixed set of things done, and a list.
-Each page a list can be changed on, the library, My watchlist, the search page and a title's page, then draws one notice under its heading (`watchlist::list_notice`, drawn with `html::Notice`).
-The notice names the title by a lookup of its record, "Title not known yet" for a record with no name, and the list by a lookup of the user, "your list" when the address names none or the viewer.
-It is drawn only when the lists agree with it as the page is drawn, read with `Store::list_snapshot` (fix round 1 of task 7, N-I1), so a link sent to someone, a reload or the back button cannot say a title is on a list it has left or is kept when it is not.
-A title with no record, a `user` that is not shaped as a user's id (`users::is_user_id`) or names no user, a read that fails, and a `did` or a `title` the pages do not know draw nothing.
+Each page a list can be changed on, the library, My watchlist, the search page and a title's page, then draws one notice under its heading (`watchlist::list_notice`, drawn with `html::Notice`), from the library the page has loaded (`model::Library`).
+The notice names the title as its card does (`Library::name_of`): by its record's name, or else by the name its identified copy was given, and "The title" when neither gives one (fix round 2 of task 7, NB-I1).
+A title added at the debrid service, or one a person started watching, is on a list with no record until its details are read, which can take a day or as long as TMDB cannot be reached, and its notice is drawn all the same.
+The list is named by a lookup of the user, "your list" when the address names none or the viewer.
+The notice is drawn only when the lists the page loaded with `Store::list_snapshot` agree with it (fix round 1 of task 7, N-I1), so a link sent to someone, a reload or the back button cannot say a title is on a list it has left or is kept when it is not.
+"Is off" also needs the left record the removal wrote for that user and title, and "is not on" a title the library knows, by a card or a record, so a key made up by hand draws nothing.
+A `user` that is not shaped as a user's id (`users::is_user_id`) or names no user, a read that fails, and a `did` or a `title` the pages do not know draw nothing.
 The notice is in the good colour when the change was made, and plain when it found nothing to change:
 
 | `did` | Notice | Drawn while the user's entry for the title |
 |---|---|---|
 | `added` | "Northern Lights is on your list." (good) | is there |
 | `back` | "Northern Lights is back on your list.", for a title that had left the list (good) | is there |
-| `removed` | "Northern Lights is off your list." (good) | is not there |
+| `removed` | "Northern Lights is off your list." (good) | is not there, and the user's left record of the title says it was removed |
 | `kept` | "Northern Lights is kept forever." (good) | is there and kept forever |
 | `unkept` | "Northern Lights is no longer kept forever." (good) | is there and not kept forever |
 | `had` | "Northern Lights was already on your list, so nothing changed." (plain) | is there |
-| `absent` | "Northern Lights is not on your list, so nothing changed.", for a removal or a keep of a title not on it (plain) | is not there |
+| `absent` | "Northern Lights is not on your list, so nothing changed.", for a removal or a keep of a title not on it (plain) | is not there, and the library knows the title |
 | `already-kept` | "Northern Lights was already kept forever, so nothing changed." (plain) | is there and kept forever |
 | `not-kept` | "Northern Lights was not kept forever, so nothing changed." (plain) | is there and not kept forever |
 
@@ -1044,7 +1048,8 @@ A button is plain unless it is a screen's one main action, class `primary`, fill
 A button held down (`button:active`) takes `--bg-bar` with its words in `--text`, filled or plain, and nothing moves; a button marked as one that cannot be pressed (`aria-disabled="true"`) shows no press, and the pointer over it is `progress`.
 The Settings, users and Finished titles pages, and the library, My watchlist, the search page and a title's page, draw the notice that follows a change with `html::Notice`: one that says what the person did was done has the class `good` and an edge in the good colour, and any other is plain.
 The presses answered with a notice are every change made on the users page, the Settings page's saves, "Take these off the lists" on the Finished titles page and every change to a list, from a card, a title's page or "Put back"; each comes back with one, announced (`role="status"`), under the page's heading.
-Other presses that change something come back with none: the Settings page's "Dismiss", which takes the line of a finished move away, setup's "Add user", "Remove" and "Put everything with no list on mine", whose screen shows the change itself, and an admin's removal of themselves, which signs them out.
+A Settings save that names another debrid account or another Jellyfin server is answered with the page that asks to confirm the move, and the confirmed move with a notice.
+Other presses that change something come back with none: the Settings page's "Dismiss", which takes the line of a finished move away, setup's "Add user", "Remove" and "Put everything with no list on mine", whose screen shows the change itself, setup's "Finish setup", which leads to the library by way of the sign-in page, "Sign out", and an admin's removal of themselves, which signs them out.
 The notices of the users page and of a change to a list are drawn only when the store agrees with them as the page is drawn, and not when it disagrees or cannot be read (under "Users" and "Watchlist page and list routes" above), so a reload, the back button or an address made by hand cannot draw one that is not so.
 On a title's page, whose parts stand in a grid of named areas, the notice has an area of its own, `notice`, under the name, across the width on a phone, which takes no room when there is none.
 A notice breaks a long word anywhere (`overflow-wrap: anywhere`), since it can hold a user's name or a title's.
@@ -1101,7 +1106,7 @@ Every outside service is a stub on loopback: TMDB and its image host; the releas
 Every provider client and every release search client a save builds is sent to the stubs too (`Connections::send_to`, `Connections::send_search_to`, `connections.md`), so no save a spec makes without typing an address gives a fixture a client that reaches an outside service.
 A save that types an address, Jellyfin's or the release search's proxy, reaches what was typed.
 A scenario reads nothing from the environment or `.env`.
-`every_client_of_a_scenario_sends_to_loopback_only` covers the household, setup and the household with Jellyfin.
+`every_client_of_a_scenario_sends_to_loopback_only` covers the household, setup, the household with Jellyfin and the household after a finished move.
 It first reads where each client would send, with `Connections::redirects`, `TmdbClient::addresses` and `JellyfinClient::address`, all test-only, and fails before any request is sent when one is not on loopback, naming the client and never its address.
 It then sends each a request, the test of the Jellyfin connection as it is stored among them, and checks again after each save a spec can make without typing an address: another token, a switch to Real-Debrid with a token typed, another interval, another TMDB key, and the release search's address, its proxy or both cleared.
 A scenario without Jellyfin has no Jellyfin client, and its Jellyfin stub is sent nothing.
@@ -1111,7 +1116,7 @@ A path outside `/ui` answers 404 there.
 
 The `household` scenario has setup finished and three users: the admin Alex and the members Jo and James, two names with one initial.
 Its library holds a film all three list; one Alex took off their list yesterday, which is on no list and leaving; one Jo listed that the library does not hold yet; one a search has not found; one Alex keeps forever; a copy that holds three films; an item DMM could not identify; a film with a very long name, one with no poster and one whose poster answers 404.
-It also holds an ended show Alex had watched to the end before setup put it on Alex's list, as setup writes such an entry, counting from setup, so it stays there and is a row of the Finished titles page; a show under way with 6 of its 12 aired episodes watched; a running show whose next season has a day; a show whose one copy is still downloading, at 42%; a running show Alex is up to date with, all 9 of its aired episodes watched and the next in three days; and a film Alex stopped 40 minutes in.
+It also holds an ended show Alex had watched to the end before setup put it on Alex's list, as setup writes such an entry, counting from setup, so it stays there and is a row of the Finished titles page; a show under way with 6 of its 12 aired episodes watched; a running show whose next season has a day; a show whose one copy is still downloading, at 42%; a running show Alex is up to date with, all 9 of its aired episodes watched and the next in three days; a film Alex stopped 40 minutes in; and a film added at the debrid service whose details were never read, on Alex's list with no title record and its copy identified as "Low Tide", so its card, its page and its notices name it by that copy.
 Each copy the debrid service lists has its files: one for a film, one for each episode of a show, three for the copy of three films.
 Alex's watchlist has a title in each of its four groups, and an entry in "Left your list in the last 7 days".
 The stub of TMDB finds five titles for "harbour", none for "zzzz", and refuses "fail" with a 401, which the client does not retry.
@@ -1200,12 +1205,15 @@ A control drawn only in a state no page of the survey shows is outside the walk;
 The frame of a page, its navigation with "Sign out" and its footer, is pressed on the first page of each scenario and person the survey visits, and every other page of theirs must draw the same frame, the same controls with the same words and addresses.
 It presses with the pointer on the desktops and with a tap on the phones, in light in all four projects: a theme changes nothing a press does, and the surveys look at every page in both.
 A form is sent as the page draws it, but for the empty text boxes the spec names (the admin's name and password on sign-in, a search, a new user, a password to set, setup's admin) and a select that must have a choice and has none.
-A press fails it when it cannot be made, when anything answers 500 or more, when the page it leads to has no heading, when a link leads to an address that does not exist, when the console shows an error, a request is refused or fails, the content security policy refuses something, or a request would leave loopback while it is pressed, and when the page it leads to says nothing of what the control's words promise, by a check the spec holds for each handler.
+A press fails it when it cannot be made, when anything answers 500 or more, when the page it leads to has no heading, when a link leads to an address that does not exist, when the console shows an error, a request is refused or fails, the content security policy refuses something, or a request goes to an address off loopback while it is pressed, and when the page it leads to says nothing of what the control's words promise, by a check the spec holds for each handler.
 A change of a list must come back with a notice in the good colour that names the title; a change on the users page, a save on the Settings page and "Take these off the lists" with a notice; and each such notice must differ from the one the page showed before the press.
 A press on the users page must also lead back to the users page, and setup's "Add user" and "Remove" to its users step; a user added must be in the table and one removed gone from it; setup's "Back" must lead to the step `Setup::previous` goes back to, by the step the press was made on; and "Dismiss" must lead to the Settings page without the move's line.
 A search that TMDB does not answer is kept as refused.
-The walk routes every request: one to an address that is not loopback is refused before it leaves, kept, and fails the press that made it, or the page's test when no press did.
-The other specs share no fixture this could go in, and they do not route their requests; the pages' content security policy lets a page load nothing and send no form to another address.
+Every spec runs behind the proxy `playwright.config.js` gives the browsers (`use.proxy`), a closed port on loopback, with 127.0.0.1 and localhost let through, so a request to any other address fails at once, before it leaves the machine, in all four projects.
+`specs/loopback.spec.js` shows it in each engine: it asks for 192.0.2.1, an address kept for documentation, and holds the refusal to the engine's own words for a proxy it cannot reach, Chromium's `net::ERR_PROXY_CONNECTION_FAILED`, Firefox's `NS_ERROR_PROXY_CONNECTION_REFUSED` and WebKit's "Could not connect to proxy server 127.0.0.1", and to coming within five seconds.
+No other spec asks for an address off loopback.
+The walk also refuses, with a route, a request whose address is off loopback, and its watcher keeps every request to such an address, a redirect's later hop among them, which a route is not asked about; each fails the press that made it, or the page's test when no press did.
+In the other specs such a request is refused by the proxy and not otherwise noticed; the pages' content security policy lets a page load nothing and send no form to another address.
 A press refused for a reason the page gives is kept and does not fail, and a link that leaves the pages, TMDB's on the About page, is kept with where it leads and never followed.
 The walk cannot stand for a real phone, since the phones are a desktop engine with a phone's screen and touch, nor for a screen reader, which it does not run; and it never goes back in a browser's history, so the back-forward cache is not part of it, where the spec of finding 6 sends the event a page brought back from that cache receives.
 It sends each form once, as drawn, and so tries no other choice and no wrong words.

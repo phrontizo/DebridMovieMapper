@@ -1500,6 +1500,23 @@ async fn household_of(jellyfin: bool) -> Scenario {
         .unwrap();
     titles.insert("partway".into(), title_json(&partway, "Night Ferry"));
 
+    // A film added at the debrid service whose details have not been read, as when TMDB could
+    // not be asked: it has no title record, its copy is identified as "Low Tide", and it went on
+    // Alex's list as titles added there do. TMDB's stub does not know it either, so its page is
+    // drawn from its card.
+    let no_record = movie(111);
+    hold(&store, no_record.clone(), "Low Tide", Copy::held(), now).await;
+    list(
+        &store,
+        &alex,
+        &no_record,
+        EntryOrigin::DirectAdd,
+        false,
+        ago(1),
+    )
+    .await;
+    titles.insert("no_record".into(), title_json(&no_record, "Low Tide"));
+
     // A film the library neither holds nor lists, which only TMDB knows.
     titles.insert(
         "search_only".into(),
@@ -1951,6 +1968,37 @@ mod tests {
         assert_eq!(ribbon_in(&poster), None, "{poster}");
     }
 
+    /// Fix round 2 of task 7: the household lists a title with no title record, as one added at the
+    /// debrid service is until its details are read, held as a copy identified as "Low Tide". Its
+    /// card is drawn by that name, and a change to it comes back with a notice that names it so.
+    #[tokio::test]
+    async fn the_household_lists_a_title_with_no_record_and_its_notice_names_it() {
+        let s = household().await;
+        let title = &s.json["titles"]["no_record"];
+        assert_eq!(title["name"], "Low Tide");
+        assert_eq!(title["listers"], json!(["Alex"]));
+        let path = title["path"].as_str().unwrap();
+        let (media_type, id) = (MediaType::Movie, 111);
+        assert_eq!(path, "/ui/title/m/111");
+        assert!(s.app.store.get_title(media_type, id).await.is_none());
+        let body = page_of(&s, "admin", "/ui/watchlist").await;
+        assert!(
+            body.contains(r#"<a href="/ui/title/m/111">Low Tide</a>"#),
+            "{body}"
+        );
+        let token = s.json["users"]["admin"]["session"].as_str().unwrap();
+        let resp =
+            s.ui.handle(signed(
+                crate::ui::test_support::post("/ui/list/remove", "media_type=m&tmdb_id=111"),
+                token,
+            ))
+            .await;
+        let to = resp.headers()["location"].to_str().unwrap().to_string();
+        assert_eq!(to, "/ui/watchlist?did=removed&title=m.111");
+        let body = page_of(&s, "admin", &to).await;
+        assert!(body.contains("Low Tide is off your list."), "{body}");
+    }
+
     /// Fix round 1 of task 7: the household with a finished move draws, on the Settings page, the
     /// line of that move and the "Dismiss" that takes it away, which no other scenario draws; a
     /// press of it leads back to the page without the line.
@@ -2176,6 +2224,7 @@ mod tests {
                         "downloading",
                         "kept",
                         "not_found",
+                        "no_record",
                         "broken_poster",
                         "listed"
                     ])

@@ -172,22 +172,33 @@ fn library_unreadable(ctx: &Ctx, e: &crate::error::AppError) -> Response<Body> {
 
 /// Answer `GET /ui/search`.
 pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
-    let raw = req
+    let form = req
         .uri()
         .query()
-        .and_then(|q| Form::parse(q.as_bytes()).ok())
+        .and_then(|q| Form::parse(q.as_bytes()).ok());
+    let raw = form
+        .as_ref()
         .and_then(|form| form.get("q").map(str::to_string));
     let query = query_of(raw.as_deref());
-    let notice = super::watchlist::list_notice(&ctx, req.uri().query()).await;
-    let notice = notice.as_ref();
-    // With nothing searched for there are no cards, so nothing is read.
+    // With nothing searched for there are no cards, so the library is read only for the notice of
+    // a list change the address carries.
     if query.is_empty() {
-        return search_page(&ctx, notice, &query, html! {});
+        let mut notice = None;
+        if form.as_ref().is_some_and(|f| f.get("did").is_some()) {
+            let library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
+                Ok(library) => library,
+                Err(e) => return library_unreadable(&ctx, &e),
+            };
+            notice = super::watchlist::list_notice(&ctx, req.uri().query(), &library).await;
+        }
+        return search_page(&ctx, notice.as_ref(), &query, html! {});
     }
     let mut library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
         Ok(library) => library,
         Err(e) => return library_unreadable(&ctx, &e),
     };
+    let notice = super::watchlist::list_notice(&ctx, req.uri().query(), &library).await;
+    let notice = notice.as_ref();
     let tmdb = &ctx.app.tmdb_client;
     let (movies, shows) = tokio::join!(
         tmdb.search_movie(&query, None),

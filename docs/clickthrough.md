@@ -1,7 +1,7 @@
 # Every control pressed
 
 This page is generated: do not edit it by hand.
-`ui-tests/lib/record.js` makes it from the walk of the browser suite (`ui-tests/specs/clickthrough.spec.js`), which opens every page the survey visits and presses every link, button and submit button on it once, each from a scenario nothing else has touched.
+`ui-tests/lib/record.js` makes it from the walk of the browser suite (`ui-tests/specs/clickthrough.spec.js`), which opens every page the survey visits and presses every control on it once, each from a scenario nothing else has touched.
 It walked in light in chromium, firefox, iphone, android, and their records agree on every row, so one table stands for all of them; a run whose projects differ fails and says where.
 A page's frame, its navigation with "Sign out" and its footer, is pressed on the first page of each scenario and person, and every other page of theirs is held to draw the same frame.
 A date a page shows is written `{date}`, since it is reckoned from the day of the run, so the page is the same from run to run.
@@ -14,7 +14,7 @@ Each table is a page and each row a control.
 "Result" says whether the press did what its words promise, by the check the walk makes for it, whether it was refused for a reason the page gives, or whether it failed.
 A link that leaves the pages is listed with where it leads, and not followed.
 
-44 pages, 549 controls on them, 312 presses.
+44 pages, 557 controls on them, 320 presses.
 
 ## signin
 
@@ -26,7 +26,7 @@ In the `household` scenario, with nobody signed in: 1 control, 1 control pressed
 
 ## library
 
-In the `household` scenario, signed in as the admin: 69 controls, 69 controls pressed here.
+In the `household` scenario, signed in as the admin: 73 controls, 73 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 8 controls.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -61,6 +61,10 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Link "Lost Signal" (Lost Signal (2003)) | GET /ui/title/m/104 | 200 | /ui/title/m/104 | "Lost Signal (2003)" | Done: shows the page it names |
 | Button "Keep forever" (Lost Signal (2003)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.104 | "Library"; notice: "Lost Signal is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Lost Signal (2003)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.104 | "Library"; notice: "Lost Signal is off your list." | Done: says the title is off the list |
+| Link "Low Tide" (Low Tide, hidden from a screen reader) | GET /ui/title/m/111 | 200 | /ui/title/m/111 | "Low Tide" | Done: shows the page it names |
+| Link "Low Tide" (Low Tide) | GET /ui/title/m/111 | 200 | /ui/title/m/111 | "Low Tide" | Done: shows the page it names |
+| Button "Keep forever" (Low Tide) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.111 | "Library"; notice: "Low Tide is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Low Tide) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.111 | "Library"; notice: "Low Tide is off your list." | Done: says the title is off the list |
 | Link "Night Ferry" (Night Ferry (2015), hidden from a screen reader) | GET /ui/title/m/110 | 200 | /ui/title/m/110 | "Night Ferry (2015)" | Done: shows the page it names |
 | Link "Night Ferry" (Night Ferry (2015)) | GET /ui/title/m/110 | 200 | /ui/title/m/110 | "Night Ferry (2015)" | Done: shows the page it names |
 | Button "Keep forever" (Night Ferry (2015)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.110 | "Library"; notice: "Night Ferry is kept forever." | Done: says the title is kept forever |
@@ -121,7 +125,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## watchlist
 
-In the `household` scenario, signed in as the admin: 47 controls, 39 controls pressed here.
+In the `household` scenario, signed in as the admin: 51 controls, 43 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -148,6 +152,10 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 | Link "Lost Signal" (Lost Signal (2003)) | GET /ui/title/m/104 | 200 | /ui/title/m/104 | "Lost Signal (2003)" | Done: shows the page it names |
 | Button "Keep forever" (Lost Signal (2003)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.104 | "My watchlist"; notice: "Lost Signal is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Lost Signal (2003)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.104 | "My watchlist"; notice: "Lost Signal is off your list." | Done: says the title is off the list |
+| Link "Low Tide" (Low Tide, hidden from a screen reader) | GET /ui/title/m/111 | 200 | /ui/title/m/111 | "Low Tide" | Done: shows the page it names |
+| Link "Low Tide" (Low Tide) | GET /ui/title/m/111 | 200 | /ui/title/m/111 | "Low Tide" | Done: shows the page it names |
+| Button "Keep forever" (Low Tide) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.111 | "My watchlist"; notice: "Low Tide is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Low Tide) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.111 | "My watchlist"; notice: "Low Tide is off your list." | Done: says the title is off the list |
 | Link "Static" (Static (2018), hidden from a screen reader) | GET /ui/title/m/109 | 200 | /ui/title/m/109 | "Static (2018)" | Done: shows the page it names |
 | Link "Static" (Static (2018)) | GET /ui/title/m/109 | 200 | /ui/title/m/109 | "Static (2018)" | Done: shows the page it names |
 | Button "Keep forever" (Static (2018)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.109 | "My watchlist"; notice: "Static is kept forever." | Done: says the title is kept forever |

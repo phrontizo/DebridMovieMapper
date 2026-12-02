@@ -1055,8 +1055,7 @@ where
     let path = req.uri().path().to_string();
     match req.method().clone() {
         Method::GET if path == SETTINGS => {
-            let notice = notice(req.uri().query());
-            show(&ctx, StatusCode::OK, notice, None).await
+            show(&ctx, StatusCode::OK, req.uri().query(), None).await
         }
         Method::POST if path == CONFIRM => {
             let session = crate::ui::http::cookie(req.headers(), crate::ui::SESSION_COOKIE)
@@ -1091,8 +1090,10 @@ where
 
 /// What the page says after a save or a confirmation, from the query its redirect carried:
 /// `saved=<group>` or `cleared=jellyfin`, which say that it was done, or `unchanged=<group>` or
-/// `confirmation=gone`, which say that nothing changed. Anything else says nothing.
-fn notice(query: Option<&str>) -> Option<Notice> {
+/// `confirmation=gone`, which say that nothing changed. Anything else says nothing. A cleared
+/// Jellyfin is said only while `stored`, the record the page draws, holds no Jellyfin connection,
+/// so an address made by hand cannot say so while Jellyfin is set up.
+fn notice(query: Option<&str>, stored: &Settings) -> Option<Notice> {
     let query = Form::parse(query?.as_bytes()).ok()?;
     let group = |key: &str| query.get(key).and_then(Group::from_slug);
     if let Some(group) = group("saved") {
@@ -1105,6 +1106,9 @@ fn notice(query: Option<&str>) -> Option<Notice> {
         )));
     }
     if group("cleared") == Some(Group::Jellyfin) {
+        if stored.jellyfin.connection().is_some() {
+            return None;
+        }
         return Some(Notice::worked(
             "The Jellyfin connection is cleared, and DMM no longer uses Jellyfin.",
         ));
@@ -1313,12 +1317,13 @@ struct Refused<'a> {
 
 /// The page: the stored record's groups, each a form, or, for `refused`, that group with the
 /// values its form sent, its secrets left out, and the messages beside them, or as it is stored
-/// when the refusal sent none. `notice` says what the last save did. A switch that deletes is
-/// drawn with its tick as [`ticks_to_draw`] says.
+/// when the refusal sent none. `query`, the page's own query, says what the last save did
+/// ([`notice`], judged against the record the page draws). A switch that deletes is drawn with its
+/// tick as [`ticks_to_draw`] says.
 async fn show(
     ctx: &Ctx,
     status: StatusCode,
-    notice: Option<Notice>,
+    query: Option<&str>,
     refused: Option<Refused<'_>>,
 ) -> Response<Body> {
     let stored = match crate::settings::load(&ctx.app.store).await {
@@ -1332,6 +1337,7 @@ async fn show(
             return unreadable(ctx);
         }
     };
+    let notice = notice(query, &stored);
     let shown = stored_values(&stored);
     let from_record = |name: &str| shown.get(name).cloned();
     let set = secrets_set(&stored);
@@ -2094,12 +2100,28 @@ mod tests {
         assert!(!body.contains(r#"class="notice"#), "{body}");
     }
 
+    /// Fix round 2: "The Jellyfin connection is cleared" is drawn only while the stored record holds
+    /// no Jellyfin connection, so an address made by hand cannot say so while Jellyfin is set up.
+    #[tokio::test]
+    async fn a_cleared_jellyfin_is_said_only_while_the_record_holds_no_jellyfin_connection() {
+        let words = "The Jellyfin connection is cleared, and DMM no longer uses Jellyfin.";
+        let f = fixture_with(&everything_changed()).await;
+        let (status, body) = f.get("/ui/settings?cleared=jellyfin").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains(words), "{body}");
+        let f = fixture().await;
+        let (status, body) = f.get("/ui/settings?cleared=jellyfin").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(words), "{body}");
+    }
+
     /// Finding 19: a notice that what the admin did was done, a save or a cleared connection, is
     /// in the good colour; one that says nothing was changed is plain.
     #[test]
     fn a_notice_that_something_worked_is_in_the_good_colour() {
-        let drawn =
-            |query: &str| maud::Render::render(&notice(Some(query)).expect(query)).into_string();
+        let drawn = |query: &str| {
+            maud::Render::render(&notice(Some(query), &record()).expect(query)).into_string()
+        };
         for (query, starts) in [
             (
                 "saved=quality",

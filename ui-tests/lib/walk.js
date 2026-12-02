@@ -115,9 +115,9 @@ export function fillForm(button, plan) {
 }
 
 /**
- * What the page shows a person once a press has led to it: its heading, its notice and whether it
- * is in the good colour, its refusal, setup's current step, whether someone is signed in, and what
- * the walk's checks read:
+ * What the page shows a person once a press has led to it: its heading, its first notice and
+ * whether it is in the good colour, the words of every notice, its refusal, setup's current step,
+ * whether someone is signed in, and what the walk's checks read:
  * each form's address, hidden fields and buttons' words, the first cell of each table row, the
  * titles setup's library step leaves on no list, the view of each title list and the view switch's
  * pressed button, the lines of the availability box, how many cards there are, and a dim line.
@@ -128,6 +128,7 @@ export function pageSays() {
   return {
     heading: text(document.querySelector('h1')),
     notice: text(notice),
+    notices: [...document.querySelectorAll('[role="status"], .notice')].map(text),
     noticeGood: notice?.classList.contains('good') ?? false,
     refusal: text(document.querySelector('[role="alert"], .problem')),
     step: text(document.querySelector('[aria-current="step"]')),

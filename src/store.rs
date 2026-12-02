@@ -2939,6 +2939,17 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
+    /// Test helper: write the `users` row of `id` as `bytes`, as they are.
+    #[cfg(test)]
+    pub(crate) fn put_raw_user_row(&self, id: &str, bytes: &[u8]) {
+        let txn = self.db.begin_write().unwrap();
+        txn.open_table(USERS_TABLE)
+            .unwrap()
+            .insert(id, bytes)
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
     /// Test helper: write a row of `table` that no reader can decode.
     #[cfg(test)]
     pub(crate) fn put_undecodable_list_row(&self, table: ListTable) {
