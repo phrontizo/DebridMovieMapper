@@ -182,15 +182,13 @@ pub(crate) async fn chosen_link(
     }
 }
 
-/// The label of a form's password field: optional with a Jellyfin account only while Jellyfin is
-/// set up (finding 37 of the follow-up), since without it each user needs a password, as
-/// [`jellyfin_field`] says beside it.
+/// The label of a form's password field: optional with a Jellyfin account only while one can be
+/// chosen (finding 37 of the follow-up). Without Jellyfin each user needs a password, and while
+/// Jellyfin cannot be read a new user does too (fix round 1, P-M2), as the form says beside it.
 pub(crate) fn password_label(users: &JellyfinUsers) -> &'static str {
     match users {
-        JellyfinUsers::NotConfigured => "Password",
-        JellyfinUsers::Unreadable | JellyfinUsers::Listed(_) => {
-            "Password (optional with a Jellyfin account)"
-        }
+        JellyfinUsers::NotConfigured | JellyfinUsers::Unreadable => "Password",
+        JellyfinUsers::Listed(_) => "Password (optional with a Jellyfin account)",
     }
 }
 

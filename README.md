@@ -291,7 +291,7 @@ The steps are:
 
 1. The admin: a name and a password, and optionally a Jellyfin account to link.
 2. The connections: the Real-Debrid or TorBox token, the TMDB key and, optionally, Jellyfin. A value set in the environment is filled in, and the token and the key are tested before setup goes on. Until setup is finished, anyone who can reach the page can enter these.
-3. Other users: each needs a password, a Jellyfin account or both. Without Jellyfin the password field is "Password", since each user then needs one; with Jellyfin it is "Password (optional with a Jellyfin account)", as on the users page.
+3. Other users: each needs a password, a Jellyfin account or both. Without Jellyfin the step says each user needs a password of their own, its table has no Jellyfin column, and the password field is "Password". The field is "Password" too while Jellyfin cannot be read, and "Password (optional with a Jellyfin account)" while a Jellyfin account can be chosen, as on the users page.
 4. Lists stored by a Trakt setup, when the database holds any (see [Upgrading from a Trakt setup](#upgrading-from-a-trakt-setup)).
 5. The library: every title already in it, with what DMM knows about the title, a suggested list and a "Keep forever" tick. While the library is read for the first time, the step shows how far the read has got.
 6. Finished titles, shown only when there are any: the titles that every user you put them with has already finished, and nobody else is partway through, each ticked to go on no list.
@@ -371,9 +371,9 @@ The navigation has My watchlist, Library, Search and, for an admin, Users, Finis
   A card never shows anyone else's progress, and shows none on a title you do not list.
 - A title's page says under its kind how far you have got, when you list the title or have watched any of it.
   It also shows, under "Who lists it", who lists it, since when and how each entry got on its list, then what the library holds and, for a title it does not hold, what can be fetched.
-  A copy still being fetched says so, with how far it had got when the last scan saw it coming in, such as "being fetched (42%)"; a copy a list asked for says "fetched for a list".
+  A copy still being fetched says so, with how far it had got when the last scan saw it coming in, such as "being fetched (42%)"; once it is in, a copy a list asked for says "fetched for a list".
   A listed title the library holds no copy of yet says DMM looks for it at its next run, unless a search has already found nothing for it or it has no IMDB id to search by.
-  A listed title DMM cannot fetch says so once, under its name, and has no box of what can be fetched.
+  A listed title DMM cannot fetch says so once, under its name, and has no box of what can be fetched; so does a listed title whose check of what can be fetched finds that it has no IMDB id.
   A show's page says whether the show has ended or is still running and, when TMDB lists one, when its next episode airs.
   Between two seasons of a running show it says which season is coming and when, such as "season 2 coming on 14 Jan 2027", or "season 2 coming soon" when TMDB lists that season with no date yet.
   A title with a trailer on TMDB links to it on YouTube.
@@ -409,13 +409,15 @@ The navigation has My watchlist, Library, Search and, for an admin, Users, Finis
   The line of a list change or of the users page is shown only while it is still true, so a reload or the back button after a later change, or a link someone sends you, does not say a title is on your list when it has left it.
   A change to a list, from a card, a title's page or "Put back", names the title: "Northern Lights is on your list.", "Northern Lights is back on your list.", "Northern Lights is off your list.", "Northern Lights is kept forever." or "Northern Lights is no longer kept forever.", with "Jo's list" in place of "your list" when an admin changes Jo's; one that changed nothing says "Northern Lights was already on your list, so nothing changed.", "Northern Lights is not on your list, so nothing changed.", "Northern Lights was already kept forever, so nothing changed." or "Northern Lights was not kept forever, so nothing changed.".
   On the users page: "Jo is added.", "The user is removed, with their watchlist.", "Jo is now an admin." or "Jo is now a user.", "Jo's role was not changed.", "Jo's password is set.", "Jo's password is cleared, so they sign in with their Jellyfin password.", "Titles added at the debrid service now go on Jo's list.", "Nothing was changed: titles added at the debrid service still go on Jo's list.", "Jo is linked to Jellyfin.", "Jo is no longer linked to a Jellyfin account." and "Jo's Jellyfin account was not changed.".
-  A change to a user who has been removed says "That user no longer exists.", and a change to a user whose stored record cannot be read is refused with "That user's record could not be read, so nothing was changed." and changes nothing.
+  A change to a user who has been removed says "That user no longer exists.", and a change to a user whose stored record cannot be read is refused with "That user's record could not be read, so nothing was changed." and changes nothing; the page that asks to confirm removing such a user says "That user's record could not be read." and offers no button.
   An admin who makes themselves a user lands on their own watchlist, which says "You are now a user.".
 
 A title shows one status: on a list, kept forever, leaving on a date, waiting, fetching, not found yet, cannot be fetched, collection or unmatched.
-"Waiting" means the title is on a list and the library holds no copy yet; DMM fetches it at its next run.
+"Waiting" means the title is on a list and the library holds no copy yet; DMM looks for it at its next run.
 "Fetching" means a copy is coming in.
-"Not found yet" means the title is on a list and the last search found no usable copy; DMM tries again a day later, then weekly, and the card says on which day, such as "On your list, not found yet. DMM looks again on 7 Dec.", or "DMM keeps looking." when that day is today.
+"Not found yet" means the title is on a list and the last search found no usable copy; DMM tries again a day later, then weekly.
+For a film the card says on which day, such as "On your list, not found yet. DMM looks again on 7 Dec.", when that day is after today.
+A film whose next search is due today, was due before or falls on a day that cannot be told, and every show, say "DMM keeps looking." instead: DMM goes on to a show's other episodes, which it can search sooner than any one miss says.
 "Cannot be fetched" means the title is on a list and has no IMDB id anywhere, which every search needs, so the card says "On your list, cannot be fetched: its details are incomplete".
 DMM asks TMDB again a day later, then weekly, and spends none of a run's searches on the title in between.
 "Not found yet" and "Cannot be fetched" are red: a listed title has no copy and DMM is not getting one.

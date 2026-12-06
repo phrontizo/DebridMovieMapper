@@ -22,7 +22,8 @@ impl FetchMiss {
     /// The record after one more failed try at `now`: a search that found nothing, or, with
     /// `no_imdb_id`, a try that found no IMDB id. The count goes on from `previous` when it failed
     /// the same way, and starts again at one when it did not, so each kind of failure waits a day
-    /// after its first and a week after the ones that follow.
+    /// after its first and a week after the ones that follow. For a miss, `previous` is the slot's
+    /// own record; for a mark, the highest-counted mark of the slot's title, on whichever slot.
     pub fn after(previous: Option<&FetchMiss>, now: u64, no_imdb_id: bool) -> FetchMiss {
         let before = previous
             .filter(|p| p.no_imdb_id == no_imdb_id)
@@ -69,23 +70,45 @@ pub fn ui_first<T>(ops: &mut [T], ui_added_at: impl Fn(&T) -> Option<u64>) {
 pub struct FetchPacer {
     budget_left: usize,
     misses: HashMap<String, FetchMiss>,
+    /// What each title's marks say together, built at `load` and kept in step with `misses`.
+    marks: HashMap<Title, TitleMarks>,
     now: u64,
     deferred: usize,
 }
 
+/// A title: a movie or a show and its TMDB id.
+type Title = (crate::vfs::MediaType, u64);
+
+/// What a title's marks of no IMDB id say together, whichever of its slots hold them: the latest
+/// of their next tries, until which every slot of the title waits, and the highest of their
+/// counts, which a new mark of the title continues.
+#[derive(Debug, Clone, Copy)]
+struct TitleMarks {
+    next_try: u64,
+    count: u32,
+}
+
 impl FetchPacer {
     pub async fn load(store: &Store, budget: usize, now: u64) -> Self {
+        let misses = store.all_fetch_misses().await;
+        let mut marks = HashMap::new();
+        for (slot, miss) in &misses {
+            if let (true, Some(title)) = (miss.no_imdb_id, title_of_miss_slot(slot)) {
+                note_mark(&mut marks, title, miss);
+            }
+        }
         Self {
             budget_left: budget,
-            misses: store.all_fetch_misses().await,
+            misses,
+            marks,
             now,
             deferred: 0,
         }
     }
 
-    /// False when the slot's miss is not yet due, when another slot of its title holds a mark of
-    /// no IMDB id that is not yet due ([`Self::title_waits`]), or when the budget is spent.
-    /// Admitting spends one unit; a refusal spends none.
+    /// False when the slot's miss is not yet due, when its title holds a mark of no IMDB id that
+    /// is not yet due ([`Self::title_waits`]), or when the budget is spent. Admitting spends one
+    /// unit; a refusal spends none.
     pub fn admit(&mut self, slot: &str) -> bool {
         let due = self.misses.get(slot).is_none_or(|m| miss_due(m, self.now));
         if !due || self.title_waits(slot) || self.budget_left == 0 {
@@ -99,23 +122,31 @@ impl FetchPacer {
     /// Whether a slot of `slot`'s title holds a mark of no IMDB id that is not yet due. The id is
     /// the title's, so while one episode's mark waits, every episode of the show waits with it.
     fn title_waits(&self, slot: &str) -> bool {
-        let Some(title) = title_of_miss_slot(slot) else {
-            return false;
-        };
-        self.misses.iter().any(|(other, m)| {
-            m.no_imdb_id
-                && !miss_due(m, self.now)
-                && title_of_miss_slot(other).as_ref() == Some(&title)
-        })
+        title_of_miss_slot(slot)
+            .and_then(|title| self.marks.get(&title))
+            .is_some_and(|marks| self.now < marks.next_try)
     }
 
-    /// NoAcceptableRelease records a miss, in place of a mark of no IMDB id. Acquired or Pending
-    /// clears the slot's record. Any other outcome is a search that started and could not finish,
-    /// so it clears a mark of no IMDB id, since the title has an id now, and leaves a miss as it
-    /// is. None changes nothing.
+    /// Any outcome is a search that started, so the title has an IMDB id now: every mark of the
+    /// slot's title ends, on whichever of its slots (`Store::clear_no_imdb_id`), and its misses
+    /// stay. Then NoAcceptableRelease records a miss for the slot, and Acquired or Pending clears
+    /// the slot's record; any other outcome leaves a miss as it is. None changes nothing.
     pub async fn settle(&mut self, store: &Store, slot: &str, outcome: Option<&AcquireOutcome>) {
+        let Some(outcome) = outcome else {
+            return;
+        };
+        let title = title_of_miss_slot(slot);
+        if let Some(title) = title.filter(|t| self.marks.contains_key(t)) {
+            match store.clear_no_imdb_id(slot.to_string()).await {
+                Ok(()) => self.forget_marks(&title),
+                Err(e) => tracing::warn!(
+                    "could not clear the marks that {slot}'s title has no IMDB id after a search \
+                     started: {e}"
+                ),
+            }
+        }
         match outcome {
-            Some(AcquireOutcome::NoAcceptableRelease) => {
+            AcquireOutcome::NoAcceptableRelease => {
                 match store.record_fetch_miss(slot.to_string(), self.now).await {
                     Ok(()) => {
                         let miss = FetchMiss::after(self.misses.get(slot), self.now, false);
@@ -124,7 +155,7 @@ impl FetchPacer {
                     Err(e) => tracing::warn!("could not record a fetch miss for {slot}: {e}"),
                 }
             }
-            Some(AcquireOutcome::Acquired(_) | AcquireOutcome::Pending(_)) => {
+            AcquireOutcome::Acquired(_) | AcquireOutcome::Pending(_) => {
                 match store.clear_fetch_miss(slot.to_string()).await {
                     Ok(()) => {
                         self.misses.remove(slot);
@@ -132,31 +163,34 @@ impl FetchPacer {
                     Err(e) => tracing::warn!("could not clear the fetch miss for {slot}: {e}"),
                 }
             }
-            Some(_) if self.misses.get(slot).is_some_and(|m| m.no_imdb_id) => {
-                match store.clear_no_imdb_id(slot.to_string()).await {
-                    Ok(()) => {
-                        self.misses.remove(slot);
-                    }
-                    Err(e) => tracing::warn!(
-                        "could not clear the mark that {slot} has no IMDB id after a search \
-                         started: {e}"
-                    ),
-                }
-            }
-            _ => {}
+            AcquireOutcome::TemporarilyUnavailable | AcquireOutcome::ProviderBusy => {}
         }
     }
 
+    /// Drop the pacer's copy of every mark of `title`, as `Store::clear_no_imdb_id` drops them.
+    fn forget_marks(&mut self, title: &Title) {
+        self.marks.remove(title);
+        self.misses
+            .retain(|slot, m| !(m.no_imdb_id && title_of_miss_slot(slot).as_ref() == Some(title)));
+    }
+
     /// A try of `slot` that found that its title has no IMDB id, neither stored nor at TMDB, so no
-    /// search could start: record the mark, which paces the next try as a miss does. DMM says so
-    /// at info the first time the slot is marked, and at debug when it marks it again.
+    /// search could start: record the mark, which paces the next try as a miss does. The count
+    /// goes on from the title's marks, whichever of its slots hold them, as `Store::record_no_imdb_id`
+    /// counts. DMM says so at info when the title had no mark, and at debug when it marks it again.
     pub async fn settle_no_imdb_id(&mut self, store: &Store, slot: &str) {
-        let first = !self.misses.get(slot).is_some_and(|m| m.no_imdb_id);
+        let title = title_of_miss_slot(slot);
+        let known = title.as_ref().and_then(|t| self.marks.get(t)).copied();
         match store.record_no_imdb_id(slot.to_string(), self.now).await {
             Ok(()) => {
-                let mark = FetchMiss::after(self.misses.get(slot), self.now, true);
+                let previous = known.map(|marks| FetchMiss {
+                    misses: marks.count,
+                    last_at: 0,
+                    no_imdb_id: true,
+                });
+                let mark = FetchMiss::after(previous.as_ref(), self.now, true);
                 let again = next_try_at(&mark).saturating_sub(self.now) / 86_400;
-                if first {
+                if known.is_none() {
                     tracing::info!(
                         "DMM cannot fetch {slot}: neither its stored details nor TMDB give it an \
                          IMDB id, which every search needs. DMM asks TMDB again in {again} day(s)."
@@ -168,6 +202,9 @@ impl FetchPacer {
                     );
                 }
                 self.misses.insert(slot.to_string(), mark);
+                if let Some(title) = title {
+                    note_mark(&mut self.marks, title, &mark);
+                }
             }
             Err(e) => {
                 tracing::warn!("could not record that {slot} has no IMDB id: {e}")
@@ -179,6 +216,16 @@ impl FetchPacer {
     pub fn deferred(&self) -> usize {
         self.deferred
     }
+}
+
+/// Count `mark`, a mark of no IMDB id of `title`, in what `marks` holds of the title.
+fn note_mark(marks: &mut HashMap<Title, TitleMarks>, title: Title, mark: &FetchMiss) {
+    let known = marks.entry(title).or_insert(TitleMarks {
+        next_try: 0,
+        count: 0,
+    });
+    known.next_try = known.next_try.max(next_try_at(mark));
+    known.count = known.count.max(mark.misses);
 }
 
 #[cfg(test)]
@@ -426,7 +473,9 @@ mod tests {
     /// by those last two outcomes, as before.
     #[tokio::test]
     async fn a_search_that_starts_ends_the_mark() {
-        let at = 2000 + 604_800;
+        // Fix round 1, E-M2: the mark settled is not yet due, so the pacer admits the slot again
+        // in the same run only when its own copy of the mark went with the store's.
+        let at = 2000 + 10;
         for (outcome, left) in [
             (AcquireOutcome::Pending("h".into()), None),
             (AcquireOutcome::Acquired("h".into()), None),
@@ -439,7 +488,7 @@ mod tests {
             st.record_no_imdb_id(movie_slot(1), 2000).await.unwrap();
             assert_eq!(st.all_fetch_misses().await[&movie_slot(1)], mark(2, 2000));
             let mut p = FetchPacer::load(&st, 5, at).await;
-            assert!(p.admit(&movie_slot(1)));
+            assert!(!p.admit(&movie_slot(1)), "the mark is not due");
             p.settle(&st, &movie_slot(1), Some(&outcome)).await;
             assert_eq!(
                 st.all_fetch_misses().await.get(&movie_slot(1)).copied(),
@@ -482,6 +531,112 @@ mod tests {
         assert_eq!(
             st.all_fetch_misses().await[&movie_slot(1)],
             mark(1, 2000 + 604_800)
+        );
+    }
+
+    /// Fix round 1, E-M1: a search that starts ends every mark of its title, not only its own
+    /// slot's. Here a show's marked episode has left what is wanted (everyone watched it
+    /// elsewhere), TMDB has since given the show an id, and another episode is searched: the mark
+    /// on the first goes, in the store and in the pacer's copy, while the title's ordinary misses
+    /// and another title's mark stay.
+    #[tokio::test]
+    async fn a_search_that_starts_ends_every_mark_of_its_title() {
+        for (outcome, searched) in [
+            (AcquireOutcome::NoAcceptableRelease, Some(old_miss(1, 5000))),
+            (AcquireOutcome::Pending("h".into()), None),
+            (AcquireOutcome::TemporarilyUnavailable, None),
+        ] {
+            let st = Store::in_memory();
+            st.record_no_imdb_id(episode_slot(7, 1, 1), 4000)
+                .await
+                .unwrap();
+            st.record_no_imdb_id(episode_slot(7, 2, 1), 4500)
+                .await
+                .unwrap();
+            st.record_fetch_miss(episode_slot(7, 1, 3), 4000)
+                .await
+                .unwrap();
+            st.record_no_imdb_id(movie_slot(7), 4000).await.unwrap();
+            let mut p = FetchPacer::load(&st, 5, 5000).await;
+            assert!(!p.admit(&episode_slot(7, 1, 4)), "the show's marks wait");
+            p.settle(&st, &episode_slot(7, 1, 2), Some(&outcome)).await;
+
+            let rows = st.all_fetch_misses().await;
+            assert!(!rows.contains_key(&episode_slot(7, 1, 1)), "{outcome:?}");
+            assert!(!rows.contains_key(&episode_slot(7, 2, 1)), "{outcome:?}");
+            assert_eq!(
+                rows.get(&episode_slot(7, 1, 2)).copied(),
+                searched,
+                "{outcome:?}"
+            );
+            assert_eq!(
+                rows[&episode_slot(7, 1, 3)],
+                old_miss(1, 4000),
+                "{outcome:?}"
+            );
+            assert!(rows[&movie_slot(7)].no_imdb_id, "{outcome:?}");
+            // The pacer's copy follows: the show's other episodes are admitted in the same run,
+            // the film of the same number still waits.
+            assert!(p.admit(&episode_slot(7, 1, 4)), "{outcome:?}");
+            assert!(!p.admit(&movie_slot(7)), "{outcome:?}");
+        }
+    }
+
+    /// Fix round 1, E-M5: the pacer knows each title's marks from `load` on. A title waits while
+    /// any of its marks is not due, whichever slot it is on; and a new mark on another slot of a
+    /// title that has one continues the title's count, so a show whose marked episode left what
+    /// is wanted still waits a week after a second mark, not a day. The store counts the same way
+    /// when the pacer is not involved.
+    #[tokio::test]
+    async fn a_titles_marks_are_known_from_load_and_a_new_mark_continues_its_count() {
+        let st = Store::in_memory();
+        // Episode 1 was marked twice; its next try is due a week after the second.
+        st.record_no_imdb_id(episode_slot(7, 1, 1), 1000)
+            .await
+            .unwrap();
+        st.record_no_imdb_id(episode_slot(7, 1, 1), 2000)
+            .await
+            .unwrap();
+        // Episode 2 has a mark of its own that is due.
+        st.put_raw_fetch_miss_row(
+            &episode_slot(7, 1, 2),
+            br#"{"misses":1,"last_at":0,"no_imdb_id":true}"#,
+        );
+        let mut p = FetchPacer::load(&st, 5, 2000 + 86_400).await;
+        assert!(!p.admit(&episode_slot(7, 1, 3)), "episode 1's mark waits");
+        assert!(!p.admit(&episode_slot(7, 1, 2)), "and holds episode 2 back");
+
+        // A week on, episode 1 has left what is wanted, and episode 2 is tried and marked: its
+        // mark continues the show's count of two, so it waits a week.
+        let later = 2000 + 604_800;
+        let mut p = FetchPacer::load(&st, 5, later).await;
+        assert!(p.admit(&episode_slot(7, 1, 2)));
+        p.settle_no_imdb_id(&st, &episode_slot(7, 1, 2)).await;
+        assert_eq!(
+            st.all_fetch_misses().await[&episode_slot(7, 1, 2)],
+            mark(3, later)
+        );
+        assert!(
+            !p.admit(&episode_slot(7, 1, 4)),
+            "the new mark holds the show back"
+        );
+        let mut p = FetchPacer::load(&st, 5, later + 86_400).await;
+        assert!(!p.admit(&episode_slot(7, 1, 4)), "a week, not a day");
+
+        // The store continues the title's count on its own, and counts another title apart.
+        st.record_no_imdb_id(episode_slot(7, 3, 1), later + 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            st.all_fetch_misses().await[&episode_slot(7, 3, 1)],
+            mark(4, later + 10)
+        );
+        st.record_no_imdb_id(episode_slot(70, 1, 1), later + 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            st.all_fetch_misses().await[&episode_slot(70, 1, 1)],
+            mark(1, later + 10)
         );
     }
 }

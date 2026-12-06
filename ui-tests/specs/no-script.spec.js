@@ -192,7 +192,7 @@ test('a form posts and redirects', async ({ page, context }) => {
 
 test('the availability link works as a plain link', async ({ page, context }) => {
   await signIn(context, s, 'member');
-  const title = s.titles.fetching;
+  const title = s.titles.waiting;
   await page.goto(at(s, title.path));
   const box = page.locator('section').filter({
     has: page.getByRole('heading', { name: 'What can be fetched' }),

@@ -113,7 +113,7 @@ The `titles` table holds the cached `TitleRecord` of a title under its `title_ke
 It keeps a record that holds an IMDB id, which may be the only copy of an id setup imported, and one that does not decode; a table or row read that fails fails the call with nothing deleted.
 The `fetch_misses` table holds a `FetchMiss` per slot, keyed by `movie_slot` or `episode_slot`, as JSON; a row written before `no_imdb_id` existed reads as a miss (`fetch_pacing.md`).
 `all_fetch_misses` returns them as a map, and `record_fetch_miss` adds one miss and stamps the time in one transaction.
-`record_no_imdb_id` does the same for a try that found no IMDB id, recording a mark; each counts from one over a record of the other kind (`FetchMiss::after`).
+`record_no_imdb_id` does the same for a try that found no IMDB id, recording a mark; a miss counts from one over a record of the other kind, and a mark counts on from the highest-counted mark of the slot's title, on whichever of its slots, and from one when the title has none (`FetchMiss::after`).
 A row either of them cannot decode is written over as a first miss or mark and its slot is logged at warn, so it cannot stop that slot's back-off for good.
-`clear_fetch_miss` drops one slot, `clear_no_imdb_id` drops one slot only while it holds a mark, and `clear_fetch_misses_for` drops a movie's `m|<id>` slot or every `e|<id>|...` slot of a show, so a show never clears a movie that shares its id.
+`clear_fetch_miss` drops one slot, `clear_no_imdb_id` drops every mark of a slot's title in one transaction and leaves its misses and its rows that do not decode, and `clear_fetch_misses_for` drops a movie's `m|<id>` slot or every `e|<id>|...` slot of a show, so a show never clears a movie that shares its id.
 `remove_user` also deletes the user's `watch_state` rows in the same transaction.

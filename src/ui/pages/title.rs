@@ -478,9 +478,10 @@ fn episodes_text(episodes: &[(u32, u32)]) -> String {
     }
 }
 
-/// One copy as "What the library holds" says it: what it holds, its quality, "fetched for a list"
-/// when a list caused the fetch (a `Watchlist` or an `InProgress` entry in its provenance), and,
-/// while its record is `Pending`, that it is being fetched. `progress` is the percentage the fetch
+/// One copy as "What the library holds" says it: what it holds, its quality, and then, once it is
+/// in (`Verified`), "fetched for a list" when a list caused the fetch (a `Watchlist` or an
+/// `InProgress` entry in its provenance), or, while its record is `Pending`, that it is being
+/// fetched. `progress` is the percentage the fetch
 /// engine's last scan saw it downloading at (`AcquisitionEngine::download_progress`), shown rounded
 /// down in brackets while it is below 100: "being fetched (42%)". Nothing else of the copy is
 /// shown, so a copy no list caused ends its line after its quality (finding 38 of the follow-up).
@@ -508,7 +509,9 @@ fn copy_line(
             ProvenanceEntry::Watchlist { .. } | ProvenanceEntry::InProgress { .. }
         )
     });
-    let arrived = if for_a_list {
+    // While the copy is coming in, "being fetched" says it, and "fetched for a list" would say
+    // "fetched" again in another tense (fix round 1, P-M7).
+    let arrived = if for_a_list && rec.status == OwnedStatus::Verified {
         " · fetched for a list"
     } else {
         ""
@@ -562,7 +565,8 @@ fn holds_lines(
 /// it. The second box says what the library holds, or, for a title it does not hold, what is
 /// available: checked here with `check`, else by `app.js` from the fragment route, with a link to
 /// check for a browser without the script. A listed title DMM cannot fetch has no second box, since
-/// its status line says so already. What a list change made here did, from the page's own
+/// its status line says so already, and a listed title whose check, here or kept from an earlier
+/// one, found no IMDB id is drawn the same way. What a list change made here did, from the page's own
 /// `query` ([`super::watchlist::list_notice`], judged against the library the page loaded), stands
 /// under the title's name.
 async fn show(
@@ -605,15 +609,42 @@ async fn show(
     // A listed title DMM found it cannot fetch says so in its status line, so the page neither
     // checks what can be fetched for it nor draws that box, which would only say it again
     // (finding 34 of the follow-up).
-    let cannot_fetch = card
+    let marked = card
         .as_ref()
         .is_some_and(|c| c.status == CardStatus::CannotBeFetched);
     let answer = match (&holds, check) {
-        (None, true) if !cannot_fetch => {
+        (None, true) if !marked => {
             availability(&ctx.app, &ctx.config, &ctx.checks, title.0.clone(), title.1).await
         }
+        // An answer kept from an earlier check that found no IMDB id draws the page as that
+        // check drew it (below).
+        (None, false) if !marked => ctx
+            .checks
+            .kept(&title)
+            .filter(|answer| *answer == Availability::NoImdbId),
         _ => None,
     };
+    // A listed title with no copy whose check answers that it has no IMDB id is drawn as one a
+    // run marked: the status line and the ribbon of "Cannot be fetched", and no box (fix round 1,
+    // P-M3). Its status and the line the page says it in.
+    let shown: Option<(CardStatus, String)> = card.as_ref().map(|c| {
+        let checked_without_id = holds.is_none()
+            && answer == Some(Availability::NoImdbId)
+            && matches!(
+                c.status,
+                CardStatus::Waiting | CardStatus::NotFoundYet { .. }
+            );
+        if checked_without_id {
+            let status = CardStatus::CannotBeFetched;
+            let line = reason_text(&status, &c.lister_names, c.on_my_list);
+            (status, line)
+        } else {
+            (c.status.clone(), c.reason.clone())
+        }
+    });
+    let cannot_fetch = shown
+        .as_ref()
+        .is_some_and(|(status, _)| *status == CardStatus::CannotBeFetched);
     let users: HashMap<String, UserRecord> = store
         .all_users()
         .await
@@ -658,14 +689,15 @@ async fn show(
         .map(|p| p.trim_start_matches('/').to_string())
         .or_else(|| card.as_ref().and_then(|c| c.poster.clone()))
         .filter(|p| is_poster_file(p));
-    let status = card.as_ref().map_or_else(
+    let status = shown.as_ref().map_or_else(
         || reason_text(&CardStatus::NotInLibrary, &[], false),
-        |c| c.reason.clone(),
+        |(_, line)| line.clone(),
     );
     // The poster carries the ribbon the title's card carries, so a state has one mark everywhere.
     let ribbon = ribbon_mark(
-        card.as_ref()
-            .map_or(&CardStatus::NotInLibrary, |c| &c.status),
+        shown
+            .as_ref()
+            .map_or(&CardStatus::NotInLibrary, |(status, _)| status),
         true,
     );
     let on_my_list = card.as_ref().is_some_and(|c: &Card| c.on_my_list);
@@ -683,9 +715,9 @@ async fn show(
         .is_some_and(|id| !id.trim().is_empty())
         && !matches!(answer, Some(Availability::NoImdbId));
     let looked_for_next_run = has_imdb_id
-        && card
+        && shown
             .as_ref()
-            .is_some_and(|c| c.status == CardStatus::Waiting);
+            .is_some_and(|(status, _)| *status == CardStatus::Waiting);
     let overview = record.as_ref().map_or("", |r| r.overview.trim());
     let (kind, next_episode) = kind_lines(&title.0, record.as_ref(), ctx.now);
     // A key that is no YouTube id is never put in a link, whoever wrote the record.
@@ -1514,6 +1546,8 @@ mod tests {
     /// had got when the last scan saw it downloading, rounded down and only below 100. A checked
     /// copy has no such ending, whatever the engine holds. Finding 38 of the follow-up: the share
     /// stands in brackets after "being fetched", which is the one word the pages use for the act.
+    /// Fix round 1, P-M7: while a copy is coming in, its line leaves out "fetched for a list",
+    /// which would say "fetched" twice in two tenses; once it is in, the line ends with it.
     #[test]
     fn a_copy_being_fetched_says_how_far_its_download_has_got() {
         let line = |status: OwnedStatus, progress: Option<f64>| {
@@ -1526,7 +1560,7 @@ mod tests {
             );
             copy_line(&MediaType::Movie, &[], &rec, progress)
         };
-        let fetching = "Film · 1080p WEB · fetched for a list · being fetched";
+        let fetching = "Film · 1080p WEB · being fetched";
         assert_eq!(
             line(OwnedStatus::Pending, Some(42.9)),
             format!("{fetching} (42%)")
@@ -1629,7 +1663,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             items(&body, "holds"),
-            vec!["Film · 1080p WEB · fetched for a list · being fetched (42%)"]
+            vec!["Film · 1080p WEB · being fetched (42%)"]
         );
         reads_as_a_page_should(&body);
     }
@@ -1764,21 +1798,40 @@ mod tests {
         assert!(!body.contains("next-run"), "{body}");
         reads_as_a_page_should(&body);
 
-        // Movie 3 has no IMDB id in its record or at TMDB: listed, it is never looked for.
+        // Movie 3 has no IMDB id in its record or at TMDB, and no run has marked it yet: listed,
+        // it waits, and the page does not say DMM looks for it at its next run.
         known(store, MediaType::Movie, 3, "Charlie", None).await;
         listed(store, &r.sam, (MediaType::Movie, 3), EntryOrigin::Ui, now).await;
         let (_, body) = r.page("/ui/title/m/3").await;
         assert!(body.contains(heading), "{body}");
         assert!(!body.contains("next-run"), "{body}");
-        let (_, body) = r.page("/ui/title/m/3?check=1").await;
-        assert!(
-            body.contains(
-                r#"<p class="availability">This title cannot be fetched: its details are incomplete</p>"#
-            ),
-            "{body}"
-        );
-        assert!(!body.contains("next-run"), "{body}");
-        reads_as_a_page_should(&body);
+        // Fix round 1, P-M3: once its check answers that it has no IMDB id, the page is drawn as
+        // the page of a title a run marked: the status line and the ribbon of "Cannot be
+        // fetched", said once, and no box. A later visit draws it so from the answer kept.
+        for path in ["/ui/title/m/3?check=1", "/ui/title/m/3"] {
+            let (_, body) = r.page(path).await;
+            assert!(
+                body.contains(
+                    r#"<p class="status">On your list, cannot be fetched: its details are incomplete</p>"#
+                ),
+                "{path}: {body}"
+            );
+            assert!(
+                body.contains(
+                    r#"<span class="ribbon ribbon-miss" aria-hidden="true">Cannot be fetched</span>"#
+                ),
+                "{path}: {body}"
+            );
+            assert_eq!(
+                body.matches("its details are incomplete").count(),
+                1,
+                "{path}: {body}"
+            );
+            for absent in [heading, "data-availability", "next-run", "Waiting"] {
+                assert!(!body.contains(absent), "{path}: {absent}: {body}");
+            }
+            reads_as_a_page_should(&body);
+        }
     }
 
     /// Finding 34 of the follow-up: a listed title DMM found it cannot fetch says so once, in its

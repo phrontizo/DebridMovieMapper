@@ -8,7 +8,7 @@ import { at, scenario, signIn } from '../lib/scenario.js';
 const s = scenario(test, 'household');
 
 // The titles the admin does not list, whose pages have the add button.
-const NOT_LISTED = ['leaving', 'fetching', 'collection', 'long_name', 'no_poster', 'season_coming', 'search_only'];
+const NOT_LISTED = ['leaving', 'waiting', 'collection', 'long_name', 'no_poster', 'season_coming', 'search_only'];
 
 test("finding 10: on a phone a title's name and its add button are on the first screen", async ({ page, context, isMobile }, testInfo) => {
   test.skip(!isMobile, 'measured on the two phone projects');
@@ -43,8 +43,8 @@ const RIBBONED = [
   'not_found',
   'cannot_fetch',
   'kept',
+  'waiting',
   'fetching',
-  'downloading',
   'collection',
   'search_only',
   'no_poster',

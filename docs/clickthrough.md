@@ -261,7 +261,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 | Button "Add to my list" | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/title/m/102?did=back&title=m.102 | "Northern Lights (2016)"; notice: "Northern Lights is back on your list." | Done: says the title is on the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/102?did=added&title=m.102&user=James | "Northern Lights (2016)"; notice: "Northern Lights is on James's list." | Done: says the title is on the list |
 
-## title-fetching
+## title-waiting
 
 In the `household` scenario, signed in as the admin: 12 controls, 4 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
@@ -388,7 +388,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 | Button "Keep forever" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/s/203?did=kept&title=s.203&user=Jo | "Winter Line (2023)"; notice: "Winter Line is kept forever on Jo's list." | Done: says the title is kept forever |
 | Button "Remove" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/203?did=removed&title=s.203&user=Jo | "Winter Line (2023)"; notice: "Winter Line is off Jo's list." | Done: says the title is off the list |
 
-## title-downloading
+## title-fetching
 
 In the `household` scenario, signed in as the admin: 11 controls, 3 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.

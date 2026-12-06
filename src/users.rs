@@ -616,14 +616,17 @@ pub(crate) fn finished_by_history(
 /// finished comes off as finished.
 ///
 /// In order:
-/// 1. The checks [`link_jellyfin`] makes for a link, holding no lock. When one fails, Jellyfin is
+/// 1. The user is read, and the checks [`link_jellyfin`] makes for a link are made, holding no
+///    lock. A user with no row is [`UserError::NotFound`], and one whose row is there and cannot
+///    be read is [`UserError::Unreadable`] (`find`). When the read or a check fails, Jellyfin is
 ///    not asked and nothing is written.
 /// 2. Jellyfin's items for the account, holding no lock, so a slow Jellyfin holds up no other user
 ///    change, list add or sync. When the read fails it returns [`UserError::JellyfinUnreadable`] and
 ///    writes nothing.
 /// 3. Then, holding the lock every user change holds, the user is read again: one removed
-///    meanwhile is [`UserError::NotFound`], and one changed meanwhile
-///    [`UserError::ChangedMeanwhile`], and the checks of step 1 are made again. Each writes nothing.
+///    meanwhile is [`UserError::NotFound`], one whose row can no longer be read
+///    [`UserError::Unreadable`], and one changed meanwhile [`UserError::ChangedMeanwhile`], and the
+///    checks of step 1 are made again. Each writes nothing.
 /// 4. The items become updates against the user's stored state
 ///    ([`crate::jellyfin_sync::updates_for`]). A report with no date of a state the store does
 ///    not hold for that item is stored with no time, one of the stored state keeps the stored
@@ -1782,6 +1785,28 @@ mod tests {
         .unwrap_err();
         assert_eq!(missing, UserError::NotFound);
         assert!(server.heads().is_empty());
+    }
+
+    /// Fix round 1, E-M3: a user whose row is there and does not decode is `Unreadable`, not a
+    /// user who is gone; the link asks Jellyfin nothing and writes nothing, and the row is still
+    /// the one that does not decode.
+    #[tokio::test]
+    async fn a_link_to_a_user_whose_record_cannot_be_read_is_unreadable_and_asks_jellyfin_nothing()
+    {
+        let (st, jo) = jo_with_entries(&[(MediaType::Movie, 1)]).await;
+        st.put_raw_user_row(&jo.id, b"not a user");
+        let entries = st.all_list_entries().await;
+        let server = jellyfin(vec![played_movie("m1", 1, Some(TWO_YEARS_AGO))], false).await;
+
+        let err = link_jellyfin_with_reading(&st, &client(&server), &jo.id, jo_link(), LINKED_AT)
+            .await
+            .unwrap_err();
+
+        assert_eq!(err, UserError::Unreadable);
+        assert!(server.heads().is_empty(), "{:?}", server.heads());
+        assert!(st.try_get_user(jo.id.clone()).await.is_err());
+        assert!(st.all_watch().await.is_empty());
+        assert_eq!(st.all_list_entries().await, entries);
     }
 
     /// Everything that the link writes as a snapshot: the entries, the left records, the leaving

@@ -150,7 +150,9 @@ const LEAVING_TABLE: TableDefinition<&str, u64> = TableDefinition::new("leaving"
 const WATCH_STATE_TABLE: BytesTable = TableDefinition::new("watch_state");
 /// Cached TMDB details of titles: `title_key` -> serde_json(TitleRecord).
 const TITLES_TABLE: BytesTable = TableDefinition::new("titles");
-/// Slots whose fetch found nothing: slot key (`movie_slot` / `episode_slot`) -> serde_json(FetchMiss).
+/// Slots whose fetch failed: a search that found nothing (a miss), or a try that found the title
+/// has no IMDB id (a mark, `FetchMiss::no_imdb_id`). Slot key (`movie_slot` / `episode_slot`) ->
+/// serde_json(FetchMiss).
 const FETCH_MISSES_TABLE: BytesTable = TableDefinition::new("fetch_misses");
 /// Hashes the reconcile job removed from the library: lowercased hash -> unix secs of the removal.
 /// The account mirror refuses a hash removed at or after its listing was fetched.
@@ -391,6 +393,38 @@ fn removal_preview(
         leaving,
         not_in_library,
     })
+}
+
+/// Every fetch-miss row of `slot`'s title in `table`, `slot`'s own among them: the `m|<id>` row of
+/// a movie, or every `e|<id>|...` row of a show, each by its key with the record it holds, `None`
+/// for a row that does not decode. None for a slot of no other shape.
+fn title_miss_rows(
+    table: &redb::Table<&str, &[u8]>,
+    slot: &str,
+) -> Result<Vec<(String, Option<FetchMiss>)>, redb::Error> {
+    let decode = |bytes: &[u8]| serde_json::from_slice::<FetchMiss>(bytes).ok();
+    let mut rows = Vec::new();
+    match title_of_miss_slot(slot) {
+        Some((crate::vfs::MediaType::Movie, id)) => {
+            let key = movie_slot(id);
+            if let Some(v) = table.get(key.as_str())? {
+                rows.push((key.clone(), decode(v.value())));
+            }
+        }
+        Some((crate::vfs::MediaType::Show, id)) => {
+            // The trailing `|` keeps `e|7|` from matching `e|70|...`.
+            let prefix = format!("e|{id}|");
+            for row in table.range(prefix.as_str()..)? {
+                let (k, v) = row?;
+                if !k.value().starts_with(&prefix) {
+                    break;
+                }
+                rows.push((k.value().to_string(), decode(v.value())));
+            }
+        }
+        None => {}
+    }
+    Ok(rows)
 }
 
 /// Drop every fetch miss of one title from `table`: its `m|<id>` slot for a movie, every
@@ -3502,7 +3536,9 @@ impl Store {
 
     /// Count one more try of `slot` that found its title has no IMDB id, so no search could
     /// start, and stamp it with `now`, in one write transaction: the mark, which paces the slot as
-    /// a miss does. It takes the place of a miss, counting from one ([`FetchMiss::after`]).
+    /// a miss does. The id is the title's, so the count goes on from the highest count of the
+    /// title's marks, on whichever of its slots, and starts at one when it has none, a miss on
+    /// `slot` included ([`FetchMiss::after`]).
     pub async fn record_no_imdb_id(&self, slot: String, now: u64) -> Result<(), AppError> {
         let db = self.db.clone();
         let result =
@@ -3524,20 +3560,26 @@ impl Store {
             let mut table = txn
                 .open_table(FETCH_MISSES_TABLE)
                 .map_err(|e| AppError::Db(e.into()))?;
-            // A row this build cannot decode is written over as a first miss, as `commit_setup`
-            // writes over one, so it cannot stop the slot's back-off for good.
-            let previous = match table.get(slot).map_err(|e| AppError::Db(e.into()))? {
-                Some(v) => {
-                    match serde_json::from_slice::<FetchMiss>(v.value()) {
-                        Ok(miss) => Some(miss),
-                        Err(_) => {
-                            warn!("fetch_misses row {slot} does not decode; writing a first miss over it");
-                            None
-                        }
+            // A row this build cannot decode is written over as a first miss or mark, as
+            // `commit_setup` writes over one, so it cannot stop the slot's back-off for good.
+            let mut previous = match table.get(slot).map_err(|e| AppError::Db(e.into()))? {
+                Some(v) => match serde_json::from_slice::<FetchMiss>(v.value()) {
+                    Ok(miss) => Some(miss),
+                    Err(_) => {
+                        warn!("fetch_misses row {slot} does not decode; writing a first miss or mark over it");
+                        None
                     }
-                }
+                },
                 None => None,
             };
+            if no_imdb_id {
+                // A mark continues the count of the title's marks, whichever slot holds them.
+                previous = title_miss_rows(&table, slot)
+                    .map_err(AppError::Db)?
+                    .into_iter()
+                    .filter_map(|(_, miss)| miss.filter(|m| m.no_imdb_id))
+                    .max_by_key(|m| m.misses);
+            }
             let miss = FetchMiss::after(previous.as_ref(), now, no_imdb_id);
             let bytes = serde_json::to_vec(&miss).map_err(|e| {
                 AppError::Task(format!("fetch_misses row {slot} did not serialise: {e}"))
@@ -3561,19 +3603,22 @@ impl Store {
         txn.commit().unwrap();
     }
 
-    /// Forget the record of one slot when it is a mark of no IMDB id, in one write transaction. A
-    /// miss, a row that does not decode and no row are left as they are.
+    /// Forget every mark of no IMDB id of `slot`'s title, on whichever of its slots, in one write
+    /// transaction: a search of the title started, so it has an id now. Its misses, its rows that
+    /// do not decode, and every other title's rows are left as they are.
     pub async fn clear_no_imdb_id(&self, slot: String) -> Result<(), AppError> {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
             let txn = db.begin_write()?;
             {
                 let mut table = txn.open_table(FETCH_MISSES_TABLE)?;
-                let marked = table.get(slot.as_str())?.is_some_and(|v| {
-                    serde_json::from_slice::<FetchMiss>(v.value()).is_ok_and(|m| m.no_imdb_id)
-                });
-                if marked {
-                    table.remove(slot.as_str())?;
+                let marked: Vec<String> = title_miss_rows(&table, &slot)?
+                    .into_iter()
+                    .filter(|(_, miss)| miss.is_some_and(|m| m.no_imdb_id))
+                    .map(|(key, _)| key)
+                    .collect();
+                for key in &marked {
+                    table.remove(key.as_str())?;
                 }
             }
             txn.commit()?;

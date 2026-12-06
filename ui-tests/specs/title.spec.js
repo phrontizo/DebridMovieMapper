@@ -37,7 +37,7 @@ test('finding 7: while the check runs the line says so, and the answer takes its
     await released;
     await route.continue();
   });
-  await page.goto(at(s, s.titles.fetching.path));
+  await page.goto(at(s, s.titles.waiting.path));
   await first;
   const line = availableBox(page).locator('.availability');
   await expect(line).toHaveText('Checking what can be fetched…');
@@ -81,14 +81,14 @@ test('finding 7: a check that fails puts the link back', async ({ page, context 
       await released;
       await fail(route);
     });
-    await page.goto(at(s, s.titles.fetching.path));
+    await page.goto(at(s, s.titles.waiting.path));
     const line = availableBox(page).locator('.availability');
     await expect(line, name).toHaveText('Checking what can be fetched…');
     const checking = await lineState(line);
     release();
     const link = line.getByRole('link', { name: 'Check what can be fetched' });
     await expect(link, name).toBeVisible();
-    await expect(link, name).toHaveAttribute('href', `${s.titles.fetching.path}?check=1`);
+    await expect(link, name).toHaveAttribute('href', `${s.titles.waiting.path}?check=1`);
     await expect(line, name).toHaveText('Check what can be fetched');
     await expect(line, name).not.toHaveAttribute('aria-busy', /.*/);
     seen[name] = { checking, after: await lineState(line) };
@@ -100,7 +100,7 @@ test('finding 7: a check that fails puts the link back', async ({ page, context 
 
 test('the availability box is filled from the fragment route', async ({ page, context }) => {
   await signIn(context, s, 'member');
-  const title = s.titles.fetching;
+  const title = s.titles.waiting;
   const fragment = page.waitForResponse((r) => r.url().endsWith(`${title.path}/availability`));
   await page.goto(at(s, title.path));
   const answer = await fragment;

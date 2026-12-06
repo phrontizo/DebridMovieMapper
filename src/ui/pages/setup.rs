@@ -1015,6 +1015,9 @@ async fn users_page(
 ) -> Response<Body> {
     let notice = s.draft.links_taken.then_some(UNLINKED);
     let users = jellyfin_users(ui.app.jellyfin_client.get().as_deref()).await;
+    // Without Jellyfin each user needs a password, and the table has no Jellyfin column, as the
+    // users page has none then (fix round 1, P-M4).
+    let configured = !matches!(users, JellyfinUsers::NotConfigured);
     let status = if problem.is_some() {
         StatusCode::BAD_REQUEST
     } else {
@@ -1035,8 +1038,12 @@ async fn users_page(
                 p.notice role="status" { (notice) }
             }
             p {
-                "Add everyone who will use the library. Each user needs a password of their own, "
-                "a Jellyfin account, or both."
+                @if configured {
+                    "Add everyone who will use the library. Each user needs a password of their "
+                    "own, a Jellyfin account, or both."
+                } @else {
+                    "Add everyone who will use the library. Each user needs a password of their own."
+                }
             }
             // The table sits in a box of its own, so it could never widen the page, and under
             // 48 rem it is a block for each user (`stack`), each cell under the name of its
@@ -1044,7 +1051,11 @@ async fn users_page(
             div.scroll {
                 table.list.stack {
                     thead {
-                        tr { th { "Name" } th { "Role" } th { "Own password" } th { "Jellyfin account" } th {} }
+                        tr {
+                            th { "Name" } th { "Role" } th { "Own password" }
+                            @if configured { th { "Jellyfin account" } }
+                            th {}
+                        }
                     }
                     tbody {
                         @for (i, u) in s.draft.users.iter().enumerate() {
@@ -1052,10 +1063,12 @@ async fn users_page(
                                 td { (u.name) }
                                 td data-label="Role" { @if u.role == Role::Admin { "Admin" } @else { "User" } }
                                 td data-label="Own password" { @if u.password_hash.is_some() { "Has one" } @else { "None" } }
-                                td data-label="Jellyfin account" {
-                                    @match &u.jellyfin {
-                                        Some((_, jf_name)) => (jf_name),
-                                        None => span.dim { "Not linked" },
+                                @if configured {
+                                    td data-label="Jellyfin account" {
+                                        @match &u.jellyfin {
+                                            Some((_, jf_name)) => (jf_name),
+                                            None => span.dim { "Not linked" },
+                                        }
                                     }
                                 }
                                 td {
@@ -1735,17 +1748,28 @@ mod tests {
     }
 
     /// Finding 37 of the follow-up: the users step calls the password optional with a Jellyfin
-    /// account only while Jellyfin is set up; without it, where the step says each user needs a
-    /// password, the field is "Password".
+    /// account only while a Jellyfin account can be chosen; without Jellyfin, and while Jellyfin
+    /// cannot be read (fix round 1, P-M2), the field is "Password". Fix round 1, P-M4: without
+    /// Jellyfin the step says each user needs a password of their own, and its table has no
+    /// Jellyfin column, as the users page has none then.
     #[tokio::test]
     async fn the_users_step_calls_the_password_optional_only_with_jellyfin() {
         let jellyfin = fake_jellyfin(false).await;
-        for (with, label) in [
+        let unreadable =
+            crate::test_loopback::serve_fn(|_| crate::test_loopback::Reply::json(404, "{}")).await;
+        let either = "Add everyone who will use the library. Each user needs a password of their \
+                      own, a Jellyfin account, or both.";
+        let password_only =
+            "Add everyone who will use the library. Each user needs a password of their own.";
+        for (with, label, opening, column) in [
             (
                 Some(jellyfin.base.as_str()),
                 "Password (optional with a Jellyfin account)",
+                either,
+                true,
             ),
-            (None, "Password"),
+            (Some(unreadable.base.as_str()), "Password", either, true),
+            (None, "Password", password_only, false),
         ] {
             let f = before_setup(with).await;
             crate::settings::save(&f.store, &crate::settings::Settings::default())
@@ -1759,10 +1783,21 @@ mod tests {
                 body.contains(&format!(r#"<label for="password">{label}</label>"#)),
                 "{body}"
             );
+            assert!(body.contains(&format!("<p>{opening}</p>")), "{body}");
             assert_eq!(
                 body.contains("Jellyfin is not set up, so each user needs a password."),
                 with.is_none(),
                 "{body}"
+            );
+            assert_eq!(body.contains("<th>Jellyfin account</th>"), column, "{body}");
+            assert_eq!(
+                body.contains(r#"data-label="Jellyfin account""#),
+                column,
+                "{body}"
+            );
+            crate::ui::html::wording::assert_wording_naming(
+                &body,
+                crate::ui::html::wording::SETTINGS_NAMES,
             );
         }
     }
@@ -3434,7 +3469,7 @@ mod tests {
 
         let body = shown().await;
         assert!(body.contains(&current(3, "Users")), "{body}");
-        for label in ["Role", "Own password", "Jellyfin account"] {
+        for label in ["Role", "Own password"] {
             assert_eq!(
                 body.matches(&format!(r#"<td data-label="{label}">"#))
                     .count(),
@@ -3442,6 +3477,9 @@ mod tests {
                 "{label}: {body}"
             );
         }
+        // Without Jellyfin the table has no Jellyfin column, as the users page has none then
+        // (fix round 1, P-M4).
+        assert!(!body.contains(r#"data-label="Jellyfin account""#), "{body}");
         f.ui.handle(post("/ui/setup/users/done", "")).await;
 
         let body = shown().await;

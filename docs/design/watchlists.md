@@ -146,9 +146,9 @@ Two limits keep the number of searches down (`fetch_pacing.rs`).
   An add in the UI, "Put back" included, clears the title's misses, and so does a completed removal (`Store::clear_leaving_where_unowned`).
   An entry made by started watching, a direct add or setup leaves them.
 - A title with no IMDB id anywhere cannot be searched (below).
-  The run that finds that out records a mark against the slot it tried, which waits as a miss does, a day and then a week, and until it is due no slot of the title is tried, so the title spends none of the budget.
+  The run that finds that out records a mark against the slot it tried, which waits as a miss does, a day and then a week, counting on from the title's other marks, and until it is due no slot of the title is tried, so the title spends none of the budget.
   A failure to reach TMDB records nothing.
-  A later search that starts ends the mark, and an add in the UI clears it with the misses.
+  A later search of any slot of the title that starts ends every mark of the title, and an add in the UI clears them with the misses.
 - While a move to another debrid account still asks the new account for a title's release, neither job fetches the title; once that release is given up the title is fetched as any listed title the library lacks (`docs/modules/account_move.md`).
   A move forgets every search that found nothing, since what one account cannot supply another may.
 

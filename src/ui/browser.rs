@@ -1133,11 +1133,11 @@ async fn household_of(jellyfin: bool) -> Scenario {
     titles.insert("leaving".into(), title_json(&leaving, "Northern Lights"));
 
     // One Jo listed that the library does not hold yet, so it waits for the next run, which
-    // fetches it. Its key is the one it had when its ribbon said "Fetching".
-    let fetching = movie(103);
+    // looks for it.
+    let waiting = movie(103);
     film(103, "Paper Kites", "2021", Some("/paper-kites.png")).await;
-    list(&store, &jo, &fetching, EntryOrigin::Ui, false, ago(2)).await;
-    titles.insert("fetching".into(), title_json(&fetching, "Paper Kites"));
+    list(&store, &jo, &waiting, EntryOrigin::Ui, false, ago(2)).await;
+    titles.insert("waiting".into(), title_json(&waiting, "Paper Kites"));
 
     // One a search has not found twice, the last yesterday, so DMM looks again in six days.
     let not_found = movie(104);
@@ -1416,10 +1416,10 @@ async fn household_of(jellyfin: bool) -> Scenario {
         title_json(&season_coming, "Winter Line"),
     );
 
-    // A show whose one copy is still downloading at the debrid service.
-    let downloading = show(204);
+    // A show whose one copy is still coming in at the debrid service, so DMM is fetching it.
+    let fetching = show(204);
     put(
-        downloading.clone(),
+        fetching.clone(),
         TitleRecord {
             status: Some(ShowStatus::Returning),
             episode_count: Some(6),
@@ -1436,7 +1436,7 @@ async fn household_of(jellyfin: bool) -> Scenario {
     .await;
     hold(
         &store,
-        downloading.clone(),
+        fetching.clone(),
         "Deep Field",
         Copy {
             status: OwnedStatus::Pending,
@@ -1450,10 +1450,9 @@ async fn household_of(jellyfin: bool) -> Scenario {
         now,
     )
     .await;
-    list(&store, &alex, &downloading, EntryOrigin::Ui, false, ago(1)).await;
-    app.engine
-        .note_download_progress(&hash_of(&downloading), 42.5);
-    titles.insert("downloading".into(), title_json(&downloading, "Deep Field"));
+    list(&store, &alex, &fetching, EntryOrigin::Ui, false, ago(1)).await;
+    app.engine.note_download_progress(&hash_of(&fetching), 42.5);
+    titles.insert("fetching".into(), title_json(&fetching, "Deep Field"));
 
     // A running show Alex is up to date with: all 9 of its aired episodes watched, and the next
     // airs in three days.
@@ -1972,8 +1971,8 @@ mod tests {
             ("leaving", "Leaving "),
             ("not_found", "Not found yet"),
             ("kept", "Kept"),
-            ("fetching", "Waiting"),
-            ("downloading", "Fetching"),
+            ("waiting", "Waiting"),
+            ("fetching", "Fetching"),
             ("cannot_fetch", "Cannot be fetched"),
             ("collection", "Collection"),
         ] {
@@ -2258,7 +2257,7 @@ mod tests {
                 (
                     "Not started".to_string(),
                     names(&[
-                        "downloading",
+                        "fetching",
                         "kept",
                         "cannot_fetch",
                         "not_found",
@@ -2279,9 +2278,13 @@ mod tests {
         for (title, part) in [
             ("ended", "Show (ended)".to_string()),
             ("season_coming", "Show (season 2 coming on".to_string()),
-            ("downloading", "being fetched (42%)".to_string()),
+            // Coming in, its copy's line leaves out "fetched for a list" (fix round 1, P-M7).
             (
                 "fetching",
+                "<li>1 episode, season 1 · 1080p BluRay · being fetched (42%)</li>".to_string(),
+            ),
+            (
+                "waiting",
                 "It is on a list, so DMM looks for it at its next run.".to_string(),
             ),
             ("kept", "kept forever".to_string()),
@@ -2312,10 +2315,10 @@ mod tests {
         assert_eq!(cannot.matches("its details are incomplete").count(), 1);
         assert!(!cannot.contains("What can be fetched"), "{cannot}");
         // Nothing the household shows says "download" (finding 38 of the follow-up).
-        let downloading = page_of(&s, "admin", &path_of(&s, "downloading")).await;
-        crate::ui::html::wording::assert_wording(&downloading);
         let fetching = page_of(&s, "admin", &path_of(&s, "fetching")).await;
-        assert!(fetching.contains("data-availability"), "{fetching}");
+        crate::ui::html::wording::assert_wording(&fetching);
+        let waiting = page_of(&s, "admin", &path_of(&s, "waiting")).await;
+        assert!(waiting.contains("data-availability"), "{waiting}");
         let search_only = page_of(&s, "admin", &path_of(&s, "search_only")).await;
         assert!(search_only.contains("Harbour Master"), "{search_only}");
 
@@ -2392,7 +2395,7 @@ mod tests {
         let fragment = page_of(
             &s,
             "admin",
-            &format!("{}/availability", path_of(&s, "fetching")),
+            &format!("{}/availability", path_of(&s, "waiting")),
         )
         .await;
         assert!(

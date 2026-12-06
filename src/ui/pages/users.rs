@@ -888,6 +888,18 @@ async fn remove_page(ctx: &Ctx, id: &str) -> Response<Body> {
     let store = &ctx.app.store;
     let users = store.all_users().await;
     let Some(user) = users.iter().find(|u| u.id == id) else {
+        // `all_users` skips a row that does not decode, so a user it does not give may be one
+        // whose row is there and cannot be read, which is not a user who is gone (fix round 1,
+        // P-M8).
+        if let Err(e) = store.try_get_user(id.to_string()).await {
+            warn!("The record of user {id} could not be read for its remove page: {e}");
+            return message(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some(&ctx.user),
+                "User not read",
+                html! { "That user's record could not be read. " a href=(USERS) { (BACK_TO_USERS) } },
+            );
+        }
         return message(
             StatusCode::NOT_FOUND,
             Some(&ctx.user),
@@ -1018,17 +1030,30 @@ mod tests {
     }
 
     /// Finding 37 of the follow-up: the add form calls the password optional with a Jellyfin
-    /// account only while Jellyfin is set up; without it, where the form says each user needs a
-    /// password, the field is "Password".
+    /// account only while a Jellyfin account can be chosen; without Jellyfin, where the form says
+    /// each user needs a password, and while Jellyfin cannot be read, where it says a user then
+    /// needs one (fix round 1, P-M2), the field is "Password".
     #[tokio::test]
     async fn the_add_form_calls_the_password_optional_only_with_jellyfin() {
+        use crate::ui::pages::JELLYFIN_UNREADABLE;
         let jellyfin = fake_jellyfin(false).await;
-        for (with, label) in [
+        let unreadable = serve_fn(|_| Reply::json(404, "{}")).await;
+        for (with, label, says) in [
             (
                 Some(jellyfin.base.as_str()),
                 "Password (optional with a Jellyfin account)",
+                None,
             ),
-            (None, "Password"),
+            (
+                Some(unreadable.base.as_str()),
+                "Password",
+                Some(JELLYFIN_UNREADABLE),
+            ),
+            (
+                None,
+                "Password",
+                Some("Jellyfin is not set up, so each user needs a password."),
+            ),
         ] {
             let f = fixture(with).await;
             let (status, body) = f.get("/ui/users").await;
@@ -1037,11 +1062,12 @@ mod tests {
                 body.contains(&format!(r#"<label for="password">{label}</label>"#)),
                 "{body}"
             );
-            assert_eq!(
-                body.contains("Jellyfin is not set up, so each user needs a password."),
-                with.is_none(),
-                "{body}"
-            );
+            for sentence in [
+                JELLYFIN_UNREADABLE,
+                "Jellyfin is not set up, so each user needs a password.",
+            ] {
+                assert_eq!(body.contains(sentence), says == Some(sentence), "{body}");
+            }
             crate::ui::html::wording::assert_wording(&body);
         }
     }
@@ -1401,6 +1427,34 @@ mod tests {
         );
         assert!(!body.contains("will start leaving"), "{body}");
         assert!(!body.contains(&format!("action=\"{path}\"")), "{body}");
+    }
+
+    /// Fix round 1, P-M8: the remove page of a user whose row is there and cannot be read answers
+    /// 500 and says the record could not be read, logged at warn by the user's id alone, and
+    /// offers no button; a user who is not there keeps the 404 and "That user no longer exists."
+    #[tokio::test]
+    async fn the_remove_page_of_a_user_whose_record_cannot_be_read_answers_500() {
+        let f = fixture(None).await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        f.store.put_raw_user_row(&jo.id, b"not a user");
+        let path = format!("/ui/users/{}/remove", jo.id);
+        let ((status, body), logs) =
+            crate::test_log::capture_async(tracing::Level::WARN, f.get(&path)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let read = crate::ui::html::wording::readable(&body);
+        assert!(
+            read.contains("That user's record could not be read."),
+            "{body}"
+        );
+        assert!(!read.contains("no longer exists"), "{body}");
+        assert!(!body.contains(&format!("action=\"{path}\"")), "{body}");
+        assert!(logs.contains(&jo.id), "{logs}");
+        assert!(!logs.contains("not a user"), "{logs}");
+        crate::ui::html::wording::assert_wording(&body);
+
+        let (status, body) = f.get("/ui/users/ffffffffffffffff/remove").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.contains("That user no longer exists."), "{body}");
     }
 
     #[tokio::test]

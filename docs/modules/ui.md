@@ -142,7 +142,8 @@ The library form and the finished titles form are read up to `MAX_SETUP_FORM_BYT
 Every user id, Trakt name and title a form names is checked against the draft, the stored Trakt names and the library, and an unknown one is dropped.
 
 Each users form checks its user with `users::validate_new` against the users already in the draft, and shows the form again with the name typed, never the password, and the reason.
-The users step labels its password field as the users page does: "Password (optional with a Jellyfin account)" while Jellyfin is configured, and "Password" while it is not (`pages::password_label`).
+The users step labels its password field as the users page does: "Password (optional with a Jellyfin account)" while Jellyfin lists its accounts, and "Password" while it is not configured or cannot be read (`pages::password_label`).
+While Jellyfin is not configured, the step opens with "Add everyone who will use the library. Each user needs a password of their own." and its table has no "Jellyfin account" column, as the users page has none then; otherwise it says "Each user needs a password of their own, a Jellyfin account, or both." (fix round 1, P-M4).
 A `UserError` reads as one of the sentences of `pages::user_error_message`, which the users page shares: "A name needs 1 to 40 characters.", "That name is already in use.", "A password needs at least 8 characters.", "A user needs a password or a Jellyfin account.", "That Jellyfin account is linked to another user.", "The last admin cannot be removed or demoted.", "At least one admin must keep a password of their own.", "That user no longer exists.", "That user's record could not be read, so nothing was changed." for a change on the users page to a user whose row cannot be read, "Jellyfin could not be read, so the link was not made. Try again." for a link on the users page, "That user was changed while the link was being made, so it was not made. Try again.", or "The change could not be saved. Try again." for a store failure, whose own text is logged at warn and never shown.
 The pages call what a user is linked to "a Jellyfin account".
 A password is hashed before the draft is written, with `auth::hash_password_limited`, which shares sign-in's limit of four hashes or checks at a time.
@@ -327,7 +328,7 @@ One that a rule refuses shows the page again with status 400, the rule's sentenc
 Removing or demoting the only admin with a password says "The last admin cannot be removed or demoted." when no other admin exists, and "At least one admin must keep a password of their own." when other admins exist without one.
 "Jellyfin could not be read, so the link was not made. Try again." answers 503 instead, and a store failure 500 with "The change could not be saved. Try again.", the store's own text going to the log at warn.
 Password fields are `type="password"` with `autocomplete="new-password"`, and a password is never put back into a form, a redirect or a log line.
-The add form's password field is labelled "Password (optional with a Jellyfin account)" while Jellyfin is configured and "Password" while it is not, where the form says each user needs a password (`pages::password_label`, finding 37 of the follow-up).
+The add form's password field is labelled "Password (optional with a Jellyfin account)" while Jellyfin lists its accounts, and "Password" while it is not configured, where the form says each user needs a password, or cannot be read, where it says a user then needs one (`pages::password_label`, finding 37 of the follow-up and fix round 1, P-M2).
 
 The table shows each user's name, role, whether a local password is set ("Has one" or "None", so the status is not taken for the "Set password" button beside it), the linked Jellyfin account and the size of their watchlist, next to the forms that change them.
 Under 48 rem it is a box for each user (`stack`, under "Page frame" below), headed by the user's name, with each cell under the name of its column, which it carries in `data-label`: the forms under "Role", "Own password" and "Jellyfin account", stacked, then the size of the watchlist under "Watchlist", and "Remove" last.
@@ -363,6 +364,7 @@ The rows of the user's other sessions are then removed (`Store::remove_sessions_
 When the own session cannot be kept or the other rows cannot be removed, the failure is logged at warn and the page goes on as after a success, since the old sessions no longer sign in.
 An admin who demotes themselves is sent to their own watchlist, `/ui/watchlist?did=demoted`, since the users page is no longer theirs, and the watchlist says "You are now a user." in the good colour, which it says only to a viewer who is not an admin.
 
+The remove page of a user who is not there answers 404 with "That user no longer exists."; that of a user whose row is there and cannot be read answers 500 with "That user's record could not be read.", logged at warn by the user's id alone, and offers no button (fix round 1, P-M8).
 The remove page says how many titles in the library are on no other list and will start leaving, as "3 titles are on no other list and will start leaving."
 A title on no other list that the library does not hold yet is counted apart, as "2 more are not in the library yet and will no longer be fetched." (or "1 more is not in the library yet and will no longer be fetched."), and the sentence is left out when there are none.
 The numbers come from `Store::titles_leaving_if_removed`, which shares its selection with `Store::remove_user`, so they are the sizes of the two sets the removal would return at that moment.
@@ -674,11 +676,12 @@ Only a movie title can be a collection: a show held as a season pack of large ep
 A listed title with no available copy is, in this order:
 "Cannot be fetched" (`CannotBeFetched`) when the library holds no copy of it and a run found it has no IMDB id (a mark, `FetchMiss::no_imdb_id`, on the movie's slot or any of the show's episodes, finding 34 of the follow-up);
 "Not found yet" (`NotFoundYet`) when a search missed (a fetch miss for the movie, or for any of the show's episodes);
-"Waiting" (`Waiting`) when the library holds no copy of it, so DMM fetches it at its next run (finding 37 of the follow-up);
+"Waiting" (`Waiting`) when the library holds no copy of it, so DMM looks for it at its next run (finding 37 of the follow-up);
 and "Fetching" (`Fetching`) when its copy is coming in or is not available.
 Any other listed title is kept when a user keeps it forever, and listed otherwise.
 `load_library` reads the fetch misses once: for each title, whether any slot holds a mark, and when the earliest slot a search missed is tried again (`fetch_pacing::next_try_at`).
-When that try falls on a later day than the page's, by the clock `short_date` writes (`model::on_a_later_day`), "Not found yet" carries it (`NotFoundYet { again }`); on the day itself, when the day cannot be told, or when the try was due before, it carries none.
+For a film, when that try falls on a later day than the page's, by the clock `short_date` writes (`model::on_a_later_day`), "Not found yet" carries it (`NotFoundYet { again }`); on the day itself, when the day cannot be told, or when the try was due before, it carries none.
+A show's never carries one: the episode monitor goes on to a show's episodes no search has missed yet, which it can search sooner than any of its misses says, so only a film's one miss is its next search (fix round 1, P-I1).
 A title in the library that is on no list, has no leaving time and is not a collection is `Listed` with "Being added to a list".
 That lasts until the next list maintenance gives the title to a user or starts it leaving.
 The owned records and the identifications are read without a failure signal: when a read fails, it logs an error and returns nothing.
@@ -690,7 +693,7 @@ It is the one line of a card that names who lists the title, so a title that wai
 What follows the names comes from `model::listed_state_words`, the one place that holds those four states' words:
 "On your list, waiting to be fetched";
 "On your list and Jo's, being fetched" (the title does not fetch, so the line says "being fetched", and the ribbon says "Fetching", DMM at work);
-"On Jo's list, not found yet. DMM looks again on 7 Dec." when the next search falls on a later day, and "On Jo's list, not found yet. DMM keeps looking." otherwise;
+"On Jo's list, not found yet. DMM looks again on 7 Dec." for a film whose next search falls on a later day, and "On Jo's list, not found yet. DMM keeps looking." for any other film and for every show;
 and "On your list, cannot be fetched: its details are incomplete".
 With no name to give, the line is those words alone, with a capital: "Cannot be fetched: its details are incomplete".
 The card tells "Waiting" from "Fetching" by whether the library holds a copy (`TitleFacts::in_library`), with no read of its own.
@@ -907,10 +910,10 @@ The list routes refuse a user who is not an admin and names someone else, whatev
 A movie copy reads "Film · 4K Remux · fetched for a list", and a show copy "13 episodes, seasons 1 to 2 · 1080p BluRay".
 A show copy's episodes are the ones `tasks::group_owned` counts for its record: its `provides`, else its request's episode.
 One episode reads "1 episode, season 3", and a copy with none known reads "Episodes not known".
-A copy whose provenance has a `Watchlist` or an `InProgress` entry was "fetched for a list", and its line says so; any other, with an empty provenance or one of `Manual` entries only, ends its line after the quality (finding 38 of the follow-up).
+A copy whose provenance has a `Watchlist` or an `InProgress` entry was "fetched for a list", and once it is in (`Verified`) its line says so; any other, with an empty provenance or one of `Manual` entries only, ends its line after the quality (finding 38 of the follow-up).
 The line names nobody as the one who brought the copy, since the record cannot tell a user's own copy from the upgrade that replaced it (both have an empty provenance, `upgrade::superseded_provenance`), nor who added a legacy `Manual` one.
 A copy with no recorded quality is "Unknown quality".
-A `Pending` copy adds " · being fetched", and " · being fetched (42%)" when the fetch engine's last scan saw it still downloading at 42.9 percent (`AcquisitionEngine::download_progress`, by the copy's hash).
+A `Pending` copy adds " · being fetched", and " · being fetched (42%)" when the fetch engine's last scan saw it still downloading at 42.9 percent (`AcquisitionEngine::download_progress`, by the copy's hash), in place of "fetched for a list", so a line does not say "fetched" twice: "1 episode, season 1 · 1080p BluRay · being fetched (42%)" (fix round 1, P-M7).
 The figure is rounded down and shown only below 100, and it can be a scan interval old: the page asks the provider nothing.
 A copy the engine has no figure for, such as one the provider already held or one no scan has seen downloading since the service started, reads " · being fetched".
 No line shows a hash or a file name.
@@ -926,8 +929,10 @@ The sentences are "Available now, up to 4K Remux" (the quality label of the best
 When the best candidate's label is "Unknown quality", the first sentence is "Available now" alone.
 A title that waits for DMM's next run (its card's status is `Waiting`), and whose record holds an IMDB id, has a second line under the sentence, "It is on a list, so DMM looks for it at its next run.", which the script leaves as it is.
 `.next-run` in `app.css` spaces that line from the sentence and dims it, in the colour the line under a title's name takes.
-A title on no list has none, and neither has one a search missed, whose line under the name already says it is not found yet and when DMM looks again, nor one with no IMDB id, which no search can look for and whose check answers "This title cannot be fetched: its details are incomplete".
+A title on no list has none, and neither has one a search missed, whose line under the name already says it is not found yet and that DMM looks again, nor one with no IMDB id, which no search can look for and whose check answers "This title cannot be fetched: its details are incomplete".
 A listed title whose card's status is `CannotBeFetched` says so once, in its status line under the name, and the page draws no box of what can be fetched for it and checks nothing, since that box would only say it again (finding 34 of the follow-up).
+A listed title with no copy that no run has marked yet, whose check here (`?check=1`) or an answer kept from an earlier check finds no IMDB id, is drawn the same way: the ribbon and the status line of "Cannot be fetched", and no box (fix round 1, P-M3).
+With the script, the first check of such a title fills the box from the fragment route as any other; the page draws it as a marked title's once it is loaded again while the answer is kept, or once a run has marked it.
 A title on no list whose check finds no IMDB id keeps the box and its sentence.
 
 `title::availability` asks what the fetch engine would try first.
@@ -1136,8 +1141,8 @@ The browsers ask for `127.0.0.1`, an IP literal, which the `Host` check always a
 A path outside `/ui` answers 404 there.
 
 The `household` scenario has setup finished and three users: the admin Alex and the members Jo and James, two names with one initial.
-Its library holds a film all three list; one Alex took off their list yesterday, which is on no list and leaving; one Jo listed that the library does not hold yet, which waits for DMM's next run; one a search has not found twice, the last yesterday, so DMM looks again in six days; a show on Alex's list with no IMDB id, which the episode monitor marked yesterday, so DMM cannot fetch it (`cannot_fetch`, finding 34 of the follow-up); one Alex keeps forever; a copy that holds three films; an item DMM could not identify; a film with a very long name, one with no poster and one whose poster answers 404.
-It also holds an ended show Alex had watched to the end before setup put it on Alex's list, as setup writes such an entry, counting from setup, so it stays there and is a row of the Finished titles page; a show under way with 6 of its 12 aired episodes watched; a running show whose next season has a day; a show whose one copy is still downloading, at 42%; a running show Alex is up to date with, all 9 of its aired episodes watched and the next in three days; a film Alex stopped 40 minutes in; and a film added at the debrid service whose details were never read, on Alex's list with no title record and its copy identified as "Low Tide", so its card, its page and its notices name it by that copy.
+Its library holds a film all three list; one Alex took off their list yesterday, which is on no list and leaving; one Jo listed that the library does not hold yet, which waits for DMM's next run (`waiting`); one a search has not found twice, the last yesterday, so DMM looks again in six days; a show on Alex's list with no IMDB id, which the episode monitor marked yesterday, so DMM cannot fetch it (`cannot_fetch`, finding 34 of the follow-up); one Alex keeps forever; a copy that holds three films; an item DMM could not identify; a film with a very long name, one with no poster and one whose poster answers 404.
+It also holds an ended show Alex had watched to the end before setup put it on Alex's list, as setup writes such an entry, counting from setup, so it stays there and is a row of the Finished titles page; a show under way with 6 of its 12 aired episodes watched; a running show whose next season has a day; a show whose one copy is still coming in, at 42%, which DMM is fetching (`fetching`); a running show Alex is up to date with, all 9 of its aired episodes watched and the next in three days; a film Alex stopped 40 minutes in; and a film added at the debrid service whose details were never read, on Alex's list with no title record and its copy identified as "Low Tide", so its card, its page and its notices name it by that copy.
 Each copy the debrid service lists has its files: one for a film, one for each episode of a show, three for the copy of three films.
 Alex's watchlist has a title in each of its four groups, and an entry in "Left your list in the last 7 days".
 The stub of TMDB finds five titles for "harbour", none for "zzzz", and refuses "fail" with a 401, which the client does not retry.

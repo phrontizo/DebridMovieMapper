@@ -13,7 +13,7 @@ export const BROKEN_POSTER = '/ui/posters/w342/missing.jpg';
 export const TITLES = [
   'listed',
   'leaving',
-  'fetching',
+  'waiting',
   'not_found',
   'cannot_fetch',
   'kept',
@@ -24,7 +24,7 @@ export const TITLES = [
   'ended',
   'under_way',
   'season_coming',
-  'downloading',
+  'fetching',
   'up_to_date',
   'partway',
   'search_only',

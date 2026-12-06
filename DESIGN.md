@@ -47,6 +47,7 @@ They are Claude's reading of them, and the owner has not seen them in this form.
 - The pages never say "the provider" or "the UI". A place where something was done on a page reads "here".
 - A title whose name is not known reads "Title not known yet", never a TMDB number. The pages do not mention IMDB.
 - DMM fetches a copy, and the pages say "fetch" for that act and never "download" in any form: "What can be fetched", "being fetched (42%)" (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
+- A page names a day DMM will act only when DMM will act then. A film that was not found names the day DMM looks again ("DMM looks again on 7 Dec."); a show says "DMM keeps looking.", since DMM goes on to a show's other episodes sooner than any one miss says (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 - A notice calls such a title "The title", as in "The title is off your list.". A card and a heading name a thing, and "Title not known yet" does that; a sentence about the title needs a subject that reads as one.
 - The Settings page says "account" as well as "token", and the users page speaks of Jellyfin accounts. The library, the watchlist, a title's page, the Finished titles page and setup's library step do not say "account".
 - The About page may also name Torrentio, where it credits what DMM works with.

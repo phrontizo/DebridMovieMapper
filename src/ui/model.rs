@@ -27,13 +27,13 @@ pub(crate) enum CardStatus {
         on: u64,
     },
     /// A listed title the library holds no copy of, which no run has found it cannot fetch and
-    /// no search has missed: DMM fetches it at its next run.
+    /// no search has missed: DMM looks for it at its next run.
     Waiting,
     /// A listed title whose copy is coming in, or whose copy is not available.
     Fetching,
     /// A listed title with no available copy whose search found nothing. `again` is the time DMM
-    /// searches again, when that falls on a later day than the page's
-    /// ([`TitleFacts::looks_again_on`]).
+    /// searches again for a film, when that falls on a later day than the page's, and `None` for
+    /// a show ([`TitleFacts::looks_again_on`]).
     NotFoundYet {
         again: Option<u64>,
     },
@@ -55,9 +55,10 @@ pub(crate) struct TitleFacts {
     pub has_collection_copy: bool,
     /// A search of the title's slot, or of one of a show's, found nothing.
     pub missed: bool,
-    /// When DMM next searches for a title a search missed, the earliest of a show's missed slots,
-    /// when that falls on a later day than the page's ([`on_a_later_day`]); `None` on the day
-    /// itself, when it cannot be told, and with no miss.
+    /// When DMM next searches for a film a search missed, when that falls on a later day than the
+    /// page's ([`on_a_later_day`]); `None` on the day itself, when it cannot be told, with no
+    /// miss, and for a show, whose episode monitor can search an episode no search has missed yet
+    /// sooner than any of its misses says.
     pub looks_again_on: Option<u64>,
     /// A run found that the title has no IMDB id, neither stored nor at TMDB, and marked one of
     /// its slots, which no search has ended since (`fetch_pacing::FetchMiss::no_imdb_id`).
@@ -163,11 +164,12 @@ pub(crate) fn reason_text(
 }
 
 /// What DMM is doing about a listed title with no available copy, as a line says it after whose
-/// list the title is on: "waiting to be fetched" for one DMM fetches at its next run, "being
+/// list the title is on: "waiting to be fetched" for one DMM looks for at its next run, "being
 /// fetched" for one whose copy is coming in (the title does not fetch: DMM fetches it), "not found
-/// yet. DMM looks again on 7 Dec." or "not found yet. DMM keeps looking." for one a search missed,
-/// and "cannot be fetched: its details are incomplete" for one with no IMDB id (findings 34 and 37
-/// of the follow-up). `None` for every other status.
+/// yet. DMM looks again on 7 Dec." for a film a search missed whose next search falls on a later
+/// day, "not found yet. DMM keeps looking." for any other title a search missed, and "cannot be
+/// fetched: its details are incomplete" for one with no IMDB id (findings 34 and 37 of the
+/// follow-up). `None` for every other status.
 pub(crate) fn listed_state_words(status: &CardStatus) -> Option<String> {
     Some(match status {
         CardStatus::Waiting => "waiting to be fetched".to_string(),
@@ -695,7 +697,11 @@ async fn read_library(
             has_collection_copy: key.0 == MediaType::Movie
                 && hashes.iter().any(|h| collections.contains(h)),
             missed: next_try.is_some(),
-            looks_again_on: next_try.filter(|at| on_a_later_day(*at, now)),
+            // Only a film names the day: its one slot's miss is its next search. The episode
+            // monitor goes on to a show's episodes no search has missed yet, sooner than any of
+            // its misses says (fix round 1, P-I1).
+            looks_again_on: next_try
+                .filter(|at| key.0 == MediaType::Movie && on_a_later_day(*at, now)),
             cannot_fetch,
         };
         // The copy dedup and the selection pass call best.
@@ -1854,9 +1860,10 @@ mod tests {
     /// Findings 34 and 37 of the follow-up: what the runs recorded of a listed title's slots gives
     /// its state. A try that found no IMDB id makes a title with no copy "Cannot be fetched",
     /// even beside a search of another episode that found nothing, and says so to whoever lists
-    /// it; with a copy coming in, the copy says what DMM is doing. A search that found nothing
-    /// says the day DMM looks again when that is after today, for a show the earliest of its
-    /// missed episodes, and "DMM keeps looking." when the try is due today or was due before.
+    /// it; with a copy coming in, the copy says what DMM is doing. A film a search did not find
+    /// says the day DMM looks again when that is after today, and "DMM keeps looking." when the
+    /// try is due today or was due before; a show always says "DMM keeps looking." (fix round 1,
+    /// P-I1).
     #[tokio::test]
     async fn a_listed_titles_state_comes_from_its_copies_and_what_its_runs_recorded() {
         use crate::store::{episode_slot, movie_slot};
@@ -1948,11 +1955,14 @@ mod tests {
                 "{id}"
             );
         }
+        // Fix round 1, P-I1: a show names no day, though both of its missed episodes are searched
+        // again on later days, since the monitor goes on to the episodes no search has missed
+        // yet, sooner than any miss says.
+        let show = card(MediaType::Show, 7);
+        assert_eq!(show.status, CardStatus::NotFoundYet { again: None });
         assert_eq!(
-            card(MediaType::Show, 7).status,
-            CardStatus::NotFoundYet {
-                again: Some(now + 3 * day)
-            }
+            show.reason,
+            "On your list, not found yet. DMM keeps looking."
         );
     }
 
