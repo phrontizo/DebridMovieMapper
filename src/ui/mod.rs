@@ -762,6 +762,23 @@ pub(crate) mod test_support {
             .collect()
     }
 
+    /// The address of each form in `body` marked as one whose wait can rightly take minutes
+    /// (`data-busy-long`), which `app.js` puts back after no time of its own.
+    pub(crate) fn long_waits(body: &str) -> Vec<String> {
+        let form = regex::Regex::new(r"<form\b[^>]*>").unwrap();
+        let action = regex::Regex::new(r#"\saction="([^"]*)""#).unwrap();
+        form.find_iter(body)
+            .map(|tag| tag.as_str())
+            .filter(|tag| tag.contains(" data-busy-long"))
+            .map(|tag| {
+                action
+                    .captures(tag)
+                    .map(|c| c[1].to_string())
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
     /// The words the form with `action` in `body` shows while it waits, failing when `body` draws
     /// no such form or draws it more than once with different words.
     #[track_caller]
@@ -1881,7 +1898,9 @@ mod tests {
         assert!(!page.contains("<b>Sam</b>"));
         // The credits are on the About page, and every page's footer leads there.
         assert!(
-            page.contains(r#"<footer><p><a href="/ui/about">About</a></p></footer>"#),
+            page.contains(
+                r#"<footer><p><span class="dmm">DMM</span> <a href="/ui/about">About</a></p></footer>"#
+            ),
             "{page}"
         );
         assert!(!page.contains("endorsed"), "{page}");
@@ -1935,12 +1954,128 @@ mod tests {
         )
         .into_string();
         assert!(!page.contains("href=\"/ui/users\""));
-        assert!(page.contains(r#"<footer><p><a href="/ui/about">About</a></p></footer>"#));
+        assert!(page.contains(
+            r#"<footer><p><span class="dmm">DMM</span> <a href="/ui/about">About</a></p></footer>"#
+        ));
         let page = layout("Sign in", None, Nav::None, maud::html! {}).into_string();
         assert!(!page.contains("href=\"/ui/library\""));
         assert!(!page.contains("/ui/signout"));
         assert!(!page.contains("/ui/about"), "{page}");
         assert!(!page.contains("<footer"), "{page}");
+    }
+
+    /// The part of `page` between the first `open` and the `close` after it.
+    fn between<'a>(page: &'a str, open: &str, close: &str) -> &'a str {
+        page.split_once(open)
+            .and_then(|(_, rest)| rest.split_once(close))
+            .map(|(inside, _)| inside)
+            .unwrap_or_else(|| panic!("no {open} … {close} in {page}"))
+    }
+
+    /// Findings 36 and 43 of the follow-up: every page's title ends with " · DMM". The bar starts
+    /// with DMM in plain text, then holds My watchlist, Library and Search, then "Menu", an empty
+    /// `details` whose `summary` opens the group that follows it: an admin's Users, Finished titles
+    /// and Settings, then the person's name and Sign out. One markup serves every width, so no
+    /// link is drawn twice, and the current page is marked inside the group too. The footer names
+    /// DMM before About, and a page drawn without the bar names DMM above its heading. DMM is never
+    /// a link.
+    #[test]
+    fn the_frame_names_dmm_and_puts_the_rest_of_the_bar_behind_menu() {
+        let page = layout(
+            "Users",
+            Some(&user("Alex", Role::Admin)),
+            Nav::Users,
+            maud::html! { h1 { "Users" } },
+        )
+        .into_string();
+        assert!(page.contains("<title>Users · DMM</title>"), "{page}");
+        assert!(
+            page.contains(r#"<header class="bar"><p class="dmm">DMM</p><nav aria-label="Main">"#),
+            "{page}"
+        );
+        let nav = between(&page, r#"<nav aria-label="Main">"#, "</nav>");
+        let (row, group) = nav
+            .split_once(r#"<details class="menu"><summary>Menu</summary></details>"#)
+            .unwrap_or_else(|| panic!("no empty details with Menu in {nav}"));
+        assert_eq!(
+            row,
+            concat!(
+                r#"<a href="/ui/watchlist">My watchlist</a>"#,
+                r#"<a href="/ui/library">Library</a>"#,
+                r#"<a href="/ui/search">Search</a>"#
+            )
+        );
+        assert_eq!(
+            group,
+            concat!(
+                r#"<div class="rest">"#,
+                r#"<a class="current" href="/ui/users" aria-current="page">Users</a>"#,
+                r#"<a href="/ui/finished">Finished titles</a>"#,
+                r#"<a href="/ui/settings">Settings</a>"#,
+                r#"<div class="who"><span>Alex</span>"#,
+                r#"<form method="post" action="/ui/signout"><button type="submit">Sign out</button></form>"#,
+                "</div></div>"
+            )
+        );
+        for href in [
+            "/ui/watchlist",
+            "/ui/library",
+            "/ui/search",
+            "/ui/users",
+            "/ui/finished",
+            "/ui/settings",
+            "/ui/about",
+        ] {
+            assert_eq!(
+                page.matches(&format!(r#"href="{href}""#)).count(),
+                1,
+                "{href}"
+            );
+        }
+        assert!(
+            page.contains(
+                r#"<footer><p><span class="dmm">DMM</span> <a href="/ui/about">About</a></p></footer>"#
+            ),
+            "{page}"
+        );
+        assert!(!regex::Regex::new(r"<a\b[^>]*>[^<]*DMM")
+            .unwrap()
+            .is_match(&page));
+
+        // A member's group holds their name and Sign out alone.
+        let page = layout(
+            "My watchlist",
+            Some(&user("Jo", Role::User)),
+            Nav::Watchlist,
+            maud::html! {},
+        )
+        .into_string();
+        assert!(page.contains("<title>My watchlist · DMM</title>"), "{page}");
+        let nav = between(&page, r#"<nav aria-label="Main">"#, "</nav>");
+        assert!(
+            nav.starts_with(r#"<a class="current" href="/ui/watchlist" aria-current="page">"#),
+            "{nav}"
+        );
+        assert!(
+            nav.ends_with(concat!(
+                r#"<details class="menu"><summary>Menu</summary></details>"#,
+                r#"<div class="rest"><div class="who"><span>Jo</span>"#,
+                r#"<form method="post" action="/ui/signout"><button type="submit">Sign out</button></form>"#,
+                "</div></div>"
+            )),
+            "{nav}"
+        );
+
+        // A page drawn for nobody has no bar, and names DMM above its heading.
+        let page =
+            layout("Sign in", None, Nav::None, maud::html! { h1 { "Sign in" } }).into_string();
+        assert!(page.contains("<title>Sign in · DMM</title>"), "{page}");
+        assert!(
+            page.contains(r#"<body><header class="plain"><p class="dmm">DMM</p></header><main><h1>Sign in</h1>"#),
+            "{page}"
+        );
+        assert!(!page.contains("<nav"), "{page}");
+        assert!(!page.contains("<details"), "{page}");
     }
 
     /// Finding 6: signing in can wait on Jellyfin, so its form carries the words its button shows

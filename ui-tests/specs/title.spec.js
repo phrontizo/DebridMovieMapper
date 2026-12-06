@@ -1,5 +1,6 @@
 // A title's page fills its "What can be fetched" box from the fragment route, says so
-// while the check runs and puts the link back when it fails (finding 7 of the audit), an admin's
+// while the check runs and, when it fails, says that too and puts the link back (finding 7 of the
+// audit, and the small fault the follow-up files under it), an admin's
 // "Add to the list of" sits in one line with its button, and a poster whose address fails becomes
 // the plain block with the title's name. Finding 7's specs keep what the line said and carried.
 import { test, expect } from '@playwright/test';
@@ -54,7 +55,9 @@ test('finding 7: while the check runs the line says so, and the answer takes its
   await keep(testInfo, 'finding-7', { checking, answered: await lineState(line) });
 });
 
-test('finding 7: a check that fails puts the link back', async ({ page, context }, testInfo) => {
+// The small fault the follow-up files under finding 7: a check that failed said nothing. It now says
+// so beside the link it puts back, in the words written where the line is drawn.
+test('finding 7: a check that fails says so and puts the link back', async ({ page, context }, testInfo) => {
   await signIn(context, s, 'member');
   const seen = {};
   // A request that never reaches the service, one the service answers with an error, one answered
@@ -89,7 +92,8 @@ test('finding 7: a check that fails puts the link back', async ({ page, context 
     const link = line.getByRole('link', { name: 'Check what can be fetched' });
     await expect(link, name).toBeVisible();
     await expect(link, name).toHaveAttribute('href', `${s.titles.waiting.path}?check=1`);
-    await expect(line, name).toHaveText('Check what can be fetched');
+    await expect(line.getByText('DMM could not check. Try again.', { exact: true }), name).toBeVisible();
+    await expect(line, name).toHaveText('DMM could not check. Try again. Check what can be fetched');
     await expect(line, name).not.toHaveAttribute('aria-busy', /.*/);
     seen[name] = { checking, after: await lineState(line) };
     await page.unroute('**/availability');

@@ -14,7 +14,9 @@
 // library, whose text starts below the first screen, comes back to the page with the card's text a
 // step of the spacing scale below the window's edge, where a scroll that stopped at the end of the
 // page would not put it, and the notice of the change in the card and inside the window; on a short
-// phone's window, 360 by 560, the same on a card with a long line; in the rows view the same; and
+// phone's window, 360 by 560, the same on a card with a long line; on a low window, a phone held
+// sideways at 740 by 340, the same with the low window's room, the card's name, buttons and notice
+// all in view; in the rows view the same; and
 // "Remove" on a card of My watchlist, and on one of the library's "On my list", takes the card
 // away, and the page comes back at its top, the notice under the heading and inside the window.
 import { test, expect } from '@playwright/test';
@@ -132,6 +134,14 @@ const shown = (box) => box.top >= 0 && box.bottom <= box.window;
  */
 const ROOM = 14;
 
+/**
+ * The room, in rem, a notice in a card is given on a low window, no higher than 30 rem, such as a
+ * phone held sideways (the carry-over of task 10's last review): there the 14 rem would leave the
+ * card's name above the window, so the notice stands this far above the window's bottom, and the
+ * name, the buttons and the notice are in view.
+ */
+const LOW_ROOM = 6;
+
 /** The sentences a notice in a card can say of a title, after its name (`watchlist::ListDone`). */
 const DONE = [
   'is on your list.',
@@ -150,9 +160,11 @@ const DONE = [
  * top and the card's text below the first screen, and check where the browser lands, round 2 of
  * task 10: on the card's notice, which carries the card's id, its top the room a notice needs
  * above the window's bottom (within a pixel), its bottom inside the window, with the page able to
- * scroll further, so that the margin and not the end of the page placed it; the card's name inside
- * the window, and, on a desktop's window of 1280 by 800, its poster too; "Stop keeping" in the card.
- * The positions are checked softly, so that a run without the change reports each that fails.
+ * scroll further, so that the margin and not the end of the page placed it; the card's name and its
+ * buttons inside the window, and, on a desktop's window of 1280 by 800, its poster too; "Stop
+ * keeping" in the card. On a window no higher than 30 rem the room is the low window's
+ * ([`LOW_ROOM`]). The positions are checked softly, so that a run without the change reports each
+ * that fails.
  * `rows` presses "Rows" first, so that the stored view is applied as the page comes back. Returns
  * what it measured.
  */
@@ -190,11 +202,13 @@ async function keepAndLand(page, context, key, { script, rows = false, size = nu
   const spots = {
     notice: await placed(notice),
     name: await placed(card.locator('.name')),
+    buttons: await placed(card.locator('.buttons')),
     poster: await placed(card.locator('.poster')),
     posterLink: await card.locator('.poster a').boundingBox(),
     holdsId: await notice.evaluate((el, want) => el.id === want, id),
+    low: await page.evaluate(() => matchMedia('(max-height: 30rem)').matches),
   };
-  const room = ROOM * spots.notice.rem;
+  const room = (spots.low ? LOW_ROOM : ROOM) * spots.notice.rem;
   const want = spots.notice.window - room;
   const desktop = !size && !test.info().project.use.isMobile;
   const out = { project: test.info().project.name, key, script, rows, size, before: text.top, room, want, ...spots };
@@ -203,6 +217,7 @@ async function keepAndLand(page, context, key, { script, rows = false, size = nu
   soft(Math.abs(spots.notice.top - want), `the notice's top is ${spots.notice.top}, the window less the room ${want}`).toBeLessThanOrEqual(1);
   soft(spots.notice.bottom, "the notice's bottom is inside the window").toBeLessThanOrEqual(spots.notice.window);
   soft(shown(spots.name), `the name, at ${spots.name.top} to ${spots.name.bottom}, is inside the window`).toBe(true);
+  soft(shown(spots.buttons), `the buttons, at ${spots.buttons.top} to ${spots.buttons.bottom}, are inside the window`).toBe(true);
   if (desktop) soft(shown(spots.poster), `the poster, at ${spots.poster.top} to ${spots.poster.bottom}, is inside the window`).toBe(true);
   if (rows) {
     // In the rows the poster is still the target that opens the title: at least 44 by 44.
@@ -226,6 +241,17 @@ for (const script of [true, false]) {
         testInfo,
         `followup-42-short-${script ? 'script' : 'no-script'}`,
         await keepAndLand(page, context, 'not_found', { script, size: { width: 360, height: 560 } }),
+      );
+    });
+
+    // A phone held sideways: the window is no higher than 30 rem, so the notice takes the low
+    // window's room, and the card's name, its buttons and the notice are all in view (the
+    // carry-over of task 10's last review).
+    test(`finding 42 of the follow-up: on a low window of 740 by 340 a card's name, buttons and notice are in the window (${how})`, async ({ page, context }, testInfo) => {
+      await keep(
+        testInfo,
+        `followup-42-low-${script ? 'script' : 'no-script'}`,
+        await keepAndLand(page, context, 'not_found', { script, size: { width: 740, height: 340 } }),
       );
     });
 

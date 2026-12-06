@@ -79,8 +79,39 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
+  # The browser suite, as ci.yml runs it: the ignored Rust test `ui::browser` serves the pages from
+  # fixtures and runs Playwright in its Docker image (ui-tests/), which loads them in Chromium,
+  # Firefox and WebKit. A red suite stops the release's image from being published.
+  browsers:
+    needs: lint
+    runs-on: ubuntu-latest
+    # The suite's own bound is 45 minutes (ui-tests/playwright.config.js); the test binary and the
+    # suite's image are built first.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run the browser suite
+        run: cargo test --locked --lib ui::browser -- --ignored --show-output
+
+      # The report, the traces of failed tests, the measurements and the screenshots.
+      - name: Keep what the suite wrote
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ui-tests
+          path: target/ui-tests/
+          if-no-files-found: ignore
+          retention-days: 7
+
   build-and-push:
-    needs: test
+    needs: [test, browsers]
     runs-on: ubuntu-latest
     permissions:
       contents: write

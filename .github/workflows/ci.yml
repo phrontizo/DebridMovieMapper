@@ -76,8 +76,8 @@ jobs:
 
   # The browser suite: the ignored Rust test `ui::browser` serves the pages from fixtures and runs
   # Playwright in its Docker image (ui-tests/), which loads them in Chromium, Firefox and WebKit.
-  # build-and-push does not wait on it: whether a red browser suite should stop an image from being
-  # published is the owner's decision.
+  # build-and-push needs it: the owner decided on 6 December 2026 that a red browser suite stops an
+  # image from being published.
   browsers:
     needs: lint
     runs-on: ubuntu-latest
@@ -126,7 +126,7 @@ jobs:
         run: cargo check --locked --all-targets
 
   build-and-push:
-    needs: [test, msrv]
+    needs: [test, msrv, browsers]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:

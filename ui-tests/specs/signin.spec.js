@@ -33,6 +33,9 @@ test('a wrong password is refused, the right one signs in, and signing out ends 
   await expect(links.nth(0)).toHaveAttribute('aria-current', 'page');
   await expect(links.nth(1)).toHaveText('Library');
 
+  // On a phone the bar holds "Sign out" behind "Menu" (finding 36 of the follow-up).
+  const menu = page.locator('header summary');
+  if (await menu.isVisible()) await menu.click();
   await page.getByRole('button', { name: 'Sign out' }).click();
   await expect(page).toHaveURL(at(s, '/ui/signin'));
   await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible();

@@ -7,7 +7,10 @@
 // image, button and reset input, every summary and anything given the role of a button
 // ([`CONTROLS`]), so a control a page gains is pressed without anyone adding it here. The
 // page's frame, its navigation with "Sign out" and its footer, is pressed on the first page of each
-// scenario and person, and every other page of them is held to draw the same frame. Each press
+// scenario and person, and every other page of them is held to draw the same frame. No control is
+// pressed while it cannot be seen: up to 48 rem the walk opens the bar's "Menu" before it presses a
+// control "Menu" holds, and it presses "Menu" itself in every project, a desktop's on a window of a
+// phone's width, since above 48 rem "Menu" is not drawn (finding 36 of the follow-up). Each press
 // starts from a scenario nothing else has touched, the page shown in it as the survey shows it,
 // signed in as the survey is there, and the scenario is ended once the press is kept. A form is
 // sent as the page draws it, but for the text boxes `typed` names, and a select that must have a
@@ -37,6 +40,13 @@ import { watchPage } from '../lib/watch.js';
 /** How long a press may take to be made, and then to lead to a page that has loaded. */
 const PRESS = 5_000;
 const LOAD = 15_000;
+
+/**
+ * The words of the bar's `summary`, which up to 48 rem opens what else the bar holds, and the width
+ * of a phone's window, on which a desktop's walk presses it (finding 36 of the follow-up).
+ */
+const MENU = 'Menu';
+const NARROW = 390;
 
 /**
  * What the walk types into a text box the page draws empty, by the form's address. Every other
@@ -115,6 +125,12 @@ const LEADS_TO = [
     holds: (a) => a.availability.some((t) => t && t !== 'Check what can be fetched') || 'the box still offers its link',
   },
   { says: 'shows the page it names', when: (c) => c.kind === 'link', holds: () => true },
+  {
+    // Finding 36 of the follow-up: up to 48 rem "Menu" opens what else the bar holds.
+    says: 'opens what else the bar holds',
+    when: (c) => c.kind === 'button' && c.near === 'navigation' && c.words === MENU,
+    holds: (a) => (a.menu.open && a.menu.unseen === 0) || `the menu is ${a.menu.open ? 'open' : 'closed'}, ${a.menu.unseen} of its controls unseen`,
+  },
   {
     says: 'shows the titles in its view',
     when: (c) => c.kind === 'button' && !!c.view,
@@ -302,6 +318,8 @@ async function press(page, context, stop, c, s, previous, watch, touch) {
   if (previous) await end(previous);
   const p = { index: c.index, kind: c.kind, words: c.words, near: c.near, ariaHidden: c.ariaHidden, failures: [] };
   const typedValues = [];
+  // The window's size before the walk narrowed it to press "Menu", to be put back.
+  let narrowed = null;
   try {
     const locator = page.locator(CONTROLS).nth(c.index);
     const plan = c.kind === 'submit' ? typed(c, s) : {};
@@ -327,6 +345,22 @@ async function press(page, context, stop, c, s, previous, watch, touch) {
       if (ready.filled.unknown.length) p.failures.push(`the walk does not know what to type in ${ready.filled.unknown.join(', ')}`);
       if (!ready.filled.valid) p.failures.push('the form would not be sent');
       if (p.failures.length) return p;
+    }
+    // No control is pressed while it cannot be seen (finding 36 of the follow-up). Up to 48 rem the
+    // bar holds its last controls behind "Menu", which the walk presses first, as a person would.
+    // Above 48 rem "Menu" is not drawn, and the walk presses it on a window of a phone's width,
+    // where it is, and puts the window back once the press is kept, so that every project presses
+    // it.
+    if (!(await locator.isVisible())) {
+      const menu = page.locator('header summary');
+      if (c.kind === 'button' && c.near === 'navigation' && c.words === MENU) {
+        narrowed = page.viewportSize();
+        await page.setViewportSize({ width: NARROW, height: narrowed.height });
+      } else if (await menu.isVisible()) {
+        if (touch) await menu.tap({ timeout: PRESS });
+        else await menu.click({ timeout: PRESS });
+        await locator.waitFor({ state: 'visible', timeout: PRESS }).catch(() => {});
+      }
     }
     const from = watch.problems.length;
     const fromOwn = watch.own.length;
@@ -395,6 +429,7 @@ async function press(page, context, stop, c, s, previous, watch, touch) {
     ].filter(Boolean);
     const body = JSON.stringify(p);
     if (secrets.some((secret) => body.includes(secret))) p.failures.push('the record would hold a password, a token or a session');
+    if (narrowed) await page.setViewportSize(narrowed);
     p.ms = Date.now() - started;
   }
 }

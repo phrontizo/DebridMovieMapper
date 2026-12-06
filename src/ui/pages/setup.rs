@@ -1104,12 +1104,15 @@ async fn users_page(
                 (jellyfin_field(&users, None))
                 button type="submit" { "Add user" }
             }
+            // The step's own button comes first and "Back" after it, on a line of its own, as on
+            // every other step, so the keyboard meets the step's button first (finding 44 of the
+            // follow-up).
             div.actions {
-                (back_button())
                 form.inline method="post" action="/ui/setup/users/done" {
                     button.primary type="submit" { (next) }
                 }
             }
+            div.actions { (back_button()) }
         },
     )
 }
@@ -1427,8 +1430,9 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
                 "Each one needs a watchlist, or " (leaves_after(delay)) ". The suggestion comes "
                 "from what each person has watched. Nothing is removed until you finish setup."
             }
-            // Either button can take a watch reading from Jellyfin and TMDB (finding 6).
-            form method="post" action="/ui/setup/library" data-busy="Saving…" {
+            // Either button can take a watch reading from Jellyfin and TMDB (finding 6), which can
+            // rightly take minutes, so `app.js` does not put the form back after its minute.
+            form method="post" action="/ui/setup/library" data-busy="Saving…" data-busy-long {
                 div.actions {
                     button type="submit" name="action" value="mine" {
                         "Put everything with no list on mine"
@@ -1577,8 +1581,9 @@ async fn finished_page(ui: &UiService, s: &Setup, now: u64) -> Option<Response<B
         html! {
             h2 { "Finished titles" }
             p { (finished::INTRO) }
-            // Going on can take a watch reading from Jellyfin and TMDB (finding 6).
-            form method="post" action="/ui/setup/finished" data-busy="Saving…" {
+            // Going on can take a watch reading from Jellyfin and TMDB (finding 6), which can
+            // rightly take minutes, so `app.js` does not put the form back after its minute.
+            form method="post" action="/ui/setup/finished" data-busy="Saving…" data-busy-long {
                 // Title pages are not open until setup is finished, so the titles are not linked.
                 (finished::table(&rows, false))
                 p.hint {
@@ -1641,8 +1646,11 @@ async fn confirm_page(
                 "Before you finish, you can look at the " a href=(CONNECTIONS) { "connections" }
                 " or the " a href=(SETTINGS) { "settings" } " again."
             }
-            // Finishing takes a watch reading and asks which Jellyfin server is in use (finding 6).
-            form method="post" action="/ui/setup/confirm" data-busy="Finishing setup…" {
+            // Finishing takes a watch reading and asks which Jellyfin server is in use (finding 6),
+            // which can rightly take minutes, so `app.js` does not put the form back after its
+            // minute.
+            form method="post" action="/ui/setup/confirm" data-busy="Finishing setup…"
+                data-busy-long {
                 input type="hidden" name="revision" value=(s.draft.revision);
                 button.primary type="submit" { "Finish setup" }
             }
@@ -1739,6 +1747,22 @@ mod tests {
                         "{action} on the screen of {main}, with Jellyfin: {}",
                         with.is_some()
                     );
+                }
+                // The small fault under finding 6 of the follow-up: the forms that take a watch
+                // reading can rightly wait minutes, so they carry the mark that keeps `app.js`
+                // from putting them back after its minute, and no other setup form does.
+                let long = long_waits(&body);
+                for action in &long {
+                    assert!(
+                        matches!(
+                            action.as_str(),
+                            "/ui/setup/library" | "/ui/setup/finished" | "/ui/setup/confirm"
+                        ),
+                        "{action} on the screen of {main}: {body}"
+                    );
+                }
+                if matches!(main, "/ui/setup/library" | "/ui/setup/confirm") {
+                    assert_eq!(long, [main], "{body}");
                 }
                 crate::ui::html::wording::assert_wording_naming(
                     &body,
@@ -2206,7 +2230,7 @@ mod tests {
         for part in [
             "<h2>Finished titles</h2>",
             crate::ui::pages::finished::INTRO,
-            r#"<form method="post" action="/ui/setup/finished" data-busy="Saving…">"#,
+            r#"<form method="post" action="/ui/setup/finished" data-busy="Saving…" data-busy-long>"#,
             r#"<input type="checkbox" name="title" value="m.1" checked"#,
             "Owned 1 (2001)",
             "<td>Film</td>",
@@ -3325,9 +3349,26 @@ mod tests {
         own(&f.store, MediaType::Movie, 1).await;
         let shown = || async { body_text(f.ui.handle(get("/ui/setup")).await).await };
 
-        // Each screen has one filled button, the one that takes setup forward (finding 13).
+        // Each screen has one filled button, the one that takes setup forward (finding 13). Where
+        // a screen has "Back", it comes after that button, on a line of its own, so that the
+        // keyboard meets the step's own button first, the users step's too (finding 44 of the
+        // follow-up).
         let forward = |body: &str, label: &str| {
             assert_eq!(filled_buttons(body), [label], "{body}");
+            if body.contains(">Back</button>") {
+                assert_eq!(body.matches(">Back</button>").count(), 1, "{body}");
+                let line = concat!(
+                    r#"<div class="actions"><form class="inline" method="post" "#,
+                    r#"action="/ui/setup/back"><button type="submit">Back</button></form></div>"#
+                );
+                let back = body
+                    .find(line)
+                    .unwrap_or_else(|| panic!("Back is not on a line of its own: {body}"));
+                let own = body
+                    .find(&format!(">{label}</button>"))
+                    .unwrap_or_else(|| panic!("no {label}: {body}"));
+                assert!(own < back, "Back comes before {label}: {body}");
+            }
         };
 
         let body = shown().await;

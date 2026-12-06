@@ -1,5 +1,6 @@
 // Finding 3 of the audit: on a phone every control is at least 44 CSS pixels high, and two buttons
-// on one card, or in one line of a title page's box, are at least 8 pixels apart; with a mouse on
+// on one card, or in one line of a title page's box, and two controls of the bar that follow each
+// other, are at least 8 pixels apart; with a mouse on
 // a desktop nothing that can be pressed is under 32. A card's name, a link as high as its words, is
 // the one exception, and only beside its poster, a link to the same page at least 44 by 44 (round
 // 1 of task 10). Each spec keeps what it measured and checks that it measured every kind of control,
@@ -85,6 +86,8 @@ test('finding 3: on a phone every control is 44 pixels high and two buttons side
   for (const kind of [
     'button',
     'navigation link',
+    // Up to 48 rem the bar holds its last controls behind "Menu" (finding 36 of the follow-up).
+    'menu',
     'filter pill',
     'view switch',
     'select',
@@ -95,7 +98,7 @@ test('finding 3: on a phone every control is 44 pixels high and two buttons side
   ]) {
     expect(measured[kind] ?? 0, kind).toBeGreaterThan(0);
   }
-  for (const where of ['card', 'box']) expect(gapsMeasured[where] ?? 0, `gaps on a ${where}`).toBeGreaterThan(0);
+  for (const where of ['card', 'box', 'bar']) expect(gapsMeasured[where] ?? 0, `gaps on a ${where}`).toBeGreaterThan(0);
   // The exception is used, and only where the card's poster is the target.
   expect(excused.length).toBeGreaterThan(0);
   expect(short).toEqual([]);
@@ -141,7 +144,7 @@ test('finding 3: with a fine pointer at a desktop width nothing that can be pres
   for (const kind of ['button', 'navigation link', 'filter pill', 'view switch', 'select', 'text box', 'checkbox label', 'standalone link', 'card name']) {
     expect(measured[kind] ?? 0, kind).toBeGreaterThan(0);
   }
-  for (const where of ['card', 'box']) expect(gapsMeasured[where] ?? 0, `gaps on a ${where}`).toBeGreaterThan(0);
+  for (const where of ['card', 'box', 'bar']) expect(gapsMeasured[where] ?? 0, `gaps on a ${where}`).toBeGreaterThan(0);
   // The exception is used, and only where the card's poster is the target.
   expect(excused.length).toBeGreaterThan(0);
   expect(short).toEqual([]);

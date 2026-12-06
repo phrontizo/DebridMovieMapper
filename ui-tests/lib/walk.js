@@ -120,12 +120,22 @@ export function fillForm(button, plan) {
  * whether someone is signed in, and what the walk's checks read:
  * each form's address, hidden fields and buttons' words, the first cell of each table row, the
  * titles setup's library step leaves on no list, the view of each title list and the view switch's
- * pressed button, the lines of the availability box, how many cards there are, and a dim line.
+ * pressed button, the lines of the availability box, how many cards there are, a dim line, and
+ * whether the bar's "Menu" is open and how many of the controls it holds cannot be seen.
  */
 export function pageSays() {
   const text = (el) => (el ? el.textContent.replace(/\s+/g, ' ').trim() : null);
   const notice = document.querySelector('[role="status"], .notice');
+  const menu = document.querySelector('header details');
+  const held = [...document.querySelectorAll('header .rest a[href], header .rest button')];
   return {
+    menu: {
+      open: menu?.open ?? false,
+      unseen: held.filter((el) => {
+        const r = el.getBoundingClientRect();
+        return !(r.width > 0 && r.height > 0);
+      }).length,
+    },
     heading: text(document.querySelector('h1')),
     notice: text(notice),
     notices: [...document.querySelectorAll('[role="status"], .notice')].map(text),

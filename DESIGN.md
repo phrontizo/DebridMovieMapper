@@ -37,11 +37,13 @@ On 1 December 2026 the owner named the three things the pages talk about, in the
 Asked whether the pages say "movie" or "film", the owner answered "Film".
 
 The rules below apply those answers.
-They are Claude's reading of them, and the owner has not seen them in this form.
+They are Claude's reading of them, and the owner read them in the follow-up of 6 December 2026 and agreed.
+A line marked as added with the fixes of 6 December 2026 came after that reading.
 
 - "The library" is the films and shows that are held. It does nothing itself: it does not look, fetch or identify.
 - "The debrid service" is where the library's files are kept, which is TorBox or Real-Debrid. The Settings page, setup's connections screen and the About page may name the two. The Settings page also says "token", since that is what the admin types.
 - "DMM" is the program, and it is the one that looks, fetches, identifies, tries again and removes. The pages never call it "the service" or "we". The About page and the README give its full name once, as "DebridMovieMapper (DMM)".
+  Every page's title ends with " · DMM", as in "My watchlist · DMM" or "Sign in · DMM", so that a browser's tab says what the page belongs to, and every page shows the name "DMM" in plain text, where Layout says (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 - The pages say "film" and never "movie", except inside a name: the folder `Movies/`, another product's name, or DebridMovieMapper.
 - The pages never say "torrent" or "cached", and say "debrid" only in "the debrid service".
 - The pages never say "the provider" or "the UI". A place where something was done on a page reads "here".
@@ -58,7 +60,8 @@ They are Claude's reading of them, and the owner has not seen them in this form.
 ## Decisions
 
 Claude made these choices on 1 December 2026, on the owner's instruction to fix what the audit of 30 November 2026 found.
-The owner has not approved them one by one.
+The owner read them in the follow-up of 6 December 2026 and agreed with the eight choices it named: the palette and the rest of these Decisions, the words, My watchlist's four headings, a notice after every change, "Add to my list" above the overview, buttons that grow while they wait, tables drawn as blocks up to 768 pixels, and targets of 32 pixels with a mouse and 44 under a finger.
+A line marked as added with the fixes of 6 December 2026 came after that reading: the owner asked for the fix and has not seen it in this form.
 Each line gives what a choice marks and why, so that a later change can be held to it.
 Every colour is a token at the top of `src/ui/static/app.css`, defined once for the light theme and once for the dark one, and no rule below the tokens names a colour of its own.
 The radii, the spacing steps and the text sizes are tokens there too, defined once for both themes.
@@ -73,16 +76,20 @@ The neutrals are warm: paper and ink in the light theme, and a dim room in the d
 No value is GitHub's, Trakt's or any other product's palette.
 
 - `--bg` is the page, and the words on any filled colour, so a ribbon or a filled button needs no colour of its own for its text.
+  The tick on a ticked box is in it too, as words on a filled colour are (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 - `--bg-bar` is the navigation bar, a notice, the pressed view, a button held down and an initial's circle: one step off the page, so a band reads as a band.
   A button held down takes it with its words in `--text`, filled or plain, so a press shows on every button that can be pressed, nothing moves, and the words keep their contrast.
+  The bar's "Menu" takes it while it is open, as the pressed view does (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 - `--text` is everything a person reads, at well over 4.5 to 1 in both themes, a ticked box, and the edge of a filter under the pointer.
 - `--text-dim` is what is secondary (a year, a card's reason, a hint, a table's head) and the ribbon of a plain fact, so a neutral ribbon reads as no state.
 - `--border` is a table's rules and the edge of a box, a notice or a badge; it is faint, since a box groups things and cannot be pressed.
 - `--border-control` is the edge of a text box, a select, a plain button, the view switch and a filter, at 3 to 1 or more against the page and the bar, so that a person with low vision can find each control.
+  It is also the edge of an unticked box and of the bar's "Menu" (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 - `--poster-bg` is a poster that has no image, with the title's name on it in `--text`.
 - `--accent`, a deep petrol between blue and green and nearer blue, marks a link, the current page and the current filter, the focus ring, the outline of the viewer's own titles, a screen's one main action, and "Fetching", and since it reads as a link in both themes and sits far from red, amber and green, it is never taken for a state.
 - `--problem`, a red, marks what a person may have to act on: "Not found yet", a refusal, a refused field and the words of a refused tick, a failure to read another service (such as "Search got no answer from TMDB." or "Your progress could not be read just now."), and a button that confirms a deletion.
   It also marks "Cannot be fetched", since that and "Not found yet" both say that a listed title has no copy and DMM is not getting one, and the person may want to remove it (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
+  And it marks "DMM could not check. Try again.", which a title's page puts before the link that checks what can be fetched when that check fails, as a failure to read (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 - `--caution`, an amber, marks "Leaving", setup's "No list: leaves" and a note of caution beside a setting, on setup's connections screen or on the page that confirms a move: something goes unless someone acts.
 - `--good`, a green, marks "Kept forever" and a notice that says what the person did was done.
 
@@ -95,6 +102,7 @@ It is one pixel wide, half the focus ring's two, so that a person tabbing throug
 A card's name stands 0.75 rem below its poster, so that a focused name's ring keeps at least a step of the spacing scale from that outline and the two do not read as one thick line.
 A refused tick has no edge a colour could mark, so its words take the problem colour, with the keyboard's focus or without it.
 A ticked box is in `--text` and not in the accent: a table can hold dozens of ticks, and the accent would then be on the screen dozens of times.
+The stylesheet draws every tick's box, since WebKit edges its own unticked box at 1.59 to 1 against the page in light and 1.85 in dark: unticked, a one-pixel edge in `--border-control` on the page's colour, 3.6 to 1 in light and 4.07 in dark; ticked, filled in `--text`, with the tick in `--bg` drawn as two edges of a small box turned by 45 degrees, since the stylesheet may load no image and nothing has a gradient; a box that cannot be ticked has a faint edge (`--border`) on the bar's colour and, ticked, a fill of `--text-dim`, though no page draws one; and under forced colours the browser's own box comes back (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 Each state colour reaches 4.5 to 1 as text on the page, so the same pair holds on a ribbon or a filled button, where the words are in `--bg`.
 A screen has at most one filled button, where the eye lands first: Sign in, Search on the search page, the add button on the page of a title the viewer does not list, the button that takes a setup step forward, and the confirming button of a confirmation page, in the problem colour when it deletes.
 Every other button is plain, a card's buttons and each Save on the Settings page among them.
@@ -105,7 +113,9 @@ A new radius, space, text size or target belongs only when no step of its scale 
 ### Shape
 
 - 4 pixels (`--radius-mark`) round a mark: a ribbon, or the "Set" badge beside a secret.
+  A tick's box takes it too, since at 13 pixels it is as small as a mark, and 6 pixels would make it nearly round (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 - 6 pixels (`--radius-control`) round a control: a text box, a select, a button, the view switch.
+  The bar's "Menu" is a control and takes it too (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 - 8 pixels (`--radius-box`) round a box, a poster, a notice and the sign-in card.
 
 The radius grows with the size of the thing, so its shape says what kind of thing it is.
@@ -119,7 +129,7 @@ A test finds no gradient and no shadow in the stylesheet, not even a gradient of
 The spacing scale is 0.25, 0.5, 0.75, 1, 1.5, 2 and 3 rem (`--space-1` to `--space-7`), and every margin, padding, gap and inset is one of its steps, 0 or `auto`.
 Seven steps are enough to set a line apart from a line, a group from a group and a section from a section, and rem follows the text size a person has set.
 One-pixel and two-pixel lines are not on the scale.
-Nor is the scroll margin of a notice in a card, the window's height less 14 rem, since it places the notice by the window and not by the text (under Layout; added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
+Nor is the scroll margin of a notice in a card, the window's height less 14 rem, or less 6 rem on a low window, since it places the notice by the window and not by the text (under Layout; added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 
 ### Targets
 
@@ -129,13 +139,18 @@ Everything that can be pressed has a least height, in one of two tokens:
 - 2.75 rem (`--target-thumb`), 44 pixels, on a screen under 40 rem wide or under a finger (`pointer: coarse`): 44 pixels is the smallest a thumb presses without missing, and the audit asked for it.
 
 The two hold for a button, a text box, a select, a navigation link, a filter, the view switch, the label of a tick, and a link that stands alone outside a sentence, such as the users table's Remove or the footer's About.
+They hold for the bar's "Menu" too (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 A card's name is the one exception: it is a link as high and as wide as its words, with the year inside it, because the poster above it or beside it is a link to the same page, at least 44 by 44 (at least 144 by 216 pixels in the grid and 48 by 72 in the rows), and is the target that opens the title, which WCAG's rule for target size allows where another control on the page does the same at full size; a name's box made as high as a target leaves a blank line under a name of one line and hardly any under one of two, so the step under a name is the spacing scale's, and an unmatched item's name is set the same way, so that the names of one row start on one line (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 A target gets its height from that least height and its padding, never from a larger text, so the type scale stays as it is.
 A button that waits on another service keeps at least the width and the height it has at rest, and grows to hold its waiting words.
 The script sets that width and height from code at the press, so that the page keeps no room for words a person may never see.
 What gives way is the control beside the button in its own row, a select or a text box, and the script holds that row's form at no more than the width its controls take on one line at rest, so that nothing outside the row moves, a table's columns among them.
 Where the button stands beside its select, as "Link" does on the users page and an admin's "Add" to another user's list does on a title's page, the select is about 30 pixels narrower while the button waits, and the button's left edge moves left by as much; nothing else on the page moves.
+A button waits for a minute at most: after 60 seconds with no new page, as when the person stopped the request in the browser, the script puts its form back, the button's own words, marks and sizes, and it can be pressed again, since a person who pressed Stop should not have to load the page again.
+The request can still be running when the button goes back, TMDB trying again or Jellyfin slow, and a second press then sends a second request, which each of these forms' handlers answers without harm.
+Setup's library step, its finished titles screen and "Finish setup" are marked to wait as long as their work takes, since they read Jellyfin's watch state and TMDB for every title, which can rightly take minutes, and a button back at rest meanwhile would read as a failure; a stopped request on one of them still needs the page loaded again (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 Two buttons side by side on a card or in a line of a box stand 0.5 rem apart (`--space-2`), 8 pixels, and so do the rows the admin's navigation wraps into, so that a thumb presses one and not both.
+Up to 48 rem the bar's three pages stand 0.75 rem apart, 12 pixels, which is what lets the row with "Menu" fit a window of 320 pixels, and the lines "Menu" opens stand 8 pixels apart (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 Under a thumb a filter's sides are a step wider, 1 rem, so that the shortest, "All", is wider than it is high and stays a pill, not a circle, which is an initial's shape.
 A switch's or a tick's box on the Settings page and on setup's screens stands level with the first line of its words, also when they wrap; under a thumb a single line of words sits in the middle of its 45 pixels, and with a mouse a pixel and a half above the middle of its 32.
 A tick in a table, whose label fills its cell, has its box in the middle of the cell's height.
@@ -146,6 +161,7 @@ The type scale has six steps, one for each role the pages have:
 
 - 0.75 rem (`--size-mark`): a ribbon, a badge, an initial, and the small buttons of a card, of a box on a title's page and of the titles that left a list.
 - 0.875 rem (`--size-small`): secondary lines, labels, tables, filters, a card's name and its progress line, the name on a card's poster with no image, the view switch, setup's steps, the footer, and `code`, which holds a variable's name on setup's settings screen and the webhook's address on the users page.
+  The bar's "Menu" takes it as the view switch does, the other control that changes what is shown rather than going to a page (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 - 1 rem (`--size-body`): the body, and a box's heading.
 - 1.125 rem (`--size-heading`): a section's heading.
 - 1.5 rem (`--size-page`): a page's heading.
@@ -154,6 +170,7 @@ The type scale has six steps, one for each role the pages have:
 Nothing a person must read is under 12 pixels.
 There are two weights, 400 and 600.
 600 marks a heading, a table's head, the name that heads a user's or a title's block where a table is drawn as blocks, where the person is (the current page, the current step, the pressed view), a ribbon, an initial, a title's name on a poster with no image or where a sentence follows it, and the viewer's own progress on a title's page, which is the page's main fact about the viewer.
+It also marks the name "DMM", which says what program the person is in (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 
 ### Typeface
 
@@ -169,8 +186,11 @@ The content security policy lets no font come from another host, a font served f
   Every card there is the viewer's, so it names only the others who list the title and draws only their initials, and a plain title nobody else lists has no such line: the line is there to tell a family member who else wants the title (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 - A change to a list made from a card brings the person back to that card, since on a phone a library of a few hundred titles is a long way to scroll back.
   The notice is drawn in the card under its buttons, where the press was made, in a notice's colours and the card's small text, and it carries the card's id, so the browser lands on the notice.
-  Its scroll margin is the window's height (`100svh`, the window with the browser's bars shown, after `100vh` for a browser that does not know it) less 14 rem, the room the tallest notice a card can carry needs in the narrowest card, so the notice stands near the bottom of the window with as much of its card above it as fits: the whole card in a desktop's window of 800 pixels, nearly all of it on a phone, and on a window 560 pixels high the name, the lines and the buttons.
-  This is the one scroll margin of the pages off the spacing scale, since it places the notice by the window and not by the text.
+  Its scroll margin is the window's height (`100svh`, the window with the browser's bars shown, after `100vh` for a browser that does not know it) less 14 rem, so the notice stands near the bottom of the window with as much of its card above it as fits: the whole card in a desktop's window of 800 pixels, nearly all of it on a phone, and on a window 560 pixels high the name, the lines and the buttons.
+  14 rem is the room the tallest notice a card can carry needs in the narrowest card, a card 9 rem wide: it was measured on the household's longest name, at 220 pixels, with 4 pixels to spare.
+  A notice after a longer name runs its last lines below the window, while its start, which names the title, stays in view.
+  On a window no higher than 30 rem, such as a phone held sideways at 740 by 340, 14 rem would leave the card's name above the window, so there the room is 6 rem, and the name, the buttons and the notice are in view.
+  This is the one scroll margin of the pages off the spacing scale, in either room, since it places the notice by the window and not by the text.
   When the change took the card off the page, as a removal does on My watchlist, the notice stands under the heading, where every other page draws its notice, and the page opens at its top, since there is no card to come back to.
   A title's page has no cards, so its notice stays under the name (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 - In the rows, a card's small poster starts at the top of the card's text, level with the name, so that beside a card of six lines it does not float in the middle of the row (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
@@ -186,5 +206,13 @@ The content security policy lets no font come from another host, a font served f
 - In the browser suite, with the scenarios' users and names, no table scrolls inside its box at any width from 320 to 1024 pixels: a table that would is drawn as blocks up to the width at which it fits, and the Finished titles and Trakt tables fit at 320.
   Setup's table of titles grows by about 50 pixels with each user, so with more than about ten users it scrolls inside its box above 48 rem.
   A table's box (`.scroll`) stays as a net for such a table, with nothing drawn on it.
+- The bar is one row at every width the browser suite measures, from 320 to 1024 pixels and 700 among them, for an admin and for a member, where on a phone the admin's took three rows, 165 of the iPhone's 664 pixels, and a member's two.
+  Up to 48 rem, the tables' breakpoint, it holds My watchlist, Library, Search, and "Menu", which opens what else the bar holds: an admin's Users, Finished titles and Settings, then the person's name and "Sign out", each on a line of its own under the row.
+  48 rem and not 40, the targets' breakpoint, since an admin's full row needs about 710 pixels and wrapped into two rows on a desktop window between 40 rem and that.
+  With "Menu" closed the bar is 61 pixels high on both phones.
+  "Menu" is an empty `details` whose `summary` opens the group that follows it in the markup, so one markup serves every width, no link is drawn twice, no script is needed, and the current page is marked inside the group as in the row.
+  Above 48 rem the bar looks as it did, one row of the pages, then the person's name and "Sign out" at its end, with DMM's name now at its start (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
+- Every page names DMM once, in plain text in the strong weight, never as a link and with no logo or mark: at the start of the bar above 48 rem; in the footer before "About" up to 48 rem, where the bar's one row has no room for it; and above the heading of a page drawn without the bar, the sign-in page, setup's screens and an error page drawn for nobody, where the bar would stand (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
+- On every step of setup "Back" comes after the step's own button, on a line of its own, so that a keyboard meets the step's button first (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 - On a desktop, an admin's "Add to the list of" is one row: its label, a select as wide as the longest name, and its button.
 - On setup's screens a group's fields are as wide as a section of the Settings page, 44 rem, so a hint's lines are about as long as there: the section's own padding leaves its fields 670 pixels against setup's 704.

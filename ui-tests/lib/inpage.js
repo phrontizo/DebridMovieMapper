@@ -90,6 +90,142 @@ export function controlEdges() {
 }
 
 /**
+ * How the page's frame stands (findings 36 and 43 of the follow-up): the bar's height and the rows
+ * its controls and the person's name stand in, a row being those whose boxes overlap from top to
+ * bottom, with each row's words, and whether DMM's name, which the bar centres on its height and so
+ * could bridge two rows, stands beside the first; whether "Menu" is drawn and open; each control
+ * drawn in the bar, with its words, its
+ * box and whether it marks the current page, and its colour and weight; the gap between each two
+ * controls of the bar that follow each other; every element drawn whose words are "DMM", where it
+ * stands and whether it is a link; the page's title; and the box of the page's heading.
+ */
+export function frameLook() {
+  const visible = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility === 'visible';
+  };
+  const words = (el) => el.textContent.replace(/\s+/g, ' ').trim();
+  const tenth = (n) => Math.round(n * 10) / 10;
+  const box = (el) => {
+    const r = el.getBoundingClientRect();
+    return { left: tenth(r.left), top: tenth(r.top), right: tenth(r.right), bottom: tenth(r.bottom), width: tenth(r.width), height: tenth(r.height) };
+  };
+  const bar = document.querySelector('header.bar');
+  const parts = bar ? [...bar.querySelectorAll('a[href], summary, button, .who > span')].filter(visible) : [];
+  const rows = [];
+  for (const el of parts) {
+    const r = el.getBoundingClientRect();
+    const row = rows.find((x) => r.top < x.bottom && r.bottom > x.top);
+    if (row) {
+      row.top = Math.min(row.top, r.top);
+      row.bottom = Math.max(row.bottom, r.bottom);
+      row.words.push(words(el));
+    } else {
+      rows.push({ top: r.top, bottom: r.bottom, words: [words(el)] });
+    }
+  }
+  const controls = bar ? [...bar.querySelectorAll('a[href], summary, button')].filter(visible) : [];
+  const gaps = [];
+  for (let i = 1; i < controls.length; i++) {
+    const [a, b] = [controls[i - 1].getBoundingClientRect(), controls[i].getBoundingClientRect()];
+    const dx = Math.max(0, b.left - a.right, a.left - b.right);
+    const dy = Math.max(0, b.top - a.bottom, a.top - b.bottom);
+    gaps.push({ between: [words(controls[i - 1]), words(controls[i])], gap: tenth(Math.hypot(dx, dy)) });
+  }
+  const details = bar?.querySelector('details');
+  const named = [...document.body.querySelectorAll('*')].filter(
+    (el) => visible(el) && [...el.childNodes].some((n) => n.nodeType === Node.TEXT_NODE && n.textContent.trim() === 'DMM'),
+  );
+  const heading = document.querySelector('h1');
+  // The accent token as a computed colour reads, `rgb(r, g, b)`.
+  const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
+  const channels = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(accent)?.slice(1).map((h) => parseInt(h, 16));
+  return {
+    title: document.title,
+    width: document.documentElement.clientWidth,
+    accent: channels ? `rgb(${channels.join(', ')})` : accent,
+    bar: bar
+      ? {
+          height: tenth(bar.getBoundingClientRect().height),
+          rows: rows.map((r) => r.words),
+          // Whether DMM's name, where the bar shows it, stands beside the first row.
+          nameBeside: (() => {
+            const name = bar.querySelector('.dmm');
+            if (!name || !visible(name) || !rows.length) return null;
+            const r = name.getBoundingClientRect();
+            return r.top < rows[0].bottom && r.bottom > rows[0].top;
+          })(),
+        }
+      : null,
+    menu: details ? { drawn: visible(details.querySelector('summary')), open: details.open } : null,
+    controls: controls.map((el) => ({
+      words: words(el),
+      kind: el.tagName.toLowerCase(),
+      ...box(el),
+      current: el.getAttribute('aria-current'),
+      colour: getComputedStyle(el).color,
+      weight: getComputedStyle(el).fontWeight,
+    })),
+    gaps,
+    hidden: bar ? [...bar.querySelectorAll('a[href], button')].filter((el) => !visible(el)).map(words) : [],
+    dmm: named.map((el) => ({
+      where: el.closest('header.bar') ? 'bar' : el.closest('footer') ? 'footer' : el.closest('header') ? 'header' : 'elsewhere',
+      link: !!el.closest('a'),
+      ...box(el),
+    })),
+    heading: heading && visible(heading) ? { words: words(heading), ...box(heading) } : null,
+  };
+}
+
+/**
+ * Every checkbox of the page, in the order `input[type="checkbox"]` finds them: its place in that
+ * order, whether it is drawn, its name, whether it is ticked, the colour behind it, worked out as
+ * `controlEdges` works it out, and the look the stylesheet gives it (`appearance`). Its edge is not
+ * read here: a box in the browser's own look is drawn by the engine and its edge is in no property,
+ * so finding 2's spec reads it from a screenshot (finding 35 of the follow-up).
+ */
+export function tickBoxes() {
+  const parse = (text) => {
+    const m = /^rgba?\(([^)]+)\)$/.exec((text ?? '').trim());
+    if (!m) throw new Error(`a colour this measurement does not read: ${text}`);
+    const v = m[1].split(/[\s,/]+/).filter(Boolean).map(Number);
+    if (v.length < 3 || v.some(Number.isNaN)) throw new Error(`a colour this measurement does not read: ${text}`);
+    return [v[0], v[1], v[2], v.length > 3 ? v[3] : 1];
+  };
+  const over = (top, under) => [0, 1, 2].map((i) => top[i] * top[3] + under[i] * (1 - top[3])).concat(1);
+  const behind = (el) => {
+    const chain = [];
+    for (let a = el.parentElement; a; a = a.parentElement) chain.unshift(a);
+    let colour = [255, 255, 255, 1];
+    for (const a of chain) {
+      const image = getComputedStyle(a).backgroundImage;
+      if (image && image !== 'none') throw new Error(`a background image this measurement does not read: ${image}`);
+      const bg = parse(getComputedStyle(a).backgroundColor);
+      if (bg[3] > 0) colour = over(bg, colour);
+    }
+    return colour.slice(0, 3).map(Math.round);
+  };
+  const visible = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility === 'visible';
+  };
+  return [...document.querySelectorAll('input[type="checkbox"]')].map((el, index) => {
+    const label = el.closest('label') ?? (el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`) : null);
+    const r = el.getBoundingClientRect();
+    return {
+      index,
+      drawn: visible(el),
+      name: (el.getAttribute('aria-label') || label?.textContent || el.name || '').replace(/\s+/g, ' ').trim().slice(0, 60),
+      checked: el.checked,
+      behind: behind(el),
+      appearance: getComputedStyle(el).appearance,
+      width: Math.round(r.width * 10) / 10,
+      height: Math.round(r.height * 10) / 10,
+    };
+  });
+}
+
+/**
  * How one button looks, for a state the survey does not see, such as a button that waits or one
  * held down: the words it shows, its box, the contrast of its words against its fill and of its
  * edge against what is behind it, worked out as `controlEdges` works them out, whether it is moved,
@@ -290,10 +426,11 @@ export function waitingGrowth() {
 
 /**
  * The size of every control finding 3 of the audit is about: buttons (the view switch's apart),
- * the main navigation's links, the filter pills, selects, text boxes, the label of each checkbox
- * (or the checkbox itself when it has none), and every other link that stands alone, outside a
- * sentence. Also the gap between each two buttons next to each other on one card, and in one line
- * of a title page's box.
+ * the main navigation's links, the bar's "Menu", the filter pills, selects, text boxes, the label of
+ * each checkbox (or the checkbox itself when it has none), and every other link that stands alone,
+ * outside a sentence. Also the gap between each two buttons next to each other on one card, and in
+ * one line of a title page's box, and between each two controls of the bar drawn one after the
+ * other.
  */
 export function targetSizes() {
   const visible = (el) => {
@@ -321,6 +458,8 @@ export function targetSizes() {
   const textBox = `input${notText.map((t) => `:not([type="${t}"])`).join('')}, textarea`;
   document.querySelectorAll('button').forEach((el) => add(el.closest('.view-switch') ? 'view switch' : 'button', el));
   document.querySelectorAll('header nav a').forEach((el) => add('navigation link', el));
+  // "Menu", which up to 48 rem opens what else the bar holds (finding 36 of the follow-up).
+  document.querySelectorAll('header summary').forEach((el) => add('menu', el));
   document.querySelectorAll('a.pill').forEach((el) => add('filter pill', el));
   document.querySelectorAll('select').forEach((el) => add('select', el));
   document.querySelectorAll(textBox).forEach((el) => add('text box', el));
@@ -370,6 +509,17 @@ export function targetSizes() {
   };
   document.querySelectorAll('.titles .card').forEach((card) => between('card', card, nameOf(card.querySelector('.name') ?? card)));
   document.querySelectorAll('.box li').forEach((line) => between('box', line, nameOf(line).slice(0, 40)));
+  // Each two controls of the bar that follow each other, as it is drawn (finding 36 of the
+  // follow-up).
+  document.querySelectorAll('header.bar').forEach((bar) => {
+    const boxes = [...bar.querySelectorAll('a[href], summary, button')].filter(visible);
+    for (let i = 1; i < boxes.length; i++) {
+      const [a, b] = [boxes[i - 1].getBoundingClientRect(), boxes[i].getBoundingClientRect()];
+      const dx = Math.max(0, b.left - a.right, a.left - b.right);
+      const dy = Math.max(0, b.top - a.bottom, a.top - b.bottom);
+      gaps.push({ where: 'bar', name: `${nameOf(boxes[i - 1])} and ${nameOf(boxes[i])}`, gap: Math.round(Math.hypot(dx, dy) * 10) / 10 });
+    }
+  });
   return { found, gaps };
 }
 

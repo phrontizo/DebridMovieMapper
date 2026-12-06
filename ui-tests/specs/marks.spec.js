@@ -167,15 +167,23 @@ test("a label in a row has its words level with its control's", async ({ page, c
   expect(Math.abs(centres.words - centres.select), JSON.stringify(centres)).toBeLessThanOrEqual(2);
 });
 
+// The stylesheet draws the box (finding 35 of the follow-up), so a ticked box's fill and edge are in
+// ink, and its tick in the page's colour, as words on a filled colour are.
 test('a ticked box is in ink, in light and in dark', async ({ page, context }) => {
   await signIn(context, s, 'admin');
   await page.goto(at(s, '/ui/settings'));
   for (const scheme of ['light', 'dark']) {
     await theme(page, scheme);
     const ink = await token(page, '--text');
+    const paper = await token(page, '--bg');
     const ticked = page.locator('input[type="checkbox"]:checked').first();
     await expect(ticked).toBeVisible();
-    expect(await ticked.evaluate((box) => getComputedStyle(box).accentColor), scheme).toBe(ink);
+    const look = await ticked.evaluate((box) => ({
+      fill: getComputedStyle(box).backgroundColor,
+      edge: getComputedStyle(box).borderTopColor,
+      tick: getComputedStyle(box, '::before').borderBottomColor,
+    }));
+    expect(look, scheme).toEqual({ fill: ink, edge: ink, tick: paper });
   }
 });
 

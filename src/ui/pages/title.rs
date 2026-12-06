@@ -48,6 +48,10 @@ const KEPT_TITLES: usize = 500;
 /// place of the link that checks without the script (finding 7).
 const CHECKING: &str = "Checking what can be fetched…";
 
+/// What the availability line says beside its link when the check `app.js` makes fails (the small
+/// fault the follow-up files under finding 7). The script holds no sentence of its own.
+const CHECK_FAILED: &str = "DMM could not check. Try again.";
+
 /// What could be fetched for a title the library does not hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Availability {
@@ -850,8 +854,10 @@ async fn show(
                             (answer_markup(answer))
                         } @else {
                             // `app.js` shows the words of `data-checking` while it asks, then the
-                            // answer, which a screen reader hears once it is in.
-                            p.availability aria-live="polite" data-checking=(CHECKING) {
+                            // answer, which a screen reader hears once it is in; when the check
+                            // fails, the words of `data-failed` beside the link.
+                            p.availability aria-live="polite" data-checking=(CHECKING)
+                                data-failed=(CHECK_FAILED) {
                                 a href=(format!("{path}?check=1")) { "Check what can be fetched" }
                             }
                         }
@@ -1751,11 +1757,15 @@ mod tests {
             "{body}"
         );
         // Finding 7: the line the script fills holds the words it shows while the check runs, and
-        // is announced when it changes.
+        // those it puts beside the link when the check fails (the small fault under finding 7 of
+        // the follow-up), and is announced when it changes.
         assert!(
-            body.contains(
-                r#"<p class="availability" aria-live="polite" data-checking="Checking what can be fetched…"><a href="/ui/title/m/1?check=1">"#
-            ),
+            body.contains(concat!(
+                r#"<p class="availability" aria-live="polite" "#,
+                r#"data-checking="Checking what can be fetched…" "#,
+                r#"data-failed="DMM could not check. Try again.">"#,
+                r#"<a href="/ui/title/m/1?check=1">"#
+            )),
             "{body}"
         );
         reads_as_a_page_should(&body);
@@ -1979,7 +1989,7 @@ mod tests {
         let (status, body) = r.page("/ui/title/s/5").await;
         assert_eq!(status, StatusCode::OK);
         assert!(
-            body.contains("<title>Title not known yet</title>"),
+            body.contains("<title>Title not known yet · DMM</title>"),
             "{body}"
         );
         assert!(body.contains("<h1>Title not known yet"), "{body}");

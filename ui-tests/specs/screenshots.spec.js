@@ -117,10 +117,15 @@ test('each page that draws a notice, with one, in light and in dark', async ({ p
     await expect(page.getByRole('status')).toHaveCount(1);
     await page.waitForLoadState('load');
     await loadImages(page);
+    // Both themes' windows first, as the browser landed, since a full-length screenshot can move the
+    // page: on the android project it does, and a dark window taken after the light full length
+    // showed somewhere else (the carry-over of task 10's last review).
     for (const scheme of ['light', 'dark']) {
       await theme(page, scheme);
-      // The window first, as the browser landed, since a full-length screenshot can move it.
       await page.screenshot({ path: shotPath(testInfo, scheme, `${name}-notice-window`) });
+    }
+    for (const scheme of ['light', 'dark']) {
+      await theme(page, scheme);
       await page.screenshot({ path: shotPath(testInfo, scheme, `${name}-notice`), fullPage: true });
     }
     await theme(page, 'light');

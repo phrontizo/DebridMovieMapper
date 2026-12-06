@@ -19,13 +19,21 @@ pub(crate) enum Nav {
     None,
 }
 
-/// A whole page around `body`. With a signed-in `user`, the page opens with the navigation, the
-/// user's own watchlist first and then the library (Users, Finished titles and Settings for an
-/// admin only), the user's name and a sign-out button, and ends with a footer that links to the
-/// About page. A page drawn for nobody (sign-in, a setup screen, an error page with no session)
-/// has neither, since the About page needs a session and leads elsewhere without one; and no page
-/// is drawn for a user before setup is finished. Every value is escaped by `maud`. The page links
-/// the stylesheet and the script of its own build, by the fingerprint of their content
+/// What every page's title ends with, after the page's own name (finding 43 of the follow-up).
+const TITLE_END: &str = " · DMM";
+
+/// A whole page around `body`, titled `title` and DMM's name. With a signed-in `user`, the page
+/// opens with the bar: DMM's name in plain text, then the navigation, the user's own watchlist first
+/// and then the library and Search, then "Menu" and the group it opens: Users, Finished titles and
+/// Settings for an admin only, the user's name and a sign-out button. It ends with a footer that
+/// names DMM and links to the About page. One markup serves every width (finding 36 of the
+/// follow-up): above 48 rem the stylesheet draws the bar in one row with no "Menu" and shows the
+/// group, and up to 48 rem, where the row has no room for DMM's name, the footer names it and the
+/// group shows only while "Menu", an empty `details`, is open. A page drawn for nobody (sign-in, a
+/// setup screen, an error page with no session) has no bar and no footer, since the About page
+/// needs a session and leads elsewhere without one, and names DMM above its heading; no page is
+/// drawn for a user before setup is finished. Every value is escaped by `maud`. The page links the
+/// stylesheet and the script of its own build, by the fingerprint of their content
 /// (`ui::app_css_href`).
 pub(crate) fn layout(title: &str, user: Option<&UserRecord>, active: Nav, body: Markup) -> Markup {
     html! {
@@ -34,35 +42,43 @@ pub(crate) fn layout(title: &str, user: Option<&UserRecord>, active: Nav, body: 
             head {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
-                title { (title) }
+                title { (title) (TITLE_END) }
                 link rel="stylesheet" href=(crate::ui::app_css_href());
                 script src=(crate::ui::app_js_href()) defer {}
             }
             body {
                 @if let Some(user) = user {
                     header.bar {
+                        p.dmm { "DMM" }
                         nav aria-label="Main" {
                             (nav_link("/ui/watchlist", "My watchlist", active == Nav::Watchlist))
                             (nav_link("/ui/library", "Library", active == Nav::Library))
                             (nav_link("/ui/search", "Search", active == Nav::Search))
-                            @if user.role == Role::Admin {
-                                (nav_link("/ui/users", "Users", active == Nav::Users))
-                                (nav_link("/ui/finished", "Finished titles", active == Nav::Finished))
-                                (nav_link("/ui/settings", "Settings", active == Nav::Settings))
-                            }
-                        }
-                        div.who {
-                            span { (user.name) }
-                            form method="post" action="/ui/signout" {
-                                button type="submit" { "Sign out" }
+                            // Up to 48 rem the group after it shows only while this is open
+                            // (`details[open] ~ .rest`), with no script.
+                            details.menu { summary { "Menu" } }
+                            div.rest {
+                                @if user.role == Role::Admin {
+                                    (nav_link("/ui/users", "Users", active == Nav::Users))
+                                    (nav_link("/ui/finished", "Finished titles", active == Nav::Finished))
+                                    (nav_link("/ui/settings", "Settings", active == Nav::Settings))
+                                }
+                                div.who {
+                                    span { (user.name) }
+                                    form method="post" action="/ui/signout" {
+                                        button type="submit" { "Sign out" }
+                                    }
+                                }
                             }
                         }
                     }
+                } @else {
+                    header.plain { p.dmm { "DMM" } }
                 }
                 main { (body) }
                 // The credits TMDB's terms ask for are on the About page.
                 @if user.is_some() {
-                    footer { p { a href="/ui/about" { "About" } } }
+                    footer { p { span.dmm { "DMM" } " " a href="/ui/about" { "About" } } }
                 }
             }
         }
@@ -398,11 +414,11 @@ pub(crate) mod wording {
 
     /// What a person reads of `body`: the text between its tags, the `title`, `alt`, `aria-label`
     /// and `placeholder` of its elements, and the words `app.js` shows from a form's `data-busy`
-    /// and a line's `data-checking`. The markup, and every other attribute such as an address, a
-    /// class or a form value, is left out.
+    /// and a line's `data-checking` and `data-failed`. The markup, and every other attribute such
+    /// as an address, a class or a form value, is left out.
     pub(crate) fn readable(body: &str) -> String {
         let read_aloud = Regex::new(
-            r#"\s(?:title|alt|aria-label|placeholder|data-busy|data-checking)="([^"]*)""#,
+            r#"\s(?:title|alt|aria-label|placeholder|data-busy|data-checking|data-failed)="([^"]*)""#,
         )
         .unwrap();
         let tags = Regex::new(r"<[^>]*>").unwrap();
@@ -521,6 +537,11 @@ pub(crate) mod wording {
         );
         assert_eq!(
             breaks(r#"<p data-checking="Checking the torrents…"></p>"#).len(),
+            1
+        );
+        // And the words it puts beside the link when the check fails.
+        assert_eq!(
+            breaks(r#"<p data-failed="The provider could not be read."></p>"#).len(),
             1
         );
     }
@@ -1381,6 +1402,11 @@ mod tests {
         }
     }
 
+    /// The rule of the focus ring: every control that can have the keyboard's focus, the bar's
+    /// "Menu" among them.
+    const FOCUS: &str = "input:focus-visible, select:focus-visible, button:focus-visible, \
+        summary:focus-visible, a:focus-visible";
+
     /// Finding 13: the accent marks a link, the current page and the current filter, the focus
     /// ring (a select's too, which had the browser's own), the outline of the viewer's own titles
     /// outside My watchlist, a screen's one main action, and "Fetching", and nothing else.
@@ -1391,7 +1417,7 @@ mod tests {
             set(&[
                 "a",
                 ".bar nav a.current",
-                "input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible",
+                FOCUS,
                 "button.primary",
                 ".pill.on",
                 ".ribbon-fetch",
@@ -1415,12 +1441,9 @@ mod tests {
                 ("outline-offset", "2px")
             ]
         );
-        assert!(css_rule(
-            &rules,
-            "input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible"
-        )
-        .body
-        .contains("outline: 2px solid var(--accent)"));
+        assert!(css_rule(&rules, FOCUS)
+            .body
+            .contains("outline: 2px solid var(--accent)"));
         for rule in outside_tokens() {
             if rule.selectors.contains(".poster") && rule.body.contains("outline") {
                 assert_eq!(rule.selectors, mine.selectors);
@@ -1429,22 +1452,69 @@ mod tests {
     }
 
     /// Round 1, C-I3: a ticked box is in ink, `--text`, and not the browser's own blue nor the
-    /// accent, which a table of ticked boxes would put on a screen dozens of times. No other rule
-    /// sets the colour of a control's mark.
+    /// accent, which a table of ticked boxes would put on a screen dozens of times. Finding 35 of
+    /// the follow-up: the stylesheet draws the box, since WebKit edges its own unticked box at under
+    /// 2 to 1: unticked, a control's edge on the page's colour, and ticked, ink with the tick in the
+    /// page's colour, as large as the browsers' own box. A disabled box looks it, and under forced
+    /// colours the browser's own box comes back. No rule sets `accent-color`, which the stylesheet's
+    /// own box does not use.
     #[test]
     fn a_ticked_box_is_ink() {
         let rules = css_rules(crate::ui::APP_CSS);
+        let box_rule = css_rule(&rules, r#"input[type="checkbox"]"#);
+        for part in [
+            ("appearance", "none"),
+            ("width", "0.8125rem"),
+            ("height", "0.8125rem"),
+            ("border", "1px solid var(--border-control)"),
+            ("border-radius", "var(--radius-mark)"),
+            ("background", "var(--bg)"),
+            ("flex-shrink", "0"),
+        ] {
+            assert!(
+                box_rule.declarations().contains(&part),
+                "{part:?}: {}",
+                box_rule.body
+            );
+        }
         assert_eq!(
-            css_rule(&rules, r#"input[type="checkbox"]"#).declarations(),
-            [("accent-color", "var(--text)")]
+            css_rule(&rules, r#"input[type="checkbox"]:checked"#).declarations(),
+            [
+                ("border-color", "var(--text)"),
+                ("background", "var(--text)")
+            ]
         );
-        assert!(using("--text").contains(r#"input[type="checkbox"]"#));
-        let setting: Vec<String> = outside_tokens()
+        let tick = css_rule(&rules, r#"input[type="checkbox"]:checked::before"#);
+        for part in [
+            ("content", r#""""#),
+            ("border", "solid var(--bg)"),
+            ("border-width", "0 2px 2px 0"),
+        ] {
+            assert!(
+                tick.declarations().contains(&part),
+                "{part:?}: {}",
+                tick.body
+            );
+        }
+        let disabled = css_rule(&rules, r#"input[type="checkbox"]:disabled"#);
+        assert!(
+            disabled
+                .declarations()
+                .contains(&("border-color", "var(--border)")),
+            "{}",
+            disabled.body
+        );
+        let forced: Vec<&CssRule> = rules
             .iter()
-            .filter(|r| r.body.contains("accent-color"))
-            .map(CssRule::selector_list)
+            .filter(|r| {
+                r.at == "@media (forced-colors: active)"
+                    && r.selector_list() == r#"input[type="checkbox"]"#
+            })
             .collect();
-        assert_eq!(setting, [r#"input[type="checkbox"]"#]);
+        assert_eq!(forced.len(), 1);
+        assert_eq!(forced[0].declarations(), [("appearance", "auto")]);
+        assert!(using("--text").contains(r#"input[type="checkbox"]:checked"#));
+        assert!(!crate::ui::APP_CSS.contains("accent-color"));
     }
 
     /// Round 1, C-M5: the move confirmation's caution takes the caution rule's colour and size,
@@ -1626,11 +1696,15 @@ mod tests {
     /// rule or a box does not.
     #[test]
     fn a_controls_edge_has_a_token_of_its_own() {
+        // Finding 35 and 36 of the follow-up: a tick's box, which the stylesheet draws, and the
+        // bar's "Menu" take a control's edge too.
         assert_eq!(
             using("--border-control"),
             set(&[
                 r#"input[type="text"], input[type="password"], input[type="search"], select"#,
+                r#"input[type="checkbox"]"#,
                 "button",
+                ".bar summary",
                 ".view-switch button",
                 ".pill",
             ])
@@ -1772,8 +1846,19 @@ mod tests {
                 // The one scroll margin off the scale, pinned exactly: a notice in a card stands
                 // the room it needs above the window's bottom (round 2 of task 10).
                 if rule.selectors == ".titles .notice" && property == "scroll-margin-top" {
+                    let room = if rule.at == LOW_WINDOW {
+                        NOTICE_LOW_ROOM
+                    } else {
+                        NOTICE_ROOM
+                    };
                     assert!(
-                        [NOTICE_ROOM.0, NOTICE_ROOM.1].contains(&value),
+                        rule.at.is_empty() || rule.at == LOW_WINDOW,
+                        "{} sets {property} in {}",
+                        rule.selectors,
+                        rule.at
+                    );
+                    assert!(
+                        [room.0, room.1].contains(&value),
                         "{} sets {property} to {value}",
                         rule.selectors
                     );
@@ -1843,7 +1928,7 @@ mod tests {
     /// A card's name is not among them: its poster, a link to the same page and far larger, is the
     /// target that opens the title (round 1 of task 10, C-M1).
     const PRESSED: &str = "button, input[type=\"text\"], input[type=\"password\"], \
-        input[type=\"search\"], select, .bar nav a, .pill, label.cell, \
+        input[type=\"search\"], select, .bar nav a, .bar summary, .pill, label.cell, \
         .setting-fields label.check, footer a, table.list td > a, .actions > a, \
         p.alone > a, .availability > a, .trailer > a, .about-page section > a";
 
@@ -1927,6 +2012,73 @@ mod tests {
                 "{apart}"
             );
         }
+        // "Menu" is a box of its own, its words in the middle, which a least height reaches.
+        let menu = css_rule(&rules, ".bar summary");
+        assert!(
+            menu.declarations().contains(&("display", "flex"))
+                && menu.declarations().contains(&("align-items", "center")),
+            "{}",
+            menu.body
+        );
+    }
+
+    /// Findings 36 and 43 of the follow-up. Above 48 rem the bar is one row: DMM's name, the pages,
+    /// the person's name and Sign out, and no "Menu", the group's controls standing in the row.
+    /// Up to 48 rem, the tables' breakpoint, since an admin's full row wrapped on a desktop window
+    /// just over 40 rem, DMM's name goes to the footer, the pages stand 12 pixels apart, and the
+    /// group is a column of lines 8 pixels apart that shows only while "Menu" is open, by the `~`
+    /// combinator after the `details`, with no script, `:has()` or `::details-content`. The size of
+    /// a target keeps its own breakpoint.
+    #[test]
+    fn the_bar_is_one_row_and_holds_the_rest_behind_menu_up_to_48_rem() {
+        let rules = css_rules(crate::ui::APP_CSS);
+        let narrow = "@media (max-width: 48rem)";
+        let at = |at: &str, selector: &str| -> Vec<(String, String)> {
+            rules
+                .iter()
+                .filter(|r| r.at == at && r.selector_list() == selector)
+                .flat_map(|r| {
+                    r.declarations()
+                        .into_iter()
+                        .map(|(p, v)| (p.to_string(), v.to_string()))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let pair = |p: &str, v: &str| (p.to_string(), v.to_string());
+        assert_eq!(at("", ".bar .menu"), [pair("display", "none")]);
+        assert_eq!(at("", ".bar .rest"), [pair("display", "contents")]);
+        assert_eq!(at("", "footer .dmm"), [pair("display", "none")]);
+        assert_eq!(at(narrow, ".bar .dmm"), [pair("display", "none")]);
+        assert_eq!(at(narrow, "footer .dmm"), [pair("display", "block")]);
+        assert_eq!(
+            at(narrow, ".bar nav"),
+            [pair("gap", "var(--space-2) var(--space-3)")]
+        );
+        assert!(at(narrow, ".bar .menu").contains(&pair("display", "block")));
+        let rest = at(narrow, ".bar .rest");
+        for part in [
+            pair("display", "none"),
+            pair("flex-direction", "column"),
+            pair("gap", "var(--space-2)"),
+        ] {
+            assert!(rest.contains(&part), "{part:?}: {rest:?}");
+        }
+        assert_eq!(
+            at(narrow, ".bar .menu[open] ~ .rest"),
+            [pair("display", "flex")]
+        );
+        for rule in rules.iter().filter(|r| r.selectors.contains(".bar")) {
+            assert!(
+                !rule.selectors.contains(":has(") && !rule.selectors.contains("::details-content"),
+                "{}",
+                rule.selectors
+            );
+        }
+        // The name is plain text in the strong weight.
+        assert!(css_rule(&rules, ".dmm")
+            .declarations()
+            .contains(&("font-weight", "600")));
     }
 
     /// Finding 41 of the follow-up, round 1 (C-M1): the poster is the target that opens a title,
@@ -2007,12 +2159,34 @@ mod tests {
                 ("scroll-margin-top", NOTICE_ROOM.1),
             ]
         );
+        // On a low window, such as a phone held sideways, the notice takes a smaller room, in the
+        // same two declarations, so that the card's name, its buttons and the notice are in view.
+        let low: Vec<&CssRule> = rules
+            .iter()
+            .filter(|r| r.at == LOW_WINDOW && r.selector_list() == ".titles .notice")
+            .collect();
+        assert_eq!(low.len(), 1, "{LOW_WINDOW}");
+        assert_eq!(
+            low[0].declarations(),
+            [
+                ("scroll-margin-top", NOTICE_LOW_ROOM.0),
+                ("scroll-margin-top", NOTICE_LOW_ROOM.1),
+            ]
+        );
     }
 
     /// Round 2 of task 10: the scroll margin of a notice in a card, the one margin off the spacing
     /// scale: the window's height less the room the tallest notice a card can carry needs in the
     /// narrowest card, which the browser suite measures (`cards.spec.js`).
     const NOTICE_ROOM: (&str, &str) = ("calc(100vh - 14rem)", "calc(100svh - 14rem)");
+
+    /// The same margin on a low window ([`LOW_WINDOW`]), where 14 rem would leave the card's name
+    /// above the window: the window's height less a smaller room (the carry-over of task 10's last
+    /// review).
+    const NOTICE_LOW_ROOM: (&str, &str) = ("calc(100vh - 6rem)", "calc(100svh - 6rem)");
+
+    /// A window no higher than 30 rem, such as a phone held sideways.
+    const LOW_WINDOW: &str = "@media (max-height: 30rem)";
 
     /// Finding 9: a refused field shows its mark, an edge and a one-pixel outline in the problem
     /// colour, but the outline gives way to the focus ring when the field has the keyboard's
@@ -2036,7 +2210,7 @@ mod tests {
             if rule.body.contains("outline") {
                 assert!(
                     [
-                        "input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible",
+                        FOCUS,
                         ".titles .card.mine .poster:not(.watchlist *)",
                         r#".setting-fields [aria-invalid="true"]:not(:focus-visible)"#,
                     ]

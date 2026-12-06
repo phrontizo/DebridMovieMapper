@@ -189,6 +189,7 @@ export function render(records) {
   lines.push('`ui-tests/lib/record.js` makes it from the walk of the browser suite (`ui-tests/specs/clickthrough.spec.js`), which opens every page the survey visits and presses every control on it once, each from a scenario nothing else has touched.');
   lines.push(`It walked in light in ${projects.join(', ')}, and their records agree on every row, so one table stands for all of them; a run whose projects differ fails and says where.`);
   lines.push('A page\'s frame, its navigation with "Sign out" and its footer, is pressed on the first page of each scenario and person, and every other page of theirs is held to draw the same frame.');
+  lines.push('No control is pressed while it cannot be seen: on a window up to 48 rem wide the walk opens the bar\'s "Menu" before it presses a control "Menu" holds, and a desktop presses "Menu" itself on a window of a phone\'s width, since above 48 rem it is not drawn.');
   lines.push('A date a page shows is written `{date}`, since it is reckoned from the day of the run, so the page is the same from run to run.');
   lines.push('The browser suite fails when a whole run\'s record differs from this page; to make it again, copy the page the run writes over this one, as `docs/development.md` says under "Browser suite".');
   lines.push('');

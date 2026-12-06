@@ -1,13 +1,16 @@
 // Findings 1 and 2 of the audit, which it could only work out from the stylesheet: the contrast
 // of text, and of the edges of the controls, on every page of both scenarios, in light and in dark.
+// Finding 2's spec also reads each checkbox's edge, unticked and ticked, from a screenshot of the
+// box (finding 35 of the follow-up).
 // A text axe could not check fails finding 1's spec as a text that fails the contrast does, and so
 // does a kind of ribbon axe did not check in either theme.
 // Then finding 13: no page has more than one filled button. Each spec keeps what it measured and
 // checks that it measured something before its final assertion.
 import { test, expect } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
-import { controlEdges } from '../lib/inpage.js';
+import { controlEdges, tickBoxes } from '../lib/inpage.js';
 import { keep } from '../lib/measure.js';
+import { hexOf, markInside, mostAgainst, readPng } from '../lib/png.js';
 import { scenario } from '../lib/scenario.js';
 import { SURVEY_TIMEOUT, loadImages, surveyEveryPage, theme } from '../lib/survey.js';
 
@@ -133,13 +136,53 @@ test('finding 1: axe finds no colour contrast violation on any page, in light an
   expect(notChecked).toEqual([]);
 });
 
-test('finding 2: the edge of every text box, select and plain button has 3 to 1 against what is behind it, in light and in dark', async ({ page, context }, testInfo) => {
+/**
+ * The edge of each checkbox drawn on the page, unticked and ticked, against the colour behind it,
+ * read from a screenshot of the box: the pixel that stands out most, its edge when unticked and its
+ * fill when ticked (finding 35 of the follow-up). A box in the browser's own look is drawn by the
+ * engine, whose edge no computed style gives, so the screenshot is what is measured, in every
+ * project. Each box is put back as it was.
+ */
+async function tickEdges(page) {
+  const edges = [];
+  const boxes = page.locator('input[type="checkbox"]');
+  for (const box of (await page.evaluate(tickBoxes)).filter((b) => b.drawn)) {
+    const el = boxes.nth(box.index);
+    for (const ticked of [false, true]) {
+      await el.evaluate((input, on) => {
+        input.checked = on;
+      }, ticked);
+      const img = readPng(await el.screenshot());
+      const most = mostAgainst(img, box.behind);
+      edges.push({
+        kind: ticked ? 'ticked box' : 'unticked box',
+        name: box.name,
+        border: hexOf(most.colour),
+        fill: '',
+        behind: hexOf(box.behind),
+        ratio: most.ratio,
+        shown: Math.round(most.ratio * 100) / 100,
+        appearance: box.appearance,
+        size: `${box.width}x${box.height}`,
+        // How much of a ticked box's middle stands out from its fill: the tick.
+        tick: ticked ? Math.round(markInside(img, most.colour) * 100) / 100 : null,
+      });
+    }
+    await el.evaluate((input, on) => {
+      input.checked = on;
+    }, box.checked);
+  }
+  return edges;
+}
+
+test('finding 2: the edge of every text box, select, plain button and checkbox, ticked and unticked, has 3 to 1 against what is behind it, in light and in dark', async ({ page, context }, testInfo) => {
   test.setTimeout(SURVEY_TIMEOUT);
   const edges = [];
   await surveyEveryPage(page, context, s, async (name) => {
     for (const scheme of ['light', 'dark']) {
       await theme(page, scheme);
       for (const edge of await page.evaluate(controlEdges)) edges.push({ page: name, scheme, ...edge });
+      for (const edge of await tickEdges(page)) edges.push({ page: name, scheme, ...edge });
     }
     await theme(page, 'light');
   });
@@ -163,10 +206,12 @@ test('finding 2: the edge of every text box, select and plain button has 3 to 1 
     lowest: Object.fromEntries(Object.entries(lowest).map(([key, { unrounded, ...rest }]) => [key, rest])),
     faint,
   });
-  for (const kind of ['text box', 'select', 'plain button', 'filled button']) {
+  for (const kind of ['text box', 'select', 'plain button', 'filled button', 'unticked box', 'ticked box']) {
     expect(measured[kind] ?? 0, kind).toBeGreaterThan(0);
   }
   expect(faint).toEqual([]);
+  // Every ticked box shows its tick over its fill.
+  expect(edges.filter((e) => e.kind === 'ticked box' && !(e.tick > 0))).toEqual([]);
 });
 
 test('finding 13: no page has more than one filled button, in light and in dark', async ({ page, context }, testInfo) => {

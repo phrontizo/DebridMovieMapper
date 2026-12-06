@@ -4,6 +4,7 @@ This page is generated: do not edit it by hand.
 `ui-tests/lib/record.js` makes it from the walk of the browser suite (`ui-tests/specs/clickthrough.spec.js`), which opens every page the survey visits and presses every control on it once, each from a scenario nothing else has touched.
 It walked in light in chromium, firefox, iphone, android, and their records agree on every row, so one table stands for all of them; a run whose projects differ fails and says where.
 A page's frame, its navigation with "Sign out" and its footer, is pressed on the first page of each scenario and person, and every other page of theirs is held to draw the same frame.
+No control is pressed while it cannot be seen: on a window up to 48 rem wide the walk opens the bar's "Menu" before it presses a control "Menu" holds, and a desktop presses "Menu" itself on a window of a phone's width, since above 48 rem it is not drawn.
 A date a page shows is written `{date}`, since it is reckoned from the day of the run, so the page is the same from run to run.
 The browser suite fails when a whole run's record differs from this page; to make it again, copy the page the run writes over this one, as `docs/development.md` says under "Browser suite".
 
@@ -14,7 +15,7 @@ Each table is a page and each row a control.
 "Result" says whether the press did what its words promise, by the check the walk makes for it, whether it was refused for a reason the page gives, or whether it failed.
 A link that leaves the pages is listed with where it leads, and not followed.
 
-45 pages, 594 controls on them, 349 presses.
+45 pages, 629 controls on them, 353 presses.
 
 ## signin
 
@@ -26,14 +27,15 @@ In the `household` scenario, with nobody signed in: 1 control, 1 control pressed
 
 ## library
 
-In the `household` scenario, signed in as the admin: 89 controls, 89 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 8 controls.
+In the `household` scenario, signed in as the admin: 90 controls, 90 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 9 controls.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
 | Link "My watchlist" (navigation) | GET /ui/watchlist | 200 | /ui/watchlist | "My watchlist" | Done: shows the page it names |
 | Link "Library" (navigation) | GET /ui/library | 200 | /ui/library | "Library" | Done: shows the page it names |
 | Link "Search" (navigation) | GET /ui/search | 200 | /ui/search | "Search" | Done: shows the page it names |
+| Button "Menu" (navigation) | nothing |  | /ui/library | "Library" | Done: opens what else the bar holds |
 | Link "Users" (navigation) | GET /ui/users | 200 | /ui/users | "Users" | Done: shows the page it names |
 | Link "Finished titles" (navigation) | GET /ui/finished | 200 | /ui/finished | "Finished titles" | Done: shows the page it names |
 | Link "Settings" (navigation) | GET /ui/settings | 200 | /ui/settings | "Settings" | Done: shows the page it names |
@@ -123,8 +125,8 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 
 ## library-leaving
 
-In the `household` scenario, signed in as the admin: 18 controls, 10 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 19 controls, 10 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -141,8 +143,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## watchlist
 
-In the `household` scenario, signed in as the admin: 55 controls, 47 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 56 controls, 47 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -196,8 +198,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## search
 
-In the `household` scenario, signed in as the admin: 9 controls, 1 control pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 10 controls, 1 control pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -205,8 +207,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## search-several
 
-In the `household` scenario, signed in as the admin: 28 controls, 20 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 29 controls, 20 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -233,8 +235,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## search-none
 
-In the `household` scenario, signed in as the admin: 9 controls, 1 control pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 10 controls, 1 control pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -242,8 +244,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## search-failing
 
-In the `household` scenario, signed in as the admin: 9 controls, 1 control pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 10 controls, 1 control pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -251,8 +253,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## title-listed
 
-In the `household` scenario, signed in as the admin: 14 controls, 6 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 15 controls, 6 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -265,8 +267,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## title-leaving
 
-In the `household` scenario, signed in as the admin: 10 controls, 2 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 11 controls, 2 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -275,8 +277,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## title-waiting
 
-In the `household` scenario, signed in as the admin: 12 controls, 4 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 13 controls, 4 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -287,8 +289,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## title-not-found
 
-In the `household` scenario, signed in as the admin: 11 controls, 3 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 12 controls, 3 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -298,8 +300,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## title-cannot-fetch
 
-In the `household` scenario, signed in as the admin: 13 controls, 5 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 14 controls, 5 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -311,8 +313,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## title-kept
 
-In the `household` scenario, signed in as the admin: 11 controls, 3 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 12 controls, 3 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -322,8 +324,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## title-collection
 
-In the `household` scenario, signed in as the admin: 10 controls, 2 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 11 controls, 2 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -332,8 +334,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## title-long-name
 
-In the `household` scenario, signed in as the admin: 12 controls, 4 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 13 controls, 4 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -344,8 +346,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## title-no-poster
 
-In the `household` scenario, signed in as the admin: 12 controls, 4 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 13 controls, 4 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -356,8 +358,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## title-broken-poster
 
-In the `household` scenario, signed in as the admin: 11 controls, 3 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 12 controls, 3 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -367,8 +369,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## title-ended
 
-In the `household` scenario, signed in as the admin: 11 controls, 3 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 12 controls, 3 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -378,8 +380,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## title-under-way
 
-In the `household` scenario, signed in as the admin: 13 controls, 5 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 14 controls, 5 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -391,8 +393,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## title-season-coming
 
-In the `household` scenario, signed in as the admin: 13 controls, 5 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 14 controls, 5 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -404,8 +406,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## title-fetching
 
-In the `household` scenario, signed in as the admin: 11 controls, 3 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 12 controls, 3 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -415,8 +417,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## title-up-to-date
 
-In the `household` scenario, signed in as the admin: 11 controls, 3 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 12 controls, 3 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -426,8 +428,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## title-partway
 
-In the `household` scenario, signed in as the admin: 11 controls, 3 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 12 controls, 3 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -437,8 +439,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## title-search-only
 
-In the `household` scenario, signed in as the admin: 10 controls, 2 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 11 controls, 2 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -447,8 +449,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## users
 
-In the `household` scenario, signed in as the admin: 19 controls, 11 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 20 controls, 11 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -466,8 +468,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## finished
 
-In the `household` scenario, signed in as the admin: 10 controls, 2 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 11 controls, 2 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -476,8 +478,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## settings
 
-In the `household` scenario, signed in as the admin: 15 controls, 7 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 16 controls, 7 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -491,8 +493,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## about
 
-In the `household` scenario, signed in as the admin: 9 controls, 1 control pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 10 controls, 1 control pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -500,8 +502,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## not-found
 
-In the `household` scenario, signed in as the admin: 9 controls, 1 control pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 10 controls, 1 control pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -509,8 +511,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## user-remove
 
-In the `household` scenario, signed in as the admin: 10 controls, 2 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 11 controls, 2 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -519,8 +521,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## settings-move
 
-In the `household` scenario, signed in as the admin: 10 controls, 2 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
+In the `household` scenario, signed in as the admin: 11 controls, 2 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -529,14 +531,15 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## users-jellyfin
 
-In the `household-jellyfin` scenario, signed in as the admin: 23 controls, 23 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 8 controls.
+In the `household-jellyfin` scenario, signed in as the admin: 24 controls, 24 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 9 controls.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
 | Link "My watchlist" (navigation) | GET /ui/watchlist | 200 | /ui/watchlist | "My watchlist" | Done: shows the page it names |
 | Link "Library" (navigation) | GET /ui/library | 200 | /ui/library | "Library" | Done: shows the page it names |
 | Link "Search" (navigation) | GET /ui/search | 200 | /ui/search | "Search" | Done: shows the page it names |
+| Button "Menu" (navigation) | nothing |  | /ui/users | "Users" | Done: opens what else the bar holds |
 | Link "Users" (navigation) | GET /ui/users | 200 | /ui/users | "Users" | Done: shows the page it names |
 | Link "Finished titles" (navigation) | GET /ui/finished | 200 | /ui/finished | "Finished titles" | Done: shows the page it names |
 | Link "Settings" (navigation) | GET /ui/settings | 200 | /ui/settings | "Settings" | Done: shows the page it names |
@@ -560,14 +563,15 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 
 ## settings-moved
 
-In the `household-moved` scenario, signed in as the admin: 16 controls, 16 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 8 controls.
+In the `household-moved` scenario, signed in as the admin: 17 controls, 17 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 9 controls.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
 | Link "My watchlist" (navigation) | GET /ui/watchlist | 200 | /ui/watchlist | "My watchlist" | Done: shows the page it names |
 | Link "Library" (navigation) | GET /ui/library | 200 | /ui/library | "Library" | Done: shows the page it names |
 | Link "Search" (navigation) | GET /ui/search | 200 | /ui/search | "Search" | Done: shows the page it names |
+| Button "Menu" (navigation) | nothing |  | /ui/settings | "Settings"; notice: "The library has moved to the new account: 3 brought over and 1 given up. A listed title whose release was given up is searched for as any title the library lacks." | Done: opens what else the bar holds |
 | Link "Users" (navigation) | GET /ui/users | 200 | /ui/users | "Users" | Done: shows the page it names |
 | Link "Finished titles" (navigation) | GET /ui/finished | 200 | /ui/finished | "Finished titles" | Done: shows the page it names |
 | Link "Settings" (navigation) | GET /ui/settings | 200 | /ui/settings | "Settings"; notice: "The library has moved to the new account: 3 brought over and 1 given up. A listed title whose release was given up is searched for as any title the library lacks." | Done: shows the page it names |
@@ -584,14 +588,15 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 
 ## watchlist-member
 
-In the `household` scenario, signed in as the member: 31 controls, 31 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 5 controls.
+In the `household` scenario, signed in as the member: 32 controls, 32 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 6 controls.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
 | Link "My watchlist" (navigation) | GET /ui/watchlist | 200 | /ui/watchlist | "My watchlist" | Done: shows the page it names |
 | Link "Library" (navigation) | GET /ui/library | 200 | /ui/library | "Library" | Done: shows the page it names |
 | Link "Search" (navigation) | GET /ui/search | 200 | /ui/search | "Search" | Done: shows the page it names |
+| Button "Menu" (navigation) | nothing |  | /ui/watchlist | "My watchlist" | Done: opens what else the bar holds |
 | Button "Sign out" (navigation) | POST /ui/signout | 303, 200 | /ui/signin | "Sign in" | Done: signs out |
 | Button "Grid" | nothing |  | /ui/watchlist | "My watchlist" | Done: shows the titles in its view |
 | Button "Rows" | nothing |  | /ui/watchlist | "My watchlist" | Done: shows the titles in its view |
@@ -623,8 +628,8 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 
 ## title-listed-member
 
-In the `household` scenario, signed in as the member: 7 controls, 2 controls pressed here.
-Its frame, the navigation with "Sign out" and the footer, is the same 5 controls as on `watchlist-member`, where they were pressed.
+In the `household` scenario, signed in as the member: 8 controls, 2 controls pressed here.
+Its frame, the navigation with "Sign out" and the footer, is the same 6 controls as on `watchlist-member`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
@@ -656,8 +661,8 @@ In the `setup` scenario, with nobody signed in: 4 controls, 4 controls pressed h
 |---|---|---|---|---|---|
 | Button "Remove" (Robin) | POST /ui/setup/users/remove (id) | 303, 200 | /ui/setup | "First-start setup"; step "3 Users" | Done: shows the user gone |
 | Button "Add user" | POST /ui/setup/users/add (name, role, password); typed: name, password | 303, 200 | /ui/setup | "First-start setup"; step "3 Users" | Done: shows the new user |
-| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "1 Admin" | Done: goes back to the step before |
 | Button "Next: Trakt lists" | POST /ui/setup/users/done | 303, 200 | /ui/setup | "First-start setup"; step "4 Trakt lists" | Done: goes on to the step it names |
+| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "1 Admin" | Done: goes back to the step before |
 
 ## setup-trakt
 

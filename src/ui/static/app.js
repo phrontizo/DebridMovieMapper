@@ -103,6 +103,29 @@
     own.delete(button);
   }
 
+  // A form put back as it was before the press: no busy mark, each button's own words, sizes and
+  // marks, and it can be sent again.
+  function atRest(form) {
+    clearTimeout(timers.get(form));
+    timers.delete(form);
+    delete form.dataset.sent;
+    form.removeAttribute("aria-busy");
+    buttonsOf(form).forEach(function (button) {
+      button.removeAttribute("aria-disabled");
+      showOwn(button);
+    });
+  }
+
+  // A press whose request the person stops in the browser (Stop, or Esc on a desktop) leaves its
+  // form waiting with no page to come. After a minute with no new page a waiting form is put back,
+  // so its button reads as at rest and can be pressed again; a page that arrives replaces this one,
+  // and its timer with it. The request can still be running when the button goes back, and a
+  // second press then sends a second request. A form whose work can rightly take minutes carries
+  // `data-busy-long` and keeps waiting, since its button going back to rest while it works would
+  // read as a failure; a stopped one of those still needs the page loaded again.
+  var GIVE_UP = 60000;
+  var timers = new WeakMap();
+
   document.addEventListener("submit", function (event) {
     var form = event.target;
     if (form.dataset.sent === "yes") {
@@ -120,6 +143,14 @@
         showWaiting(button, form.dataset.busy);
       }
     });
+    if (!form.hasAttribute("data-busy-long")) {
+      timers.set(
+        form,
+        setTimeout(function () {
+          atRest(form);
+        }, GIVE_UP)
+      );
+    }
   });
 
   // A page the browser brings back from its back-forward cache has its forms as they were before
@@ -129,14 +160,7 @@
     if (!event.persisted) {
       return;
     }
-    document.querySelectorAll("form[data-sent]").forEach(function (form) {
-      delete form.dataset.sent;
-      form.removeAttribute("aria-busy");
-      buttonsOf(form).forEach(function (button) {
-        button.removeAttribute("aria-disabled");
-        showOwn(button);
-      });
-    });
+    document.querySelectorAll("form[data-sent]").forEach(atRest);
   });
 
   // Safari on an iPhone has shown a button's pressed state (`:active`) only on a page that listens
@@ -210,7 +234,9 @@
   // one element holding one sentence, and only that sentence goes into the page, as text. While
   // the request runs, the line shows the words of its `data-checking` in place of the link that
   // checks without the script, and is busy, so that a screen reader announces it once, when the
-  // answer is in (the line is `aria-live`). When the answer cannot be loaded, the link comes back.
+  // answer is in (the line is `aria-live`). When the answer cannot be loaded, the link comes back,
+  // with the words of the line's `data-failed` before it, in the colour of a failure to read
+  // another service, so that the person knows the check failed and that the link tries again.
   var OPEN = '<p class="availability">';
   var CLOSE = "</p>";
 
@@ -229,6 +255,13 @@
     var link = Array.prototype.slice.call(line.childNodes);
     function putBack() {
       line.textContent = "";
+      if (line.dataset.failed) {
+        var failed = document.createElement("span");
+        failed.className = "problem";
+        failed.textContent = line.dataset.failed;
+        line.appendChild(failed);
+        line.appendChild(document.createTextNode(" "));
+      }
       link.forEach(function (node) {
         line.appendChild(node);
       });

@@ -477,10 +477,139 @@ test('finding 6: a press made before the page has loaded still waits once it has
 });
 
 /**
+ * The small fault the follow-up files under finding 6: a press whose request the person stops in
+ * the browser left its button waiting, with no page to come, until the page was loaded again. Now,
+ * after a minute with no new page, app.js puts the form back as a restore from the back-forward
+ * cache does. A form marked as one whose work can rightly take minutes (`data-busy-long`) is left
+ * waiting. The specs cancel the sending once app.js has handled the press, which leaves the page as
+ * a stopped request leaves it, and move the clock the suite controls.
+ */
+const MINUTE = 60_000;
+
+/** How the button `selector` finds stands now, and its form, from inside the page. */
+const stands = (page, selector) =>
+  page.evaluate((s) => {
+    const button = document.querySelector(s);
+    return {
+      words: button.textContent.replace(/\s+/g, ' ').trim(),
+      disabled: button.getAttribute('aria-disabled'),
+      busy: button.form.getAttribute('aria-busy'),
+      sent: button.form.dataset.sent ?? null,
+      sizes: button.style.minWidth + button.style.minHeight + button.form.style.flexWrap + button.form.style.maxWidth,
+    };
+  }, selector);
+
+/** A form at rest: its button's own words, no mark, no size of the script's, and not sent. */
+const atRest = (words) => ({ words, disabled: null, busy: null, sent: null, sizes: '' });
+
+/** The forms the minute is tried on: one that asks TMDB for a search, and one that asks it for a title. */
+const TIMED = [
+  {
+    name: 'search',
+    path: () => '/ui/search',
+    ready: (page, s) => page.getByLabel('Search for a film or show').fill(s.searches.several),
+    button: 'form.search button',
+    own: 'Search',
+    busy: 'Searching…',
+    request: (url) => new URL(url).pathname === '/ui/search' && new URL(url).searchParams.has('q'),
+  },
+  {
+    name: 'add',
+    path: (s) => s.titles.leaving.path,
+    ready: async () => {},
+    button: '.title-page .buttons button',
+    own: 'Add to my list',
+    busy: 'Adding…',
+    request: (url) => new URL(url).pathname === '/ui/list/add',
+  },
+];
+
+test('the small fault under finding 6 of the follow-up: a form stopped on its way still waits at 59 seconds, is put back after a minute, and can be pressed again', async ({ page, context }, testInfo) => {
+  const s = await start('household');
+  await signIn(context, s, 'admin');
+  await page.clock.install();
+  const seen = {};
+  for (const form of TIMED) {
+    await page.goto(at(s, form.path(s)));
+    await form.ready(page, s);
+    await cancelNextSend(page);
+    await page.locator(form.button).click();
+    const pressed = await stands(page, form.button);
+    await page.clock.runFor(MINUTE - 1_000);
+    const at59 = await stands(page, form.button);
+    await page.clock.runFor(1_500);
+    const at60 = await stands(page, form.button);
+    // Pressed again, the form is sent. A button still marked as one that cannot be pressed is one
+    // Playwright will not click, so the press is given five seconds.
+    const again = page
+      .waitForRequest((r) => r.isNavigationRequest() && form.request(r.url()), { timeout: 5_000 })
+      .then((r) => r.url(), () => null);
+    const clicked = await page
+      .locator(form.button)
+      .click({ timeout: 5_000 })
+      .then(() => true, () => false);
+    const sent = (await again) !== null;
+    if (sent) await page.waitForLoadState('load');
+    seen[form.name] = { pressed, at59, at60, clicked, sent, ended: new URL(page.url()).pathname };
+  }
+  await keep(testInfo, 'followup-6-minute', seen);
+  const soft = expect.configure({ soft: true });
+  for (const form of TIMED) {
+    const one = seen[form.name];
+    soft(one.pressed, form.name).toMatchObject({ words: form.busy, disabled: 'true', busy: 'true', sent: 'yes' });
+    soft(one.at59, `${form.name} at 59 seconds`).toMatchObject({ words: form.busy, disabled: 'true', busy: 'true', sent: 'yes' });
+    soft(one.at60, `${form.name} at 60.5 seconds`).toEqual(atRest(form.own));
+    soft(one.sent, `${form.name} pressed again`).toBe(true);
+  }
+});
+
+test('the small fault under finding 6 of the follow-up: a form marked as one that can take minutes still waits after a minute', async ({ page }, testInfo) => {
+  await page.clock.install();
+  const { selectors } = await atTheLibraryStep(page);
+  await cancelNextSend(page);
+  await page.locator(selectors.next).click();
+  const pressed = await stands(page, selectors.next);
+  await page.clock.runFor(2 * MINUTE);
+  const later = await stands(page, selectors.next);
+  const marked = await page.evaluate(() => document.querySelector('form[action="/ui/setup/library"]').hasAttribute('data-busy-long'));
+  await keep(testInfo, 'followup-6-long', { marked, pressed, later });
+  expect(marked).toBe(true);
+  expect(pressed).toMatchObject({ words: 'Saving…', disabled: 'true', busy: 'true', sent: 'yes' });
+  expect(later).toEqual(pressed);
+});
+
+test('the small fault under finding 6 of the follow-up: a page that arrives is not disturbed by the minute', async ({ page, context }, testInfo) => {
+  const s = await start('household');
+  await signIn(context, s, 'admin');
+  await page.clock.install();
+  await page.goto(at(s, '/ui/search'));
+  await page.getByLabel('Search for a film or show').fill(s.searches.several);
+  await page.locator('form.search button').click();
+  await page.waitForURL(at(s, `/ui/search?q=${s.searches.several}`));
+  await page.waitForLoadState('load');
+  const arrived = { at: page.url(), form: await stands(page, 'form.search button'), cards: await page.locator('.titles .card').count() };
+  const navigations = [];
+  page.on('request', (r) => {
+    if (r.isNavigationRequest()) navigations.push(r.url());
+  });
+  await page.clock.runFor(2 * MINUTE);
+  const later = { at: page.url(), form: await stands(page, 'form.search button'), cards: await page.locator('.titles .card').count() };
+  await keep(testInfo, 'followup-6-arrived', { arrived, later, navigations });
+  expect(arrived.form).toEqual(atRest('Search'));
+  expect(arrived.cards).toBeGreaterThan(0);
+  expect(later).toEqual(arrived);
+  expect(navigations).toEqual([]);
+});
+
+/** A waiting form whose work can rightly take minutes, which app.js leaves waiting past its minute. */
+const LONG = 'long';
+
+/**
  * Every form the pages draw, on one of two lists: those that wait on another service, each with
- * the words its pressed button shows, and those that do not, each with the reason. A form is known
- * by its method, its address and, where the address alone does not tell, whether it offers a
- * Jellyfin account. A form on neither list fails the spec, so a new form cannot be left off.
+ * the words its pressed button shows, and [`LONG`] for one that can rightly wait minutes, and those
+ * that do not, each with the reason. A form is known by its method, its address and, where the
+ * address alone does not tell, whether it offers a Jellyfin account. A form on neither list fails
+ * the spec, so a new form cannot be left off.
  */
 const WAITS = [
   ['GET', /^\/ui\/search$/, null, 'Searching…'],
@@ -494,8 +623,11 @@ const WAITS = [
   ['POST', /^\/ui\/setup\/admin$/, (f) => f.jellyfin, 'Saving…'],
   ['POST', /^\/ui\/setup\/users\/add$/, (f) => f.jellyfin, 'Adding…'],
   ['POST', /^\/ui\/setup\/connections$/, null, 'Testing the connections…'],
-  ['POST', /^\/ui\/setup\/(library|finished)$/, null, 'Saving…'],
-  ['POST', /^\/ui\/setup\/confirm$/, null, 'Finishing setup…'],
+  // Setup's watch-reading forms can rightly take minutes, and carry the mark (`data-busy-long`)
+  // that keeps app.js from putting them back after its minute (the small fault under finding 6
+  // of the follow-up).
+  ['POST', /^\/ui\/setup\/(library|finished)$/, null, 'Saving…', LONG],
+  ['POST', /^\/ui\/setup\/confirm$/, null, 'Finishing setup…', LONG],
 ];
 const WAITS_ON_NOTHING = [
   ['POST', /^\/ui\/signout$/, null, 'removes the session'],
@@ -528,6 +660,7 @@ function formKinds() {
     method: (f.getAttribute('method') ?? 'get').toUpperCase(),
     action: new URL(f.getAttribute('action') ?? '', location.href).pathname,
     busy: f.getAttribute('data-busy'),
+    long: f.hasAttribute('data-busy-long'),
     jellyfin: !!f.querySelector('select[name="jellyfin"]'),
     labels: [...f.querySelectorAll('button')].map((b) => b.textContent.trim()),
   }));
@@ -549,9 +682,9 @@ const WAITING_SEEN = [
   'POST /ui/users/add: Adding…',
   'POST /ui/users/{id}/link: Saving…',
   'POST /ui/setup/connections: Testing the connections…',
-  'POST /ui/setup/library: Saving…',
-  'POST /ui/setup/finished: Saving…',
-  'POST /ui/setup/confirm: Finishing setup…',
+  'POST /ui/setup/library: Saving…, long',
+  'POST /ui/setup/finished: Saving…, long',
+  'POST /ui/setup/confirm: Finishing setup…, long',
 ];
 
 test('finding 6: every form is on one of two lists, and carries the words its list gives', async ({ page, context }, testInfo) => {
@@ -569,11 +702,12 @@ test('finding 6: every form is on one of two lists, and carries the words its li
         unknown.push({ page: name, ...form, on: waits.length + not.length });
         continue;
       }
-      const [method, , , said] = waits[0] ?? not[0];
+      const [method, , , said, long] = waits[0] ?? not[0];
       const want = waits.length ? said : null;
-      const rule = waitingKind(method, form.action, waits.length ? said : `none (${said})`);
+      const wantLong = waits.length > 0 && long === LONG;
+      const rule = waitingKind(method, form.action, waits.length ? `${said}${wantLong ? ', long' : ''}` : `none (${said})`);
       seen[rule] = (seen[rule] ?? 0) + 1;
-      if (form.busy !== want) wrong.push({ page: name, ...form, want });
+      if (form.busy !== want || form.long !== wantLong) wrong.push({ page: name, ...form, want, wantLong });
     }
   });
   await keep(testInfo, 'finding-6-forms', { seen, wrong, unknown });

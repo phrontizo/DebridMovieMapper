@@ -1,11 +1,33 @@
 // Finding 10 of the audit: on a phone, a title's name and its add button are inside the first
-// screen of its page, and the poster beside them is small, with its ribbon whole inside it. Each
-// spec keeps what it measured before its final assertion.
+// screen of its page, and the poster beside them is small, with its ribbon whole inside it. Finding
+// 36 of the follow-up: on a phone the bar is one row, for an admin and for a member, where the
+// admin's was three. Each spec keeps what it measured before its final assertion.
 import { test, expect } from '@playwright/test';
+import { frameLook } from '../lib/inpage.js';
 import { keep } from '../lib/measure.js';
 import { at, scenario, signIn } from '../lib/scenario.js';
 
 const s = scenario(test, 'household');
+
+test('finding 36 of the follow-up: on a phone the bar is one row, for an admin and for a member', async ({ page, context, isMobile }, testInfo) => {
+  test.skip(!isMobile, 'measured on the two phone projects');
+  const seen = {};
+  for (const who of ['admin', 'member']) {
+    await context.clearCookies();
+    await signIn(context, s, who);
+    for (const [name, path] of [
+      ['watchlist', '/ui/watchlist'],
+      ['title', s.titles.listed.path],
+    ]) {
+      await page.goto(at(s, path));
+      const look = await page.evaluate(frameLook);
+      seen[`${who} ${name}`] = { screen: await page.evaluate(() => innerHeight), height: look.bar.height, rows: look.bar.rows };
+    }
+  }
+  await keep(testInfo, 'followup-36-first-screen', seen);
+  expect(Object.keys(seen)).toHaveLength(4);
+  for (const [where, one] of Object.entries(seen)) expect(one.rows, where).toHaveLength(1);
+});
 
 // The titles the admin does not list, whose pages have the add button.
 const NOT_LISTED = ['leaving', 'waiting', 'collection', 'long_name', 'no_poster', 'season_coming', 'search_only'];

@@ -132,11 +132,32 @@ footer {
 }
 
 footer p {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: var(--space-4);
   margin: 0;
 }
 
 footer a {
   color: inherit;
+}
+
+/* DMM's name, in plain text (finding 43 of the follow-up): at the start of the bar above 48 rem, in
+   the footer up to it, where the bar's one row has no room for it, and above the heading of a page
+   drawn without the bar. */
+.dmm {
+  margin: 0;
+  font-weight: 600;
+}
+
+footer .dmm {
+  display: none;
+}
+
+/* A page drawn without the bar names DMM where the bar would, above the page's heading. */
+.plain {
+  padding: var(--space-2) var(--space-4);
 }
 
 /* The About page. */
@@ -164,7 +185,10 @@ footer a {
   margin: var(--space-2) 0;
 }
 
-/* The navigation bar. */
+/* The navigation bar: DMM's name, the pages, then "Menu" and the group it opens, the admin's pages,
+   the person's name and "Sign out" (finding 36 of the follow-up). One markup serves every width.
+   Above 48 rem the bar is one row, as wide screens always drew it: no "Menu", and the group's
+   controls stand in the row, the name and "Sign out" at its end. */
 
 .bar {
   display: flex;
@@ -176,10 +200,13 @@ footer a {
   border-bottom: 1px solid var(--border);
 }
 
-/* The admin's links wrap into rows on a phone, set apart so that a thumb finds one row at a time. */
+/* Should a row ever wrap, as a long name could make it, its rows stand 8 pixels apart, so that a
+   thumb finds one row at a time. */
 .bar nav {
   display: flex;
+  flex: 1;
   flex-wrap: wrap;
+  align-items: center;
   gap: var(--space-2) var(--space-4);
 }
 
@@ -197,6 +224,38 @@ footer a {
   font-weight: 600;
 }
 
+.bar .menu {
+  display: none;
+}
+
+.bar .rest {
+  display: contents;
+}
+
+/* "Menu": a control that opens something rather than a page, so it has a control's edge and
+   corners, and the view switch's small text, as the other control of the bar that changes what is
+   shown, so that the row fits a window of 320 pixels; while it is open it takes the pressed view's
+   band. WebKit draws a summary's triangle as a part of its own, which goes too. */
+.bar summary {
+  display: flex;
+  align-items: center;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  font-size: var(--size-small);
+  list-style: none;
+  cursor: pointer;
+}
+
+.bar summary::-webkit-details-marker {
+  display: none;
+}
+
+.bar .menu[open] > summary {
+  background: var(--bg-bar);
+}
+
 .who {
   display: flex;
   align-items: center;
@@ -207,6 +266,47 @@ footer a {
 
 .who form {
   margin: 0;
+}
+
+/* Up to 48 rem, the tables' breakpoint, the bar is one row: My watchlist, Library and Search, 12
+   pixels apart, and "Menu" at its end. An admin's full row needs about 710 pixels, and on a desktop
+   window between 40 rem and that it wrapped into two rows. DMM's name goes to the footer, where
+   there is room. What else the bar holds shows under the row while "Menu" is open, which needs no
+   script and no `:has()`: the group follows the `details` in the markup. Each of its controls is a
+   line of its own, 8 pixels from the next. The size of a target keeps its own breakpoint, 40 rem. */
+@media (max-width: 48rem) {
+  .bar .dmm {
+    display: none;
+  }
+
+  .bar nav {
+    gap: var(--space-2) var(--space-3);
+  }
+
+  .bar .menu {
+    display: block;
+    margin-left: auto;
+  }
+
+  .bar .rest {
+    display: none;
+    flex-basis: 100%;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--space-2);
+  }
+
+  .bar .menu[open] ~ .rest {
+    display: flex;
+  }
+
+  .bar .who {
+    margin-left: 0;
+  }
+
+  footer .dmm {
+    display: block;
+  }
 }
 
 /* Forms. */
@@ -232,22 +332,24 @@ select {
 input:focus-visible,
 select:focus-visible,
 button:focus-visible,
+summary:focus-visible,
 a:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 
 /* What can be pressed is at least 32 pixels high with a mouse, and 44 on a narrow screen or under
-   a finger: a button, a text box, a select, a navigation link, a filter, the label of a tick, and a
-   link that stands alone, outside a sentence. The size comes from this least height and from
-   padding, never from larger text. A card's name is the one link left out: its poster, a link to
-   the same page and far larger, is the target that opens the title. */
+   a finger: a button, a text box, a select, a navigation link, the bar's "Menu", a filter, the
+   label of a tick, and a link that stands alone, outside a sentence. The size comes from this least
+   height and from padding, never from larger text. A card's name is the one link left out: its
+   poster, a link to the same page and far larger, is the target that opens the title. */
 button,
 input[type="text"],
 input[type="password"],
 input[type="search"],
 select,
 .bar nav a,
+.bar summary,
 .pill,
 label.cell,
 .setting-fields label.check,
@@ -268,6 +370,7 @@ p.alone > a,
   input[type="search"],
   select,
   .bar nav a,
+  .bar summary,
   .pill,
   label.cell,
   .setting-fields label.check,
@@ -297,9 +400,62 @@ p.alone > a,
   align-items: center;
 }
 
-/* A ticked box is in ink: a table can hold dozens. */
+/* A tick's box is drawn here, not by the browser: WebKit edges its own unticked box at under 2 to 1
+   against the page (finding 35 of the follow-up). Unticked, it has a control's edge on the page's
+   colour; ticked, it is filled in ink, since a table can hold dozens, with the tick in the page's
+   colour. It is as large as the browsers' own box, 13 pixels, and keeps their margins, so it takes
+   the room it took in its row. The tick is two edges of a box turned by 45 degrees: the content
+   security policy lets the stylesheet load no `data:` image, and nothing has a gradient. */
 input[type="checkbox"] {
-  accent-color: var(--text);
+  appearance: none;
+  display: inline-grid;
+  place-content: center;
+  flex-shrink: 0;
+  width: 0.8125rem;
+  height: 0.8125rem;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-mark);
+  background: var(--bg);
+  cursor: pointer;
+}
+
+input[type="checkbox"]:checked {
+  border-color: var(--text);
+  background: var(--text);
+}
+
+input[type="checkbox"]:checked::before {
+  content: "";
+  width: 0.25rem;
+  height: 0.5rem;
+  border: solid var(--bg);
+  border-width: 0 2px 2px 0;
+  transform: translateY(-1px) rotate(45deg);
+}
+
+/* A box that cannot be ticked looks it: a faint edge on the bar's colour, and ticked, dimmed ink.
+   No page draws one today. */
+input[type="checkbox"]:disabled {
+  border-color: var(--border);
+  background: var(--bg-bar);
+  cursor: default;
+}
+
+input[type="checkbox"]:disabled:checked {
+  border-color: var(--text-dim);
+  background: var(--text-dim);
+}
+
+/* Under forced colours, as Windows' high contrast sets them, the browser's own box comes back in
+   the system's colours. */
+@media (forced-colors: active) {
+  input[type="checkbox"] {
+    appearance: auto;
+  }
+
+  input[type="checkbox"]:checked::before {
+    content: none;
+  }
 }
 
 /* A tick in a table sits in a label that fills its cell, so that a finger has room. Its words
@@ -1088,15 +1244,27 @@ code {
 /* The notice of a change made from a card, drawn in that card under its buttons: a notice's
    sentence, edge and colours, in the card's small text. It carries the card's id, so the browser
    lands on it, and its scroll margin, the one margin off the spacing scale, sets it 14 rem above
-   the window's bottom, the room the tallest notice a card can carry needs in the narrowest card,
-   so that as much of the card as the window holds stands above it. `svh` is the window with the
-   browser's bars shown; a browser that does not know it takes `vh`. */
+   the window's bottom, so that as much of the card as the window holds stands above it. 14 rem is
+   the room the tallest notice a card can carry needs in the narrowest card: the household's
+   longest name in a card 9 rem wide, measured with 4 pixels to spare. A longer name's notice runs
+   its last lines below the window, while its start, which names the title, stays in view. `svh` is
+   the window with the browser's bars shown; a browser that does not know it takes `vh`. */
 .titles .notice {
   margin: var(--space-2) 0 0;
   padding: var(--space-1) var(--space-2);
   font-size: var(--size-small);
   scroll-margin-top: calc(100vh - 14rem);
   scroll-margin-top: calc(100svh - 14rem);
+}
+
+/* On a low window, such as a phone held sideways about 340 pixels high, 14 rem would leave the
+   card's name above the window, so the notice takes a room of 6 rem, and the name, the buttons
+   and the start of the notice are in view. */
+@media (max-height: 30rem) {
+  .titles .notice {
+    scroll-margin-top: calc(100vh - 6rem);
+    scroll-margin-top: calc(100svh - 6rem);
+  }
 }
 
 /* The watchlist page: the titles that left the list lately, each line the title's name and then

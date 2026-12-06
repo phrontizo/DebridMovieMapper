@@ -298,6 +298,7 @@ The steps are:
 7. The settings: quality, the library, upgrades and clean-up, and the advanced values. The screen ends with the environment variables that are set and no longer needed.
 8. The confirmation: how many titles go on a list, how many leave and on what date, and how many films and episodes DMM will start fetching.
 
+On every step after the first, "Back" stands below the step's own button and returns to the step before.
 The connections and the settings are saved when you send their screens, and a token for another account makes DMM forget the copies of the old one. While setup waits, DMM also reads the library and records the titles it finds. The users, their lists and your choices are written only when you confirm, in one step.
 A half-finished setup survives a restart.
 Until you confirm, DMM fetches nothing and removes nothing, except for two things that only finish what an earlier build began.
@@ -351,6 +352,8 @@ Set `UI_ALLOWED_HOSTS` to its host name, have it forward the browser's `Host` he
 
 Signing in, opening `/ui` and finishing setup take you to My watchlist.
 The navigation has My watchlist, Library, Search and, for an admin, Users, Finished titles and Settings.
+On a phone, and in any window up to 48 rem (768 pixels) wide, the bar is one row: My watchlist, Library, Search and "Menu", which opens the admin's pages, your name and "Sign out" below it.
+Every page names DMM: at the start of the bar on a wider screen, at the foot of the page on a phone, and above the heading of the sign-in page and setup's screens; each browser tab's title ends with "· DMM".
 
 - My watchlist lists your entries in four groups, in this order: "Continue watching" (a show with an aired episode you have watched and one you have not, a show you stopped partway through an episode, or a film you stopped partway through), "Up to date" (a running show with every aired episode watched), "Not started" and "Watched" (a film you have watched, or a show that has ended that you watched to the end).
   Under "Continue watching" and "Watched" the title you played most recently comes first, under "Up to date" the show whose next episode or season airs soonest, and under "Not started" the title you put on your list most recently.
@@ -368,6 +371,7 @@ The navigation has My watchlist, Library, Search and, for an admin, Users, Finis
   The poster and the name, with its year, both open the title's page.
   A switch changes between a grid of posters and rows, and the browser remembers the choice.
 - On a phone, every button, field, filter and tick, and every link that stands on its own outside a sentence, is at least 44 pixels high, and two buttons side by side stand 8 pixels apart.
+  A tick's box has an edge you can see against the page in every browser, the iPhone's included, light or dark.
   A card's name is as high as its words, since the poster above it or beside it opens the same page and is at least 44 by 44 pixels.
   A title's page puts its name, a small poster and "Add to my list" on the first screen, and the users page and setup's tables of users and titles show a box for each user or title.
 - On every card of a title you list, on My watchlist, in the library and in the search results, the first line under the name is your progress: "Not started", "Partway through", "Partway through S01E01" (for a show with no episode finished, which names the episode you stopped in), "4 of 10 watched", "4 watched" (for a show whose record gives no episode count) or "Watched".
@@ -410,7 +414,8 @@ The navigation has My watchlist, Library, Search and, for an admin, Users, Finis
   A played mark is never undone on either server, and of two resume positions the later one wins.
 - About, linked from the foot of every page once you are signed in, gives the version and the credits: TMDB's logo and notice, the other services the UI relies on, and where the licences of the built-in libraries are.
 - A button whose form waits on another service says what it is doing until the answer comes, such as "Searching…" while TMDB is asked or "Testing the connections…" on setup's connections screen, growing to fit those words if it must, and a second press sends nothing.
-  A title's page says "Checking what can be fetched…" while it asks.
+  If no page comes within a minute, as when you stop the request in the browser, the button goes back to its own words and can be pressed again, though the first request may still be running; setup's library step, finished titles screen and "Finish setup" wait as long as their reading takes.
+  A title's page says "Checking what can be fetched…" while it asks, and if the check fails, "DMM could not check. Try again." beside the link that checks again.
 - A change on the users page, a save on the Settings page, "Take these off the lists" on the Finished titles page and a change to a list come back with a line under the page's heading that says what it did, in green when it was done and plain when nothing changed.
   A change to a list made from a card, or with "Put back", comes back to that card instead, wherever it is on the page, with the line in the card under its buttons, near the bottom of the window, and as much of the card above it as fits; when the change took the card off the page, as removing a title does on My watchlist, the page comes back at its top with the line under the heading.
   A save on the Settings page that would change nothing saves nothing and says so, and one that names another debrid account or another Jellyfin server first asks you to confirm the move.
