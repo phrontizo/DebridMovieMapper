@@ -532,6 +532,7 @@ mod tests {
             poster: poster.map(str::to_string),
             status: CardStatus::Kept,
             lister_names: vec!["Sam".into(), "Jo".into()],
+            keeper_names: Vec::new(),
             reason: "On your list and Jo's, kept forever".into(),
             detail: Some("1080p BluRay".into()),
             on_my_list: true,

@@ -1,7 +1,8 @@
 // A screenshot of every page of both scenarios, in each project, in light and in dark, as
 // target/ui-tests/shots/<project>/<light|dark>/<page>.png. On the two desktops the pages of the
 // three tables that turn into blocks are also taken at a tablet's width and a small laptop's, as
-// <page>-768.png and <page>-1024.png. Each page that draws the notice of a change is also taken with
+// <page>-768.png and <page>-1024.png. On `chromium` and `iphone`, My watchlist is also taken in the
+// rows view, as watchlist-rows.png. Each page that draws the notice of a change is also taken with
 // one, as <page>-notice.png. They are compared with nothing: they are for people to look at.
 import { test, expect } from '@playwright/test';
 import { shotPath } from '../lib/measure.js';
@@ -32,6 +33,22 @@ test('every page in light and in dark', async ({ page, context, isMobile }, test
     }
     await theme(page, 'light');
   });
+  // The survey shows every list in the grid, the view a page opens in. My watchlist in the rows
+  // view, as the admin of the same household, on one desktop and one phone (round 1 of task 9):
+  // the choice is kept in this browser only, so nothing the other pages show changes.
+  if (['chromium', 'iphone'].includes(testInfo.project.name)) {
+    await context.clearCookies();
+    await signIn(context, s, 'admin');
+    await page.goto(at(s, '/ui/watchlist'));
+    await page.getByRole('group', { name: 'View' }).getByRole('button', { name: 'Rows' }).click();
+    for (const list of await page.locator('.titles').all()) await expect(list).toHaveClass(/\brows\b/);
+    await loadImages(page);
+    for (const scheme of ['light', 'dark']) {
+      await theme(page, scheme);
+      await page.screenshot({ path: shotPath(testInfo, scheme, 'watchlist-rows'), fullPage: true });
+    }
+    await theme(page, 'light');
+  }
 });
 
 /** The card of the title whose name starts with `name`. */

@@ -1148,9 +1148,10 @@ async fn household_of(jellyfin: bool) -> Scenario {
     }
     titles.insert("not_found".into(), title_json(&not_found, "Lost Signal"));
 
-    // A show on Alex's list that has no IMDB id anywhere, which the episode monitor found
-    // yesterday when it tried its first episode, so DMM cannot fetch it (finding 34 of the
-    // follow-up).
+    // A show on Alex's list and Jo's that has no IMDB id anywhere, which the episode monitor
+    // found yesterday when it tried its first episode, so DMM cannot fetch it (finding 34 of the
+    // follow-up). Jo's entry makes its card on Alex's own list name another list after a state
+    // that holds a colon (round 1 of task 9, W-I1).
     let cannot_fetch = show(206);
     put(
         cannot_fetch.clone(),
@@ -1163,6 +1164,7 @@ async fn household_of(jellyfin: bool) -> Scenario {
     )
     .await;
     list(&store, &alex, &cannot_fetch, EntryOrigin::Ui, false, ago(2)).await;
+    list(&store, &jo, &cannot_fetch, EntryOrigin::Ui, false, ago(3)).await;
     store
         .record_no_imdb_id(crate::store::episode_slot(206, 1, 1), ago(1))
         .await
@@ -1318,7 +1320,8 @@ async fn household_of(jellyfin: bool) -> Scenario {
     titles.insert("ended".into(), title_json(&ended, "Harbour Lights"));
 
     // A show under way: 12 of its 16 episodes have aired, Alex has watched 6, the last an hour
-    // ago, after the film Alex stopped a day ago, and the next airs in a week.
+    // ago, after the film Alex stopped a day ago, and the next airs in a week. Jo lists it too and
+    // keeps it, and Alex does not, so its line says whose keep it is (round 1 of task 9, W-M3).
     let under_way = show(202);
     put(
         under_way.clone(),
@@ -1358,7 +1361,7 @@ async fn household_of(jellyfin: bool) -> Scenario {
     )
     .await;
     list(&store, &alex, &under_way, EntryOrigin::Ui, false, ago(20)).await;
-    list(&store, &jo, &under_way, EntryOrigin::Ui, false, ago(15)).await;
+    list(&store, &jo, &under_way, EntryOrigin::Ui, true, ago(15)).await;
     watched(
         &store,
         &alex,
@@ -2219,6 +2222,8 @@ mod tests {
         for (key, listers) in [
             ("listed", &["Alex", "James", "Jo"][..]),
             ("season_coming", &["James", "Jo"][..]),
+            ("cannot_fetch", &["Alex", "Jo"][..]),
+            ("under_way", &["Alex", "Jo"][..]),
             ("leaving", &[][..]),
             ("search_only", &[][..]),
         ] {
@@ -2231,12 +2236,13 @@ mod tests {
         );
 
         // The admin's library card of a show they are partway through says how far they have got
-        // and where they stopped (finding 40 of the follow-up), and names their list and Jo's; a
-        // card of a title they do not list says nothing of anyone's progress.
+        // and where they stopped (finding 40 of the follow-up), and names their list and Jo's,
+        // and that Jo keeps it (round 1 of task 9, W-M3); a card of a title they do not list says
+        // nothing of anyone's progress.
         let slow_rivers = crate::ui::test_support::card_of(&library, "Slow Rivers");
         assert!(
             slow_rivers.contains(
-                r#"<p class="progress">6 of 12 watched</p><p class="coming">Last watched S01E06</p><p class="reason">On your list and Jo's</p>"#
+                r#"<p class="progress">6 of 12 watched</p><p class="coming">Last watched S01E06</p><p class="reason">On your list and Jo's, kept forever by Jo</p>"#
             ),
             "{slow_rivers}"
         );
@@ -2305,7 +2311,16 @@ mod tests {
                 .nth(1)
                 .map(|r| r.split("</p>").next().unwrap().to_string())
         };
-        assert_eq!(reason("under_way").as_deref(), Some("Also on Jo's list"));
+        // Jo keeps Slow Rivers and the admin does not; Far Meadow, on Jo's list too, names it as a
+        // sentence of its own after the colon (round 1 of task 9, W-M3 and W-I1).
+        assert_eq!(
+            reason("under_way").as_deref(),
+            Some("Also on Jo's list, where it is kept forever")
+        );
+        assert_eq!(
+            reason("cannot_fetch").as_deref(),
+            Some("Cannot be fetched: its details are incomplete. Also on Jo's list.")
+        );
         assert_eq!(
             reason("listed").as_deref(),
             Some("Also on James's and Jo's lists")
@@ -2355,9 +2370,19 @@ mod tests {
             ),
             (
                 "cannot_fetch",
-                "On your list, cannot be fetched: its details are incomplete".to_string(),
+                "On your list and Jo's, cannot be fetched: its details are incomplete".to_string(),
             ),
             ("leaving", "Leaving on".to_string()),
+            // A title's page says what the library's card says, with two others (round 1 of task
+            // 9, W-M5) and with another's keep (W-M3).
+            (
+                "listed",
+                r#"<p class="status">On your list and on James's and Jo's</p>"#.to_string(),
+            ),
+            (
+                "under_way",
+                r#"<p class="status">On your list and Jo's, kept forever by Jo</p>"#.to_string(),
+            ),
         ] {
             let body = page_of(&s, "admin", &path_of(&s, title)).await;
             assert!(body.contains(&part), "{title}: {part}: {body}");

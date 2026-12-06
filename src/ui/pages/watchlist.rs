@@ -668,7 +668,7 @@ fn my_cards(library: &Library) -> Vec<Card> {
 /// card's group is the one its progress gives (`model::progress`), from the facts its progress
 /// line says. On this page a card whose line is the words of its group's heading has no line,
 /// since the heading says it, and a card the user keeps forever under "Watched" says why it stays
-/// ([`KEPT`]).
+/// ([`KEPT`]), unless its own line already says it is kept forever.
 fn grouped(cards: Vec<Card>) -> Vec<(Stage, Vec<Card>)> {
     let mut groups: Vec<(Stage, Vec<Card>)> =
         Stage::IN_ORDER.iter().map(|s| (*s, Vec::new())).collect();
@@ -686,7 +686,10 @@ fn grouped(cards: Vec<Card>) -> Vec<(Stage, Vec<Card>)> {
         {
             card.progress = None;
         }
-        if stage == Stage::Watched && card.kept_by_me {
+        // A kept card whose own line says "Kept forever" says it once; one whose line gives
+        // another state, such as that it waits to be fetched, says why it stays (round 1 of task
+        // 9, W-M4).
+        if stage == Stage::Watched && card.kept_by_me && card.status != CardStatus::Kept {
             card.notes.push(KEPT.to_string());
         }
         if let Some((_, group)) = groups.iter_mut().find(|(s, _)| *s == stage) {
@@ -2358,7 +2361,7 @@ mod tests {
             ("Bravo", Some("1 watched")),
             ("Charlie", Some("Partway through")),
             ("Echo", Some("3 of 10 watched")),
-            ("Juliet", Some("Partway through an episode")),
+            ("Juliet", Some("Partway through S01E01")),
             ("Delta", None),
             ("Foxtrot", None),
             ("Golf", None),
@@ -2378,18 +2381,30 @@ mod tests {
                 None => assert!(!card.contains(r#"class="progress""#), "{name}: {card}"),
             }
         }
-        // The kept cards under "Watched" say why they stay; a kept card elsewhere, and a card
-        // under "Watched" that is not kept, do not.
+        // Juliet's progress line already says where Sam stopped, so no line under it says it
+        // again (round 1 of task 9, W-M2).
+        assert!(
+            !card_of(&body, "Juliet").contains(r#"class="coming""#),
+            "{body}"
+        );
+        // A kept card under "Watched" says why it stays, unless its own line already says it is
+        // kept forever (round 1 of task 9, W-M4): Alpha, whose copy the library does not hold,
+        // waits to be fetched and says why it stays; India, held, says "Kept forever" once. A kept
+        // card elsewhere, and a card under "Watched" that is not kept, say neither.
         const STAYS: &str = r#"<p class="note">It stays because it is kept forever.</p>"#;
         for (name, says) in [
             ("Alpha", true),
-            ("India", true),
+            ("India", false),
             ("Kilo", false),
             ("Golf", false),
         ] {
             assert_eq!(card_of(&body, name).contains(STAYS), says, "{name}");
         }
-        assert_eq!(body.matches(r#"class="note""#).count(), 2, "{body}");
+        assert!(
+            card_of(&body, "India").contains(r#"<p class="reason">Kept forever</p>"#),
+            "{body}"
+        );
+        assert_eq!(body.matches(r#"class="note""#).count(), 1, "{body}");
         // Each group's titles are a list of their own, which the one view switch changes.
         assert_eq!(
             body.matches(r#"class="titles grid" data-back="/ui/watchlist""#)
@@ -2532,24 +2547,41 @@ mod tests {
             (3, "Charlie"),
             (4, "Delta"),
             (5, "Echo"),
+            (6, "Foxtrot"),
+            (7, "Golf"),
         ] {
             named(s, MediaType::Movie, id, name, None).await;
         }
-        for id in [1, 2, 3, 4] {
+        for id in [1, 2, 3, 4, 6] {
             hold(s, MediaType::Movie, id).await;
         }
         // Alpha: Sam's alone. Bravo: Jo's too. Charlie: kept, and James's and Jo's too. Delta:
-        // Alex's, James's and Jo's too. Echo: waiting for DMM's next run, and Jo's too.
-        list(s, sam, MediaType::Movie, 1, false).await;
-        list(s, sam, MediaType::Movie, 2, false).await;
-        list(s, sam, MediaType::Movie, 3, true).await;
-        list(s, sam, MediaType::Movie, 4, false).await;
-        list(s, sam, MediaType::Movie, 5, false).await;
-        for (user, ids) in [(&jo, &[2, 3, 4, 5][..]), (&james, &[3, 4]), (&alex, &[4])] {
+        // Alex's, James's and Jo's too. Echo: waiting for DMM's next run, and Jo's too. Foxtrot:
+        // Jo's too, and Jo keeps it, not Sam. Golf: Jo's too, and a run found it has no IMDB id.
+        for (id, keep) in [
+            (1, false),
+            (2, false),
+            (3, true),
+            (4, false),
+            (5, false),
+            (6, false),
+            (7, false),
+        ] {
+            list(s, sam, MediaType::Movie, id, keep).await;
+        }
+        for (user, ids) in [
+            (&jo, &[2, 3, 4, 5, 7][..]),
+            (&james, &[3, 4]),
+            (&alex, &[4]),
+        ] {
             for id in ids {
                 list(s, user, MediaType::Movie, *id, false).await;
             }
         }
+        list(s, &jo, MediaType::Movie, 6, true).await;
+        s.record_no_imdb_id(movie_slot(7), crate::now_unix_secs() - 86_400)
+            .await
+            .unwrap();
 
         let (status, body) = f.page().await;
 
@@ -2574,6 +2606,20 @@ mod tests {
             reason("Echo").as_deref(),
             Some("Waiting to be fetched, also on Jo's list")
         );
+        // Round 1 of task 9: whose keep it is (W-M3), and a sentence of its own after a colon
+        // (W-I1).
+        assert_eq!(
+            reason("Foxtrot").as_deref(),
+            Some("Also on Jo's list, where it is kept forever")
+        );
+        assert!(
+            card_of(&body, "Foxtrot").contains(">Keep forever</button>"),
+            "{body}"
+        );
+        assert_eq!(
+            reason("Golf").as_deref(),
+            Some("Cannot be fetched: its details are incomplete. Also on Jo's list.")
+        );
         let initials = |name: &str| {
             card_of(&body, name)
                 .split(r#"<span class="initial">"#)
@@ -2597,6 +2643,11 @@ mod tests {
                 "On your list and on James's and Jo's, kept forever",
             ),
             ("Delta", "On your list and on Alex's, James's and Jo's"),
+            ("Foxtrot", "On your list and Jo's, kept forever by Jo"),
+            (
+                "Golf",
+                "On your list and Jo's, cannot be fetched: its details are incomplete",
+            ),
         ] {
             assert!(
                 card_of(&library, name).contains(&format!(r#"<p class="reason">{line}</p>"#)),
@@ -2626,9 +2677,15 @@ mod tests {
         });
         s.put_title(MediaType::Show, 1, kilo).await.unwrap();
         named(s, MediaType::Movie, 2, "Lima", None).await;
-        for (media_type, id) in [(MediaType::Show, 1), (MediaType::Movie, 2)] {
+        // Lima went on the list after Kilo and was played after it, so a list ordered by either
+        // would put Lima first (round 1 of task 9, W-M6).
+        for (media_type, id, at) in [(MediaType::Show, 1, 10), (MediaType::Movie, 2, 50)] {
             hold(s, media_type.clone(), id).await;
-            list(s, &f.sam, media_type, id, true).await;
+            let mut entry = new_entry(&f.sam.id, media_type, id, EntryOrigin::Ui, at, false);
+            entry.keep_forever = true;
+            s.apply_list_changes(vec![ListChange::Add(entry)], at)
+                .await
+                .unwrap();
         }
         played(s, &f.sam, MediaType::Show, 1, &[(1, 1)], 1_000).await;
         played(s, &f.sam, MediaType::Movie, 2, &[(0, 0)], 5_000).await;
@@ -2845,8 +2902,10 @@ mod tests {
         assert!(card_of(&body, "Delta").contains(">Remove</button>"));
     }
 
-    // Notes ruling 10a, and finding P-M3 of round 1: the note is on every kept card under
-    // "Watched".
+    // Notes ruling 10a, and finding P-M3 of round 1: a kept card under "Watched" says why it
+    // stays, once. Round 1 of task 9, W-M4: Alpha's own line says "Kept forever", so it has no
+    // note; Bravo and Charlie, whose copies the library does not hold, wait to be fetched and say
+    // why they stay.
     #[tokio::test]
     async fn a_kept_title_under_watched_says_it_stays_and_stop_keeping_lets_it_leave_as_finished() {
         let f = fixture().await;
@@ -2891,8 +2950,19 @@ mod tests {
             groups(&body),
             want(&[("Watched", &["Alpha", "Bravo", "Charlie"])])
         );
-        for name in ["Alpha", "Bravo", "Charlie"] {
-            assert!(card_of(&body, name).contains(SAYS), "{name}: {body}");
+        let alpha = card_of(&body, "Alpha");
+        assert!(
+            alpha.contains(r#"<p class="reason">Kept forever</p>"#),
+            "{alpha}"
+        );
+        assert!(!alpha.contains(SAYS), "{alpha}");
+        for name in ["Bravo", "Charlie"] {
+            let card = card_of(&body, name);
+            assert!(
+                card.contains(r#"<p class="reason">Waiting to be fetched</p>"#),
+                "{name}: {card}"
+            );
+            assert!(card.contains(SAYS), "{name}: {card}");
         }
         assert!(!body.contains("Finished."), "{body}");
         assert_wording(&body);
@@ -2930,11 +3000,14 @@ mod tests {
     }
 
     /// The kept note follows the card's group, not the plays the list rules count: a kept show
-    /// that has ended with every aired episode watched is under "Watched" and says it, though its
-    /// record lists more episodes than aired; a kept show partway through, and a kept film nothing
-    /// of which is watched, do not (finding P-M3 of round 1).
+    /// that has ended with every aired episode watched is under "Watched" and says it is kept,
+    /// though its record lists more episodes than aired; a kept show partway through, and a kept
+    /// film nothing of which is watched, do not (finding P-M3 of round 1). A kept card under
+    /// "Watched" whose own line says "Kept forever" says it once, with no note; one whose line
+    /// says something else, such as that it waits to be fetched, keeps the note (round 1 of task
+    /// 9, W-M4).
     #[tokio::test]
-    async fn the_kept_note_is_on_every_kept_card_under_watched_and_on_no_other() {
+    async fn the_kept_note_is_on_a_kept_card_under_watched_whose_line_does_not_say_it() {
         let f = fixture().await;
         let s = &f.store;
         let sam = &f.sam;
@@ -2964,18 +3037,34 @@ mod tests {
             hold(s, media_type.clone(), id).await;
             list(s, sam, media_type, id, true).await;
         }
+        // Echo: a kept film watched to the end that the library holds no copy of.
+        named(s, MediaType::Movie, 5, "Echo", None).await;
+        list(s, sam, MediaType::Movie, 5, true).await;
+        played(s, sam, MediaType::Movie, 5, &[(0, 0)], 1_000).await;
         let (_, body) = f.page().await;
         assert_eq!(
             groups(&body),
             want(&[
                 ("Continue watching", &["Charlie"]),
                 ("Not started", &["Delta"]),
-                ("Watched", &["Bravo"]),
+                ("Watched", &["Bravo", "Echo"]),
             ])
         );
-        assert!(card_of(&body, "Bravo").contains(KEPT), "{body}");
+        let bravo = card_of(&body, "Bravo");
+        assert!(
+            bravo.contains(r#"<p class="reason">Kept forever</p>"#),
+            "{bravo}"
+        );
+        assert!(!bravo.contains(KEPT), "{bravo}");
+        let echo = card_of(&body, "Echo");
+        assert!(
+            echo.contains(r#"<p class="reason">Waiting to be fetched</p>"#),
+            "{echo}"
+        );
+        assert!(echo.contains(KEPT), "{echo}");
         assert!(!card_of(&body, "Charlie").contains(KEPT), "{body}");
         assert!(!card_of(&body, "Delta").contains(KEPT), "{body}");
+        assert_eq!(body.matches(r#"class="note""#).count(), 1, "{body}");
         assert_wording(&body);
     }
 

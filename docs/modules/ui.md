@@ -699,9 +699,13 @@ What follows the names comes from `model::listed_state_words`, the one place tha
 "On Jo's list, not found yet. DMM looks again on 7 Dec." for a film whose next search falls on a later day, and "On Jo's list, not found yet. DMM keeps looking." for any other film and for every show;
 and "On your list, cannot be fetched: its details are incomplete".
 With no name to give, the line is those words alone, with a capital: "Cannot be fetched: its details are incomplete".
+A title is kept when any of its listers keeps it, so a kept title the viewer lists and does not keep says whose keep it is after the lists, "On your list and Jo's, kept forever by Jo" or "On your list and on James's and Jo's, kept forever by James and Jo", and its line does not read as the viewer's own mark above their "Keep forever" (`model::card_reason`, from `Card::keeper_names`, the other keepers by name, read from the same list snapshot; round 1 of task 9, W-M3).
+Where the viewer keeps the title, whoever else does, or does not list it, the words are as above.
 On My watchlist, where every title is the viewer's, a card's line never says "your list" (`model::own_list_line`, finding 39 of the follow-up).
 It names only the others who list the title: "Also on Jo's list", "Also on James's and Jo's lists".
-A title with a state says the state first, with a capital, then the others after a comma, "Kept forever, also on Jo's list", or, after words that end in a full stop, as a sentence of their own: "Not found yet. DMM looks again on 7 Dec. Also on Jo's list."
+A title with a state says the state first, with a capital, then the others after a comma, "Kept forever, also on Jo's list".
+After words that end in a full stop, or that hold a colon, after which "also" would read as said of what follows it, the others are a sentence of their own: "Not found yet. DMM looks again on 7 Dec. Also on Jo's list." and "Cannot be fetched: its details are incomplete. Also on Jo's list." (round 1 of task 9, W-I1).
+A kept title the viewer does not keep says whose keep it is after the others: "Also on Jo's list, where it is kept forever" with one other, "Also on James's and Jo's lists, kept forever by Jo", and "… kept forever by both" when the two others both keep it.
 A plain listed title nobody else lists has no such line.
 `Card::on_own_list` makes a card so: it takes the viewer, who leads `lister_names`, out of them, and gives the card that line, an empty reason when there is none, which `html::title_list` then does not draw.
 The card tells "Waiting" from "Fetching" by whether the library holds a copy (`TitleFacts::in_library`), with no read of its own.
@@ -731,7 +735,7 @@ A movie is "Watched", "Partway through" or "Not started".
 For a show it is "12 of 32 watched", out of the regular episodes the title record says have aired (`aired_episode_count`), so a season TMDB lists that has not aired yet is not counted.
 A record with no aired count counts out of its episode count, every regular episode TMDB lists.
 It is "12 watched" when the record has neither count, or a count of zero, and "Not started" when no regular episode is watched; specials are not counted.
-A show with no regular episode watched but one stopped partway through, which `TitleWatch::watched` does not count, reads "Partway through an episode", as a film stopped partway reads "Partway through"; a special stopped partway does not count.
+A show with no regular episode watched but one stopped partway through, which `TitleWatch::watched` does not count, is under way, as a film stopped partway is, and reads where the viewer stopped, "Partway through S01E01" (`model::stopped_text`, below; round 1 of task 9, W-M2); a special stopped partway does not count.
 A show is never counted out of fewer episodes than the user has watched: a watched episode has aired, though a record fetched days ago may not know it yet, so a user who has watched nine episodes of a show whose record says eight have aired reads "9 of 9 watched".
 The pages read the stored record without fetching it, so a record from an older build counts as that build did until it is fetched again: when the title's page is opened, or at the next daily refresh, which fetches such a record however young it is (`titles.md`).
 The line is the first thing under the name, in the text colour, where the reason, the quality, the line under it and a page's notes are dimmed (`.progress` in `app.css`), and it shows in the grid as in the rows.
@@ -741,6 +745,7 @@ The line under the progress depends on the card's group (`model::coming_line`, f
 A show the viewer is partway through, under "Continue watching", running or ended, says where they stopped, from their watch state (`model::stopped_text`): "Partway through S01E07" when the episode they played last has a resume position, and "Last watched S01E06" when they watched it to the end.
 The episode played last is the one with the latest `last_played_at`; one with a time counts as played after any with none, and among episodes with no time, or played at one time, it is the one with the highest season and episode.
 Specials are left out, as the progress line leaves them out.
+A show with nothing finished already says where the viewer stopped in its progress line, so its card has no second line.
 Every other show says what is coming, so a show the viewer is up to date with or has not started keeps that line, and a film partway through says so in its progress line alone.
 What is coming comes from `model::coming_text`, in the words of the lines under a title's name on its page: for a running show whose record can tell which season is coming (`model::season_coming`), "Season 2 coming on 14 Jan 2027", "Season 2 starts today" or "Season 2 coming soon", and otherwise its next episode and its day (`model::next_episode_text`), "S01E05 airs on 30 Nov 2026" or "S01E05 airs today".
 A film, a show TMDB says has ended, and a show whose record names nothing still to come have no such line.
@@ -824,7 +829,7 @@ A new entry clears the title's fetch misses (`Store::clear_fetch_misses_for`) an
 "Stop keeping" sends `SetKeep` and nothing else, and is never refused for a finished title.
 The entry is then under the normal rules again.
 For a title its user has already finished, the entry comes off as finished, a movie's at the next list maintenance and a show's at the next episode check, and the title starts leaving if nobody else lists it.
-Beforehand the title is under "Watched", whose kept cards say "It stays because it is kept forever."; afterwards the page shows the title among those that left, with "Put back".
+Beforehand the title is under "Watched", where a kept card says "Kept forever", or "It stays because it is kept forever." while its line gives another state; afterwards the page shows the title among those that left, with "Put back".
 "Remove" asks for no confirmation: the title then shows as leaving with its date, and "Put back" undoes it until the removal delay is over.
 
 The page shows the signed-in user's entries with the view switch and the number of titles, in four groups, each under a heading of its own (`section.group` with an `h2`) and drawn in that order: "Continue watching", "Up to date", "Not started" and "Watched" (`model::Stage::IN_ORDER`).
@@ -843,7 +848,7 @@ A card's group comes from the same call as its progress line (`model::progress`)
 
 | Group | A film | A show |
 |---|---|---|
-| Continue watching | partway through | some regular episodes watched and fewer than its count ("3 of 10 watched"), some watched when its record has no count ("3 watched"), or none watched and one stopped partway ("Partway through an episode") |
+| Continue watching | partway through | some regular episodes watched and fewer than its count ("3 of 10 watched"), some watched when its record has no count ("3 watched"), or none watched and one stopped partway ("Partway through S01E01") |
 | Up to date | | every episode of its count watched ("10 of 10 watched"), not ended by TMDB's status |
 | Not started | nothing watched | no regular episode watched or stopped partway |
 | Watched | watched | every episode of its count watched, ended by TMDB's status |
@@ -857,7 +862,7 @@ A title just finished is under "Watched" too, until the next list maintenance ta
 That includes an ended show whose record lists more episodes than have aired, under "Watched" once every aired episode is watched; a check that cannot read every season's air dates takes no show off, so such a show waits for one that can.
 On this page a card whose progress line is the words of its group's heading has no progress line, since the heading says it: every card under "Not started", and a film under "Watched".
 The library and the search results, which have no such headings, keep the line.
-Every kept card under "Watched", and no other, adds the note "It stays because it is kept forever."
+A kept card under "Watched", and no other, adds the note "It stays because it is kept forever.", unless its own line already says "Kept forever": the note is there for a card whose line gives another state, such as one the library has no copy of ready, which waits to be fetched (round 1 of task 9, W-M4).
 The note follows the card's group, which counts every play, and not the rules that take a finished entry off once the mark is cleared, which count only the plays since `counts_from`, and for a film the user did not start, since it was added (`watchlist::movie_entry_finished`, `watchlist::show_finished`), so it can show on an entry those rules would keep, such as one added again to watch again.
 A card on this page says nothing of when or how the entry was added; the title's page says it under "Who lists it" (below).
 Every card here is the user's own, so it names only the others who list its title and draws their initials alone (`Card::on_own_list`, above).
@@ -896,7 +901,7 @@ Under 36 rem the name runs across the width, a poster 7 rem wide stands beside t
 The ribbon on the small poster wraps its words inside the poster.
 The poster carries the ribbon the title's card carries, with the same words and colour (`html::ribbon_mark`), and "Not in the library" for a title the library neither holds nor lists; the ribbon is hidden from a screen reader there, since the status line under the name says the same, and that line stays in ink.
 The line under the name reads "Film", "Show (ended)" (TMDB's ended or cancelled), a running show's line (returning, or in production), or "Show" alone for a show TMDB lists as planned or as a pilot, one with a status the service does not read, and one with no status in its record.
-Under it a line for the viewer alone gives their progress as a card gives it (`Library::viewer_progress`, from the page's title record and the viewer's watch state that `model::load_library` read): "Not started", "Partway through", "Partway through an episode", "4 of 10 watched", "4 watched" or "Watched", in the text colour and the strong weight, where the kind line above it and the next-episode line below it are dimmed and regular.
+Under it a line for the viewer alone gives their progress as a card gives it (`Library::viewer_progress`, from the page's title record and the viewer's watch state that `model::load_library` read): "Not started", "Partway through", "Partway through S01E01", "4 of 10 watched", "4 watched" or "Watched", in the text colour and the strong weight, where the kind line above it and the next-episode line below it are dimmed and regular.
 It is there when the viewer lists the title or has watched any of it, which a progress other than "Not started" shows.
 It is left out otherwise, and whenever their watch state could not be read.
 A running show's line says which season is coming, from the record's next episode and the season of its last episode to air (`kind_lines` and `model::season_coming`), taking the first case that holds:
@@ -1167,8 +1172,8 @@ The browsers ask for `127.0.0.1`, an IP literal, which the `Host` check always a
 A path outside `/ui` answers 404 there.
 
 The `household` scenario has setup finished and three users: the admin Alex and the members Jo and James, two names with one initial.
-Its library holds a film all three list; one Alex took off their list yesterday, which is on no list and leaving; one Jo listed that the library does not hold yet, which waits for DMM's next run (`waiting`); one a search has not found twice, the last yesterday, so DMM looks again in six days; a show on Alex's list with no IMDB id, which the episode monitor marked yesterday, so DMM cannot fetch it (`cannot_fetch`, finding 34 of the follow-up); one Alex keeps forever; a copy that holds three films; an item DMM could not identify; a film with a very long name, one with no poster and one whose poster answers 404.
-It also holds an ended show Alex had watched to the end before setup put it on Alex's list, as setup writes such an entry, counting from setup, so it stays there and is a row of the Finished titles page; a show under way with 6 of its 12 aired episodes watched, the last an hour ago, so that it comes before the film Alex stopped a day ago under "Continue watching"; a running show whose next season has a day; a show whose one copy is still coming in, at 42%, which DMM is fetching (`fetching`); a running show Alex is up to date with, all 9 of its aired episodes watched and the next in three days; a film Alex stopped 40 minutes in; and a film added at the debrid service whose details were never read, on Alex's list with no title record and its copy identified as "Low Tide", so its card, its page and its notices name it by that copy.
+Its library holds a film all three list; one Alex took off their list yesterday, which is on no list and leaving; one Jo listed that the library does not hold yet, which waits for DMM's next run (`waiting`); one a search has not found twice, the last yesterday, so DMM looks again in six days; a show on Alex's list and Jo's with no IMDB id, which the episode monitor marked yesterday, so DMM cannot fetch it (`cannot_fetch`, finding 34 of the follow-up); one Alex keeps forever; a copy that holds three films; an item DMM could not identify; a film with a very long name, one with no poster and one whose poster answers 404.
+It also holds an ended show Alex had watched to the end before setup put it on Alex's list, as setup writes such an entry, counting from setup, so it stays there and is a row of the Finished titles page; a show under way with 6 of its 12 aired episodes watched, the last an hour ago, so that it comes before the film Alex stopped a day ago under "Continue watching", which Jo lists too and keeps and Alex does not; a running show whose next season has a day; a show whose one copy is still coming in, at 42%, which DMM is fetching (`fetching`); a running show Alex is up to date with, all 9 of its aired episodes watched and the next in three days; a film Alex stopped 40 minutes in; and a film added at the debrid service whose details were never read, on Alex's list with no title record and its copy identified as "Low Tide", so its card, its page and its notices name it by that copy.
 Each copy the debrid service lists has its files: one for a film, one for each episode of a show, three for the copy of three films.
 Alex's watchlist has a title in each of its four groups, and an entry in "Left your list in the last 7 days".
 The stub of TMDB finds five titles for "harbour", none for "zzzz", and refuses "fail" with a 401, which the client does not retry.

@@ -24,6 +24,7 @@ Inside a group the title played most recently comes first, under "Up to date" th
 Each card of a title they list, on that page, in the library and in the search results, says their own progress first, and never anyone else's; on My watchlist a card whose line would only repeat its group's heading has none.
 A show they are partway through then says where they stopped, such as "Last watched S01E06", and a running show they are up to date with or have not started says what airs next.
 On My watchlist a card names only the others who list the title, such as "Also on Jo's list", since every title there is theirs.
+A title another lister keeps and the viewer does not says whose keep it is, such as "Also on Jo's list, where it is kept forever", or "On your list and Jo's, kept forever by Jo" on the other pages.
 A title's page says the viewer's progress under the title's kind when they list the title or have watched any of it, and gives each other lister's under "Who lists it".
 When the viewer's watch state cannot be read, no page says anything of their progress, and My watchlist draws one list with no groups (`docs/modules/ui.md`).
 
@@ -100,8 +101,8 @@ The service learns of the change from Jellyfin at once through the Webhook plugi
 
 A kept title is a separate case.
 "Stop keeping" on a title its user has finished lets the entry come off as finished: a movie at the next list maintenance and a show at the next episode check.
-Beforehand the title is under "Watched" on My watchlist, where every kept card says "It stays because it is kept forever." (`ui/pages/watchlist.rs`, `grouped`).
-The group counts every play, while the list maintenance and the episode monitor count only the plays since `counts_from`, and for a film the user did not start, since it was added, so the note can show on an entry those rules would keep, such as one added again to watch again, and their rules decide.
+Beforehand the title is under "Watched" on My watchlist, where a kept card says "Kept forever", or, while the library has no copy of it ready, "It stays because it is kept forever." (`ui/pages/watchlist.rs`, `grouped`).
+The group counts every play, while the list maintenance and the episode monitor count only the plays since `counts_from`, and for a film the user did not start, since it was added, so the card can be under "Watched" on an entry those rules would keep, such as one added again to watch again, and their rules decide.
 
 ### Finished titles
 

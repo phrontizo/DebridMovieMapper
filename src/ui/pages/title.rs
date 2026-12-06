@@ -2764,7 +2764,7 @@ mod tests {
         let (_, body) = r.page("/ui/title/s/2").await;
         assert!(
             body.contains(
-                r#"<p class="kind">Show (still running)</p><p class="progress">Partway through an episode</p>"#
+                r#"<p class="kind">Show (still running)</p><p class="progress">Partway through S01E01</p>"#
             ),
             "{body}"
         );

@@ -120,6 +120,7 @@ fn card_for(hit: &Hit, library: &Library) -> Card {
         reason: reason_text(&status, &[], false),
         status,
         lister_names: Vec::new(),
+        keeper_names: Vec::new(),
         detail: None,
         on_my_list: false,
         kept_by_me: false,

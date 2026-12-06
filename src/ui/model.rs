@@ -106,7 +106,12 @@ pub(crate) fn status_of(f: &TitleFacts, removal_delay_secs: u64) -> CardStatus {
 /// "A's", "A's and B's" or "A's, B's and C's".
 pub(crate) fn possessives(names: &[String]) -> String {
     let owned: Vec<String> = names.iter().map(|n| format!("{n}'s")).collect();
-    match owned.split_last() {
+    in_a_sentence(&owned)
+}
+
+/// `words` as a sentence lists them: "A", "A and B" or "A, B and C".
+fn in_a_sentence(words: &[String]) -> String {
+    match words.split_last() {
         None => String::new(),
         Some((only, [])) => only.clone(),
         Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
@@ -212,16 +217,59 @@ fn also_on(others: &[String]) -> Option<String> {
     }
 }
 
+/// The line of a card outside My watchlist: [`reason_text`]'s, but for a kept title the viewer
+/// lists and does not keep, which `keepers`, other users who list it, keep. Its line then says
+/// whose keep it is after the lists, "On your list and Jo's, kept forever by Jo", so that it does
+/// not read as the viewer's own mark above their "Keep forever" (round 1 of task 9, W-M3). Where
+/// the viewer keeps the title, whoever else does, `keepers` is empty and the words are as before;
+/// where the viewer does not list it, they are as before too.
+pub(crate) fn card_reason(
+    status: &CardStatus,
+    lister_names: &[String],
+    viewer_is_lister: bool,
+    keepers: &[String],
+) -> String {
+    if *status == CardStatus::Kept && viewer_is_lister && !keepers.is_empty() {
+        return format!(
+            "{}, kept forever by {}",
+            who_lists(lister_names, true),
+            in_a_sentence(keepers)
+        );
+    }
+    reason_text(status, lister_names, viewer_is_lister)
+}
+
 /// A card's line on My watchlist, where every title is the viewer's, so the line never says "your
 /// list" and names only `others`, the other users who list the title (finding 39 of the
 /// follow-up). A title with a state says it first, with a capital, in the words of
 /// [`listed_state_words`], then the others: after a comma ("Kept forever, also on Jo's list"), or
 /// as a sentence of their own after words that end in a full stop ("Not found yet. DMM looks again
-/// on 7 Dec. Also on Jo's list."). A plain listed title names the others alone ("Also on James's
-/// and Jo's lists"), and has no line when nobody else lists it. A title on no list is never on My
+/// on 7 Dec. Also on Jo's list.") or that hold a colon, after which "also" would read as said of
+/// what follows the colon ("Cannot be fetched: its details are incomplete. Also on Jo's list.",
+/// round 1 of task 9, W-I1). A plain listed title names the others alone ("Also on James's and
+/// Jo's lists"), and has no line when nobody else lists it. A title on no list is never on My
 /// watchlist, and its line is the library's.
-pub(crate) fn own_list_line(status: &CardStatus, others: &[String]) -> Option<String> {
+///
+/// `keepers` are the others who keep the title, given only when the viewer does not keep it
+/// themselves. A kept title then says whose keep it is after the others (W-M3): "Also on Jo's
+/// list, where it is kept forever" with one other, "Also on James's and Jo's lists, kept forever
+/// by Jo", and "… kept forever by both" when the two others both keep it.
+pub(crate) fn own_list_line(
+    status: &CardStatus,
+    others: &[String],
+    keepers: &[String],
+) -> Option<String> {
     let also = also_on(others);
+    if *status == CardStatus::Kept && !keepers.is_empty() {
+        if let Some(also) = &also {
+            let whose = match (others.len(), keepers.len()) {
+                (1, _) => "where it is kept forever".to_string(),
+                (2, 2) => "kept forever by both".to_string(),
+                _ => format!("kept forever by {}", in_a_sentence(keepers)),
+            };
+            return Some(format!("{}, {whose}", capitalised(also)));
+        }
+    }
     let Some(state) = listed_state_words(status) else {
         return match status {
             CardStatus::Listed => also.as_deref().map(capitalised),
@@ -232,6 +280,7 @@ pub(crate) fn own_list_line(status: &CardStatus, others: &[String]) -> Option<St
     Some(match also {
         None => state,
         Some(also) if state.ends_with('.') => format!("{state} {}.", capitalised(&also)),
+        Some(also) if state.contains(':') => format!("{state}. {}.", capitalised(&also)),
         Some(also) => format!("{state}, {also}"),
     })
 }
@@ -240,12 +289,18 @@ impl Card {
     /// The card as My watchlist draws it (finding 39 of the follow-up). Every title there is the
     /// viewer's, so the viewer, who leads `lister_names` on a title they list, leaves it, and with
     /// them their initial; the reason becomes [`own_list_line`]'s line, which is empty for a plain
-    /// title nobody else lists, and the markup then draws no reason line.
+    /// title nobody else lists, and the markup then draws no reason line. A title others keep and
+    /// the viewer does not says whose keep it is.
     pub(crate) fn on_own_list(mut self) -> Card {
         if self.on_my_list && !self.lister_names.is_empty() {
             self.lister_names.remove(0);
         }
-        self.reason = own_list_line(&self.status, &self.lister_names).unwrap_or_default();
+        let keepers: &[String] = if self.kept_by_me {
+            &[]
+        } else {
+            &self.keeper_names
+        };
+        self.reason = own_list_line(&self.status, &self.lister_names, keepers).unwrap_or_default();
         self
     }
 }
@@ -462,8 +517,10 @@ pub(crate) struct Progress {
 /// know it yet.
 ///
 /// A show with none watched is "Not started", unless a regular episode was stopped partway
-/// through: then it reads "Partway through an episode" and is under way, as a film partway through
-/// is. One with some watched and no count reads "3 watched" and is under way, since nothing tells
+/// through: then it is under way, as a film partway through is, and reads where the viewer
+/// stopped, "Partway through S01E01" ([`stopped_text`]), so its card needs no second line to say
+/// it (round 1 of task 9, W-M2). One with some watched and no count reads "3 watched" and is under
+/// way, since nothing tells
 /// whether an episode that has aired is left. With a count, a show with fewer watched is under way
 /// ("3 of 10 watched"), and one with all of them watched has seen every episode that aired:
 /// watched to the end when TMDB says it has ended, and up to date otherwise, which takes in a show
@@ -488,17 +545,14 @@ pub(crate) fn progress(
             let n = watched.iter().filter(|e| is_regular_episode(e)).count();
             let out_of = title.and_then(|t| t.aired_episode_count.or(t.episode_count));
             let ended = title.is_some_and(|t| t.status == Some(ShowStatus::Ended));
-            // An item with a resume position is not watched (`TitleWatch::watched`).
-            let paused = watch.is_some_and(|w| {
-                w.items
-                    .iter()
-                    .any(|i| i.position_secs > 0 && is_regular_episode(&(i.season, i.episode)))
-            });
             match out_of.filter(|c| *c > 0) {
-                _ if n == 0 && paused => {
-                    (Stage::Continuing, "Partway through an episode".to_string())
-                }
-                _ if n == 0 => (Stage::NotStarted, "Not started".to_string()),
+                // With none watched to the end, every regular episode played or started has a
+                // resume position, which `TitleWatch::watched` does not count, so the one played
+                // last is one the viewer stopped partway through, and none means not started.
+                _ if n == 0 => match watch.and_then(stopped_text) {
+                    Some(stopped) => (Stage::Continuing, stopped),
+                    None => (Stage::NotStarted, "Not started".to_string()),
+                },
                 Some(count) => {
                     let count = usize::try_from(count).unwrap_or(usize::MAX).max(n);
                     let stage = if n < count {
@@ -517,7 +571,7 @@ pub(crate) fn progress(
     Progress { stage, text }
 }
 
-/// The line [`progress`] gives: "Watched", "Partway through", "Partway through an episode", "Not
+/// The line [`progress`] gives: "Watched", "Partway through", "Partway through S01E01", "Not
 /// started", "4 of 10 watched" or "4 watched".
 pub(crate) fn progress_text(
     media_type: MediaType,
@@ -638,7 +692,9 @@ pub(crate) fn coming_text(
 /// `progress`, their progress with it: for a show they are partway through, where they stopped
 /// ([`stopped_text`]), which is where they pick it up; for any other title what is coming
 /// ([`coming_text`]), which a show they are up to date with or have not started waits for
-/// (finding 40 of the follow-up). A film partway through says so in its progress line.
+/// (finding 40 of the follow-up). A film partway through says so in its progress line, and so does
+/// a show with nothing finished, whose progress line already says where the viewer stopped: the
+/// card then has no second line (round 1 of task 9, W-M2).
 pub(crate) fn coming_line(
     media_type: &MediaType,
     progress: &Progress,
@@ -647,7 +703,9 @@ pub(crate) fn coming_line(
     now: u64,
 ) -> Option<String> {
     match (media_type, progress.stage) {
-        (MediaType::Show, Stage::Continuing) => watch.and_then(stopped_text),
+        (MediaType::Show, Stage::Continuing) => watch
+            .and_then(stopped_text)
+            .filter(|stopped| *stopped != progress.text),
         _ => coming_text(media_type, record, now),
     }
 }
@@ -665,6 +723,9 @@ pub(crate) struct Card {
     /// Who lists the title: the viewer first when they do, then the others by name. On My
     /// watchlist, the others alone ([`Card::on_own_list`]).
     pub lister_names: Vec<String>,
+    /// The users other than the viewer who keep the title forever, by name, in the order of
+    /// `lister_names`, so a line can say whose keep it is ([`card_reason`]).
+    pub keeper_names: Vec<String>,
     /// The line that says why the title is here and who lists it ([`reason_text`]). Empty where a
     /// card has no such line: a plain title on My watchlist that nobody else lists
     /// ([`own_list_line`]).
@@ -1006,20 +1067,26 @@ impl Library {
     fn card_of(&self, t: &TitleEntry) -> Card {
         let viewer = &self.viewer;
         let on_my_list = t.listers.contains(&viewer.id);
-        let mut others: Vec<&String> = t
-            .listers
-            .iter()
-            .filter(|id| **id != viewer.id)
-            .filter_map(|id| self.names.get(id))
-            .collect();
-        others.sort_by_key(|n| n.to_lowercase());
+        // The other users among `ids`, by name.
+        let others_of = |ids: &[String]| {
+            let mut names: Vec<String> = ids
+                .iter()
+                .filter(|id| **id != viewer.id)
+                .filter_map(|id| self.names.get(id).cloned())
+                .collect();
+            names.sort_by_key(|n| n.to_lowercase());
+            names
+        };
         let mut lister_names: Vec<String> = Vec::new();
         if on_my_list {
             lister_names.push(viewer.name.clone());
         }
-        lister_names.extend(others.into_iter().cloned());
+        lister_names.extend(others_of(&t.listers));
+        let kept_by_me = t.keepers.contains(&viewer.id);
+        let keeper_names = others_of(&t.keepers);
         let status = status_of(&t.facts, self.removal_delay_secs);
-        let reason = reason_text(&status, &lister_names, on_my_list);
+        let others_keeping: &[String] = if kept_by_me { &[] } else { &keeper_names };
+        let reason = card_reason(&status, &lister_names, on_my_list, others_keeping);
         // Only the viewer's own progress, and only on a title they list. When their watch state
         // was not read, a card says neither how far they have got nor what comes next, and
         // carries nothing to order it by on My watchlist.
@@ -1044,10 +1111,11 @@ impl Library {
             poster: t.poster.clone(),
             status,
             lister_names,
+            keeper_names,
             reason,
             detail: t.detail.clone(),
             on_my_list,
-            kept_by_me: t.keepers.contains(&viewer.id),
+            kept_by_me,
             notes: Vec::new(),
             progress,
             coming,
@@ -1065,6 +1133,7 @@ impl Library {
             poster: None,
             status: CardStatus::Unmatched,
             lister_names: Vec::new(),
+            keeper_names: Vec::new(),
             reason: reason_text(&CardStatus::Unmatched, &[], false),
             detail: None,
             on_my_list: false,
@@ -1619,18 +1688,21 @@ mod tests {
                     &missed_later(" Also on Alex's, James's and Jo's lists."),
                 ),
             ),
+            // Round 1, W-I1: after a colon the subject is "its details", so the others follow as a
+            // sentence of their own, as they do after a full stop.
             (
                 CardStatus::CannotBeFetched,
                 lines(
                     "Cannot be fetched: its details are incomplete",
-                    "Cannot be fetched: its details are incomplete, also on Jo's list",
-                    "Cannot be fetched: its details are incomplete, also on James's and Jo's lists",
-                    "Cannot be fetched: its details are incomplete, also on Alex's, James's and Jo's lists",
+                    "Cannot be fetched: its details are incomplete. Also on Jo's list.",
+                    "Cannot be fetched: its details are incomplete. Also on James's and Jo's lists.",
+                    "Cannot be fetched: its details are incomplete. Also on Alex's, James's and Jo's lists.",
                 ),
             ),
         ] {
             for (others, want) in others.iter().zip(want) {
-                let line = own_list_line(&status, others);
+                // The viewer keeps whatever is kept here, so no other's keep is named.
+                let line = own_list_line(&status, others, &[]);
                 assert_eq!(line, want, "{status:?} {others:?}");
                 if let Some(line) = line {
                     assert!(!line.contains("your list"), "{line}");
@@ -1655,11 +1727,12 @@ mod tests {
                 &names.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
                 true,
             ),
+            kept_by_me: status == CardStatus::Kept,
             status,
             lister_names: names.iter().map(|s| s.to_string()).collect(),
+            keeper_names: Vec::new(),
             detail: None,
             on_my_list: true,
-            kept_by_me: false,
             notes: Vec::new(),
             progress: None,
             coming: None,
@@ -1674,6 +1747,148 @@ mod tests {
         let alone = card(CardStatus::Listed, &["Sam"]).on_own_list();
         assert!(alone.lister_names.is_empty());
         assert_eq!(alone.reason, "");
+        // Round 1, W-M3: a title only Jo keeps says whose keep it is.
+        let theirs = Card {
+            kept_by_me: false,
+            keeper_names: vec!["Jo".into()],
+            ..card(CardStatus::Kept, &["Sam", "James", "Jo"])
+        }
+        .on_own_list();
+        assert_eq!(
+            theirs.reason,
+            "Also on James's and Jo's lists, kept forever by Jo"
+        );
+    }
+
+    /// Round 1, W-M3: a kept title the viewer lists and does not keep says whose keep it is, so
+    /// the line does not read as the viewer's own mark above their "Keep forever". Where the
+    /// viewer keeps it, whoever else does, and where the viewer does not list it, the words stay
+    /// as they were.
+    #[test]
+    fn a_title_the_viewer_lists_and_only_others_keep_says_whose_keep_it_is() {
+        let n = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let kept = CardStatus::Kept;
+        // On My watchlist: the others who list the title, and those of them who keep it.
+        for (others, keepers, says) in [
+            (
+                n(&["Jo"]),
+                n(&["Jo"]),
+                "Also on Jo's list, where it is kept forever",
+            ),
+            (
+                n(&["James", "Jo"]),
+                n(&["Jo"]),
+                "Also on James's and Jo's lists, kept forever by Jo",
+            ),
+            (
+                n(&["James", "Jo"]),
+                n(&["James", "Jo"]),
+                "Also on James's and Jo's lists, kept forever by both",
+            ),
+            (
+                n(&["Alex", "James", "Jo"]),
+                n(&["James", "Jo"]),
+                "Also on Alex's, James's and Jo's lists, kept forever by James and Jo",
+            ),
+            (
+                n(&["Alex", "James", "Jo"]),
+                n(&["Alex", "James", "Jo"]),
+                "Also on Alex's, James's and Jo's lists, kept forever by Alex, James and Jo",
+            ),
+        ] {
+            let line = own_list_line(&kept, &others, &keepers);
+            assert_eq!(line.as_deref(), Some(says), "{others:?} {keepers:?}");
+            crate::ui::html::wording::assert_wording(says);
+        }
+        // The viewer keeps it: the words stay, whoever else keeps it.
+        assert_eq!(
+            own_list_line(&kept, &n(&["Jo"]), &[]).as_deref(),
+            Some("Kept forever, also on Jo's list")
+        );
+        // Elsewhere, the same after the lists.
+        for (names, keepers, says) in [
+            (
+                n(&["Sam", "Jo"]),
+                n(&["Jo"]),
+                "On your list and Jo's, kept forever by Jo",
+            ),
+            (
+                n(&["Sam", "James", "Jo"]),
+                n(&["Jo"]),
+                "On your list and on James's and Jo's, kept forever by Jo",
+            ),
+            (
+                n(&["Sam", "James", "Jo"]),
+                n(&["James", "Jo"]),
+                "On your list and on James's and Jo's, kept forever by James and Jo",
+            ),
+        ] {
+            assert_eq!(
+                card_reason(&kept, &names, true, &keepers),
+                says,
+                "{names:?} {keepers:?}"
+            );
+            crate::ui::html::wording::assert_wording(says);
+        }
+        // The viewer keeps it, or does not list it: as before.
+        assert_eq!(
+            card_reason(&kept, &n(&["Sam", "Jo"]), true, &[]),
+            "On your list and Jo's, kept forever"
+        );
+        assert_eq!(
+            card_reason(&kept, &n(&["James", "Jo"]), false, &n(&["Jo"])),
+            "On James's and Jo's lists, kept forever"
+        );
+        // Any other state says what it said.
+        assert_eq!(
+            card_reason(&CardStatus::Listed, &n(&["Sam", "Jo"]), true, &n(&["Jo"])),
+            "On your list and Jo's"
+        );
+    }
+
+    /// Round 1, W-M2: a show with nothing finished and an episode under way says where the viewer
+    /// stopped in its progress line, so the card has no second line saying it again.
+    #[test]
+    fn a_show_with_nothing_finished_says_where_the_viewer_stopped_once() {
+        let mut w = TitleWatch::default();
+        w.apply(ItemWatch {
+            season: 1,
+            episode: 1,
+            played: false,
+            position_secs: 600,
+            last_played_at: Some(1_000),
+        });
+        let record = TitleRecord {
+            next_episode: Some(NextEpisode {
+                season: 1,
+                episode: 5,
+                air_date: "2026-12-03".into(),
+            }),
+            ..show(Some(ShowStatus::Returning), Some(8), Some(4))
+        };
+        let p = progress(MediaType::Show, Some(&w), Some(&record));
+        assert_eq!(
+            (p.stage, p.text.as_str()),
+            (Stage::Continuing, "Partway through S01E01")
+        );
+        assert_eq!(
+            coming_line(&MediaType::Show, &p, Some(&w), Some(&record), noon(11, 30)),
+            None
+        );
+        // With an episode finished, the progress line counts and the line under it says where.
+        w.apply(ItemWatch {
+            season: 1,
+            episode: 2,
+            played: true,
+            position_secs: 0,
+            last_played_at: Some(2_000),
+        });
+        let p = progress(MediaType::Show, Some(&w), Some(&record));
+        assert_eq!(p.text, "1 of 4 watched");
+        assert_eq!(
+            coming_line(&MediaType::Show, &p, Some(&w), Some(&record), noon(11, 30)).as_deref(),
+            Some("Last watched S01E02")
+        );
     }
 
     /// Finding 40 of the follow-up: where the viewer stopped in a show. The episode played last
@@ -1792,6 +2007,7 @@ mod tests {
             poster: None,
             status: CardStatus::Listed,
             lister_names: vec!["Sam".into()],
+            keeper_names: Vec::new(),
             reason: String::new(),
             detail: None,
             on_my_list: true,
@@ -2018,22 +2234,23 @@ mod tests {
                 NotStarted,
                 "Not started",
             ),
-            // A show stopped partway through a regular episode, none finished, is under way; one
-            // stopped in a special only is not; one stopped in an episode beside others finished
-            // keeps its count (finding P-I1 of round 1).
+            // A show stopped partway through a regular episode, none finished, is under way and
+            // names the episode (round 1 of task 9, W-M2); one stopped in a special only is not;
+            // one stopped in an episode beside others finished keeps its count (finding P-I1 of
+            // round 1).
             (
                 MediaType::Show,
                 Some(paused(&[], (1, 1))),
                 Some(show(running, Some(8), Some(4))),
                 Continuing,
-                "Partway through an episode",
+                "Partway through S01E01",
             ),
             (
                 MediaType::Show,
-                Some(paused(&[], (1, 1))),
+                Some(paused(&[], (2, 3))),
                 None,
                 Continuing,
-                "Partway through an episode",
+                "Partway through S02E03",
             ),
             (
                 MediaType::Show,
@@ -2903,6 +3120,33 @@ mod tests {
         assert_eq!(theirs.lister_names, ["Jo", "Sam"]);
         assert_eq!(theirs.reason, "On Jo's and Sam's lists");
         assert!(!theirs.on_my_list);
+
+        // Round 1, W-M3: who keeps a title comes from the lists the library read. Film 2 only Jo
+        // keeps; film 3 Sam and Jo both keep.
+        for id in [2, 3] {
+            hold(&l.store, MediaType::Movie, id).await;
+            list(&l.store, &jo, MediaType::Movie, id, true).await;
+        }
+        list(&l.store, &sam, MediaType::Movie, 2, false).await;
+        list(&l.store, &sam, MediaType::Movie, 3, true).await;
+        let library = library_for(&l, &sam).await;
+        let only_jo = library.card((MediaType::Movie, 2)).unwrap();
+        assert_eq!(only_jo.keeper_names, ["Jo"]);
+        assert_eq!(only_jo.reason, "On your list and Jo's, kept forever by Jo");
+        assert_eq!(
+            only_jo.on_own_list().reason,
+            "Also on Jo's list, where it is kept forever"
+        );
+        let both = library.card((MediaType::Movie, 3)).unwrap();
+        assert_eq!(both.keeper_names, ["Jo"]);
+        assert_eq!(both.reason, "On your list and Jo's, kept forever");
+        assert_eq!(both.on_own_list().reason, "Kept forever, also on Jo's list");
+        // Alex lists neither: the words are as they were.
+        let as_alex = library_for(&l, &alex).await;
+        assert_eq!(
+            as_alex.card((MediaType::Movie, 2)).unwrap().reason,
+            "On Jo's and Sam's lists, kept forever"
+        );
     }
 
     #[tokio::test]

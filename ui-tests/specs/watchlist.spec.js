@@ -68,7 +68,12 @@ test("the admin's watchlist is in its four groups, in order, in the grid and in 
   await expect(card(page, 'up_to_date').locator('.coming')).toHaveText(/^S02E04 airs on \d{1,2} [A-Z][a-z]{2} \d{4}$/);
   // Every title here is the admin's, so a card names only the others who list it, after its
   // state, and one nobody else lists and with no state has no such line.
-  await expect(card(page, 'under_way').locator('.reason')).toHaveText("Also on Jo's list");
+  // Jo keeps Slow Rivers and the admin does not, so its line says whose keep it is; Far Meadow's
+  // state holds a colon, so the other list follows as a sentence of its own.
+  await expect(card(page, 'under_way').locator('.reason')).toHaveText("Also on Jo's list, where it is kept forever");
+  await expect(card(page, 'cannot_fetch').locator('.reason')).toHaveText(
+    "Cannot be fetched: its details are incomplete. Also on Jo's list.",
+  );
   await expect(card(page, 'listed').locator('.reason')).toHaveText("Also on James's and Jo's lists");
   await expect(card(page, 'kept').locator('.reason')).toHaveText('Kept forever');
   await expect(card(page, 'partway').locator('.reason')).toHaveCount(0);
@@ -94,6 +99,8 @@ test('a library card of a title the viewer lists shows their progress in the gri
   // The admin is partway through the show, so the card says where they stopped, as on My
   // watchlist (finding 40 of the follow-up).
   await expect(slow.locator('.coming')).toHaveText('Last watched S01E06');
+  // Jo keeps it and the admin does not, which the line says after the lists.
+  await expect(slow.locator('.reason')).toHaveText("On your list and Jo's, kept forever by Jo");
   // The progress is the first line under the name, in the colour of the name, where the line of
   // where the viewer stopped is dimmed.
   const lines = await slow.locator('.info').evaluate((info) => {

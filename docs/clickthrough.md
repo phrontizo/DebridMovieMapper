@@ -14,7 +14,7 @@ Each table is a page and each row a control.
 "Result" says whether the press did what its words promise, by the check the walk makes for it, whether it was refused for a reason the page gives, or whether it failed.
 A link that leaves the pages is listed with where it leads, and not followed.
 
-45 pages, 576 controls on them, 331 presses.
+45 pages, 582 controls on them, 337 presses.
 
 ## signin
 
@@ -79,7 +79,7 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Link "Paper Kites Waiting" (Paper Kites (2021), hidden from a screen reader) | GET /ui/title/m/103 | 200 | /ui/title/m/103 | "Paper Kites (2021)" | Done: shows the page it names |
 | Link "Paper Kites" (Paper Kites (2021)) | GET /ui/title/m/103 | 200 | /ui/title/m/103 | "Paper Kites (2021)" | Done: shows the page it names |
 | Button "Add to my list" (Paper Kites (2021)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.103 | "Library"; notice: "Paper Kites is on your list." | Done: says the title is on the list |
-| Link "Slow Rivers" (Slow Rivers (2022), hidden from a screen reader) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
+| Link "Slow Rivers Kept" (Slow Rivers (2022), hidden from a screen reader) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
 | Link "Slow Rivers" (Slow Rivers (2022)) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
 | Button "Keep forever" (Slow Rivers (2022)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=s.202 | "Library"; notice: "Slow Rivers is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Slow Rivers (2022)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=s.202 | "Library"; notice: "Slow Rivers is off your list." | Done: says the title is off the list |
@@ -136,7 +136,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 |---|---|---|---|---|---|
 | Button "Grid" | nothing |  | /ui/watchlist | "My watchlist" | Done: shows the titles in its view |
 | Button "Rows" | nothing |  | /ui/watchlist | "My watchlist" | Done: shows the titles in its view |
-| Link "Slow Rivers" (Slow Rivers (2022), hidden from a screen reader) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
+| Link "Slow Rivers Kept" (Slow Rivers (2022), hidden from a screen reader) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
 | Link "Slow Rivers" (Slow Rivers (2022)) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
 | Button "Keep forever" (Slow Rivers (2022)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.202 | "My watchlist"; notice: "Slow Rivers is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Slow Rivers (2022)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.202 | "My watchlist"; notice: "Slow Rivers is off your list." | Done: says the title is off the list |
@@ -286,13 +286,15 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 
 ## title-cannot-fetch
 
-In the `household` scenario, signed in as the admin: 11 controls, 3 controls pressed here.
+In the `household` scenario, signed in as the admin: 13 controls, 5 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 8 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
 | Button "Keep forever" (On your list since {date}, added here.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/s/206?did=kept&title=s.206 | "Far Meadow (2019)"; notice: "Far Meadow is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (On your list since {date}, added here.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/206?did=removed&title=s.206 | "Far Meadow (2019)"; notice: "Far Meadow is off your list." | Done: says the title is off the list |
+| Button "Keep forever" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/s/206?did=kept&title=s.206&user=Jo | "Far Meadow (2019)"; notice: "Far Meadow is kept forever on Jo's list." | Done: says the title is kept forever |
+| Button "Remove" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/206?did=removed&title=s.206&user=Jo | "Far Meadow (2019)"; notice: "Far Meadow is off Jo's list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/s/206?did=added&title=s.206&user=James | "Far Meadow (2019)"; notice: "Far Meadow is on James's list." | Done: says the title is on the list |
 
 ## title-kept
@@ -371,7 +373,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 |---|---|---|---|---|---|
 | Button "Keep forever" (On your list since {date}, added here.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/s/202?did=kept&title=s.202 | "Slow Rivers (2022)"; notice: "Slow Rivers is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (On your list since {date}, added here.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/202?did=removed&title=s.202 | "Slow Rivers (2022)"; notice: "Slow Rivers is off your list." | Done: says the title is off the list |
-| Button "Keep forever" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/s/202?did=kept&title=s.202&user=Jo | "Slow Rivers (2022)"; notice: "Slow Rivers is kept forever on Jo's list." | Done: says the title is kept forever |
+| Button "Stop keeping" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/s/202?did=unkept&title=s.202&user=Jo | "Slow Rivers (2022)"; notice: "Slow Rivers is no longer kept forever on Jo's list." | Done: says the title is no longer kept forever |
 | Button "Remove" (On Jo's list since {date}, added here. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/s/202?did=removed&title=s.202&user=Jo | "Slow Rivers (2022)"; notice: "Slow Rivers is off Jo's list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/s/202?did=added&title=s.202&user=James | "Slow Rivers (2022)"; notice: "Slow Rivers is on James's list." | Done: says the title is on the list |
 
@@ -570,7 +572,7 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 
 ## watchlist-member
 
-In the `household` scenario, signed in as the member: 27 controls, 27 controls pressed here.
+In the `household` scenario, signed in as the member: 31 controls, 31 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 5 controls.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -585,6 +587,10 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Link "Paper Kites" (Paper Kites (2021)) | GET /ui/title/m/103 | 200 | /ui/title/m/103 | "Paper Kites (2021)" | Done: shows the page it names |
 | Button "Keep forever" (Paper Kites (2021)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.103 | "My watchlist"; notice: "Paper Kites is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Paper Kites (2021)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.103 | "My watchlist"; notice: "Paper Kites is off your list." | Done: says the title is off the list |
+| Link "Far Meadow Cannot be fetched" (Far Meadow (2019), hidden from a screen reader) | GET /ui/title/s/206 | 200 | /ui/title/s/206 | "Far Meadow (2019)" | Done: shows the page it names |
+| Link "Far Meadow" (Far Meadow (2019)) | GET /ui/title/s/206 | 200 | /ui/title/s/206 | "Far Meadow (2019)" | Done: shows the page it names |
+| Button "Keep forever" (Far Meadow (2019)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.206 | "My watchlist"; notice: "Far Meadow is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Far Meadow (2019)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.206 | "My watchlist"; notice: "Far Meadow is off your list." | Done: says the title is off the list |
 | Link "Small Hours" (Small Hours (2020), hidden from a screen reader) | GET /ui/title/m/108 | 200 | /ui/title/m/108 | "Small Hours (2020)" | Done: shows the page it names |
 | Link "Small Hours" (Small Hours (2020)) | GET /ui/title/m/108 | 200 | /ui/title/m/108 | "Small Hours (2020)" | Done: shows the page it names |
 | Button "Keep forever" (Small Hours (2020)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.108 | "My watchlist"; notice: "Small Hours is kept forever." | Done: says the title is kept forever |
@@ -597,9 +603,9 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Link "Winter Line" (Winter Line (2023)) | GET /ui/title/s/203 | 200 | /ui/title/s/203 | "Winter Line (2023)" | Done: shows the page it names |
 | Button "Keep forever" (Winter Line (2023)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.203 | "My watchlist"; notice: "Winter Line is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Winter Line (2023)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.203 | "My watchlist"; notice: "Winter Line is off your list." | Done: says the title is off the list |
-| Link "Slow Rivers" (Slow Rivers (2022), hidden from a screen reader) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
+| Link "Slow Rivers Kept" (Slow Rivers (2022), hidden from a screen reader) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
 | Link "Slow Rivers" (Slow Rivers (2022)) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
-| Button "Keep forever" (Slow Rivers (2022)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.202 | "My watchlist"; notice: "Slow Rivers is kept forever." | Done: says the title is kept forever |
+| Button "Stop keeping" (Slow Rivers (2022)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=unkept&title=s.202 | "My watchlist"; notice: "Slow Rivers is no longer kept forever." | Done: says the title is no longer kept forever |
 | Button "Remove" (Slow Rivers (2022)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.202 | "My watchlist"; notice: "Slow Rivers is off your list." | Done: says the title is off the list |
 | Link "About" (footer) | GET /ui/about | 200 | /ui/about | "About" | Done: shows the page it names |
 
