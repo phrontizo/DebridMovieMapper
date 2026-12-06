@@ -3,7 +3,8 @@
 // three tables that turn into blocks are also taken at a tablet's width and a small laptop's, as
 // <page>-768.png and <page>-1024.png. On `chromium` and `iphone`, My watchlist is also taken in the
 // rows view, as watchlist-rows.png. Each page that draws the notice of a change is also taken with
-// one, as <page>-notice.png. They are compared with nothing: they are for people to look at.
+// one, as <page>-notice.png, and as the window showed it, as <page>-notice-window.png. They are
+// compared with nothing: they are for people to look at.
 import { test, expect } from '@playwright/test';
 import { shotPath } from '../lib/measure.js';
 import { at, scenario, signIn, start } from '../lib/scenario.js';
@@ -57,12 +58,27 @@ const card = (page, name) =>
 
 // Each page that draws the notice of a change, with one (findings 32 and 33), as <page>-notice.png:
 // the library, My watchlist, the search page, a title's page and the users page, each after a
-// change made with one of its own buttons, each in a household of its own.
+// change made with one of its own buttons, each in a household of its own. A change made from a card
+// comes back to that card with the notice in it, when the page still draws the card, and to the top
+// with the notice under the heading, when it does not (finding 42 of the follow-up): `library` and
+// `watchlist-removed` show the second, `library-kept`, `watchlist` (after "Put back") and `search`
+// the first. Each is also taken as the window shows it where the browser landed, as
+// <page>-notice-window.png.
 test('each page that draws a notice, with one, in light and in dark', async ({ page, context }, testInfo) => {
-  test.setTimeout(120_000);
+  test.setTimeout(180_000);
   for (const [name, path, press] of [
     ['library', () => '/ui/library?show=leaving', (h) => card(page, h.titles.leaving.name).getByRole('button', { name: 'Add to my list' }).click()],
+    [
+      'library-kept',
+      () => '/ui/library',
+      (h) => card(page, h.titles.up_to_date.name).getByRole('button', { name: 'Keep forever' }).click(),
+    ],
     ['watchlist', () => '/ui/watchlist', () => page.locator('.left').getByRole('button', { name: 'Put back' }).first().click()],
+    [
+      'watchlist-removed',
+      () => '/ui/watchlist',
+      (h) => card(page, h.titles.ended.name).getByRole('button', { name: 'Remove' }).click(),
+    ],
     [
       'search',
       (h) => `/ui/search?q=${h.searches.several}`,
@@ -85,9 +101,12 @@ test('each page that draws a notice, with one, in light and in dark', async ({ p
     await page.goto(at(h, path(h)));
     await press(h);
     await expect(page.getByRole('status')).toHaveCount(1);
+    await page.waitForLoadState('load');
     await loadImages(page);
     for (const scheme of ['light', 'dark']) {
       await theme(page, scheme);
+      // The window first, as the browser landed, since a full-length screenshot can move it.
+      await page.screenshot({ path: shotPath(testInfo, scheme, `${name}-notice-window`) });
       await page.screenshot({ path: shotPath(testInfo, scheme, `${name}-notice`), fullPage: true });
     }
     await theme(page, 'light');

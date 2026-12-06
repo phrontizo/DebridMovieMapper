@@ -41,10 +41,15 @@ test('every form that waits on another service posts and redirects, in the house
   const putBack = await answer(page, 'POST', '/ui/list/add', () =>
     page.locator('.left').getByRole('button', { name: 'Put back' }).first().click(),
   );
-  // Back to the watchlist, with what the change did beside it (finding 33). The one title the
-  // watchlist offers to put back is the one leaving.
+  // Back to the watchlist, with what the change did beside it (finding 33), at the card the title
+  // has now (finding 42 of the follow-up). The one title the watchlist offers to put back is the
+  // one leaving.
   const value = (path) => path.replace(/^\/ui\/title\/([ms])\/(\d+)$/, '$1.$2');
-  expect(putBack).toEqual({ status: 303, location: `/ui/watchlist?did=back&title=${value(h.titles.leaving.path)}` });
+  const card = (path) => path.replace(/^\/ui\/title\/([ms])\/(\d+)$/, 'card-$1-$2');
+  expect(putBack).toEqual({
+    status: 303,
+    location: `/ui/watchlist?did=back&title=${value(h.titles.leaving.path)}#${card(h.titles.leaving.path)}`,
+  });
 
   // "Add to the list of" on the page of a title Alex alone lists, onto the list of the user its
   // select offers first, James.
@@ -183,11 +188,14 @@ test('a form posts and redirects', async ({ page, context }) => {
   await card.getByRole('button', { name: 'Add to my list' }).click();
   const answer = await posted;
   expect(answer.status()).toBe(303);
-  // Back to the library, with what the change did beside it, which the page says (finding 33).
+  // Back to the library, with what the change did beside it, which the page says (finding 33), at
+  // the card the change was made from, which holds the notice (finding 42 of the follow-up).
   const value = s.titles.collection.path.replace(/^\/ui\/title\/([ms])\/(\d+)$/, '$1.$2');
-  expect(answer.headers().location).toBe(`/ui/library?did=added&title=${value}`);
-  await expect(page).toHaveURL(at(s, `/ui/library?did=added&title=${value}`));
-  await expect(page.getByRole('status')).toHaveText(`${name} is on your list.`);
+  const id = s.titles.collection.path.replace(/^\/ui\/title\/([ms])\/(\d+)$/, 'card-$1-$2');
+  expect(answer.headers().location).toBe(`/ui/library?did=added&title=${value}#${id}`);
+  await expect(page).toHaveURL(at(s, `/ui/library?did=added&title=${value}#${id}`));
+  await expect(card.getByRole('status')).toHaveText(`${name} is on your list.`);
+  await expect(page.getByRole('status')).toHaveCount(1);
   await expect(card.getByRole('button', { name: 'Remove' })).toBeVisible();
 });
 

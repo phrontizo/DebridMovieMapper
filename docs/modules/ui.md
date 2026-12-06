@@ -632,6 +632,7 @@ Nothing is written to either server while the move is made.
 
 While a move to another account runs, the page says how far it has got above the groups (rule 36): "The library is moving to the new account: 3 brought over, 1 given up and 1 still waiting." (`account_move::load_state`).
 Once nothing waits it says "The library has moved to the new account: 4 brought over and 1 given up. A listed title whose release was given up is searched for as any title the library lacks.", with a "Dismiss" button that posts to `/ui/settings/move-seen`.
+Its form (`form.dismiss`) keeps 1.5 rem from the box below it, the space a section keeps from what follows it, so the button does not touch that box (finding 41 of the follow-up).
 While the line is shown, a move that left copies of several films in the old account adds how many, for example "2 copies that hold several films were not brought over: they stay in the old account, and you can add them to the new account by hand." (`MoveState::several_films_left`).
 The line stays until an admin dismisses it (`account_move::dismiss_finished`), and a move still running is not dismissed; drawing the page writes nothing (`the_page_says_how_far_a_move_has_got_until_a_finished_one_is_dismissed`).
 A move state that cannot be read draws no line and is logged at warn.
@@ -719,6 +720,7 @@ One container holds both views of a list, and `app.js` switches every such conta
 The choice is kept in this browser under `dmm-view` in `localStorage`, every access guarded, and the grid is the default.
 A card shows the poster with a status ribbon, the name and year, the reason, the quality of the best copy, and the initials of the users who list it; on My watchlist the initials are the others' alone.
 The grid shows the reason, small and dimmed as in the rows, since it names who lists the title, and leaves the quality to the rows.
+In the rows the small poster starts at the top of the row's text (`align-items: start`), however many lines the text has.
 A card with no reason, a plain title on My watchlist that nobody else lists, goes from the lines under its name to its buttons, which keep their own space above them.
 The initials repeat the names at a glance: each is a letter in a circle with no `title`, in a line marked `aria-hidden="true"`, so a screen reader reads the names once, in the reason.
 A ribbon takes its state's colour, the same everywhere: "Kept" the good colour, "Leaving 3 Dec" the caution colour, "Not found yet" and "Cannot be fetched" the problem colour, since both say that a listed title has no copy and DMM is not getting one, and "Fetching" the accent, while "Waiting", "Collection", "Unmatched" and "Not in the library" state a plain fact and are neutral.
@@ -727,6 +729,8 @@ It is half as wide as the focus ring, so a poster is not taken for the thing tha
 A card of a title the viewer lists has two more lines, straight under the name: the viewer's progress (`Card::progress`, below), and then, for a show, where the viewer stopped or what is coming (`Card::coming`, from `model::coming_line`).
 A card of a title the viewer does not list has neither, so a card never shows anyone else's progress, and neither has any card when the viewer's watch state was not read.
 A card's name links to the title's page (`html::title_path`); an unmatched item's name is plain text.
+The link holds the name and the year and is a block, the whole line of the card's heading, so one box holds both, the year wraps with the name inside the link when the name fills its line, and the words start at the top of the card's text (finding 41 of the follow-up).
+The heading (`.titles .name`) and the link each have a target's least height, 32 pixels with a mouse and 44 on a narrow screen or under a finger, so an unmatched item's name, which is no link, stands in a box as high as its neighbour's, and the names of one row of the grid start on one line, as do the lines under them.
 The poster links there too, with `tabindex="-1"` and `aria-hidden="true"`, so a keyboard and a screen reader meet one link per card, the name's; an unmatched item's poster is no link.
 A page can add lines of its own under the reason (`Card::notes`), as the watchlist does.
 
@@ -754,7 +758,11 @@ A card for a title carries small forms that change the signed-in user's own list
 Their buttons are plain, so a page of cards has no filled button of its own, and they stand 0.5 rem apart, wrapping into a second row on a narrow card.
 Each form posts to one of the list routes with hidden `media_type`, `tmdb_id` and `back` fields, and none sends a `user_id`.
 An unmatched item has no title to list, and no form.
-The way back is the path `title_list` is given, kept only when `http::safe_back` accepts it; the container carries it as `data-back` too.
+The way back is the path `title_list` is given, kept only when `http::safe_back` accepts it, with any fragment it held left off; the container carries it as `data-back` too.
+Each card of a title has an id made from the title's key by `http::card_id`, the one function that knows its shape: `card-`, the title's media code, `m` or `s`, a hyphen and the TMDB id, as `card-m-27205` (finding 42 of the follow-up).
+It is lowercase letters, digits and hyphens and starts with a letter, so it needs no escaping in an address, an attribute or a selector; an unmatched item's card has none.
+Each of a card's forms sends that id as the fragment of its way back, `/ui/library?show=mine#card-m-27205`, so the change comes back to the card it was made from.
+`title_list` also takes the notice of a change (`html::TitleNotice`) and draws it in the first card of its title, after the card's buttons (below, under "Watchlist page and list routes").
 
 `GET /ui/posters/{size}/{file}` needs a session.
 `size` is `w185` or `w342`, and `file` is letters, digits, `_` and `-` followed by `.jpg` or `.png`; anything else answers 400 without a request.
@@ -784,8 +792,17 @@ None of these refusals changes anything.
 The buttons on the library and the watchlist send no `user_id`, so they act on the signed-in user's own list.
 The controls on a title's page send the `user_id` of the entry they change (below).
 A change that succeeds redirects to `back` when `safe_back` accepts it, and to `/ui/watchlist` otherwise.
+`safe_back` holds the part of a way back before any `#` to the rules of a path inside the pages, and keeps a fragment after it only when it is a card's id: `http::is_card_id` takes exactly what `card_id` writes, by writing the TMDB id the fragment ends with back for either kind of title and comparing, so a leading zero, a sign, another kind or anything around the id fails (finding 42 of the follow-up).
+Any other fragment is dropped and the rest of the way back kept, so `/ui/library#top` leads to `/ui/library`.
 Beside the way back its address carries what the change did (finding 33), in `did`, the title, in `title` (`m.<id>` or `s.<id>`, as `http::title_value` writes it), and, for another user's list, whose, in `user`, put on the way back's query by `http::with_fields` in place of any it held, so the notice travels beside the way back and can name only a title, one of a fixed set of things done, and a list.
-Each page a list can be changed on, the library, My watchlist, the search page and a title's page, then draws one notice under its heading (`watchlist::list_notice`, drawn with `html::Notice`), from the library the page has loaded (`model::Library`).
+`with_fields` keeps the fragment at the end, so a change made from a card redirects to an address such as `/ui/library?did=kept&title=s.1396#card-s-1396`, and the browser lands on the card, with the script and without it.
+"Put back" on My watchlist sends the id of the card its title will have there, `/ui/watchlist#card-m-27205`.
+Each page a list can be changed on, the library, My watchlist, the search page and a title's page, then draws one notice (`watchlist::list_notice`, drawn with `html::Notice`), from the library the page has loaded (`model::Library`).
+`list_notice` gives the notice with the title it is about (`html::TitleNotice`), and `html::place_notice` decides where a page with cards draws it, from the cards it draws (finding 42 of the follow-up).
+When the page draws a card of that title, the notice is drawn in the card, after its buttons, and nowhere else, and the browser lands there by the fragment.
+When it does not, because the change took the card out of the view, as a removal does on My watchlist or on the library's "On my list", or an add on its "Leaving", the notice stands under the page's heading, and the browser stays at the top, since the fragment names nothing on the page.
+A page never draws the notice twice: `place_notice` gives it to the heading or to a card, and `title_list` draws it in the first card of its title only.
+The search page with nothing searched for has no cards, so its notice stands under the heading; a title's page has no cards either, so its notice keeps its place under the title's name, and its forms' way back names no card.
 The notice names the title as its card does (`Library::name_of`): by its record's name, or else by the name its identified copy was given, and "The title" when neither gives one (fix round 2 of task 7, NB-I1).
 A title added at the debrid service, or one a person started watching, is on a list with no record until its details are read, which can take a day or as long as TMDB cannot be reached, and its notice is drawn all the same.
 The list is named by a lookup of the user, "your list" when the address names none or the viewer.
@@ -996,7 +1013,7 @@ A result with no title record gets one written from the result: title, year, pos
 A record that exists is never written over: the stub goes through `Store::put_title_if_absent`, which checks in its own write transaction, so a record a refresh wrote meanwhile stays.
 A stub that nothing names later (no copy, entry, left record, leaving time or fetch miss) is deleted by the scan loop's daily maintenance, unless it holds an IMDB id (`store.md`).
 When a record was written, the library is read again so that the card of a title it holds uses the new name.
-Each card's buttons carry `back=/ui/search?q=` and the percent-encoded query, so the add returns to the same search.
+Each card's buttons carry `back=/ui/search?q=`, the percent-encoded query and the card's id as the fragment, so the add returns to the same search at the same card, which holds the notice.
 The page changes no list: the add button posts to `/ui/list/add`.
 
 ## About page
@@ -1082,6 +1099,7 @@ The least height of what can be pressed is one of two target tokens: `--target-m
 They hold for a button, a text box, a select, a navigation link, a filter, the view switch, the label of a tick in a table (`label.cell`) or among a setting's fields, and each link that stands alone outside a sentence: a card's name, a table's link (the users table's Remove, a finished title's name), the link beside a button in `.actions`, a paragraph that is one link (`p.alone`: the way back on the page that confirms a move and on the page a move to another Jellyfin server ends on, and setup's "Try again" and "Check the connections."), the availability link, the trailer, the TMDB logo on the About page, and the footer's About.
 Under that media query a filter's sides are 1 rem, a step wider, so that "All" stays wider than it is high.
 Each such link is an `inline-flex` box with its words in the middle, which a least height reaches; the size comes from that and from padding, never from a larger text.
+A card's name is the one exception: its link is a block with its words at the top of the card's text, and the heading round it has the same least height (finding 41 of the follow-up, under "Library page and posters" above).
 Two buttons on a card or in a line of a title's box stand 0.5 rem apart, and so do the rows the admin's navigation wraps into.
 A width, a height and a line height are written where they are used, and `DESIGN.md`, under Decisions, says what each token marks and why.
 The unit tests in `html.rs` hold the stylesheet to them: no colour outside the tokens in any property, by hex, function or name, the fallback of a `var()` included; every token used; each state's colour marking what `DESIGN.md` gives it and nothing else; the accent marking only its own things; a ticked box in `--text`; every radius, space and size a step of its scale; and every least height a target token.
@@ -1103,7 +1121,9 @@ The stylesheet has no gradient and no shadow (`the_stylesheet_has_no_gradient_an
 A button is plain unless it is a screen's one main action, class `primary`, filled with the accent (Sign in, Search, the add of a title's page, the button that takes a setup step forward, and the confirmation of a move), or the confirmation of something that deletes, class `deletes`, filled with the problem colour (removing a user).
 A button held down (`button:active`) takes `--bg-bar` with its words in `--text`, filled or plain, and nothing moves; a button marked as one that cannot be pressed (`aria-disabled="true"`) shows no press, and the pointer over it is `progress`.
 The Settings, users and Finished titles pages, and the library, My watchlist, the search page and a title's page, draw the notice that follows a change with `html::Notice`: one that says what the person did was done has the class `good` and an edge in the good colour, and any other is plain.
-The presses answered with a notice are every change made on the users page, the Settings page's saves, "Take these off the lists" on the Finished titles page and every change to a list, from a card, a title's page or "Put back"; each comes back with one, announced (`role="status"`), under the page's heading.
+The presses answered with a notice are every change made on the users page, the Settings page's saves, "Take these off the lists" on the Finished titles page and every change to a list, from a card, a title's page or "Put back"; each comes back with one, announced (`role="status"`), under the page's heading, but for a change to a list made from a card or with "Put back", whose notice is drawn in the title's card when the page draws it (finding 42 of the follow-up, under "Watchlist page and list routes" above).
+There it is the same sentence in the same colours, in the card's small text, with a quarter and a half rem of padding and a half rem above it (`.titles .notice`), in the grid and in the rows.
+A card stands 1 rem below the window's edge when the browser lands on it (`scroll-margin-top`), not flush under it.
 A Settings save that names another debrid account or another Jellyfin server is answered with the page that asks to confirm the move, and the confirmed move with a notice.
 Other presses that change something come back with none: the Settings page's "Dismiss", which takes the line of a finished move away, setup's "Add user", "Remove" and "Put everything with no list on mine", whose screen shows the change itself, setup's "Finish setup", which leads to My watchlist by way of the sign-in page, "Sign out", and an admin's removal of themselves, which signs them out.
 The notices of the users page and of a change to a list are drawn only when the store agrees with them as the page is drawn, and not when it disagrees or cannot be read (under "Users" and "Watchlist page and list routes" above), so a reload, the back button or an address made by hand cannot draw one that is not so.
@@ -1194,7 +1214,9 @@ The specs check, in each of the four projects, that:
 
 - every page of the household, as the admin and as a member, and the users page of the household with Jellyfin load with status 200 and the content security policy above, with no console error, no refused request and no violation of the policy, and with the stylesheet and the script from their fingerprinted addresses;
 - a wrong password is refused, the right one leads to the user's own watchlist, whose link comes first in the navigation, or to the page asked for, and signing out leads back to sign-in;
-- a search finds titles, a title added is on My watchlist, removed it is under "Left your list in the last 7 days", and "Put back" returns it, each change coming back to its page with the notice that names the title (finding 33);
+- a search finds titles, a title added is on My watchlist, removed it is under "Left your list in the last 7 days", and "Put back" returns it, each change coming back to its page with the notice that names the title (finding 33), at the card's id (finding 42 of the follow-up);
+- "Keep forever" on a card below the first screen of the library comes back to the library at that card: the card starts inside the window, the page is scrolled, and the card holds the page's one notice, inside the window; "Remove" on a card of My watchlist, and on one of the library's "On my list", comes back to a page that has not scrolled, with its one notice under the heading and inside the window; each with the pages' script and with the script refused (`cards.spec.js`, finding 42 of the follow-up);
+- on every page the survey visits, at 320, 360, 480, 600, 768, 769, 900 and 1024 pixels, the words of the names of one row of a grid start within a pixel of one height, a link or an unmatched item's name alike, each name's box and link are at least as high as a target on that screen, and each year is inside its name's link and that link's box, or an unmatched item's name's box; a row that holds an unmatched item's name beside a link must be among those measured (`cards.spec.js`, finding 41 of the follow-up);
 - the admin's watchlist shows its four groups in order, each with its titles in the group's own order, in the grid and in the rows, with no progress line on a card under "Not started", a card that names only the others who list its title, and where the admin stopped in the show under way;
 - a library card of a title the viewer lists shows the viewer's progress in the grid, first under the name and in the name's colour, and a card of a title they do not list shows nobody's;
 - the card of the title the admin keeps and has not started reads "Not started" in the library, where My watchlist leaves that to its group's heading;
@@ -1252,7 +1274,9 @@ The users page of the household with Jellyfin is among the pages the survey visi
 The `household-moved` scenario is the household after a move of the library to another account has finished, 3 releases brought over and 1 given up, as `account_move::save_state` leaves it, so the Settings page draws the move's line and its "Dismiss", which no other scenario draws; its Settings page is among the pages the survey visits.
 The spec for finding 13 checks that no page, in light or in dark, has more than one filled button, and that sign-in, Search, a title's page the admin does not list, setup's admin step and the two confirmation pages each have theirs.
 A screenshot spec saves every page of the scenarios in each project, in light and in dark, and on the two desktops the two users pages, the Finished titles page and setup's library step also at 768 and 1024 pixels.
-It also saves each page that draws the notice of a change with one, after a change made with one of its own buttons in a household of its own: the library's Leaving filter, My watchlist, the search page, a title's page and the users page.
+On `chromium` and `iphone` it also saves My watchlist in the rows view (`watchlist-rows.png`).
+It also saves each page that draws the notice of a change with one, after a change made with one of its own buttons in a household of its own: the library's Leaving filter after an add, whose notice stands under the heading; the library after "Keep forever" on a card below the first screen (`library-kept`), My watchlist after "Put back" and the search page after an add, whose notices are in the card; My watchlist after "Remove" (`watchlist-removed`), whose notice stands under the heading; a title's page; and the users page.
+Each is saved whole and as the window showed it where the browser landed (`<page>-notice-window.png`).
 The specs that go through every page visit them in one tab (`ui-tests/lib/survey.js`): the sign-in page, every page of the household as its admin, the page an unknown address answers, the page that confirms removing Jo, reached by its link on the users page, and the one that confirms a move, reached by saving `tbmove-another`, then the users page of a fresh household with Jellyfin as its admin, the Settings page of a household whose move has finished, the two pages a member of the household sees differently, every setup screen, and setup's library step during the first read.
 They take that last page without its `Refresh` header, so it does not load again under a measurement.
 Each page of that survey (`STOPS`) also says how to show it from a fresh scenario, and the survey walks the list in one tab.
@@ -1265,7 +1289,8 @@ The frame of a page, its navigation with "Sign out" and its footer, is pressed o
 It presses with the pointer on the desktops and with a tap on the phones, in light in all four projects: a theme changes nothing a press does, and the surveys look at every page in both.
 A form is sent as the page draws it, but for the empty text boxes the spec names (the admin's name and password on sign-in, a search, a new user, a password to set, setup's admin) and a select that must have a choice and has none.
 A press fails it when it cannot be made, when anything answers 500 or more, when the page it leads to has no heading, when a link leads to an address that does not exist, when the console shows an error, a request is refused or fails, the content security policy refuses something, or a request goes to an address off loopback while it is pressed, and when the page it leads to says nothing of what the control's words promise, by a check the spec holds for each handler.
-A change of a list must come back with a notice in the good colour that names the title; a change on the users page, a save on the Settings page and "Take these off the lists" with a notice; and each such notice must differ from the one the page showed before the press.
+A change of a list must come back with a notice in the good colour that names the title, wherever the page draws it, under its heading or in a card; a change on the users page, a save on the Settings page and "Take these off the lists" with a notice; and each such notice must differ from the one the page showed before the press.
+The record keeps where each press ended with its fragment, so a change made from a card ends at the card's id.
 A press on the users page must also lead back to the users page, and setup's "Add user" and "Remove" to its users step; a user added must be in the table and one removed gone from it; setup's "Back" must lead to the step `Setup::previous` goes back to, by the step the press was made on; and "Dismiss" must lead to the Settings page without the move's line.
 A search that TMDB does not answer is kept as refused.
 Every spec runs behind the proxy `playwright.config.js` gives the browsers (`use.proxy`), a closed port on loopback, with 127.0.0.1 and localhost let through, so a request to any other address fails at once, before it leaves the machine, in all four projects.

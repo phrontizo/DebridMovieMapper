@@ -1,7 +1,7 @@
 //! The frame every UI page shares: the head, the navigation bar and, for a signed-in user, the
 //! footer, which links to the About page.
 
-use crate::ui::http::{media_code, safe_back};
+use crate::ui::http::{card_id, media_code, safe_back};
 use crate::ui::model::{is_poster_file, short_date, Card, CardStatus};
 use crate::users::{Role, UserRecord};
 use crate::vfs::MediaType;
@@ -202,11 +202,14 @@ pub(crate) fn list_form(
 
 /// The buttons that change the viewer's own list for a card's title: "Add to my list" for a title
 /// they do not list, else "Keep forever" or "Stop keeping", and "Remove". An unmatched item has
-/// none. They are plain: a grid of titles has no main action.
-fn card_buttons(card: &Card, back: &str) -> Markup {
+/// none. They are plain: a grid of titles has no main action. Each comes back to `page`, the page
+/// the card is on, at the card ([`card_id`]).
+fn card_buttons(card: &Card, page: &str) -> Markup {
     let Some(title) = &card.title_ref else {
         return html! {};
     };
+    let back = format!("{page}#{}", card_id(title));
+    let back = back.as_str();
     html! {
         div.buttons {
             @if !card.on_my_list {
@@ -223,7 +226,10 @@ fn card_buttons(card: &Card, back: &str) -> Markup {
     }
 }
 
-fn card_markup(card: &Card, back: &str) -> Markup {
+/// A card. Its name is one link that holds its year, so that a year that wraps wraps inside it
+/// (finding 41 of the follow-up); an unmatched item's name is no link. A card of a title has the
+/// title's [`card_id`], and `notice`, the notice of a change made from it, under its buttons.
+fn card_markup(card: &Card, page: &str, notice: Option<&Notice>) -> Markup {
     // A poster that is not a poster file is never put in a URL, whoever built the card.
     let poster = card.poster.as_deref().filter(|file| is_poster_file(file));
     let poster_class = if poster.is_some() {
@@ -244,8 +250,13 @@ fn card_markup(card: &Card, back: &str) -> Markup {
         span.fallback { (card.title) }
         (ribbon_mark(&card.status, false))
     };
+    let year = html! {
+        @if let Some(year) = &card.year {
+            " " span.year { "(" (year) ")" }
+        }
+    };
     html! {
-        article class=(class) {
+        article class=(class) id=[card.title_ref.as_ref().map(card_id)] {
             div class=(poster_class) {
                 // The poster leads to the title's page as the name does. The name is the link a
                 // keyboard and a screen reader get, so this one is kept out of their way.
@@ -258,12 +269,9 @@ fn card_markup(card: &Card, back: &str) -> Markup {
             div.info {
                 h3.name {
                     @if let Some(title) = &card.title_ref {
-                        a href=(title_path(title)) { (card.title) }
+                        a href=(title_path(title)) { (card.title) (year) }
                     } @else {
-                        (card.title)
-                    }
-                    @if let Some(year) = &card.year {
-                        " " span.year { "(" (year) ")" }
+                        (card.title) (year)
                     }
                 }
                 // The viewer's progress is the card's main fact, so it comes first; then where
@@ -293,7 +301,10 @@ fn card_markup(card: &Card, back: &str) -> Markup {
                         }
                     }
                 }
-                (card_buttons(card, back))
+                (card_buttons(card, page))
+                @if let Some(notice) = notice {
+                    (notice)
+                }
             }
         }
     }
@@ -310,14 +321,52 @@ pub(crate) fn view_switch() -> Markup {
     }
 }
 
+/// The notice of a change to a list, with the title it is about, so that a page can draw it in
+/// that title's card ([`place_notice`]).
+pub(crate) struct TitleNotice {
+    pub(crate) title: (MediaType, u64),
+    pub(crate) notice: Notice,
+}
+
+/// Where a page draws the notice of a change to a list (finding 42 of the follow-up). When
+/// `cards`, the cards the page draws, hold one of the notice's title, the notice goes in that card
+/// (the second value), and the browser lands there by the card's id, which the change's way back
+/// names. Otherwise it stands under the page's heading (the first value), and the browser stays at
+/// the top, since the id names nothing on the page. Never both.
+pub(crate) fn place_notice<'a>(
+    notice: Option<TitleNotice>,
+    cards: impl IntoIterator<Item = &'a Card>,
+) -> (Option<Notice>, Option<TitleNotice>) {
+    let Some(notice) = notice else {
+        return (None, None);
+    };
+    if cards
+        .into_iter()
+        .any(|card| card.title_ref.as_ref() == Some(&notice.title))
+    {
+        (None, Some(notice))
+    } else {
+        (Some(notice.notice), None)
+    }
+}
+
 /// One list for both views. app.js switches the container between the classes "grid" and "rows".
-/// `back` is where each card's buttons return to; it is kept only when it is a path on this site.
-pub(crate) fn title_list(cards: &[Card], back: &str) -> Markup {
+/// `back` is the page the list is on, where each card's buttons return to; it is kept only when it
+/// is a path on this site, and each card's forms add the card's id as its fragment, so a change
+/// lands on the card it was made from (finding 42 of the follow-up). `notice`, which
+/// [`place_notice`] gives, is drawn in the first card of its title, under its buttons.
+pub(crate) fn title_list(cards: &[Card], back: &str, notice: Option<&TitleNotice>) -> Markup {
     let back = safe_back(Some(back), "/ui/library");
+    let page = back.split_once('#').map_or(back, |(page, _)| page);
+    let noticed = notice.and_then(|n| {
+        cards
+            .iter()
+            .position(|card| card.title_ref.as_ref() == Some(&n.title))
+    });
     html! {
-        div class="titles grid" data-back=(back) {
-            @for card in cards {
-                (card_markup(card, back))
+        div class="titles grid" data-back=(page) {
+            @for (at, card) in cards.iter().enumerate() {
+                (card_markup(card, page, notice.filter(|_| noticed == Some(at)).map(|n| &n.notice)))
             }
         }
     }
@@ -522,6 +571,7 @@ mod tests {
     use crate::ui::model::{Card, CardStatus};
     use crate::ui::test_support::{css_rule, css_rules, CssRule};
     use crate::vfs::MediaType;
+    use maud::Render;
     use std::collections::{BTreeMap, BTreeSet};
 
     fn card(title: &str, poster: Option<&str>) -> Card {
@@ -551,7 +601,7 @@ mod tests {
     #[test]
     fn a_card_on_my_watchlist_names_only_the_others_and_draws_no_initial_of_the_viewer() {
         let shared = card("Alpha", None).on_own_list();
-        let out = title_list(&[shared], "/ui/watchlist").into_string();
+        let out = title_list(&[shared], "/ui/watchlist", None).into_string();
         assert!(
             out.contains(
                 r#"<p class="reason">Kept forever, also on Jo's list</p><p class="detail">1080p BluRay</p><p class="who" aria-hidden="true"><span class="initial">J</span></p>"#
@@ -563,14 +613,171 @@ mod tests {
         alone.kept_by_me = false;
         alone.lister_names = vec!["Sam".into()];
         alone.detail = None;
-        let out = title_list(&[alone.on_own_list()], "/ui/watchlist").into_string();
+        let out = title_list(&[alone.on_own_list()], "/ui/watchlist", None).into_string();
         assert!(!out.contains(r#"class="reason""#), "{out}");
         assert!(!out.contains(r#"class="who""#), "{out}");
         assert!(!out.contains(r#"class="initial""#), "{out}");
         assert!(
-            out.contains(r#"(2010)</span></h3><div class="buttons">"#),
+            out.contains(r#"(2010)</span></a></h3><div class="buttons">"#),
             "{out}"
         );
+    }
+
+    /// Finding 41 of the follow-up: a card's name is one link that holds its year, so one box
+    /// holds both and a year that wraps wraps inside the link. An unmatched item's name is no link,
+    /// and holds its year all the same.
+    #[test]
+    fn a_cards_name_is_one_link_that_holds_its_year() {
+        let out = title_list(&[card("Alpha", None)], "/ui/library", None).into_string();
+        assert!(
+            out.contains(
+                r#"<h3 class="name"><a href="/ui/title/m/1">Alpha <span class="year">(2010)</span></a></h3>"#
+            ),
+            "{out}"
+        );
+        let mut c = card("Bravo", None);
+        c.year = None;
+        let out = title_list(&[c], "/ui/library", None).into_string();
+        assert!(
+            out.contains(r#"<h3 class="name"><a href="/ui/title/m/1">Bravo</a></h3>"#),
+            "{out}"
+        );
+        let mut c = card("Unknown", None);
+        c.title_ref = None;
+        let out = title_list(&[c], "/ui/library", None).into_string();
+        assert!(
+            out.contains(r#"<h3 class="name">Unknown <span class="year">(2010)</span></h3>"#),
+            "{out}"
+        );
+    }
+
+    /// Finding 42 of the follow-up: each card of a title has an id made from the title's key, and
+    /// each of its forms comes back to it, with that id as the fragment of its way back; the list's
+    /// own way back holds none. An unmatched item has no title, so no id and no form.
+    #[test]
+    fn a_card_has_an_id_and_its_forms_come_back_to_it() {
+        let back = "/ui/library?show=mine";
+        let out = title_list(&[card("Alpha", None)], back, None).into_string();
+        assert!(
+            out.contains(r#"<article class="card mine kept" id="card-m-1">"#),
+            "{out}"
+        );
+        let f = forms(&out);
+        assert_eq!(f.len(), 2, "{out}");
+        for form in &f {
+            assert!(
+                form.contains(
+                    r#"<input type="hidden" name="back" value="/ui/library?show=mine#card-m-1">"#
+                ),
+                "{form}"
+            );
+        }
+        assert!(
+            out.contains(r#"data-back="/ui/library?show=mine">"#),
+            "{out}"
+        );
+        // A fragment the page's own way back held gives way to the card's.
+        let out = title_list(&[card("Alpha", None)], "/ui/watchlist#card-m-9", None).into_string();
+        assert!(
+            forms(&out)
+                .iter()
+                .all(|f| f.contains(r#"name="back" value="/ui/watchlist#card-m-1""#)),
+            "{out}"
+        );
+        let mut show = card("Bravo", None);
+        show.title_ref = Some((MediaType::Show, 1396));
+        show.on_my_list = false;
+        show.kept_by_me = false;
+        let out = title_list(&[show], "/ui/search?q=b", None).into_string();
+        assert!(
+            out.contains(r#"<article class="card" id="card-s-1396">"#),
+            "{out}"
+        );
+        assert!(
+            out.contains(r#"name="back" value="/ui/search?q=b#card-s-1396""#),
+            "{out}"
+        );
+        let mut c = card("Unknown", None);
+        c.title_ref = None;
+        let out = title_list(&[c], back, None).into_string();
+        assert!(!out.contains(" id="), "{out}");
+    }
+
+    fn noticed(title: (MediaType, u64), text: &str) -> TitleNotice {
+        TitleNotice {
+            title,
+            notice: Notice::worked(text),
+        }
+    }
+
+    /// Finding 42 of the follow-up: the notice of a change is drawn in the card of its title,
+    /// under the card's buttons, in the markup of a notice, and in no other card; the list draws
+    /// it at most once.
+    #[test]
+    fn the_notice_of_a_change_is_drawn_once_in_its_titles_card_under_its_buttons() {
+        let alpha = card("Alpha", None);
+        let mut bravo = card("Bravo", None);
+        bravo.title_ref = Some((MediaType::Movie, 2));
+        let notice = noticed((MediaType::Movie, 2), "Bravo is kept forever.");
+        let out = title_list(
+            &[alpha.clone(), bravo.clone()],
+            "/ui/library",
+            Some(&notice),
+        )
+        .into_string();
+        assert_eq!(out.matches(r#"role="status""#).count(), 1, "{out}");
+        let bravos = crate::ui::test_support::card_of(&out, r#"id="card-m-2""#);
+        assert!(
+            bravos.ends_with(
+                r#"<button type="submit">Remove</button></form></div><p class="notice good" role="status">Bravo is kept forever.</p></div>"#
+            ),
+            "{bravos}"
+        );
+        // A plain notice keeps its plain markup in a card too.
+        let plain = TitleNotice {
+            title: (MediaType::Movie, 1),
+            notice: Notice::plain("Alpha was already kept forever, so nothing changed."),
+        };
+        let out =
+            title_list(&[alpha.clone(), bravo.clone()], "/ui/library", Some(&plain)).into_string();
+        assert!(
+            crate::ui::test_support::card_of(&out, r#"id="card-m-1""#).contains(
+                r#"<p class="notice" role="status">Alpha was already kept forever, so nothing changed.</p>"#
+            ),
+            "{out}"
+        );
+        // A notice of a title the list has no card of is drawn nowhere in the list.
+        let elsewhere = noticed((MediaType::Show, 2), "Charlie is kept forever.");
+        let out = title_list(&[alpha, bravo], "/ui/library", Some(&elsewhere)).into_string();
+        assert!(!out.contains("notice"), "{out}");
+    }
+
+    /// Finding 42 of the follow-up: a page draws the notice of a change in its title's card when
+    /// it draws one, and under its heading when it does not, never both.
+    #[test]
+    fn a_page_draws_a_notice_in_its_titles_card_or_under_its_heading_never_both() {
+        let alpha = card("Alpha", None);
+        let mut unmatched = card("Unknown", None);
+        unmatched.title_ref = None;
+        let cards = [unmatched, alpha];
+        let (top, in_card) = place_notice(
+            Some(noticed((MediaType::Movie, 1), "Alpha is kept forever.")),
+            &cards,
+        );
+        assert!(top.is_none());
+        assert_eq!(in_card.map(|n| n.title), Some((MediaType::Movie, 1)));
+        // A title of the other kind with the same TMDB id has no card here.
+        let (top, in_card) = place_notice(
+            Some(noticed((MediaType::Show, 1), "Alpha is off your list.")),
+            &cards,
+        );
+        assert!(in_card.is_none());
+        assert_eq!(
+            top.map(|n| n.render().into_string()),
+            Some(r#"<p class="notice good" role="status">Alpha is off your list.</p>"#.to_string())
+        );
+        let (top, in_card) = place_notice(None, &cards);
+        assert!(top.is_none() && in_card.is_none());
     }
 
     /// The viewer's progress is the first line under the title's name, and what is coming of a
@@ -583,14 +790,14 @@ mod tests {
             text: "4 of 10 watched".into(),
         });
         c.coming = Some("S01E05 airs on 3 Dec 2026".into());
-        let out = title_list(&[c], "/ui/watchlist").into_string();
+        let out = title_list(&[c], "/ui/watchlist", None).into_string();
         assert!(
             out.contains(
-                r#"(2010)</span></h3><p class="progress">4 of 10 watched</p><p class="coming">S01E05 airs on 3 Dec 2026</p><p class="reason">"#
+                r#"(2010)</span></a></h3><p class="progress">4 of 10 watched</p><p class="coming">S01E05 airs on 3 Dec 2026</p><p class="reason">"#
             ),
             "{out}"
         );
-        let out = title_list(&[card("Alpha", None)], "/ui/watchlist").into_string();
+        let out = title_list(&[card("Alpha", None)], "/ui/watchlist", None).into_string();
         assert!(!out.contains(r#"class="progress""#), "{out}");
         assert!(!out.contains(r#"class="coming""#), "{out}");
     }
@@ -600,8 +807,9 @@ mod tests {
     /// wait on nothing and carry none.
     #[test]
     fn only_a_cards_add_says_what_it_waits_for() {
-        let words =
-            |c: Card| crate::ui::test_support::busy_words(&title_list(&[c], "/").into_string());
+        let words = |c: Card| {
+            crate::ui::test_support::busy_words(&title_list(&[c], "/", None).into_string())
+        };
         let mut add = card("Alpha", None);
         add.on_my_list = false;
         add.kept_by_me = false;
@@ -628,11 +836,12 @@ mod tests {
     #[test]
     fn a_card_carries_the_buttons_that_change_the_viewers_own_list() {
         let back = "/ui/library?show=mine";
+        // Each form comes back to its card, by the card's id (finding 42 of the follow-up).
         let carries_the_title = |form: &str, media: &str| {
             for part in [
                 format!(r#"<input type="hidden" name="media_type" value="{media}">"#),
                 r#"<input type="hidden" name="tmdb_id" value="1">"#.to_string(),
-                format!(r#"<input type="hidden" name="back" value="{back}">"#),
+                format!(r#"<input type="hidden" name="back" value="{back}#card-{media}-1">"#),
             ] {
                 assert!(form.contains(&part), "{part} in {form}");
             }
@@ -641,7 +850,7 @@ mod tests {
         };
 
         // Kept forever on the viewer's list: stop keeping it, or remove it.
-        let out = title_list(&[card("Alpha", None)], back).into_string();
+        let out = title_list(&[card("Alpha", None)], back, None).into_string();
         let f = forms(&out);
         assert_eq!(f.len(), 2, "{out}");
         assert!(f[0].contains(r#"action="/ui/list/keep""#), "{}", f[0]);
@@ -657,7 +866,7 @@ mod tests {
         let mut c = card("Alpha", None);
         c.kept_by_me = false;
         c.status = CardStatus::Listed;
-        let out = title_list(&[c], back).into_string();
+        let out = title_list(&[c], back, None).into_string();
         let f = forms(&out);
         assert_eq!(f.len(), 2, "{out}");
         assert!(f[0].contains(r#"name="keep" value="1""#), "{}", f[0]);
@@ -669,7 +878,7 @@ mod tests {
         c.title_ref = Some((MediaType::Show, 1));
         c.on_my_list = false;
         c.kept_by_me = false;
-        let out = title_list(&[c], back).into_string();
+        let out = title_list(&[c], back, None).into_string();
         let f = forms(&out);
         assert_eq!(f.len(), 1, "{out}");
         assert!(f[0].contains(r#"action="/ui/list/add""#), "{}", f[0]);
@@ -681,14 +890,14 @@ mod tests {
         c.title_ref = None;
         c.on_my_list = false;
         c.kept_by_me = false;
-        assert!(forms(&title_list(&[c], back).into_string()).is_empty());
+        assert!(forms(&title_list(&[c], back, None).into_string()).is_empty());
 
         // A way back that is not safe is replaced in every form.
-        let out = title_list(&[card("Alpha", None)], "https://evil.example").into_string();
+        let out = title_list(&[card("Alpha", None)], "https://evil.example", None).into_string();
         assert!(!out.contains("evil"), "{out}");
         assert!(forms(&out)
             .iter()
-            .all(|f| f.contains(r#"name="back" value="/ui/library""#)));
+            .all(|f| f.contains(r#"name="back" value="/ui/library#card-m-1""#)));
     }
 
     /// The tests' reader of filled buttons finds one however its class is written: after other
@@ -713,7 +922,8 @@ mod tests {
         not_mine.kept_by_me = false;
         let mut mine = card("Alpha", None);
         mine.kept_by_me = false;
-        let out = title_list(&[card("Kept", None), mine, not_mine], "/ui/library").into_string();
+        let out =
+            title_list(&[card("Kept", None), mine, not_mine], "/ui/library", None).into_string();
         assert!(out.contains(">Add to my list</button>"), "{out}");
         assert_eq!(
             crate::ui::test_support::filled_buttons(&out),
@@ -752,7 +962,7 @@ mod tests {
     fn a_card_shows_the_lines_a_page_adds_to_it() {
         let mut c = card("Alpha", None);
         c.notes = vec!["Watched".into(), "Added by <you>".into()];
-        let out = title_list(&[c], "/ui/watchlist").into_string();
+        let out = title_list(&[c], "/ui/watchlist", None).into_string();
         assert!(out.contains(r#"<p class="note">Watched</p>"#), "{out}");
         assert!(out.contains("Added by &lt;you&gt;"), "{out}");
         assert!(!out.contains("<you>"), "{out}");
@@ -761,7 +971,7 @@ mod tests {
     #[test]
     fn the_list_returns_to_a_safe_path_only() {
         let cards = [card("Alpha", None)];
-        let html = |back| title_list(&cards, back).into_string();
+        let html = |back| title_list(&cards, back, None).into_string();
         assert!(html("/ui/library?show=mine").contains(r#"data-back="/ui/library?show=mine""#));
         for bad in [
             "//evil.example/x",
@@ -778,7 +988,7 @@ mod tests {
 
     #[test]
     fn a_card_shows_its_status_year_reason_quality_and_the_initials_of_who_lists_it() {
-        let out = title_list(&[card("Alpha", Some("a.jpg"))], "/ui/library").into_string();
+        let out = title_list(&[card("Alpha", Some("a.jpg"))], "/ui/library", None).into_string();
         for part in [
             "Alpha",
             "2010",
@@ -798,7 +1008,7 @@ mod tests {
     /// `title`, which only a resting pointer would show.
     #[test]
     fn a_card_names_who_lists_it_in_its_text_and_its_initials_are_decoration() {
-        let out = title_list(&[card("Alpha", None)], "/ui/library").into_string();
+        let out = title_list(&[card("Alpha", None)], "/ui/library", None).into_string();
         assert!(
             out.contains(r#"<p class="reason">On your list and Jo's, kept forever</p>"#),
             "{out}"
@@ -827,7 +1037,7 @@ mod tests {
     fn a_title_and_a_name_are_escaped() {
         let mut c = card("<b>x</b>", Some("a.jpg"));
         c.lister_names = vec!["<i>Sam</i>".into()];
-        let out = title_list(&[c], "/ui/library").into_string();
+        let out = title_list(&[c], "/ui/library", None).into_string();
         assert!(!out.contains("<b>x"), "{out}");
         assert!(!out.contains("<i>Sam"), "{out}");
         assert!(out.contains("&lt;b&gt;x&lt;/b&gt;"), "{out}");
@@ -835,22 +1045,22 @@ mod tests {
 
     #[test]
     fn a_card_links_its_name_to_the_titles_page() {
-        let out = title_list(&[card("Alpha", None)], "/ui/library").into_string();
+        let out = title_list(&[card("Alpha", None)], "/ui/library", None).into_string();
         assert!(
-            out.contains(r#"<a href="/ui/title/m/1">Alpha</a>"#),
+            out.contains(r#"<a href="/ui/title/m/1">Alpha <span class="year">(2010)</span></a>"#),
             "{out}"
         );
         let mut c = card("Bravo", None);
         c.title_ref = Some((MediaType::Show, 7));
-        let out = title_list(&[c], "/ui/library").into_string();
+        let out = title_list(&[c], "/ui/library", None).into_string();
         assert!(
-            out.contains(r#"<a href="/ui/title/s/7">Bravo</a>"#),
+            out.contains(r#"<a href="/ui/title/s/7">Bravo <span class="year">(2010)</span></a>"#),
             "{out}"
         );
         // An unmatched item has no page.
         let mut c = card("Unknown", None);
         c.title_ref = None;
-        let out = title_list(&[c], "/ui/library").into_string();
+        let out = title_list(&[c], "/ui/library", None).into_string();
         assert!(!out.contains("/ui/title/"), "{out}");
     }
 
@@ -860,13 +1070,13 @@ mod tests {
     #[test]
     fn a_card_links_its_poster_to_the_titles_page() {
         const LINK: &str = r#"<a href="/ui/title/m/1" tabindex="-1" aria-hidden="true">"#;
-        let out = title_list(&[card("Alpha", Some("a.jpg"))], "/ui/library").into_string();
+        let out = title_list(&[card("Alpha", Some("a.jpg"))], "/ui/library", None).into_string();
         assert!(
             out.contains(&format!(r#"<div class="poster">{LINK}<img "#)),
             "{out}"
         );
         // The plain block of a title with no poster links too, and so does the ribbon over it.
-        let out = title_list(&[card("Alpha", None)], "/ui/library").into_string();
+        let out = title_list(&[card("Alpha", None)], "/ui/library", None).into_string();
         assert!(
             out.contains(&format!(
                 r#"<div class="poster noposter">{LINK}<span class="fallback">Alpha</span><span class="ribbon"#
@@ -876,7 +1086,7 @@ mod tests {
         // An unmatched item has no page, so its poster is no link.
         let mut c = card("Unknown", Some("a.jpg"));
         c.title_ref = None;
-        let out = title_list(&[c], "/ui/library").into_string();
+        let out = title_list(&[c], "/ui/library", None).into_string();
         assert!(out.contains(r#"<div class="poster"><img "#), "{out}");
         assert!(!out.contains("<a "), "{out}");
     }
@@ -1167,6 +1377,25 @@ mod tests {
         );
     }
 
+    /// Finding 41 of the follow-up: on the Settings page after a move has finished, the form of
+    /// "Dismiss" keeps from the box below it the space a section keeps from what follows it.
+    #[test]
+    fn the_dismiss_of_a_finished_move_keeps_a_sections_space_from_what_follows() {
+        let rules = css_rules(crate::ui::APP_CSS);
+        let section = css_rule(&rules, ".settings section");
+        assert!(
+            section
+                .declarations()
+                .contains(&("margin", "0 0 var(--space-5)")),
+            "{}",
+            section.body
+        );
+        assert_eq!(
+            css_rule(&rules, ".settings form.dismiss").declarations(),
+            [("margin", "0 0 var(--space-5)")]
+        );
+    }
+
     /// Round 1, C-I2: the controls of a row, the search box and its button, or a users row's
     /// select or password box and its button, stretch to the height of the line they share, so
     /// they line up.
@@ -1304,7 +1533,7 @@ mod tests {
             );
             let mut c = card("Alpha", None);
             c.status = status;
-            let out = title_list(&[c], "/ui/library").into_string();
+            let out = title_list(&[c], "/ui/library", None).into_string();
             assert!(out.contains(&format!(">{words}</span>")), "{out}");
             wording::assert_wording(&out);
         }
@@ -1448,6 +1677,7 @@ mod tests {
         );
         let spacing = |p: &str| {
             p.starts_with("margin")
+                || p.starts_with("scroll-margin")
                 || p.starts_with("padding")
                 || p.ends_with("gap")
                 || ["top", "right", "bottom", "left", "inset"].contains(&p)
@@ -1574,7 +1804,8 @@ mod tests {
             }
         }
         // A link is drawn inline, which a least height does not reach, so each link that stands
-        // alone is a box of its own, its words in the middle.
+        // alone is a box of its own, its words in the middle; a card's name is a block, its words
+        // at the top of the card's text (finding 41 of the follow-up).
         for link in PRESSED
             .split(", ")
             .filter(|s| s.ends_with(" a") || s == &".pill")
@@ -1583,6 +1814,21 @@ mod tests {
                 .iter()
                 .find(|r| r.at.is_empty() && r.selects(link) && r.body.contains("display"))
                 .unwrap_or_else(|| panic!("{link} has no display of its own"));
+            if link == ".titles .name a" {
+                assert_eq!(
+                    (rule.selector_list().as_str(), rule.declarations()),
+                    (
+                        ".titles .name a",
+                        vec![
+                            ("display", "block"),
+                            ("color", "inherit"),
+                            ("text-decoration", "none")
+                        ]
+                    ),
+                    "{link}"
+                );
+                continue;
+            }
             assert!(
                 rule.declarations().contains(&("display", "inline-flex"))
                     && rule.declarations().contains(&("align-items", "center")),
@@ -1603,6 +1849,69 @@ mod tests {
                 "{apart}"
             );
         }
+    }
+
+    /// Finding 41 of the follow-up: a card's name is one box as high as a target, the link a block
+    /// that holds the year, its words at the top of the card's text; an unmatched item's name, which
+    /// is no link, is a box of the same least height, so the names of one row start on one line and
+    /// so do the lines under them. In the rows, the small poster starts at the top of the row's
+    /// text (task 9's last review).
+    #[test]
+    fn a_cards_name_is_one_box_as_high_as_a_target_with_its_words_at_the_top() {
+        let rules = css_rules(crate::ui::APP_CSS);
+        assert!(
+            css_rule(&rules, ".titles .name")
+                .declarations()
+                .contains(&("min-height", "var(--target-mouse)")),
+            "{}",
+            css_rule(&rules, ".titles .name").body
+        );
+        assert!(
+            rules.iter().any(|r| r.at == THUMB
+                && r.selector_list() == ".titles .name"
+                && r.declarations() == [("min-height", "var(--target-thumb)")]),
+            ".titles .name in {THUMB}"
+        );
+        // No rule centres the name's words in its box any more.
+        for rule in &rules {
+            if rule.selects(".titles .name a") || rule.selects(".titles .name") {
+                assert!(
+                    !rule.body.contains("align-items") && !rule.body.contains("inline-flex"),
+                    "{}: {}",
+                    rule.selectors,
+                    rule.body
+                );
+            }
+        }
+        let rows = css_rule(&rules, ".titles.rows .card");
+        assert!(
+            rows.declarations().contains(&("align-items", "start")),
+            "{}",
+            rows.body
+        );
+    }
+
+    /// Finding 42 of the follow-up: a card the browser lands on stands a step of the spacing scale
+    /// below the window's edge, and the notice drawn in a card is a notice, in the card's small
+    /// text, with spaces of the scale and no colour of its own.
+    #[test]
+    fn a_card_lands_a_step_below_the_window_and_its_notice_keeps_to_the_scales() {
+        let rules = css_rules(crate::ui::APP_CSS);
+        assert!(
+            css_rule(&rules, ".titles .card")
+                .declarations()
+                .contains(&("scroll-margin-top", "var(--space-4)")),
+            "{}",
+            css_rule(&rules, ".titles .card").body
+        );
+        assert_eq!(
+            css_rule(&rules, ".titles .notice").declarations(),
+            [
+                ("margin", "var(--space-2) 0 0"),
+                ("padding", "var(--space-1) var(--space-2)"),
+                ("font-size", "var(--size-small)")
+            ]
+        );
     }
 
     /// Finding 9: a refused field shows its mark, an edge and a one-pixel outline in the problem
@@ -1846,7 +2155,7 @@ mod tests {
     #[test]
     fn a_poster_that_is_not_a_poster_file_shows_the_plain_block() {
         for bad in ["../x.jpg", "a/b.jpg", "a.gif", "", "x.jpg?y=1"] {
-            let out = title_list(&[card("Alpha", Some(bad))], "/ui/library").into_string();
+            let out = title_list(&[card("Alpha", Some(bad))], "/ui/library", None).into_string();
             assert!(!out.contains("<img"), "{bad}: {out}");
             assert!(out.contains("poster noposter"), "{bad}: {out}");
         }

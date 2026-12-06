@@ -284,11 +284,10 @@ p.alone > a,
 }
 
 /* A link that can be pressed on its own is a box, which a least height reaches, with its words in
-   the middle. */
+   the middle; a card's name is a block of its own (below). */
 .bar nav a,
 .pill,
 footer a,
-.titles .name a,
 table.list td > a,
 .actions > a,
 p.alone > a,
@@ -679,6 +678,12 @@ code {
   align-self: flex-start;
 }
 
+/* "Dismiss", under the line of a finished move, keeps the space a section keeps from what follows
+   it, so it does not touch the box below. */
+.settings form.dismiss {
+  margin: 0 0 var(--space-5);
+}
+
 /* The fields of one group of settings, on the Settings page and on setup's connections and
    settings screens alike: their rules hang off this one class, so a field is drawn the same
    wherever it is. */
@@ -870,8 +875,11 @@ code {
   font-weight: 600;
 }
 
+/* A change made from a card lands on it, a step below the window's edge rather than flush under
+   it. */
 .titles .card {
   position: relative;
+  scroll-margin-top: var(--space-4);
 }
 
 .titles .poster {
@@ -951,11 +959,22 @@ code {
   background: var(--accent);
 }
 
+/* A card's name is one box as high as a target, the link and the year inside it, its words at the
+   top of the card's text, so that a year that wraps wraps with the name, inside the link. An
+   unmatched item's name, which is no link, has a box of the same height, so the names of one row
+   start on one line and so do the lines under them. */
 .titles .name {
+  min-height: var(--target-mouse);
   margin: 0;
   font-size: var(--size-small);
   line-height: 1.3;
   overflow-wrap: anywhere;
+}
+
+@media (pointer: coarse), (max-width: 40rem) {
+  .titles .name {
+    min-height: var(--target-thumb);
+  }
 }
 
 .titles .year {
@@ -1023,12 +1042,13 @@ code {
   display: none;
 }
 
-/* The rows: a small poster, then the name and the reason written out. */
+/* The rows: a small poster, then the name and the reason written out. The poster starts at the top
+   of the row's text, however many lines the text has. */
 .titles.rows .card {
   display: grid;
   grid-template-columns: 3rem 1fr;
   gap: var(--space-3);
-  align-items: center;
+  align-items: start;
   padding: var(--space-2) 0;
   border-bottom: 1px solid var(--border);
 }
@@ -1073,6 +1093,14 @@ code {
   font-size: var(--size-mark);
 }
 
+/* The notice of a change made from a card, drawn in that card under its buttons, where the
+   browser lands: a notice's sentence, edge and colours, in the card's small text. */
+.titles .notice {
+  margin: var(--space-2) 0 0;
+  padding: var(--space-1) var(--space-2);
+  font-size: var(--size-small);
+}
+
 /* The watchlist page: the titles that left the list lately, each line the title's name and then
    what became of it, dimmed. */
 .left {
@@ -1105,8 +1133,10 @@ code {
   font-weight: 600;
 }
 
-/* A card's name links to the title's page. */
+/* A card's name links to the title's page: a block, so that it is the whole line of the heading
+   and its least height reaches it with its words at the top. */
 .titles .name a {
+  display: block;
   color: inherit;
   text-decoration: none;
 }

@@ -46,67 +46,67 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Button "Grid" | nothing |  | /ui/library | "Library" | Done: shows the titles in its view |
 | Button "Rows" | nothing |  | /ui/library | "Library" | Done: shows the titles in its view |
 | Link "Deep Field Fetching" (Deep Field (2025), hidden from a screen reader) | GET /ui/title/s/204 | 200 | /ui/title/s/204 | "Deep Field (2025)" | Done: shows the page it names |
-| Link "Deep Field" (Deep Field (2025)) | GET /ui/title/s/204 | 200 | /ui/title/s/204 | "Deep Field (2025)" | Done: shows the page it names |
-| Button "Keep forever" (Deep Field (2025)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=s.204 | "Library"; notice: "Deep Field is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (Deep Field (2025)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=s.204 | "Library"; notice: "Deep Field is off your list." | Done: says the title is off the list |
+| Link "Deep Field (2025)" (Deep Field (2025)) | GET /ui/title/s/204 | 200 | /ui/title/s/204 | "Deep Field (2025)" | Done: shows the page it names |
+| Button "Keep forever" (Deep Field (2025)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=s.204#card-s-204 | "Library"; notice: "Deep Field is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Deep Field (2025)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=s.204#card-s-204 | "Library"; notice: "Deep Field is off your list." | Done: says the title is off the list |
 | Link "Evergreen Kept" (Evergreen (2012), hidden from a screen reader) | GET /ui/title/m/105 | 200 | /ui/title/m/105 | "Evergreen (2012)" | Done: shows the page it names |
-| Link "Evergreen" (Evergreen (2012)) | GET /ui/title/m/105 | 200 | /ui/title/m/105 | "Evergreen (2012)" | Done: shows the page it names |
-| Button "Stop keeping" (Evergreen (2012)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=unkept&title=m.105 | "Library"; notice: "Evergreen is no longer kept forever." | Done: says the title is no longer kept forever |
-| Button "Remove" (Evergreen (2012)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.105 | "Library"; notice: "Evergreen is off your list." | Done: says the title is off the list |
+| Link "Evergreen (2012)" (Evergreen (2012)) | GET /ui/title/m/105 | 200 | /ui/title/m/105 | "Evergreen (2012)" | Done: shows the page it names |
+| Button "Stop keeping" (Evergreen (2012)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=unkept&title=m.105#card-m-105 | "Library"; notice: "Evergreen is no longer kept forever." | Done: says the title is no longer kept forever |
+| Button "Remove" (Evergreen (2012)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.105#card-m-105 | "Library"; notice: "Evergreen is off your list." | Done: says the title is off the list |
 | Link "Far Meadow Cannot be fetched" (Far Meadow (2019), hidden from a screen reader) | GET /ui/title/s/206 | 200 | /ui/title/s/206 | "Far Meadow (2019)" | Done: shows the page it names |
-| Link "Far Meadow" (Far Meadow (2019)) | GET /ui/title/s/206 | 200 | /ui/title/s/206 | "Far Meadow (2019)" | Done: shows the page it names |
-| Button "Keep forever" (Far Meadow (2019)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=s.206 | "Library"; notice: "Far Meadow is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (Far Meadow (2019)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=s.206 | "Library"; notice: "Far Meadow is off your list." | Done: says the title is off the list |
+| Link "Far Meadow (2019)" (Far Meadow (2019)) | GET /ui/title/s/206 | 200 | /ui/title/s/206 | "Far Meadow (2019)" | Done: shows the page it names |
+| Button "Keep forever" (Far Meadow (2019)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=s.206#card-s-206 | "Library"; notice: "Far Meadow is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Far Meadow (2019)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=s.206#card-s-206 | "Library"; notice: "Far Meadow is off your list." | Done: says the title is off the list |
 | Link "Harbour Lights" (Harbour Lights (2014), hidden from a screen reader) | GET /ui/title/s/201 | 200 | /ui/title/s/201 | "Harbour Lights (2014)" | Done: shows the page it names |
-| Link "Harbour Lights" (Harbour Lights (2014)) | GET /ui/title/s/201 | 200 | /ui/title/s/201 | "Harbour Lights (2014)" | Done: shows the page it names |
-| Button "Keep forever" (Harbour Lights (2014)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=s.201 | "Library"; notice: "Harbour Lights is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (Harbour Lights (2014)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=s.201 | "Library"; notice: "Harbour Lights is off your list." | Done: says the title is off the list |
+| Link "Harbour Lights (2014)" (Harbour Lights (2014)) | GET /ui/title/s/201 | 200 | /ui/title/s/201 | "Harbour Lights (2014)" | Done: shows the page it names |
+| Button "Keep forever" (Harbour Lights (2014)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=s.201#card-s-201 | "Library"; notice: "Harbour Lights is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Harbour Lights (2014)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=s.201#card-s-201 | "Library"; notice: "Harbour Lights is off your list." | Done: says the title is off the list |
 | Link "Lost Signal Not found yet" (Lost Signal (2003), hidden from a screen reader) | GET /ui/title/m/104 | 200 | /ui/title/m/104 | "Lost Signal (2003)" | Done: shows the page it names |
-| Link "Lost Signal" (Lost Signal (2003)) | GET /ui/title/m/104 | 200 | /ui/title/m/104 | "Lost Signal (2003)" | Done: shows the page it names |
-| Button "Keep forever" (Lost Signal (2003)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.104 | "Library"; notice: "Lost Signal is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (Lost Signal (2003)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.104 | "Library"; notice: "Lost Signal is off your list." | Done: says the title is off the list |
+| Link "Lost Signal (2003)" (Lost Signal (2003)) | GET /ui/title/m/104 | 200 | /ui/title/m/104 | "Lost Signal (2003)" | Done: shows the page it names |
+| Button "Keep forever" (Lost Signal (2003)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.104#card-m-104 | "Library"; notice: "Lost Signal is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Lost Signal (2003)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.104#card-m-104 | "Library"; notice: "Lost Signal is off your list." | Done: says the title is off the list |
 | Link "Low Tide" (Low Tide, hidden from a screen reader) | GET /ui/title/m/111 | 200 | /ui/title/m/111 | "Low Tide" | Done: shows the page it names |
 | Link "Low Tide" (Low Tide) | GET /ui/title/m/111 | 200 | /ui/title/m/111 | "Low Tide" | Done: shows the page it names |
-| Button "Keep forever" (Low Tide) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.111 | "Library"; notice: "Low Tide is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (Low Tide) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.111 | "Library"; notice: "Low Tide is off your list." | Done: says the title is off the list |
+| Button "Keep forever" (Low Tide) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.111#card-m-111 | "Library"; notice: "Low Tide is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Low Tide) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.111#card-m-111 | "Library"; notice: "Low Tide is off your list." | Done: says the title is off the list |
 | Link "Night Ferry" (Night Ferry (2015), hidden from a screen reader) | GET /ui/title/m/110 | 200 | /ui/title/m/110 | "Night Ferry (2015)" | Done: shows the page it names |
-| Link "Night Ferry" (Night Ferry (2015)) | GET /ui/title/m/110 | 200 | /ui/title/m/110 | "Night Ferry (2015)" | Done: shows the page it names |
-| Button "Keep forever" (Night Ferry (2015)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.110 | "Library"; notice: "Night Ferry is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (Night Ferry (2015)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.110 | "Library"; notice: "Night Ferry is off your list." | Done: says the title is off the list |
+| Link "Night Ferry (2015)" (Night Ferry (2015)) | GET /ui/title/m/110 | 200 | /ui/title/m/110 | "Night Ferry (2015)" | Done: shows the page it names |
+| Button "Keep forever" (Night Ferry (2015)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.110#card-m-110 | "Library"; notice: "Night Ferry is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Night Ferry (2015)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.110#card-m-110 | "Library"; notice: "Night Ferry is off your list." | Done: says the title is off the list |
 | Link "Northern Lights Leaving {date}" (Northern Lights (2016), hidden from a screen reader) | GET /ui/title/m/102 | 200 | /ui/title/m/102 | "Northern Lights (2016)" | Done: shows the page it names |
-| Link "Northern Lights" (Northern Lights (2016)) | GET /ui/title/m/102 | 200 | /ui/title/m/102 | "Northern Lights (2016)" | Done: shows the page it names |
-| Button "Add to my list" (Northern Lights (2016)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=back&title=m.102 | "Library"; notice: "Northern Lights is back on your list." | Done: says the title is on the list |
+| Link "Northern Lights (2016)" (Northern Lights (2016)) | GET /ui/title/m/102 | 200 | /ui/title/m/102 | "Northern Lights (2016)" | Done: shows the page it names |
+| Button "Add to my list" (Northern Lights (2016)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=back&title=m.102#card-m-102 | "Library"; notice: "Northern Lights is back on your list." | Done: says the title is on the list |
 | Link "Paper Kites Waiting" (Paper Kites (2021), hidden from a screen reader) | GET /ui/title/m/103 | 200 | /ui/title/m/103 | "Paper Kites (2021)" | Done: shows the page it names |
-| Link "Paper Kites" (Paper Kites (2021)) | GET /ui/title/m/103 | 200 | /ui/title/m/103 | "Paper Kites (2021)" | Done: shows the page it names |
-| Button "Add to my list" (Paper Kites (2021)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.103 | "Library"; notice: "Paper Kites is on your list." | Done: says the title is on the list |
+| Link "Paper Kites (2021)" (Paper Kites (2021)) | GET /ui/title/m/103 | 200 | /ui/title/m/103 | "Paper Kites (2021)" | Done: shows the page it names |
+| Button "Add to my list" (Paper Kites (2021)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.103#card-m-103 | "Library"; notice: "Paper Kites is on your list." | Done: says the title is on the list |
 | Link "Slow Rivers Kept" (Slow Rivers (2022), hidden from a screen reader) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
-| Link "Slow Rivers" (Slow Rivers (2022)) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
-| Button "Keep forever" (Slow Rivers (2022)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=s.202 | "Library"; notice: "Slow Rivers is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (Slow Rivers (2022)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=s.202 | "Library"; notice: "Slow Rivers is off your list." | Done: says the title is off the list |
+| Link "Slow Rivers (2022)" (Slow Rivers (2022)) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
+| Button "Keep forever" (Slow Rivers (2022)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=s.202#card-s-202 | "Library"; notice: "Slow Rivers is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Slow Rivers (2022)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=s.202#card-s-202 | "Library"; notice: "Slow Rivers is off your list." | Done: says the title is off the list |
 | Link "Small Hours" (Small Hours (2020), hidden from a screen reader) | GET /ui/title/m/108 | 200 | /ui/title/m/108 | "Small Hours (2020)" | Done: shows the page it names |
-| Link "Small Hours" (Small Hours (2020)) | GET /ui/title/m/108 | 200 | /ui/title/m/108 | "Small Hours (2020)" | Done: shows the page it names |
-| Button "Add to my list" (Small Hours (2020)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.108 | "Library"; notice: "Small Hours is on your list." | Done: says the title is on the list |
+| Link "Small Hours (2020)" (Small Hours (2020)) | GET /ui/title/m/108 | 200 | /ui/title/m/108 | "Small Hours (2020)" | Done: shows the page it names |
+| Button "Add to my list" (Small Hours (2020)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.108#card-m-108 | "Library"; notice: "Small Hours is on your list." | Done: says the title is on the list |
 | Link "Static" (Static (2018), hidden from a screen reader) | GET /ui/title/m/109 | 200 | /ui/title/m/109 | "Static (2018)" | Done: shows the page it names |
-| Link "Static" (Static (2018)) | GET /ui/title/m/109 | 200 | /ui/title/m/109 | "Static (2018)" | Done: shows the page it names |
-| Button "Keep forever" (Static (2018)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.109 | "Library"; notice: "Static is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (Static (2018)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.109 | "Library"; notice: "Static is off your list." | Done: says the title is off the list |
+| Link "Static (2018)" (Static (2018)) | GET /ui/title/m/109 | 200 | /ui/title/m/109 | "Static (2018)" | Done: shows the page it names |
+| Button "Keep forever" (Static (2018)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.109#card-m-109 | "Library"; notice: "Static is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Static (2018)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.109#card-m-109 | "Library"; notice: "Static is off your list." | Done: says the title is off the list |
 | Link "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every…" (The Extraordinarily Long and Winding Chronicle of the Family…, hidden from a screen reader) | GET /ui/title/m/107 | 200 | /ui/title/m/107 | "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives (2017)" | Done: shows the page it names |
 | Link "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every…" (The Extraordinarily Long and Winding Chronicle of the Family…) | GET /ui/title/m/107 | 200 | /ui/title/m/107 | "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives (2017)" | Done: shows the page it names |
-| Button "Add to my list" (The Extraordinarily Long and Winding Chronicle of the Family…) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.107 | "Library"; notice: "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives is on your list." | Done: says the title is on the list |
+| Button "Add to my list" (The Extraordinarily Long and Winding Chronicle of the Family…) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.107#card-m-107 | "Library"; notice: "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives is on your list." | Done: says the title is on the list |
 | Link "The Lighthouse Trilogy Collection" (The Lighthouse Trilogy (2001), hidden from a screen reader) | GET /ui/title/m/106 | 200 | /ui/title/m/106 | "The Lighthouse Trilogy (2001)" | Done: shows the page it names |
-| Link "The Lighthouse Trilogy" (The Lighthouse Trilogy (2001)) | GET /ui/title/m/106 | 200 | /ui/title/m/106 | "The Lighthouse Trilogy (2001)" | Done: shows the page it names |
-| Button "Add to my list" (The Lighthouse Trilogy (2001)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.106 | "Library"; notice: "The Lighthouse Trilogy is on your list." | Done: says the title is on the list |
+| Link "The Lighthouse Trilogy (2001)" (The Lighthouse Trilogy (2001)) | GET /ui/title/m/106 | 200 | /ui/title/m/106 | "The Lighthouse Trilogy (2001)" | Done: shows the page it names |
+| Button "Add to my list" (The Lighthouse Trilogy (2001)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.106#card-m-106 | "Library"; notice: "The Lighthouse Trilogy is on your list." | Done: says the title is on the list |
 | Link "The Quiet Harbour" (The Quiet Harbour (2019), hidden from a screen reader) | GET /ui/title/m/101 | 200 | /ui/title/m/101 | "The Quiet Harbour (2019)" | Done: shows the page it names |
-| Link "The Quiet Harbour" (The Quiet Harbour (2019)) | GET /ui/title/m/101 | 200 | /ui/title/m/101 | "The Quiet Harbour (2019)" | Done: shows the page it names |
-| Button "Keep forever" (The Quiet Harbour (2019)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.101 | "Library"; notice: "The Quiet Harbour is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (The Quiet Harbour (2019)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.101 | "Library"; notice: "The Quiet Harbour is off your list." | Done: says the title is off the list |
+| Link "The Quiet Harbour (2019)" (The Quiet Harbour (2019)) | GET /ui/title/m/101 | 200 | /ui/title/m/101 | "The Quiet Harbour (2019)" | Done: shows the page it names |
+| Button "Keep forever" (The Quiet Harbour (2019)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.101#card-m-101 | "Library"; notice: "The Quiet Harbour is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (The Quiet Harbour (2019)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=m.101#card-m-101 | "Library"; notice: "The Quiet Harbour is off your list." | Done: says the title is off the list |
 | Link "Tidewater" (Tidewater (2024), hidden from a screen reader) | GET /ui/title/s/205 | 200 | /ui/title/s/205 | "Tidewater (2024)" | Done: shows the page it names |
-| Link "Tidewater" (Tidewater (2024)) | GET /ui/title/s/205 | 200 | /ui/title/s/205 | "Tidewater (2024)" | Done: shows the page it names |
-| Button "Keep forever" (Tidewater (2024)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=s.205 | "Library"; notice: "Tidewater is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (Tidewater (2024)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=s.205 | "Library"; notice: "Tidewater is off your list." | Done: says the title is off the list |
+| Link "Tidewater (2024)" (Tidewater (2024)) | GET /ui/title/s/205 | 200 | /ui/title/s/205 | "Tidewater (2024)" | Done: shows the page it names |
+| Button "Keep forever" (Tidewater (2024)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=s.205#card-s-205 | "Library"; notice: "Tidewater is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Tidewater (2024)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=s.205#card-s-205 | "Library"; notice: "Tidewater is off your list." | Done: says the title is off the list |
 | Link "Winter Line" (Winter Line (2023), hidden from a screen reader) | GET /ui/title/s/203 | 200 | /ui/title/s/203 | "Winter Line (2023)" | Done: shows the page it names |
-| Link "Winter Line" (Winter Line (2023)) | GET /ui/title/s/203 | 200 | /ui/title/s/203 | "Winter Line (2023)" | Done: shows the page it names |
-| Button "Add to my list" (Winter Line (2023)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=s.203 | "Library"; notice: "Winter Line is on your list." | Done: says the title is on the list |
+| Link "Winter Line (2023)" (Winter Line (2023)) | GET /ui/title/s/203 | 200 | /ui/title/s/203 | "Winter Line (2023)" | Done: shows the page it names |
+| Button "Add to my list" (Winter Line (2023)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=s.203#card-s-203 | "Library"; notice: "Winter Line is on your list." | Done: says the title is on the list |
 | Link "About" (footer) | GET /ui/about | 200 | /ui/about | "About" | Done: shows the page it names |
 
 ## library-leaving
@@ -124,8 +124,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 | Button "Grid" | nothing |  | /ui/library?show=leaving | "Library" | Done: shows the titles in its view |
 | Button "Rows" | nothing |  | /ui/library?show=leaving | "Library" | Done: shows the titles in its view |
 | Link "Northern Lights Leaving {date}" (Northern Lights (2016), hidden from a screen reader) | GET /ui/title/m/102 | 200 | /ui/title/m/102 | "Northern Lights (2016)" | Done: shows the page it names |
-| Link "Northern Lights" (Northern Lights (2016)) | GET /ui/title/m/102 | 200 | /ui/title/m/102 | "Northern Lights (2016)" | Done: shows the page it names |
-| Button "Add to my list" (Northern Lights (2016)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?show=leaving&did=back&title=m.102 | "Library"; notice: "Northern Lights is back on your list." | Done: says the title is on the list |
+| Link "Northern Lights (2016)" (Northern Lights (2016)) | GET /ui/title/m/102 | 200 | /ui/title/m/102 | "Northern Lights (2016)" | Done: shows the page it names |
+| Button "Add to my list" (Northern Lights (2016)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?show=leaving&did=back&title=m.102#card-m-102 | "Library"; notice: "Northern Lights is back on your list." | Done: says the title is on the list |
 
 ## watchlist
 
@@ -137,50 +137,50 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 | Button "Grid" | nothing |  | /ui/watchlist | "My watchlist" | Done: shows the titles in its view |
 | Button "Rows" | nothing |  | /ui/watchlist | "My watchlist" | Done: shows the titles in its view |
 | Link "Slow Rivers Kept" (Slow Rivers (2022), hidden from a screen reader) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
-| Link "Slow Rivers" (Slow Rivers (2022)) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
-| Button "Keep forever" (Slow Rivers (2022)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.202 | "My watchlist"; notice: "Slow Rivers is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (Slow Rivers (2022)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.202 | "My watchlist"; notice: "Slow Rivers is off your list." | Done: says the title is off the list |
+| Link "Slow Rivers (2022)" (Slow Rivers (2022)) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
+| Button "Keep forever" (Slow Rivers (2022)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.202#card-s-202 | "My watchlist"; notice: "Slow Rivers is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Slow Rivers (2022)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.202#card-s-202 | "My watchlist"; notice: "Slow Rivers is off your list." | Done: says the title is off the list |
 | Link "Night Ferry" (Night Ferry (2015), hidden from a screen reader) | GET /ui/title/m/110 | 200 | /ui/title/m/110 | "Night Ferry (2015)" | Done: shows the page it names |
-| Link "Night Ferry" (Night Ferry (2015)) | GET /ui/title/m/110 | 200 | /ui/title/m/110 | "Night Ferry (2015)" | Done: shows the page it names |
-| Button "Keep forever" (Night Ferry (2015)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.110 | "My watchlist"; notice: "Night Ferry is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (Night Ferry (2015)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.110 | "My watchlist"; notice: "Night Ferry is off your list." | Done: says the title is off the list |
+| Link "Night Ferry (2015)" (Night Ferry (2015)) | GET /ui/title/m/110 | 200 | /ui/title/m/110 | "Night Ferry (2015)" | Done: shows the page it names |
+| Button "Keep forever" (Night Ferry (2015)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.110#card-m-110 | "My watchlist"; notice: "Night Ferry is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Night Ferry (2015)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.110#card-m-110 | "My watchlist"; notice: "Night Ferry is off your list." | Done: says the title is off the list |
 | Link "Tidewater" (Tidewater (2024), hidden from a screen reader) | GET /ui/title/s/205 | 200 | /ui/title/s/205 | "Tidewater (2024)" | Done: shows the page it names |
-| Link "Tidewater" (Tidewater (2024)) | GET /ui/title/s/205 | 200 | /ui/title/s/205 | "Tidewater (2024)" | Done: shows the page it names |
-| Button "Keep forever" (Tidewater (2024)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.205 | "My watchlist"; notice: "Tidewater is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (Tidewater (2024)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.205 | "My watchlist"; notice: "Tidewater is off your list." | Done: says the title is off the list |
+| Link "Tidewater (2024)" (Tidewater (2024)) | GET /ui/title/s/205 | 200 | /ui/title/s/205 | "Tidewater (2024)" | Done: shows the page it names |
+| Button "Keep forever" (Tidewater (2024)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.205#card-s-205 | "My watchlist"; notice: "Tidewater is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Tidewater (2024)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.205#card-s-205 | "My watchlist"; notice: "Tidewater is off your list." | Done: says the title is off the list |
 | Link "Deep Field Fetching" (Deep Field (2025), hidden from a screen reader) | GET /ui/title/s/204 | 200 | /ui/title/s/204 | "Deep Field (2025)" | Done: shows the page it names |
-| Link "Deep Field" (Deep Field (2025)) | GET /ui/title/s/204 | 200 | /ui/title/s/204 | "Deep Field (2025)" | Done: shows the page it names |
-| Button "Keep forever" (Deep Field (2025)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.204 | "My watchlist"; notice: "Deep Field is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (Deep Field (2025)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.204 | "My watchlist"; notice: "Deep Field is off your list." | Done: says the title is off the list |
+| Link "Deep Field (2025)" (Deep Field (2025)) | GET /ui/title/s/204 | 200 | /ui/title/s/204 | "Deep Field (2025)" | Done: shows the page it names |
+| Button "Keep forever" (Deep Field (2025)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.204#card-s-204 | "My watchlist"; notice: "Deep Field is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Deep Field (2025)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.204#card-s-204 | "My watchlist"; notice: "Deep Field is off your list." | Done: says the title is off the list |
 | Link "Low Tide" (Low Tide, hidden from a screen reader) | GET /ui/title/m/111 | 200 | /ui/title/m/111 | "Low Tide" | Done: shows the page it names |
 | Link "Low Tide" (Low Tide) | GET /ui/title/m/111 | 200 | /ui/title/m/111 | "Low Tide" | Done: shows the page it names |
-| Button "Keep forever" (Low Tide) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.111 | "My watchlist"; notice: "Low Tide is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (Low Tide) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.111 | "My watchlist"; notice: "Low Tide is off your list." | Done: says the title is off the list |
+| Button "Keep forever" (Low Tide) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.111#card-m-111 | "My watchlist"; notice: "Low Tide is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Low Tide) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.111#card-m-111 | "My watchlist"; notice: "Low Tide is off your list." | Done: says the title is off the list |
 | Link "Far Meadow Cannot be fetched" (Far Meadow (2019), hidden from a screen reader) | GET /ui/title/s/206 | 200 | /ui/title/s/206 | "Far Meadow (2019)" | Done: shows the page it names |
-| Link "Far Meadow" (Far Meadow (2019)) | GET /ui/title/s/206 | 200 | /ui/title/s/206 | "Far Meadow (2019)" | Done: shows the page it names |
-| Button "Keep forever" (Far Meadow (2019)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.206 | "My watchlist"; notice: "Far Meadow is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (Far Meadow (2019)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.206 | "My watchlist"; notice: "Far Meadow is off your list." | Done: says the title is off the list |
+| Link "Far Meadow (2019)" (Far Meadow (2019)) | GET /ui/title/s/206 | 200 | /ui/title/s/206 | "Far Meadow (2019)" | Done: shows the page it names |
+| Button "Keep forever" (Far Meadow (2019)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.206#card-s-206 | "My watchlist"; notice: "Far Meadow is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Far Meadow (2019)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.206#card-s-206 | "My watchlist"; notice: "Far Meadow is off your list." | Done: says the title is off the list |
 | Link "Lost Signal Not found yet" (Lost Signal (2003), hidden from a screen reader) | GET /ui/title/m/104 | 200 | /ui/title/m/104 | "Lost Signal (2003)" | Done: shows the page it names |
-| Link "Lost Signal" (Lost Signal (2003)) | GET /ui/title/m/104 | 200 | /ui/title/m/104 | "Lost Signal (2003)" | Done: shows the page it names |
-| Button "Keep forever" (Lost Signal (2003)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.104 | "My watchlist"; notice: "Lost Signal is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (Lost Signal (2003)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.104 | "My watchlist"; notice: "Lost Signal is off your list." | Done: says the title is off the list |
+| Link "Lost Signal (2003)" (Lost Signal (2003)) | GET /ui/title/m/104 | 200 | /ui/title/m/104 | "Lost Signal (2003)" | Done: shows the page it names |
+| Button "Keep forever" (Lost Signal (2003)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.104#card-m-104 | "My watchlist"; notice: "Lost Signal is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Lost Signal (2003)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.104#card-m-104 | "My watchlist"; notice: "Lost Signal is off your list." | Done: says the title is off the list |
 | Link "Static" (Static (2018), hidden from a screen reader) | GET /ui/title/m/109 | 200 | /ui/title/m/109 | "Static (2018)" | Done: shows the page it names |
-| Link "Static" (Static (2018)) | GET /ui/title/m/109 | 200 | /ui/title/m/109 | "Static (2018)" | Done: shows the page it names |
-| Button "Keep forever" (Static (2018)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.109 | "My watchlist"; notice: "Static is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (Static (2018)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.109 | "My watchlist"; notice: "Static is off your list." | Done: says the title is off the list |
+| Link "Static (2018)" (Static (2018)) | GET /ui/title/m/109 | 200 | /ui/title/m/109 | "Static (2018)" | Done: shows the page it names |
+| Button "Keep forever" (Static (2018)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.109#card-m-109 | "My watchlist"; notice: "Static is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Static (2018)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.109#card-m-109 | "My watchlist"; notice: "Static is off your list." | Done: says the title is off the list |
 | Link "The Quiet Harbour" (The Quiet Harbour (2019), hidden from a screen reader) | GET /ui/title/m/101 | 200 | /ui/title/m/101 | "The Quiet Harbour (2019)" | Done: shows the page it names |
-| Link "The Quiet Harbour" (The Quiet Harbour (2019)) | GET /ui/title/m/101 | 200 | /ui/title/m/101 | "The Quiet Harbour (2019)" | Done: shows the page it names |
-| Button "Keep forever" (The Quiet Harbour (2019)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.101 | "My watchlist"; notice: "The Quiet Harbour is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (The Quiet Harbour (2019)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.101 | "My watchlist"; notice: "The Quiet Harbour is off your list." | Done: says the title is off the list |
+| Link "The Quiet Harbour (2019)" (The Quiet Harbour (2019)) | GET /ui/title/m/101 | 200 | /ui/title/m/101 | "The Quiet Harbour (2019)" | Done: shows the page it names |
+| Button "Keep forever" (The Quiet Harbour (2019)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.101#card-m-101 | "My watchlist"; notice: "The Quiet Harbour is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (The Quiet Harbour (2019)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.101#card-m-101 | "My watchlist"; notice: "The Quiet Harbour is off your list." | Done: says the title is off the list |
 | Link "Evergreen Kept" (Evergreen (2012), hidden from a screen reader) | GET /ui/title/m/105 | 200 | /ui/title/m/105 | "Evergreen (2012)" | Done: shows the page it names |
-| Link "Evergreen" (Evergreen (2012)) | GET /ui/title/m/105 | 200 | /ui/title/m/105 | "Evergreen (2012)" | Done: shows the page it names |
-| Button "Stop keeping" (Evergreen (2012)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=unkept&title=m.105 | "My watchlist"; notice: "Evergreen is no longer kept forever." | Done: says the title is no longer kept forever |
-| Button "Remove" (Evergreen (2012)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.105 | "My watchlist"; notice: "Evergreen is off your list." | Done: says the title is off the list |
+| Link "Evergreen (2012)" (Evergreen (2012)) | GET /ui/title/m/105 | 200 | /ui/title/m/105 | "Evergreen (2012)" | Done: shows the page it names |
+| Button "Stop keeping" (Evergreen (2012)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=unkept&title=m.105#card-m-105 | "My watchlist"; notice: "Evergreen is no longer kept forever." | Done: says the title is no longer kept forever |
+| Button "Remove" (Evergreen (2012)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.105#card-m-105 | "My watchlist"; notice: "Evergreen is off your list." | Done: says the title is off the list |
 | Link "Harbour Lights" (Harbour Lights (2014), hidden from a screen reader) | GET /ui/title/s/201 | 200 | /ui/title/s/201 | "Harbour Lights (2014)" | Done: shows the page it names |
-| Link "Harbour Lights" (Harbour Lights (2014)) | GET /ui/title/s/201 | 200 | /ui/title/s/201 | "Harbour Lights (2014)" | Done: shows the page it names |
-| Button "Keep forever" (Harbour Lights (2014)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.201 | "My watchlist"; notice: "Harbour Lights is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (Harbour Lights (2014)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.201 | "My watchlist"; notice: "Harbour Lights is off your list." | Done: says the title is off the list |
-| Button "Put back" (Northern Lights You removed it on {date}. It is on no list…) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=back&title=m.102 | "My watchlist"; notice: "Northern Lights is back on your list." | Done: says the title is on the list |
+| Link "Harbour Lights (2014)" (Harbour Lights (2014)) | GET /ui/title/s/201 | 200 | /ui/title/s/201 | "Harbour Lights (2014)" | Done: shows the page it names |
+| Button "Keep forever" (Harbour Lights (2014)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.201#card-s-201 | "My watchlist"; notice: "Harbour Lights is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Harbour Lights (2014)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.201#card-s-201 | "My watchlist"; notice: "Harbour Lights is off your list." | Done: says the title is off the list |
+| Button "Put back" (Northern Lights You removed it on {date}. It is on no list…) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=back&title=m.102#card-m-102 | "My watchlist"; notice: "Northern Lights is back on your list." | Done: says the title is on the list |
 
 ## search
 
@@ -202,22 +202,22 @@ Its frame, the navigation with "Sign out" and the footer, is the same 8 controls
 | Button "Grid" | nothing |  | /ui/search?q=harbour | "Search" | Done: shows the titles in its view |
 | Button "Rows" | nothing |  | /ui/search?q=harbour | "Search" | Done: shows the titles in its view |
 | Link "The Quiet Harbour" (The Quiet Harbour (2019), hidden from a screen reader) | GET /ui/title/m/101 | 200 | /ui/title/m/101 | "The Quiet Harbour (2019)" | Done: shows the page it names |
-| Link "The Quiet Harbour" (The Quiet Harbour (2019)) | GET /ui/title/m/101 | 200 | /ui/title/m/101 | "The Quiet Harbour (2019)" | Done: shows the page it names |
-| Button "Keep forever" (The Quiet Harbour (2019)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/search?q=harbour&did=kept&title=m.101 | "Search"; notice: "The Quiet Harbour is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (The Quiet Harbour (2019)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/search?q=harbour&did=removed&title=m.101 | "Search"; notice: "The Quiet Harbour is off your list." | Done: says the title is off the list |
+| Link "The Quiet Harbour (2019)" (The Quiet Harbour (2019)) | GET /ui/title/m/101 | 200 | /ui/title/m/101 | "The Quiet Harbour (2019)" | Done: shows the page it names |
+| Button "Keep forever" (The Quiet Harbour (2019)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/search?q=harbour&did=kept&title=m.101#card-m-101 | "Search"; notice: "The Quiet Harbour is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (The Quiet Harbour (2019)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/search?q=harbour&did=removed&title=m.101#card-m-101 | "Search"; notice: "The Quiet Harbour is off your list." | Done: says the title is off the list |
 | Link "Harbour Master Not in the library" (Harbour Master (2018), hidden from a screen reader) | GET /ui/title/m/301 | 200 | /ui/title/m/301 | "Harbour Master (2018)" | Done: shows the page it names |
-| Link "Harbour Master" (Harbour Master (2018)) | GET /ui/title/m/301 | 200 | /ui/title/m/301 | "Harbour Master (2018)" | Done: shows the page it names |
-| Button "Add to my list" (Harbour Master (2018)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/search?q=harbour&did=added&title=m.301 | "Search"; notice: "Harbour Master is on your list." | Done: says the title is on the list |
+| Link "Harbour Master (2018)" (Harbour Master (2018)) | GET /ui/title/m/301 | 200 | /ui/title/m/301 | "Harbour Master (2018)" | Done: shows the page it names |
+| Button "Add to my list" (Harbour Master (2018)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/search?q=harbour&did=added&title=m.301#card-m-301 | "Search"; notice: "Harbour Master is on your list." | Done: says the title is on the list |
 | Link "Harbour Lights" (Harbour Lights (2014), hidden from a screen reader) | GET /ui/title/s/201 | 200 | /ui/title/s/201 | "Harbour Lights (2014)" | Done: shows the page it names |
-| Link "Harbour Lights" (Harbour Lights (2014)) | GET /ui/title/s/201 | 200 | /ui/title/s/201 | "Harbour Lights (2014)" | Done: shows the page it names |
-| Button "Keep forever" (Harbour Lights (2014)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/search?q=harbour&did=kept&title=s.201 | "Search"; notice: "Harbour Lights is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (Harbour Lights (2014)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/search?q=harbour&did=removed&title=s.201 | "Search"; notice: "Harbour Lights is off your list." | Done: says the title is off the list |
+| Link "Harbour Lights (2014)" (Harbour Lights (2014)) | GET /ui/title/s/201 | 200 | /ui/title/s/201 | "Harbour Lights (2014)" | Done: shows the page it names |
+| Button "Keep forever" (Harbour Lights (2014)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/search?q=harbour&did=kept&title=s.201#card-s-201 | "Search"; notice: "Harbour Lights is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Harbour Lights (2014)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/search?q=harbour&did=removed&title=s.201#card-s-201 | "Search"; notice: "Harbour Lights is off your list." | Done: says the title is off the list |
 | Link "A Harbour in Winter Not in the library" (A Harbour in Winter (2020), hidden from a screen reader) | GET /ui/title/s/302 | 200 | /ui/title/s/302 | "A Harbour in Winter (2020)" | Done: shows the page it names |
-| Link "A Harbour in Winter" (A Harbour in Winter (2020)) | GET /ui/title/s/302 | 200 | /ui/title/s/302 | "A Harbour in Winter (2020)" | Done: shows the page it names |
-| Button "Add to my list" (A Harbour in Winter (2020)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/search?q=harbour&did=added&title=s.302 | "Search"; notice: "A Harbour in Winter is on your list." | Done: says the title is on the list |
+| Link "A Harbour in Winter (2020)" (A Harbour in Winter (2020)) | GET /ui/title/s/302 | 200 | /ui/title/s/302 | "A Harbour in Winter (2020)" | Done: shows the page it names |
+| Button "Add to my list" (A Harbour in Winter (2020)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/search?q=harbour&did=added&title=s.302#card-s-302 | "Search"; notice: "A Harbour in Winter is on your list." | Done: says the title is on the list |
 | Link "Harbour of Glass Not in the library" (Harbour of Glass (1998), hidden from a screen reader) | GET /ui/title/m/303 | 200 | /ui/title/m/303 | "Harbour of Glass (1998)" | Done: shows the page it names |
-| Link "Harbour of Glass" (Harbour of Glass (1998)) | GET /ui/title/m/303 | 200 | /ui/title/m/303 | "Harbour of Glass (1998)" | Done: shows the page it names |
-| Button "Add to my list" (Harbour of Glass (1998)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/search?q=harbour&did=added&title=m.303 | "Search"; notice: "Harbour of Glass is on your list." | Done: says the title is on the list |
+| Link "Harbour of Glass (1998)" (Harbour of Glass (1998)) | GET /ui/title/m/303 | 200 | /ui/title/m/303 | "Harbour of Glass (1998)" | Done: shows the page it names |
+| Button "Add to my list" (Harbour of Glass (1998)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/search?q=harbour&did=added&title=m.303#card-m-303 | "Search"; notice: "Harbour of Glass is on your list." | Done: says the title is on the list |
 
 ## search-none
 
@@ -584,29 +584,29 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Button "Grid" | nothing |  | /ui/watchlist | "My watchlist" | Done: shows the titles in its view |
 | Button "Rows" | nothing |  | /ui/watchlist | "My watchlist" | Done: shows the titles in its view |
 | Link "Paper Kites Waiting" (Paper Kites (2021), hidden from a screen reader) | GET /ui/title/m/103 | 200 | /ui/title/m/103 | "Paper Kites (2021)" | Done: shows the page it names |
-| Link "Paper Kites" (Paper Kites (2021)) | GET /ui/title/m/103 | 200 | /ui/title/m/103 | "Paper Kites (2021)" | Done: shows the page it names |
-| Button "Keep forever" (Paper Kites (2021)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.103 | "My watchlist"; notice: "Paper Kites is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (Paper Kites (2021)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.103 | "My watchlist"; notice: "Paper Kites is off your list." | Done: says the title is off the list |
+| Link "Paper Kites (2021)" (Paper Kites (2021)) | GET /ui/title/m/103 | 200 | /ui/title/m/103 | "Paper Kites (2021)" | Done: shows the page it names |
+| Button "Keep forever" (Paper Kites (2021)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.103#card-m-103 | "My watchlist"; notice: "Paper Kites is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Paper Kites (2021)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.103#card-m-103 | "My watchlist"; notice: "Paper Kites is off your list." | Done: says the title is off the list |
 | Link "Far Meadow Cannot be fetched" (Far Meadow (2019), hidden from a screen reader) | GET /ui/title/s/206 | 200 | /ui/title/s/206 | "Far Meadow (2019)" | Done: shows the page it names |
-| Link "Far Meadow" (Far Meadow (2019)) | GET /ui/title/s/206 | 200 | /ui/title/s/206 | "Far Meadow (2019)" | Done: shows the page it names |
-| Button "Keep forever" (Far Meadow (2019)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.206 | "My watchlist"; notice: "Far Meadow is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (Far Meadow (2019)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.206 | "My watchlist"; notice: "Far Meadow is off your list." | Done: says the title is off the list |
+| Link "Far Meadow (2019)" (Far Meadow (2019)) | GET /ui/title/s/206 | 200 | /ui/title/s/206 | "Far Meadow (2019)" | Done: shows the page it names |
+| Button "Keep forever" (Far Meadow (2019)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.206#card-s-206 | "My watchlist"; notice: "Far Meadow is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Far Meadow (2019)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.206#card-s-206 | "My watchlist"; notice: "Far Meadow is off your list." | Done: says the title is off the list |
 | Link "Small Hours" (Small Hours (2020), hidden from a screen reader) | GET /ui/title/m/108 | 200 | /ui/title/m/108 | "Small Hours (2020)" | Done: shows the page it names |
-| Link "Small Hours" (Small Hours (2020)) | GET /ui/title/m/108 | 200 | /ui/title/m/108 | "Small Hours (2020)" | Done: shows the page it names |
-| Button "Keep forever" (Small Hours (2020)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.108 | "My watchlist"; notice: "Small Hours is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (Small Hours (2020)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.108 | "My watchlist"; notice: "Small Hours is off your list." | Done: says the title is off the list |
+| Link "Small Hours (2020)" (Small Hours (2020)) | GET /ui/title/m/108 | 200 | /ui/title/m/108 | "Small Hours (2020)" | Done: shows the page it names |
+| Button "Keep forever" (Small Hours (2020)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.108#card-m-108 | "My watchlist"; notice: "Small Hours is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Small Hours (2020)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.108#card-m-108 | "My watchlist"; notice: "Small Hours is off your list." | Done: says the title is off the list |
 | Link "The Quiet Harbour" (The Quiet Harbour (2019), hidden from a screen reader) | GET /ui/title/m/101 | 200 | /ui/title/m/101 | "The Quiet Harbour (2019)" | Done: shows the page it names |
-| Link "The Quiet Harbour" (The Quiet Harbour (2019)) | GET /ui/title/m/101 | 200 | /ui/title/m/101 | "The Quiet Harbour (2019)" | Done: shows the page it names |
-| Button "Keep forever" (The Quiet Harbour (2019)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.101 | "My watchlist"; notice: "The Quiet Harbour is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (The Quiet Harbour (2019)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.101 | "My watchlist"; notice: "The Quiet Harbour is off your list." | Done: says the title is off the list |
+| Link "The Quiet Harbour (2019)" (The Quiet Harbour (2019)) | GET /ui/title/m/101 | 200 | /ui/title/m/101 | "The Quiet Harbour (2019)" | Done: shows the page it names |
+| Button "Keep forever" (The Quiet Harbour (2019)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=m.101#card-m-101 | "My watchlist"; notice: "The Quiet Harbour is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (The Quiet Harbour (2019)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=m.101#card-m-101 | "My watchlist"; notice: "The Quiet Harbour is off your list." | Done: says the title is off the list |
 | Link "Winter Line" (Winter Line (2023), hidden from a screen reader) | GET /ui/title/s/203 | 200 | /ui/title/s/203 | "Winter Line (2023)" | Done: shows the page it names |
-| Link "Winter Line" (Winter Line (2023)) | GET /ui/title/s/203 | 200 | /ui/title/s/203 | "Winter Line (2023)" | Done: shows the page it names |
-| Button "Keep forever" (Winter Line (2023)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.203 | "My watchlist"; notice: "Winter Line is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (Winter Line (2023)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.203 | "My watchlist"; notice: "Winter Line is off your list." | Done: says the title is off the list |
+| Link "Winter Line (2023)" (Winter Line (2023)) | GET /ui/title/s/203 | 200 | /ui/title/s/203 | "Winter Line (2023)" | Done: shows the page it names |
+| Button "Keep forever" (Winter Line (2023)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=kept&title=s.203#card-s-203 | "My watchlist"; notice: "Winter Line is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (Winter Line (2023)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.203#card-s-203 | "My watchlist"; notice: "Winter Line is off your list." | Done: says the title is off the list |
 | Link "Slow Rivers Kept" (Slow Rivers (2022), hidden from a screen reader) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
-| Link "Slow Rivers" (Slow Rivers (2022)) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
-| Button "Stop keeping" (Slow Rivers (2022)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=unkept&title=s.202 | "My watchlist"; notice: "Slow Rivers is no longer kept forever." | Done: says the title is no longer kept forever |
-| Button "Remove" (Slow Rivers (2022)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.202 | "My watchlist"; notice: "Slow Rivers is off your list." | Done: says the title is off the list |
+| Link "Slow Rivers (2022)" (Slow Rivers (2022)) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
+| Button "Stop keeping" (Slow Rivers (2022)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/watchlist?did=unkept&title=s.202#card-s-202 | "My watchlist"; notice: "Slow Rivers is no longer kept forever." | Done: says the title is no longer kept forever |
+| Button "Remove" (Slow Rivers (2022)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/watchlist?did=removed&title=s.202#card-s-202 | "My watchlist"; notice: "Slow Rivers is off your list." | Done: says the title is off the list |
 | Link "About" (footer) | GET /ui/about | 200 | /ui/about | "About" | Done: shows the page it names |
 
 ## title-listed-member

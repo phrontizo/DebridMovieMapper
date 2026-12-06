@@ -365,7 +365,7 @@ The navigation has My watchlist, Library, Search and, for an admin, Users, Finis
 - Library lists every title the library holds and every listed title, with the filters "Films", "Shows", "On my list" and "Leaving".
   A library or a filter with nothing to show says why, and where a search is the next step it links to Search.
   Each card shows a poster, a status, the reason, which names the users who list the title (such as "On your list and Jo's, being fetched", "On your list and on James's and Jo's" with two others or more, or "On your list and Jo's, kept forever by Jo" for a title Jo keeps and you do not), and their initials; in rows it also shows the quality of the best copy.
-  The poster and the name both open the title's page.
+  The poster and the name, with its year, both open the title's page.
   A switch changes between a grid of posters and rows, and the browser remembers the choice.
 - On a phone, every button, field, filter and tick, and every link that stands on its own outside a sentence, is at least 44 pixels high, and two buttons side by side stand 8 pixels apart.
   A title's page puts its name, a small poster and "Add to my list" on the first screen, and the users page and setup's tables of users and titles show a box for each user or title.
@@ -411,6 +411,7 @@ The navigation has My watchlist, Library, Search and, for an admin, Users, Finis
 - A button whose form waits on another service says what it is doing until the answer comes, such as "Searching…" while TMDB is asked or "Testing the connections…" on setup's connections screen, growing to fit those words if it must, and a second press sends nothing.
   A title's page says "Checking what can be fetched…" while it asks.
 - A change on the users page, a save on the Settings page, "Take these off the lists" on the Finished titles page and a change to a list come back with a line under the page's heading that says what it did, in green when it was done and plain when nothing changed.
+  A change to a list made from a card, or with "Put back", comes back to that card instead, wherever it is on the page, with the line in the card under its buttons; when the change took the card off the page, as removing a title does on My watchlist, the page comes back at its top with the line under the heading.
   A save on the Settings page that would change nothing saves nothing and says so, and one that names another debrid account or another Jellyfin server first asks you to confirm the move.
   The line of a list change or of the users page is shown only while it is still true, so a reload or the back button after a later change, or a link someone sends you, does not say a title is on your list when it has left it.
   A change to a list, from a card, a title's page or "Put back", names the title: "Northern Lights is on your list.", "Northern Lights is back on your list.", "Northern Lights is off your list.", "Northern Lights is kept forever." or "Northern Lights is no longer kept forever.", with "Jo's list" in place of "your list" when an admin changes Jo's; one that changed nothing says "Northern Lights was already on your list, so nothing changed.", "Northern Lights is not on your list, so nothing changed.", "Northern Lights was already kept forever, so nothing changed." or "Northern Lights was not kept forever, so nothing changed.".

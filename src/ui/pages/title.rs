@@ -568,7 +568,8 @@ fn holds_lines(
 /// its status line says so already, and a listed title whose check, here or kept from an earlier
 /// one, found no IMDB id is drawn the same way. What a list change made here did, from the page's own
 /// `query` ([`super::watchlist::list_notice`], judged against the library the page loaded), stands
-/// under the title's name.
+/// under the title's name: the page draws no card, so the notice is never in one, and its forms'
+/// way back names none.
 async fn show(
     ctx: &Ctx,
     title: (MediaType, u64),
@@ -588,7 +589,9 @@ async fn show(
             );
         }
     };
-    let notice = super::watchlist::list_notice(ctx, query, &library).await;
+    let notice = super::watchlist::list_notice(ctx, query, &library)
+        .await
+        .map(|n| n.notice);
     let store = &ctx.app.store;
     let record = ensure_title_for_page(
         store,
@@ -2780,6 +2783,53 @@ mod tests {
             why_lines(&body),
             vec![format!(
                 "On your list since {}, added here.",
+                short_date(10)
+            )]
+        );
+        reads_as_a_page_should(&body);
+    }
+
+    /// Another lister's line under "Who lists it" says how far they have got in the words of the
+    /// progress line, so a show Jo stopped partway through its first episode, with none finished,
+    /// names the episode, as the progress line has since round 1 of task 9 (W-M2), where it said
+    /// "Partway through an episode".
+    #[tokio::test]
+    async fn another_listers_line_names_the_episode_they_stopped_in() {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        let store = &r.store;
+        let jo = person(store, "Jo", Role::User).await;
+        let show = TitleRecord {
+            title: "Bravo".into(),
+            status: Some(ShowStatus::Returning),
+            episode_count: Some(8),
+            aired_episode_count: Some(8),
+            fetched_at: crate::now_unix_secs(),
+            details_version: crate::titles::TITLE_DETAILS_VERSION,
+            ..Default::default()
+        };
+        store.put_title(MediaType::Show, 2, show).await.unwrap();
+        listed(store, &jo, (MediaType::Show, 2), EntryOrigin::Ui, 10).await;
+        let paused = WatchUpdate {
+            media_type: MediaType::Show,
+            tmdb_id: 2,
+            item: ItemWatch {
+                season: 1,
+                episode: 1,
+                played: false,
+                position_secs: 600,
+                last_played_at: Some(1_000),
+            },
+        };
+        store
+            .merge_watch(jo.id.clone(), vec![paused])
+            .await
+            .unwrap();
+        let (status, body) = r.page("/ui/title/s/2").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            why_lines(&body),
+            vec![format!(
+                "On Jo's list since {}, added here. Partway through S01E01.",
                 short_date(10)
             )]
         );

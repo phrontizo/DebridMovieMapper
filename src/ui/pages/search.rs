@@ -10,7 +10,7 @@ use super::message;
 use crate::store::Store;
 use crate::titles::TitleRecord;
 use crate::tmdb_client::{SearchOutcome, TmdbSearchResult};
-use crate::ui::html::{layout, title_list, view_switch, Nav, Notice};
+use crate::ui::html::{layout, place_notice, title_list, view_switch, Nav, Notice};
 use crate::ui::http::{page, Form};
 use crate::ui::model::{load_library, poster_file, reason_text, Card, CardStatus, Library};
 use crate::ui::Ctx;
@@ -189,7 +189,9 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         if form.as_ref().is_some_and(|f| f.get("did").is_some()) {
             match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
                 Ok(library) => {
-                    notice = super::watchlist::list_notice(&ctx, req.uri().query(), &library).await;
+                    notice = super::watchlist::list_notice(&ctx, req.uri().query(), &library)
+                        .await
+                        .map(|n| n.notice);
                 }
                 Err(e) => warn!("The search page could not read the library for a notice: {e}"),
             }
@@ -201,14 +203,19 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         Err(e) => return library_unreadable(&ctx, &e),
     };
     let notice = super::watchlist::list_notice(&ctx, req.uri().query(), &library).await;
-    let notice = notice.as_ref();
     let tmdb = &ctx.app.tmdb_client;
     let (movies, shows) = tokio::join!(
         tmdb.search_movie(&query, None),
         tmdb.search_tv(&query, None)
     );
     let (SearchOutcome::Results(movies), SearchOutcome::Results(shows)) = (movies, shows) else {
-        return search_page(&ctx, notice, &query, html! { p.problem { (UNAVAILABLE) } });
+        let notice = notice.map(|n| n.notice);
+        return search_page(
+            &ctx,
+            notice.as_ref(),
+            &query,
+            html! { p.problem { (UNAVAILABLE) } },
+        );
     };
     let hits = merged(movies, shows);
     if store_stubs(&ctx.app.store, &hits).await {
@@ -219,18 +226,27 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         };
     }
     if hits.is_empty() {
-        return search_page(&ctx, notice, &query, html! { p.dim { (NO_MATCH) } });
+        let notice = notice.map(|n| n.notice);
+        return search_page(
+            &ctx,
+            notice.as_ref(),
+            &query,
+            html! { p.dim { (NO_MATCH) } },
+        );
     }
     let cards: Vec<Card> = hits.iter().map(|hit| card_for(hit, &library)).collect();
     let encoded: String = form_urlencoded::byte_serialize(query.as_bytes()).collect();
     let back = format!("/ui/search?q={encoded}");
+    // In the card of the change's title when the results hold it, else under the heading
+    // (finding 42 of the follow-up).
+    let (notice, in_card) = place_notice(notice, &cards);
     search_page(
         &ctx,
-        notice,
+        notice.as_ref(),
         &query,
         html! {
             div.toolbar { (view_switch()) }
-            (title_list(&cards, &back))
+            (title_list(&cards, &back, in_card.as_ref()))
         },
     )
 }
@@ -503,7 +519,8 @@ mod tests {
         for part in [
             r#"name="media_type" value="m""#,
             r#"name="tmdb_id" value="10""#,
-            r#"name="back" value="/ui/search?q=movie""#,
+            // The way back ends with the card's id (finding 42 of the follow-up).
+            r#"name="back" value="/ui/search?q=movie#card-m-10""#,
             "Add to my list",
         ] {
             assert!(form.contains(part), "{part} in {form}");
@@ -685,6 +702,44 @@ mod tests {
         assert!(f.asked().is_empty(), "{:?}", f.asked());
     }
 
+    /// Finding 42 of the follow-up: the search page draws the notice of a change made from a
+    /// result in that result's card, under its buttons. With nothing searched for there are no
+    /// cards, and the notice stands under the heading. Never both.
+    #[tokio::test]
+    async fn the_search_page_draws_a_notice_in_its_results_card_or_under_its_heading() {
+        let f = fixture(fake_tmdb(Some(MOVIE), Some(SHOW)).await).await;
+        let sam = f
+            .store
+            .all_users()
+            .await
+            .into_iter()
+            .find(|u| u.name == "Sam")
+            .unwrap();
+        // The library's record names the film, so the page says "film" as the pages do.
+        title(&f.store, MediaType::Movie, 10, "Film Hit", None).await;
+        list(&f.store, &sam, MediaType::Movie, 10, false).await;
+        let notice = r#"<p class="notice good" role="status">Film Hit is on your list.</p>"#;
+        let (status, body) = f.get("/ui/search?q=hit&did=added&title=m.10").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.matches(r#"role="status""#).count(), 1, "{body}");
+        assert!(
+            !body.contains(r#"<h1>Search</h1><p class="notice"#),
+            "{body}"
+        );
+        let hit = crate::ui::test_support::card_of(&body, r#"id="card-m-10""#);
+        assert!(
+            hit.ends_with(&format!(
+                r#"<button type="submit">Remove</button></form></div>{notice}</div>"#
+            )),
+            "{hit}"
+        );
+        assert_wording(&body);
+        let (status, body) = f.get("/ui/search?did=added&title=m.10").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.matches(r#"role="status""#).count(), 1, "{body}");
+        assert!(body.contains(&format!("<h1>Search</h1>{notice}")), "{body}");
+    }
+
     #[tokio::test]
     async fn the_back_value_round_trips_for_a_query_with_a_space_ampersand_quote_and_hash() {
         let f = fixture(fake_tmdb(Some(MOVIE), Some(r#"{"results":[]}"#)).await).await;
@@ -694,10 +749,14 @@ mod tests {
         let marker = r#"name="back" value=""#;
         let at = body.find(marker).expect("a back field") + marker.len();
         let back = &body[at..at + body[at..].find('"').unwrap()];
-        assert!(back.starts_with("/ui/search?q="), "{back}");
-        assert!(!back.contains(['&', '"', '#', ' ']), "{back}");
-        // Following it returns to the same search.
-        let (status, again) = f.get(back).await;
+        // The way back ends with the id of the result's card (finding 42 of the follow-up), after
+        // a query that holds none of the characters that would end it early.
+        let (search, card) = back.split_once('#').expect("a card's id");
+        assert_eq!(card, "card-m-10", "{back}");
+        assert!(search.starts_with("/ui/search?q="), "{back}");
+        assert!(!search.contains(['&', '"', '#', ' ']), "{back}");
+        // Following it, as a browser does without its fragment, returns to the same search.
+        let (status, again) = f.get(search).await;
         assert_eq!(status, StatusCode::OK);
         assert!(again.contains(r#"value="a b&amp;c&quot;d#e""#), "{again}");
         // The list's own safe_back accepts it, so the add comes back here.

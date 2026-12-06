@@ -558,9 +558,14 @@ pub(crate) mod test_support {
                     .split(r#"<h3 class="name">"#)
                     .skip(1)
                     .map(|h3| {
-                        // The name is the text of the link in the heading.
-                        let name = h3.split("</a>").next().unwrap();
-                        name.rsplit('>').next().unwrap().to_string()
+                        // The name is the text of the link in the heading, before the year the
+                        // link holds (finding 41 of the follow-up).
+                        let link = h3.split("</a>").next().unwrap();
+                        let text = &link[link.find('>').unwrap() + 1..];
+                        text.split(r#" <span class="year">"#)
+                            .next()
+                            .unwrap()
+                            .to_string()
                     })
                     .collect();
                 (heading, names)

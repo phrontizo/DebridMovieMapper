@@ -128,6 +128,7 @@ Everything that can be pressed has a least height, in one of two tokens:
 - 2.75 rem (`--target-thumb`), 44 pixels, on a screen under 40 rem wide or under a finger (`pointer: coarse`): 44 pixels is the smallest a thumb presses without missing, and the audit asked for it.
 
 The two hold for a button, a text box, a select, a navigation link, a filter, the view switch, the label of a tick, and a link that stands alone outside a sentence, such as a card's name, the users table's Remove or the footer's About.
+A card's name is one box as high as a target, with the year inside the link and the words at the top of the box, so that a year wraps with its name and the name starts where the card's text starts; an unmatched item's name, which is no link, has a box of the same height, so that the names of one row start on one line and so do the lines under them (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 A target gets its height from that least height and its padding, never from a larger text, so the type scale stays as it is.
 A button that waits on another service keeps at least the width and the height it has at rest, and grows to hold its waiting words.
 The script sets that width and height from code at the press, so that the page keeps no room for words a person may never see.
@@ -165,6 +166,11 @@ The content security policy lets no font come from another host, a font served f
   Inside a group the title played most recently comes first, under "Up to date" the show whose next episode airs soonest, and under "Not started" the title put on the list most recently, since a tracker leads with what to watch next and the alphabet says nothing of that.
   A card of a show under way says where the viewer stopped, "Last watched S01E06" or "Partway through S01E07", in the place where a card of a show they are up to date with says what airs next, since a person picking a show up again wants the episode they are up to.
   Every card there is the viewer's, so it names only the others who list the title and draws only their initials, and a plain title nobody else lists has no such line: the line is there to tell a family member who else wants the title (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
+- A change to a list made from a card brings the person back to that card, since on a phone a library of a few hundred titles is a long way to scroll back.
+  The browser lands on the card by its id, a step of the spacing scale below the window's edge, and the notice is drawn in the card under its buttons, where the press was made, in a notice's colours and the card's small text.
+  When the change took the card off the page, as a removal does on My watchlist, the notice stands under the heading, where every other page draws its notice, and the page opens at its top, since there is no card to come back to.
+  A title's page has no cards, so its notice stays under the name (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
+- In the rows, a card's small poster starts at the top of the card's text, level with the name, so that beside a card of six lines it does not float in the middle of the row (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 - On a screen under 36 rem, a title's page puts its name across the width, then a poster 7 rem wide beside the lines about the title and the add button, then the overview, so that the name, those lines and the button are on the first screen of a phone, a very long name included.
   The poster keeps its ribbon, which wraps inside it.
 - On a wider screen the poster stands at the left, and the name, the lines about the title, the add button and the overview follow one another at its right.

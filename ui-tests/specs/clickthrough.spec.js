@@ -219,14 +219,16 @@ const onLoopback = (address) => {
 };
 
 /**
- * An address as the record keeps it: its path and query, each user's id as the user's name and
- * any other user's id as `{id}`, and the value of each query field the walk typed as `…`.
+ * An address as the record keeps it: its path, query and fragment, such as the card a list change
+ * lands on, each user's id as the user's name and any other user's id as `{id}`, and the value of
+ * each query field the walk typed as `…`.
  */
 function kept(address, s, typedValues = []) {
   const url = new URL(address);
   let at = url.pathname;
   const query = [...url.searchParams].map(([k, v]) => (typedValues.includes(v) ? `${k}=…` : `${k}=${v}`));
   if (query.length) at += `?${query.join('&')}`;
+  at += url.hash;
   for (const user of Object.values(s.users ?? {})) at = at.replaceAll(user.id, user.name);
   return at.replace(/[0-9a-f]{16}/g, '{id}');
 }

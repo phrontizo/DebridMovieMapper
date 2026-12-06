@@ -5,7 +5,7 @@
 
 use super::message;
 use crate::tmdb_client::PosterError;
-use crate::ui::html::{layout, title_list, view_switch, Nav};
+use crate::ui::html::{layout, place_notice, title_list, view_switch, Nav};
 use crate::ui::http::{harden, page, Form};
 use crate::ui::model::{is_poster_file, load_library, Card, CardStatus};
 use crate::ui::Ctx;
@@ -283,7 +283,12 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
     } else {
         filter.href()
     };
-    let notice = super::watchlist::list_notice(&ctx, req.uri().query(), &library).await;
+    // In the card of the change's title when the filter shows it, else under the heading
+    // (finding 42 of the follow-up).
+    let (notice, in_card) = place_notice(
+        super::watchlist::list_notice(&ctx, req.uri().query(), &library).await,
+        &cards,
+    );
     page(
         StatusCode::OK,
         layout(
@@ -310,7 +315,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
                 @if cards.is_empty() {
                     p.dim { (filter.empty()) }
                 } @else {
-                    (title_list(&cards, &back))
+                    (title_list(&cards, &back, in_card.as_ref()))
                 }
             },
         ),
@@ -456,6 +461,49 @@ mod tests {
             mine.contains(r#"data-back="/ui/library?show=mine""#),
             "{mine}"
         );
+    }
+
+    /// Finding 42 of the follow-up: the library draws the notice of a change in the card of its
+    /// title when it shows that card, under the card's buttons, and under its heading when its
+    /// filter leaves the card out, never both. Whether it is drawn at all is decided as before.
+    #[tokio::test]
+    async fn the_library_draws_a_notice_in_its_titles_card_or_under_its_heading() {
+        let f = fixture(None).await;
+        seed(&f).await;
+        let heading = r#"<h1>Library</h1><p class="notice"#;
+        let notice = r#"<p class="notice good" role="status">Alpha is on your list.</p>"#;
+        for path in [
+            "/ui/library?did=added&title=m.1",
+            "/ui/library?show=mine&did=added&title=m.1",
+        ] {
+            let (status, body) = f.get(path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(
+                body.matches(r#"role="status""#).count(),
+                1,
+                "{path}: {body}"
+            );
+            assert!(!body.contains(heading), "{path}: {body}");
+            let alpha = card_of(&body, r#"id="card-m-1""#);
+            assert!(
+                alpha.ends_with(&format!(
+                    r#"<button type="submit">Remove</button></form></div>{notice}</div>"#
+                )),
+                "{path}: {alpha}"
+            );
+            assert_wording(&body);
+        }
+        // The Leaving filter shows no card of Alpha, so the notice stands under the heading.
+        let (_, body) = f.get("/ui/library?show=leaving&did=added&title=m.1").await;
+        assert_eq!(body.matches(r#"role="status""#).count(), 1, "{body}");
+        assert!(!body.contains(r#"id="card-m-1""#), "{body}");
+        assert!(
+            body.contains(&format!("<h1>Library</h1>{notice}")),
+            "{body}"
+        );
+        // A notice the lists do not agree with is drawn nowhere: Bravo is not on Sam's list.
+        let (_, body) = f.get("/ui/library?did=added&title=s.2").await;
+        assert!(!body.contains(r#"role="status""#), "{body}");
     }
 
     /// A card shows the viewer's progress, first under the title's name, on a title they list, and

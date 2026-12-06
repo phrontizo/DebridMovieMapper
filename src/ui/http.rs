@@ -218,6 +218,33 @@ pub(crate) fn title_of_value(value: &str) -> Option<(MediaType, u64)> {
     Some((media_type, id.parse().ok()?))
 }
 
+/// The id of a title's card, and the fragment of the way back of a change made from it (finding
+/// 42 of the follow-up): `card-`, the title's [`media_code`], `-` and its TMDB id, as
+/// `card-m-27205`. It is made of lowercase letters, digits and hyphens and starts with a letter,
+/// so it needs no escaping in an address, an attribute or a selector. This is the one place that
+/// knows the shape: [`is_card_id`] takes only what it writes.
+pub(crate) fn card_id(title: &(MediaType, u64)) -> String {
+    format!("card-{}-{}", media_code(&title.0), title.1)
+}
+
+/// Whether `fragment` is a card's id exactly as [`card_id`] writes it: the TMDB id it ends with,
+/// written back for either kind of title, gives `fragment` again. A leading zero, a sign, a third
+/// kind or anything around the id does not.
+pub(crate) fn is_card_id(fragment: &str) -> bool {
+    let digits = fragment.len()
+        - fragment
+            .bytes()
+            .rev()
+            .take_while(u8::is_ascii_digit)
+            .count();
+    let Ok(id) = fragment[digits..].parse::<u64>() else {
+        return false;
+    };
+    [MediaType::Movie, MediaType::Show]
+        .into_iter()
+        .any(|kind| card_id(&(kind, id)) == fragment)
+}
+
 /// `back`, a way back [`safe_back`] gave, with `fields` added to its query in place of any field
 /// of theirs or of `names` it holds already: a notice that the page `back` leads to draws from its
 /// address travels beside it this way. Each name and value is form-encoded, so the address is as
@@ -318,19 +345,31 @@ pub(crate) fn request_origin(headers: &HeaderMap) -> Option<String> {
 /// `Location` header. A dot segment in the path, before any query (`.` or `..`, plain or with its
 /// dots written `%2e`), is refused too: a browser follows it, and `/ui/../x` would lead out of the
 /// UI to any path on this host.
+///
+/// Those rules hold for what comes before a `#`. A fragment after it is kept only when it is a
+/// card's id ([`is_card_id`]), so that a change made from a card lands on it (finding 42 of the
+/// follow-up); any other fragment is dropped and the rest kept.
 pub(crate) fn safe_back<'a>(candidate: Option<&'a str>, fallback: &'a str) -> &'a str {
-    match candidate {
-        Some(path)
-            if path.starts_with("/ui/")
-                && !path.contains("//")
-                && !path.contains('\\')
-                && !path.contains(':')
-                && path.bytes().all(|b| b.is_ascii_graphic())
-                && !has_dot_segment(path) =>
-        {
-            path
-        }
-        _ => fallback,
+    let Some(target) = candidate else {
+        return fallback;
+    };
+    let (path, card) = match target.split_once('#') {
+        Some((path, fragment)) => (path, is_card_id(fragment)),
+        None => (target, false),
+    };
+    if !(path.starts_with("/ui/")
+        && !path.contains("//")
+        && !path.contains('\\')
+        && !path.contains(':')
+        && path.bytes().all(|b| b.is_ascii_graphic())
+        && !has_dot_segment(path))
+    {
+        return fallback;
+    }
+    if card {
+        target
+    } else {
+        path
     }
 }
 
@@ -492,11 +531,12 @@ mod tests {
             ),
             ("/ui/users", vec![("did", "a b:c")], "/ui/users?did=a+b%3Ac"),
             // Fix round 1, N-M7: a fragment stays at the end, a field held twice goes, and so
-            // does a field of `names` the new fields leave out.
+            // does a field of `names` the new fields leave out. The fragment is a card's id,
+            // the one shape of fragment `safe_back` keeps (finding 42 of the follow-up).
             (
-                "/ui/title/m/1#top",
+                "/ui/library#card-m-1",
                 vec![("did", "added"), ("title", "m.1")],
-                "/ui/title/m/1?did=added&title=m.1#top",
+                "/ui/library?did=added&title=m.1#card-m-1",
             ),
             (
                 "/ui/watchlist?did=added&did=removed&title=m.2&user=abc&show=x",
@@ -845,6 +885,92 @@ mod tests {
             );
         }
         assert_eq!(safe_back(None, "/ui/library"), "/ui/library");
+    }
+
+    /// Finding 42 of the follow-up: a card's id is `card-`, the title's media code and its TMDB
+    /// id, of letters, digits and hyphens only, so it needs no escaping in an address, an attribute
+    /// or a selector, and starts with a letter. `is_card_id` takes exactly what `card_id` writes.
+    #[test]
+    fn a_cards_id_has_one_shape_that_needs_no_escaping() {
+        assert_eq!(card_id(&(MediaType::Movie, 27205)), "card-m-27205");
+        assert_eq!(card_id(&(MediaType::Show, 1)), "card-s-1");
+        for title in [
+            (MediaType::Movie, 0),
+            (MediaType::Movie, 1),
+            (MediaType::Show, 1_396),
+            (MediaType::Show, u64::MAX),
+        ] {
+            let id = card_id(&title);
+            assert!(
+                id.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "{id}"
+            );
+            assert!(id.starts_with(|c: char| c.is_ascii_lowercase()), "{id}");
+            assert!(is_card_id(&id), "{id}");
+        }
+        for not in [
+            "",
+            "top",
+            "card",
+            "card-",
+            "card-m",
+            "card-m-",
+            "card-x-1",
+            "card-M-1",
+            "Card-m-1",
+            "card-m-01",
+            "card-m-+1",
+            "card-m--1",
+            "card-m-1a",
+            "card-m-1 ",
+            "card-m-1#card-m-1",
+            "card-m-18446744073709551616",
+            "m.1",
+            "card-m-1/x",
+        ] {
+            assert!(!is_card_id(not), "{not:?}");
+        }
+    }
+
+    /// Finding 42 of the follow-up: a way back keeps a fragment only in the shape of a card's id,
+    /// and drops any other, keeping the rest. The path before it is held to the same rules as
+    /// before, so a fragment never lets a way out of the pages through.
+    #[test]
+    fn a_way_back_keeps_a_fragment_only_when_it_is_a_cards_id() {
+        for back in [
+            "/ui/library#card-m-27205",
+            "/ui/library?show=mine#card-s-1",
+            "/ui/search?q=star+wars#card-m-11",
+            "/ui/watchlist#card-s-1396",
+        ] {
+            assert_eq!(safe_back(Some(back), "/ui/no"), back);
+        }
+        for (back, kept) in [
+            ("/ui/library#top", "/ui/library"),
+            ("/ui/library#", "/ui/library"),
+            ("/ui/library?show=mine#card-m-01", "/ui/library?show=mine"),
+            ("/ui/watchlist#card-m-1#card-m-1", "/ui/watchlist"),
+            ("/ui/watchlist#card-x-1", "/ui/watchlist"),
+            ("/ui/title/m/1#a:b", "/ui/title/m/1"),
+            ("/ui/title/m/1#//evil.example", "/ui/title/m/1"),
+            ("/ui/title/m/1#\\evil", "/ui/title/m/1"),
+        ] {
+            assert_eq!(safe_back(Some(back), "/ui/no"), kept, "{back:?}");
+        }
+        for back in [
+            "https://evil.example#card-m-1",
+            "//evil.example#card-m-1",
+            "/ui/../x#card-m-1",
+            "/ui/%2e%2e/x#card-m-1",
+            "/ui//evil.example#card-m-1",
+            "/ui/a b#card-m-1",
+            "/ui/javascript:alert(1)#card-m-1",
+            "#card-m-1",
+            "/uix#card-m-1",
+        ] {
+            assert_eq!(safe_back(Some(back), "/ui/no"), "/ui/no", "{back:?}");
+        }
     }
 
     #[test]

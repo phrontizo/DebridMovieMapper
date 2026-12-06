@@ -12,9 +12,11 @@ use super::{form_error, message, user_error_message};
 use crate::error::AppError;
 use crate::store::ListSnapshot;
 use crate::titles::ensure_title;
-use crate::ui::html::{layout, list_form, title_list, view_switch, Nav, Notice};
+use crate::ui::html::{
+    layout, list_form, place_notice, title_list, view_switch, Nav, Notice, TitleNotice,
+};
 use crate::ui::http::{
-    page, read_form, redirect, safe_back, title_of_value, title_value, with_fields, Form,
+    card_id, page, read_form, redirect, safe_back, title_of_value, title_value, with_fields, Form,
     FormError, MAX_FORM_BYTES,
 };
 use crate::ui::model::{
@@ -184,12 +186,13 @@ fn entry_in<'a>(
 /// lookup of the user `user` names, the viewer's own when it names none or the viewer. A `user`
 /// that is not shaped as a user id or names no user, a read that fails, and a `did` or a `title`
 /// the pages do not know, draw nothing. The library, My watchlist, the search page and a title's
-/// page draw it.
+/// page draw it; the notice carries its title, so that a page with cards draws it in the title's
+/// card when it has one (`html::place_notice`, finding 42 of the follow-up).
 pub(crate) async fn list_notice(
     ctx: &Ctx,
     query: Option<&str>,
     library: &Library,
-) -> Option<Notice> {
+) -> Option<TitleNotice> {
     let query = Form::parse(query?.as_bytes()).ok()?;
     let done = ListDone::from_code(query.get("did")?)?;
     let (media_type, tmdb_id) = title_of_value(query.get("title")?)?;
@@ -221,7 +224,10 @@ pub(crate) async fn list_notice(
         ListDone::Absent => library.knows(&key),
         _ => true,
     };
-    vouched.then(|| done.notice(library.name_of(&key).unwrap_or(NAMELESS), &list))
+    vouched.then(|| TitleNotice {
+        notice: done.notice(library.name_of(&key).unwrap_or(NAMELESS), &list),
+        title: key,
+    })
 }
 
 /// What a notice calls a title that neither its record nor an identified copy names. A card and a
@@ -333,8 +339,9 @@ where
     };
     match done {
         Ok(did) => {
-            // The way back still goes through `safe_back`; what the page there says travels
-            // beside it, and names only the title, what was done, and whose list.
+            // The way back still goes through `safe_back`, which keeps a fragment only when it is
+            // a card's id, so a change made from a card lands on it; what the page there says
+            // travels beside it, and names only the title, what was done, and whose list.
             let back = safe_back(form.get("back"), WATCHLIST);
             let Some(did) = did else {
                 return redirect(&with_fields(back, &NOTICE_FIELDS, &[]));
@@ -555,8 +562,10 @@ struct LeftLine {
 /// their progress, in four groups by how far they have got ([`Stage`]), then the titles that left
 /// their list in the last seven days. When the user's watch state cannot be read, the page says so
 /// and draws the entries as one list, with no group and nothing said of progress. Its address can
-/// carry what a list change did ([`list_notice`]), or that the viewer, once an admin, made
-/// themselves a user, which the page says only to a viewer who is not an admin.
+/// carry what a list change did ([`list_notice`]), said in the title's card when the page draws
+/// one and under the heading otherwise, or that the viewer, once an admin, made themselves a user,
+/// which the page says, under the heading, only to a viewer who is not an admin. "Put back" comes
+/// back to the card its title will have.
 pub(crate) async fn handle(ctx: Ctx, query: Option<&str>) -> Response<Body> {
     let demoted = query
         .and_then(|q| Form::parse(q.as_bytes()).ok())
@@ -573,12 +582,15 @@ pub(crate) async fn handle(ctx: Ctx, query: Option<&str>) -> Response<Body> {
             );
         }
     };
-    let notice = if demoted && ctx.user.role == Role::User {
-        Some(super::users::demoted_notice())
-    } else {
-        list_notice(&ctx, query, &library).await
-    };
     let cards = my_cards(&library);
+    // The notice of a list change stands in its title's card when the page draws one, and under
+    // the heading when the change took the card away (finding 42 of the follow-up).
+    let (notice, in_card) = if demoted && ctx.user.role == Role::User {
+        (Some(super::users::demoted_notice()), None)
+    } else {
+        place_notice(list_notice(&ctx, query, &library).await, &cards)
+    };
+    let in_card = in_card.as_ref();
     let count = cards.len();
     let (groups, ungrouped) = if library.progress_read() {
         (grouped(cards), Vec::new())
@@ -613,12 +625,12 @@ pub(crate) async fn handle(ctx: Ctx, query: Option<&str>) -> Response<Body> {
                         @for (stage, cards) in &groups {
                             section.group {
                                 h2 { (stage.heading()) }
-                                (title_list(cards, WATCHLIST))
+                                (title_list(cards, WATCHLIST, in_card))
                             }
                         }
                         @if !ungrouped.is_empty() {
                             p.problem { (PROGRESS_UNREAD) }
-                            (title_list(&ungrouped, WATCHLIST))
+                            (title_list(&ungrouped, WATCHLIST, in_card))
                         }
                     }
                     @if !left.is_empty() {
@@ -631,7 +643,8 @@ pub(crate) async fn handle(ctx: Ctx, query: Option<&str>) -> Response<Body> {
                                         " " (line.why) " " (line.fate)
                                         @if line.put_back {
                                             " "
-                                            (list_form("/ui/list/add", &line.title, &[], WATCHLIST, "Put back", false, Some("Putting back…")))
+                                            // It comes back to the card the title will have.
+                                            (list_form("/ui/list/add", &line.title, &[], &format!("{WATCHLIST}#{}", card_id(&line.title)), "Put back", false, Some("Putting back…")))
                                         }
                                     }
                                 }
@@ -1140,6 +1153,165 @@ mod tests {
             assert_eq!(notices(&body), [(good, words.to_string())], "{to}");
             crate::ui::html::wording::assert_wording(&body);
         }
+    }
+
+    /// Finding 42 of the follow-up: a change made from a card sends the card's id as the fragment
+    /// of its way back, and the redirect keeps it after the notice's fields, so the browser lands
+    /// on the card. A fragment of any other shape is dropped and the rest of the way back kept.
+    #[tokio::test]
+    async fn a_change_made_from_a_card_comes_back_to_the_card() {
+        let f = fixture().await;
+        known(&f.store, MediaType::Movie, 1, "Alpha", None, None).await;
+        for (path, form, back, to) in [
+            (
+                "/ui/list/add",
+                "",
+                "/ui/library%23card-m-1",
+                "/ui/library?did=added&title=m.1#card-m-1",
+            ),
+            (
+                "/ui/list/keep",
+                "&keep=1",
+                "/ui/search?q=alpha%23card-m-1",
+                "/ui/search?q=alpha&did=kept&title=m.1#card-m-1",
+            ),
+            (
+                "/ui/list/keep",
+                "&keep=0",
+                "/ui/library?show=mine%23top",
+                "/ui/library?show=mine&did=unkept&title=m.1",
+            ),
+            (
+                "/ui/list/remove",
+                "",
+                "/ui/watchlist%23card-m-01",
+                "/ui/watchlist?did=removed&title=m.1",
+            ),
+            (
+                "/ui/list/add",
+                "",
+                "/ui/watchlist%23card-m-1",
+                "/ui/watchlist?did=back&title=m.1#card-m-1",
+            ),
+            (
+                "/ui/list/remove",
+                "",
+                "https://evil.example%23card-m-1",
+                "/ui/watchlist?did=removed&title=m.1",
+            ),
+        ] {
+            let resp = f
+                .post(path, &format!("media_type=m&tmdb_id=1{form}&back={back}"))
+                .await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{path}{form}");
+            assert_eq!(location(&resp), to, "{path}{form} {back}");
+        }
+        // A form the route refuses links back to the card it came from.
+        let resp = f
+            .post(
+                "/ui/list/keep",
+                "media_type=m&tmdb_id=1&back=/ui/library%23card-m-1",
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(resp).await;
+        assert!(
+            body.contains(r#"<a href="/ui/library#card-m-1">Back to the page you came from.</a>"#),
+            "{body}"
+        );
+    }
+
+    /// Finding 42 of the follow-up: on My watchlist the notice of a change stands in the card of
+    /// its title when the page draws one, under the card's buttons, and under the page's heading
+    /// when the change took the card away, never both. "Put back" sends the id of the card its
+    /// title will have, and comes back to it.
+    #[tokio::test]
+    async fn on_my_watchlist_a_notice_stands_in_its_titles_card_or_under_the_heading() {
+        let f = fixture().await;
+        known(&f.store, MediaType::Movie, 1, "Alpha", None, None).await;
+        known(&f.store, MediaType::Movie, 2, "Bravo", None, None).await;
+        list(&f.store, &f.sam, MediaType::Movie, 1, false).await;
+        list(&f.store, &f.sam, MediaType::Movie, 2, false).await;
+        let (ui, token) = (&f.ui, f.token.as_str());
+        let follow = |resp: Response<Body>| {
+            let to = location(&resp).to_string();
+            let req = signed(get(&to), token);
+            async move { (to, body_text(ui.handle(req).await).await) }
+        };
+        let heading = r#"<h1>My watchlist</h1><p class="notice"#;
+
+        let (to, body) = follow(
+            f.post(
+                "/ui/list/keep",
+                "media_type=m&tmdb_id=1&keep=1&back=/ui/watchlist%23card-m-1",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(to, "/ui/watchlist?did=kept&title=m.1#card-m-1");
+        assert_eq!(
+            notices(&body),
+            [(true, "Alpha is kept forever.".to_string())]
+        );
+        assert!(!body.contains(heading), "{body}");
+        let alpha = crate::ui::test_support::card_of(&body, r#"id="card-m-1""#);
+        assert!(
+            alpha.ends_with(
+                r#"<button type="submit">Remove</button></form></div><p class="notice good" role="status">Alpha is kept forever.</p></div>"#
+            ),
+            "{alpha}"
+        );
+        assert_wording(&body);
+
+        let (to, body) = follow(
+            f.post(
+                "/ui/list/remove",
+                "media_type=m&tmdb_id=2&back=/ui/watchlist%23card-m-2",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(to, "/ui/watchlist?did=removed&title=m.2#card-m-2");
+        assert_eq!(
+            notices(&body),
+            [(true, "Bravo is off your list.".to_string())]
+        );
+        assert!(!body.contains(r#"id="card-m-2""#), "{body}");
+        assert!(
+            body.contains(r#"<h1>My watchlist</h1><p class="notice good" role="status">Bravo is off your list.</p>"#),
+            "{body}"
+        );
+
+        // "Put back" names the card Bravo will have, and the notice is drawn there.
+        let put_back = body
+            .split("<form")
+            .find(|f| f.contains(">Put back</button>"))
+            .unwrap_or_else(|| panic!("no Put back in {body}"));
+        assert!(
+            put_back
+                .contains(r#"<input type="hidden" name="back" value="/ui/watchlist#card-m-2">"#),
+            "{put_back}"
+        );
+        let (to, body) = follow(
+            f.post(
+                "/ui/list/add",
+                "media_type=m&tmdb_id=2&back=/ui/watchlist%23card-m-2",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(to, "/ui/watchlist?did=back&title=m.2#card-m-2");
+        assert_eq!(
+            notices(&body),
+            [(true, "Bravo is back on your list.".to_string())]
+        );
+        assert!(!body.contains(heading), "{body}");
+        assert!(
+            crate::ui::test_support::card_of(&body, r#"id="card-m-2""#).contains(
+                r#"<p class="notice good" role="status">Bravo is back on your list.</p>"#
+            ),
+            "{body}"
+        );
     }
 
     /// Finding 33: an admin's change of another user's list names that user, by a lookup of the id
@@ -1961,7 +2133,10 @@ mod tests {
         html.contains(r#"action="/ui/list/add""#)
             && html.contains(&format!(r#"name="media_type" value="{media}""#))
             && html.contains(&format!(r#"name="tmdb_id" value="{id}""#))
-            && html.contains(r#"name="back" value="/ui/watchlist""#)
+            // It comes back to the card the title will have (finding 42 of the follow-up).
+            && html.contains(&format!(
+                r#"name="back" value="/ui/watchlist#card-{media}-{id}""#
+            ))
             && html.contains(">Put back</button>")
             && crate::ui::test_support::busy_words(html)
                 == [(

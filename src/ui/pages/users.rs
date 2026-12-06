@@ -2095,6 +2095,28 @@ mod tests {
         );
     }
 
+    /// Finding 42 of the follow-up leaves the users page as it was: it draws no card, its way back
+    /// names none, and its notice stands under its heading.
+    #[tokio::test]
+    async fn the_users_pages_notice_stands_under_its_heading_and_its_way_back_names_no_card() {
+        let f = fixture(None).await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        let (to, body) = follow(
+            &f,
+            f.post(&format!("/ui/users/{}/role", jo.id), "role=admin")
+                .await,
+        )
+        .await;
+        assert!(!to.contains('#'), "{to}");
+        assert!(
+            body.contains(
+                r#"<h1>Users</h1><p class="notice good" role="status">Jo is now an admin.</p>"#
+            ),
+            "{body}"
+        );
+        assert!(!body.contains(r#"id="card-"#), "{body}");
+    }
+
     /// Finding 32, with Jellyfin: a link taken away, a link sent as it was, and a password cleared.
     #[tokio::test]
     async fn a_change_of_a_jellyfin_link_or_a_cleared_password_comes_back_with_one_notice() {

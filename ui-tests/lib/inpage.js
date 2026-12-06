@@ -356,6 +356,65 @@ export function targetSizes() {
 }
 
 /**
+ * How the names of the cards stand (finding 41 of the follow-up). For each row of each grid of
+ * titles, the cards whose boxes start at one height: each card's name, whether it is a link, where
+ * the first line of its words starts, and how high its name's box is. For each year a card shows,
+ * whether it is inside the name's link and inside that link's box, or, on an unmatched item, inside
+ * the name's box. Also the least height of a target on this screen: 44 pixels under a finger or on
+ * a screen under 40 rem, else 32.
+ */
+export function cardNames() {
+  const target = matchMedia('(pointer: coarse), (max-width: 40rem)').matches ? 44 : 32;
+  const words = (el) => el.textContent.replace(/\s+/g, ' ').trim();
+  // Where the first line of an element's words starts: the top of its first text that has a box.
+  const wordsTop = (el) => {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (!node.textContent.trim()) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const rect = [...range.getClientRects()].find((r) => r.width > 0 && r.height > 0);
+      if (rect) return rect.top;
+    }
+    return null;
+  };
+  const inside = (inner, outer) =>
+    inner.left >= outer.left - 0.5 && inner.right <= outer.right + 0.5 && inner.top >= outer.top - 0.5 && inner.bottom <= outer.bottom + 0.5;
+  const rows = [];
+  const years = [];
+  for (const list of document.querySelectorAll('.titles.grid')) {
+    const byTop = new Map();
+    for (const card of list.querySelectorAll('.card')) {
+      const box = card.getBoundingClientRect();
+      if (box.width === 0 || box.height === 0) continue;
+      const name = card.querySelector('.name');
+      const link = name.querySelector('a');
+      const key = Math.round(box.top);
+      const row = byTop.get(key) ?? [];
+      row.push({
+        name: words(name),
+        link: !!link,
+        wordsTop: Math.round(wordsTop(name) * 10) / 10,
+        nameHeight: Math.round(name.getBoundingClientRect().height * 10) / 10,
+        linkHeight: link ? Math.round(link.getBoundingClientRect().height * 10) / 10 : null,
+      });
+      byTop.set(key, row);
+      const year = name.querySelector('.year');
+      if (year) {
+        const holder = link ?? name;
+        years.push({
+          name: words(name),
+          inLink: link ? year.closest('a') === link : null,
+          inBox: inside(year.getBoundingClientRect(), holder.getBoundingClientRect()),
+        });
+      }
+    }
+    for (const cards of byTop.values()) rows.push(cards);
+  }
+  return { target, rows, years };
+}
+
+/**
  * How far the page scrolls sideways, in CSS pixels, and the elements that reach past its right
  * edge outside a container that scrolls on its own, widest first. Also each container that scrolls
  * on its own and is too narrow for what it holds, with how far it scrolls: that does not move the

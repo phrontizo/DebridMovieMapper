@@ -23,12 +23,19 @@ const GROUPS = [
   ['Watched', ['ended']],
 ];
 
-/** Each group of the page: its heading, and the names on its cards, in order. */
+/**
+ * Each group of the page: its heading, and the names on its cards, in order. A card's name link
+ * holds its year after the name (finding 41 of the follow-up), which the name here leaves out.
+ */
 function groupsOf(page) {
   return page.locator('section.group').evaluateAll((sections) =>
     sections.map((section) => [
       section.querySelector('h2').textContent.trim(),
-      [...section.querySelectorAll('.card .name a')].map((a) => a.textContent.trim()),
+      [...section.querySelectorAll('.card .name a')].map((a) => {
+        const name = a.cloneNode(true);
+        name.querySelector('.year')?.remove();
+        return name.textContent.trim();
+      }),
     ]),
   );
 }

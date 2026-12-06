@@ -1434,7 +1434,7 @@ fn move_line(state: &MoveState) -> Option<Markup> {
                           searched for as any title the library lacks."))
                 @if let Some(left_behind) = &left_behind { " " (left_behind) }
             }
-            form method="post" action=(MOVE_SEEN) {
+            form.dismiss method="post" action=(MOVE_SEEN) {
                 button type="submit" { "Dismiss" }
             }
         }
@@ -1930,6 +1930,23 @@ mod tests {
             "{body}"
         );
         assert_page_wording(&body);
+    }
+
+    /// Finding 42 of the follow-up leaves the Settings page as it was: its way back names no card,
+    /// and its notice stands under its heading.
+    #[tokio::test]
+    async fn the_settings_pages_notice_stands_under_its_heading_and_its_way_back_names_no_card() {
+        let f = fixture().await;
+        let form = "max_resolution=2160p&audio_language=ENG&subtitle_language=en&prefer_hdr=on";
+        let resp = f.post_as_drawn("/ui/settings/quality", form).await;
+        let to = location(&resp).to_string();
+        assert_eq!(to, "/ui/settings?saved=quality");
+        let (_, body) = f.get(&to).await;
+        assert!(
+            body.contains(r#"<h1>Settings</h1><p class="notice good" role="status">"#),
+            "{body}"
+        );
+        assert!(!body.contains(r#"id="card-"#), "{body}");
     }
 
     /// Fix round 1: a save of values that would leave the record as it is writes nothing, wakes
@@ -3080,8 +3097,11 @@ mod tests {
             ),
             "{body}"
         );
+        // Its form keeps a section's space from the box below it (finding 41 of the follow-up).
         assert!(
-            body.contains(&format!(r#"<form method="post" action="{MOVE_SEEN}">"#)),
+            body.contains(&format!(
+                r#"<form class="dismiss" method="post" action="{MOVE_SEEN}">"#
+            )),
             "{body}"
         );
         assert_page_wording(&body);

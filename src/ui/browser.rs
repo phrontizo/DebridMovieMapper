@@ -2056,7 +2056,7 @@ mod tests {
             "{body}"
         );
         assert!(
-            body.contains(r#"<form method="post" action="/ui/settings/move-seen"><button type="submit">Dismiss</button></form>"#),
+            body.contains(r#"<form class="dismiss" method="post" action="/ui/settings/move-seen"><button type="submit">Dismiss</button></form>"#),
             "{body}"
         );
         let token = s.json["users"]["admin"]["session"].as_str().unwrap();
