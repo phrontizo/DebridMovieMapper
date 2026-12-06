@@ -349,31 +349,36 @@ Set `UI_ALLOWED_HOSTS` to its host name, have it forward the browser's `Host` he
 
 ### The library and your watchlist
 
-Signing in, and opening `/ui`, takes you to My watchlist.
+Signing in, opening `/ui` and finishing setup take you to My watchlist.
 The navigation has My watchlist, Library, Search and, for an admin, Users, Finished titles and Settings.
 
-- My watchlist lists your entries in four groups, in this order: "Continue watching" (a show with an aired episode you have watched and one you have not, a show you stopped partway through an episode, or a film you stopped partway through), "Not started", "Up to date" (a running show with every aired episode watched) and "Watched" (a film you have watched, or a show that has ended that you watched to the end).
-  Each group is in alphabetical order, and a group with nothing in it is left out.
+- My watchlist lists your entries in four groups, in this order: "Continue watching" (a show with an aired episode you have watched and one you have not, a show you stopped partway through an episode, or a film you stopped partway through), "Up to date" (a running show with every aired episode watched), "Not started" and "Watched" (a film you have watched, or a show that has ended that you watched to the end).
+  Under "Continue watching" and "Watched" the title you played most recently comes first, under "Up to date" the show whose next episode or season airs soonest, and under "Not started" the title you put on your list most recently.
+  A title with nothing to order it by comes after the others, and titles that tie are in alphabetical order; a group with nothing in it is left out.
+  Every title there is yours, so a card names only the others who list it, such as "Also on Jo's list", after the title's state when it has one, such as "Kept forever, also on Jo's list" or "Not found yet. DMM looks again on 7 Dec. Also on Jo's list.", and shows their initials and not yours.
+  A title nobody else lists and with no state to report has no such line.
   A title you keep forever that is under "Watched" says "It stays because it is kept forever."
   When your progress cannot be read, the page says so and lists your entries without groups.
   Below the groups are the titles that left your list in the last 7 days.
   With nothing on your list, it says so and links to Search.
 - Library lists every title the library holds and every listed title, with the filters "Films", "Shows", "On my list" and "Leaving".
   A library or a filter with nothing to show says why, and where a search is the next step it links to Search.
-  Each card shows a poster, a status, the reason, which names the users who list the title (such as "On your list and Jo's, being fetched"), and their initials; in rows it also shows the quality of the best copy.
+  Each card shows a poster, a status, the reason, which names the users who list the title (such as "On your list and Jo's, being fetched", or "On your list and on James's and Jo's" with two others or more), and their initials; in rows it also shows the quality of the best copy.
   The poster and the name both open the title's page.
   A switch changes between a grid of posters and rows, and the browser remembers the choice.
 - On a phone, every button, field, filter and tick, and every link that stands on its own outside a sentence, is at least 44 pixels high, and two buttons side by side stand 8 pixels apart.
   A title's page puts its name, a small poster and "Add to my list" on the first screen, and the users page and setup's tables of users and titles show a box for each user or title.
 - On every card of a title you list, on My watchlist, in the library and in the search results, the first line under the name is your progress: "Not started", "Partway through", "Partway through an episode", "4 of 10 watched", "4 watched" (for a show whose record gives no episode count) or "Watched".
   On My watchlist a card leaves the line out when its group's heading already says the same, as under "Not started".
-  A card of a running show also says what is coming next, such as "S01E05 airs on 30 Nov 2026" or "Season 2 coming on 14 Jan 2027".
+  A card of a show you are partway through then says where you stopped: "Partway through S01E07" when you stopped partway through the episode you played last, or "Last watched S01E06".
+  A card of a running show you are up to date with, or have not started, says what is coming next instead, such as "S01E05 airs on 30 Nov 2026" or "Season 2 coming on 14 Jan 2027".
   A card never shows anyone else's progress, and shows none on a title you do not list.
 - A title's page says under its kind how far you have got, when you list the title or have watched any of it.
   It also shows, under "Who lists it", who lists it, since when and how each entry got on its list, then what the library holds and, for a title it does not hold, what can be fetched.
   A copy still being fetched says so, with how far it had got when the last scan saw it coming in, such as "being fetched (42%)"; once it is in, a copy a list asked for says "fetched for a list".
   A listed title the library holds no copy of yet says DMM looks for it at its next run, unless a search has already found nothing for it or it has no IMDB id to search by.
-  A listed title DMM cannot fetch says so once, under its name, and has no box of what can be fetched; so does a listed title whose check of what can be fetched finds that it has no IMDB id.
+  A listed title DMM cannot fetch says so once, under its name, and has no box of what can be fetched.
+  A listed title whose check of what can be fetched finds that it has no IMDB id is drawn the same way when its page is loaded again within ten minutes of the check, or once a run has marked the title; with the script on, the first view still says "Waiting" above the box that gives the check's answer.
   A show's page says whether the show has ended or is still running and, when TMDB lists one, when its next episode airs.
   Between two seasons of a running show it says which season is coming and when, such as "season 2 coming on 14 Jan 2027", or "season 2 coming soon" when TMDB lists that season with no date yet.
   A title with a trailer on TMDB links to it on YouTube.

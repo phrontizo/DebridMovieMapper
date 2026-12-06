@@ -28,7 +28,7 @@ The check behind that answer ranks the releases (`AcquisitionEngine::rank_candid
    One with another `v`, or none, carries `Cache-Control: no-cache`, so the browser checks an address from an older page, or one typed by hand, again each time, and it never pins an old file.
    `tmdb.svg` carries `Cache-Control: public, max-age=3600`.
 4. Every path under `/ui/api/jellyfin/webhook/` goes to the Jellyfin webhook (below), for any method, which needs no session and never leads to setup.
-5. The setup pages, `/ui/setup` and anything under `/ui/setup/` (`pages::setup::is_setup_path`), need no session while first-start setup is not finished, and redirect to `/ui/library` once it is.
+5. The setup pages, `/ui/setup` and anything under `/ui/setup/` (`pages::setup::is_setup_path`), need no session while first-start setup is not finished, and redirect to `/ui/watchlist` (`pages::HOME`) once it is.
    Until it is finished, every other path, sign-in and sign-out included, redirects to `/ui/setup` for any method.
    Whether it is finished is read with `Store::try_setup_finished_at`, and when that read fails every path from here on, the webhook included, answers 500 with a plain page, "The library could not be read. Try again.", and leads nowhere.
 6. `GET /ui/signin`, `POST /ui/signin` and `POST /ui/signout` need no session.
@@ -262,7 +262,8 @@ When the server in use is another, or none, the links go (`SetupDraft::jellyfin_
 When it cannot be told, because the settings could not be read, or because the record names no server and Jellyfin did not answer, nothing changes, the draft included, and the answer is 503: "The settings or Jellyfin could not be read, so setup was not finished and nothing was changed. Try again in a moment."
 A link made on the admin or users step records the server in use, which is then recorded in the settings when the held client read it (`present_server`).
 A confirmation whose `revision` is not the draft's, because the choices changed after the summary was drawn (from another tab, say), writes nothing and answers 409 with the summary as it is now and "The choices have changed since this page was shown. Check the summary again."
-After a confirmation that wrote, the page nudges the reconcile job and the episode monitor (`AppState::reconcile_nudge`), drops the held watch reading and redirects to `/ui/library`, which asks for sign-in.
+After a confirmation that wrote, the page nudges the reconcile job and the episode monitor (`AppState::reconcile_nudge`), drops the held watch reading and redirects to My watchlist (`pages::HOME`), which asks for sign-in, so the first sign-in after setup lands where every later one does (finding 16 of the follow-up).
+A watchlist with nothing on it says "Nothing is on your list yet. Search for a film or show to add it.", with "Search" a link to the search page.
 
 ### The watch reading and the draft lock
 
@@ -273,7 +274,7 @@ While it fails, all three answer 503 with "Jellyfin could not be read", a link t
 When a reading is taken, the pages fetch the title record of every show in the library that some user in it has watched a regular episode of (`setup::watched_shows`), with `titles::refresh_titles`, the scan loop's refresh.
 A fresh record costs no request, a TMDB failure ends the pass after one title's retries, and a reload within five minutes uses the held reading and fetches nothing.
 A second lock in the `UiService` serialises the setup forms, so two sent together cannot lose one another's change to the draft; the connections screen's save hands it to the task it runs in.
-Each form checks `try_setup_finished_at` again once it holds that lock, so a form that waited behind a confirmation redirects to `/ui/library` and saves no draft.
+Each form checks `try_setup_finished_at` again once it holds that lock, so a form that waited behind a confirmation redirects to My watchlist and saves no draft.
 A mark that cannot be read then is not taken for an unfinished setup: the form answers 500 with "The library could not be read. Try again.", as every path does when the first read of the mark fails, and writes nothing (`a_setup_post_that_cannot_read_the_mark_under_the_draft_lock_writes_nothing`).
 
 Log lines name counts and errors, never the draft, a password or a hash.
@@ -665,7 +666,7 @@ Every signed-in user sees every title and who lists it.
 It reads the library for the signed-in user at the request's time, and reads each table it needs once, whatever the number of titles: the lists, the viewer's watch state (`Store::watch_of_user`), the owned records, the title records, the fetch misses, the identifications and the users.
 A library page of a few hundred titles therefore makes seven store reads, and no card makes one of its own.
 The Finished titles page, which draws no card, reads the library without the watch state (`model::load_library_without_progress`), and the search page with nothing searched for reads it only for the notice of a list change its address carries, and draws the form with no notice when that read fails.
-When the viewer's watch state cannot be read, `load_library` logs the failure at warn and reads the rest (`Library::progress_read` is then false): no card carries a progress line or a line of what is coming, My watchlist draws its titles in one list (below), and a title's page leaves out the viewer's line.
+When the viewer's watch state cannot be read, `load_library` logs the failure at warn and reads the rest (`Library::progress_read` is then false): no card carries a progress line, the line under it or what orders it inside a group, My watchlist draws its titles in one list (below), and a title's page leaves out the viewer's line.
 The page lists every title the library holds and every listed title, plus the items the library could not identify.
 A title with no title record is named as one of its copies was identified, as the setup table does, and "Title not known yet" (`titles::UNKNOWN_TITLE`, which `model` uses) when there is nothing, never by its TMDB number.
 The watchlist's left lines, the finished titles table and a title's page name such a title the same way.
@@ -689,13 +690,20 @@ Listed titles then show as "Waiting", and a collection that has a leaving time s
 The viewer's watch state is read with a failure signal (`Store::watch_of_user`), which a row of theirs that does not decode sets off too, so a state that was not read is never taken for one with nothing watched.
 A copy is available when it is checked (`Verified`) and the provider listing still holds it, which the persisted identifications show.
 `model::reason_text` writes the sentence for each status, and the first name in a card's `lister_names` is the viewer's when they list the title.
-It is the one line of a card that names who lists the title, so a title that waits, is being fetched, is not found yet or cannot be fetched says whose list it is on too (finding 4 of the audit).
-What follows the names comes from `model::listed_state_words`, the one place that holds those four states' words:
+It is the one line of a card that names who lists the title, so a title that is kept, waits, is being fetched, is not found yet or cannot be fetched says whose list it is on too (finding 4 of the audit).
+The viewer's list reads "On your list", "On your list and Jo's" with one other, and "On your list and on James's and Jo's" with two or more, so the line parses with any number of others; without the viewer it reads "On Jo's list", "On James's and Jo's lists" or "On Alex's, James's and Jo's lists" (finding 39 of the follow-up).
+What follows the names comes from `model::listed_state_words`, the one place that holds the words of those five states:
+"On your list and on James's and Jo's, kept forever";
 "On your list, waiting to be fetched";
 "On your list and Jo's, being fetched" (the title does not fetch, so the line says "being fetched", and the ribbon says "Fetching", DMM at work);
 "On Jo's list, not found yet. DMM looks again on 7 Dec." for a film whose next search falls on a later day, and "On Jo's list, not found yet. DMM keeps looking." for any other film and for every show;
 and "On your list, cannot be fetched: its details are incomplete".
 With no name to give, the line is those words alone, with a capital: "Cannot be fetched: its details are incomplete".
+On My watchlist, where every title is the viewer's, a card's line never says "your list" (`model::own_list_line`, finding 39 of the follow-up).
+It names only the others who list the title: "Also on Jo's list", "Also on James's and Jo's lists".
+A title with a state says the state first, with a capital, then the others after a comma, "Kept forever, also on Jo's list", or, after words that end in a full stop, as a sentence of their own: "Not found yet. DMM looks again on 7 Dec. Also on Jo's list."
+A plain listed title nobody else lists has no such line.
+`Card::on_own_list` makes a card so: it takes the viewer, who leads `lister_names`, out of them, and gives the card that line, an empty reason when there is none, which `html::title_list` then does not draw.
 The card tells "Waiting" from "Fetching" by whether the library holds a copy (`TitleFacts::in_library`), with no read of its own.
 The card's best copy is the one `release::quality_rank` ranks highest, as dedup and the selection pass rank it.
 `short_date` writes a date such as "3 Dec" in the server's local time.
@@ -705,13 +713,14 @@ The buttons are in the page with the `hidden` attribute, and `app.js` shows them
 A card whose poster is not a poster file (`model::is_poster_file`) shows the plain block, whatever built the card.
 One container holds both views of a list, and `app.js` switches every such container on the page between the classes `grid` and `rows`, so the one switch changes each group of My watchlist.
 The choice is kept in this browser under `dmm-view` in `localStorage`, every access guarded, and the grid is the default.
-A card shows the poster with a status ribbon, the name and year, the reason, the quality of the best copy, and the initials of the users who list it.
+A card shows the poster with a status ribbon, the name and year, the reason, the quality of the best copy, and the initials of the users who list it; on My watchlist the initials are the others' alone.
 The grid shows the reason, small and dimmed as in the rows, since it names who lists the title, and leaves the quality to the rows.
+A card with no reason, a plain title on My watchlist that nobody else lists, goes from the lines under its name to its buttons, which keep their own space above them.
 The initials repeat the names at a glance: each is a letter in a circle with no `title`, in a line marked `aria-hidden="true"`, so a screen reader reads the names once, in the reason.
 A ribbon takes its state's colour, the same everywhere: "Kept" the good colour, "Leaving 3 Dec" the caution colour, "Not found yet" and "Cannot be fetched" the problem colour, since both say that a listed title has no copy and DMM is not getting one, and "Fetching" the accent, while "Waiting", "Collection", "Unmatched" and "Not in the library" state a plain fact and are neutral.
 The poster of a title the viewer lists has a one-pixel outline in the accent, two pixels off the poster so that a band of the page lies between them, in the library and the search results; My watchlist, whose page is a `.watchlist`, draws none, since every card there is the viewer's.
 It is half as wide as the focus ring, so a poster is not taken for the thing that has the focus, and the name stands 0.75 rem below the poster, so its focus ring keeps at least 0.25 rem, a step of the spacing scale, from the outline.
-A card of a title the viewer lists has two more lines, straight under the name: the viewer's progress (`Card::progress`, below), and for a show that has not ended, what is coming (`Card::coming`).
+A card of a title the viewer lists has two more lines, straight under the name: the viewer's progress (`Card::progress`, below), and then, for a show, where the viewer stopped or what is coming (`Card::coming`, from `model::coming_line`).
 A card of a title the viewer does not list has neither, so a card never shows anyone else's progress, and neither has any card when the viewer's watch state was not read.
 A card's name links to the title's page (`html::title_path`); an unmatched item's name is plain text.
 The poster links there too, with `tabindex="-1"` and `aria-hidden="true"`, so a keyboard and a screen reader meet one link per card, the name's; an unmatched item's poster is no link.
@@ -725,11 +734,17 @@ It is "12 watched" when the record has neither count, or a count of zero, and "N
 A show with no regular episode watched but one stopped partway through, which `TitleWatch::watched` does not count, reads "Partway through an episode", as a film stopped partway reads "Partway through"; a special stopped partway does not count.
 A show is never counted out of fewer episodes than the user has watched: a watched episode has aired, though a record fetched days ago may not know it yet, so a user who has watched nine episodes of a show whose record says eight have aired reads "9 of 9 watched".
 The pages read the stored record without fetching it, so a record from an older build counts as that build did until it is fetched again: when the title's page is opened, or at the next daily refresh, which fetches such a record however young it is (`titles.md`).
-The line is the first thing under the name, in the text colour, where the reason, the quality, what is coming and a page's notes are dimmed (`.progress` in `app.css`), and it shows in the grid as in the rows.
+The line is the first thing under the name, in the text colour, where the reason, the quality, the line under it and a page's notes are dimmed (`.progress` in `app.css`), and it shows in the grid as in the rows.
 It says no percentage and has no bar, and no page adds the lines up across titles.
 
+The line under the progress depends on the card's group (`model::coming_line`, finding 40 of the follow-up).
+A show the viewer is partway through, under "Continue watching", running or ended, says where they stopped, from their watch state (`model::stopped_text`): "Partway through S01E07" when the episode they played last has a resume position, and "Last watched S01E06" when they watched it to the end.
+The episode played last is the one with the latest `last_played_at`; one with a time counts as played after any with none, and among episodes with no time, or played at one time, it is the one with the highest season and episode.
+Specials are left out, as the progress line leaves them out.
+Every other show says what is coming, so a show the viewer is up to date with or has not started keeps that line, and a film partway through says so in its progress line alone.
 What is coming comes from `model::coming_text`, in the words of the lines under a title's name on its page: for a running show whose record can tell which season is coming (`model::season_coming`), "Season 2 coming on 14 Jan 2027", "Season 2 starts today" or "Season 2 coming soon", and otherwise its next episode and its day (`model::next_episode_text`), "S01E05 airs on 30 Nov 2026" or "S01E05 airs today".
 A film, a show TMDB says has ended, and a show whose record names nothing still to come have no such line.
+The line reads the same on every page that draws the card with the viewer's progress, My watchlist, the library and the search results; a title's page keeps its own next-episode line (below).
 A card for a title carries small forms that change the signed-in user's own list: "Add to my list" for a title they do not list, else "Keep forever" or "Stop keeping", and "Remove".
 Their buttons are plain, so a page of cards has no filled button of its own, and they stand 0.5 rem apart, wrapping into a second row on a narrow card.
 Each form posts to one of the list routes with hidden `media_type`, `tmdb_id` and `back` fields, and none sends a `user_id`.
@@ -812,15 +827,25 @@ For a title its user has already finished, the entry comes off as finished, a mo
 Beforehand the title is under "Watched", whose kept cards say "It stays because it is kept forever."; afterwards the page shows the title among those that left, with "Put back".
 "Remove" asks for no confirmation: the title then shows as leaving with its date, and "Put back" undoes it until the removal delay is over.
 
-The page shows the signed-in user's entries with the view switch and the number of titles, in four groups, each under a heading of its own (`section.group` with an `h2`) and drawn in that order: "Continue watching", "Not started", "Up to date" and "Watched" (`model::Stage::IN_ORDER`).
-A group with no entry in it is not drawn, and each group's cards are a title list of their own, in the library's order, which is alphabetical by name.
+The page shows the signed-in user's entries with the view switch and the number of titles, in four groups, each under a heading of its own (`section.group` with an `h2`) and drawn in that order: "Continue watching", "Up to date", "Not started" and "Watched" (`model::Stage::IN_ORDER`).
+What a person picks up next comes first, so the shows with an episode coming stand before the titles not started, which in a household are the long backlog (finding 16 of the follow-up).
+A group with no entry in it is not drawn, and each group's cards are a title list of their own, in the group's own order (`model::in_group_order`), by what the card carries for it (`Card::group_order`, from the library's one read of each table):
+
+| Group | First | Read from |
+|---|---|---|
+| Continue watching | the title played most recently | the latest `last_played_at` of the user's items of it (`TitleWatch::last_activity`) |
+| Up to date | the show whose next episode or season airs soonest | the day of the record's next episode, while it is today or later, which is the day the card's line names (`model::next_air_day`) |
+| Not started | the title put on the list most recently | the user's entry's `added_at` |
+| Watched | the title played most recently | as under "Continue watching" |
+
+A title with nothing to order it by comes after those with something, and those and ties are in the library's order, by name without regard to case, then by year.
 A card's group comes from the same call as its progress line (`model::progress`), so the two always agree:
 
 | Group | A film | A show |
 |---|---|---|
 | Continue watching | partway through | some regular episodes watched and fewer than its count ("3 of 10 watched"), some watched when its record has no count ("3 watched"), or none watched and one stopped partway ("Partway through an episode") |
-| Not started | nothing watched | no regular episode watched or stopped partway |
 | Up to date | | every episode of its count watched ("10 of 10 watched"), not ended by TMDB's status |
+| Not started | nothing watched | no regular episode watched or stopped partway |
 | Watched | watched | every episode of its count watched, ended by TMDB's status |
 
 The count is the aired count, else the episode count, as the progress line counts.
@@ -835,8 +860,9 @@ The library and the search results, which have no such headings, keep the line.
 Every kept card under "Watched", and no other, adds the note "It stays because it is kept forever."
 The note follows the card's group, which counts every play, and not the rules that take a finished entry off once the mark is cleared, which count only the plays since `counts_from`, and for a film the user did not start, since it was added (`watchlist::movie_entry_finished`, `watchlist::show_finished`), so it can show on an entry those rules would keep, such as one added again to watch again.
 A card on this page says nothing of when or how the entry was added; the title's page says it under "Who lists it" (below).
+Every card here is the user's own, so it names only the others who list its title and draws their initials alone (`Card::on_own_list`, above).
 The page takes the user's watch state and the title records from the one read `model::load_library` makes, and reads nothing for each card.
-When the user's watch state cannot be read, the page draws no groups: under the count and the view switch it says "Your progress could not be read just now." and draws every entry in one list, with no progress line, no line of what is coming and no note.
+When the user's watch state cannot be read, the page draws no groups: under the count and the view switch it says "Your progress could not be read just now." and draws every entry in one list, in the library's order, by name, with no progress line, no line under it and no note.
 A list with no entries says "Nothing is on your list yet. Search for a film or show to add it.", with "Search" a link to `/ui/search`.
 
 Below the groups, "Left your list in the last 7 days" lists the user's left records from the last seven days, newest first.
@@ -863,7 +889,7 @@ The type and the id are read as `Form::title` reads them, and any other path und
 The page answers 404 when `titles::ensure_title_for_page` returns nothing and the library neither holds nor lists the title.
 A title the library holds or a list names is shown without a title record, named as the library page names it.
 When the lists cannot be read, the page answers 503 with "The library could not be read. Try again."
-It shows the poster, the name and year, whether the title is a movie or a show, how far the viewer has got, the card's reason as its status, and the overview.
+It shows the poster, the name and year, whether the title is a movie or a show, how far the viewer has got, the library card's reason as its status, in the same words, "On your list and on James's and Jo's" among them, and the overview.
 The markup gives the name first, then the poster, then the lines about the title (`div.about`) with the add button last among them, then the overview and the trailer (`div.more`), and a grid of named areas places them, so the screen shows them in the order a keyboard meets them.
 On a wide screen the poster stands at the left of the name, the lines and the overview.
 Under 36 rem the name runs across the width, a poster 7 rem wide stands beside the lines and the add button, and the overview and the trailer follow under both, so the name, its lines and the button are on the first screen of a phone, a very long name included (finding 10 of the audit).
@@ -1074,7 +1100,7 @@ A button held down (`button:active`) takes `--bg-bar` with its words in `--text`
 The Settings, users and Finished titles pages, and the library, My watchlist, the search page and a title's page, draw the notice that follows a change with `html::Notice`: one that says what the person did was done has the class `good` and an edge in the good colour, and any other is plain.
 The presses answered with a notice are every change made on the users page, the Settings page's saves, "Take these off the lists" on the Finished titles page and every change to a list, from a card, a title's page or "Put back"; each comes back with one, announced (`role="status"`), under the page's heading.
 A Settings save that names another debrid account or another Jellyfin server is answered with the page that asks to confirm the move, and the confirmed move with a notice.
-Other presses that change something come back with none: the Settings page's "Dismiss", which takes the line of a finished move away, setup's "Add user", "Remove" and "Put everything with no list on mine", whose screen shows the change itself, setup's "Finish setup", which leads to the library by way of the sign-in page, "Sign out", and an admin's removal of themselves, which signs them out.
+Other presses that change something come back with none: the Settings page's "Dismiss", which takes the line of a finished move away, setup's "Add user", "Remove" and "Put everything with no list on mine", whose screen shows the change itself, setup's "Finish setup", which leads to My watchlist by way of the sign-in page, "Sign out", and an admin's removal of themselves, which signs them out.
 The notices of the users page and of a change to a list are drawn only when the store agrees with them as the page is drawn, and not when it disagrees or cannot be read (under "Users" and "Watchlist page and list routes" above), so a reload, the back button or an address made by hand cannot draw one that is not so.
 On a title's page, whose parts stand in a grid of named areas, the notice has an area of its own, `notice`, under the name, across the width on a phone, which takes no room when there is none.
 A notice breaks a long word anywhere (`overflow-wrap: anywhere`), since it can hold a user's name or a title's.
@@ -1142,7 +1168,7 @@ A path outside `/ui` answers 404 there.
 
 The `household` scenario has setup finished and three users: the admin Alex and the members Jo and James, two names with one initial.
 Its library holds a film all three list; one Alex took off their list yesterday, which is on no list and leaving; one Jo listed that the library does not hold yet, which waits for DMM's next run (`waiting`); one a search has not found twice, the last yesterday, so DMM looks again in six days; a show on Alex's list with no IMDB id, which the episode monitor marked yesterday, so DMM cannot fetch it (`cannot_fetch`, finding 34 of the follow-up); one Alex keeps forever; a copy that holds three films; an item DMM could not identify; a film with a very long name, one with no poster and one whose poster answers 404.
-It also holds an ended show Alex had watched to the end before setup put it on Alex's list, as setup writes such an entry, counting from setup, so it stays there and is a row of the Finished titles page; a show under way with 6 of its 12 aired episodes watched; a running show whose next season has a day; a show whose one copy is still coming in, at 42%, which DMM is fetching (`fetching`); a running show Alex is up to date with, all 9 of its aired episodes watched and the next in three days; a film Alex stopped 40 minutes in; and a film added at the debrid service whose details were never read, on Alex's list with no title record and its copy identified as "Low Tide", so its card, its page and its notices name it by that copy.
+It also holds an ended show Alex had watched to the end before setup put it on Alex's list, as setup writes such an entry, counting from setup, so it stays there and is a row of the Finished titles page; a show under way with 6 of its 12 aired episodes watched, the last an hour ago, so that it comes before the film Alex stopped a day ago under "Continue watching"; a running show whose next season has a day; a show whose one copy is still coming in, at 42%, which DMM is fetching (`fetching`); a running show Alex is up to date with, all 9 of its aired episodes watched and the next in three days; a film Alex stopped 40 minutes in; and a film added at the debrid service whose details were never read, on Alex's list with no title record and its copy identified as "Low Tide", so its card, its page and its notices name it by that copy.
 Each copy the debrid service lists has its files: one for a film, one for each episode of a show, three for the copy of three films.
 Alex's watchlist has a title in each of its four groups, and an entry in "Left your list in the last 7 days".
 The stub of TMDB finds five titles for "harbour", none for "zzzz", and refuses "fail" with a 401, which the client does not retry.
@@ -1164,7 +1190,7 @@ The specs check, in each of the four projects, that:
 - every page of the household, as the admin and as a member, and the users page of the household with Jellyfin load with status 200 and the content security policy above, with no console error, no refused request and no violation of the policy, and with the stylesheet and the script from their fingerprinted addresses;
 - a wrong password is refused, the right one leads to the user's own watchlist, whose link comes first in the navigation, or to the page asked for, and signing out leads back to sign-in;
 - a search finds titles, a title added is on My watchlist, removed it is under "Left your list in the last 7 days", and "Put back" returns it, each change coming back to its page with the notice that names the title (finding 33);
-- the admin's watchlist shows its four groups in order, each with its titles in alphabetical order, in the grid and in the rows, with no progress line on a card under "Not started";
+- the admin's watchlist shows its four groups in order, each with its titles in the group's own order, in the grid and in the rows, with no progress line on a card under "Not started", a card that names only the others who list its title, and where the admin stopped in the show under way;
 - a library card of a title the viewer lists shows the viewer's progress in the grid, first under the name and in the name's colour, and a card of a title they do not list shows nobody's;
 - the card of the title the admin keeps and has not started reads "Not started" in the library, where My watchlist leaves that to its group's heading;
 - the Grid and Rows switch changes the view, on every list of the page, the admin's watchlist's four among them, and the choice survives a reload; the grid shows a card's reason and hides its quality, which the rows show;
@@ -1181,7 +1207,7 @@ The specs check, in each of the four projects, that:
 - every button that can be pressed, a filled one, a plain one and the view switch, held down takes `--bg-bar` with its words in `--text`, keeps 4.5 to 1 for its words and 3 to 1 for its edge, and moves nothing, in light and in dark;
 - the sign-in page, a setup screen and the page a GET of the webhook's address answers to nobody have no footer link, and a signed-in user's footer links to the About page (finding 8);
 - with JavaScript off the pages load, a form posts and redirects, the view switch is absent and the availability link works as a plain link, and every form that waits posts and redirects as before: sign-in, a search, "Put back", "Add to the list of", the TMDB and the debrid service saves, the confirmation of a move, "Link", "Add user" with a Jellyfin account and no password, the Jellyfin save, and setup's connections, library (both buttons), finished titles and confirmation forms;
-- setup can be walked from its first screen to "Finish setup", after which its admin signs in;
+- setup can be walked from its first screen to "Finish setup", after which its admin signs in and lands on My watchlist;
 - a Settings save the page refuses marks the refused field and says why beside it;
 - in light and in dark, the outline of the viewer's own titles in the library is one pixel wide, stands two pixels off the poster in the accent, and My watchlist draws none;
 - in light and in dark, the page of each title that carries a ribbon (leaving, not found yet, cannot be fetched, kept, waiting, fetching, and the collection) carries on its poster the ribbon its card carries, with the same words, fill and colour of its words;
@@ -1211,6 +1237,7 @@ Axe must have checked every kind of ribbon the household shows in each theme, "C
 Finding 3: on the two phones every button, navigation link, filter, view switch control, select, text box, tick's label and link that stands alone is at least 44 pixels high on every page the survey visits, and every filter at least 44 wide; on the two desktops, whose pointer is fine, each is at least 32; and in every project two buttons on a card or in a line of a title's box are at least 8 pixels apart, with gaps of both kinds measured.
 Each file keeps the lowest height of each kind and the closest two buttons.
 Finding 4: in grid view, on the library, My watchlist and the search results, as the admin and as a member, each user the household says lists a title is named in what assistive technology reads of its card, the viewer as "your list", and the card has one initial for each, hidden from assistive technology and with no `title`; every title and lister the household gives is checked on some card.
+On My watchlist the viewer is left out, as every title there is theirs: a card names and circles only the others, and none says "your list" (finding 39 of the follow-up).
 Finding 9: a refused Settings field that the keyboard reaches has a two-pixel outline in the accent, in light and in dark.
 Finding 10: on the two phones the name and the add button of every title the admin does not list, the one with a very long name among them, are on the first screen, and on the page of each title that carries a ribbon the poster is at most 8 rem wide, with the ribbon inside it and none of its words cut off.
 Finding 11, at 320, 360, 480, 600, 768, 769, 900 and 1024 pixels, 769 being the first width at which the tables drawn as blocks are tables again: no page scrolls sideways and no table scrolls inside its box; no box that scrolls or clips sideways (`overflow-x` of `auto`, `scroll`, `hidden` or `clip`) hides a control past its edge, among the controls checked inside such boxes, which must be some; and at 320 and 360, on the users pages with and without Jellyfin and setup's users and library steps every table row is a block, every control in `main` can be reached without scrolling sideways, every cell with a select or a text box shows its column's name, and every tick's label has words.

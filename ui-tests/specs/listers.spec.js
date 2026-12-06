@@ -1,7 +1,8 @@
 // Finding 4 of the audit: in grid view, the name of each person who lists a title is in the card's
 // text that assistive technology reads, and can be read without a pointer. The letters in circles
-// are decoration, hidden from assistive technology, with no `title` to rely on. The spec keeps what
-// it measured before its final assertion.
+// are decoration, hidden from assistive technology, with no `title` to rely on. On My watchlist,
+// where every title is the viewer's, a card names and circles only the others (finding 39 of the
+// follow-up). The spec keeps what it measured before its final assertion.
 //
 // Who lists each title comes from the household itself, not from the page. What assistive
 // technology reads of a card is taken from Playwright's snapshot of its accessibility tree, which
@@ -19,6 +20,7 @@ test('finding 4: in grid view each lister is named in what assistive technology 
   const byPath = new Map(Object.values(s.titles).map((t) => [t.path, t]));
   const unnamed = [];
   const circles = [];
+  const yoursOnOwn = [];
   let checked = 0;
   // Each title and lister the household gives, and each one checked on some card.
   const given = Object.values(s.titles).flatMap((t) => t.listers.map((name) => `${t.name}: ${name}`));
@@ -40,7 +42,13 @@ test('finding 4: in grid view each lister is named in what assistive technology 
         const initials = await card.locator('.initial').evaluateAll((spans) =>
           spans.map((span) => ({ title: span.getAttribute('title'), hidden: !!span.closest('[aria-hidden="true"]') })),
         );
-        const listers = title?.listers ?? [];
+        // On My watchlist the viewer is left out, since the page is their list, and no card there
+        // says "your list".
+        const own = path === '/ui/watchlist';
+        const listers = (title?.listers ?? []).filter((name) => !(own && name === viewer));
+        if (own && /\byour list\b/i.test(await card.innerText())) {
+          yoursOnOwn.push({ viewer, title: title?.name ?? (await link.innerText()) });
+        }
         // A circle for each lister, each one decoration.
         if (initials.length !== listers.length || initials.some((i) => i.title !== null || !i.hidden)) {
           circles.push({ viewer, page: path, title: title?.name ?? (await link.innerText()), listers, initials });
@@ -76,6 +84,7 @@ test('finding 4: in grid view each lister is named in what assistive technology 
     unnamedOthers: unnamed.filter((u) => u.lister !== u.viewer).length,
     cards: unnamed,
     circles,
+    yoursOnOwn,
     given,
   });
   // Every lister of every title the household gives was checked on some card.
@@ -83,4 +92,5 @@ test('finding 4: in grid view each lister is named in what assistive technology 
   expect([...seen].sort()).toEqual([...given].sort());
   expect(unnamed).toEqual([]);
   expect(circles).toEqual([]);
+  expect(yoursOnOwn).toEqual([]);
 });

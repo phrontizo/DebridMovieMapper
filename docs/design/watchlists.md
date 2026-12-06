@@ -18,8 +18,12 @@ It records when it was added, how it got there, a "keep forever" mark and an opt
 Nothing but setup writes `EntryOrigin::Trakt`.
 The page for a title says "added here" for every `Ui` entry, because an admin can add to another user's list and the entry does not record who added it.
 
-A person who signs in lands on their own list, My watchlist, which puts their entries in four groups by how far they have got: "Continue watching", "Not started", "Up to date" and "Watched".
+A person who signs in lands on their own list, My watchlist, and so does the admin who has just finished setup.
+It puts their entries in four groups by how far they have got, what they pick up next first: "Continue watching", "Up to date", "Not started" and "Watched".
+Inside a group the title played most recently comes first, under "Up to date" the show whose next episode airs soonest, and under "Not started" the title put on the list most recently (`docs/modules/ui.md`).
 Each card of a title they list, on that page, in the library and in the search results, says their own progress first, and never anyone else's; on My watchlist a card whose line would only repeat its group's heading has none.
+A show they are partway through then says where they stopped, such as "Last watched S01E06", and a running show they are up to date with or have not started says what airs next.
+On My watchlist a card names only the others who list the title, such as "Also on Jo's list", since every title there is theirs.
 A title's page says the viewer's progress under the title's kind when they list the title or have watched any of it, and gives each other lister's under "Who lists it".
 When the viewer's watch state cannot be read, no page says anything of their progress, and My watchlist draws one list with no groups (`docs/modules/ui.md`).
 

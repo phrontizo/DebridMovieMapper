@@ -266,15 +266,18 @@ fn card_markup(card: &Card, back: &str) -> Markup {
                         " " span.year { "(" (year) ")" }
                     }
                 }
-                // The viewer's progress is the card's main fact, so it comes first; then what is
-                // coming of a running show.
+                // The viewer's progress is the card's main fact, so it comes first; then where
+                // they stopped in a show under way, or what is coming of a running show.
                 @if let Some(progress) = &card.progress {
                     p.progress { (progress.text) }
                 }
                 @if let Some(coming) = &card.coming {
                     p.coming { (coming) }
                 }
-                p.reason { (card.reason) }
+                // A plain title on My watchlist that nobody else lists has no reason line.
+                @if !card.reason.is_empty() {
+                    p.reason { (card.reason) }
+                }
                 @if let Some(detail) = &card.detail {
                     p.detail { (detail) }
                 }
@@ -536,7 +539,37 @@ mod tests {
             notes: Vec::new(),
             progress: None,
             coming: None,
+            group_order: None,
         }
+    }
+
+    /// Finding 39 of the follow-up: a card made for My watchlist names only the others who list
+    /// the title, and draws their initials and none of the viewer's. A plain title nobody else
+    /// lists has neither a reason line nor a line of initials, and its buttons follow the lines
+    /// above them.
+    #[test]
+    fn a_card_on_my_watchlist_names_only_the_others_and_draws_no_initial_of_the_viewer() {
+        let shared = card("Alpha", None).on_own_list();
+        let out = title_list(&[shared], "/ui/watchlist").into_string();
+        assert!(
+            out.contains(
+                r#"<p class="reason">Kept forever, also on Jo's list</p><p class="detail">1080p BluRay</p><p class="who" aria-hidden="true"><span class="initial">J</span></p>"#
+            ),
+            "{out}"
+        );
+        let mut alone = card("Bravo", None);
+        alone.status = CardStatus::Listed;
+        alone.kept_by_me = false;
+        alone.lister_names = vec!["Sam".into()];
+        alone.detail = None;
+        let out = title_list(&[alone.on_own_list()], "/ui/watchlist").into_string();
+        assert!(!out.contains(r#"class="reason""#), "{out}");
+        assert!(!out.contains(r#"class="who""#), "{out}");
+        assert!(!out.contains(r#"class="initial""#), "{out}");
+        assert!(
+            out.contains(r#"(2010)</span></h3><div class="buttons">"#),
+            "{out}"
+        );
     }
 
     /// The viewer's progress is the first line under the title's name, and what is coming of a

@@ -126,6 +126,7 @@ fn card_for(hit: &Hit, library: &Library) -> Card {
         notes: Vec::new(),
         progress: None,
         coming: None,
+        group_order: None,
     }
 }
 

@@ -222,7 +222,7 @@ impl UiService {
         }
         if pages::setup::is_setup_path(&path) {
             if setup_finished {
-                return redirect("/ui/library");
+                return redirect(pages::HOME);
             }
             return pages::setup::handle(self, req, now, config).await;
         }
@@ -2048,8 +2048,10 @@ mod tests {
         assert_eq!(f.store.ui_setting(SETUP_DRAFT).await, None);
     }
 
+    /// Once setup is finished, its pages lead to My watchlist, where a signed-in person starts
+    /// (finding 16 of the follow-up).
     #[tokio::test]
-    async fn after_setup_the_setup_pages_lead_to_the_library() {
+    async fn after_setup_the_setup_pages_lead_to_the_watchlist() {
         let f = before_setup(None).await;
         crate::tasks::test_support::finish_setup(&f.store).await;
         for req in [
@@ -2065,7 +2067,7 @@ mod tests {
             let what = format!("{} {}", req.method(), req.uri());
             let resp = f.ui.handle(req).await;
             assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{what}");
-            assert_eq!(location(&resp), "/ui/library", "{what}");
+            assert_eq!(location(&resp), "/ui/watchlist", "{what}");
         }
         assert_eq!(f.store.ui_setting(SETUP_DRAFT).await, None);
         assert!(f.store.all_users().await.is_empty());
@@ -2296,7 +2298,9 @@ mod tests {
         let mut nudged = f.app.reconcile_nudge.subscribe();
         let resp = f.ui.handle(post("/ui/setup/confirm", "")).await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-        assert_eq!(location(&resp), "/ui/library");
+        // "Finish setup" leads to My watchlist, by way of the sign-in page (finding 16 of the
+        // follow-up).
+        assert_eq!(location(&resp), "/ui/watchlist");
         assert!(set_cookie(&resp).is_none(), "setup creates no session");
         tokio::time::timeout(std::time::Duration::from_secs(5), nudged.changed())
             .await
@@ -2306,8 +2310,8 @@ mod tests {
         assert!(f.store.setup_finished_at().await.is_some());
         assert_eq!(f.store.all_users().await.len(), 1);
         assert_eq!(f.store.all_list_entries().await.len(), 1);
-        let resp = f.ui.handle(get("/ui/library")).await;
-        assert_eq!(location(&resp), "/ui/signin?next=%2Fui%2Flibrary");
+        let resp = f.ui.handle(get("/ui/watchlist")).await;
+        assert_eq!(location(&resp), "/ui/signin?next=%2Fui%2Fwatchlist");
         let resp =
             f.ui.handle(post("/ui/signin", "name=Sam&password=password1"))
                 .await;
@@ -2316,6 +2320,49 @@ mod tests {
             StatusCode::UNAUTHORIZED,
             "the test draft's hash is no real password"
         );
+    }
+
+    /// Finding 16 of the follow-up: the admin who finishes setup signs in and lands on My
+    /// watchlist. With nothing on their list, it names what to do next and links to it.
+    #[tokio::test]
+    async fn after_setup_the_admin_lands_on_a_watchlist_that_says_what_to_do_next() {
+        let f = before_setup(None).await;
+        let admin = crate::setup::DraftUser {
+            password_hash: Some(crate::auth::hash_password("password1").unwrap()),
+            ..admin()
+        };
+        put_draft(&f.store, &draft(vec![admin])).await;
+        assert_eq!(f.ui.handle(get("/ui/setup")).await.status(), StatusCode::OK);
+        let resp = f.ui.handle(post("/ui/setup/confirm", "")).await;
+        assert_eq!(location(&resp), "/ui/watchlist");
+        let resp = f.ui.handle(get("/ui/watchlist")).await;
+        assert_eq!(location(&resp), "/ui/signin?next=%2Fui%2Fwatchlist");
+        let resp =
+            f.ui.handle(post(
+                "/ui/signin",
+                "name=Sam&password=password1&next=%2Fui%2Fwatchlist",
+            ))
+            .await;
+        assert_eq!(location(&resp), "/ui/watchlist");
+        let cookie = set_cookie(&resp).expect("a session cookie");
+        let token = cookie["dmm_session=".len()..]
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let resp =
+            f.ui.handle(with_session(get("/ui/watchlist"), &token))
+                .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_text(resp).await;
+        assert!(body.contains("<h1>My watchlist</h1>"), "{body}");
+        assert!(
+            body.contains(
+                r#"<p class="dim">Nothing is on your list yet. <a href="/ui/search">Search</a> for a film or show to add it.</p>"#
+            ),
+            "{body}"
+        );
+        super::html::wording::assert_wording(&body);
     }
 
     // ── the Jellyfin webhook ──────────────────────────────────────────────────

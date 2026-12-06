@@ -1706,7 +1706,7 @@ mod tests {
                 &format!("revision={}", revision_on(&body)),
             ))
             .await;
-        assert_eq!(location(&resp), "/ui/library");
+        assert_eq!(location(&resp), "/ui/watchlist");
         let watch = f.store.all_watch().await;
         assert!(!watch.is_empty(), "Sam's play of movie 1 is stored");
         assert!(

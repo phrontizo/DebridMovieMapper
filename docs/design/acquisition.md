@@ -55,7 +55,7 @@ When a run learns that for certain (`build_acquire_request` gives `Ok(None)`), t
 The id is the title's, so a mark counts on from the title's other marks, whichever episodes hold them, and a show whose marked episode left what is wanted still waits a week after its second mark.
 Until a mark is due, no slot of its title is admitted, so the title spends none of the budget; for a show, the monitor's other episodes wait with the one it tried.
 A TMDB failure (`Err`) records nothing, and the next run tries the title again.
-A later search of any slot of the title that starts ends every mark of the title, on whichever of its slots, and keeps its misses: then `Acquired` and `Pending` clear the slot's record, `NoAcceptableRelease` leaves an ordinary first miss, and `TemporarilyUnavailable` or `ProviderBusy` leave the slot as the mark's end left it.
+A later search of any slot of the title that starts ends every mark of the title, on whichever of its slots, and keeps its misses: then `Acquired` and `Pending` clear the slot's record, `NoAcceptableRelease` records a miss for the slot, and `TemporarilyUnavailable` or `ProviderBusy` leave the slot as the mark's end left it.
 The web UI reads the marks: a listed title with no copy in the library and a mark is "Cannot be fetched" (`docs/modules/ui.md`).
 The budget counts searches started: a title the pacer refuses spends nothing, and one whose request cannot be built still spends one unit on the run that finds it out.
 Only these two jobs use the pacer.

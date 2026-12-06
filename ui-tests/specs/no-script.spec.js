@@ -147,7 +147,8 @@ test('every setup form that waits on another service posts and redirects', async
     await expect(marker).not.toHaveText(here);
   }
   const finished = await answer(page, 'POST', '/ui/setup/confirm', () => page.getByRole('button', { name: 'Finish setup' }).click());
-  expect(finished).toEqual({ status: 303, location: '/ui/library' });
+  // Finishing setup leads to My watchlist, where a person starts (finding 16 of the follow-up).
+  expect(finished).toEqual({ status: 303, location: '/ui/watchlist' });
   const sent = new Set(posts.map((p) => p.path));
   for (const path of ['/ui/setup/connections', '/ui/setup/library', '/ui/setup/finished', '/ui/setup/confirm']) {
     expect(sent.has(path), path).toBe(true);

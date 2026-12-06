@@ -49,6 +49,8 @@ They are Claude's reading of them, and the owner has not seen them in this form.
 - DMM fetches a copy, and the pages say "fetch" for that act and never "download" in any form: "What can be fetched", "being fetched (42%)" (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 - A page names a day DMM will act only when DMM will act then. A film that was not found names the day DMM looks again ("DMM looks again on 7 Dec."); a show says "DMM keeps looking.", since DMM goes on to a show's other episodes sooner than any one miss says (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 - A notice calls such a title "The title", as in "The title is off your list.". A card and a heading name a thing, and "Title not known yet" does that; a sentence about the title needs a subject that reads as one.
+- On My watchlist, where every title is the viewer's, a card never says "your list": it names the others, "Also on Jo's list" or "Also on James's and Jo's lists", after the title's state when it has one, "Kept forever, also on Jo's list", and as a sentence of its own after a state that ends in a full stop, "Not found yet. DMM looks again on 7 Dec. Also on Jo's list.".
+  Every other page names the viewer's list in words that parse with any number of others: "On your list and Jo's", "On your list and on James's and Jo's" (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 - The Settings page says "account" as well as "token", and the users page speaks of Jellyfin accounts. The library, the watchlist, a title's page, the Finished titles page and setup's library step do not say "account".
 - The About page may also name Torrentio, where it credits what DMM works with.
 
@@ -84,6 +86,7 @@ No value is GitHub's, Trakt's or any other product's palette.
 - `--good`, a green, marks "Kept forever" and a notice that says what the person did was done.
 
 Each state has one colour everywhere, so that a family member can learn what a colour means, and on every poster the same ribbon: a title's page carries on its poster the ribbon its card carries, and the status sentence under the name stays in ink, since text in the accent would pass for a link.
+One case differs for a while: after a check on a title's page finds that a listed title has no IMDB id, the page drawn again says "Cannot be fetched" while the title's card says "Waiting" until a run marks the title (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 "Fetching" is DMM at work, so it takes the accent; a plain fact ("Collection", "Unmatched", "Not in the library") is neutral.
 "Fetching" is kept for a title whose copy is coming in, and a listed title the library holds no copy of yet is "Waiting", a plain fact and neutral, since nothing is at work on it until DMM's next run (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 The outline of the viewer's own titles stands two pixels off the poster, so that it is read against the page and not against the poster, and My watchlist draws none, since every card there is the viewer's.
@@ -157,6 +160,10 @@ The content security policy lets no font come from another host, a font served f
 ### Layout
 
 - A card in the grid shows the line that says who lists the title and why, small and dimmed as in the rows, so that a family member reads "On Jo's list" and never has to guess which J a circle means; the initials repeat it at a glance and are hidden from a screen reader.
+- My watchlist opens on what a person picks up next: "Continue watching", then "Up to date", the shows with an episode coming, then "Not started", which in a household is the long backlog, then "Watched".
+  Inside a group the title played most recently comes first, under "Up to date" the show whose next episode airs soonest, and under "Not started" the title put on the list most recently, since a tracker leads with what to watch next and the alphabet says nothing of that.
+  A card of a show under way says where the viewer stopped, "Last watched S01E06" or "Partway through S01E07", in the place where a card of a show they are up to date with says what airs next, since a person picking a show up again wants the episode they are up to.
+  Every card there is the viewer's, so it names only the others who list the title and draws only their initials, and a plain title nobody else lists has no such line: the line is there to tell a family member who else wants the title (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 - On a screen under 36 rem, a title's page puts its name across the width, then a poster 7 rem wide beside the lines about the title and the add button, then the overview, so that the name, those lines and the button are on the first screen of a phone, a very long name included.
   The poster keeps its ribbon, which wraps inside it.
 - On a wider screen the poster stands at the left, and the name, the lines about the title, the add button and the overview follow one another at its right.

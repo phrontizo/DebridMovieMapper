@@ -1317,8 +1317,8 @@ async fn household_of(jellyfin: bool) -> Scenario {
         .unwrap();
     titles.insert("ended".into(), title_json(&ended, "Harbour Lights"));
 
-    // A show under way: 12 of its 16 episodes have aired, Alex has watched 6, and the next airs in
-    // a week.
+    // A show under way: 12 of its 16 episodes have aired, Alex has watched 6, the last an hour
+    // ago, after the film Alex stopped a day ago, and the next airs in a week.
     let under_way = show(202);
     put(
         under_way.clone(),
@@ -1359,7 +1359,14 @@ async fn household_of(jellyfin: bool) -> Scenario {
     .await;
     list(&store, &alex, &under_way, EntryOrigin::Ui, false, ago(20)).await;
     list(&store, &jo, &under_way, EntryOrigin::Ui, false, ago(15)).await;
-    watched(&store, &alex, &under_way, &episodes(&[(1, 6)]), ago(1)).await;
+    watched(
+        &store,
+        &alex,
+        &under_way,
+        &episodes(&[(1, 6)]),
+        now.saturating_sub(3_600),
+    )
+    .await;
     titles.insert("under_way".into(), title_json(&under_way, "Slow Rivers"));
 
     // A running show whose next season has a day: Jo and James list it.
@@ -2223,14 +2230,30 @@ mod tests {
             "{library}"
         );
 
-        // The admin's library card of a show they list says how far they have got and what airs
-        // next; a card of a title they do not list says nothing of anyone's progress.
+        // The admin's library card of a show they are partway through says how far they have got
+        // and where they stopped (finding 40 of the follow-up), and names their list and Jo's; a
+        // card of a title they do not list says nothing of anyone's progress.
         let slow_rivers = crate::ui::test_support::card_of(&library, "Slow Rivers");
         assert!(
             slow_rivers.contains(
-                r#"<p class="progress">6 of 12 watched</p><p class="coming">S02E05 airs on "#
+                r#"<p class="progress">6 of 12 watched</p><p class="coming">Last watched S01E06</p><p class="reason">On your list and Jo's</p>"#
             ),
             "{slow_rivers}"
+        );
+        // One the admin is up to date with says what airs next.
+        let tidewater = crate::ui::test_support::card_of(&library, "Tidewater");
+        assert!(
+            tidewater.contains(
+                r#"<p class="progress">9 of 9 watched</p><p class="coming">S02E04 airs on "#
+            ),
+            "{tidewater}"
+        );
+        // A title all three list names the two others after the admin's list (finding 39 of the
+        // follow-up).
+        let quiet_harbour = crate::ui::test_support::card_of(&library, "The Quiet Harbour");
+        assert!(
+            quiet_harbour.contains(r#"<p class="reason">On your list and on James's and Jo's</p>"#),
+            "{quiet_harbour}"
         );
         let winter_line = crate::ui::test_support::card_of(&library, "Winter Line");
         assert!(!winter_line.contains("progress"), "{winter_line}");
@@ -2244,7 +2267,10 @@ mod tests {
         assert!(watchlist.contains("6 of 12 watched"), "{watchlist}");
         assert!(watchlist.contains("9 of 9 watched"), "{watchlist}");
         assert!(watchlist.contains("Partway through"), "{watchlist}");
-        // The admin's list has a title in each of the four groups, in their order.
+        // The admin's list has a title in each of the four groups, in their order, and each group
+        // in its own order (finding 16 of the follow-up): Slow Rivers, played an hour ago, before
+        // the film stopped a day ago; the titles not started by when they went on the list, the
+        // newest first, the two put on it a day ago by name.
         let name = |key: &str| s.json["titles"][key]["name"].as_str().unwrap().to_string();
         let names = |keys: &[&str]| keys.iter().map(|k| name(k)).collect::<Vec<_>>();
         assert_eq!(
@@ -2252,24 +2278,50 @@ mod tests {
             vec![
                 (
                     "Continue watching".to_string(),
-                    names(&["partway", "under_way"])
+                    names(&["under_way", "partway"])
                 ),
+                ("Up to date".to_string(), names(&["up_to_date"])),
                 (
                     "Not started".to_string(),
                     names(&[
                         "fetching",
-                        "kept",
+                        "no_record",
                         "cannot_fetch",
                         "not_found",
-                        "no_record",
                         "broken_poster",
-                        "listed"
+                        "listed",
+                        "kept",
                     ])
                 ),
-                ("Up to date".to_string(), names(&["up_to_date"])),
                 ("Watched".to_string(), names(&["ended"])),
             ]
         );
+        // On the admin's own list a card names only the others who list the title, after its
+        // state, and a plain title nobody else lists has no such line (finding 39 of the
+        // follow-up).
+        let reason = |key: &str| {
+            let card = crate::ui::test_support::card_of(&watchlist, &name(key));
+            card.split(r#"<p class="reason">"#)
+                .nth(1)
+                .map(|r| r.split("</p>").next().unwrap().to_string())
+        };
+        assert_eq!(reason("under_way").as_deref(), Some("Also on Jo's list"));
+        assert_eq!(
+            reason("listed").as_deref(),
+            Some("Also on James's and Jo's lists")
+        );
+        assert_eq!(reason("kept").as_deref(), Some("Kept forever"));
+        assert_eq!(reason("fetching").as_deref(), Some("Being fetched"));
+        assert_eq!(reason("partway"), None);
+        assert_eq!(reason("broken_poster"), None);
+        let slow_rivers = crate::ui::test_support::card_of(&watchlist, "Slow Rivers");
+        assert!(
+            slow_rivers.contains(
+                r#"<p class="who" aria-hidden="true"><span class="initial">J</span></p>"#
+            ),
+            "{slow_rivers}"
+        );
+        assert!(slow_rivers.contains("Last watched S01E06"), "{slow_rivers}");
         let finished = page_of(&s, "admin", "/ui/finished").await;
         assert!(finished.contains("Harbour Lights"), "{finished}");
 

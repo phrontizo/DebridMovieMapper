@@ -114,14 +114,16 @@ pub(crate) fn possessives(names: &[String]) -> String {
 }
 
 /// Who lists a title, as a sentence. With `viewer_is_lister`, the first of `lister_names` is the
-/// viewer and is written as "your list".
+/// viewer and is written as "your list": "On your list", "On your list and Jo's", and with two
+/// others or more "On your list and on James's and Jo's", which parses with any number of them
+/// (finding 39 of the follow-up).
 fn who_lists(lister_names: &[String], viewer_is_lister: bool) -> String {
     if viewer_is_lister {
         let others = lister_names.get(1..).unwrap_or_default();
         return match others {
             [] => "On your list".to_string(),
             [_] => format!("On your list and {}", possessives(others)),
-            _ => format!("On your list, {}", possessives(others)),
+            _ => format!("On your list and on {}", possessives(others)),
         };
     }
     match lister_names {
@@ -145,17 +147,14 @@ pub(crate) fn reason_text(
         return whose_then(lister_names, viewer_is_lister, &then);
     }
     match status {
-        CardStatus::Kept => format!(
-            "{}, kept forever",
-            who_lists(lister_names, viewer_is_lister)
-        ),
         CardStatus::Leaving { on } => format!("Leaving on {}", short_date(*on)),
         CardStatus::Collection => "Collection: several films in one, so it stays".to_string(),
         CardStatus::Unmatched => "Unmatched: DMM could not identify this".to_string(),
         CardStatus::NotInLibrary => "Not in the library".to_string(),
-        // A plain listed title says whose list it is on; the four states of a listed title with
-        // no available copy are said above.
+        // A plain listed title says whose list it is on; the states of a listed title are said
+        // above.
         CardStatus::Listed
+        | CardStatus::Kept
         | CardStatus::Waiting
         | CardStatus::Fetching
         | CardStatus::NotFoundYet { .. }
@@ -163,15 +162,17 @@ pub(crate) fn reason_text(
     }
 }
 
-/// What DMM is doing about a listed title with no available copy, as a line says it after whose
-/// list the title is on: "waiting to be fetched" for one DMM looks for at its next run, "being
-/// fetched" for one whose copy is coming in (the title does not fetch: DMM fetches it), "not found
-/// yet. DMM looks again on 7 Dec." for a film a search missed whose next search falls on a later
-/// day, "not found yet. DMM keeps looking." for any other title a search missed, and "cannot be
-/// fetched: its details are incomplete" for one with no IMDB id (findings 34 and 37 of the
-/// follow-up). `None` for every other status.
+/// The state of a listed title, as a line says it after whose list the title is on: "kept
+/// forever" for one a lister keeps, and what DMM is doing about one with no available copy,
+/// "waiting to be fetched" for one DMM looks for at its next run, "being fetched" for one whose
+/// copy is coming in (the title does not fetch: DMM fetches it), "not found yet. DMM looks again on
+/// 7 Dec." for a film a search missed whose next search falls on a later day, "not found yet. DMM
+/// keeps looking." for any other title a search missed, and "cannot be fetched: its details are
+/// incomplete" for one with no IMDB id (findings 34 and 37 of the follow-up). `None` for a plain
+/// listed title and for every status of a title on no list.
 pub(crate) fn listed_state_words(status: &CardStatus) -> Option<String> {
     Some(match status {
+        CardStatus::Kept => "kept forever".to_string(),
         CardStatus::Waiting => "waiting to be fetched".to_string(),
         CardStatus::Fetching => "being fetched".to_string(),
         CardStatus::NotFoundYet { again: Some(on) } => {
@@ -187,9 +188,169 @@ pub(crate) fn listed_state_words(status: &CardStatus) -> Option<String> {
 /// capital, when there is no name to give.
 fn whose_then(lister_names: &[String], viewer_is_lister: bool, then: &str) -> String {
     match lister_names {
-        [] => then[..1].to_uppercase() + &then[1..],
+        [] => capitalised(then),
         _ => format!("{}, {then}", who_lists(lister_names, viewer_is_lister)),
     }
+}
+
+/// `words` with a capital at the start.
+fn capitalised(words: &str) -> String {
+    let mut letters = words.chars();
+    letters
+        .next()
+        .map(|first| first.to_uppercase().chain(letters).collect())
+        .unwrap_or_default()
+}
+
+/// The others who list a title, for a card on the viewer's own list: "also on Jo's list" or "also
+/// on James's and Jo's lists"; `None` when nobody else lists it.
+fn also_on(others: &[String]) -> Option<String> {
+    match others {
+        [] => None,
+        [_] => Some(format!("also on {} list", possessives(others))),
+        _ => Some(format!("also on {} lists", possessives(others))),
+    }
+}
+
+/// A card's line on My watchlist, where every title is the viewer's, so the line never says "your
+/// list" and names only `others`, the other users who list the title (finding 39 of the
+/// follow-up). A title with a state says it first, with a capital, in the words of
+/// [`listed_state_words`], then the others: after a comma ("Kept forever, also on Jo's list"), or
+/// as a sentence of their own after words that end in a full stop ("Not found yet. DMM looks again
+/// on 7 Dec. Also on Jo's list."). A plain listed title names the others alone ("Also on James's
+/// and Jo's lists"), and has no line when nobody else lists it. A title on no list is never on My
+/// watchlist, and its line is the library's.
+pub(crate) fn own_list_line(status: &CardStatus, others: &[String]) -> Option<String> {
+    let also = also_on(others);
+    let Some(state) = listed_state_words(status) else {
+        return match status {
+            CardStatus::Listed => also.as_deref().map(capitalised),
+            _ => Some(reason_text(status, others, false)),
+        };
+    };
+    let state = capitalised(&state);
+    Some(match also {
+        None => state,
+        Some(also) if state.ends_with('.') => format!("{state} {}.", capitalised(&also)),
+        Some(also) => format!("{state}, {also}"),
+    })
+}
+
+impl Card {
+    /// The card as My watchlist draws it (finding 39 of the follow-up). Every title there is the
+    /// viewer's, so the viewer, who leads `lister_names` on a title they list, leaves it, and with
+    /// them their initial; the reason becomes [`own_list_line`]'s line, which is empty for a plain
+    /// title nobody else lists, and the markup then draws no reason line.
+    pub(crate) fn on_own_list(mut self) -> Card {
+        if self.on_my_list && !self.lister_names.is_empty() {
+            self.lister_names.remove(0);
+        }
+        self.reason = own_list_line(&self.status, &self.lister_names).unwrap_or_default();
+        self
+    }
+}
+
+/// An episode as the pages name it: "S01E07".
+fn episode_code(season: u32, episode: u32) -> String {
+    format!("S{season:02}E{episode:02}")
+}
+
+/// Where the viewer stopped in a show, from their watch state `watch` (finding 40 of the
+/// follow-up): "Partway through S01E07" when the episode they played last has a resume position,
+/// which [`TitleWatch::watched`] does not count as watched, and "Last watched S01E06" when they
+/// watched it to the end. The episode played last is the one with the latest `last_played_at`; one
+/// with a time was played after any with none, as `watch_state::merged` holds, and among episodes
+/// with no time, or with one time, it is the highest season and episode. Specials are left out, as
+/// the progress line leaves them out. `None` when no regular episode was played or started.
+pub(crate) fn stopped_text(watch: &TitleWatch) -> Option<String> {
+    let last = watch
+        .items
+        .iter()
+        .filter(|i| i.played || i.position_secs > 0)
+        .filter(|i| is_regular_episode(&(i.season, i.episode)))
+        .max_by_key(|i| (i.last_played_at, i.season, i.episode))?;
+    let code = episode_code(last.season, last.episode);
+    Some(if last.position_secs > 0 {
+        format!("Partway through {code}")
+    } else {
+        format!("Last watched {code}")
+    })
+}
+
+/// What orders a card of a title the viewer lists inside its group of My watchlist
+/// ([`in_group_order`], finding 16 of the follow-up), read with the rest of the card.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct GroupOrder {
+    /// The latest `last_played_at` of the viewer's items of the title
+    /// ([`TitleWatch::last_activity`]).
+    pub last_played: Option<u64>,
+    /// The day a show's next episode or season airs, as the card's line of what is coming names
+    /// it ([`next_air_day`]).
+    pub next_day: Option<chrono::NaiveDate>,
+    /// When the title went on the viewer's list (`ListEntry::added_at`).
+    pub listed_at: Option<u64>,
+}
+
+/// The day a show's next episode or season airs, from its record at `now`: the day of its next
+/// episode, by the date in UTC, while that is today or later, which is when the card's line of
+/// what is coming ([`coming_text`]) names a day. `None` for a film, for a show TMDB says has ended,
+/// and for a show whose record names no such day.
+pub(crate) fn next_air_day(
+    media_type: &MediaType,
+    record: Option<&TitleRecord>,
+    now: u64,
+) -> Option<chrono::NaiveDate> {
+    let record = record?;
+    if *media_type == MediaType::Movie || record.status == Some(ShowStatus::Ended) {
+        return None;
+    }
+    let next = record.next_episode.as_ref()?;
+    if next.air_date < crate::titles::utc_date(now) {
+        return None;
+    }
+    chrono::NaiveDate::parse_from_str(&next.air_date, "%Y-%m-%d").ok()
+}
+
+/// What puts the library's cards in order, by name: the name without regard to case, then the
+/// year, then the title's type and id.
+type NameKey = (String, Option<String>, Option<(MediaType, u64)>);
+
+/// A card's [`NameKey`].
+fn name_key(card: &Card) -> NameKey {
+    (
+        card.title.to_lowercase(),
+        card.year.clone(),
+        card.title_ref.clone(),
+    )
+}
+
+/// Put `cards`, the cards of the group `stage` of My watchlist, in the order a person reads that
+/// group in (finding 16 of the follow-up): under "Continue watching" and "Watched" the title
+/// played most recently first, under "Up to date" the show whose next episode or season comes
+/// soonest first, and under "Not started" the title put on the list most recently first, each by
+/// the card's [`GroupOrder`]. A title with nothing to order it by comes after those with
+/// something, and those and ties are in the library's order, by name.
+pub(crate) fn in_group_order(stage: Stage, cards: &mut [Card]) {
+    cards.sort_by(|a, b| {
+        let (a_order, b_order) = (
+            a.group_order.unwrap_or_default(),
+            b.group_order.unwrap_or_default(),
+        );
+        let first = match stage {
+            // `Some` stands above `None`, so the reversed comparison puts the latest first and
+            // no time last.
+            Stage::Continuing | Stage::Watched => b_order.last_played.cmp(&a_order.last_played),
+            Stage::NotStarted => b_order.listed_at.cmp(&a_order.listed_at),
+            Stage::UpToDate => {
+                let (a_day, b_day) = (a_order.next_day, b_order.next_day);
+                a_day
+                    .is_none()
+                    .cmp(&b_day.is_none())
+                    .then(a_day.cmp(&b_day))
+            }
+        };
+        first.then_with(|| name_key(a).cmp(&name_key(b)))
+    });
 }
 
 /// The name a page gives a title whose name is known neither from its title record nor from a
@@ -261,11 +422,13 @@ pub(crate) enum Stage {
 }
 
 impl Stage {
-    /// The groups in the order My watchlist draws them.
+    /// The groups in the order My watchlist draws them: what a person picks up next first, the
+    /// shows under way and then those with an episode coming, before the titles not started,
+    /// which in a household are the long backlog (finding 16 of the follow-up).
     pub(crate) const IN_ORDER: [Stage; 4] = [
         Stage::Continuing,
-        Stage::NotStarted,
         Stage::UpToDate,
+        Stage::NotStarted,
         Stage::Watched,
     ];
 
@@ -436,7 +599,7 @@ pub(crate) fn next_episode_text(next: &NextEpisode, now: u64) -> Option<String> 
     if next.air_date < today {
         return None;
     }
-    let code = format!("S{:02}E{:02}", next.season, next.episode);
+    let code = episode_code(next.season, next.episode);
     if next.air_date == today {
         return Some(format!("{code} airs today"));
     }
@@ -463,17 +626,29 @@ pub(crate) fn coming_text(
         _ => None,
     };
     match season {
-        Some(coming) => {
-            let words = coming.words();
-            let mut letters = words.chars();
-            letters
-                .next()
-                .map(|first| first.to_uppercase().chain(letters).collect())
-        }
+        Some(coming) => Some(capitalised(&coming.words())),
         None => record
             .next_episode
             .as_ref()
             .and_then(|next| next_episode_text(next, now)),
+    }
+}
+
+/// The line a card of a title the viewer lists has under their progress ([`Card::coming`]), by
+/// `progress`, their progress with it: for a show they are partway through, where they stopped
+/// ([`stopped_text`]), which is where they pick it up; for any other title what is coming
+/// ([`coming_text`]), which a show they are up to date with or have not started waits for
+/// (finding 40 of the follow-up). A film partway through says so in its progress line.
+pub(crate) fn coming_line(
+    media_type: &MediaType,
+    progress: &Progress,
+    watch: Option<&TitleWatch>,
+    record: Option<&TitleRecord>,
+    now: u64,
+) -> Option<String> {
+    match (media_type, progress.stage) {
+        (MediaType::Show, Stage::Continuing) => watch.and_then(stopped_text),
+        _ => coming_text(media_type, record, now),
     }
 }
 
@@ -487,8 +662,12 @@ pub(crate) struct Card {
     /// The poster's file name on TMDB's image host, such as `abc.jpg`.
     pub poster: Option<String>,
     pub status: CardStatus,
-    /// Who lists the title: the viewer first when they do, then the others by name.
+    /// Who lists the title: the viewer first when they do, then the others by name. On My
+    /// watchlist, the others alone ([`Card::on_own_list`]).
     pub lister_names: Vec<String>,
+    /// The line that says why the title is here and who lists it ([`reason_text`]). Empty where a
+    /// card has no such line: a plain title on My watchlist that nobody else lists
+    /// ([`own_list_line`]).
     pub reason: String,
     /// The quality of the best copy the library holds.
     pub detail: Option<String>,
@@ -500,8 +679,13 @@ pub(crate) struct Card {
     /// How far the viewer has got with the title, when they list it ([`progress`]). Nobody else's
     /// progress is ever on a card.
     pub progress: Option<Progress>,
-    /// What is coming of a show the viewer lists that has not ended ([`coming_text`]).
+    /// The line under the viewer's progress ([`coming_line`]): where they stopped in a show they
+    /// are partway through, or what is coming of a show they list that has not ended.
     pub coming: Option<String>,
+    /// What orders the card inside its group of My watchlist ([`in_group_order`]); set with
+    /// `progress`, so `None` on a title the viewer does not list and whenever their watch state
+    /// was not read.
+    pub group_order: Option<GroupOrder>,
 }
 
 /// A poster file name TMDB's image host and this service's poster route both accept: letters,
@@ -562,6 +746,9 @@ pub(crate) struct Library {
     /// The viewer's watch state, by title, read once for the whole page; `None` when it was not
     /// read, or could not be, so that no card says anything of the viewer's progress.
     watch: Option<HashMap<(MediaType, u64), TitleWatch>>,
+    /// When each title the viewer lists went on their list, from the lists the cards were built
+    /// from.
+    viewer_listed_at: HashMap<(MediaType, u64), u64>,
     /// When the page is drawn, which decides whether a show's next episode is still to come.
     now: u64,
 }
@@ -652,9 +839,14 @@ async fn read_library(
         .map(|(media_type, id, since)| ((media_type.clone(), *id), *since))
         .collect();
     let mut listed: BTreeMap<(MediaType, u64), Vec<(String, bool)>> = BTreeMap::new();
+    let mut viewer_listed_at: HashMap<(MediaType, u64), u64> = HashMap::new();
     for e in &lists.entries {
+        let key = (e.media_type.clone(), e.tmdb_id);
+        if e.user_id == viewer.id {
+            viewer_listed_at.insert(key.clone(), e.added_at);
+        }
         listed
-            .entry((e.media_type.clone(), e.tmdb_id))
+            .entry(key)
             .or_default()
             .push((e.user_id.clone(), e.keep_forever));
     }
@@ -764,6 +956,7 @@ async fn read_library(
         records,
         viewer: viewer.clone(),
         watch,
+        viewer_listed_at,
         now,
     })
 }
@@ -828,13 +1021,21 @@ impl Library {
         let status = status_of(&t.facts, self.removal_delay_secs);
         let reason = reason_text(&status, &lister_names, on_my_list);
         // Only the viewer's own progress, and only on a title they list. When their watch state
-        // was not read, a card says neither how far they have got nor what is coming.
+        // was not read, a card says neither how far they have got nor what comes next, and
+        // carries nothing to order it by on My watchlist.
         let record = self.records.get(&t.key);
-        let (progress, coming) = match self.viewer_progress(&t.key, record) {
+        let watch = self.watch.as_ref().and_then(|w| w.get(&t.key));
+        let (progress, coming, group_order) = match self.viewer_progress(&t.key, record) {
             Some(progress) if on_my_list => {
-                (Some(progress), coming_text(&t.key.0, record, self.now))
+                let coming = coming_line(&t.key.0, &progress, watch, record, self.now);
+                let order = GroupOrder {
+                    last_played: watch.and_then(TitleWatch::last_activity),
+                    next_day: next_air_day(&t.key.0, record, self.now),
+                    listed_at: self.viewer_listed_at.get(&t.key).copied(),
+                };
+                (Some(progress), coming, Some(order))
             }
-            _ => (None, None),
+            _ => (None, None, None),
         };
         Card {
             title_ref: Some(t.key.clone()),
@@ -850,6 +1051,7 @@ impl Library {
             notes: Vec::new(),
             progress,
             coming,
+            group_order,
         }
     }
 
@@ -870,8 +1072,9 @@ impl Library {
             notes: Vec::new(),
             progress: None,
             coming: None,
+            group_order: None,
         }));
-        cards.sort_by_cached_key(|c| (c.title.to_lowercase(), c.year.clone(), c.title_ref.clone()));
+        cards.sort_by_cached_key(name_key);
         cards
     }
 
@@ -1180,9 +1383,26 @@ mod tests {
             reason_text(&CardStatus::Listed, &n(&["Sam", "Jo"]), true),
             "On your list and Jo's"
         );
+        // Finding 39 of the follow-up: with two others or more the line still parses.
         assert_eq!(
-            reason_text(&CardStatus::Listed, &n(&["Sam", "Jo", "Alex"]), true),
-            "On your list, Jo's and Alex's"
+            reason_text(&CardStatus::Listed, &n(&["Sam", "James", "Jo"]), true),
+            "On your list and on James's and Jo's"
+        );
+        assert_eq!(
+            reason_text(
+                &CardStatus::Listed,
+                &n(&["Sam", "Alex", "James", "Jo"]),
+                true
+            ),
+            "On your list and on Alex's, James's and Jo's"
+        );
+        assert_eq!(
+            reason_text(&CardStatus::Kept, &n(&["Sam", "James", "Jo"]), true),
+            "On your list and on James's and Jo's, kept forever"
+        );
+        assert_eq!(
+            reason_text(&CardStatus::Listed, &n(&["Alex", "James", "Jo"]), false),
+            "On Alex's, James's and Jo's lists"
         );
         assert_eq!(
             reason_text(&CardStatus::Listed, &n(&["Alex"]), false),
@@ -1248,14 +1468,16 @@ mod tests {
         );
     }
 
-    /// Findings 34 and 37 of the follow-up: the line of each state of a listed title, with the
-    /// names in every form a card gives them, and with no name to give.
+    /// Findings 34, 37 and 39 of the follow-up: the line of each state of a listed title, with the
+    /// names in every form a card outside My watchlist gives them, the viewer's list with none,
+    /// one, two and three others, and with no name to give.
     #[test]
     fn the_lines_of_a_listed_titles_states_name_whose_list_it_is_on() {
         let n = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let on = 1_765_000_000;
         let day = short_date(on);
         for (status, then) in [
+            (CardStatus::Kept, "kept forever".to_string()),
             (CardStatus::Waiting, "waiting to be fetched".to_string()),
             (CardStatus::Fetching, "being fetched".to_string()),
             (
@@ -1275,12 +1497,22 @@ mod tests {
                 (n(&["Sam"]), true, "On your list"),
                 (n(&["Sam", "Jo"]), true, "On your list and Jo's"),
                 (
-                    n(&["Sam", "Jo", "Alex"]),
+                    n(&["Sam", "James", "Jo"]),
                     true,
-                    "On your list, Jo's and Alex's",
+                    "On your list and on James's and Jo's",
+                ),
+                (
+                    n(&["Sam", "Alex", "James", "Jo"]),
+                    true,
+                    "On your list and on Alex's, James's and Jo's",
                 ),
                 (n(&["Alex"]), false, "On Alex's list"),
                 (n(&["Alex", "Jo"]), false, "On Alex's and Jo's lists"),
+                (
+                    n(&["Alex", "James", "Jo"]),
+                    false,
+                    "On Alex's, James's and Jo's lists",
+                ),
             ] {
                 assert_eq!(
                     reason_text(&status, &names, yours),
@@ -1311,6 +1543,352 @@ mod tests {
         assert!(!on_a_later_day(now, now));
         assert!(!on_a_later_day(now - 3 * 86_400, now));
         assert!(!on_a_later_day(u64::MAX, now));
+    }
+
+    /// Finding 39 of the follow-up: on My watchlist, where every title is the viewer's, a card's
+    /// line names only the others who list the title, never "your list". A state comes first,
+    /// with a capital, and the others follow after a comma, or as a sentence of their own after
+    /// words that end in a full stop. A plain listed title nobody else lists has no line.
+    #[test]
+    fn on_my_watchlist_a_cards_line_names_only_the_others_who_list_the_title() {
+        let n = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let on = 1_765_000_000;
+        let day = short_date(on);
+        let others = [
+            n(&[]),
+            n(&["Jo"]),
+            n(&["James", "Jo"]),
+            n(&["Alex", "James", "Jo"]),
+        ];
+        let lines = |a: &str, b: &str, c: &str, d: &str| {
+            [a, b, c, d].map(|s| (!s.is_empty()).then(|| s.to_string()))
+        };
+        let missed_later = |also: &str| format!("Not found yet. DMM looks again on {day}.{also}");
+        for (status, want) in [
+            (
+                CardStatus::Listed,
+                lines(
+                    "",
+                    "Also on Jo's list",
+                    "Also on James's and Jo's lists",
+                    "Also on Alex's, James's and Jo's lists",
+                ),
+            ),
+            (
+                CardStatus::Kept,
+                lines(
+                    "Kept forever",
+                    "Kept forever, also on Jo's list",
+                    "Kept forever, also on James's and Jo's lists",
+                    "Kept forever, also on Alex's, James's and Jo's lists",
+                ),
+            ),
+            (
+                CardStatus::Waiting,
+                lines(
+                    "Waiting to be fetched",
+                    "Waiting to be fetched, also on Jo's list",
+                    "Waiting to be fetched, also on James's and Jo's lists",
+                    "Waiting to be fetched, also on Alex's, James's and Jo's lists",
+                ),
+            ),
+            (
+                CardStatus::Fetching,
+                lines(
+                    "Being fetched",
+                    "Being fetched, also on Jo's list",
+                    "Being fetched, also on James's and Jo's lists",
+                    "Being fetched, also on Alex's, James's and Jo's lists",
+                ),
+            ),
+            (
+                CardStatus::NotFoundYet { again: None },
+                lines(
+                    "Not found yet. DMM keeps looking.",
+                    "Not found yet. DMM keeps looking. Also on Jo's list.",
+                    "Not found yet. DMM keeps looking. Also on James's and Jo's lists.",
+                    "Not found yet. DMM keeps looking. Also on Alex's, James's and Jo's lists.",
+                ),
+            ),
+            (
+                CardStatus::NotFoundYet { again: Some(on) },
+                lines(
+                    &missed_later(""),
+                    &missed_later(" Also on Jo's list."),
+                    &missed_later(" Also on James's and Jo's lists."),
+                    &missed_later(" Also on Alex's, James's and Jo's lists."),
+                ),
+            ),
+            (
+                CardStatus::CannotBeFetched,
+                lines(
+                    "Cannot be fetched: its details are incomplete",
+                    "Cannot be fetched: its details are incomplete, also on Jo's list",
+                    "Cannot be fetched: its details are incomplete, also on James's and Jo's lists",
+                    "Cannot be fetched: its details are incomplete, also on Alex's, James's and Jo's lists",
+                ),
+            ),
+        ] {
+            for (others, want) in others.iter().zip(want) {
+                let line = own_list_line(&status, others);
+                assert_eq!(line, want, "{status:?} {others:?}");
+                if let Some(line) = line {
+                    assert!(!line.contains("your list"), "{line}");
+                    crate::ui::html::wording::assert_wording(&line);
+                }
+            }
+        }
+    }
+
+    /// Finding 39 of the follow-up: a card made ready for My watchlist leaves the viewer out of
+    /// its listers, so it draws no initial of theirs, and says the line of [`own_list_line`],
+    /// which is empty for a plain title nobody else lists.
+    #[test]
+    fn a_card_on_my_watchlist_leaves_the_viewer_out_of_its_listers() {
+        let card = |status: CardStatus, names: &[&str]| Card {
+            title_ref: Some((MediaType::Movie, 1)),
+            title: "Alpha".into(),
+            year: None,
+            poster: None,
+            reason: reason_text(
+                &status,
+                &names.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                true,
+            ),
+            status,
+            lister_names: names.iter().map(|s| s.to_string()).collect(),
+            detail: None,
+            on_my_list: true,
+            kept_by_me: false,
+            notes: Vec::new(),
+            progress: None,
+            coming: None,
+            group_order: None,
+        };
+        let shared = card(CardStatus::Kept, &["Sam", "James", "Jo"]).on_own_list();
+        assert_eq!(shared.lister_names, ["James", "Jo"]);
+        assert_eq!(
+            shared.reason,
+            "Kept forever, also on James's and Jo's lists"
+        );
+        let alone = card(CardStatus::Listed, &["Sam"]).on_own_list();
+        assert!(alone.lister_names.is_empty());
+        assert_eq!(alone.reason, "");
+    }
+
+    /// Finding 40 of the follow-up: where the viewer stopped in a show. The episode played last
+    /// is the one with the latest time, or with no time the highest episode, also between
+    /// episodes played at one time; it is "Partway through" when it has a resume position, and
+    /// "Last watched" when it was watched to the end. Specials are not counted, as the progress
+    /// line does not count them.
+    #[test]
+    fn a_show_says_where_the_viewer_stopped() {
+        let item = |season, episode, played, position_secs, at: Option<u64>| ItemWatch {
+            season,
+            episode,
+            played,
+            position_secs,
+            last_played_at: at,
+        };
+        let state = |items: Vec<ItemWatch>| {
+            let mut w = TitleWatch::default();
+            for i in items {
+                w.apply(i);
+            }
+            w
+        };
+        for (items, says) in [
+            // With times: the latest.
+            (
+                vec![
+                    item(1, 5, true, 0, Some(1_000)),
+                    item(1, 6, true, 0, Some(2_000)),
+                    item(1, 4, true, 0, Some(1_500)),
+                ],
+                Some("Last watched S01E06"),
+            ),
+            // An unfinished episode played after a finished one.
+            (
+                vec![
+                    item(1, 6, true, 0, Some(1_000)),
+                    item(1, 7, false, 600, Some(2_000)),
+                ],
+                Some("Partway through S01E07"),
+            ),
+            // A finished episode played after an unfinished one, as a viewer going back does.
+            (
+                vec![
+                    item(1, 7, false, 600, Some(1_000)),
+                    item(1, 3, true, 0, Some(2_000)),
+                ],
+                Some("Last watched S01E03"),
+            ),
+            // A played mark with a resume position is not watched to the end.
+            (
+                vec![
+                    item(1, 1, true, 0, Some(1_000)),
+                    item(1, 2, true, 900, Some(2_000)),
+                ],
+                Some("Partway through S01E02"),
+            ),
+            // One time for every episode: the highest of them.
+            (
+                vec![
+                    item(1, 6, true, 0, Some(1_000)),
+                    item(2, 1, true, 0, Some(1_000)),
+                    item(1, 8, true, 0, Some(1_000)),
+                ],
+                Some("Last watched S02E01"),
+            ),
+            // Without times: the highest episode, finished or not.
+            (
+                vec![
+                    item(1, 4, true, 0, None),
+                    item(1, 5, true, 0, None),
+                    item(1, 2, true, 0, None),
+                ],
+                Some("Last watched S01E05"),
+            ),
+            (
+                vec![item(1, 5, true, 0, None), item(1, 6, false, 300, None)],
+                Some("Partway through S01E06"),
+            ),
+            // An episode with a time was played after one with none.
+            (
+                vec![item(2, 1, true, 0, None), item(1, 8, true, 0, Some(500))],
+                Some("Last watched S01E08"),
+            ),
+            // A special played last does not count.
+            (
+                vec![
+                    item(1, 4, true, 0, Some(1_000)),
+                    item(0, 1, true, 0, Some(3_000)),
+                ],
+                Some("Last watched S01E04"),
+            ),
+            (vec![item(0, 1, true, 0, Some(3_000))], None),
+            (vec![], None),
+        ] {
+            let watch = state(items.clone());
+            assert_eq!(stopped_text(&watch).as_deref(), says, "{items:?}");
+            if let Some(says) = says {
+                crate::ui::html::wording::assert_wording(says);
+            }
+        }
+    }
+
+    /// Finding 16 of the follow-up: the order inside each group of My watchlist. "Continue
+    /// watching" and "Watched" put the title played most recently first, "Up to date" the show
+    /// whose next episode or season comes soonest, and "Not started" the title put on the list
+    /// most recently. A title with nothing to order it by comes after those with something, and
+    /// ties and titles with nothing fall back to the name.
+    #[test]
+    fn each_group_of_my_watchlist_has_an_order_of_its_own() {
+        let day = |d: u32| chrono::NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        let card = |name: &str, id: u64, order: GroupOrder| Card {
+            title_ref: Some((MediaType::Show, id)),
+            title: name.into(),
+            year: None,
+            poster: None,
+            status: CardStatus::Listed,
+            lister_names: vec!["Sam".into()],
+            reason: String::new(),
+            detail: None,
+            on_my_list: true,
+            kept_by_me: false,
+            notes: Vec::new(),
+            progress: None,
+            coming: None,
+            group_order: Some(order),
+        };
+        let played = |at: Option<u64>| GroupOrder {
+            last_played: at,
+            ..GroupOrder::default()
+        };
+        let airs = |on: Option<chrono::NaiveDate>| GroupOrder {
+            next_day: on,
+            ..GroupOrder::default()
+        };
+        let listed = |at: Option<u64>| GroupOrder {
+            listed_at: at,
+            ..GroupOrder::default()
+        };
+        let names = |cards: &[Card]| cards.iter().map(|c| c.title.clone()).collect::<Vec<_>>();
+        // The cards come in in the library's order, by name.
+        for stage in [Stage::Continuing, Stage::Watched] {
+            let mut cards = vec![
+                card("Alpha", 1, played(None)),
+                card("Bravo", 2, played(Some(1_000))),
+                card("Charlie", 3, played(Some(3_000))),
+                card("Delta", 4, played(Some(1_000))),
+                card("Echo", 5, played(None)),
+                card("Foxtrot", 6, played(Some(2_000))),
+            ];
+            in_group_order(stage, &mut cards);
+            assert_eq!(
+                names(&cards),
+                ["Charlie", "Foxtrot", "Bravo", "Delta", "Alpha", "Echo"],
+                "{stage:?}"
+            );
+        }
+        let mut cards = vec![
+            card("Alpha", 1, airs(None)),
+            card("Bravo", 2, airs(Some(day(20)))),
+            card("Charlie", 3, airs(Some(day(9)))),
+            card("Delta", 4, airs(Some(day(9)))),
+            card("Echo", 5, airs(None)),
+            card("Foxtrot", 6, airs(Some(day(7)))),
+        ];
+        in_group_order(Stage::UpToDate, &mut cards);
+        assert_eq!(
+            names(&cards),
+            ["Foxtrot", "Charlie", "Delta", "Bravo", "Alpha", "Echo"]
+        );
+        let mut cards = vec![
+            card("Alpha", 1, listed(None)),
+            card("Bravo", 2, listed(Some(10))),
+            card("Charlie", 3, listed(Some(30))),
+            card("Delta", 4, listed(Some(30))),
+            card("Echo", 5, listed(Some(20))),
+        ];
+        in_group_order(Stage::NotStarted, &mut cards);
+        assert_eq!(
+            names(&cards),
+            ["Charlie", "Delta", "Echo", "Bravo", "Alpha"]
+        );
+        // Each group reads only its own fact: a card's time of play does not order "Not started".
+        let mut cards = vec![
+            card(
+                "Alpha",
+                1,
+                GroupOrder {
+                    last_played: Some(9_000),
+                    ..listed(Some(10))
+                },
+            ),
+            card("Bravo", 2, listed(Some(20))),
+        ];
+        in_group_order(Stage::NotStarted, &mut cards);
+        assert_eq!(names(&cards), ["Bravo", "Alpha"]);
+        // Two names that differ only in case keep the library's order, by year.
+        let mut cards = vec![
+            Card {
+                year: Some("2001".into()),
+                ..card("alpha", 1, listed(None))
+            },
+            Card {
+                year: Some("1999".into()),
+                ..card("Alpha", 2, listed(None))
+            },
+        ];
+        in_group_order(Stage::NotStarted, &mut cards);
+        assert_eq!(
+            cards
+                .iter()
+                .map(|c| c.title_ref.clone())
+                .collect::<Vec<_>>(),
+            [Some((MediaType::Show, 2)), Some((MediaType::Show, 1))]
+        );
     }
 
     #[test]
@@ -1586,9 +2164,11 @@ mod tests {
     #[test]
     fn the_groups_are_in_order_under_plain_headings() {
         let headings: Vec<&str> = Stage::IN_ORDER.iter().map(|s| s.heading()).collect();
+        // Finding 16 of the follow-up: what a person picks up next comes first, so the shows with
+        // an episode coming stand before the backlog.
         assert_eq!(
             headings,
-            ["Continue watching", "Not started", "Up to date", "Watched"]
+            ["Continue watching", "Up to date", "Not started", "Watched"]
         );
         for heading in headings {
             crate::ui::html::wording::assert_wording(heading);
@@ -1754,11 +2334,13 @@ mod tests {
             let c = library.card((media_type, id)).unwrap();
             (c.progress.map(|p| p.text), c.coming)
         };
+        // Sam is partway through the show, so the card says where Sam stopped, where it said
+        // what airs next (finding 40 of the follow-up).
         assert_eq!(
             card(&as_sam, MediaType::Show, 1),
             (
                 Some("3 of 8 watched".to_string()),
-                Some("S01E09 airs on 3 Dec 2026".to_string())
+                Some("Last watched S01E03".to_string())
             )
         );
         assert_eq!(
@@ -1777,6 +2359,7 @@ mod tests {
                 .count(),
             3
         );
+        // Jo has not started the show, so Jo's card says what airs next.
         let as_jo = load_library(&l.app, &config, &jo, now).await.unwrap();
         assert_eq!(
             card(&as_jo, MediaType::Show, 1),
@@ -1815,6 +2398,127 @@ mod tests {
         // Jo's state is read on its own, and is not touched by Sam's row.
         let as_jo = load_library(&l.app, &config, &jo, now).await.unwrap();
         assert!(as_jo.progress_read());
+    }
+
+    /// Findings 16 and 40 of the follow-up: a card of a title the viewer lists carries what orders
+    /// it inside its group of My watchlist, from the one read of each table: when the viewer last
+    /// played any of it, the day a show's next episode airs as the card names it, and when the
+    /// title went on the viewer's list. A show the viewer is up to date with keeps the line of
+    /// what airs next. A card of a title the viewer does not list carries none, and nor does any
+    /// card when the viewer's watch state was not read.
+    #[tokio::test]
+    async fn a_card_carries_what_orders_it_inside_its_group() {
+        use crate::watchlist::{new_entry, EntryOrigin, ListChange};
+        let l = lib().await;
+        let sam = person(&l.store, "Sam").await;
+        let jo = person(&l.store, "Jo").await;
+        let now = noon(11, 30);
+        let next = |air_date: &str| {
+            Some(NextEpisode {
+                season: 1,
+                episode: 9,
+                air_date: air_date.into(),
+            })
+        };
+        // 1: a running show Sam is up to date with, the last episode played at 4000.
+        l.store
+            .put_title(
+                MediaType::Show,
+                1,
+                TitleRecord {
+                    next_episode: next("2026-12-03"),
+                    ..show(Some(ShowStatus::Returning), Some(10), Some(8))
+                },
+            )
+            .await
+            .unwrap();
+        // 2: a running show Sam has not started, whose next episode's day has passed.
+        l.store
+            .put_title(
+                MediaType::Show,
+                2,
+                TitleRecord {
+                    next_episode: next("2026-11-29"),
+                    ..show(Some(ShowStatus::Returning), Some(10), Some(8))
+                },
+            )
+            .await
+            .unwrap();
+        for id in [1, 2] {
+            hold(&l.store, MediaType::Show, id).await;
+        }
+        // Sam put show 1 on the list at 10, show 2 at 500 and film 3 at 700; Jo lists film 4.
+        for (id, media_type, at) in [
+            (1, MediaType::Show, 10),
+            (2, MediaType::Show, 500),
+            (3, MediaType::Movie, 700),
+        ] {
+            let entry = new_entry(&sam.id, media_type, id, EntryOrigin::Ui, at, false);
+            l.store
+                .apply_list_changes(vec![ListChange::Add(entry)], at)
+                .await
+                .unwrap();
+        }
+        list(&l.store, &jo, MediaType::Movie, 4, false).await;
+        let updates = (1..=8)
+            .map(|e| crate::watch_state::WatchUpdate {
+                media_type: MediaType::Show,
+                tmdb_id: 1,
+                item: ItemWatch {
+                    season: 1,
+                    episode: e,
+                    played: true,
+                    position_secs: 0,
+                    last_played_at: Some(500 * u64::from(e)),
+                },
+            })
+            .collect();
+        l.store.merge_watch(sam.id.clone(), updates).await.unwrap();
+
+        let config = l.app.config.get();
+        let library = load_library(&l.app, &config, &sam, now).await.unwrap();
+        let card = |media_type: MediaType, id: u64| library.card((media_type, id)).unwrap();
+        let up_to_date = card(MediaType::Show, 1);
+        assert_eq!(
+            up_to_date.progress.as_ref().map(|p| p.stage),
+            Some(Stage::UpToDate)
+        );
+        assert_eq!(
+            up_to_date.coming.as_deref(),
+            Some("S01E09 airs on 3 Dec 2026")
+        );
+        assert_eq!(
+            up_to_date.group_order,
+            Some(GroupOrder {
+                last_played: Some(4_000),
+                next_day: chrono::NaiveDate::from_ymd_opt(2026, 12, 3),
+                listed_at: Some(10),
+            })
+        );
+        assert_eq!(
+            card(MediaType::Show, 2).group_order,
+            Some(GroupOrder {
+                last_played: None,
+                next_day: None,
+                listed_at: Some(500),
+            })
+        );
+        assert_eq!(
+            card(MediaType::Movie, 3).group_order,
+            Some(GroupOrder {
+                last_played: None,
+                next_day: None,
+                listed_at: Some(700),
+            })
+        );
+        assert_eq!(card(MediaType::Movie, 4).group_order, None);
+
+        l.store
+            .put_raw_watch_row(&sam.id, MediaType::Movie, 9, b"from a later build");
+        let unread = load_library(&l.app, &config, &sam, now).await.unwrap();
+        for (media_type, id) in [(MediaType::Show, 1), (MediaType::Movie, 3)] {
+            assert_eq!(unread.card((media_type, id)).unwrap().group_order, None);
+        }
     }
 
     use super::test_support::*;

@@ -372,7 +372,7 @@ where
     // now, holding a password hash, would never be read or removed. A mark that cannot be read is
     // not taken for an unfinished setup, as the UI's own check before the page takes none.
     match ui.app.store.try_setup_finished_at().await {
-        Ok(Some(_)) => return redirect("/ui/library"),
+        Ok(Some(_)) => return redirect(super::HOME),
         Ok(None) => {}
         Err(e) => {
             warn!("A setup form could not read whether first-start setup is finished: {e}");
@@ -797,7 +797,8 @@ async fn post_finished(ui: &UiService, mut s: Setup, form: &Form, now: u64) -> R
 /// (409). A failed watch reading writes nothing. Until the "Finished titles" screen is sent, a
 /// confirmation while it has anything to offer goes back to it and writes nothing. After a
 /// confirmation that wrote, the jobs are nudged, the held reading is dropped, and the admin is sent
-/// to the library, which asks them to sign in.
+/// to My watchlist (`super::HOME`), where a person starts, which asks them to sign in (finding 16
+/// of the follow-up).
 async fn post_confirm(ui: &UiService, mut s: Setup, form: &Form, now: u64) -> Response<Body> {
     if !s.reached(SetupStep::Confirm) || !s.draft.settings_done {
         return redirect(SETUP);
@@ -851,7 +852,7 @@ async fn post_confirm(ui: &UiService, mut s: Setup, form: &Form, now: u64) -> Re
                     .send_modify(|n| *n = n.wrapping_add(1));
                 *ui.setup_watch.lock().await = None;
             }
-            redirect("/ui/library")
+            redirect(super::HOME)
         }
         Err(e) => {
             warn!("Setup could not be finished: {e}");
@@ -2338,7 +2339,7 @@ mod tests {
                 &format!("revision={}", revision_on(&body)),
             ))
             .await;
-        assert_eq!(location(&resp), "/ui/library");
+        assert_eq!(location(&resp), "/ui/watchlist");
         assert!(f.store.setup_finished_at().await.is_some());
         // Movie 1 stays on Sam's list, as the screen was sent with nothing ticked.
         assert_eq!(f.store.all_list_entries().await.len(), 2);
@@ -2801,7 +2802,7 @@ mod tests {
                 &format!("revision={}", revision_on(&body)),
             ))
             .await;
-        assert_eq!(location(&resp), "/ui/library");
+        assert_eq!(location(&resp), "/ui/watchlist");
         let entry = f
             .store
             .all_list_entries()
@@ -2894,7 +2895,7 @@ mod tests {
                 &format!("revision={}", revision_on(&now)),
             ))
             .await;
-        assert_eq!(location(&resp), "/ui/library");
+        assert_eq!(location(&resp), "/ui/watchlist");
         assert_eq!(f.store.all_leaving().await.len(), 1);
     }
 
@@ -2914,7 +2915,7 @@ mod tests {
         f.store.mark_setup_finished(5).await.unwrap();
         drop(held);
         let resp = waiting.await.unwrap();
-        assert_eq!(location(&resp), "/ui/library");
+        assert_eq!(location(&resp), "/ui/watchlist");
         assert_eq!(f.store.ui_setting(SETUP_DRAFT).await, None);
     }
 
@@ -3430,7 +3431,7 @@ mod tests {
                 &format!("revision={}", revision_on(&body)),
             ))
             .await;
-        assert_eq!(location(&resp), "/ui/library");
+        assert_eq!(location(&resp), "/ui/watchlist");
         assert!(f.store.setup_finished_at().await.is_some());
     }
 
@@ -3613,7 +3614,7 @@ mod tests {
                 &format!("revision={}", revision_on(&body)),
             ))
             .await;
-        assert_eq!(location(&resp), "/ui/library");
+        assert_eq!(location(&resp), "/ui/watchlist");
         assert!(f.store.setup_finished_at().await.is_some());
     }
 
@@ -3818,7 +3819,7 @@ mod tests {
                     &format!("revision={}", revision_on(&body)),
                 ))
                 .await;
-            assert_eq!(location(&resp), "/ui/library");
+            assert_eq!(location(&resp), "/ui/watchlist");
         })
         .await;
         holds_none("the log", &logs);
@@ -3938,7 +3939,7 @@ mod tests {
         release.send(true).unwrap();
 
         let resp = confirming.await.unwrap();
-        assert_eq!(location(&resp), "/ui/library");
+        assert_eq!(location(&resp), "/ui/watchlist");
         let moved = moving.await.unwrap().unwrap();
         assert!(
             matches!(&moved, crate::jellyfin_move::ServerMove::Moved(r) if r.unlinked == ["Sam"]),
@@ -4246,9 +4247,9 @@ mod tests {
     }
 
     /// The brief: once setup is finished, the connections and settings routes of setup redirect to
-    /// the library, as its other routes do, and change nothing.
+    /// My watchlist, as its other routes do, and change nothing (finding 16 of the follow-up).
     #[tokio::test]
-    async fn after_setup_the_connections_and_settings_routes_lead_to_the_library() {
+    async fn after_setup_the_connections_and_settings_routes_lead_to_the_watchlist() {
         let f = before_setup(None).await;
         crate::settings::save(&f.store, &seeded()).await.unwrap();
         crate::tasks::test_support::finish_setup(&f.store).await;
@@ -4268,7 +4269,7 @@ mod tests {
             let what = format!("{} {}", req.method(), req.uri());
             let resp = f.ui.handle(req).await;
             assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{what}");
-            assert_eq!(location(&resp), "/ui/library", "{what}");
+            assert_eq!(location(&resp), "/ui/watchlist", "{what}");
         }
         assert_eq!(
             f.store.raw_ui_setting_row(crate::settings::SETTINGS_KEY),
