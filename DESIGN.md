@@ -46,6 +46,7 @@ They are Claude's reading of them, and the owner has not seen them in this form.
 - The pages never say "torrent" or "cached", and say "debrid" only in "the debrid service".
 - The pages never say "the provider" or "the UI". A place where something was done on a page reads "here".
 - A title whose name is not known reads "Title not known yet", never a TMDB number. The pages do not mention IMDB.
+- A notice calls such a title "The title", as in "The title is off your list.". A card and a heading name a thing, and "Title not known yet" does that; a sentence about the title needs a subject that reads as one.
 - The Settings page says "account" as well as "token", and the users page speaks of Jellyfin accounts. The library, the watchlist, a title's page, the Finished titles page and setup's library step do not say "account".
 - The About page may also name Torrentio, where it credits what DMM works with.
 

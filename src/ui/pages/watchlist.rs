@@ -223,7 +223,9 @@ pub(crate) async fn list_notice(
     vouched.then(|| done.notice(library.name_of(&key).unwrap_or(NAMELESS), &list))
 }
 
-/// What a notice calls a title that neither its record nor an identified copy names.
+/// What a notice calls a title that neither its record nor an identified copy names. A card and a
+/// heading say "Title not known yet" (`UNKNOWN_TITLE`), which names a thing; a sentence about it
+/// needs a subject that reads as one (DESIGN.md, Wording).
 const NAMELESS: &str = "The title";
 
 /// What a removal (`keep` is `None`) or a keep (`Some`, with what it asked for) of a user's list

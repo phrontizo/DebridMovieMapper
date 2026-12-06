@@ -657,7 +657,7 @@ Every signed-in user sees every title and who lists it.
 `model::load_library` reads the lists with `Store::list_snapshot`, so a failed read gives a 503 page ("The library could not be read. Try again.") and no card, never titles shown as on no list.
 It reads the library for the signed-in user at the request's time, and reads each table it needs once, whatever the number of titles: the lists, the viewer's watch state (`Store::watch_of_user`), the owned records, the title records, the fetch misses, the identifications and the users.
 A library page of a few hundred titles therefore makes seven store reads, and no card makes one of its own.
-The Finished titles page, which draws no card, reads the library without the watch state (`model::load_library_without_progress`), and the search page with nothing searched for reads it only for the notice of a list change its address carries.
+The Finished titles page, which draws no card, reads the library without the watch state (`model::load_library_without_progress`), and the search page with nothing searched for reads it only for the notice of a list change its address carries, and draws the form with no notice when that read fails.
 When the viewer's watch state cannot be read, `load_library` logs the failure at warn and reads the rest (`Library::progress_read` is then false): no card carries a progress line or a line of what is coming, My watchlist draws its titles in one list (below), and a title's page leaves out the viewer's line.
 The page lists every title the library holds and every listed title, plus the items the library could not identify.
 A title with no title record is named as one of its copies was identified, as the setup table does, and "Title not known yet" (`titles::UNKNOWN_TITLE`, which `model` uses) when there is nothing, never by its TMDB number.
@@ -932,6 +932,7 @@ The box starts at 12 rem, grows to 28 rem at most, and gives way to its button b
 While a search waits, the box starts from nothing (`flex-basis: 0` under the form's `aria-busy`), so the button, grown to hold "Searching…", stays on the box's line at every width the suite measures and the box takes the rest (under "Forms that wait" below).
 An empty query shows only the form and asks TMDB nothing.
 The page reads the library first, so a failed read answers 503 with "The library could not be read. Try again." and no TMDB request is made.
+With nothing searched for, it reads the library only for the notice of a list change its address carries; a read that fails then costs the notice, and the form is drawn as ever (`a_failed_read_for_a_notice_draws_the_search_form_with_no_notice`).
 It then searches movies and shows, merges the two sets by `popularity`, highest first, and shows the first 20 through `title_list`.
 When either search is unavailable the page says "Search got no answer from TMDB. Try again in a minute." and shows no results, and when both answer with nothing it says "Nothing matches that. Try the title in its original language."
 A result the library holds or a list names gets the library's own card, so a result the viewer lists shows their progress as it does in the library.
@@ -1213,7 +1214,7 @@ Every spec runs behind the proxy `playwright.config.js` gives the browsers (`use
 `specs/loopback.spec.js` shows it in each engine: it asks for 192.0.2.1, an address kept for documentation, and holds the refusal to the engine's own words for a proxy it cannot reach, Chromium's `net::ERR_PROXY_CONNECTION_FAILED`, Firefox's `NS_ERROR_PROXY_CONNECTION_REFUSED` and WebKit's "Could not connect to proxy server 127.0.0.1", and to coming within five seconds.
 No other spec asks for an address off loopback.
 The walk also refuses, with a route, a request whose address is off loopback, and its watcher keeps every request to such an address, a redirect's later hop among them, which a route is not asked about; each fails the press that made it, or the page's test when no press did.
-In the other specs such a request is refused by the proxy and not otherwise noticed; the pages' content security policy lets a page load nothing and send no form to another address.
+In the other specs such a request is refused by the proxy, and a spec that watches the page for failed requests (`watchPage` in `lib/watch.js`) keeps it and fails; the pages' content security policy lets a page load nothing and send no form to another address.
 A press refused for a reason the page gives is kept and does not fail, and a link that leaves the pages, TMDB's on the About page, is kept with where it leads and never followed.
 The walk cannot stand for a real phone, since the phones are a desktop engine with a phone's screen and touch, nor for a screen reader, which it does not run; and it never goes back in a browser's history, so the back-forward cache is not part of it, where the spec of finding 6 sends the event a page brought back from that cache receives.
 It sends each form once, as drawn, and so tries no other choice and no wrong words.

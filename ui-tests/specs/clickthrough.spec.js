@@ -382,7 +382,7 @@ async function press(page, context, stop, c, s, previous, watch, touch) {
       else p.failures.push(`says nothing of what it did: ${held}`);
     }
     p.outcome ??= 'done';
-    for (const address of watch.off.splice(0)) p.failures.push(`a request was sent off loopback, to ${address}`);
+    for (const address of watch.off.splice(0)) p.failures.push(`a request was made to an address off loopback, ${address}`);
     return p;
   } finally {
     // The record keeps no password, token or session: neither the scenario's nor one typed.

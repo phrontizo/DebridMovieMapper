@@ -181,15 +181,16 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         .and_then(|form| form.get("q").map(str::to_string));
     let query = query_of(raw.as_deref());
     // With nothing searched for there are no cards, so the library is read only for the notice of
-    // a list change the address carries.
+    // a list change the address carries. A read that fails costs the notice, not the page.
     if query.is_empty() {
         let mut notice = None;
         if form.as_ref().is_some_and(|f| f.get("did").is_some()) {
-            let library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
-                Ok(library) => library,
-                Err(e) => return library_unreadable(&ctx, &e),
-            };
-            notice = super::watchlist::list_notice(&ctx, req.uri().query(), &library).await;
+            match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
+                Ok(library) => {
+                    notice = super::watchlist::list_notice(&ctx, req.uri().query(), &library).await;
+                }
+                Err(e) => warn!("The search page could not read the library for a notice: {e}"),
+            }
         }
         return search_page(&ctx, notice.as_ref(), &query, html! {});
     }
@@ -661,6 +662,25 @@ mod tests {
         assert_wording(&body);
         assert!(f.asked().is_empty(), "{:?}", f.asked());
         assert!(f.store.get_title(MediaType::Movie, 10).await.is_none());
+    }
+
+    /// Fix round 3 of task 7, N2-M1: with nothing searched for, the page reads the library only for
+    /// the notice of a list change its address carries, and a read that fails costs the notice,
+    /// not the page: the search form is drawn as ever, with no notice, and TMDB is asked nothing.
+    #[tokio::test]
+    async fn a_failed_read_for_a_notice_draws_the_search_form_with_no_notice() {
+        let f = fixture(fake_tmdb(Some(MOVIE), Some(SHOW)).await).await;
+        f.store
+            .put_undecodable_list_row(crate::store::ListTable::Entries);
+        let (status, body) = f.get("/ui/search?did=added&title=m.10").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains(r#"<form method="get" action="/ui/search" role="search""#),
+            "{body}"
+        );
+        assert!(!body.contains(r#"<p class="notice"#), "{body}");
+        assert_wording(&body);
+        assert!(f.asked().is_empty(), "{:?}", f.asked());
     }
 
     #[tokio::test]
