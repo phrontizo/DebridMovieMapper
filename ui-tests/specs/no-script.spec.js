@@ -195,10 +195,10 @@ test('the availability link works as a plain link', async ({ page, context }) =>
   const title = s.titles.fetching;
   await page.goto(at(s, title.path));
   const box = page.locator('section').filter({
-    has: page.getByRole('heading', { name: 'What is available to download' }),
+    has: page.getByRole('heading', { name: 'What can be fetched' }),
   });
-  await box.getByRole('link', { name: 'Check what is available' }).click();
+  await box.getByRole('link', { name: 'Check what can be fetched' }).click();
   await expect(page).toHaveURL(at(s, `${title.path}?check=1`));
   await expect(box.locator('.availability')).toHaveText(/^Available now/);
-  await expect(box.getByRole('link', { name: 'Check what is available' })).toHaveCount(0);
+  await expect(box.getByRole('link', { name: 'Check what can be fetched' })).toHaveCount(0);
 });

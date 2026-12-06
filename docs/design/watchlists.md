@@ -20,7 +20,7 @@ The page for a title says "added here" for every `Ui` entry, because an admin ca
 
 A person who signs in lands on their own list, My watchlist, which puts their entries in four groups by how far they have got: "Continue watching", "Not started", "Up to date" and "Watched".
 Each card of a title they list, on that page, in the library and in the search results, says their own progress first, and never anyone else's; on My watchlist a card whose line would only repeat its group's heading has none.
-A title's page says the viewer's progress under the title's kind when they list the title or have watched any of it, and gives each other lister's under "Why it is here".
+A title's page says the viewer's progress under the title's kind when they list the title or have watched any of it, and gives each other lister's under "Who lists it".
 When the viewer's watch state cannot be read, no page says anything of their progress, and My watchlist draws one list with no groups (`docs/modules/ui.md`).
 
 ## The rules
@@ -145,11 +145,15 @@ Two limits keep the number of searches down (`fetch_pacing.rs`).
   A search that could not run, and a busy provider, change nothing and are retried on the next run.
   An add in the UI, "Put back" included, clears the title's misses, and so does a completed removal (`Store::clear_leaving_where_unowned`).
   An entry made by started watching, a direct add or setup leaves them.
+- A title with no IMDB id anywhere cannot be searched (below).
+  The run that finds that out records a mark against the slot it tried, which waits as a miss does, a day and then a week, and until it is due no slot of the title is tried, so the title spends none of the budget.
+  A failure to reach TMDB records nothing.
+  A later search that starts ends the mark, and an add in the UI clears it with the misses.
 - While a move to another debrid account still asks the new account for a title's release, neither job fetches the title; once that release is given up the title is fetched as any listed title the library lacks (`docs/modules/account_move.md`).
   A move forgets every search that found nothing, since what one account cannot supply another may.
 
 The budget counts searches started.
-A title whose request cannot be built (no IMDB id anywhere, or a TMDB failure) still spends one unit per run.
+A title whose request cannot be built still spends one unit on a run that tries it: once a day and then once a week for a title with no IMDB id, and on every run while TMDB cannot be reached.
 
 ### IMDB ids
 

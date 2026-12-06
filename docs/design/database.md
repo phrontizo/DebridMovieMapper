@@ -56,4 +56,4 @@ A new enum variant, or a new field without `#[serde(default)]`, in a stored type
 The two break different builds.
 An earlier build cannot read a row that holds a variant it does not know, so a rollback past the change would leave rows it skips or fails on.
 The build that adds a required field cannot read the rows written before it, so it needs a migration step that writes the field.
-A watch-state row or a fetch-miss row this build cannot decode is written over with a warn naming its key (`Store::merge_watch`, `Store::record_fetch_miss`), and `commit_setup` does the same for a title or watch row, so one bad row cannot stop a user's sync, a slot's back-off or setup for good.
+A watch-state row or a fetch-miss row this build cannot decode is written over with a warn naming its key (`Store::merge_watch`, `Store::record_fetch_miss`, `Store::record_no_imdb_id`), and `commit_setup` does the same for a title or watch row, so one bad row cannot stop a user's sync, a slot's back-off or setup for good.

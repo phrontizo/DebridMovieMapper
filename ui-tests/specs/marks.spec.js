@@ -51,8 +51,9 @@ test("the outline of the viewer's own titles stands off the poster, and My watch
   }
 });
 
-// The titles whose card carries a ribbon, one of each kind.
-const RIBBONED = ['leaving', 'not_found', 'kept', 'fetching', 'collection'];
+// The titles whose card carries a ribbon, one of each kind: "Waiting" is the household's
+// `fetching`, "Fetching" its `downloading`.
+const RIBBONED = ['leaving', 'not_found', 'cannot_fetch', 'kept', 'fetching', 'downloading', 'collection'];
 
 test("a title's page carries the ribbon its card carries, on its poster, in light and in dark", async ({ page, context }) => {
   await signIn(context, s, 'admin');

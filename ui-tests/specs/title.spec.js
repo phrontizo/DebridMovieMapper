@@ -1,4 +1,4 @@
-// A title's page fills its "What is available to download" box from the fragment route, says so
+// A title's page fills its "What can be fetched" box from the fragment route, says so
 // while the check runs and puts the link back when it fails (finding 7 of the audit), an admin's
 // "Add to the list of" sits in one line with its button, and a poster whose address fails becomes
 // the plain block with the title's name. Finding 7's specs keep what the line said and carried.
@@ -18,9 +18,9 @@ const lineState = (line) =>
 
 const s = scenario(test, 'household');
 
-/** The box of a title's page that says what is available to download. */
+/** The box of a title's page that says what can be fetched. */
 const availableBox = (page) =>
-  page.locator('section').filter({ has: page.getByRole('heading', { name: 'What is available to download' }) });
+  page.locator('section').filter({ has: page.getByRole('heading', { name: 'What can be fetched' }) });
 
 test('finding 7: while the check runs the line says so, and the answer takes its place', async ({ page, context }, testInfo) => {
   await signIn(context, s, 'member');
@@ -40,12 +40,12 @@ test('finding 7: while the check runs the line says so, and the answer takes its
   await page.goto(at(s, s.titles.fetching.path));
   await first;
   const line = availableBox(page).locator('.availability');
-  await expect(line).toHaveText('Checking what can be downloaded…');
+  await expect(line).toHaveText('Checking what can be fetched…');
   // The markup asks assistive technology to announce the line when it changes, and the busy mark
   // asks it to wait until the answer is in.
   await expect(line).toHaveAttribute('aria-live', 'polite');
   await expect(line).toHaveAttribute('aria-busy', 'true');
-  await expect(availableBox(page).getByRole('link', { name: 'Check what is available' })).toHaveCount(0);
+  await expect(availableBox(page).getByRole('link', { name: 'Check what can be fetched' })).toHaveCount(0);
   const checking = await lineState(line);
   release();
   await expect(line).toHaveText(/^Available now/);
@@ -83,13 +83,13 @@ test('finding 7: a check that fails puts the link back', async ({ page, context 
     });
     await page.goto(at(s, s.titles.fetching.path));
     const line = availableBox(page).locator('.availability');
-    await expect(line, name).toHaveText('Checking what can be downloaded…');
+    await expect(line, name).toHaveText('Checking what can be fetched…');
     const checking = await lineState(line);
     release();
-    const link = line.getByRole('link', { name: 'Check what is available' });
+    const link = line.getByRole('link', { name: 'Check what can be fetched' });
     await expect(link, name).toBeVisible();
     await expect(link, name).toHaveAttribute('href', `${s.titles.fetching.path}?check=1`);
-    await expect(line, name).toHaveText('Check what is available');
+    await expect(line, name).toHaveText('Check what can be fetched');
     await expect(line, name).not.toHaveAttribute('aria-busy', /.*/);
     seen[name] = { checking, after: await lineState(line) };
     await page.unroute('**/availability');
@@ -108,10 +108,10 @@ test('the availability box is filled from the fragment route', async ({ page, co
   const sentence = (await answer.text()).match(/^<p class="availability">(.*)<\/p>$/)?.[1];
   expect(sentence).toBeTruthy();
   const box = page.locator('section').filter({
-    has: page.getByRole('heading', { name: 'What is available to download' }),
+    has: page.getByRole('heading', { name: 'What can be fetched' }),
   });
   await expect(box.locator('.availability')).toHaveText(sentence);
-  await expect(box.getByRole('link', { name: 'Check what is available' })).toHaveCount(0);
+  await expect(box.getByRole('link', { name: 'Check what can be fetched' })).toHaveCount(0);
 });
 
 test('on a desktop the select of the list to add to is as wide as its names, with its button beside it', async ({ page, context, isMobile }) => {

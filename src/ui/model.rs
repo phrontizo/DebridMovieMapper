@@ -16,14 +16,30 @@ use crate::watch_state::{TitleWatch, MOVIE_ITEM};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tracing::warn;
 
-/// What a title is doing in the library, as the pages show it.
+/// What a title is doing in the library, as the pages show it. Each status of a listed title has
+/// its words after whose list the title is on in [`listed_state_words`], and the ribbon's words
+/// in `html::ribbon`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CardStatus {
     Listed,
     Kept,
-    Leaving { on: u64 },
+    Leaving {
+        on: u64,
+    },
+    /// A listed title the library holds no copy of, which no run has found it cannot fetch and
+    /// no search has missed: DMM fetches it at its next run.
+    Waiting,
+    /// A listed title whose copy is coming in, or whose copy is not available.
     Fetching,
-    NotFoundYet,
+    /// A listed title with no available copy whose search found nothing. `again` is the time DMM
+    /// searches again, when that falls on a later day than the page's
+    /// ([`TitleFacts::looks_again_on`]).
+    NotFoundYet {
+        again: Option<u64>,
+    },
+    /// A listed title with no copy that a run found has no IMDB id, so DMM cannot search for it:
+    /// its details are incomplete.
+    CannotBeFetched,
     Collection,
     Unmatched,
     NotInLibrary,
@@ -37,12 +53,21 @@ pub(crate) struct TitleFacts {
     pub available: bool,
     pub leaving_since: Option<u64>,
     pub has_collection_copy: bool,
+    /// A search of the title's slot, or of one of a show's, found nothing.
     pub missed: bool,
+    /// When DMM next searches for a title a search missed, the earliest of a show's missed slots,
+    /// when that falls on a later day than the page's ([`on_a_later_day`]); `None` on the day
+    /// itself, when it cannot be told, and with no miss.
+    pub looks_again_on: Option<u64>,
+    /// A run found that the title has no IMDB id, neither stored nor at TMDB, and marked one of
+    /// its slots, which no search has ended since (`fetch_pacing::FetchMiss::no_imdb_id`).
+    pub cannot_fetch: bool,
 }
 
 /// The status of a title, the first rule that matches: a collection copy keeps an unlisted title,
 /// then a leaving time, then a title not in the library, then a listed title with no available
-/// copy, then a kept or an ordinary listed title.
+/// copy (one with no copy that DMM cannot fetch, then one a search missed, then one with no copy,
+/// then one whose copy is coming in), then a kept or an ordinary listed title.
 pub(crate) fn status_of(f: &TitleFacts, removal_delay_secs: u64) -> CardStatus {
     if !f.listed {
         if f.has_collection_copy {
@@ -58,8 +83,14 @@ pub(crate) fn status_of(f: &TitleFacts, removal_delay_secs: u64) -> CardStatus {
         }
     }
     if f.listed && (!f.in_library || !f.available) {
-        return if f.missed {
-            CardStatus::NotFoundYet
+        return if !f.in_library && f.cannot_fetch {
+            CardStatus::CannotBeFetched
+        } else if f.missed {
+            CardStatus::NotFoundYet {
+                again: f.looks_again_on,
+            }
+        } else if !f.in_library {
+            CardStatus::Waiting
         } else {
             CardStatus::Fetching
         };
@@ -101,29 +132,53 @@ fn who_lists(lister_names: &[String], viewer_is_lister: bool) -> String {
 
 /// The sentence that says why a title is in the library. `lister_names` holds the viewer first
 /// when `viewer_is_lister`, then the other users who list the title. It is the one line of a card
-/// that names who lists the title, so a title on a list says whose, also while it is fetched or
-/// not found yet (finding 4 of the audit).
+/// that names who lists the title, so a title on a list says whose, also while it waits, is
+/// fetched, is not found yet or cannot be fetched (finding 4 of the audit), in the words of
+/// [`listed_state_words`].
 pub(crate) fn reason_text(
     status: &CardStatus,
     lister_names: &[String],
     viewer_is_lister: bool,
 ) -> String {
-    let whose = |then: &str| whose_then(lister_names, viewer_is_lister, then);
+    if let Some(then) = listed_state_words(status) {
+        return whose_then(lister_names, viewer_is_lister, &then);
+    }
     match status {
-        CardStatus::Listed => who_lists(lister_names, viewer_is_lister),
         CardStatus::Kept => format!(
             "{}, kept forever",
             who_lists(lister_names, viewer_is_lister)
         ),
         CardStatus::Leaving { on } => format!("Leaving on {}", short_date(*on)),
-        // The title does not fetch: DMM fetches it, as the ribbon "Fetching" says. A card whose
-        // title has no copy yet says it waits instead ([`card_reason`]).
-        CardStatus::Fetching => whose("being fetched"),
-        CardStatus::NotFoundYet => whose("not found yet. DMM keeps looking."),
         CardStatus::Collection => "Collection: several films in one, so it stays".to_string(),
         CardStatus::Unmatched => "Unmatched: DMM could not identify this".to_string(),
         CardStatus::NotInLibrary => "Not in the library".to_string(),
+        // A plain listed title says whose list it is on; the four states of a listed title with
+        // no available copy are said above.
+        CardStatus::Listed
+        | CardStatus::Waiting
+        | CardStatus::Fetching
+        | CardStatus::NotFoundYet { .. }
+        | CardStatus::CannotBeFetched => who_lists(lister_names, viewer_is_lister),
     }
+}
+
+/// What DMM is doing about a listed title with no available copy, as a line says it after whose
+/// list the title is on: "waiting to be fetched" for one DMM fetches at its next run, "being
+/// fetched" for one whose copy is coming in (the title does not fetch: DMM fetches it), "not found
+/// yet. DMM looks again on 7 Dec." or "not found yet. DMM keeps looking." for one a search missed,
+/// and "cannot be fetched: its details are incomplete" for one with no IMDB id (findings 34 and 37
+/// of the follow-up). `None` for every other status.
+pub(crate) fn listed_state_words(status: &CardStatus) -> Option<String> {
+    Some(match status {
+        CardStatus::Waiting => "waiting to be fetched".to_string(),
+        CardStatus::Fetching => "being fetched".to_string(),
+        CardStatus::NotFoundYet { again: Some(on) } => {
+            format!("not found yet. DMM looks again on {}.", short_date(*on))
+        }
+        CardStatus::NotFoundYet { again: None } => "not found yet. DMM keeps looking.".to_string(),
+        CardStatus::CannotBeFetched => "cannot be fetched: its details are incomplete".to_string(),
+        _ => return None,
+    })
 }
 
 /// Whose list a title is on, then `then`: "On your list and Jo's, `then`", or `then` alone, with a
@@ -133,20 +188,6 @@ fn whose_then(lister_names: &[String], viewer_is_lister: bool, then: &str) -> St
         [] => then[..1].to_uppercase() + &then[1..],
         _ => format!("{}, {then}", who_lists(lister_names, viewer_is_lister)),
     }
-}
-
-/// The reason of a card from its facts: [`reason_text`] of its status, but for a listed title the
-/// library holds no copy of yet, which is waiting for DMM's next run, not being fetched.
-fn card_reason(
-    status: &CardStatus,
-    facts: &TitleFacts,
-    lister_names: &[String],
-    viewer_is_lister: bool,
-) -> String {
-    if *status == CardStatus::Fetching && !facts.in_library {
-        return whose_then(lister_names, viewer_is_lister, "waiting to be fetched");
-    }
-    reason_text(status, lister_names, viewer_is_lister)
 }
 
 /// The name a page gives a title whose name is known neither from its title record nor from a
@@ -170,8 +211,14 @@ pub(crate) fn short_date_at(unix: u64, offset_secs: i32) -> String {
 
 /// `unix` as "3 Dec" in the server's local time.
 pub(crate) fn short_date(unix: u64) -> String {
+    short_date_at(unix, local_offset(unix))
+}
+
+/// How far east of UTC the server's local time is at `unix`, in seconds; 0 when `unix` is out of
+/// range.
+fn local_offset(unix: u64) -> i32 {
     use chrono::{Local, Offset, TimeZone};
-    let offset = i64::try_from(unix)
+    i64::try_from(unix)
         .ok()
         .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
         .map_or(0, |t| {
@@ -179,8 +226,21 @@ pub(crate) fn short_date(unix: u64) -> String {
                 .offset_from_utc_datetime(&t.naive_utc())
                 .fix()
                 .local_minus_utc()
-        });
-    short_date_at(unix, offset)
+        })
+}
+
+/// The day `unix` falls on in the server's local time, the clock [`short_date`] writes; `None`
+/// when it cannot be told.
+fn local_day(unix: u64) -> Option<chrono::NaiveDate> {
+    let offset = chrono::FixedOffset::east_opt(local_offset(unix))?;
+    let time = chrono::DateTime::from_timestamp(i64::try_from(unix).ok()?, 0)?;
+    Some(time.with_timezone(&offset).date_naive())
+}
+
+/// Whether `at` falls on a later day than `now`, by the clock the cards write dates by
+/// ([`short_date`]). False on the same day, on an earlier one, and when either day cannot be told.
+pub(crate) fn on_a_later_day(at: u64, now: u64) -> bool {
+    matches!((local_day(at), local_day(now)), (Some(at), Some(now)) if at > now)
 }
 
 /// Which group of My watchlist a title is in, from how far the viewer has got with it
@@ -555,13 +615,21 @@ async fn read_library(
         .into_iter()
         .map(|(media_type, id, rec)| ((media_type, id), rec))
         .collect();
-    // The titles a search missed: a movie's slot, or any of a show's episode slots.
-    let missed_titles: HashSet<(MediaType, u64)> = store
-        .all_fetch_misses()
-        .await
-        .keys()
-        .filter_map(|slot| title_of_miss_slot(slot))
-        .collect();
+    // What the runs recorded of each title's slots, a movie's or any of a show's episodes': when
+    // the earliest slot a search missed is searched again, and whether a try found no IMDB id.
+    let mut recorded: HashMap<(MediaType, u64), (Option<u64>, bool)> = HashMap::new();
+    for (slot, miss) in store.all_fetch_misses().await {
+        let Some(title) = title_of_miss_slot(&slot) else {
+            continue;
+        };
+        let (next_try, no_imdb_id) = recorded.entry(title).or_default();
+        if miss.no_imdb_id {
+            *no_imdb_id = true;
+        } else {
+            let at = crate::fetch_pacing::next_try_at(&miss);
+            *next_try = Some(next_try.map_or(at, |earlier| earlier.min(at)));
+        }
+    }
     let matches = store.load_all_matches().await;
     let users = store.all_users().await;
 
@@ -613,7 +681,7 @@ async fn read_library(
             .get(&key)
             .and_then(|r| poster_file(r.poster_path.as_deref()));
         let who = listed.get(&key).map(Vec::as_slice).unwrap_or_default();
-        let missed = missed_titles.contains(&key);
+        let (next_try, cannot_fetch) = recorded.get(&key).copied().unwrap_or_default();
         let facts = TitleFacts {
             listed: !who.is_empty(),
             kept: who.iter().any(|(_, keep)| *keep),
@@ -626,7 +694,9 @@ async fn read_library(
             // for one (`tasks::plan_reconcile_ops`).
             has_collection_copy: key.0 == MediaType::Movie
                 && hashes.iter().any(|h| collections.contains(h)),
-            missed,
+            missed: next_try.is_some(),
+            looks_again_on: next_try.filter(|at| on_a_later_day(*at, now)),
+            cannot_fetch,
         };
         // The copy dedup and the selection pass call best.
         let detail = copies
@@ -750,7 +820,7 @@ impl Library {
         }
         lister_names.extend(others.into_iter().cloned());
         let status = status_of(&t.facts, self.removal_delay_secs);
-        let reason = card_reason(&status, &t.facts, &lister_names, on_my_list);
+        let reason = reason_text(&status, &lister_names, on_my_list);
         // Only the viewer's own progress, and only on a title they list. When their watch state
         // was not read, a card says neither how far they have got nor what is coming.
         let record = self.records.get(&t.key);
@@ -952,8 +1022,13 @@ mod tests {
             CardStatus::Listed,
             CardStatus::Kept,
             CardStatus::Leaving { on: 1_700_000_000 },
+            CardStatus::Waiting,
             CardStatus::Fetching,
-            CardStatus::NotFoundYet,
+            CardStatus::NotFoundYet { again: None },
+            CardStatus::NotFoundYet {
+                again: Some(1_700_000_000),
+            },
+            CardStatus::CannotBeFetched,
             CardStatus::Collection,
             CardStatus::Unmatched,
             CardStatus::NotInLibrary,
@@ -970,6 +1045,8 @@ mod tests {
             leaving_since: None,
             has_collection_copy: false,
             missed: false,
+            looks_again_on: None,
+            cannot_fetch: false,
         };
         let with = |f: TitleFacts| status_of(&f, 604_800);
         assert_eq!(
@@ -995,10 +1072,20 @@ mod tests {
             }),
             CardStatus::NotInLibrary
         );
+        // Finding 37 of the follow-up: a listed title with no copy and no miss waits for DMM's
+        // next run; "Fetching" is for one whose copy is coming in.
         assert_eq!(
             with(TitleFacts {
                 listed: true,
                 in_library: false,
+                available: false,
+                ..base
+            }),
+            CardStatus::Waiting
+        );
+        assert_eq!(
+            with(TitleFacts {
+                listed: true,
                 available: false,
                 ..base
             }),
@@ -1011,7 +1098,53 @@ mod tests {
                 missed: true,
                 ..base
             }),
-            CardStatus::NotFoundYet
+            CardStatus::NotFoundYet { again: None }
+        );
+        assert_eq!(
+            with(TitleFacts {
+                listed: true,
+                in_library: false,
+                available: false,
+                missed: true,
+                looks_again_on: Some(9_000),
+                ..base
+            }),
+            CardStatus::NotFoundYet { again: Some(9_000) }
+        );
+        // Finding 34 of the follow-up: a listed title with no copy that DMM found it cannot
+        // search for, whatever a search of another of its episodes found.
+        for missed in [false, true] {
+            assert_eq!(
+                with(TitleFacts {
+                    listed: true,
+                    in_library: false,
+                    available: false,
+                    missed,
+                    cannot_fetch: true,
+                    ..base
+                }),
+                CardStatus::CannotBeFetched
+            );
+        }
+        // With a copy, the copy says what DMM is doing.
+        assert_eq!(
+            with(TitleFacts {
+                listed: true,
+                available: false,
+                cannot_fetch: true,
+                ..base
+            }),
+            CardStatus::Fetching
+        );
+        // Unlisted, the mark says nothing.
+        assert_eq!(
+            with(TitleFacts {
+                in_library: false,
+                available: false,
+                cannot_fetch: true,
+                ..base
+            }),
+            CardStatus::NotInLibrary
         );
         assert_eq!(
             with(TitleFacts {
@@ -1073,12 +1206,13 @@ mod tests {
             reason_text(&CardStatus::Fetching, &n(&["Jo"]), false),
             "On Jo's list, being fetched"
         );
+        let missed = CardStatus::NotFoundYet { again: None };
         assert_eq!(
-            reason_text(&CardStatus::NotFoundYet, &n(&["Sam"]), true),
+            reason_text(&missed, &n(&["Sam"]), true),
             "On your list, not found yet. DMM keeps looking."
         );
         assert_eq!(
-            reason_text(&CardStatus::NotFoundYet, &n(&["Alex", "Jo"]), false),
+            reason_text(&missed, &n(&["Alex", "Jo"]), false),
             "On Alex's and Jo's lists, not found yet. DMM keeps looking."
         );
         // With no name to give, the line says only that.
@@ -1087,7 +1221,7 @@ mod tests {
             "Being fetched"
         );
         assert_eq!(
-            reason_text(&CardStatus::NotFoundYet, &[], false),
+            reason_text(&missed, &[], false),
             "Not found yet. DMM keeps looking."
         );
         assert_eq!(
@@ -1106,6 +1240,71 @@ mod tests {
             reason_text(&CardStatus::Leaving { on: 1_700_000_000 }, &[], false)
                 .starts_with("Leaving on ")
         );
+    }
+
+    /// Findings 34 and 37 of the follow-up: the line of each state of a listed title, with the
+    /// names in every form a card gives them, and with no name to give.
+    #[test]
+    fn the_lines_of_a_listed_titles_states_name_whose_list_it_is_on() {
+        let n = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let on = 1_765_000_000;
+        let day = short_date(on);
+        for (status, then) in [
+            (CardStatus::Waiting, "waiting to be fetched".to_string()),
+            (CardStatus::Fetching, "being fetched".to_string()),
+            (
+                CardStatus::NotFoundYet { again: None },
+                "not found yet. DMM keeps looking.".to_string(),
+            ),
+            (
+                CardStatus::NotFoundYet { again: Some(on) },
+                format!("not found yet. DMM looks again on {day}."),
+            ),
+            (
+                CardStatus::CannotBeFetched,
+                "cannot be fetched: its details are incomplete".to_string(),
+            ),
+        ] {
+            for (names, yours, who) in [
+                (n(&["Sam"]), true, "On your list"),
+                (n(&["Sam", "Jo"]), true, "On your list and Jo's"),
+                (
+                    n(&["Sam", "Jo", "Alex"]),
+                    true,
+                    "On your list, Jo's and Alex's",
+                ),
+                (n(&["Alex"]), false, "On Alex's list"),
+                (n(&["Alex", "Jo"]), false, "On Alex's and Jo's lists"),
+            ] {
+                assert_eq!(
+                    reason_text(&status, &names, yours),
+                    format!("{who}, {then}"),
+                    "{status:?} {names:?}"
+                );
+            }
+            let mut alone = then.clone();
+            alone[..1].make_ascii_uppercase();
+            assert_eq!(reason_text(&status, &[], false), alone, "{status:?}");
+        }
+        assert_eq!(
+            reason_text(&CardStatus::CannotBeFetched, &[], false),
+            "Cannot be fetched: its details are incomplete"
+        );
+        assert_eq!(
+            reason_text(&CardStatus::Waiting, &n(&["Sam"]), true),
+            "On your list, waiting to be fetched"
+        );
+    }
+
+    /// Finding 37 of the follow-up: a day after today, by the clock the cards write dates by, is a
+    /// later day; today, a day gone and a time that cannot be told are not.
+    #[test]
+    fn a_later_day_is_one_after_today_by_the_cards_clock() {
+        let now = 1_765_022_400;
+        assert!(on_a_later_day(now + 6 * 86_400, now));
+        assert!(!on_a_later_day(now, now));
+        assert!(!on_a_later_day(now - 3 * 86_400, now));
+        assert!(!on_a_later_day(u64::MAX, now));
     }
 
     #[test]
@@ -1632,7 +1831,8 @@ mod tests {
 
     /// Round 2: a listed title with no copy yet waits for DMM's next run, and only one whose copy
     /// is still coming in is being fetched. The card tells them apart by whether the library holds
-    /// a copy, with no read of its own. Both carry the ribbon "Fetching".
+    /// a copy, with no read of its own. Finding 37 of the follow-up: each has a status of its own,
+    /// "Waiting" and "Fetching", so the ribbon says what the line says.
     #[tokio::test]
     async fn a_listed_title_with_no_copy_waits_and_one_with_a_copy_coming_is_being_fetched() {
         let l = lib().await;
@@ -1645,10 +1845,115 @@ mod tests {
         list(&l.store, &sam, MediaType::Movie, 6, false).await;
         let cards = library_for(&l, &sam).await.cards();
         let (waiting, coming) = (by_id(&cards, 2), by_id(&cards, 6));
-        assert_eq!(waiting.status, CardStatus::Fetching);
+        assert_eq!(waiting.status, CardStatus::Waiting);
         assert_eq!(waiting.reason, "On your list, waiting to be fetched");
         assert_eq!(coming.status, CardStatus::Fetching);
         assert_eq!(coming.reason, "On your list, being fetched");
+    }
+
+    /// Findings 34 and 37 of the follow-up: what the runs recorded of a listed title's slots gives
+    /// its state. A try that found no IMDB id makes a title with no copy "Cannot be fetched",
+    /// even beside a search of another episode that found nothing, and says so to whoever lists
+    /// it; with a copy coming in, the copy says what DMM is doing. A search that found nothing
+    /// says the day DMM looks again when that is after today, for a show the earliest of its
+    /// missed episodes, and "DMM keeps looking." when the try is due today or was due before.
+    #[tokio::test]
+    async fn a_listed_titles_state_comes_from_its_copies_and_what_its_runs_recorded() {
+        use crate::store::{episode_slot, movie_slot};
+        let l = lib().await;
+        let sam = person(&l.store, "Sam").await;
+        let jo = person(&l.store, "Jo").await;
+        let now = noon(12, 6);
+        let day = 86_400;
+        let s = &l.store;
+        // 1: no IMDB id, Sam's.
+        list(s, &sam, MediaType::Movie, 1, false).await;
+        s.record_no_imdb_id(movie_slot(1), now - day).await.unwrap();
+        // 2: a show of Jo's, one episode with no IMDB id and another a search missed.
+        list(s, &jo, MediaType::Show, 2, false).await;
+        s.record_no_imdb_id(episode_slot(2, 1, 2), now - day)
+            .await
+            .unwrap();
+        s.record_fetch_miss(episode_slot(2, 1, 1), now - day)
+            .await
+            .unwrap();
+        // 3: a pending copy coming in, and a mark from before it.
+        list(s, &sam, MediaType::Movie, 3, false).await;
+        s.put_owned(hash(3), record(MediaType::Movie, 3, OwnedStatus::Pending))
+            .await
+            .unwrap();
+        s.record_no_imdb_id(movie_slot(3), now - day).await.unwrap();
+        // 4: missed twice, the last a day ago, so searched again in six days.
+        list(s, &sam, MediaType::Movie, 4, false).await;
+        for at in [now - 3 * day, now - day] {
+            s.record_fetch_miss(movie_slot(4), at).await.unwrap();
+        }
+        // 5: missed once a day ago, so due now; 6, due three days ago.
+        list(s, &sam, MediaType::Movie, 5, false).await;
+        s.record_fetch_miss(movie_slot(5), now - day).await.unwrap();
+        list(s, &sam, MediaType::Movie, 6, false).await;
+        s.record_fetch_miss(movie_slot(6), now - 4 * day)
+            .await
+            .unwrap();
+        // 7: a show whose episodes are searched again in six days and in three.
+        list(s, &sam, MediaType::Show, 7, false).await;
+        for at in [now - 3 * day, now - day] {
+            s.record_fetch_miss(episode_slot(7, 1, 1), at)
+                .await
+                .unwrap();
+        }
+        for at in [now - 6 * day, now - 4 * day] {
+            s.record_fetch_miss(episode_slot(7, 1, 2), at)
+                .await
+                .unwrap();
+        }
+
+        let config = l.app.config.get();
+        let library = load_library(&l.app, &config, &sam, now).await.unwrap();
+        let card = |media_type: MediaType, id: u64| library.card((media_type, id)).unwrap();
+        let cannot = card(MediaType::Movie, 1);
+        assert_eq!(cannot.status, CardStatus::CannotBeFetched);
+        assert_eq!(
+            cannot.reason,
+            "On your list, cannot be fetched: its details are incomplete"
+        );
+        let show = card(MediaType::Show, 2);
+        assert_eq!(show.status, CardStatus::CannotBeFetched);
+        assert_eq!(
+            show.reason,
+            "On Jo's list, cannot be fetched: its details are incomplete"
+        );
+        let coming = card(MediaType::Movie, 3);
+        assert_eq!(coming.status, CardStatus::Fetching);
+        assert_eq!(coming.reason, "On your list, being fetched");
+        let again = card(MediaType::Movie, 4);
+        assert_eq!(
+            again.status,
+            CardStatus::NotFoundYet {
+                again: Some(now + 6 * day)
+            }
+        );
+        assert_eq!(
+            again.reason,
+            format!(
+                "On your list, not found yet. DMM looks again on {}.",
+                short_date(now + 6 * day)
+            )
+        );
+        for id in [5, 6] {
+            let due = card(MediaType::Movie, id);
+            assert_eq!(due.status, CardStatus::NotFoundYet { again: None }, "{id}");
+            assert_eq!(
+                due.reason, "On your list, not found yet. DMM keeps looking.",
+                "{id}"
+            );
+        }
+        assert_eq!(
+            card(MediaType::Show, 7).status,
+            CardStatus::NotFoundYet {
+                again: Some(now + 3 * day)
+            }
+        );
     }
 
     #[tokio::test]
@@ -1694,7 +1999,7 @@ mod tests {
         assert_eq!(alpha.poster.as_deref(), Some("a.jpg"));
         assert_eq!(alpha.year.as_deref(), Some("2010"));
         let bravo = by_id(&cards, 2);
-        assert_eq!(bravo.status, CardStatus::Fetching);
+        assert_eq!(bravo.status, CardStatus::Waiting);
         assert!(bravo.on_my_list);
         assert_eq!(bravo.lister_names, ["Sam"]);
         // Listed with no copy yet: nothing is being fetched, the title waits for DMM's next run.
@@ -1732,8 +2037,10 @@ mod tests {
 
         let cards = library_for(&l, &sam).await.cards();
         assert_eq!(by_id(&cards, 1).status, CardStatus::Fetching);
-        assert_eq!(by_id(&cards, 2).status, CardStatus::NotFoundYet);
-        assert_eq!(by_id(&cards, 3).status, CardStatus::NotFoundYet);
+        // Missed at 50, long ago: their next searches were due before today.
+        let missed = CardStatus::NotFoundYet { again: None };
+        assert_eq!(by_id(&cards, 2).status, missed);
+        assert_eq!(by_id(&cards, 3).status, missed);
         let kept = by_id(&cards, 4);
         assert_eq!(kept.status, CardStatus::Kept);
         assert!(kept.kept_by_me);

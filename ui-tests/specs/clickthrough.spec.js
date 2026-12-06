@@ -112,7 +112,7 @@ const LEADS_TO = [
   {
     says: 'shows what is available',
     when: (c) => c.kind === 'link' && /[?&]check=1(&|$)/.test(c.path),
-    holds: (a) => a.availability.some((t) => t && t !== 'Check what is available') || 'the box still offers its link',
+    holds: (a) => a.availability.some((t) => t && t !== 'Check what can be fetched') || 'the box still offers its link',
   },
   { says: 'shows the page it names', when: (c) => c.kind === 'link', holds: () => true },
   {

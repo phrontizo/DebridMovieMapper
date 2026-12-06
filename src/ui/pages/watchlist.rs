@@ -2097,7 +2097,7 @@ mod tests {
     }
 
     /// When and how an entry was added leaves its watchlist card, and the title's page gives it
-    /// under "Why it is here", here for a title the user added at the debrid service, in the words
+    /// under "Who lists it", here for a title the user added at the debrid service, in the words
     /// of the pages (finding 17).
     #[tokio::test]
     async fn when_and_how_an_entry_was_added_is_on_the_titles_page_and_not_on_its_card() {
@@ -2225,7 +2225,7 @@ mod tests {
         .unwrap();
         paused_in(s, sam, 10, (1, 1)).await;
         // Not started: a kept film nothing of which is watched, a show with nothing aired, and a
-        // film DMM is still fetching, since the library holds no copy of it.
+        // film waiting for DMM's next run, since the library holds no copy of it.
         named(s, MediaType::Movie, 4, "Golf", None).await;
         hold(s, MediaType::Movie, 4).await;
         s.put_title(
@@ -2290,10 +2290,10 @@ mod tests {
                 ("Watched", &["Alpha", "India", "Kilo"]),
             ])
         );
-        // The title DMM is still fetching is among those not started, with its ribbon.
+        // The title waiting for DMM's next run is among those not started, with its ribbon, which
+        // says it waits (finding 37 of the follow-up).
         assert!(
-            card_of(&body, "Delta")
-                .contains(r#"<span class="ribbon ribbon-fetch">Fetching</span>"#),
+            card_of(&body, "Delta").contains(r#"<span class="ribbon ribbon-other">Waiting</span>"#),
             "{body}"
         );
         // A progress line that says more than the heading stays; one that would repeat it goes.

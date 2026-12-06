@@ -1,6 +1,7 @@
 // Findings 1 and 2 of the audit, which it could only work out from the stylesheet: the contrast
 // of text, and of the edges of the controls, on every page of both scenarios, in light and in dark.
-// A text axe could not check fails finding 1's spec as a text that fails the contrast does.
+// A text axe could not check fails finding 1's spec as a text that fails the contrast does, and so
+// does a kind of ribbon axe did not check in either theme.
 // Then finding 13: no page has more than one filled button. Each spec keeps what it measured and
 // checks that it measured something before its final assertion.
 import { test, expect } from '@playwright/test';
@@ -31,6 +32,27 @@ function grouped(items, key) {
 // text of every page is checked.
 const LET_THROUGH = {};
 
+// The words of every kind of ribbon the household shows, "Leaving" without its date. Axe must have
+// checked each of them in each theme, "Cannot be fetched" and "Waiting" among them (findings 34 and
+// 37 of the follow-up).
+const RIBBONS = [
+  'Kept',
+  'Leaving',
+  'Waiting',
+  'Fetching',
+  'Not found yet',
+  'Cannot be fetched',
+  'Collection',
+  'Unmatched',
+  'Not in the library',
+];
+
+/** The words of the ribbon a node of axe's is, "Leaving" without its date, or undefined. */
+const ribbonWords = (html) => {
+  const words = /class="ribbon ribbon-[a-z]+"[^>]*>([^<]+)</.exec(html)?.[1];
+  return words?.startsWith('Leaving ') ? 'Leaving' : words;
+};
+
 test('finding 1: axe finds no colour contrast violation on any page, in light and in dark, and checks every text', async ({ page, context }, testInfo) => {
   test.setTimeout(SURVEY_TIMEOUT);
   const violations = [];
@@ -38,6 +60,8 @@ test('finding 1: axe finds no colour contrast violation on any page, in light an
   const checked = {};
   // Nodes checked and nodes incomplete by axe's reason, in each theme.
   const counts = { light: { checked: 0, incomplete: {} }, dark: { checked: 0, incomplete: {} } };
+  // The kinds of ribbon axe checked, by their words, in each theme.
+  const ribbons = { light: new Set(), dark: new Set() };
   const visited = await surveyEveryPage(page, context, s, async (name) => {
     await loadImages(page);
     for (const scheme of ['light', 'dark']) {
@@ -45,8 +69,13 @@ test('finding 1: axe finds no colour contrast violation on any page, in light an
       const results = await new AxeBuilder({ page }).withRules(['color-contrast']).analyze();
       const nodes = (list) => list.flatMap((rule) => rule.nodes);
       // A node axe could not check does not count as checked.
-      checked[`${name} ${scheme}`] = [results.passes, results.violations].flatMap(nodes).length;
+      const checkedNodes = [results.passes, results.violations].flatMap(nodes);
+      checked[`${name} ${scheme}`] = checkedNodes.length;
       counts[scheme].checked += checked[`${name} ${scheme}`];
+      for (const node of checkedNodes) {
+        const words = ribbonWords(node.html);
+        if (words) ribbons[scheme].add(words);
+      }
       for (const node of nodes(results.incomplete)) {
         const why = node.any[0]?.data?.messageKey ?? 'no reason given';
         counts[scheme].incomplete[why] = (counts[scheme].incomplete[why] ?? 0) + 1;
@@ -88,11 +117,14 @@ test('finding 1: axe finds no colour contrast violation on any page, in light an
     })),
     counts,
     checked,
+    ribbons: { light: [...ribbons.light].sort(), dark: [...ribbons.dark].sort() },
     violations,
   });
   // Every page, in each theme, had text for axe to check.
   expect(Object.keys(checked)).toHaveLength(visited.length * 2);
   for (const [where, count] of Object.entries(checked)) expect(count, where).toBeGreaterThan(0);
+  // Every kind of ribbon was checked in each theme.
+  for (const scheme of ['light', 'dark']) expect([...ribbons[scheme]].sort(), scheme).toEqual([...RIBBONS].sort());
   expect(violations).toEqual([]);
   const notChecked = grouped(
     incomplete.filter((node) => !Object.hasOwn(LET_THROUGH, node.why)),

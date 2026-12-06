@@ -3489,17 +3489,36 @@ impl Store {
             .collect()
     }
 
-    /// Count one more miss for `slot` and stamp it with `now`, in one write transaction.
+    /// Count one more miss for `slot`, a search that found nothing, and stamp it with `now`, in one
+    /// write transaction. It takes the place of a mark of no IMDB id, counting from one
+    /// ([`FetchMiss::after`]).
     pub async fn record_fetch_miss(&self, slot: String, now: u64) -> Result<(), AppError> {
         let db = self.db.clone();
         let result =
-            tokio::task::spawn_blocking(move || Self::record_fetch_miss_in(&db, &slot, now)).await;
+            tokio::task::spawn_blocking(move || Self::record_fetch_miss_in(&db, &slot, now, false))
+                .await;
         Self::flatten_join_app(result)
     }
 
-    /// The blocking part of [`Self::record_fetch_miss`], split out so a test can run it on its own
-    /// thread and capture what it logs.
-    fn record_fetch_miss_in(db: &Database, slot: &str, now: u64) -> Result<(), AppError> {
+    /// Count one more try of `slot` that found its title has no IMDB id, so no search could
+    /// start, and stamp it with `now`, in one write transaction: the mark, which paces the slot as
+    /// a miss does. It takes the place of a miss, counting from one ([`FetchMiss::after`]).
+    pub async fn record_no_imdb_id(&self, slot: String, now: u64) -> Result<(), AppError> {
+        let db = self.db.clone();
+        let result =
+            tokio::task::spawn_blocking(move || Self::record_fetch_miss_in(&db, &slot, now, true))
+                .await;
+        Self::flatten_join_app(result)
+    }
+
+    /// The blocking part of [`Self::record_fetch_miss`] and [`Self::record_no_imdb_id`], split out
+    /// so a test can run it on its own thread and capture what it logs.
+    fn record_fetch_miss_in(
+        db: &Database,
+        slot: &str,
+        now: u64,
+        no_imdb_id: bool,
+    ) -> Result<(), AppError> {
         let txn = db.begin_write().map_err(|e| AppError::Db(e.into()))?;
         {
             let mut table = txn
@@ -3510,19 +3529,16 @@ impl Store {
             let previous = match table.get(slot).map_err(|e| AppError::Db(e.into()))? {
                 Some(v) => {
                     match serde_json::from_slice::<FetchMiss>(v.value()) {
-                        Ok(miss) => miss.misses,
+                        Ok(miss) => Some(miss),
                         Err(_) => {
                             warn!("fetch_misses row {slot} does not decode; writing a first miss over it");
-                            0
+                            None
                         }
                     }
                 }
-                None => 0,
+                None => None,
             };
-            let miss = FetchMiss {
-                misses: previous.saturating_add(1),
-                last_at: now,
-            };
+            let miss = FetchMiss::after(previous.as_ref(), now, no_imdb_id);
             let bytes = serde_json::to_vec(&miss).map_err(|e| {
                 AppError::Task(format!("fetch_misses row {slot} did not serialise: {e}"))
             })?;
@@ -3543,6 +3559,28 @@ impl Store {
             .insert(slot, bytes)
             .unwrap();
         txn.commit().unwrap();
+    }
+
+    /// Forget the record of one slot when it is a mark of no IMDB id, in one write transaction. A
+    /// miss, a row that does not decode and no row are left as they are.
+    pub async fn clear_no_imdb_id(&self, slot: String) -> Result<(), AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db.begin_write()?;
+            {
+                let mut table = txn.open_table(FETCH_MISSES_TABLE)?;
+                let marked = table.get(slot.as_str())?.is_some_and(|v| {
+                    serde_json::from_slice::<FetchMiss>(v.value()).is_ok_and(|m| m.no_imdb_id)
+                });
+                if marked {
+                    table.remove(slot.as_str())?;
+                }
+            }
+            txn.commit()?;
+            Ok(())
+        })
+        .await;
+        Self::flatten_join(result)
     }
 
     /// Forget the misses of one slot.
@@ -7554,7 +7592,12 @@ mod tests {
         st.put_raw_fetch_miss_row(&movie_slot(1), b"from a later build");
         let mut result = None;
         let logs = crate::test_log::capture(tracing::Level::WARN, || {
-            result = Some(Store::record_fetch_miss_in(&st.db, &movie_slot(1), 50));
+            result = Some(Store::record_fetch_miss_in(
+                &st.db,
+                &movie_slot(1),
+                50,
+                false,
+            ));
         });
         result.unwrap().unwrap();
         assert!(logs.contains(&movie_slot(1)), "{logs}");
@@ -8238,7 +8281,8 @@ mod tests {
             st.all_fetch_misses().await[&episode_slot(7, 1, 1)],
             FetchMiss {
                 misses: 2,
-                last_at: 200
+                last_at: 200,
+                no_imdb_id: false
             }
         );
         st.clear_fetch_misses_for(MediaType::Show, 7).await.unwrap();

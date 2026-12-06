@@ -1,19 +1,28 @@
 # `fetch_pacing.rs`
 
 Pacing for searches, so that one new title or a large setup cannot make the service search for thousands of episodes in one run.
-`FetchMiss` holds how many times a slot's search found nothing and when it last did.
+`FetchMiss` holds how many times fetching a slot failed and when it last did.
+With `no_imdb_id` unset it is a miss: each of those tries was a search that found nothing.
+With `no_imdb_id` set it is a mark: each try found that the title has no IMDB id, neither stored nor at TMDB, so no search could start.
 A slot is the string from `store::movie_slot` or `store::episode_slot`.
-`Store` keeps one record per slot (see `store.md`).
-`miss_due` says whether a slot may be searched again: one miss waits `FIRST_RETRY_SECS` (a day) and two or more wait `LATER_RETRY_SECS` (a week), both counted from the last miss.
-A slot with no misses is always due.
+`Store` keeps one record per slot (see `store.md`), as JSON.
+A record written before the mark existed has no `no_imdb_id` field and reads as a miss, and a miss is written without the field, as it was then, so no schema version changed.
+`FetchMiss::after` gives the record after one more failed try: the count goes on when the try failed as the last one did, and starts again at one when it did not, so a search that replaces a mark counts as a first miss and the other way round.
+`next_try_at` says when a slot is due again: one failure waits `FIRST_RETRY_SECS` (a day) and two or more wait `LATER_RETRY_SECS` (a week), both counted from the last, and a slot with no failures is due at once.
+`miss_due` says whether that time has come; a mark is paced as a miss is.
 `ui_first` sorts operations stably, so titles a user added in the UI come first, oldest entry first, and the rest keep their order.
-`FetchPacer` is built once per job run with `load`, which reads the recorded misses, and holds the run's remaining budget.
-`admit` refuses a slot whose miss is not yet due without spending budget, and refuses any slot once the budget is spent.
+`FetchPacer` is built once per job run with `load`, which reads the recorded misses and marks, and holds the run's remaining budget.
+`admit` refuses, without spending budget, a slot whose own record is not yet due and any slot of a title one of whose slots holds a mark that is not yet due.
+The IMDB id is the title's, so while one episode's mark waits, every episode of the show waits with it.
+`admit` also refuses any slot once the budget is spent.
 Each refusal adds one to `deferred`.
 A budget of 0 admits nothing.
 `settle` takes the outcome of a search.
-`NoAcceptableRelease` records a miss, and `Acquired` or `Pending` clears the slot's record.
-Any other outcome, including `TemporarilyUnavailable` and `ProviderBusy`, and a search that did not run, change nothing.
-`settle` keeps the pacer's copy of the misses in step with the store, so a slot that missed is refused if the same run asks again.
+`NoAcceptableRelease` records a miss in place of whatever the slot held, and `Acquired` or `Pending` clears the slot's record.
+`TemporarilyUnavailable` and `ProviderBusy` are searches that started, so they clear a mark (`Store::clear_no_imdb_id`) and leave a miss as it is.
+A search that did not run changes nothing.
+`settle_no_imdb_id` records a mark for a try that found no IMDB id (`Store::record_no_imdb_id`).
+The first mark of a slot is logged at info, in DMM's words, with the slot and the days until TMDB is asked again; a later one at debug.
+`settle` and `settle_no_imdb_id` keep the pacer's copy of the records in step with the store, so a slot that missed is refused if the same run asks again.
 A failed store write is logged at warn with the slot and does not stop the job.
 `tasks::reconcile_wanted` and `tasks::monitor_episodes` each load one pacer per run (see `tasks.md`).

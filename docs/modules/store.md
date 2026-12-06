@@ -111,8 +111,9 @@ The `titles` table holds the cached `TitleRecord` of a title under its `title_ke
 `put_title_if_absent` writes a record only while the title has none, checked in its own write transaction, and says whether it wrote; the search page stores its stubs with it.
 `prune_unnamed_titles` deletes, in one write transaction, every title record nothing names: no owned record, no list entry, no left record, no leaving time and no fetch miss is for that title.
 It keeps a record that holds an IMDB id, which may be the only copy of an id setup imported, and one that does not decode; a table or row read that fails fails the call with nothing deleted.
-The `fetch_misses` table holds a `FetchMiss` per slot, keyed by `movie_slot` or `episode_slot`.
+The `fetch_misses` table holds a `FetchMiss` per slot, keyed by `movie_slot` or `episode_slot`, as JSON; a row written before `no_imdb_id` existed reads as a miss (`fetch_pacing.md`).
 `all_fetch_misses` returns them as a map, and `record_fetch_miss` adds one miss and stamps the time in one transaction.
-A row `record_fetch_miss` cannot decode is written over as a first miss and its slot is logged at warn, so it cannot stop that slot's back-off for good.
-`clear_fetch_miss` drops one slot, and `clear_fetch_misses_for` drops a movie's `m|<id>` slot or every `e|<id>|...` slot of a show, so a show never clears a movie that shares its id.
+`record_no_imdb_id` does the same for a try that found no IMDB id, recording a mark; each counts from one over a record of the other kind (`FetchMiss::after`).
+A row either of them cannot decode is written over as a first miss or mark and its slot is logged at warn, so it cannot stop that slot's back-off for good.
+`clear_fetch_miss` drops one slot, `clear_no_imdb_id` drops one slot only while it holds a mark, and `clear_fetch_misses_for` drops a movie's `m|<id>` slot or every `e|<id>|...` slot of a show, so a show never clears a movie that shares its id.
 `remove_user` also deletes the user's `watch_state` rows in the same transaction.

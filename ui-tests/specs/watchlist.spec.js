@@ -11,7 +11,7 @@ const s = scenario(test, 'household');
 /** The groups of the admin's watchlist, each with the household's keys of its titles, in order. */
 const GROUPS = [
   ['Continue watching', ['partway', 'under_way']],
-  ['Not started', ['downloading', 'kept', 'not_found', 'no_record', 'broken_poster', 'listed']],
+  ['Not started', ['downloading', 'kept', 'cannot_fetch', 'not_found', 'no_record', 'broken_poster', 'listed']],
   ['Up to date', ['up_to_date']],
   ['Watched', ['ended']],
 ];

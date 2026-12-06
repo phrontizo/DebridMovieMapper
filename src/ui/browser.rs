@@ -1132,21 +1132,45 @@ async fn household_of(jellyfin: bool) -> Scenario {
         .unwrap();
     titles.insert("leaving".into(), title_json(&leaving, "Northern Lights"));
 
-    // One Jo listed that the library does not hold yet, so it is fetched at the next run.
+    // One Jo listed that the library does not hold yet, so it waits for the next run, which
+    // fetches it. Its key is the one it had when its ribbon said "Fetching".
     let fetching = movie(103);
     film(103, "Paper Kites", "2021", Some("/paper-kites.png")).await;
     list(&store, &jo, &fetching, EntryOrigin::Ui, false, ago(2)).await;
     titles.insert("fetching".into(), title_json(&fetching, "Paper Kites"));
 
-    // One a search has not found yet.
+    // One a search has not found twice, the last yesterday, so DMM looks again in six days.
     let not_found = movie(104);
     film(104, "Lost Signal", "2003", Some("/lost-signal.png")).await;
     list(&store, &alex, &not_found, EntryOrigin::Ui, false, ago(6)).await;
+    for at in [ago(3), ago(1)] {
+        store.record_fetch_miss(movie_slot(104), at).await.unwrap();
+    }
+    titles.insert("not_found".into(), title_json(&not_found, "Lost Signal"));
+
+    // A show on Alex's list that has no IMDB id anywhere, which the episode monitor found
+    // yesterday when it tried its first episode, so DMM cannot fetch it (finding 34 of the
+    // follow-up).
+    let cannot_fetch = show(206);
+    put(
+        cannot_fetch.clone(),
+        TitleRecord {
+            status: Some(ShowStatus::Ended),
+            episode_count: Some(6),
+            aired_episode_count: Some(6),
+            ..record("Far Meadow", "2019", Some("/far-meadow.png"), None, now)
+        },
+    )
+    .await;
+    list(&store, &alex, &cannot_fetch, EntryOrigin::Ui, false, ago(2)).await;
     store
-        .record_fetch_miss(movie_slot(104), ago(1))
+        .record_no_imdb_id(crate::store::episode_slot(206, 1, 1), ago(1))
         .await
         .unwrap();
-    titles.insert("not_found".into(), title_json(&not_found, "Lost Signal"));
+    titles.insert(
+        "cannot_fetch".into(),
+        title_json(&cannot_fetch, "Far Meadow"),
+    );
 
     // One Alex keeps forever.
     let kept = movie(105);
@@ -1928,8 +1952,9 @@ mod tests {
     }
 
     /// Round 1, C-I4: a title's page shows the title's state as the ribbon on its poster, the
-    /// same mark, words and colour class its card carries, for each of the four states and for a
-    /// plain fact; a title in no state carries none, and one the library neither holds nor lists
+    /// same mark, words and colour class its card carries, for each of the states and for a
+    /// plain fact ("Waiting" and "Cannot be fetched" among them since findings 34 and 37 of the
+    /// follow-up); a title in no state carries none, and one the library neither holds nor lists
     /// carries "Not in the library". The page's ribbon is hidden from a screen reader, since the
     /// status line under the name says the same.
     #[tokio::test]
@@ -1943,10 +1968,19 @@ mod tests {
             let rest = &page[at..];
             rest[..rest.find(r#"<div class="about">"#).unwrap()].to_string()
         };
-        for key in ["leaving", "not_found", "kept", "fetching", "collection"] {
+        for (key, words) in [
+            ("leaving", "Leaving "),
+            ("not_found", "Not found yet"),
+            ("kept", "Kept"),
+            ("fetching", "Waiting"),
+            ("downloading", "Fetching"),
+            ("cannot_fetch", "Cannot be fetched"),
+            ("collection", "Collection"),
+        ] {
             let name = s.json["titles"][key]["name"].as_str().unwrap();
             let card = crate::ui::test_support::card_of(&library, name);
             let want = ribbon_in(card).unwrap_or_else(|| panic!("{key}: no ribbon on {card}"));
+            assert!(want.1.starts_with(words), "{key}: {want:?}");
             let page = page_of(&s, "admin", &path_of(&s, key)).await;
             let poster = poster_of(&page);
             assert_eq!(ribbon_in(&poster), Some(want), "{key}: {poster}");
@@ -2156,6 +2190,9 @@ mod tests {
             "ribbon-leave",
             "ribbon-fetch",
             "ribbon-miss",
+            ">Not found yet<",
+            ">Cannot be fetched<",
+            ">Waiting<",
             ">Collection<",
             ">Unmatched<",
         ] {
@@ -2223,6 +2260,7 @@ mod tests {
                     names(&[
                         "downloading",
                         "kept",
+                        "cannot_fetch",
                         "not_found",
                         "no_record",
                         "broken_poster",
@@ -2236,28 +2274,46 @@ mod tests {
         let finished = page_of(&s, "admin", "/ui/finished").await;
         assert!(finished.contains("Harbour Lights"), "{finished}");
 
+        let day = crate::ui::model::short_date;
+        let lost_signal = s.app.store.all_fetch_misses().await[&movie_slot(104)];
         for (title, part) in [
-            ("ended", "Show (ended)"),
-            ("season_coming", "Show (season 2 coming on"),
-            ("downloading", "42% downloaded"),
+            ("ended", "Show (ended)".to_string()),
+            ("season_coming", "Show (season 2 coming on".to_string()),
+            ("downloading", "being fetched (42%)".to_string()),
             (
                 "fetching",
-                "It is on a list, so DMM looks for it at its next run.",
+                "It is on a list, so DMM looks for it at its next run.".to_string(),
             ),
-            ("kept", "kept forever"),
+            ("kept", "kept forever".to_string()),
             (
                 "collection",
-                "Collection: several films in one, so it stays",
+                "Collection: several films in one, so it stays".to_string(),
             ),
+            // Missed twice, the last a day ago: searched again in six days (finding 37 of the
+            // follow-up).
             (
                 "not_found",
-                "On your list, not found yet. DMM keeps looking.",
+                format!(
+                    "On your list, not found yet. DMM looks again on {}.",
+                    day(crate::fetch_pacing::next_try_at(&lost_signal))
+                ),
             ),
-            ("leaving", "Leaving on"),
+            (
+                "cannot_fetch",
+                "On your list, cannot be fetched: its details are incomplete".to_string(),
+            ),
+            ("leaving", "Leaving on".to_string()),
         ] {
             let body = page_of(&s, "admin", &path_of(&s, title)).await;
-            assert!(body.contains(part), "{title}: {part}: {body}");
+            assert!(body.contains(&part), "{title}: {part}: {body}");
         }
+        // The page of the title DMM cannot fetch says so once, with no box of what can be fetched.
+        let cannot = page_of(&s, "admin", &path_of(&s, "cannot_fetch")).await;
+        assert_eq!(cannot.matches("its details are incomplete").count(), 1);
+        assert!(!cannot.contains("What can be fetched"), "{cannot}");
+        // Nothing the household shows says "download" (finding 38 of the follow-up).
+        let downloading = page_of(&s, "admin", &path_of(&s, "downloading")).await;
+        crate::ui::html::wording::assert_wording(&downloading);
         let fetching = page_of(&s, "admin", &path_of(&s, "fetching")).await;
         assert!(fetching.contains("data-availability"), "{fetching}");
         let search_only = page_of(&s, "admin", &path_of(&s, "search_only")).await;

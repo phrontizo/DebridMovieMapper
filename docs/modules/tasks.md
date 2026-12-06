@@ -173,12 +173,15 @@ Neither job fetches a title whose release a move to another debrid account still
 The monitor still takes finished listers off such a show's list.
 While a switch to another account waits for the run gate (`WatchlistRun::gate`), the reconcile run stops at its next title and the episode monitor at its next show or before its next episode's fetch, logged at info (`monitor_episodes_stops_before_its_next_episode_when_a_move_is_waiting`).
 Both jobs pace their searches with a `fetch_pacing::FetchPacer`, loaded once per run with `FETCH_BUDGET_PER_RUN`.
-Each fetch asks `admit` for its slot (`store::movie_slot` or `store::episode_slot`) before `execute_acquire` and hands the outcome to `settle` afterwards, so a search that found nothing waits a day, and a week after a second miss.
+Each fetch asks `admit` for its slot (`store::movie_slot` or `store::episode_slot`) before `execute_acquire` and settles what it gives afterwards (`Fetched::settle`), so a search that found nothing waits a day, and a week after a second miss.
+`execute_acquire` gives `Fetched::Searched` with the engine's outcome, `Fetched::NoImdbId` when `build_acquire_request` gives `Ok(None)`, and `Fetched::NotBuilt` when TMDB could not be read.
+`NoImdbId` records a mark for the slot (`FetchPacer::settle_no_imdb_id`), which waits as a miss does, and until it is due no slot of the title is admitted; `NotBuilt` records nothing (`fetch_pacing.md`).
 The budget counts searches started: a fetch the pacer refuses, or one skipped because the provider is busy, spends nothing.
-`admit` runs before the request is built, so a title whose request cannot be built (no IMDB id anywhere, or a TMDB failure) still spends one unit per run, though the logs do not count it as a fetch started.
+`admit` runs before the request is built, so the run that finds a title has no IMDB id, and any run that meets a TMDB failure, still spends one unit on it, though the logs do not count it as a fetch started.
 `reconcile_wanted` runs every removal first, unpaced, and then its fetches in `fetch_pacing::ui_first` order of each op's `ui_added_at`.
 `monitor_episodes` orders the shows with `ui_first` on the earliest `ui_added_at` among each show's listers, and a show's episodes keep their aired order.
-When a show's fetch cannot be built (no IMDB id anywhere, or a TMDB failure), its other episodes wait for the next run, so such a show spends one search of the budget per run.
+When a show's fetch cannot be built (no IMDB id anywhere, or a TMDB failure), its other episodes wait for the next run.
+A show with no IMDB id then spends nothing until its mark is due, a day and then a week later; one TMDB cannot answer for spends one search of the budget per run.
 Each job logs at debug how many fetches it started and how many the pacer deferred, and the monitor also logs how many entries it took off lists.
 `monitor_episodes` keeps an in-memory `AssumedCoverage` across its runs (created once by `scheduler::run`).
 When `acquire` answers an episode with `Acquired` naming a present `Verified` show copy whose `provides` is empty, later runs count that episode as covered by the copy instead of spending a scrape and a provider listing on it every run.

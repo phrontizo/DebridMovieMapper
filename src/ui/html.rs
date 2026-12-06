@@ -96,14 +96,18 @@ pub(crate) fn ribbon_mark(status: &CardStatus, hidden: bool) -> Markup {
 }
 
 /// The ribbon over a poster: its text and the style class that colours it. A plain listed title
-/// has none.
+/// has none. "Waiting" states a plain fact, as "Collection" does, and takes the neutral class;
+/// "Cannot be fetched" takes the problem colour of "Not found yet", since both say that a listed
+/// title has no copy and DMM is not getting one (findings 34 and 37 of the follow-up).
 fn ribbon(status: &CardStatus) -> Option<(String, &'static str)> {
     Some(match status {
         CardStatus::Listed => return None,
         CardStatus::Kept => ("Kept".to_string(), "keep"),
         CardStatus::Leaving { on } => (format!("Leaving {}", short_date(*on)), "leave"),
+        CardStatus::Waiting => ("Waiting".to_string(), "other"),
         CardStatus::Fetching => ("Fetching".to_string(), "fetch"),
-        CardStatus::NotFoundYet => ("Not found yet".to_string(), "miss"),
+        CardStatus::NotFoundYet { .. } => ("Not found yet".to_string(), "miss"),
+        CardStatus::CannotBeFetched => ("Cannot be fetched".to_string(), "miss"),
         CardStatus::Collection => ("Collection".to_string(), "other"),
         CardStatus::Unmatched => ("Unmatched".to_string(), "other"),
         CardStatus::NotInLibrary => ("Not in the library".to_string(), "other"),
@@ -365,7 +369,8 @@ pub(crate) mod wording {
     /// service", "we" or "our", "the UI", "provider", "torrent" or "cached", and says "debrid" only
     /// in "debrid service", with "the" before it or without, as a heading or a label has it. It
     /// names neither TorBox nor Real-Debrid, and says "film", never "movie". A title is never named
-    /// by its TMDB number, and IMDB is never mentioned. `names` are the names this page may use
+    /// by its TMDB number, and IMDB is never mentioned. DMM fetches a copy, and a page never calls
+    /// that a download, in any form (finding 38 of the follow-up). `names` are the names this page may use
     /// although they are, or hold, one of those words, such as TorBox and Real-Debrid on the
     /// Settings page ([`SETTINGS_NAMES`]) or DebridMovieMapper on the About page
     /// ([`ABOUT_NAMES`]); every other page passes none.
@@ -382,6 +387,7 @@ pub(crate) mod wording {
             "provider",
             "imdb",
             "torbox",
+            "download",
         ] {
             if named.contains(word) {
                 broken.push(format!("says {word:?}"));
@@ -486,6 +492,10 @@ pub(crate) mod wording {
             ("It has no IMDB id", "IMDB"),
             // Only the Settings page, setup's connections screen and About may name the service.
             ("TorBox could not be reached.", "TorBox"),
+            // Finding 38 of the follow-up: DMM fetches a copy; the pages never call it a download.
+            ("Being fetched, 42% downloaded", "download"),
+            ("What is available to download", "download"),
+            ("Downloads", "download"),
         ] {
             let broken = breaks(&format!("<p>{text}</p>"));
             assert!(
@@ -1140,10 +1150,11 @@ mod tests {
     }
 
     /// Finding 19: each state has one colour everywhere, and each state's colour marks nothing
-    /// else. The problem colour is "Not found yet", a refusal, a refused field and a button that
-    /// deletes; the caution colour "Leaving", setup's "No list: leaves" and a caution note; the
-    /// good colour "Kept" and a notice that something worked. A ribbon that states a plain fact is
-    /// neutral, and each ribbon's words are in the page's colour on its fill.
+    /// else. The problem colour is "Not found yet" and "Cannot be fetched", a refusal, a refused
+    /// field and a button that deletes; the caution colour "Leaving", setup's "No list: leaves"
+    /// and a caution note; the good colour "Kept" and a notice that something worked. A ribbon
+    /// that states a plain fact, "Waiting" among them, is neutral, and each ribbon's words are in
+    /// the page's colour on its fill.
     #[test]
     fn each_state_has_one_colour_and_each_colour_one_meaning() {
         assert_eq!(
@@ -1187,6 +1198,82 @@ mod tests {
             css_rule(&rules, ".leaves").declarations()[0],
             ("color", "var(--caution)")
         );
+
+        // Each status's ribbon takes its state's colour. Findings 34 and 37 of the follow-up:
+        // "Cannot be fetched" shares the problem colour with "Not found yet", since both say that
+        // a listed title has no copy and DMM is not getting one, and "Waiting" is a plain fact,
+        // neutral, as "Collection" is.
+        let on = 1_765_000_000;
+        let mut coloured = 0;
+        for (status, token) in [
+            (CardStatus::Kept, "--good"),
+            (CardStatus::Leaving { on }, "--caution"),
+            (CardStatus::Fetching, "--accent"),
+            (CardStatus::NotFoundYet { again: None }, "--problem"),
+            (CardStatus::NotFoundYet { again: Some(on) }, "--problem"),
+            (CardStatus::CannotBeFetched, "--problem"),
+            (CardStatus::Waiting, "--text-dim"),
+            (CardStatus::Collection, "--text-dim"),
+            (CardStatus::Unmatched, "--text-dim"),
+            (CardStatus::NotInLibrary, "--text-dim"),
+        ] {
+            let (_, class) =
+                super::ribbon(&status).unwrap_or_else(|| panic!("{status:?}: no ribbon"));
+            let own = rules
+                .iter()
+                .find(|r| r.at.is_empty() && r.selector_list() == format!(".ribbon-{class}"));
+            let fill = match own {
+                Some(rule) => rule.declarations(),
+                None => ribbon
+                    .declarations()
+                    .into_iter()
+                    .filter(|(p, _)| *p == "background")
+                    .collect(),
+            };
+            assert_eq!(
+                fill,
+                [("background", format!("var({token})").as_str())],
+                "{status:?}"
+            );
+            coloured += 1;
+        }
+        assert_eq!(coloured, 10);
+        assert_eq!(super::ribbon(&CardStatus::Listed), None);
+    }
+
+    /// Findings 34 and 37 of the follow-up: the words of each status's ribbon, the same on a card
+    /// and on the title's page. A plain listed title has none.
+    #[test]
+    fn each_status_has_the_words_of_its_ribbon() {
+        let on = 1_765_000_000;
+        for (status, words) in [
+            (CardStatus::Kept, "Kept".to_string()),
+            (
+                CardStatus::Leaving { on },
+                format!("Leaving {}", short_date(on)),
+            ),
+            (CardStatus::Waiting, "Waiting".to_string()),
+            (CardStatus::Fetching, "Fetching".to_string()),
+            (
+                CardStatus::NotFoundYet { again: Some(on) },
+                "Not found yet".to_string(),
+            ),
+            (CardStatus::CannotBeFetched, "Cannot be fetched".to_string()),
+            (CardStatus::Collection, "Collection".to_string()),
+            (CardStatus::Unmatched, "Unmatched".to_string()),
+            (CardStatus::NotInLibrary, "Not in the library".to_string()),
+        ] {
+            assert_eq!(
+                ribbon(&status).map(|(text, _)| text),
+                Some(words.clone()),
+                "{status:?}"
+            );
+            let mut c = card("Alpha", None);
+            c.status = status;
+            let out = title_list(&[c], "/ui/library").into_string();
+            assert!(out.contains(&format!(">{words}</span>")), "{out}");
+            wording::assert_wording(&out);
+        }
     }
 
     /// Finding 2: the edge of a control, a text box, a select, a plain button, the view switch or

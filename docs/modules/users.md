@@ -13,6 +13,9 @@ A session whose version is not its user's is no session (`ui.md`), so every sess
 
 The functions `add_user`, `remove_user`, `set_password`, `set_role`, `link_jellyfin` and `link_jellyfin_with_reading` check the rules before they write.
 They return a `UserError`; its `Store` variant carries only the store error's text.
+Every one of them but `add_user`, and `refresh_jellyfin_name`, reads the user it changes through `find`, which reads the row with `Store::try_get_user`.
+No row is `UserError::NotFound`.
+A row that is there and cannot be read, because it does not decode or the read failed, is `UserError::Unreadable`, logged at warn with the user's id and no other field of the row, and nothing is written; it is not taken for a user who is gone.
 `set_role` gives back the role it replaced, read under the lock it sets the role under, so the users page tells a change from none without a read of its own.
 A name is 1 to 40 characters after trimming and is unique without regard to case; the stored name keeps the case the admin typed.
 A user needs a password (at least 8 characters) or a Jellyfin link, and a Jellyfin account links to one user, by its id and by its user name.
@@ -57,7 +60,7 @@ It works in this order:
 2. It reads `JellyfinClient::user_items` for the chosen account, holding no lock, so a slow Jellyfin holds up no other user change, list add or sync.
    A failed read returns `UserError::JellyfinUnreadable` and writes nothing.
 3. It takes the lock and reads the user again.
-   A user removed meanwhile is `UserError::NotFound`, one whose record changed meanwhile is `UserError::ChangedMeanwhile`, and the checks of step 1 are made again; each writes nothing.
+   A user removed meanwhile is `UserError::NotFound`, one whose record can no longer be read is `UserError::Unreadable`, one whose record changed meanwhile is `UserError::ChangedMeanwhile`, and the checks of step 1 are made again; each writes nothing.
 4. `jellyfin_sync::updates_for` turns the items into updates against the user's stored state of the titles they cover (`jellyfin_sync::stored_state_of`, which the sync uses too).
    The history keeps its real dates, except that a time at or after `now` is lowered to `now - 1`.
    A play with no date is stored with no time at all, unless the store already holds the item with the same played mark and position, which keeps its stored time.

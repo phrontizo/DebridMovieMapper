@@ -34,7 +34,9 @@ const SCREENS = [
     // Shown with a second user, whose row has a Remove button the first user's has not.
     arrive: async (page) => {
       await page.getByLabel('Name').fill(SETUP_USER.name);
-      await page.getByLabel('Password (optional with a Jellyfin account)').fill(SETUP_USER.password);
+      // The setup scenario has no Jellyfin, so the field is "Password" alone (finding 37 of the
+      // follow-up).
+      await page.getByLabel('Password', { exact: true }).fill(SETUP_USER.password);
       await page.getByRole('button', { name: 'Add user' }).click();
       await expect(page.getByRole('cell', { name: SETUP_USER.name, exact: true })).toBeVisible();
     },

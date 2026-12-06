@@ -122,6 +122,7 @@ pub(crate) fn user_error_message(e: &UserError) -> &'static str {
             "At least one admin must keep a password of their own."
         }
         UserError::NotFound => "That user no longer exists.",
+        UserError::Unreadable => "That user's record could not be read, so nothing was changed.",
         UserError::JellyfinUnreadable => {
             "Jellyfin could not be read, so the link was not made. Try again."
         }
@@ -178,6 +179,18 @@ pub(crate) async fn chosen_link(
             .map(|u| Some((u.id, u.name)))
             .ok_or("That Jellyfin account is not on the list Jellyfin gave."),
         JellyfinUsers::NotConfigured | JellyfinUsers::Unreadable => Err(JELLYFIN_UNREADABLE),
+    }
+}
+
+/// The label of a form's password field: optional with a Jellyfin account only while Jellyfin is
+/// set up (finding 37 of the follow-up), since without it each user needs a password, as
+/// [`jellyfin_field`] says beside it.
+pub(crate) fn password_label(users: &JellyfinUsers) -> &'static str {
+    match users {
+        JellyfinUsers::NotConfigured => "Password",
+        JellyfinUsers::Unreadable | JellyfinUsers::Listed(_) => {
+            "Password (optional with a Jellyfin account)"
+        }
     }
 }
 

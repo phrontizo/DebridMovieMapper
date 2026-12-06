@@ -10,7 +10,7 @@
 
 use super::{
     chosen_link, form_error, home_link, jellyfin_field, jellyfin_users, message, not_found,
-    user_error_message, JellyfinUsers, HOME, JELLYFIN_UNREADABLE,
+    password_label, user_error_message, JellyfinUsers, HOME, JELLYFIN_UNREADABLE,
 };
 use crate::auth::MIN_PASSWORD_CHARS;
 use crate::jellyfin_sync::{sync_user, WEBHOOK_SECRET};
@@ -248,10 +248,11 @@ where
 // ── the forms ────────────────────────────────────────────────────────────────
 
 /// The page again with why a change was refused: 400 for a rule, 503 when Jellyfin could not be
-/// read, 500 when the store failed. `name` is the name typed into the add form.
+/// read, 500 when the store failed or the user's record could not be read. `name` is the name
+/// typed into the add form.
 async fn refused(ctx: &Ctx, e: &UserError, name: &str) -> Response<Body> {
     let status = match e {
-        UserError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        UserError::Store(_) | UserError::Unreadable => StatusCode::INTERNAL_SERVER_ERROR,
         UserError::JellyfinUnreadable => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_REQUEST,
     };
@@ -484,14 +485,23 @@ async fn post_remove(ctx: &Ctx, id: &str, headers: &HeaderMap) -> Response<Body>
 }
 
 /// `POST /ui/users/direct-add`: the user who receives titles added to the library directly. The
-/// form's `user` must name an existing user. The page says whether that changed who receives them,
-/// from who received them before, read through calls that report their failure; when one fails,
-/// the page says nothing of the change.
+/// form's `user` must name an existing user whose record can be read; one whose record cannot is
+/// refused with 500, logged at warn by its id alone, and nothing is written. The page says whether
+/// that changed who receives them, from who received them before, read through calls that report
+/// their failure; when one fails, the page says nothing of the change.
 async fn post_direct_add(ctx: &Ctx, form: &Form) -> Response<Body> {
     let store = &ctx.app.store;
     let id = form.get("user").unwrap_or_default();
-    if !is_user_id(id) || store.get_user(id.to_string()).await.is_none() {
+    if !is_user_id(id) {
         return refused(ctx, &UserError::NotFound, "").await;
+    }
+    match store.try_get_user(id.to_string()).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return refused(ctx, &UserError::NotFound, "").await,
+        Err(e) => {
+            warn!("The record of user {id} could not be read, so titles added at the debrid service were not given to them: {e}");
+            return refused(ctx, &UserError::Unreadable, "").await;
+        }
     }
     let before = match (
         store.try_all_users().await,
@@ -685,7 +695,7 @@ async fn list_page(
                             option value="user" { "User" }
                             option value="admin" { "Admin" }
                         }
-                        label for="password" { "Password (optional with a Jellyfin account)" }
+                        label for="password" { (password_label(&jellyfin)) }
                         input #password type="password" name="password"
                             minlength=(MIN_PASSWORD_CHARS) autocomplete="new-password";
                         @if !matches!(jellyfin, JellyfinUsers::Unreadable) {
@@ -1004,6 +1014,35 @@ mod tests {
 
         async fn post(&self, path: &str, form: &str) -> hyper::Response<dav_server::body::Body> {
             self.ui.handle(signed(post(path, form), &self.token)).await
+        }
+    }
+
+    /// Finding 37 of the follow-up: the add form calls the password optional with a Jellyfin
+    /// account only while Jellyfin is set up; without it, where the form says each user needs a
+    /// password, the field is "Password".
+    #[tokio::test]
+    async fn the_add_form_calls_the_password_optional_only_with_jellyfin() {
+        let jellyfin = fake_jellyfin(false).await;
+        for (with, label) in [
+            (
+                Some(jellyfin.base.as_str()),
+                "Password (optional with a Jellyfin account)",
+            ),
+            (None, "Password"),
+        ] {
+            let f = fixture(with).await;
+            let (status, body) = f.get("/ui/users").await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                body.contains(&format!(r#"<label for="password">{label}</label>"#)),
+                "{body}"
+            );
+            assert_eq!(
+                body.contains("Jellyfin is not set up, so each user needs a password."),
+                with.is_none(),
+                "{body}"
+            );
+            crate::ui::html::wording::assert_wording(&body);
         }
     }
 
@@ -2057,7 +2096,9 @@ mod tests {
     /// Fix round 2: "Change" decides between "is now" and "was not changed" from the role
     /// `users::set_role` replaced, read under the lock it sets the role under. When that read
     /// fails, here on a user's row that does not decode, nothing is set, and the page says why
-    /// with no notice.
+    /// with no notice. The owner's older point of 6 December 2026: a row that is there and cannot
+    /// be read is not a user who is gone, so the page answers 500 and says the record could not be
+    /// read.
     #[tokio::test]
     async fn a_role_change_whose_user_could_not_be_read_sets_nothing_and_draws_no_notice() {
         let f = fixture(None).await;
@@ -2066,11 +2107,74 @@ mod tests {
         let resp = f
             .post(&format!("/ui/users/{}/role", jo.id), "role=admin")
             .await;
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let body = body_text(resp).await;
-        assert!(body.contains("That user no longer exists."), "{body}");
+        assert!(
+            crate::ui::html::wording::readable(&body)
+                .contains("That user's record could not be read, so nothing was changed."),
+            "{body}"
+        );
         assert!(!body.contains(r#"<p class="notice"#), "{body}");
         assert!(f.store.try_get_user(jo.id.clone()).await.is_err());
+    }
+
+    /// The owner's older point of 6 December 2026: every change the users page makes to a user
+    /// whose row is there and cannot be read is refused with 500 and a sentence that says so, and
+    /// writes nothing: the row is still the one that does not decode. The failure is logged at warn
+    /// with the user's id and nothing else of the row. A user who is not there keeps "That user no
+    /// longer exists." and its 400.
+    #[tokio::test]
+    async fn every_change_to_a_user_whose_record_cannot_be_read_is_refused_with_500() {
+        let f = fixture(None).await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        let unreadable = "That user's record could not be read, so nothing was changed.";
+        let changes = |id: &str| {
+            [
+                (format!("/ui/users/{id}/role"), "role=admin".to_string()),
+                (
+                    format!("/ui/users/{id}/password"),
+                    "password=password9".to_string(),
+                ),
+                (format!("/ui/users/{id}/link"), "jellyfin=".to_string()),
+                (format!("/ui/users/{id}/remove"), String::new()),
+                ("/ui/users/direct-add".to_string(), format!("user={id}")),
+            ]
+        };
+        for (path, form) in changes(&jo.id) {
+            f.store.put_raw_user_row(&jo.id, b"not a user");
+            let (resp, logs) =
+                crate::test_log::capture_async(tracing::Level::WARN, f.post(&path, &form)).await;
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "{path}");
+            let body = body_text(resp).await;
+            assert!(
+                crate::ui::html::wording::readable(&body).contains(unreadable),
+                "{path}: {body}"
+            );
+            assert!(!body.contains(r#"<p class="notice"#), "{path}: {body}");
+            assert!(
+                f.store.try_get_user(jo.id.clone()).await.is_err(),
+                "{path}: the row was written"
+            );
+            assert!(logs.contains(&jo.id), "{path}: {logs}");
+            assert!(!logs.contains("not a user"), "{path}: {logs}");
+            crate::ui::html::wording::assert_wording(&body);
+        }
+        assert_ne!(
+            f.store.try_ui_setting(DIRECT_ADD_USER).await.unwrap(),
+            Some(jo.id.clone())
+        );
+
+        // A user who is not there is refused as before.
+        let gone = "0123456789abcdef";
+        for (path, form) in changes(gone) {
+            let resp = f.post(&path, &form).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
+            let body = body_text(resp).await;
+            assert!(
+                crate::ui::html::wording::readable(&body).contains("That user no longer exists."),
+                "{path}: {body}"
+            );
+        }
     }
 
     /// Fix round 1, N-M3: "Give them to" decides between a change and none from who received the

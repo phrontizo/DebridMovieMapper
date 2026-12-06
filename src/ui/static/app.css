@@ -918,9 +918,9 @@ code {
   display: none;
 }
 
-/* A ribbon states a plain fact ("Collection", "Unmatched", "Not in the library") unless its
-   class names a state. On a small poster its words wrap, with as much of the poster at its right
-   as at its left. */
+/* A ribbon states a plain fact ("Waiting", "Collection", "Unmatched", "Not in the library")
+   unless its class names a state. On a small poster its words wrap, with as much of the poster at
+   its right as at its left. */
 .ribbon {
   position: absolute;
   top: var(--space-2);
@@ -942,6 +942,7 @@ code {
   background: var(--caution);
 }
 
+/* "Not found yet" and "Cannot be fetched": a listed title has no copy and DMM is not getting one. */
 .ribbon-miss {
   background: var(--problem);
 }

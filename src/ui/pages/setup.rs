@@ -14,8 +14,8 @@
 //! and an unknown one is dropped.
 
 use super::{
-    chosen_link, finished, form_error, jellyfin_field, jellyfin_users, message, user_error_message,
-    JellyfinUsers,
+    chosen_link, finished, form_error, jellyfin_field, jellyfin_users, message, password_label,
+    user_error_message, JellyfinUsers,
 };
 use crate::app_state::AppState;
 use crate::auth::{hash_password_limited, random_hex, MIN_PASSWORD_CHARS};
@@ -1084,7 +1084,7 @@ async fn users_page(
                     option value="user" { "User" }
                     option value="admin" { "Admin" }
                 }
-                label for="password" { "Password (optional with a Jellyfin account)" }
+                label for="password" { (password_label(&users)) }
                 input #password type="password" name="password" minlength=(MIN_PASSWORD_CHARS)
                     autocomplete="new-password";
                 (jellyfin_field(&users, None))
@@ -1731,6 +1731,39 @@ mod tests {
                     crate::ui::html::wording::SETTINGS_NAMES,
                 );
             }
+        }
+    }
+
+    /// Finding 37 of the follow-up: the users step calls the password optional with a Jellyfin
+    /// account only while Jellyfin is set up; without it, where the step says each user needs a
+    /// password, the field is "Password".
+    #[tokio::test]
+    async fn the_users_step_calls_the_password_optional_only_with_jellyfin() {
+        let jellyfin = fake_jellyfin(false).await;
+        for (with, label) in [
+            (
+                Some(jellyfin.base.as_str()),
+                "Password (optional with a Jellyfin account)",
+            ),
+            (None, "Password"),
+        ] {
+            let f = before_setup(with).await;
+            crate::settings::save(&f.store, &crate::settings::Settings::default())
+                .await
+                .unwrap();
+            let mut d = draft(vec![admin()]);
+            d.step = SetupStep::Users;
+            put_draft(&f.store, &d).await;
+            let body = body_text(f.ui.handle(get(SETUP)).await).await;
+            assert!(
+                body.contains(&format!(r#"<label for="password">{label}</label>"#)),
+                "{body}"
+            );
+            assert_eq!(
+                body.contains("Jellyfin is not set up, so each user needs a password."),
+                with.is_none(),
+                "{body}"
+            );
         }
     }
 

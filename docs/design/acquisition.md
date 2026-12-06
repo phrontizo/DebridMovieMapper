@@ -48,9 +48,15 @@ Titles a user added in the UI go first, oldest entry first.
 A search that ends in `NoAcceptableRelease` is recorded against its movie or episode and is not repeated for a day.
 After a second miss it is repeated weekly.
 `Acquired` and `Pending` clear the record, and so do an add in the UI ("Put back" included) and a completed removal of the title; an entry made by started watching, a direct add or setup does not.
-A search that could not run (`TemporarilyUnavailable`, `ProviderBusy`) records nothing and is tried on the next run.
+A search that could not finish (`TemporarilyUnavailable`, `ProviderBusy`) records nothing and is tried on the next run.
 Once an add finds the provider busy, the run adds nothing more.
-The budget counts searches started: a title the pacer refuses spends nothing, and one whose request cannot be built (no IMDB id anywhere, or a TMDB failure) still spends one unit per run.
+A title with no IMDB id anywhere cannot be searched, since Torrentio is IMDB-keyed.
+When a run learns that for certain (`build_acquire_request` gives `Ok(None)`), the reconcile job for a movie and the episode monitor for the episode it tried record a mark against that slot (`FetchMiss::no_imdb_id`), which is paced as a miss: TMDB is asked again a day later, then weekly.
+Until a mark is due, no slot of its title is admitted, so the title spends none of the budget; for a show, the monitor's other episodes wait with the one it tried.
+A TMDB failure (`Err`) records nothing, and the next run tries the title again.
+A later search that starts ends the mark: `Acquired` and `Pending` clear the record, `NoAcceptableRelease` leaves an ordinary first miss, and `TemporarilyUnavailable` or `ProviderBusy` clears the mark.
+The web UI reads the marks: a listed title with no copy in the library and a mark is "Cannot be fetched" (`docs/modules/ui.md`).
+The budget counts searches started: a title the pacer refuses spends nothing, and one whose request cannot be built still spends one unit on the run that finds it out.
 Only these two jobs use the pacer.
 `observe`'s re-scrape of a rejected or dead copy and the upgrade engine's searches are not limited by it.
 

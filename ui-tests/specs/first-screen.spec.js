@@ -38,7 +38,17 @@ test("finding 10: on a phone a title's name and its add button are on the first 
 });
 
 // The titles whose page carries a ribbon, one of each kind, and the one with no poster.
-const RIBBONED = ['leaving', 'not_found', 'kept', 'fetching', 'collection', 'search_only', 'no_poster'];
+const RIBBONED = [
+  'leaving',
+  'not_found',
+  'cannot_fetch',
+  'kept',
+  'fetching',
+  'downloading',
+  'collection',
+  'search_only',
+  'no_poster',
+];
 
 test("finding 10: on a phone a title's poster is small, and its ribbon lies inside it and shows all its words", async ({ page, context, isMobile }, testInfo) => {
   test.skip(!isMobile, 'measured on the two phone projects');

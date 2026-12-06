@@ -46,6 +46,7 @@ They are Claude's reading of them, and the owner has not seen them in this form.
 - The pages never say "torrent" or "cached", and say "debrid" only in "the debrid service".
 - The pages never say "the provider" or "the UI". A place where something was done on a page reads "here".
 - A title whose name is not known reads "Title not known yet", never a TMDB number. The pages do not mention IMDB.
+- DMM fetches a copy, and the pages say "fetch" for that act and never "download" in any form: "What can be fetched", "being fetched (42%)" (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 - A notice calls such a title "The title", as in "The title is off your list.". A card and a heading name a thing, and "Title not known yet" does that; a sentence about the title needs a subject that reads as one.
 - The Settings page says "account" as well as "token", and the users page speaks of Jellyfin accounts. The library, the watchlist, a title's page, the Finished titles page and setup's library step do not say "account".
 - The About page may also name Torrentio, where it credits what DMM works with.
@@ -77,11 +78,13 @@ No value is GitHub's, Trakt's or any other product's palette.
 - `--poster-bg` is a poster that has no image, with the title's name on it in `--text`.
 - `--accent`, a deep petrol between blue and green and nearer blue, marks a link, the current page and the current filter, the focus ring, the outline of the viewer's own titles, a screen's one main action, and "Fetching", and since it reads as a link in both themes and sits far from red, amber and green, it is never taken for a state.
 - `--problem`, a red, marks what a person may have to act on: "Not found yet", a refusal, a refused field and the words of a refused tick, a failure to read another service (such as "Search got no answer from TMDB." or "Your progress could not be read just now."), and a button that confirms a deletion.
+  It also marks "Cannot be fetched", since that and "Not found yet" both say that a listed title has no copy and DMM is not getting one, and the person may want to remove it (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 - `--caution`, an amber, marks "Leaving", setup's "No list: leaves" and a note of caution beside a setting, on setup's connections screen or on the page that confirms a move: something goes unless someone acts.
 - `--good`, a green, marks "Kept forever" and a notice that says what the person did was done.
 
 Each state has one colour everywhere, so that a family member can learn what a colour means, and on every poster the same ribbon: a title's page carries on its poster the ribbon its card carries, and the status sentence under the name stays in ink, since text in the accent would pass for a link.
 "Fetching" is DMM at work, so it takes the accent; a plain fact ("Collection", "Unmatched", "Not in the library") is neutral.
+"Fetching" is kept for a title whose copy is coming in, and a listed title the library holds no copy of yet is "Waiting", a plain fact and neutral, since nothing is at work on it until DMM's next run (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
 The outline of the viewer's own titles stands two pixels off the poster, so that it is read against the page and not against the poster, and My watchlist draws none, since every card there is the viewer's.
 It is one pixel wide, half the focus ring's two, so that a person tabbing through a page does not take a poster for the thing that has the focus.
 A card's name stands 0.75 rem below its poster, so that a focused name's ring keeps at least a step of the spacing scale from that outline and the two do not read as one thick line.

@@ -91,6 +91,9 @@ pub enum UserError {
     /// The change would leave no admin with a local password.
     AdminNeedsLocalPassword,
     NotFound,
+    /// The user's row is there and could not be read (it does not decode, or the read failed), so
+    /// nothing was changed. Not taken for a user who is gone.
+    Unreadable,
     /// Jellyfin could not be read for a link's first reading, so the link was not made.
     JellyfinUnreadable,
     /// The user was changed by another request while a link read Jellyfin, so the link was not
@@ -152,11 +155,18 @@ async fn hash_off_thread(password: String) -> Result<String, UserError> {
         .map_err(UserError::from)
 }
 
+/// The user `id`, for a change to them: [`UserError::NotFound`] when there is no such row, and
+/// [`UserError::Unreadable`] when the row is there and cannot be read, which is logged at warn by
+/// the user's id alone (`Store::try_get_user` names nothing else of the row).
 async fn find(store: &Store, id: &str) -> Result<UserRecord, UserError> {
-    store
-        .get_user(id.to_string())
-        .await
-        .ok_or(UserError::NotFound)
+    match store.try_get_user(id.to_string()).await {
+        Ok(Some(user)) => Ok(user),
+        Ok(None) => Err(UserError::NotFound),
+        Err(e) => {
+            warn!("The record of user {id} could not be read, so it was not changed: {e}");
+            Err(UserError::Unreadable)
+        }
+    }
 }
 
 /// Each user as `validate_new` compares them: the name and the link as (Jellyfin id, Jellyfin user

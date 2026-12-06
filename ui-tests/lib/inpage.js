@@ -330,7 +330,7 @@ export function targetSizes() {
     else add('checkbox with no label', box);
   });
   // A link stands alone when nothing else in its block is a word: the footer's About, a table's
-  // Remove, "Check what is available", a card's name beside its year. A link in a sentence is not
+  // Remove, "Check what can be fetched", a card's name beside its year. A link in a sentence is not
   // measured.
   const block = 'p, li, td, th, h1, h2, h3, h4, h5, h6, dd, dt, label, footer, nav, section, article, div';
   document.querySelectorAll('a[href]').forEach((a) => {

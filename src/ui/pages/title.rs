@@ -44,9 +44,9 @@ const KEEP_UNKNOWN: Duration = Duration::from_secs(60);
 /// The most titles the answers are kept for.
 const KEPT_TITLES: usize = 500;
 
-/// What the line of "What is available to download" says while the page's script asks what is
-/// available, in place of the link that checks without the script (finding 7).
-const CHECKING: &str = "Checking what can be downloaded…";
+/// What the line of "What can be fetched" says while the page's script asks what is available, in
+/// place of the link that checks without the script (finding 7).
+const CHECKING: &str = "Checking what can be fetched…";
 
 /// What could be fetched for a title the library does not hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -319,7 +319,7 @@ async fn fragment(ctx: &Ctx, title: (MediaType, u64)) -> Response<Body> {
     }
 }
 
-/// One line of the "Why it is here" box.
+/// One line of the "Who lists it" box.
 struct WhyLine {
     text: String,
     /// The user whose entry the line names, and whether they keep the title forever, when the
@@ -327,7 +327,7 @@ struct WhyLine {
     controls: Option<(String, bool)>,
 }
 
-/// The lines of the "Why it is here" box: one per user who lists the title, the viewer's first and
+/// The lines of the "Who lists it" box: one per user who lists the title, the viewer's first and
 /// then the others by name, each giving its date once, and one per user whose entry left in the
 /// last seven days, newest first, the viewer as "You". The viewer's own line says since when and
 /// how the title is on their list ("On your list since 3 Dec, added here."), since their progress
@@ -478,11 +478,12 @@ fn episodes_text(episodes: &[(u32, u32)]) -> String {
     }
 }
 
-/// One copy as "What the library holds" says it: what it holds, its quality, whether it was
-/// fetched for a list (a `Watchlist` or an `InProgress` entry in its provenance) or not, and,
+/// One copy as "What the library holds" says it: what it holds, its quality, "fetched for a list"
+/// when a list caused the fetch (a `Watchlist` or an `InProgress` entry in its provenance), and,
 /// while its record is `Pending`, that it is being fetched. `progress` is the percentage the fetch
 /// engine's last scan saw it downloading at (`AcquisitionEngine::download_progress`), shown rounded
-/// down while it is below 100. Nothing else of the copy is shown.
+/// down in brackets while it is below 100: "being fetched (42%)". Nothing else of the copy is
+/// shown, so a copy no list caused ends its line after its quality (finding 38 of the follow-up).
 fn copy_line(
     media_type: &MediaType,
     episodes: &[(u32, u32)],
@@ -499,8 +500,8 @@ fn copy_line(
         .unwrap_or_else(QualitySummary::unknown)
         .label();
     // The record cannot tell a user's own copy from the upgrade that replaced it (both have an
-    // empty provenance), nor who brought a legacy `Manual` one, so the line says only whether a
-    // list caused the fetch.
+    // empty provenance), nor who brought a legacy `Manual` one, so the line says only that a list
+    // caused the fetch, when one did.
     let for_a_list = rec.provenance.entries.iter().any(|entry| {
         matches!(
             entry,
@@ -508,18 +509,18 @@ fn copy_line(
         )
     });
     let arrived = if for_a_list {
-        "fetched for a list"
+        " · fetched for a list"
     } else {
-        "not fetched for a list"
+        ""
     };
     let fetching = match (&rec.status, progress) {
         (OwnedStatus::Pending, Some(percent)) if percent < 100.0 => {
-            format!(" · being fetched, {}% downloaded", percent.floor() as u32)
+            format!(" · being fetched ({}%)", percent.floor() as u32)
         }
         (OwnedStatus::Pending, _) => " · being fetched".to_string(),
         (OwnedStatus::Verified, _) => String::new(),
     };
-    format!("{holds} · {quality} · {arrived}{fetching}")
+    format!("{holds} · {quality}{arrived}{fetching}")
 }
 
 /// One line per copy of `title` the library holds, the best first as dedup ranks them, or `None`
@@ -560,7 +561,8 @@ fn holds_lines(
 /// line for the viewer alone says how far they have got, when they list it or have watched any of
 /// it. The second box says what the library holds, or, for a title it does not hold, what is
 /// available: checked here with `check`, else by `app.js` from the fragment route, with a link to
-/// check for a browser without the script. What a list change made here did, from the page's own
+/// check for a browser without the script. A listed title DMM cannot fetch has no second box, since
+/// its status line says so already. What a list change made here did, from the page's own
 /// `query` ([`super::watchlist::list_notice`], judged against the library the page loaded), stands
 /// under the title's name.
 async fn show(
@@ -600,8 +602,14 @@ async fn show(
     let holds = holds_lines(&store.all_owned().await, &title, |hash| {
         ctx.app.engine.download_progress(hash)
     });
+    // A listed title DMM found it cannot fetch says so in its status line, so the page neither
+    // checks what can be fetched for it nor draws that box, which would only say it again
+    // (finding 34 of the follow-up).
+    let cannot_fetch = card
+        .as_ref()
+        .is_some_and(|c| c.status == CardStatus::CannotBeFetched);
     let answer = match (&holds, check) {
-        (None, true) => {
+        (None, true) if !cannot_fetch => {
             availability(&ctx.app, &ctx.config, &ctx.checks, title.0.clone(), title.1).await
         }
         _ => None,
@@ -667,8 +675,8 @@ async fn show(
         .viewer_progress(&title, record.as_ref())
         .filter(|p| on_my_list || p.stage != Stage::NotStarted)
         .map(|p| p.text);
-    // A title on a list that the library holds no copy of, and that no search has missed, is
-    // looked for at the next run, unless it has no IMDB id, which every search needs.
+    // A title on a list that the library holds no copy of, and that no search has missed, waits
+    // for the next run, which looks for it, unless it has no IMDB id, which every search needs.
     let has_imdb_id = record
         .as_ref()
         .and_then(|r| r.imdb_id.as_deref())
@@ -677,7 +685,7 @@ async fn show(
     let looked_for_next_run = has_imdb_id
         && card
             .as_ref()
-            .is_some_and(|c| matches!(c.status, CardStatus::Fetching));
+            .is_some_and(|c| c.status == CardStatus::Waiting);
     let overview = record.as_ref().map_or("", |r| r.overview.trim());
     let (kind, next_episode) = kind_lines(&title.0, record.as_ref(), ctx.now);
     // A key that is no YouTube id is never put in a link, whoever wrote the record.
@@ -749,7 +757,7 @@ async fn show(
                     }
                 }
                 section.box.why {
-                    h2 { "Why it is here" }
+                    h2 { "Who lists it" }
                     ul {
                         @for line in &listers {
                             li {
@@ -799,17 +807,17 @@ async fn show(
                             }
                         }
                     }
-                } @else {
+                } @else if !cannot_fetch {
                     section.box.available
                         data-availability=[answer.is_none().then(|| format!("{path}/availability"))] {
-                        h2 { "What is available to download" }
+                        h2 { "What can be fetched" }
                         @if let Some(answer) = &answer {
                             (answer_markup(answer))
                         } @else {
                             // `app.js` shows the words of `data-checking` while it asks, then the
                             // answer, which a screen reader hears once it is in.
                             p.availability aria-live="polite" data-checking=(CHECKING) {
-                                a href=(format!("{path}?check=1")) { "Check what is available" }
+                                a href=(format!("{path}?check=1")) { "Check what can be fetched" }
                             }
                         }
                         @if looked_for_next_run {
@@ -842,9 +850,9 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    /// TMDB on loopback. It knows the details of movie 1 and show 2, the title card of show 108545
-    /// (season 1 of 8 aired, season 2 of 6 still to come), and has no IMDB id for movie 3;
-    /// anything else answers 404.
+    /// TMDB on loopback. It knows the details of movies 1 and 12 and show 2, the title card of show
+    /// 108545 (season 1 of 8 aired, season 2 of 6 still to come), and has no IMDB id for movies 3
+    /// and 7; anything else answers 404.
     async fn fake_tmdb() -> Server {
         spawn(vec![
             (
@@ -871,7 +879,18 @@ mod tests {
                 ),
             ),
             (
+                "/movie/12?api_key=k",
+                Reply::json(
+                    r#"{"title":"Lima","release_date":"2010-01-01","original_language":"en",
+                        "spoken_languages":[{"iso_639_1":"en"}]}"#,
+                ),
+            ),
+            (
                 "/movie/3/external_ids?api_key=k",
+                Reply::json(r#"{"imdb_id":null}"#),
+            ),
+            (
+                "/movie/7/external_ids?api_key=k",
                 Reply::json(r#"{"imdb_id":null}"#),
             ),
         ])
@@ -1248,7 +1267,7 @@ mod tests {
             .unwrap();
     }
 
-    /// The text of each line of the "Why it is here" box, in order.
+    /// The text of each line of the "Who lists it" box, in order.
     fn why_lines(body: &str) -> Vec<String> {
         let section = body
             .split(r#"<section class="box why">"#)
@@ -1360,6 +1379,12 @@ mod tests {
             ]
         );
         assert!(!body.contains("Lee"), "{body}");
+        // Finding 37 of the follow-up: the box is headed for what it says on every title.
+        assert!(
+            body.contains(r#"<section class="box why"><h2>Who lists it</h2>"#),
+            "{body}"
+        );
+        assert!(!body.contains("Why it is here"), "{body}");
         // Sam lists it, so the page offers no add, and its buttons are all plain (finding 13).
         assert!(!body.contains(">Add to my list</button>"), "{body}");
         assert_eq!(filled_buttons(&body), Vec::<String>::new(), "{body}");
@@ -1458,11 +1483,12 @@ mod tests {
         let (status, body) = r.page("/ui/title/m/1").await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("<h2>What the library holds</h2>"), "{body}");
+        // Finding 38 of the follow-up: a copy no list caused ends its line after the quality.
         assert_eq!(
             items(&body, "holds"),
             vec![
                 "Film · 4K Remux · fetched for a list",
-                "Film · 1080p WEB · not fetched for a list · being fetched",
+                "Film · 1080p WEB · being fetched",
             ]
         );
         // Neither a hash nor a file name, and no check of what is available.
@@ -1478,7 +1504,7 @@ mod tests {
             items(&body, "holds"),
             vec![
                 "13 episodes, seasons 1 to 2 · 1080p BluRay · fetched for a list",
-                "1 episode, season 3 · Unknown quality · not fetched for a list",
+                "1 episode, season 3 · Unknown quality",
             ]
         );
         reads_as_a_page_should(&body);
@@ -1486,7 +1512,8 @@ mod tests {
 
     /// A copy's line ends "being fetched" while its record is `Pending`, with how far its download
     /// had got when the last scan saw it downloading, rounded down and only below 100. A checked
-    /// copy has no such ending, whatever the engine holds.
+    /// copy has no such ending, whatever the engine holds. Finding 38 of the follow-up: the share
+    /// stands in brackets after "being fetched", which is the one word the pages use for the act.
     #[test]
     fn a_copy_being_fetched_says_how_far_its_download_has_got() {
         let line = |status: OwnedStatus, progress: Option<f64>| {
@@ -1502,7 +1529,7 @@ mod tests {
         let fetching = "Film · 1080p WEB · fetched for a list · being fetched";
         assert_eq!(
             line(OwnedStatus::Pending, Some(42.9)),
-            format!("{fetching}, 42% downloaded")
+            format!("{fetching} (42%)")
         );
         assert_eq!(line(OwnedStatus::Pending, None), fetching);
         assert_eq!(line(OwnedStatus::Pending, Some(100.0)), fetching);
@@ -1534,7 +1561,8 @@ mod tests {
     /// fetched for a list, by the kind of its provenance. A `Watchlist` or an `InProgress` entry
     /// was fetched for a list. An empty provenance (the account mirror's, and the one an upgrade
     /// gives the replacement of a user's own copy) and a legacy provenance of `Manual` entries
-    /// only were not, whoever brought the copy.
+    /// only were not, whoever brought the copy. Finding 38 of the follow-up: such a copy's line
+    /// ends after the quality, since what did not happen to a copy tells a person nothing.
     #[test]
     fn a_copys_line_says_whether_it_was_fetched_for_a_list() {
         use crate::store::ProvenanceEntry;
@@ -1550,7 +1578,7 @@ mod tests {
         let users_own = record(Provenance { entries: vec![] });
         let replacement = crate::upgrade::superseded_provenance([&users_own]);
         let for_a_list = "Film · 1080p WEB · fetched for a list";
-        let not_for_a_list = "Film · 1080p WEB · not fetched for a list";
+        let not_for_a_list = "Film · 1080p WEB";
         for (provenance, says) in [
             (Provenance::watchlist("a1b2c3d4e5f60718"), for_a_list),
             (Provenance::in_progress("a1b2c3d4e5f60718"), for_a_list),
@@ -1601,7 +1629,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             items(&body, "holds"),
-            vec!["Film · 1080p WEB · fetched for a list · being fetched, 42% downloaded"]
+            vec!["Film · 1080p WEB · fetched for a list · being fetched (42%)"]
         );
         reads_as_a_page_should(&body);
     }
@@ -1631,11 +1659,12 @@ mod tests {
         }
     }
 
-    /// The box of a title the library holds no copy of is "What is available to download". A
-    /// title on a list that no search has missed says under the sentence that the library looks
-    /// for it at its next run, before the check and after it. A title on no list, one a search
-    /// missed, and one with no IMDB id, which no run can look for, do not. The fragment route
-    /// still answers the one sentence alone.
+    /// The box of a title the library holds no copy of is "What can be fetched" (finding 38 of
+    /// the follow-up: the pages say "fetch" for the act, and never "download"). A title on a list
+    /// that no search has missed waits for DMM's next run (its ribbon is "Waiting", finding 37 of
+    /// the follow-up), and says under the sentence that DMM looks for it then, before the check
+    /// and after it. A title on no list, one a search missed, and one with no IMDB id, which no
+    /// run can look for, do not. The fragment route still answers the one sentence alone.
     #[tokio::test]
     async fn a_listed_title_with_no_copy_says_the_library_looks_for_it_at_the_next_run() {
         let scraper = Arc::new(MockScraper {
@@ -1648,21 +1677,39 @@ mod tests {
         known(store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
         known(store, MediaType::Movie, 4, "Delta", Some("tt0000004")).await;
         known(store, MediaType::Movie, 5, "Echo", Some("tt0000005")).await;
+        known(store, MediaType::Movie, 12, "Lima", Some("tt0000012")).await;
         listed(store, &r.sam, (MediaType::Movie, 1), EntryOrigin::Ui, now).await;
         listed(store, &r.sam, (MediaType::Movie, 5), EntryOrigin::Ui, now).await;
+        listed(store, &r.sam, (MediaType::Movie, 12), EntryOrigin::Ui, now).await;
+        // Echo missed a day ago, so DMM searches again today; Lima missed twice, the last a day
+        // ago, so DMM searches again in six days.
         store
-            .record_fetch_miss(crate::store::movie_slot(5), now)
+            .record_fetch_miss(crate::store::movie_slot(5), now - DAY)
             .await
             .unwrap();
-        let heading = "<h2>What is available to download</h2>";
+        for at in [now - 2 * DAY, now - DAY] {
+            store
+                .record_fetch_miss(crate::store::movie_slot(12), at)
+                .await
+                .unwrap();
+        }
+        let heading = "<h2>What can be fetched</h2>";
         let next_run =
             r#"<p class="next-run">It is on a list, so DMM looks for it at its next run.</p>"#;
 
         let (_, body) = r.page("/ui/title/m/1").await;
         assert!(body.contains(heading), "{body}");
         assert!(
+            body.contains(r#"<span class="ribbon ribbon-other" aria-hidden="true">Waiting</span>"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"<p class="status">On your list, waiting to be fetched</p>"#),
+            "{body}"
+        );
+        assert!(
             body.contains(&format!(
-                r#"<a href="/ui/title/m/1?check=1">Check what is available</a></p>{next_run}"#
+                r#"<a href="/ui/title/m/1?check=1">Check what can be fetched</a></p>{next_run}"#
             )),
             "{body}"
         );
@@ -1670,7 +1717,7 @@ mod tests {
         // is announced when it changes.
         assert!(
             body.contains(
-                r#"<p class="availability" aria-live="polite" data-checking="Checking what can be downloaded…"><a href="/ui/title/m/1?check=1">"#
+                r#"<p class="availability" aria-live="polite" data-checking="Checking what can be fetched…"><a href="/ui/title/m/1?check=1">"#
             ),
             "{body}"
         );
@@ -1701,6 +1748,21 @@ mod tests {
         );
         assert!(!body.contains("next-run"), "{body}");
         reads_as_a_page_should(&body);
+        // Finding 37 of the follow-up: above "Available now", the page says when DMM looks again.
+        let (_, body) = r.page("/ui/title/m/12?check=1").await;
+        assert!(
+            body.contains(&format!(
+                r#"<p class="status">On your list, not found yet. DMM looks again on {}.</p>"#,
+                short_date(now + 6 * DAY)
+            )),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"<p class="availability">Available now, up to 4K Remux</p>"#),
+            "{body}"
+        );
+        assert!(!body.contains("next-run"), "{body}");
+        reads_as_a_page_should(&body);
 
         // Movie 3 has no IMDB id in its record or at TMDB: listed, it is never looked for.
         known(store, MediaType::Movie, 3, "Charlie", None).await;
@@ -1716,6 +1778,79 @@ mod tests {
             "{body}"
         );
         assert!(!body.contains("next-run"), "{body}");
+        reads_as_a_page_should(&body);
+    }
+
+    /// Finding 34 of the follow-up: a listed title DMM found it cannot fetch says so once, in its
+    /// status line under the "Cannot be fetched" ribbon, and the page draws no box of what can be
+    /// fetched, which would only say it again; nothing is checked for it, with the script or
+    /// without. A title on no list whose check finds no IMDB id still has the box, which says it.
+    #[tokio::test]
+    async fn a_listed_title_dmm_cannot_fetch_says_so_once() {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        let store = &r.store;
+        let now = crate::now_unix_secs();
+        known(store, MediaType::Movie, 3, "Charlie", None).await;
+        listed(store, &r.sam, (MediaType::Movie, 3), EntryOrigin::Ui, now).await;
+        store
+            .record_no_imdb_id(crate::store::movie_slot(3), now)
+            .await
+            .unwrap();
+        let said = "cannot be fetched: its details are incomplete";
+
+        for path in ["/ui/title/m/3", "/ui/title/m/3?check=1"] {
+            let (status, body) = r.page(path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert!(
+                body.contains(&format!(r#"<p class="status">On your list, {said}</p>"#)),
+                "{body}"
+            );
+            assert!(
+                body.contains(
+                    r#"<span class="ribbon ribbon-miss" aria-hidden="true">Cannot be fetched</span>"#
+                ),
+                "{body}"
+            );
+            assert_eq!(
+                body.matches("its details are incomplete").count(),
+                1,
+                "{body}"
+            );
+            for absent in [
+                "What can be fetched",
+                "data-availability",
+                "?check=1",
+                "next-run",
+            ] {
+                assert!(!body.contains(absent), "{absent}: {body}");
+            }
+            assert!(body.contains("<h2>Who lists it</h2>"), "{body}");
+            reads_as_a_page_should(&body);
+        }
+        assert_eq!(
+            r._tmdb.hits("/movie/3/external_ids"),
+            0,
+            "nothing was checked"
+        );
+
+        // On no list, the check of a title with no IMDB id says it in the box.
+        known(store, MediaType::Movie, 7, "Golf", None).await;
+        let (_, body) = r.page("/ui/title/m/7?check=1").await;
+        assert!(body.contains("<h2>What can be fetched</h2>"), "{body}");
+        assert!(
+            body.contains(
+                r#"<p class="availability">This title cannot be fetched: its details are incomplete</p>"#
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"<p class="status">Not in the library</p>"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"<section class="box why"><h2>Who lists it</h2><ul><li><span class="line">It is on no list.</span>"#),
+            "{body}"
+        );
         reads_as_a_page_should(&body);
     }
 
@@ -1845,7 +1980,7 @@ mod tests {
             .collect()
     }
 
-    /// The `<li>` of the "Why it is here" box whose line starts with `who`.
+    /// The `<li>` of the "Who lists it" box whose line starts with `who`.
     fn why_item<'a>(body: &'a str, who: &str) -> &'a str {
         items(body, "why")
             .into_iter()
@@ -2461,7 +2596,7 @@ mod tests {
 
     /// Under the line that says what kind of title it is, the page says how far the viewer has
     /// got, as a card says it, when they list the title or have watched any of it, and has no such
-    /// line when they have done neither. "Why it is here" gives the viewer's own entry without it
+    /// line when they have done neither. "Who lists it" gives the viewer's own entry without it
     /// and every other lister's with theirs (finding 18).
     #[tokio::test]
     async fn the_page_says_under_its_kind_how_far_the_viewer_has_got() {

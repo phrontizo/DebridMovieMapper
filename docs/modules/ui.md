@@ -142,7 +142,8 @@ The library form and the finished titles form are read up to `MAX_SETUP_FORM_BYT
 Every user id, Trakt name and title a form names is checked against the draft, the stored Trakt names and the library, and an unknown one is dropped.
 
 Each users form checks its user with `users::validate_new` against the users already in the draft, and shows the form again with the name typed, never the password, and the reason.
-A `UserError` reads as one of the sentences of `pages::user_error_message`, which the users page shares: "A name needs 1 to 40 characters.", "That name is already in use.", "A password needs at least 8 characters.", "A user needs a password or a Jellyfin account.", "That Jellyfin account is linked to another user.", "The last admin cannot be removed or demoted.", "At least one admin must keep a password of their own.", "That user no longer exists.", "Jellyfin could not be read, so the link was not made. Try again." for a link on the users page, "That user was changed while the link was being made, so it was not made. Try again.", or "The change could not be saved. Try again." for a store failure, whose own text is logged at warn and never shown.
+The users step labels its password field as the users page does: "Password (optional with a Jellyfin account)" while Jellyfin is configured, and "Password" while it is not (`pages::password_label`).
+A `UserError` reads as one of the sentences of `pages::user_error_message`, which the users page shares: "A name needs 1 to 40 characters.", "That name is already in use.", "A password needs at least 8 characters.", "A user needs a password or a Jellyfin account.", "That Jellyfin account is linked to another user.", "The last admin cannot be removed or demoted.", "At least one admin must keep a password of their own.", "That user no longer exists.", "That user's record could not be read, so nothing was changed." for a change on the users page to a user whose row cannot be read, "Jellyfin could not be read, so the link was not made. Try again." for a link on the users page, "That user was changed while the link was being made, so it was not made. Try again.", or "The change could not be saved. Try again." for a store failure, whose own text is logged at warn and never shown.
 The pages call what a user is linked to "a Jellyfin account".
 A password is hashed before the draft is written, with `auth::hash_password_limited`, which shares sign-in's limit of four hashes or checks at a time.
 A Jellyfin link is chosen from the users `JellyfinClient::users` lists, and no Jellyfin password is asked for.
@@ -316,13 +317,17 @@ An address made by hand, a reload or the back button therefore cannot report a c
 | `link-same` | "Jo's Jellyfin account was not changed." (plain) | the user exists |
 
 The add and the removal have codes of their own, so a way back that points at the users page cannot pick up a list page's `added` or `removed` and say a user was added.
-"Change" beside a role decides between a change and none from the role `users::set_role` gives back, the one it replaced, read under the lock it sets the role under; when that read fails, nothing is set, and the page answers 400 with "That user no longer exists." and no notice.
+"Change" beside a role decides between a change and none from the role `users::set_role` gives back, the one it replaced, read under the lock it sets the role under; when that read fails, nothing is set, and the page says why with no notice.
+Every change of the page to a user, the role, the password, the link, the removal and "Give them to", tells a user who is not there from one whose row is there and cannot be read (`users::find`, `Store::try_get_user`).
+A user who is not there is refused with 400 and "That user no longer exists."
+One whose row cannot be read is refused with 500 and "That user's record could not be read, so nothing was changed.", nothing is written, and the failure is logged at warn with the user's id and no other field of the row.
 "Save" beside "Give them to" decides from who received the titles before, read through `Store::try_all_users` and `Store::try_ui_setting`; when that read fails, the change is still made and the redirect carries no notice.
 A link made says what `link_notice` says (below).
 One that a rule refuses shows the page again with status 400, the rule's sentence from `pages::user_error_message` and the name typed into the add form, and changes nothing.
 Removing or demoting the only admin with a password says "The last admin cannot be removed or demoted." when no other admin exists, and "At least one admin must keep a password of their own." when other admins exist without one.
 "Jellyfin could not be read, so the link was not made. Try again." answers 503 instead, and a store failure 500 with "The change could not be saved. Try again.", the store's own text going to the log at warn.
 Password fields are `type="password"` with `autocomplete="new-password"`, and a password is never put back into a form, a redirect or a log line.
+The add form's password field is labelled "Password (optional with a Jellyfin account)" while Jellyfin is configured and "Password" while it is not, where the form says each user needs a password (`pages::password_label`, finding 37 of the follow-up).
 
 The table shows each user's name, role, whether a local password is set ("Has one" or "None", so the status is not taken for the "Set password" button beside it), the linked Jellyfin account and the size of their watchlist, next to the forms that change them.
 Under 48 rem it is a box for each user (`stack`, under "Page frame" below), headed by the user's name, with each cell under the name of its column, which it carries in `data-label`: the forms under "Role", "Own password" and "Jellyfin account", stacked, then the size of the watchlist under "Watchlist", and "Remove" last.
@@ -371,7 +376,7 @@ An admin who removes themselves, when the rules allow it, gets a response that c
 
 The page names who receives titles added to the library directly as `watchlist::designated_among` resolves it: the user the `DIRECT_ADD_USER` setting names while that user exists, else the admin created first.
 Its section, "Titles added at the debrid service", says "When someone adds a title at the debrid service and it is on no list, DMM puts it on one user's list. These titles go on Alex's list.", or "There is no admin, so these titles go on no list." in place of the last sentence.
-`POST /ui/users/direct-add` stores its `user` field under that setting with `Store::set_ui_setting` when it names an existing user; any other value shows "That user no longer exists." and changes nothing.
+`POST /ui/users/direct-add` stores its `user` field under that setting with `Store::set_ui_setting` when it names an existing user whose record can be read; any other value shows "That user no longer exists." and changes nothing, and a user whose row cannot be read is refused with 500 as above.
 
 When Jellyfin is configured, the page ends with a "Jellyfin webhook" section.
 It shows the full URL of the webhook, built from the scheme and `Host` of the request (`Ctx::origin`, from `http::request_origin`: https when `X-Forwarded-Proto` says so), `/ui/api/jellyfin/webhook/` and the stored secret.
@@ -666,18 +671,29 @@ The watchlist's left lines, the finished titles table and a title's page name su
 `model::status_of` gives each title one status, the first rule that matches.
 A title on no list is a collection, then leaving, then not in the library.
 Only a movie title can be a collection: a show held as a season pack of large episode files is leaving like any other show.
-A listed title with no available copy is "Not found yet" when a search missed (a fetch miss for the movie, or for any of the show's episodes) and "Fetching" otherwise.
+A listed title with no available copy is, in this order:
+"Cannot be fetched" (`CannotBeFetched`) when the library holds no copy of it and a run found it has no IMDB id (a mark, `FetchMiss::no_imdb_id`, on the movie's slot or any of the show's episodes, finding 34 of the follow-up);
+"Not found yet" (`NotFoundYet`) when a search missed (a fetch miss for the movie, or for any of the show's episodes);
+"Waiting" (`Waiting`) when the library holds no copy of it, so DMM fetches it at its next run (finding 37 of the follow-up);
+and "Fetching" (`Fetching`) when its copy is coming in or is not available.
 Any other listed title is kept when a user keeps it forever, and listed otherwise.
+`load_library` reads the fetch misses once: for each title, whether any slot holds a mark, and when the earliest slot a search missed is tried again (`fetch_pacing::next_try_at`).
+When that try falls on a later day than the page's, by the clock `short_date` writes (`model::on_a_later_day`), "Not found yet" carries it (`NotFoundYet { again }`); on the day itself, when the day cannot be told, or when the try was due before, it carries none.
 A title in the library that is on no list, has no leaving time and is not a collection is `Listed` with "Being added to a list".
 That lasts until the next list maintenance gives the title to a user or starts it leaving.
 The owned records and the identifications are read without a failure signal: when a read fails, it logs an error and returns nothing.
-Listed titles then show as "Fetching", and a collection that has a leaving time shows as leaving, although nothing removes a collection.
+Listed titles then show as "Waiting", and a collection that has a leaving time shows as leaving, although nothing removes a collection.
 The viewer's watch state is read with a failure signal (`Store::watch_of_user`), which a row of theirs that does not decode sets off too, so a state that was not read is never taken for one with nothing watched.
 A copy is available when it is checked (`Verified`) and the provider listing still holds it, which the persisted identifications show.
 `model::reason_text` writes the sentence for each status, and the first name in a card's `lister_names` is the viewer's when they list the title.
-It is the one line of a card that names who lists the title, so a title being fetched, or not found yet, says whose list it is on too: "On your list and Jo's, being fetched", "On Jo's list, not found yet. DMM keeps looking." (finding 4 of the audit).
-The title does not fetch, so the line says "being fetched"; the ribbon says "Fetching", DMM at work.
-A listed title the library holds no copy of yet is only waiting for DMM's next run, so its card's line says "On your list, waiting to be fetched" (`card_reason`), and "being fetched" is kept for one whose copy is still coming in; the card tells them apart by whether the library holds a copy (`TitleFacts::in_library`), with no read of its own, and both carry the ribbon "Fetching".
+It is the one line of a card that names who lists the title, so a title that waits, is being fetched, is not found yet or cannot be fetched says whose list it is on too (finding 4 of the audit).
+What follows the names comes from `model::listed_state_words`, the one place that holds those four states' words:
+"On your list, waiting to be fetched";
+"On your list and Jo's, being fetched" (the title does not fetch, so the line says "being fetched", and the ribbon says "Fetching", DMM at work);
+"On Jo's list, not found yet. DMM looks again on 7 Dec." when the next search falls on a later day, and "On Jo's list, not found yet. DMM keeps looking." otherwise;
+and "On your list, cannot be fetched: its details are incomplete".
+With no name to give, the line is those words alone, with a capital: "Cannot be fetched: its details are incomplete".
+The card tells "Waiting" from "Fetching" by whether the library holds a copy (`TitleFacts::in_library`), with no read of its own.
 The card's best copy is the one `release::quality_rank` ranks highest, as dedup and the selection pass rank it.
 `short_date` writes a date such as "3 Dec" in the server's local time.
 
@@ -689,7 +705,7 @@ The choice is kept in this browser under `dmm-view` in `localStorage`, every acc
 A card shows the poster with a status ribbon, the name and year, the reason, the quality of the best copy, and the initials of the users who list it.
 The grid shows the reason, small and dimmed as in the rows, since it names who lists the title, and leaves the quality to the rows.
 The initials repeat the names at a glance: each is a letter in a circle with no `title`, in a line marked `aria-hidden="true"`, so a screen reader reads the names once, in the reason.
-A ribbon takes its state's colour, the same everywhere: "Kept" the good colour, "Leaving 3 Dec" the caution colour, "Not found yet" the problem colour and "Fetching" the accent, while "Collection", "Unmatched" and "Not in the library" state a plain fact and are neutral.
+A ribbon takes its state's colour, the same everywhere: "Kept" the good colour, "Leaving 3 Dec" the caution colour, "Not found yet" and "Cannot be fetched" the problem colour, since both say that a listed title has no copy and DMM is not getting one, and "Fetching" the accent, while "Waiting", "Collection", "Unmatched" and "Not in the library" state a plain fact and are neutral.
 The poster of a title the viewer lists has a one-pixel outline in the accent, two pixels off the poster so that a band of the page lies between them, in the library and the search results; My watchlist, whose page is a `.watchlist`, draws none, since every card there is the viewer's.
 It is half as wide as the focus ring, so a poster is not taken for the thing that has the focus, and the name stands 0.75 rem below the poster, so its focus ring keeps at least 0.25 rem, a step of the spacing scale, from the outline.
 A card of a title the viewer lists has two more lines, straight under the name: the viewer's progress (`Card::progress`, below), and for a show that has not ended, what is coming (`Card::coming`).
@@ -807,7 +823,7 @@ A card's group comes from the same call as its progress line (`model::progress`)
 The count is the aired count, else the episode count, as the progress line counts.
 A show TMDB lists as planned, or whose record has no status, is not known to have ended, so it is up to date when every aired episode is watched.
 A show whose record has an episode count but no aired count is under "Continue watching" while fewer than that count are watched; once every episode TMDB lists is watched, every aired one is too, so it is up to date or watched.
-A title DMM is still fetching, or has not found, is in the group its progress gives, with its ribbon: with nothing of it watched, under "Not started".
+A title that waits for DMM's next run, is being fetched, has not been found or cannot be fetched is in the group its progress gives, with its ribbon: with nothing of it watched, under "Not started".
 A watched title stays on its list while its user keeps it, or while its entry counts plays from a later time (`counts_from`), as one made at setup for a title already finished does.
 A title just finished is under "Watched" too, until the next list maintenance takes a film off, or the next episode check a show (`watchlist::show_finished`, over the episodes TMDB's air dates say have aired).
 That includes an ended show whose record lists more episodes than have aired, under "Watched" once every aired episode is watched; a check that cannot read every season's air dates takes no show off, so such a show waits for one that can.
@@ -815,7 +831,7 @@ On this page a card whose progress line is the words of its group's heading has 
 The library and the search results, which have no such headings, keep the line.
 Every kept card under "Watched", and no other, adds the note "It stays because it is kept forever."
 The note follows the card's group, which counts every play, and not the rules that take a finished entry off once the mark is cleared, which count only the plays since `counts_from`, and for a film the user did not start, since it was added (`watchlist::movie_entry_finished`, `watchlist::show_finished`), so it can show on an entry those rules would keep, such as one added again to watch again.
-A card on this page says nothing of when or how the entry was added; the title's page says it under "Why it is here" (below).
+A card on this page says nothing of when or how the entry was added; the title's page says it under "Who lists it" (below).
 The page takes the user's watch state and the title records from the one read `model::load_library` makes, and reads nothing for each card.
 When the user's watch state cannot be read, the page draws no groups: under the count and the view switch it says "Your progress could not be read just now." and draws every entry in one list, with no progress line, no line of what is coming and no note.
 A list with no entries says "Nothing is on your list yet. Search for a film or show to add it.", with "Search" a link to `/ui/search`.
@@ -870,7 +886,8 @@ A title whose record has a trailer links to it under the overview, "Trailer on Y
 A stored key that is no YouTube id (`tmdb_client::is_youtube_key`) is never put in the link.
 A viewer who does not list the title gets "Add to my list" under the status line, the page's one filled button; the buttons of the box below it are plain.
 
-"Why it is here" has one line per user who lists the title, the viewer's first and then the others by name.
+"Who lists it" has one line per user who lists the title, the viewer's first and then the others by name.
+The box is headed so on every title, one the library does not hold included (finding 37 of the follow-up).
 Each gives the day the entry was added once, and how it got there (`listed_since` and `origin_text`, in `pages/watchlist.rs`): the viewer's line reads "On your list since 21 Nov, added here.", and another user's "On Jo's list since 21 Nov, added when they started watching it. 3 of 10 watched.", which adds that user's progress (`model::progress_text`).
 The viewer's line leaves out their progress, which has its line under the kind line.
 In place of "added here" a line can end "added when you started watching it", "added from Trakt", "added when DMM was set up" or "because it was added at the debrid service".
@@ -887,19 +904,19 @@ An admin also gets a form that puts the title on the list of another user who do
 The list routes refuse a user who is not an admin and names someone else, whatever the page shows.
 
 "What the library holds" has one line per owned copy, the best first by `release::quality_rank`.
-A movie copy reads "Film · 4K Remux · fetched for a list", and a show copy "13 episodes, seasons 1 to 2 · 1080p BluRay · not fetched for a list".
+A movie copy reads "Film · 4K Remux · fetched for a list", and a show copy "13 episodes, seasons 1 to 2 · 1080p BluRay".
 A show copy's episodes are the ones `tasks::group_owned` counts for its record: its `provides`, else its request's episode.
 One episode reads "1 episode, season 3", and a copy with none known reads "Episodes not known".
-A copy whose provenance has a `Watchlist` or an `InProgress` entry was "fetched for a list", and any other, with an empty provenance or one of `Manual` entries only, was "not fetched for a list".
+A copy whose provenance has a `Watchlist` or an `InProgress` entry was "fetched for a list", and its line says so; any other, with an empty provenance or one of `Manual` entries only, ends its line after the quality (finding 38 of the follow-up).
 The line names nobody as the one who brought the copy, since the record cannot tell a user's own copy from the upgrade that replaced it (both have an empty provenance, `upgrade::superseded_provenance`), nor who added a legacy `Manual` one.
 A copy with no recorded quality is "Unknown quality".
-A `Pending` copy adds " · being fetched", and " · being fetched, 42% downloaded" when the fetch engine's last scan saw it still downloading at 42.9 percent (`AcquisitionEngine::download_progress`, by the copy's hash).
+A `Pending` copy adds " · being fetched", and " · being fetched (42%)" when the fetch engine's last scan saw it still downloading at 42.9 percent (`AcquisitionEngine::download_progress`, by the copy's hash).
 The figure is rounded down and shown only below 100, and it can be a scan interval old: the page asks the provider nothing.
 A copy the engine has no figure for, such as one the provider already held or one no scan has seen downloading since the service started, reads " · being fetched".
 No line shows a hash or a file name.
 
-For a title the library does not hold, that box is replaced by "What is available to download".
-Its line holds a link to `?check=1`, with `aria-live="polite"` and, in `data-checking`, the words "Checking what can be downloaded…" (finding 7 of the audit).
+For a title the library does not hold, that box is replaced by "What can be fetched" (finding 38 of the follow-up: the pages say "fetch" for getting a copy, and never "download").
+Its line holds the link "Check what can be fetched" to `?check=1`, with `aria-live="polite"` and, in `data-checking`, the words "Checking what can be fetched…" (finding 7 of the audit).
 `app.js` puts those words in the line in place of the link and marks the line busy (`aria-busy`), fetches the fragment route, puts the sentence into the line with `textContent`, and then takes the busy mark off.
 The markup asks assistive technology to announce the line when it changes (`aria-live="polite"`), and the busy mark asks it to wait until the answer is in rather than announce the words the script puts there as the page is first drawn; what a screen reader then says is beyond what a spec can see.
 The fragment is one `<p class="availability">` holding one sentence of plain text, and the script takes only the text between its tags, so nothing fetched is parsed as markup.
@@ -907,9 +924,11 @@ A failed fetch, an answer that is not such a fragment, or a redirect such as the
 Without the script, the line keeps the link, and the page then checks while it renders.
 The sentences are "Available now, up to 4K Remux" (the quality label of the best candidate), "Nothing available yet", "This title cannot be fetched: its details are incomplete" (for a title with no IMDB id), and "Could not check just now", the same for a movie and a show.
 When the best candidate's label is "Unknown quality", the first sentence is "Available now" alone.
-A title on a list that no search has missed (its card's status is `Fetching`), and whose record holds an IMDB id, has a second line under the sentence, "It is on a list, so DMM looks for it at its next run.", which the script leaves as it is.
+A title that waits for DMM's next run (its card's status is `Waiting`), and whose record holds an IMDB id, has a second line under the sentence, "It is on a list, so DMM looks for it at its next run.", which the script leaves as it is.
 `.next-run` in `app.css` spaces that line from the sentence and dims it, in the colour the line under a title's name takes.
-A title on no list has none, and neither has one a search missed, whose line under the name already says it is not found yet and that DMM keeps looking, nor one with no IMDB id, which no search can look for and whose check answers "This title cannot be fetched: its details are incomplete".
+A title on no list has none, and neither has one a search missed, whose line under the name already says it is not found yet and when DMM looks again, nor one with no IMDB id, which no search can look for and whose check answers "This title cannot be fetched: its details are incomplete".
+A listed title whose card's status is `CannotBeFetched` says so once, in its status line under the name, and the page draws no box of what can be fetched for it and checks nothing, since that box would only say it again (finding 34 of the follow-up).
+A title on no list whose check finds no IMDB id keeps the box and its sentence.
 
 `title::availability` asks what the fetch engine would try first.
 It builds the request with `tasks::build_acquire_request`, passing the title record's IMDB id as the hint and season 1 episode 1 for a show, and calls `AcquisitionEngine::rank_candidates_under` with the request's reading of the configuration.
@@ -1082,11 +1101,12 @@ The About page gives its full name once, as "DebridMovieMapper (DMM)".
 The pages say "film" and never "movie", except inside a name: the folder `Movies/`, another product's name, or DebridMovieMapper.
 They never say "torrent", "cached", "the provider" or "the UI", and a place where something was done on a page reads "here".
 They say "debrid" only in "the debrid service", name a title whose name is not known "Title not known yet" and never by its TMDB number, and never mention IMDB.
+DMM fetches a copy, and the pages never call that a download, in any form (finding 38 of the follow-up).
 The Settings page, setup's connections screen and the About page may name Real-Debrid and TorBox, and the About page also Torrentio, where it credits what DMM works with.
 The Settings page also says "token" and "account", since those are what the admin types; the users page speaks of Jellyfin accounts in the same way.
 The library, watchlist, title, finished titles and setup library pages say "account" nowhere.
 `html::wording::assert_wording` checks these rules on what a person reads of a page: its text, the `title`, `alt`, `aria-label` and `placeholder` of its elements, and the words `app.js` shows from a form's `data-busy` and a line's `data-checking`, with addresses, classes and form values left out.
-It refuses "provider" in any form, accepts "debrid" only in "debrid service", with "the" before it or without, as a heading or a label has it, and refuses TorBox and Real-Debrid on every page that is given no names.
+It refuses "provider" and "download" in any form, accepts "debrid" only in "debrid service", with "the" before it or without, as a heading or a label has it, and refuses TorBox and Real-Debrid on every page that is given no names.
 It lets a page use no name that is, or holds, one of the words it refuses.
 `assert_wording_naming` takes the names a page may use: `SETTINGS_NAMES` (Real-Debrid and TorBox) for the Settings page and setup's connections screen, and `ABOUT_NAMES` (DebridMovieMapper, Real-Debrid, TorBox and Torrentio) for the About page.
 The tests of every page call one of them on the pages they draw, the pages that answer a failure included.
@@ -1116,7 +1136,7 @@ The browsers ask for `127.0.0.1`, an IP literal, which the `Host` check always a
 A path outside `/ui` answers 404 there.
 
 The `household` scenario has setup finished and three users: the admin Alex and the members Jo and James, two names with one initial.
-Its library holds a film all three list; one Alex took off their list yesterday, which is on no list and leaving; one Jo listed that the library does not hold yet; one a search has not found; one Alex keeps forever; a copy that holds three films; an item DMM could not identify; a film with a very long name, one with no poster and one whose poster answers 404.
+Its library holds a film all three list; one Alex took off their list yesterday, which is on no list and leaving; one Jo listed that the library does not hold yet, which waits for DMM's next run; one a search has not found twice, the last yesterday, so DMM looks again in six days; a show on Alex's list with no IMDB id, which the episode monitor marked yesterday, so DMM cannot fetch it (`cannot_fetch`, finding 34 of the follow-up); one Alex keeps forever; a copy that holds three films; an item DMM could not identify; a film with a very long name, one with no poster and one whose poster answers 404.
 It also holds an ended show Alex had watched to the end before setup put it on Alex's list, as setup writes such an entry, counting from setup, so it stays there and is a row of the Finished titles page; a show under way with 6 of its 12 aired episodes watched; a running show whose next season has a day; a show whose one copy is still downloading, at 42%; a running show Alex is up to date with, all 9 of its aired episodes watched and the next in three days; a film Alex stopped 40 minutes in; and a film added at the debrid service whose details were never read, on Alex's list with no title record and its copy identified as "Low Tide", so its card, its page and its notices name it by that copy.
 Each copy the debrid service lists has its files: one for a film, one for each episode of a show, three for the copy of three films.
 Alex's watchlist has a title in each of its four groups, and an entry in "Left your list in the last 7 days".
@@ -1143,7 +1163,7 @@ The specs check, in each of the four projects, that:
 - a library card of a title the viewer lists shows the viewer's progress in the grid, first under the name and in the name's colour, and a card of a title they do not list shows nobody's;
 - the card of the title the admin keeps and has not started reads "Not started" in the library, where My watchlist leaves that to its group's heading;
 - the Grid and Rows switch changes the view, on every list of the page, the admin's watchlist's four among them, and the choice survives a reload; the grid shows a card's reason and hides its quality, which the rows show;
-- a title's page fills its "What is available to download" box from the fragment route; while the request is held the line reads "Checking what can be downloaded…", is `aria-live="polite"` and busy, and shows no link, the answer then takes its place and the busy mark goes, and a request that fails, one answered with 500, one redirected to sign-in because the session ended, and one answered with something that is not the fragment each put the link back (finding 7);
+- a title's page fills its "What can be fetched" box from the fragment route; while the request is held the line reads "Checking what can be fetched…", is `aria-live="polite"` and busy, and shows no link, the answer then takes its place and the busy mark goes, and a request that fails, one answered with 500, one redirected to sign-in because the session ended, and one answered with something that is not the fragment each put the link back (finding 7);
 - on a desktop, an admin's "Add to the list of" is one line: the label, a select narrower than half its box, and the button, one height with the select;
 - a poster whose address fails becomes the plain block with the title's name, on a title's page and on a card;
 - a second press of a submit button, while the first form is held on its way, sends no second request, and without `app.js` the same two presses send it twice;
@@ -1159,7 +1179,7 @@ The specs check, in each of the four projects, that:
 - setup can be walked from its first screen to "Finish setup", after which its admin signs in;
 - a Settings save the page refuses marks the refused field and says why beside it;
 - in light and in dark, the outline of the viewer's own titles in the library is one pixel wide, stands two pixels off the poster in the accent, and My watchlist draws none;
-- in light and in dark, the page of each title that carries a ribbon (leaving, not found yet, kept, fetching, and the collection) carries on its poster the ribbon its card carries, with the same words, fill and colour of its words;
+- in light and in dark, the page of each title that carries a ribbon (leaving, not found yet, cannot be fetched, kept, waiting, fetching, and the collection) carries on its poster the ribbon its card carries, with the same words, fill and colour of its words;
 - the search box and its button are one height, and so are the controls of a row form on the users page whose top and bottom overlap, which share a line; on a desktop, in each user's row of the table, every form with a select or a text box has it on one line with its button;
 - a focused card name's ring stands at least 0.25 rem off the outline of the poster above it, in light and in dark;
 - a tick the Settings page refuses has its words in the problem colour, with the keyboard's focus and without it, and on a phone every switch's box is level with the first line of its words;
@@ -1181,7 +1201,8 @@ Each keeps what it measured in `target/ui-tests/measure/` and checks that it mea
 Findings 1 and 2: axe finds no contrast violation, and every text box, select and plain button has an edge of 3 to 1, on every page the survey visits, in light and in dark; finding 2's file keeps the lowest ratio of each kind of control in each theme.
 Finding 2's measurement reads the colour behind a control from `background-color` alone, so it fails on a `background-image` other than `none` on the control or anything around it, as it fails on a colour it cannot read.
 A node axe reports as incomplete, whose contrast it could not work out, fails finding 1's spec too, unless its reason is on the spec's list of reasons it lets through, each with a sentence that says why axe cannot check such a node and what checks it; the list is empty.
-Finding 1's file keeps, for each theme, the nodes axe checked and the nodes it left incomplete by reason.
+Finding 1's file keeps, for each theme, the nodes axe checked and the nodes it left incomplete by reason, and the kinds of ribbon it checked, by their words.
+Axe must have checked every kind of ribbon the household shows in each theme, "Cannot be fetched" and "Waiting" among them (findings 34 and 37 of the follow-up), or finding 1's spec fails.
 Finding 3: on the two phones every button, navigation link, filter, view switch control, select, text box, tick's label and link that stands alone is at least 44 pixels high on every page the survey visits, and every filter at least 44 wide; on the two desktops, whose pointer is fine, each is at least 32; and in every project two buttons on a card or in a line of a title's box are at least 8 pixels apart, with gaps of both kinds measured.
 Each file keeps the lowest height of each kind and the closest two buttons.
 Finding 4: in grid view, on the library, My watchlist and the search results, as the admin and as a member, each user the household says lists a title is named in what assistive technology reads of its card, the viewer as "your list", and the card has one initial for each, hidden from assistive technology and with no `title`; every title and lister the household gives is checked on some card.

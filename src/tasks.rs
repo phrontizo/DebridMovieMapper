@@ -3502,12 +3502,43 @@ async fn execute_remove(
     }
 }
 
+/// How one fetch of [`execute_acquire`] ended.
+enum Fetched {
+    /// The request was built, so a search started, and the engine ended it so.
+    Searched(crate::acquire::AcquireOutcome),
+    /// The title has no IMDB id, neither stored nor at TMDB, so no search can start: the caller
+    /// records the mark ([`crate::fetch_pacing::FetchPacer::settle_no_imdb_id`]).
+    NoImdbId,
+    /// TMDB could not be read, so the request was not built, no search started, and nothing is
+    /// known of the title.
+    NotBuilt,
+}
+
+impl Fetched {
+    /// The engine's outcome, `None` when no search started.
+    fn outcome(&self) -> Option<&crate::acquire::AcquireOutcome> {
+        match self {
+            Fetched::Searched(outcome) => Some(outcome),
+            Fetched::NoImdbId | Fetched::NotBuilt => None,
+        }
+    }
+
+    /// Settle the fetch of `slot` with `pacer`: a search's outcome as the pacer settles one, and a
+    /// title with no IMDB id as a mark. A request TMDB could not answer for records nothing.
+    async fn settle(&self, pacer: &mut crate::fetch_pacing::FetchPacer, store: &Store, slot: &str) {
+        match self {
+            Fetched::NoImdbId => pacer.settle_no_imdb_id(store, slot).await,
+            _ => pacer.settle(store, slot, self.outcome()).await,
+        }
+    }
+}
+
 /// Execute an `Acquire`: build the request from TMDB (preferring the stored `imdb_hint`), then drive
 /// the acquisition engine (SP3 optimistic-add), recording the supplied provenance. A title with no
-/// IMDB id anywhere is skipped quietly (it can't be scraped). Its request building is tested
-/// offline ([`build_acquire_request`]); the engine drive itself is `acquire.rs`'s. Returns the
-/// engine's outcome, `None` when the engine wasn't asked. The engine fetches under `config`, the
-/// configuration of the caller's run.
+/// IMDB id anywhere cannot be searched (Torrentio is IMDB-keyed): it gives [`Fetched::NoImdbId`],
+/// which the caller records. Its request building is tested offline ([`build_acquire_request`]);
+/// the engine drive itself is `acquire.rs`'s. The engine fetches under `config`, the configuration
+/// of the caller's run.
 #[allow(clippy::too_many_arguments)]
 async fn execute_acquire(
     engine: &AcquisitionEngine,
@@ -3519,26 +3550,20 @@ async fn execute_acquire(
     episode: Option<u32>,
     provenance: Provenance,
     imdb_hint: Option<String>,
-) -> Option<crate::acquire::AcquireOutcome> {
+) -> Fetched {
     match build_acquire_request(tmdb, tmdb_id, kind, season, episode, imdb_hint).await {
         Ok(Some(req)) => {
             let outcome = engine.acquire_under(config, req, provenance).await;
             info!("reconcile: acquire tmdb {} -> {:?}", tmdb_id, outcome);
-            Some(outcome)
+            Fetched::Searched(outcome)
         }
-        Ok(None) => {
-            debug!(
-                "reconcile: skip tmdb {} — no IMDB id stored or from TMDB (unacquirable via IMDB-keyed scraper)",
-                tmdb_id
-            );
-            None
-        }
+        Ok(None) => Fetched::NoImdbId,
         Err(e) => {
             warn!(
                 "reconcile: build_acquire_request for tmdb {} failed: {}",
                 tmdb_id, e
             );
-            None
+            Fetched::NotBuilt
         }
     }
 }
@@ -3794,25 +3819,26 @@ pub async fn reconcile_wanted(
         if !pacer.admit(&slot) {
             continue;
         }
-        let outcome = execute_acquire(
+        let fetched = execute_acquire(
             engine, run.config, tmdb, tmdb_id, kind, season, episode, provenance, imdb_id,
         )
         .await;
-        // `None`: the request could not be built, so no search started.
+        // No outcome: the request could not be built, so no search started.
+        let outcome = fetched.outcome();
         if outcome.is_some() {
             started += 1;
         }
-        pacer.settle(store, &slot, outcome.as_ref()).await;
+        fetched.settle(&mut pacer, store, &slot).await;
         start_leaving_if_unlisted_after_fetch(
             store,
-            outcome.as_ref(),
+            outcome,
             media_type_of(kind),
             tmdb_id,
             run.now,
             "reconcile",
         )
         .await;
-        busy.note(outcome.as_ref());
+        busy.note(outcome);
     }
     busy.report("reconcile");
     debug!(
@@ -4383,7 +4409,7 @@ pub async fn monitor_episodes(
             if !pacer.admit(&slot) {
                 continue;
             }
-            let outcome = execute_acquire(
+            let fetched = execute_acquire(
                 engine,
                 config,
                 tmdb,
@@ -4395,23 +4421,25 @@ pub async fn monitor_episodes(
                 imdb_hint.clone(),
             )
             .await;
-            if outcome.is_some() {
+            if fetched.outcome().is_some() {
                 started += 1;
             }
-            pacer.settle(store, &slot, outcome.as_ref()).await;
+            fetched.settle(&mut pacer, store, &slot).await;
             start_leaving_if_unlisted_after_fetch(
                 store,
-                outcome.as_ref(),
+                fetched.outcome(),
                 MediaType::Show,
                 tmdb_id,
                 now,
                 "monitor_episodes",
             )
             .await;
-            busy.note(outcome.as_ref());
-            match outcome {
+            busy.note(fetched.outcome());
+            match fetched.outcome() {
                 // The request could not be built: no IMDB id anywhere, or TMDB failed. Both are the
-                // show's, so its other episodes would fail the same way and only spend the budget.
+                // show's, so its other episodes would fail the same way and only spend the budget;
+                // with no IMDB id, the mark holds them all back until it is due
+                // (`FetchPacer::admit`).
                 None => {
                     debug!(
                         "monitor_episodes: tmdb {} could not be searched; its other episodes wait for the next run",
@@ -4431,7 +4459,7 @@ pub async fn monitor_episodes(
                             "monitor_episodes: tmdb {} S{:02}E{:02} counted as supplied by {} (its episodes are unknown)",
                             tmdb_id, season, episode, hash
                         );
-                        assumed.note(&hash, (season, episode));
+                        assumed.note(hash, (season, episode));
                     }
                 }
                 Some(_) => {}
@@ -10673,16 +10701,30 @@ mod reconcile_wanted_tests {
 
     impl ReconcileRig {
         async fn new(store: &Store, provider: Arc<dyn DebridProvider>, movie_ids: &[u64]) -> Self {
+            Self::with_routes(store, provider, movie_ids, Vec::new())
+                .await
+                .0
+        }
+
+        /// [`Self::new`], with TMDB also answering `routes`, and the TMDB stub, which counts what
+        /// it was asked.
+        async fn with_routes(
+            store: &Store,
+            provider: Arc<dyn DebridProvider>,
+            movie_ids: &[u64],
+            routes: Vec<(String, crate::test_loopback::routes::Reply)>,
+        ) -> (Self, crate::test_loopback::routes::Server) {
             use crate::test_loopback::routes::{spawn, Reply};
             let details = r#"{"title":"Some Title","release_date":"2020-01-01","original_language":"en","spoken_languages":[]}"#;
-            let targets: Vec<String> = movie_ids
+            let mut targets: Vec<(String, Reply)> = movie_ids
                 .iter()
-                .map(|id| format!("/movie/{id}?api_key=k"))
+                .map(|id| (format!("/movie/{id}?api_key=k"), Reply::json(details)))
                 .collect();
+            targets.extend(routes);
             let server = spawn(
                 targets
                     .iter()
-                    .map(|t| (t.as_str(), Reply::json(details)))
+                    .map(|(t, reply)| (t.as_str(), reply.clone()))
                     .collect(),
             )
             .await;
@@ -10697,13 +10739,14 @@ mod reconcile_wanted_tests {
                 tmdb.clone(),
             )
             .await;
-            Self {
+            let rig = Self {
                 tmdb,
                 provider,
                 scraper,
                 engine,
                 idle: Arc::new(crate::read_activity::ReadActivity::without_startup_grace()),
-            }
+            };
+            (rig, server)
         }
 
         /// One reconcile run at `now` with a seven-day removal delay.
@@ -10776,6 +10819,102 @@ mod reconcile_wanted_tests {
         assert_eq!(rig.scraper.call_count(), 1);
         rig.run(&store, 1000 + 86_400, 60).await;
         assert_eq!(rig.scraper.call_count(), 2);
+    }
+
+    /// Finding 34 of the follow-up: a listed movie with no IMDB id anywhere cannot be searched.
+    /// The run that learns it records a mark for the movie's slot, and the next run before the
+    /// day is up spends none of its budget on the movie, so another listed movie gets the search.
+    /// A run a day on asks TMDB again and marks it a second time, which waits a week. Once the
+    /// movie has an id, the search that starts and finds nothing leaves an ordinary first miss.
+    #[tokio::test]
+    async fn a_movie_with_no_imdb_id_is_marked_and_waits_without_spending_the_budget() {
+        use crate::fetch_pacing::FetchMiss;
+        use crate::store::movie_slot;
+        use crate::test_loopback::routes::Reply;
+        let store = mem_store();
+        // Movie 1, added in the UI, goes first; it has no IMDB id stored or at TMDB.
+        list(&store, "u1", MediaType::Movie, 1, EntryOrigin::Ui, 5).await;
+        list_movie(&store, 2, EntryOrigin::Setup, 10).await;
+        let (rig, tmdb) = ReconcileRig::with_routes(
+            &store,
+            Arc::new(MockProvider::default()),
+            &[1, 2],
+            vec![(
+                "/movie/1/external_ids?api_key=k".into(),
+                Reply::json(r#"{"imdb_id":null}"#),
+            )],
+        )
+        .await;
+        let mark = |misses, last_at| FetchMiss {
+            misses,
+            last_at,
+            no_imdb_id: true,
+        };
+
+        rig.run(&store, 1000, 1).await;
+        assert_eq!(tmdb.hits("/movie/1/external_ids"), 1);
+        assert_eq!(
+            rig.scraper.call_count(),
+            0,
+            "the budget of one went on movie 1"
+        );
+        assert_eq!(
+            store.all_fetch_misses().await.get(&movie_slot(1)),
+            Some(&mark(1, 1000))
+        );
+
+        rig.run(&store, 1000 + 86_399, 1).await;
+        assert_eq!(tmdb.hits("/movie/1/external_ids"), 1, "not due yet");
+        assert_eq!(rig.scraper.asked(), vec!["tt0000002".to_string()]);
+
+        rig.run(&store, 1000 + 86_400, 1).await;
+        assert_eq!(tmdb.hits("/movie/1/external_ids"), 2, "due a day on");
+        assert_eq!(
+            store.all_fetch_misses().await.get(&movie_slot(1)),
+            Some(&mark(2, 1000 + 86_400))
+        );
+        rig.run(&store, 1000 + 86_400 + 604_799, 60).await;
+        assert_eq!(
+            tmdb.hits("/movie/1/external_ids"),
+            2,
+            "a second mark waits a week"
+        );
+
+        // TMDB now gives the movie an id: the search starts, finds nothing, and leaves an
+        // ordinary first miss in place of the mark.
+        store
+            .put_title(MediaType::Movie, 1, title_with_imdb("tt0000001"))
+            .await
+            .unwrap();
+        let later = 1000 + 86_400 + 604_800;
+        rig.run(&store, later, 60).await;
+        assert!(rig.scraper.asked().contains(&"tt0000001".to_string()));
+        assert_eq!(
+            store.all_fetch_misses().await.get(&movie_slot(1)),
+            Some(&FetchMiss {
+                misses: 1,
+                last_at: later,
+                no_imdb_id: false
+            })
+        );
+    }
+
+    /// Finding 34 of the follow-up: a run that cannot read TMDB for a listed movie's IMDB id
+    /// learns nothing of the movie, so it records nothing, and the next run tries it again.
+    #[tokio::test]
+    async fn a_movie_tmdb_cannot_answer_for_is_not_marked() {
+        let store = mem_store();
+        list(&store, "u1", MediaType::Movie, 1, EntryOrigin::Ui, 5).await;
+        // TMDB answers 404 for the movie's external ids: the request fails.
+        let (rig, tmdb) =
+            ReconcileRig::with_routes(&store, Arc::new(MockProvider::default()), &[1], Vec::new())
+                .await;
+
+        rig.run(&store, 1000, 60).await;
+        assert_eq!(tmdb.hits("/movie/1/external_ids"), 1);
+        assert!(store.all_fetch_misses().await.is_empty());
+        rig.run(&store, 1001, 60).await;
+        assert_eq!(tmdb.hits("/movie/1/external_ids"), 2);
     }
 
     /// While another title's leaving row cannot be read, the reconcile job fetches nothing: its
@@ -12665,6 +12804,77 @@ mod monitor_episodes_tests {
 
         assert_eq!(rig.server.hits("/tv/90/external_ids"), 1);
         assert_eq!(rig.scraper.asked(), vec!["tt0000091".to_string()]);
+    }
+
+    /// Finding 34 of the follow-up: the episode monitor marks the episode it tried of a show with
+    /// no IMDB id anywhere, and until that mark is due it tries no episode of the show and spends
+    /// none of its budget on it, so the next run's one search goes to another show. A day on it
+    /// asks TMDB again. A run that cannot read TMDB records nothing.
+    #[tokio::test]
+    async fn a_show_with_no_imdb_id_is_marked_and_its_episodes_wait_without_spending_the_budget() {
+        use crate::fetch_pacing::FetchMiss;
+        use crate::provider::MockProvider;
+        use crate::store::episode_slot;
+        let store = Store::in_memory();
+        super::test_support::list(&store, "u1", MediaType::Show, 90, EntryOrigin::Ui, 5).await;
+        super::test_support::list(&store, "u1", MediaType::Show, 91, EntryOrigin::Setup, 10).await;
+        store
+            .put_title(
+                MediaType::Show,
+                91,
+                super::test_support::title_with_imdb("tt0000091"),
+            )
+            .await
+            .unwrap();
+        let mut routes = show_routes(90, &[1]);
+        routes.extend(show_routes(91, &[1]));
+        routes.push((
+            "/tv/90/external_ids?api_key=k".into(),
+            Reply::json(r#"{"imdb_id":null}"#),
+        ));
+        let rig = MonitorRig::new(&store, Arc::new(MockProvider::default()), routes, vec![]).await;
+
+        rig.run(&store, NOW, 2).await;
+        assert_eq!(
+            store.all_fetch_misses().await.get(&episode_slot(90, 1, 1)),
+            Some(&FetchMiss {
+                misses: 1,
+                last_at: NOW,
+                no_imdb_id: true
+            })
+        );
+        assert_eq!(rig.scraper.asked(), vec!["tt0000091".to_string()]);
+
+        rig.run(&store, NOW + 1, 1).await;
+        assert_eq!(rig.server.hits("/tv/90/external_ids"), 1, "show 90 waits");
+        assert_eq!(
+            rig.scraper.asked(),
+            vec!["tt0000091".to_string(), "tt0000091".to_string()],
+            "the one search went to show 91's second episode"
+        );
+
+        rig.run(&store, NOW + 86_400, 1).await;
+        assert_eq!(rig.server.hits("/tv/90/external_ids"), 2, "due a day on");
+    }
+
+    /// A show TMDB cannot answer for is not marked: the run learnt nothing of its IMDB id.
+    #[tokio::test]
+    async fn a_show_tmdb_cannot_answer_for_is_not_marked() {
+        use crate::provider::MockProvider;
+        let store = Store::in_memory();
+        super::test_support::list(&store, "u1", MediaType::Show, 90, EntryOrigin::Ui, 5).await;
+        // TMDB answers 404 for the show's external ids: the request fails.
+        let rig = MonitorRig::new(
+            &store,
+            Arc::new(MockProvider::default()),
+            show_routes(90, &[1]),
+            vec![],
+        )
+        .await;
+
+        rig.run(&store, NOW, 60).await;
+        assert_eq!(rig.server.hits("/tv/90/external_ids"), 1);
+        assert!(store.all_fetch_misses().await.is_empty());
     }
 
     /// An entry made for a re-watch counts only the watch marks from its `counts_from` on: marks

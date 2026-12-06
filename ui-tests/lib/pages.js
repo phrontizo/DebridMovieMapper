@@ -15,6 +15,7 @@ export const TITLES = [
   'leaving',
   'fetching',
   'not_found',
+  'cannot_fetch',
   'kept',
   'collection',
   'long_name',
