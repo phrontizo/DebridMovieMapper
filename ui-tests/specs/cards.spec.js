@@ -124,15 +124,40 @@ const placed = (locator) =>
 const shown = (box) => box.top >= 0 && box.bottom <= box.window;
 
 /**
- * Press "Keep forever" on the card of the household's title `key` in the library, whose text must
- * start below the first screen, and check where the browser lands: the element the address's
- * fragment names, the card's text now that the card carries the notice, a step of the spacing scale
- * (1 rem) below the window's edge, with the page able to scroll further, so that the scroll stopped
- * at the margin and not at the end of the page; the notice in the card and inside the window.
+ * The room, in rem, that the tallest notice a card can carry needs in the narrowest card: a notice
+ * in a card stands this far above the window's bottom when the browser lands on it, its scroll
+ * margin being the window's height less it (round 2 of task 10). The spec of that room measures
+ * it: 220 pixels for the household's longest name and the longest sentence in a card of 9 rem, so
+ * 14 rem, 224 pixels.
+ */
+const ROOM = 14;
+
+/** The sentences a notice in a card can say of a title, after its name (`watchlist::ListDone`). */
+const DONE = [
+  'is on your list.',
+  'is back on your list.',
+  'is off your list.',
+  'is kept forever.',
+  'is no longer kept forever.',
+  'was already on your list, so nothing changed.',
+  'is not on your list, so nothing changed.',
+  'was already kept forever, so nothing changed.',
+  'was not kept forever, so nothing changed.',
+];
+
+/**
+ * Press "Keep forever" on the card of the household's title `key` in the library, the page at its
+ * top and the card's text below the first screen, and check where the browser lands, round 2 of
+ * task 10: on the card's notice, which carries the card's id, its top the room a notice needs
+ * above the window's bottom (within a pixel), its bottom inside the window, with the page able to
+ * scroll further, so that the margin and not the end of the page placed it; the card's name inside
+ * the window, and, on a desktop's window of 1280 by 800, its poster too; "Stop keeping" in the card.
+ * The positions are checked softly, so that a run without the change reports each that fails.
  * `rows` presses "Rows" first, so that the stored view is applied as the page comes back. Returns
  * what it measured.
  */
 async function keepAndLand(page, context, key, { script, rows = false, size = null }) {
+  const soft = expect.configure({ soft: true });
   const h = await start('household');
   await signIn(context, h, 'admin');
   // Without the script: the pages' own script is refused, as submit-once.spec.js refuses it, so
@@ -146,30 +171,43 @@ async function keepAndLand(page, context, key, { script, rows = false, size = nu
     await page.getByRole('group', { name: 'View' }).getByRole('button', { name: 'Rows' }).click();
     await expect(page.locator('.titles')).toHaveClass(/\brows\b/);
   }
-  const card = page.locator(`article#${id}`);
-  await expect(card).toHaveCount(1);
-  const text = await placed(card.locator('.info'));
+  const before = page.locator(`article#${id}`);
+  await expect(before).toHaveCount(1);
+  const text = await placed(before.locator('.info'));
+  expect(text.scrolled, 'the page is at its top before the press').toBe(0);
   expect(text.top, "the card's text starts below the first screen").toBeGreaterThan(text.window);
 
-  await card.getByRole('button', { name: 'Keep forever' }).click();
+  await before.getByRole('button', { name: 'Keep forever' }).click();
   await page.waitForURL(at(h, `/ui/library?did=kept&title=${titleValue(title.path)}#${id}`));
+  await page.waitForLoadState('load');
   if (rows) await expect(page.locator('.titles')).toHaveClass(/\brows\b/);
-  const landed = page.locator(`#${id}`);
-  await expect(landed).toHaveCount(1);
-  const notice = landed.getByRole('status');
+  const card = page.locator('article.card').filter({ has: page.locator(`a[href="${title.path}"]`) });
+  await expect(card).toHaveCount(1);
+  const notice = card.getByRole('status');
   await expect(notice).toHaveText(`${title.name} is kept forever.`);
   await expect(page.getByRole('status')).toHaveCount(1);
-  await expect.poll(async () => shown(await placed(notice)), { message: 'the notice is inside the window' }).toBe(true);
-  const spot = await placed(landed);
-  const out = { project: test.info().project.name, key, script, rows, size, before: text.top, landed: spot };
-  expect(Math.abs(spot.top - spot.rem), `the landing is ${spot.top}, the margin ${spot.rem}`).toBeLessThanOrEqual(1);
-  expect(spot.further, 'the page could scroll further, so the margin stopped the scroll').toBeGreaterThan(1);
+  await expect(card.getByRole('button', { name: 'Stop keeping' })).toBeVisible();
+  const spots = {
+    notice: await placed(notice),
+    name: await placed(card.locator('.name')),
+    poster: await placed(card.locator('.poster')),
+    posterLink: await card.locator('.poster a').boundingBox(),
+    holdsId: await notice.evaluate((el, want) => el.id === want, id),
+  };
+  const room = ROOM * spots.notice.rem;
+  const want = spots.notice.window - room;
+  const desktop = !size && !test.info().project.use.isMobile;
+  const out = { project: test.info().project.name, key, script, rows, size, before: text.top, room, want, ...spots };
+  soft(spots.holdsId, "the notice carries the card's id").toBe(true);
+  soft(spots.notice.further, 'the page could scroll further, so the margin placed the notice').toBeGreaterThan(1);
+  soft(Math.abs(spots.notice.top - want), `the notice's top is ${spots.notice.top}, the window less the room ${want}`).toBeLessThanOrEqual(1);
+  soft(spots.notice.bottom, "the notice's bottom is inside the window").toBeLessThanOrEqual(spots.notice.window);
+  soft(shown(spots.name), `the name, at ${spots.name.top} to ${spots.name.bottom}, is inside the window`).toBe(true);
+  if (desktop) soft(shown(spots.poster), `the poster, at ${spots.poster.top} to ${spots.poster.bottom}, is inside the window`).toBe(true);
   if (rows) {
     // In the rows the poster is still the target that opens the title: at least 44 by 44.
-    const poster = await page.locator(`article:has(#${id}) .poster a`).boundingBox();
-    out.poster = poster;
-    expect(poster.width).toBeGreaterThanOrEqual(TWIN);
-    expect(poster.height).toBeGreaterThanOrEqual(TWIN);
+    soft(spots.posterLink.width).toBeGreaterThanOrEqual(TWIN);
+    soft(spots.posterLink.height).toBeGreaterThanOrEqual(TWIN);
   }
   await end(h);
   return out;
@@ -219,6 +257,46 @@ for (const script of [true, false]) {
     }
   });
 }
+
+// Round 2 of task 10: the room a notice in a card is given above the window's bottom holds the
+// tallest notice a card can carry, each sentence a change of a list can say after the household's
+// longest name, in the narrowest card, one column of the grid's least width, 9 rem. The notice is
+// drawn for the measurement beside the page's own cards and taken away again; the spec keeps the
+// height of each.
+test('finding 42 of the follow-up: the room under a notice in a card holds the tallest notice, in the narrowest card', async ({ page, context }, testInfo) => {
+  await signIn(context, s, 'admin');
+  await page.goto(at(s, '/ui/library'));
+  const name = s.titles.long_name.name;
+  const m = await page.evaluate((sentences) => {
+    const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
+    const list = document.createElement('div');
+    list.className = 'titles grid';
+    const card = document.createElement('article');
+    card.className = 'card';
+    card.style.setProperty('width', '9rem');
+    const info = document.createElement('div');
+    info.className = 'info';
+    card.append(info);
+    list.append(card);
+    document.querySelector('main').append(list);
+    const heights = sentences.map((sentence) => {
+      const notice = document.createElement('p');
+      notice.className = 'notice good';
+      notice.textContent = sentence;
+      info.replaceChildren(notice);
+      return { sentence, height: notice.getBoundingClientRect().height, margin: getComputedStyle(notice).scrollMarginTop };
+    });
+    const width = card.getBoundingClientRect().width;
+    list.remove();
+    return { rem, width, window: innerHeight, heights };
+  }, DONE.map((done) => `${name} ${done}`));
+  const tallest = Math.max(...m.heights.map((x) => x.height));
+  await keep(testInfo, 'followup-42-room', { ...m, tallest, room: ROOM * m.rem });
+  expect(m.width).toBe(9 * m.rem);
+  expect(tallest, `the tallest notice, ${tallest} pixels, fits the room of ${ROOM} rem`).toBeLessThanOrEqual(ROOM * m.rem);
+  // The margin the stylesheet gives the notice is the window less the room.
+  for (const x of m.heights) expect(parseFloat(x.margin)).toBeCloseTo(m.window - ROOM * m.rem, 0);
+});
 
 // The rows view needs the script, which applies the stored choice of "Rows" after the browser may
 // already have gone to the fragment (round 1 of task 10, C-M4).

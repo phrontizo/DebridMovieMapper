@@ -719,6 +719,9 @@ mod tests {
         title(&f.store, MediaType::Movie, 10, "Film Hit", None).await;
         list(&f.store, &sam, MediaType::Movie, 10, false).await;
         let notice = r#"<p class="notice good" role="status">Film Hit is on your list.</p>"#;
+        // In the card the notice carries the card's id (round 2 of task 10).
+        let in_card =
+            r#"<p class="notice good" id="card-m-10" role="status">Film Hit is on your list.</p>"#;
         let (status, body) = f.get("/ui/search?q=hit&did=added&title=m.10").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body.matches(r#"role="status""#).count(), 1, "{body}");
@@ -729,7 +732,7 @@ mod tests {
         let hit = crate::ui::test_support::card_of(&body, r#"id="card-m-10""#);
         assert!(
             hit.ends_with(&format!(
-                r#"<button type="submit">Remove</button></form></div>{notice}</div>"#
+                r#"<button type="submit">Remove</button></form></div>{in_card}</div>"#
             )),
             "{hit}"
         );

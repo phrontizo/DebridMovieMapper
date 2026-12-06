@@ -471,6 +471,10 @@ mod tests {
         let f = fixture(None).await;
         seed(&f).await;
         let heading = r#"<h1>Library</h1><p class="notice"#;
+        // In the card the notice carries the card's id, which the browser lands on (round 2 of
+        // task 10); under the heading it carries none.
+        let in_card =
+            r#"<p class="notice good" id="card-m-1" role="status">Alpha is on your list.</p>"#;
         let notice = r#"<p class="notice good" role="status">Alpha is on your list.</p>"#;
         for path in [
             "/ui/library?did=added&title=m.1",
@@ -487,7 +491,7 @@ mod tests {
             let alpha = card_of(&body, r#"id="card-m-1""#);
             assert!(
                 alpha.ends_with(&format!(
-                    r#"<button type="submit">Remove</button></form></div>{notice}</div>"#
+                    r#"<button type="submit">Remove</button></form></div>{in_card}</div>"#
                 )),
                 "{path}: {alpha}"
             );

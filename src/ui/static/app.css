@@ -874,14 +874,10 @@ code {
   font-weight: 600;
 }
 
+/* A change made from a card lands on it, a step below the window's edge rather than flush under it,
+   or on its notice when it carries one (below). */
 .titles .card {
   position: relative;
-}
-
-/* A change made from a card lands on it, or on its text when it carries the notice of the change,
-   a step below the window's edge rather than flush under it. */
-.titles .card,
-.titles .info {
   scroll-margin-top: var(--space-4);
 }
 
@@ -1089,12 +1085,18 @@ code {
   font-size: var(--size-mark);
 }
 
-/* The notice of a change made from a card, drawn in that card under its buttons, where the
-   browser lands: a notice's sentence, edge and colours, in the card's small text. */
+/* The notice of a change made from a card, drawn in that card under its buttons: a notice's
+   sentence, edge and colours, in the card's small text. It carries the card's id, so the browser
+   lands on it, and its scroll margin, the one margin off the spacing scale, sets it 14 rem above
+   the window's bottom, the room the tallest notice a card can carry needs in the narrowest card,
+   so that as much of the card as the window holds stands above it. `svh` is the window with the
+   browser's bars shown; a browser that does not know it takes `vh`. */
 .titles .notice {
   margin: var(--space-2) 0 0;
   padding: var(--space-1) var(--space-2);
   font-size: var(--size-small);
+  scroll-margin-top: calc(100vh - 14rem);
+  scroll-margin-top: calc(100svh - 14rem);
 }
 
 /* The watchlist page: the titles that left the list lately, each line the title's name and then

@@ -152,15 +152,23 @@ impl Notice {
     }
 }
 
-impl maud::Render for Notice {
-    fn render(&self) -> Markup {
+impl Notice {
+    /// The notice, with `id` when it stands in a card, where it carries the card's id so that the
+    /// browser lands on it (round 2 of task 10).
+    fn markup(&self, id: Option<&str>) -> Markup {
         html! {
             @if self.worked {
-                p.notice.good role="status" { (self.text) }
+                p.notice.good id=[id] role="status" { (self.text) }
             } @else {
-                p.notice role="status" { (self.text) }
+                p.notice id=[id] role="status" { (self.text) }
             }
         }
+    }
+}
+
+impl maud::Render for Notice {
+    fn render(&self) -> Markup {
+        self.markup(None)
     }
 }
 
@@ -229,8 +237,8 @@ fn card_buttons(card: &Card, page: &str) -> Markup {
 /// A card. Its name is one link that holds its year, so that a year that wraps wraps inside it
 /// (finding 41 of the follow-up); an unmatched item's name is no link. The poster links to the
 /// same page and is the target that opens the title. A card of a title has the title's
-/// [`card_id`], on the card, or on its text when it carries `notice`, the notice of a change made
-/// from it, which stands under its buttons.
+/// [`card_id`], on the card, or on `notice`, the notice of a change made from it, which stands
+/// under its buttons, when it carries one.
 fn card_markup(card: &Card, page: &str, notice: Option<&Notice>) -> Markup {
     // A poster that is not a poster file is never put in a URL, whoever built the card.
     let poster = card.poster.as_deref().filter(|file| is_poster_file(file));
@@ -258,13 +266,12 @@ fn card_markup(card: &Card, page: &str, notice: Option<&Notice>) -> Markup {
         }
     };
     // Where a change made from the card lands: the card, or, when the card carries the notice of
-    // that change, its text below the poster, so that on a short window the name, the buttons and
-    // the notice are in view (round 1 of task 10).
+    // that change, the notice, which the stylesheet sets near the window's bottom, so that as much
+    // of the card as fits stands above it (round 2 of task 10).
     let id = card.title_ref.as_ref().map(card_id);
-    let (on_card, on_text) = if notice.is_some() {
-        (None, id)
-    } else {
-        (id, None)
+    let (on_card, on_notice) = match notice {
+        Some(notice) => (None, Some(notice.markup(id.as_deref()))),
+        None => (id, None),
     };
     html! {
         article class=(class) id=[on_card] {
@@ -277,7 +284,7 @@ fn card_markup(card: &Card, page: &str, notice: Option<&Notice>) -> Markup {
                     (picture)
                 }
             }
-            div.info id=[on_text] {
+            div.info {
                 h3.name {
                     @if let Some(title) = &card.title_ref {
                         a href=(title_path(title)) { (card.title) (year) }
@@ -313,7 +320,7 @@ fn card_markup(card: &Card, page: &str, notice: Option<&Notice>) -> Markup {
                     }
                 }
                 (card_buttons(card, page))
-                @if let Some(notice) = notice {
+                @if let Some(notice) = on_notice {
                     (notice)
                 }
             }
@@ -740,7 +747,7 @@ mod tests {
         let bravos = crate::ui::test_support::card_of(&out, r#"id="card-m-2""#);
         assert!(
             bravos.ends_with(
-                r#"<button type="submit">Remove</button></form></div><p class="notice good" role="status">Bravo is kept forever.</p></div>"#
+                r#"<button type="submit">Remove</button></form></div><p class="notice good" id="card-m-2" role="status">Bravo is kept forever.</p></div>"#
             ),
             "{bravos}"
         );
@@ -753,7 +760,7 @@ mod tests {
             title_list(&[alpha.clone(), bravo.clone()], "/ui/library", Some(&plain)).into_string();
         assert!(
             crate::ui::test_support::card_of(&out, r#"id="card-m-1""#).contains(
-                r#"<p class="notice" role="status">Alpha was already kept forever, so nothing changed.</p>"#
+                r#"<p class="notice" id="card-m-1" role="status">Alpha was already kept forever, so nothing changed.</p>"#
             ),
             "{out}"
         );
@@ -763,12 +770,12 @@ mod tests {
         assert!(!out.contains("notice"), "{out}");
     }
 
-    /// Round 1 of task 10: a card that carries the notice of a change takes the landing on its
-    /// text, below the poster, so that on a short window the name, the buttons and the notice are
-    /// in view; the id moves from the card to its text, and is on the page once. A card with no
-    /// notice keeps the id on the card.
+    /// Rounds 1 and 2 of task 10: a card that carries the notice of a change gives the card's id to
+    /// the notice, which the browser lands on, near the bottom of the window with as much of the
+    /// card above it as fits; the card and its text then have none, and the id is on the page once.
+    /// A card with no notice keeps the id on the card, and a notice under a page's heading has none.
     #[test]
-    fn a_card_that_carries_a_notice_takes_the_landing_on_its_text() {
+    fn a_card_that_carries_a_notice_gives_the_notice_its_id() {
         let alpha = card("Alpha", None);
         let mut bravo = card("Bravo", None);
         bravo.title_ref = Some((MediaType::Movie, 2));
@@ -783,11 +790,23 @@ mod tests {
             "{out}"
         );
         assert!(
-            out.contains(r#"</div><div class="info" id="card-m-2"><h3 class="name">"#),
+            out.contains(r#"</div><div class="info"><h3 class="name">"#),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                r#"<p class="notice good" id="card-m-2" role="status">Bravo is kept forever.</p>"#
+            ),
             "{out}"
         );
         assert_eq!(out.matches(r#"id="card-m-2""#).count(), 1, "{out}");
         assert_eq!(out.matches(" id=").count(), 2, "{out}");
+        assert_eq!(
+            Notice::worked("Bravo is kept forever.")
+                .render()
+                .into_string(),
+            r#"<p class="notice good" role="status">Bravo is kept forever.</p>"#
+        );
     }
 
     /// Round 1 of task 10 (C-M1): every card whose name is a link has its poster as a link to the
@@ -1750,6 +1769,16 @@ mod tests {
                 if !spacing(property) {
                     continue;
                 }
+                // The one scroll margin off the scale, pinned exactly: a notice in a card stands
+                // the room it needs above the window's bottom (round 2 of task 10).
+                if rule.selectors == ".titles .notice" && property == "scroll-margin-top" {
+                    assert!(
+                        [NOTICE_ROOM.0, NOTICE_ROOM.1].contains(&value),
+                        "{} sets {property} to {value}",
+                        rule.selectors
+                    );
+                    continue;
+                }
                 for word in value.split_whitespace() {
                     assert!(
                         word == "0" || word == "auto" || names.iter().any(|n| n == word),
@@ -1949,26 +1978,41 @@ mod tests {
         );
     }
 
-    /// Finding 42 of the follow-up: what the browser lands on, a card or the text of a card that
-    /// carries a notice (round 1 of task 10), stands a step of the spacing scale below the window's
-    /// edge, and the notice drawn in a card is a notice, in the card's small text, with spaces of
-    /// the scale and no colour of its own.
+    /// Finding 42 of the follow-up: a card the browser lands on stands a step of the spacing scale
+    /// below the window's edge. The notice drawn in a card is a notice, in the card's small text,
+    /// with spaces of the scale and no colour of its own; when the browser lands on it (round 2 of
+    /// task 10), it stands the room the tallest notice needs above the window's bottom, so that as
+    /// much of its card as fits is above it: `100svh` less that room, after `100vh` less it for a
+    /// browser that does not know `svh`.
     #[test]
-    fn a_card_lands_a_step_below_the_window_and_its_notice_keeps_to_the_scales() {
+    fn a_card_lands_a_step_below_the_window_and_its_notice_near_the_bottom() {
         let rules = css_rules(crate::ui::APP_CSS);
         assert_eq!(
-            css_rule(&rules, ".titles .card, .titles .info").declarations(),
-            [("scroll-margin-top", "var(--space-4)")]
+            css_rule(&rules, ".titles .card").declarations(),
+            [
+                ("position", "relative"),
+                ("scroll-margin-top", "var(--space-4)")
+            ]
         );
+        assert!(!rules
+            .iter()
+            .any(|r| r.selects(".titles .info") && r.body.contains("scroll-margin")));
         assert_eq!(
             css_rule(&rules, ".titles .notice").declarations(),
             [
                 ("margin", "var(--space-2) 0 0"),
                 ("padding", "var(--space-1) var(--space-2)"),
-                ("font-size", "var(--size-small)")
+                ("font-size", "var(--size-small)"),
+                ("scroll-margin-top", NOTICE_ROOM.0),
+                ("scroll-margin-top", NOTICE_ROOM.1),
             ]
         );
     }
+
+    /// Round 2 of task 10: the scroll margin of a notice in a card, the one margin off the spacing
+    /// scale: the window's height less the room the tallest notice a card can carry needs in the
+    /// narrowest card, which the browser suite measures (`cards.spec.js`).
+    const NOTICE_ROOM: (&str, &str) = ("calc(100vh - 14rem)", "calc(100svh - 14rem)");
 
     /// Finding 9: a refused field shows its mark, an edge and a one-pixel outline in the problem
     /// colour, but the outline gives way to the focus ring when the field has the keyboard's

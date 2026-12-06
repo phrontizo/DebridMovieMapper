@@ -1257,7 +1257,7 @@ mod tests {
         let alpha = crate::ui::test_support::card_of(&body, r#"id="card-m-1""#);
         assert!(
             alpha.ends_with(
-                r#"<button type="submit">Remove</button></form></div><p class="notice good" role="status">Alpha is kept forever.</p></div>"#
+                r#"<button type="submit">Remove</button></form></div><p class="notice good" id="card-m-1" role="status">Alpha is kept forever.</p></div>"#
             ),
             "{alpha}"
         );
@@ -1308,7 +1308,7 @@ mod tests {
         assert!(!body.contains(heading), "{body}");
         assert!(
             crate::ui::test_support::card_of(&body, r#"id="card-m-2""#).contains(
-                r#"<p class="notice good" role="status">Bravo is back on your list.</p>"#
+                r#"<p class="notice good" id="card-m-2" role="status">Bravo is back on your list.</p>"#
             ),
             "{body}"
         );
