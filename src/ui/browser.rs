@@ -1265,6 +1265,28 @@ async fn household_of(jellyfin: bool) -> Scenario {
     .await;
     titles.insert("broken_poster".into(), title_json(&broken_poster, "Static"));
 
+    // Four films the library holds that James lists, named to come after Slow Rivers, so that on a
+    // desktop's window the library runs to a fourth row of cards below Slow Rivers' and the page is
+    // long enough to land on that card's text at the scroll's margin, which a card of the last row
+    // cannot be (round 1 of task 10, C-M2).
+    for (n, (id, name, year, poster)) in [
+        (112, "Sparrow Hill", "2011", "/sparrow-hill.png"),
+        (113, "Under the Pier", "2019", "/under-the-pier.png"),
+        (114, "Vesper", "2006", "/vesper.png"),
+        (115, "Yarrow", "2022", "/yarrow.png"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        film(id, name, year, Some(poster)).await;
+        hold(&store, movie(id), name, Copy::held(), now).await;
+        list(&store, &james, &movie(id), EntryOrigin::Ui, false, ago(3)).await;
+        titles.insert(
+            format!("james_film_{}", n + 1),
+            title_json(&movie(id), name),
+        );
+    }
+
     // A show that has ended, which Alex had watched to the end before setup put it on Alex's list:
     // the entry counts from setup, as setup writes one for a finished title, so the episode
     // monitor leaves it, and the Finished titles page offers it.

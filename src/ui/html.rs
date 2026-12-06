@@ -227,8 +227,10 @@ fn card_buttons(card: &Card, page: &str) -> Markup {
 }
 
 /// A card. Its name is one link that holds its year, so that a year that wraps wraps inside it
-/// (finding 41 of the follow-up); an unmatched item's name is no link. A card of a title has the
-/// title's [`card_id`], and `notice`, the notice of a change made from it, under its buttons.
+/// (finding 41 of the follow-up); an unmatched item's name is no link. The poster links to the
+/// same page and is the target that opens the title. A card of a title has the title's
+/// [`card_id`], on the card, or on its text when it carries `notice`, the notice of a change made
+/// from it, which stands under its buttons.
 fn card_markup(card: &Card, page: &str, notice: Option<&Notice>) -> Markup {
     // A poster that is not a poster file is never put in a URL, whoever built the card.
     let poster = card.poster.as_deref().filter(|file| is_poster_file(file));
@@ -255,8 +257,17 @@ fn card_markup(card: &Card, page: &str, notice: Option<&Notice>) -> Markup {
             " " span.year { "(" (year) ")" }
         }
     };
+    // Where a change made from the card lands: the card, or, when the card carries the notice of
+    // that change, its text below the poster, so that on a short window the name, the buttons and
+    // the notice are in view (round 1 of task 10).
+    let id = card.title_ref.as_ref().map(card_id);
+    let (on_card, on_text) = if notice.is_some() {
+        (None, id)
+    } else {
+        (id, None)
+    };
     html! {
-        article class=(class) id=[card.title_ref.as_ref().map(card_id)] {
+        article class=(class) id=[on_card] {
             div class=(poster_class) {
                 // The poster leads to the title's page as the name does. The name is the link a
                 // keyboard and a screen reader get, so this one is kept out of their way.
@@ -266,7 +277,7 @@ fn card_markup(card: &Card, page: &str, notice: Option<&Notice>) -> Markup {
                     (picture)
                 }
             }
-            div.info {
+            div.info id=[on_text] {
                 h3.name {
                     @if let Some(title) = &card.title_ref {
                         a href=(title_path(title)) { (card.title) (year) }
@@ -750,6 +761,58 @@ mod tests {
         let elsewhere = noticed((MediaType::Show, 2), "Charlie is kept forever.");
         let out = title_list(&[alpha, bravo], "/ui/library", Some(&elsewhere)).into_string();
         assert!(!out.contains("notice"), "{out}");
+    }
+
+    /// Round 1 of task 10: a card that carries the notice of a change takes the landing on its
+    /// text, below the poster, so that on a short window the name, the buttons and the notice are
+    /// in view; the id moves from the card to its text, and is on the page once. A card with no
+    /// notice keeps the id on the card.
+    #[test]
+    fn a_card_that_carries_a_notice_takes_the_landing_on_its_text() {
+        let alpha = card("Alpha", None);
+        let mut bravo = card("Bravo", None);
+        bravo.title_ref = Some((MediaType::Movie, 2));
+        let notice = noticed((MediaType::Movie, 2), "Bravo is kept forever.");
+        let out = title_list(&[alpha, bravo], "/ui/library", Some(&notice)).into_string();
+        assert!(
+            out.contains(r#"<article class="card mine kept" id="card-m-1">"#),
+            "{out}"
+        );
+        assert!(
+            out.contains(r#"<article class="card mine kept"><div class="poster noposter">"#),
+            "{out}"
+        );
+        assert!(
+            out.contains(r#"</div><div class="info" id="card-m-2"><h3 class="name">"#),
+            "{out}"
+        );
+        assert_eq!(out.matches(r#"id="card-m-2""#).count(), 1, "{out}");
+        assert_eq!(out.matches(" id=").count(), 2, "{out}");
+    }
+
+    /// Round 1 of task 10 (C-M1): every card whose name is a link has its poster as a link to the
+    /// same page, the target that opens the title, so no card's name has to be the target itself.
+    #[test]
+    fn every_card_whose_name_is_a_link_has_its_poster_link_to_the_same_page() {
+        let mut show = card("Bravo", Some("b.jpg"));
+        show.title_ref = Some((MediaType::Show, 7));
+        let mut unmatched = card("Unknown", None);
+        unmatched.title_ref = None;
+        let out =
+            title_list(&[card("Alpha", None), show, unmatched], "/ui/library", None).into_string();
+        let links = |pattern: &str| -> Vec<String> {
+            regex::Regex::new(pattern)
+                .unwrap()
+                .captures_iter(&out)
+                .map(|c| c[1].to_string())
+                .collect()
+        };
+        let names = links(r#"<h3 class="name"><a href="([^"]+)">"#);
+        let posters = links(
+            r#"<div class="poster[^"]*"><a href="([^"]+)" tabindex="-1" aria-hidden="true">"#,
+        );
+        assert_eq!(names, ["/ui/title/m/1", "/ui/title/s/7"], "{out}");
+        assert_eq!(posters, names, "{out}");
     }
 
     /// Finding 42 of the follow-up: a page draws the notice of a change in its title's card when
@@ -1748,9 +1811,11 @@ mod tests {
     /// What can be pressed, as the stylesheet lists it for its least height: a button, a text box,
     /// a select, a navigation link, a filter, the label of a tick in a table or among a setting's
     /// fields, and each link that stands alone, outside a sentence.
+    /// A card's name is not among them: its poster, a link to the same page and far larger, is the
+    /// target that opens the title (round 1 of task 10, C-M1).
     const PRESSED: &str = "button, input[type=\"text\"], input[type=\"password\"], \
         input[type=\"search\"], select, .bar nav a, .pill, label.cell, \
-        .setting-fields label.check, footer a, .titles .name a, table.list td > a, .actions > a, \
+        .setting-fields label.check, footer a, table.list td > a, .actions > a, \
         p.alone > a, .availability > a, .trailer > a, .about-page section > a";
 
     /// The screens that take the larger targets: a narrow one, or one pressed with a finger.
@@ -1804,8 +1869,7 @@ mod tests {
             }
         }
         // A link is drawn inline, which a least height does not reach, so each link that stands
-        // alone is a box of its own, its words in the middle; a card's name is a block, its words
-        // at the top of the card's text (finding 41 of the follow-up).
+        // alone is a box of its own, its words in the middle.
         for link in PRESSED
             .split(", ")
             .filter(|s| s.ends_with(" a") || s == &".pill")
@@ -1814,21 +1878,6 @@ mod tests {
                 .iter()
                 .find(|r| r.at.is_empty() && r.selects(link) && r.body.contains("display"))
                 .unwrap_or_else(|| panic!("{link} has no display of its own"));
-            if link == ".titles .name a" {
-                assert_eq!(
-                    (rule.selector_list().as_str(), rule.declarations()),
-                    (
-                        ".titles .name a",
-                        vec![
-                            ("display", "block"),
-                            ("color", "inherit"),
-                            ("text-decoration", "none")
-                        ]
-                    ),
-                    "{link}"
-                );
-                continue;
-            }
             assert!(
                 rule.declarations().contains(&("display", "inline-flex"))
                     && rule.declarations().contains(&("align-items", "center")),
@@ -1851,38 +1900,47 @@ mod tests {
         }
     }
 
-    /// Finding 41 of the follow-up: a card's name is one box as high as a target, the link a block
-    /// that holds the year, its words at the top of the card's text; an unmatched item's name, which
-    /// is no link, is a box of the same least height, so the names of one row start on one line and
-    /// so do the lines under them. In the rows, the small poster starts at the top of the row's
-    /// text (task 9's last review).
+    /// Finding 41 of the follow-up, round 1 (C-M1): the poster is the target that opens a title,
+    /// so a card's name is a link of its own words' height and width, the year inside it, with no
+    /// least height under a finger or with a mouse; an unmatched item's name is set the same way,
+    /// so the names of one row start on one line. The space under a name is a step of the scale,
+    /// the name's own, so it is the same whether the name wraps or not. In the rows, the small
+    /// poster starts at the top of the row's text (task 9's last review).
     #[test]
-    fn a_cards_name_is_one_box_as_high_as_a_target_with_its_words_at_the_top() {
+    fn a_cards_name_is_a_link_as_high_as_its_words_and_its_poster_is_the_target() {
         let rules = css_rules(crate::ui::APP_CSS);
-        assert!(
-            css_rule(&rules, ".titles .name")
-                .declarations()
-                .contains(&("min-height", "var(--target-mouse)")),
-            "{}",
-            css_rule(&rules, ".titles .name").body
-        );
-        assert!(
-            rules.iter().any(|r| r.at == THUMB
-                && r.selector_list() == ".titles .name"
-                && r.declarations() == [("min-height", "var(--target-thumb)")]),
-            ".titles .name in {THUMB}"
-        );
-        // No rule centres the name's words in its box any more.
         for rule in &rules {
             if rule.selects(".titles .name a") || rule.selects(".titles .name") {
-                assert!(
-                    !rule.body.contains("align-items") && !rule.body.contains("inline-flex"),
-                    "{}: {}",
-                    rule.selectors,
-                    rule.body
-                );
+                for (property, value) in rule.declarations() {
+                    assert!(
+                        !["min-height", "height", "align-items"].contains(&property)
+                            && value != "inline-flex",
+                        "{} sets {property} to {value}",
+                        rule.selectors
+                    );
+                }
             }
         }
+        assert_eq!(
+            css_rule(&rules, ".titles .name a").declarations(),
+            [
+                ("display", "inline"),
+                ("color", "inherit"),
+                ("text-decoration", "none")
+            ]
+        );
+        let name = css_rule(&rules, ".titles .name");
+        assert!(
+            name.declarations()
+                .contains(&("margin", "0 0 var(--space-1)")),
+            "{}",
+            name.body
+        );
+        // The step under the name is the name's, so the progress line adds none of its own.
+        assert_eq!(
+            css_rule(&rules, ".titles .progress").declarations(),
+            [("margin", "0"), ("font-size", "var(--size-small)")]
+        );
         let rows = css_rule(&rules, ".titles.rows .card");
         assert!(
             rows.declarations().contains(&("align-items", "start")),
@@ -1891,18 +1949,16 @@ mod tests {
         );
     }
 
-    /// Finding 42 of the follow-up: a card the browser lands on stands a step of the spacing scale
-    /// below the window's edge, and the notice drawn in a card is a notice, in the card's small
-    /// text, with spaces of the scale and no colour of its own.
+    /// Finding 42 of the follow-up: what the browser lands on, a card or the text of a card that
+    /// carries a notice (round 1 of task 10), stands a step of the spacing scale below the window's
+    /// edge, and the notice drawn in a card is a notice, in the card's small text, with spaces of
+    /// the scale and no colour of its own.
     #[test]
     fn a_card_lands_a_step_below_the_window_and_its_notice_keeps_to_the_scales() {
         let rules = css_rules(crate::ui::APP_CSS);
-        assert!(
-            css_rule(&rules, ".titles .card")
-                .declarations()
-                .contains(&("scroll-margin-top", "var(--space-4)")),
-            "{}",
-            css_rule(&rules, ".titles .card").body
+        assert_eq!(
+            css_rule(&rules, ".titles .card, .titles .info").declarations(),
+            [("scroll-margin-top", "var(--space-4)")]
         );
         assert_eq!(
             css_rule(&rules, ".titles .notice").declarations(),

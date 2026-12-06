@@ -14,7 +14,7 @@ Each table is a page and each row a control.
 "Result" says whether the press did what its words promise, by the check the walk makes for it, whether it was refused for a reason the page gives, or whether it failed.
 A link that leaves the pages is listed with where it leads, and not followed.
 
-45 pages, 582 controls on them, 337 presses.
+45 pages, 594 controls on them, 349 presses.
 
 ## signin
 
@@ -26,7 +26,7 @@ In the `household` scenario, with nobody signed in: 1 control, 1 control pressed
 
 ## library
 
-In the `household` scenario, signed in as the admin: 77 controls, 77 controls pressed here.
+In the `household` scenario, signed in as the admin: 89 controls, 89 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 8 controls.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -86,6 +86,9 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Link "Small Hours" (Small Hours (2020), hidden from a screen reader) | GET /ui/title/m/108 | 200 | /ui/title/m/108 | "Small Hours (2020)" | Done: shows the page it names |
 | Link "Small Hours (2020)" (Small Hours (2020)) | GET /ui/title/m/108 | 200 | /ui/title/m/108 | "Small Hours (2020)" | Done: shows the page it names |
 | Button "Add to my list" (Small Hours (2020)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.108#card-m-108 | "Library"; notice: "Small Hours is on your list." | Done: says the title is on the list |
+| Link "Sparrow Hill" (Sparrow Hill (2011), hidden from a screen reader) | GET /ui/title/m/112 | 200 | /ui/title/m/112 | "Sparrow Hill (2011)" | Done: shows the page it names |
+| Link "Sparrow Hill (2011)" (Sparrow Hill (2011)) | GET /ui/title/m/112 | 200 | /ui/title/m/112 | "Sparrow Hill (2011)" | Done: shows the page it names |
+| Button "Add to my list" (Sparrow Hill (2011)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.112#card-m-112 | "Library"; notice: "Sparrow Hill is on your list." | Done: says the title is on the list |
 | Link "Static" (Static (2018), hidden from a screen reader) | GET /ui/title/m/109 | 200 | /ui/title/m/109 | "Static (2018)" | Done: shows the page it names |
 | Link "Static (2018)" (Static (2018)) | GET /ui/title/m/109 | 200 | /ui/title/m/109 | "Static (2018)" | Done: shows the page it names |
 | Button "Keep forever" (Static (2018)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.109#card-m-109 | "Library"; notice: "Static is kept forever." | Done: says the title is kept forever |
@@ -104,9 +107,18 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Link "Tidewater (2024)" (Tidewater (2024)) | GET /ui/title/s/205 | 200 | /ui/title/s/205 | "Tidewater (2024)" | Done: shows the page it names |
 | Button "Keep forever" (Tidewater (2024)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=s.205#card-s-205 | "Library"; notice: "Tidewater is kept forever." | Done: says the title is kept forever |
 | Button "Remove" (Tidewater (2024)) | POST /ui/list/remove (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=removed&title=s.205#card-s-205 | "Library"; notice: "Tidewater is off your list." | Done: says the title is off the list |
+| Link "Under the Pier" (Under the Pier (2019), hidden from a screen reader) | GET /ui/title/m/113 | 200 | /ui/title/m/113 | "Under the Pier (2019)" | Done: shows the page it names |
+| Link "Under the Pier (2019)" (Under the Pier (2019)) | GET /ui/title/m/113 | 200 | /ui/title/m/113 | "Under the Pier (2019)" | Done: shows the page it names |
+| Button "Add to my list" (Under the Pier (2019)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.113#card-m-113 | "Library"; notice: "Under the Pier is on your list." | Done: says the title is on the list |
+| Link "Vesper" (Vesper (2006), hidden from a screen reader) | GET /ui/title/m/114 | 200 | /ui/title/m/114 | "Vesper (2006)" | Done: shows the page it names |
+| Link "Vesper (2006)" (Vesper (2006)) | GET /ui/title/m/114 | 200 | /ui/title/m/114 | "Vesper (2006)" | Done: shows the page it names |
+| Button "Add to my list" (Vesper (2006)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.114#card-m-114 | "Library"; notice: "Vesper is on your list." | Done: says the title is on the list |
 | Link "Winter Line" (Winter Line (2023), hidden from a screen reader) | GET /ui/title/s/203 | 200 | /ui/title/s/203 | "Winter Line (2023)" | Done: shows the page it names |
 | Link "Winter Line (2023)" (Winter Line (2023)) | GET /ui/title/s/203 | 200 | /ui/title/s/203 | "Winter Line (2023)" | Done: shows the page it names |
 | Button "Add to my list" (Winter Line (2023)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=s.203#card-s-203 | "Library"; notice: "Winter Line is on your list." | Done: says the title is on the list |
+| Link "Yarrow" (Yarrow (2022), hidden from a screen reader) | GET /ui/title/m/115 | 200 | /ui/title/m/115 | "Yarrow (2022)" | Done: shows the page it names |
+| Link "Yarrow (2022)" (Yarrow (2022)) | GET /ui/title/m/115 | 200 | /ui/title/m/115 | "Yarrow (2022)" | Done: shows the page it names |
+| Button "Add to my list" (Yarrow (2022)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.115#card-m-115 | "Library"; notice: "Yarrow is on your list." | Done: says the title is on the list |
 | Link "About" (footer) | GET /ui/about | 200 | /ui/about | "About" | Done: shows the page it names |
 
 ## library-leaving

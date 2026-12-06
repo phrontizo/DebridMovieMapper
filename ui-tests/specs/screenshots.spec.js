@@ -61,17 +61,30 @@ const card = (page, name) =>
 // change made with one of its own buttons, each in a household of its own. A change made from a card
 // comes back to that card with the notice in it, when the page still draws the card, and to the top
 // with the notice under the heading, when it does not (finding 42 of the follow-up): `library` and
-// `watchlist-removed` show the second, `library-kept`, `watchlist` (after "Put back") and `search`
-// the first. Each is also taken as the window shows it where the browser landed, as
+// `watchlist-removed` show the second, `library-kept`, `library-rows-kept` (in the rows view),
+// `library-short-kept` (on a window of 360 by 560), `watchlist` (after "Put back") and `search` the
+// first. Each is also taken as the window shows it where the browser landed, as
 // <page>-notice-window.png.
 test('each page that draws a notice, with one, in light and in dark', async ({ page, context }, testInfo) => {
-  test.setTimeout(180_000);
-  for (const [name, path, press] of [
+  test.setTimeout(240_000);
+  const size = page.viewportSize();
+  const keepSlowRivers = (h) => card(page, h.titles.under_way.name).getByRole('button', { name: 'Keep forever' }).click();
+  for (const [name, path, press, how = {}] of [
     ['library', () => '/ui/library?show=leaving', (h) => card(page, h.titles.leaving.name).getByRole('button', { name: 'Add to my list' }).click()],
+    ['library-kept', () => '/ui/library', keepSlowRivers],
     [
-      'library-kept',
+      'library-rows-kept',
       () => '/ui/library',
-      (h) => card(page, h.titles.up_to_date.name).getByRole('button', { name: 'Keep forever' }).click(),
+      async (h) => {
+        await page.getByRole('group', { name: 'View' }).getByRole('button', { name: 'Rows' }).click();
+        await keepSlowRivers(h);
+      },
+    ],
+    [
+      'library-short-kept',
+      () => '/ui/library',
+      (h) => card(page, h.titles.not_found.name).getByRole('button', { name: 'Keep forever' }).click(),
+      { size: { width: 360, height: 560 } },
     ],
     ['watchlist', () => '/ui/watchlist', () => page.locator('.left').getByRole('button', { name: 'Put back' }).first().click()],
     [
@@ -98,6 +111,7 @@ test('each page that draws a notice, with one, in light and in dark', async ({ p
     const h = await start('household');
     await context.clearCookies();
     await signIn(context, h, 'admin');
+    await page.setViewportSize(how.size ?? size);
     await page.goto(at(h, path(h)));
     await press(h);
     await expect(page.getByRole('status')).toHaveCount(1);
@@ -111,4 +125,5 @@ test('each page that draws a notice, with one, in light and in dark', async ({ p
     }
     await theme(page, 'light');
   }
+  await page.setViewportSize(size);
 });

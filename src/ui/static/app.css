@@ -240,7 +240,8 @@ a:focus-visible {
 /* What can be pressed is at least 32 pixels high with a mouse, and 44 on a narrow screen or under
    a finger: a button, a text box, a select, a navigation link, a filter, the label of a tick, and a
    link that stands alone, outside a sentence. The size comes from this least height and from
-   padding, never from larger text. */
+   padding, never from larger text. A card's name is the one link left out: its poster, a link to
+   the same page and far larger, is the target that opens the title. */
 button,
 input[type="text"],
 input[type="password"],
@@ -251,7 +252,6 @@ select,
 label.cell,
 .setting-fields label.check,
 footer a,
-.titles .name a,
 table.list td > a,
 .actions > a,
 p.alone > a,
@@ -272,7 +272,6 @@ p.alone > a,
   label.cell,
   .setting-fields label.check,
   footer a,
-  .titles .name a,
   table.list td > a,
   .actions > a,
   p.alone > a,
@@ -875,10 +874,14 @@ code {
   font-weight: 600;
 }
 
-/* A change made from a card lands on it, a step below the window's edge rather than flush under
-   it. */
 .titles .card {
   position: relative;
+}
+
+/* A change made from a card lands on it, or on its text when it carries the notice of the change,
+   a step below the window's edge rather than flush under it. */
+.titles .card,
+.titles .info {
   scroll-margin-top: var(--space-4);
 }
 
@@ -959,22 +962,15 @@ code {
   background: var(--accent);
 }
 
-/* A card's name is one box as high as a target, the link and the year inside it, its words at the
-   top of the card's text, so that a year that wraps wraps with the name, inside the link. An
-   unmatched item's name, which is no link, has a box of the same height, so the names of one row
-   start on one line and so do the lines under them. */
+/* A card's name is as high as its words: the poster above it or beside it, a link to the same page,
+   is the target that opens the title. The link holds the year, so a year that wraps wraps with the
+   name. An unmatched item's name is set the same way, so the names of one row start on one line.
+   The step under a name is the name's own, so it is the same whether the name wraps or not. */
 .titles .name {
-  min-height: var(--target-mouse);
-  margin: 0;
+  margin: 0 0 var(--space-1);
   font-size: var(--size-small);
   line-height: 1.3;
   overflow-wrap: anywhere;
-}
-
-@media (pointer: coarse), (max-width: 40rem) {
-  .titles .name {
-    min-height: var(--target-thumb);
-  }
 }
 
 .titles .year {
@@ -983,9 +979,9 @@ code {
 }
 
 /* The viewer's progress with a title they list: the card's main fact, in the text colour, and
-   shown in the grid as in the rows. */
+   shown in the grid as in the rows. The name's step stands above it. */
 .titles .progress {
-  margin: var(--space-1) 0 0;
+  margin: 0;
   font-size: var(--size-small);
 }
 
@@ -1133,10 +1129,10 @@ code {
   font-weight: 600;
 }
 
-/* A card's name links to the title's page: a block, so that it is the whole line of the heading
-   and its least height reaches it with its words at the top. */
+/* A card's name links to the title's page, inline, so that the link is as wide and as high as its
+   words and the focus ring and the pointer follow the name. */
 .titles .name a {
-  display: block;
+  display: inline;
   color: inherit;
   text-decoration: none;
 }

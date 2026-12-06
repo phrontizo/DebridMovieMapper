@@ -330,12 +330,30 @@ export function targetSizes() {
     else add('checkbox with no label', box);
   });
   // A link stands alone when nothing else in its block is a word: the footer's About, a table's
-  // Remove, "Check what can be fetched", a card's name beside its year. A link in a sentence is not
-  // measured.
+  // Remove, "Check what can be fetched". A link in a sentence is not measured. A card's name is
+  // measured on its own (`card name`), with the largest other link to the same address in its
+  // card, its poster: the poster is the target that opens the title (round 1 of task 10, C-M1).
   const block = 'p, li, td, th, h1, h2, h3, h4, h5, h6, dd, dt, label, footer, nav, section, article, div';
   document.querySelectorAll('a[href]').forEach((a) => {
     if (a.closest('header nav') || a.classList.contains('pill')) return;
     if (a.getAttribute('aria-hidden') === 'true') return;
+    const card = a.closest('.titles .card');
+    if (card && a.closest('.name')) {
+      if (!visible(a)) return;
+      const r = a.getBoundingClientRect();
+      const twins = [...card.querySelectorAll('a[href]')]
+        .filter((other) => other !== a && other.getAttribute('href') === a.getAttribute('href'))
+        .map((other) => other.getBoundingClientRect())
+        .sort((x, y) => y.width * y.height - x.width * x.height);
+      found.push({
+        kind: 'card name',
+        name: nameOf(a),
+        height: Math.round(r.height * 10) / 10,
+        width: Math.round(r.width * 10) / 10,
+        twin: twins.length ? { width: Math.round(twins[0].width * 10) / 10, height: Math.round(twins[0].height * 10) / 10 } : null,
+      });
+      return;
+    }
     const around = a.parentElement?.closest(block);
     const rest = (around?.textContent ?? '').replace(a.textContent, '');
     if (!/\p{L}/u.test(rest)) add('standalone link', a);
@@ -358,23 +376,36 @@ export function targetSizes() {
 /**
  * How the names of the cards stand (finding 41 of the follow-up). For each row of each grid of
  * titles, the cards whose boxes start at one height: each card's name, whether it is a link, where
- * the first line of its words starts, and how high its name's box is. For each year a card shows,
- * whether it is inside the name's link and inside that link's box, or, on an unmatched item, inside
- * the name's box. Also the least height of a target on this screen: 44 pixels under a finger or on
- * a screen under 40 rem, else 32.
+ * the first line of its words starts, on how many lines its words run, the space from the bottom of
+ * its last line to the top of the line or the buttons under it and what that is (its class), its
+ * link's height and width, and the size of the largest other link to the same address in its card,
+ * its poster. For each year a card shows, whether it is inside the name's link and inside that
+ * link's box, or, on an unmatched item, inside the name's box. Also the least height of a target on
+ * this screen: 44 pixels under a finger or on a screen under 40 rem, else 32.
  */
 export function cardNames() {
   const target = matchMedia('(pointer: coarse), (max-width: 40rem)').matches ? 44 : 32;
   const words = (el) => el.textContent.replace(/\s+/g, ' ').trim();
-  // Where the first line of an element's words starts: the top of its first text that has a box.
-  const wordsTop = (el) => {
+  const tenth = (n) => Math.round(n * 10) / 10;
+  // The boxes of the lines of an element's words: each of its texts' boxes that has a size.
+  const wordBoxes = (el) => {
+    const boxes = [];
     const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
       if (!node.textContent.trim()) continue;
       const range = document.createRange();
       range.selectNodeContents(node);
-      const rect = [...range.getClientRects()].find((r) => r.width > 0 && r.height > 0);
-      if (rect) return rect.top;
+      boxes.push(...[...range.getClientRects()].filter((r) => r.width > 0 && r.height > 0));
+    }
+    return boxes;
+  };
+  // Where the first line of an element's words starts.
+  const wordsTop = (el) => wordBoxes(el)[0]?.top ?? null;
+  // The next element after `el` that is drawn.
+  const nextShown = (el) => {
+    for (let next = el.nextElementSibling; next; next = next.nextElementSibling) {
+      const r = next.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) return next;
     }
     return null;
   };
@@ -391,12 +422,27 @@ export function cardNames() {
       const link = name.querySelector('a');
       const key = Math.round(box.top);
       const row = byTop.get(key) ?? [];
+      const lines = wordBoxes(name);
+      const next = nextShown(name);
+      const linkBox = link?.getBoundingClientRect();
+      const twin = link
+        ? [...card.querySelectorAll('a[href]')]
+            .filter((other) => other !== link && other.getAttribute('href') === link.getAttribute('href'))
+            .map((other) => other.getBoundingClientRect())
+            .sort((x, y) => y.width * y.height - x.width * x.height)[0]
+        : null;
       row.push({
         name: words(name),
         link: !!link,
-        wordsTop: Math.round(wordsTop(name) * 10) / 10,
-        nameHeight: Math.round(name.getBoundingClientRect().height * 10) / 10,
-        linkHeight: link ? Math.round(link.getBoundingClientRect().height * 10) / 10 : null,
+        wordsTop: tenth(wordsTop(name)),
+        lines: new Set(lines.map((r) => Math.round(r.top))).size,
+        under: next ? tenth(next.getBoundingClientRect().top - Math.max(...lines.map((r) => r.bottom))) : null,
+        next: next ? next.className : null,
+        nameHeight: tenth(name.getBoundingClientRect().height),
+        wordsWidth: tenth(Math.max(...lines.map((r) => r.right)) - Math.min(...lines.map((r) => r.left))),
+        linkHeight: linkBox ? tenth(linkBox.height) : null,
+        linkWidth: linkBox ? tenth(linkBox.width) : null,
+        twin: twin ? { width: tenth(twin.width), height: tenth(twin.height) } : null,
       });
       byTop.set(key, row);
       const year = name.querySelector('.year');
