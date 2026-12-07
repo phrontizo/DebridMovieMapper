@@ -1834,8 +1834,9 @@ mod tests {
             "{fell}"
         );
 
-        // With four pages asked for, the films of the year search answer the first, the second
-        // and the fourth but not the third: two are whole, whatever the others answered.
+        // With four pages asked for, the search for "family", which has no year, answers its
+        // films' first, second and fourth pages but not their third, and every page of its shows:
+        // two pages are whole.
         let f = fixture(
             tmdb_or_held(family_but(|kind, page| {
                 (*kind == MediaType::Movie && page == 3).then_some(Meets::Refuses)
@@ -1852,6 +1853,75 @@ mod tests {
         );
         assert!(fell.contains(FELL_BACK), "{fell}");
         assert_wording(&fell);
+    }
+
+    /// "Big 2020": the year search, "Big" in 2020, and the text search, "Big 2020", each have six
+    /// pages of 20 films and of 20 shows, every title its own id.
+    fn both_have_more(a: &Asked) -> Option<String> {
+        let kind = if a.path == "/search/tv" {
+            MediaType::Show
+        } else {
+            MediaType::Movie
+        };
+        let year = a.is(kind.clone(), "Big", Some("2020"));
+        if !year && !a.is(kind.clone(), "Big 2020", None) {
+            return None;
+        }
+        let first = 1000 * u64::from(a.page)
+            + if year { 0 } else { 500 }
+            + if kind == MediaType::Show { 100_000 } else { 0 };
+        Some(page_of(kind, a.page, 6, 120, &rows(first, 20, "Big")))
+    }
+
+    /// Fix round 1 of task 13, M-5: with a year in the query both searches have later pages. When
+    /// a later page fails for both searches, the third of four for the year search and the fourth
+    /// for the text search, and when the second of three fails for the text search only while the
+    /// year search answers every page, the view falls back to the most pages every search
+    /// answered whole (`Found::drawn`), the fewer of the two in the first case, and is drawn as
+    /// the healthy view of that many pages, with the line above the count and a link to one page
+    /// more than it drew.
+    #[tokio::test]
+    async fn with_a_year_the_view_falls_back_when_either_search_loses_a_later_page() {
+        let healthy = fixture(tmdb_answering(both_have_more).await).await;
+        let searches = super::searches_of("Big 2020", crate::now_unix_secs());
+        assert_eq!(searches.len(), 2);
+        let cases: [(&str, u32, u32, &str); 2] = [
+            ("both", 4, 2, "pages=3#card-"),
+            ("text", 3, 1, "pages=2#card-"),
+        ];
+        for (fails, pages, drawn, link) in cases {
+            let tmdb = tmdb_or_held(move |a| {
+                let lost = match (fails, a.year.is_some()) {
+                    ("both", true) => a.page == 3,
+                    ("both", false) => a.page == 4,
+                    (_, year) => !year && a.page == 2,
+                };
+                match both_have_more(a) {
+                    Some(_) if lost => Meets::Refuses,
+                    Some(body) => Meets::Answers(body),
+                    None => Meets::Refuses,
+                }
+            })
+            .await;
+            let client = TmdbClient::with_base_url("k".into(), tmdb.base.clone()).unwrap();
+            let found = super::read_searches(&client, &searches, pages, Duration::from_secs(15))
+                .await
+                .expect("every first page answered");
+            assert_eq!(found.drawn, drawn, "{fails}");
+            let f = fixture(tmdb).await;
+            let (_, fell) = f
+                .get(&format!("/ui/search?q=Big%202020&pages={pages}"))
+                .await;
+            let (_, whole) = healthy
+                .get(&format!("/ui/search?q=Big%202020&pages={drawn}"))
+                .await;
+            assert_eq!(card_ids(&fell), card_ids(&whole), "{fails}");
+            assert!(fell.contains(FELL_BACK), "{fails}: {fell}");
+            assert!(
+                fell.contains(&format!(r#"<a href="/ui/search?q=Big+2020&amp;{link}"#)),
+                "{fails}: {fell}"
+            );
+        }
     }
 
     /// Finding 47: when page 1 of any search is not answered, the view has nothing whole to show,

@@ -37,8 +37,9 @@ pub(crate) enum CardStatus {
     NotFoundYet {
         again: Option<u64>,
     },
-    /// A listed title with no copy that a run found has no IMDB id, so DMM cannot search for it:
-    /// its details are incomplete.
+    /// A listed title with no copy that a run found has no IMDB id, or whose record says TMDB
+    /// gives it none while no run has tried it, so DMM cannot search for it: its details are
+    /// incomplete.
     CannotBeFetched,
     Collection,
     Unmatched,
@@ -61,7 +62,9 @@ pub(crate) struct TitleFacts {
     /// sooner than any of its misses says.
     pub looks_again_on: Option<u64>,
     /// A run found that the title has no IMDB id, neither stored nor at TMDB, and marked one of
-    /// its slots, which no search has ended since (`fetch_pacing::FetchMiss::no_imdb_id`).
+    /// its slots, which no search has ended since (`fetch_pacing::FetchMiss::no_imdb_id`); or no
+    /// run has tried it, none of its slots holds a miss or a mark, and its record says TMDB gives
+    /// it no IMDB id (`titles::says_no_imdb_id`).
     pub cannot_fetch: bool,
 }
 
@@ -936,7 +939,16 @@ async fn read_library(
             .get(&key)
             .and_then(|r| poster_file(r.poster_path.as_deref()));
         let who = listed.get(&key).map(Vec::as_slice).unwrap_or_default();
-        let (next_try, cannot_fetch) = recorded.get(&key).copied().unwrap_or_default();
+        let (next_try, marked) = recorded.get(&key).copied().unwrap_or_default();
+        // A title no run has tried, with no miss and no mark on any of its slots, whose record says
+        // TMDB gives it no IMDB id, cannot be fetched either: the run's first try would find that.
+        // It is read from the record each time and written nowhere (finding 49 of the follow-up,
+        // fix round 1 of task 13).
+        let cannot_fetch = marked
+            || (!recorded.contains_key(&key)
+                && records
+                    .get(&key)
+                    .is_some_and(|r| crate::titles::says_no_imdb_id(r, now)));
         let facts = TitleFacts {
             listed: !who.is_empty(),
             kept: who.iter().any(|(_, keep)| *keep),
@@ -2885,6 +2897,103 @@ mod tests {
             show.reason,
             "On your list, not found yet. DMM keeps looking."
         );
+    }
+
+    /// Finding 49 of the follow-up, as fix round 1 of task 13 rules it: a listed title no run has
+    /// tried, with no miss and no mark on any of its slots, whose record, read from TMDB by this
+    /// build and young enough to serve, has no IMDB id, cannot be fetched, read from the record
+    /// each time and written nowhere. With a record written without a fetch, or one a week old,
+    /// it waits; with a miss on one of its slots it is not found yet; with a copy coming in it is
+    /// being fetched; with an IMDB id it waits; and a show none of whose episodes has aired reads
+    /// as a film does.
+    #[tokio::test]
+    async fn a_listed_title_whose_record_tmdb_gave_without_an_imdb_id_cannot_be_fetched() {
+        use crate::store::movie_slot;
+        use crate::titles::{TitleRecord, TITLE_DETAILS_VERSION};
+        let l = lib().await;
+        let sam = person(&l.store, "Sam").await;
+        let now = noon(12, 6);
+        let day = 86_400;
+        let s = &l.store;
+        let read = |name: &str, at: u64| TitleRecord {
+            title: name.into(),
+            fetched_at: at,
+            details_version: TITLE_DETAILS_VERSION,
+            ..Default::default()
+        };
+        let put = |media_type: MediaType, id: u64, rec: TitleRecord| async move {
+            s.put_title(media_type, id, rec).await.unwrap();
+        };
+        put(MediaType::Movie, 1, read("One", now - day)).await;
+        put(
+            MediaType::Movie,
+            2,
+            TitleRecord {
+                title: "Two".into(),
+                fetched_at: 0,
+                ..Default::default()
+            },
+        )
+        .await;
+        put(MediaType::Movie, 3, read("Three", now - 8 * day)).await;
+        put(MediaType::Movie, 4, read("Four", now - day)).await;
+        s.record_fetch_miss(movie_slot(4), now - day).await.unwrap();
+        put(MediaType::Movie, 5, read("Five", now - day)).await;
+        s.put_owned(hash(5), record(MediaType::Movie, 5, OwnedStatus::Pending))
+            .await
+            .unwrap();
+        put(
+            MediaType::Show,
+            6,
+            TitleRecord {
+                aired_episode_count: Some(0),
+                episode_count: Some(8),
+                ..read("Six", now - day)
+            },
+        )
+        .await;
+        put(
+            MediaType::Movie,
+            7,
+            TitleRecord {
+                imdb_id: Some("tt0000007".into()),
+                ..read("Seven", now - day)
+            },
+        )
+        .await;
+        for (media_type, id) in [
+            (MediaType::Movie, 1),
+            (MediaType::Movie, 2),
+            (MediaType::Movie, 3),
+            (MediaType::Movie, 4),
+            (MediaType::Movie, 5),
+            (MediaType::Show, 6),
+            (MediaType::Movie, 7),
+        ] {
+            list(s, &sam, media_type, id, false).await;
+        }
+
+        let config = l.app.config.get();
+        let library = load_library(&l.app, &config, &sam, now).await.unwrap();
+        let status =
+            |media_type: MediaType, id: u64| library.card((media_type, id)).unwrap().status;
+        assert_eq!(status(MediaType::Movie, 1), CardStatus::CannotBeFetched);
+        assert_eq!(
+            library.card((MediaType::Movie, 1)).unwrap().reason,
+            "On your list, cannot be fetched: its details are incomplete"
+        );
+        assert_eq!(status(MediaType::Movie, 2), CardStatus::Waiting);
+        assert_eq!(status(MediaType::Movie, 3), CardStatus::Waiting);
+        assert_eq!(
+            status(MediaType::Movie, 4),
+            CardStatus::NotFoundYet { again: None }
+        );
+        assert_eq!(status(MediaType::Movie, 5), CardStatus::Fetching);
+        assert_eq!(status(MediaType::Show, 6), CardStatus::CannotBeFetched);
+        assert_eq!(status(MediaType::Movie, 7), CardStatus::Waiting);
+        // Nothing was written: the one row is the miss of 4.
+        let rows: Vec<String> = s.all_fetch_misses().await.into_keys().collect();
+        assert_eq!(rows, [movie_slot(4)]);
     }
 
     #[tokio::test]

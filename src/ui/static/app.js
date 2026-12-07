@@ -175,11 +175,15 @@
     if (!link) {
       return;
     }
+    // A press that opens the link elsewhere is the browser's, whether the link waits or not.
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+      return;
+    }
     if (link.dataset.sent === "yes") {
       event.preventDefault();
       return;
     }
-    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+    if (event.defaultPrevented) {
       return;
     }
     // A link to a card of this very address only moves within the page, and waits on nothing.

@@ -91,8 +91,8 @@ fn current_for_page(rec: &TitleRecord, now: u64) -> bool {
 /// Whether `rec` says, as TMDB gave it, that the title has no IMDB id: it was fetched by this build,
 /// with the title's external ids ([`TITLE_DETAILS_VERSION`]), it is young enough to be served
 /// without asking TMDB again, and it holds no IMDB id. A record a search or setup wrote without
-/// asking TMDB, or one that old, says nothing of the id. A title's page draws a listed title it
-/// says so of as one DMM cannot fetch (finding 49 of the follow-up).
+/// asking TMDB, or one that old, says nothing of the id. The library's model reads a listed title
+/// no run has tried, which it says so of, as one DMM cannot fetch (finding 49 of the follow-up).
 pub fn says_no_imdb_id(rec: &TitleRecord, now: u64) -> bool {
     young(rec, now)
         && rec.details_version >= TITLE_DETAILS_VERSION

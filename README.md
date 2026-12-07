@@ -384,8 +384,9 @@ Every page names DMM: at the start of the bar on a wider screen, at the foot of 
   A copy still being fetched says so, with how far it had got when the last scan saw it coming in, such as "being fetched (42%)"; once it is in, a copy a list asked for says "fetched for a list".
   A listed title the library holds no copy of yet says DMM looks for it at its next run, unless a search has already found nothing for it or it has no IMDB id to search by.
   A listed title DMM cannot fetch says so once, under its name, and has no box of what can be fetched.
-  A listed title that no run has marked yet, and whose details from TMDB give no IMDB id, is drawn the same way from its first view, and so is one whose check of what can be fetched finds none; the page then records what DMM's next run would, so the title's card says "Cannot be fetched" too, and that run does not search for it.
-  When the page could not read the title from TMDB and the check a moment later finds no IMDB id, that one view still says "Waiting" above the box that gives the check's answer.
+  A listed title that no run has tried yet, and whose details from TMDB give no IMDB id, is drawn the same way from its first view, and its card says "Cannot be fetched" on every page; a check of what can be fetched that finds no IMDB id draws the page so too.
+  The page records nothing: DMM's next run asks TMDB for the id itself, finds none, starts no search and marks the title.
+  When the page could not read the title from TMDB and the check a moment later finds no IMDB id, that one view still says "Waiting" above the box that gives the check's answer; loaded again within ten minutes, the page says "Cannot be fetched", and the card says so once DMM has read the title's details or a run has tried it.
   A show's page says whether the show has ended or is still running and, when TMDB lists one, when its next episode airs.
   Between two seasons of a running show it says which season is coming and when, such as "season 2 coming on 14 Jan 2027", or "season 2 coming soon" when TMDB lists that season with no date yet.
   A title with a trailer on TMDB links to it on YouTube.
@@ -405,7 +406,7 @@ Every page names DMM: at the start of the bar on a wider screen, at the foot of 
     The line above it says how many titles TMDB has for the search, such as "Showing 40 of 3,004 titles that match.".
     It lands on the last title before the new ones; with a year in the search, while there are more titles of that year, that is the last of them, in the middle of the list, the new ones of that year follow it, and what the words alone found comes again below them, with any new ones of those at the end.
   When nothing matches, the page says "Nothing matches that. Check the spelling, or try the title in its original language.", or, when the search ends in a year, "Nothing matches that. Try it without the year, or in its original language."; an IMDB id TMDB knows no title for gets "Nothing matches that number. Try the title's name."
-  A page waits for TMDB 15 seconds at most: a search, an add and a title's page then answer as they do when TMDB fails.
+  A search, an add, a title's page and its check of what can be fetched each wait for TMDB 15 seconds at most, and then answer as they do when TMDB fails; setup's library step, its finished titles screen and "Finish setup" read TMDB for every title and have no such limit.
   When TMDB gives no answer, the search asks you to try again in a minute; when it gives no answer for a later page, the list keeps the pages it read, says so above the count, and "More results" asks again.
 - Finished titles, for an admin, lists the titles that are on the lists only of users who have already finished them, with nobody else partway through.
   Every list entry of such a title was made at setup, and an entry made at setup counts only plays made after setup, so the title would otherwise stay.
@@ -448,7 +449,7 @@ A title shows one status: on a list, kept forever, leaving on a date, waiting, f
 For a film the card says on which day, such as "On your list, not found yet. DMM looks again on 7 Dec.", when that day is after today.
 A film whose next search is due today, was due before or falls on a day that cannot be told, and every show, say "DMM keeps looking." instead: DMM goes on to a show's other episodes, which it can search sooner than any one miss says.
 "Cannot be fetched" means the title is on a list and has no IMDB id anywhere, which every search needs, so the card says "On your list, cannot be fetched: its details are incomplete".
-A run marks such a title when it tries it, and the title's page marks it as soon as TMDB's details or a check there show it has no IMDB id.
+A run marks such a title when it tries it; until then every page reads it from the title's details as TMDB gave them, and a title whose details gain an IMDB id says "Waiting" again.
 DMM asks TMDB again a day later, then weekly, and spends none of a run's searches on the title in between.
 "Not found yet" and "Cannot be fetched" are red: a listed title has no copy and DMM is not getting one.
 "Collection" marks a film whose copy holds several films, which DMM never removes; a show held as a season pack leaves like any other show.

@@ -29,4 +29,3 @@ The first mark of a title is logged at info, in DMM's words, with the slot and t
 `settle` and `settle_no_imdb_id` keep the pacer's copy of the records and of each title's marks in step with the store, so a slot that missed is refused if the same run asks again, and a title whose marks a search ended is admitted again in the same run.
 A failed store write is logged at warn with the slot and does not stop the job.
 `tasks::reconcile_wanted` and `tasks::monitor_episodes` each load one pacer per run (see `tasks.md`).
-A title's page can write a title's first mark before any run tries the title, the one the run's first try would write, when its record as TMDB gave it has no IMDB id or a check there finds none (`Store::record_first_no_imdb_id`, `ui.md`); the next run's pacer then refuses every slot of the title until the mark is due, as for a mark a run wrote.

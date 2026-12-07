@@ -20,7 +20,7 @@ import { buttonLook, waitingGrowth } from '../lib/inpage.js';
 import { keep, shotPath } from '../lib/measure.js';
 import { BROKEN_POSTER } from '../lib/pages.js';
 import { at, signIn, start } from '../lib/scenario.js';
-import { SURVEY_TIMEOUT, surveyEveryPage, theme } from '../lib/survey.js';
+import { SURVEY_TIMEOUT, askForEveryImage, surveyEveryPage, theme } from '../lib/survey.js';
 import { walkSetup } from '../lib/setup.js';
 import { watchPage } from '../lib/watch.js';
 
@@ -707,6 +707,11 @@ test('finding 45 of the follow-up: "More results" says it is searching while TMD
   await moreFromInside(page);
   await page.goto(search);
   await link.scrollIntoViewIfNeeded();
+  // Each page is brought to rest before the press that leaves it, as the walk brings it: a lazy
+  // poster that scrolling asked for after the load event, still loading when the page is left, is
+  // stopped by the browser, and WebKit reports "Load request cancelled" for it (fix round 1 of
+  // task 13, seen once in 80 runs on the iPhone).
+  await page.evaluate(askForEveryImage);
   const rest = await page.evaluate(moreStands, MORE);
 
   // A press whose navigation is cancelled, as a stopped request leaves the page.
@@ -747,10 +752,12 @@ test('finding 45 of the follow-up: "More results" says it is searching while TMD
   await page.waitForURL(viewOf(2));
   await expect(page.locator('.titles .card')).toHaveCount(6);
   await page.unroute(viewOf(2));
+  await page.evaluate(askForEveryImage);
 
   // Back in the history the link reads "More results" again, and is followed.
   await page.goBack();
   await expect(page).toHaveURL(search);
+  await page.evaluate(askForEveryImage);
   const back = await page.evaluate(moreStands, MORE);
   await link.click();
   await page.waitForURL(viewOf(2));
@@ -807,6 +814,52 @@ test('finding 45 of the follow-up: "More results" stopped on its way still waits
   expect(at59).toMatchObject({ words: 'Searching…', busy: 'true', disabled: 'true', sent: 'yes' });
   expect(at60).toMatchObject(linkAtRest('More results'));
   expect(sent).toBe(true);
+});
+
+/**
+ * Fix round 1 of task 13, M-1: a press of "More results" with a key held, which opens it elsewhere,
+ * is left to the browser, at rest and while the link waits: app.js neither marks the link for it
+ * nor stops it. The spec holds Control down over a press of the pointer at the link's middle (a
+ * locator's click would wait for a link marked as one that cannot be pressed), and a listener on
+ * the window, which hears the click after app.js, notes whether its default was stopped and then
+ * stops it, so that no tab opens.
+ */
+test('finding 45 of the follow-up: a press that opens "More results" elsewhere is left to the browser, at rest and while it waits', async ({ page, context }, testInfo) => {
+  const s = await start('household');
+  await signIn(context, s, 'admin');
+  await page.goto(at(s, `/ui/search?q=${s.searches.several}`));
+  const link = page.locator(MORE);
+  await link.scrollIntoViewIfNeeded();
+  const box = await link.boundingBox();
+  const elsewhere = async () => {
+    await page.evaluate(() => {
+      window.dmmHeard = null;
+      window.addEventListener(
+        'click',
+        (event) => {
+          window.dmmHeard = { prevented: event.defaultPrevented, ctrl: event.ctrlKey };
+          event.preventDefault();
+        },
+        { once: true },
+      );
+    });
+    await page.keyboard.down('Control');
+    await press(page, null, box);
+    await page.keyboard.up('Control');
+    return { heard: await page.evaluate(() => window.dmmHeard), stands: await page.evaluate(moreStands, MORE) };
+  };
+  const atRestPress = await elsewhere();
+  // Pressed plainly, its navigation cancelled, it waits.
+  await cancelNextClick(page);
+  await press(page, null, box);
+  const waiting = await page.evaluate(moreStands, MORE);
+  const waitingPress = await elsewhere();
+  await keep(testInfo, 'followup-45-elsewhere', { atRestPress, waiting, waitingPress });
+  expect(atRestPress.heard).toEqual({ prevented: false, ctrl: true });
+  expect(atRestPress.stands).toMatchObject(linkAtRest('More results'));
+  expect(waiting).toMatchObject({ words: 'Searching…', busy: 'true', disabled: 'true', sent: 'yes' });
+  expect(waitingPress.heard).toEqual({ prevented: false, ctrl: true });
+  expect(waitingPress.stands).toMatchObject({ words: 'Searching…', busy: 'true', disabled: 'true', sent: 'yes' });
 });
 
 /** A waiting form whose work can rightly take minutes, which app.js leaves waiting past its minute. */

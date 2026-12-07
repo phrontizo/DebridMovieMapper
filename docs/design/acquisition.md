@@ -57,7 +57,7 @@ Until a mark is due, no slot of its title is admitted, so the title spends none 
 A TMDB failure (`Err`) records nothing, and the next run tries the title again.
 A later search of any slot of the title that starts ends every mark of the title, on whichever of its slots, and keeps its misses: then `Acquired` and `Pending` clear the slot's record, `NoAcceptableRelease` records a miss for the slot, and `TemporarilyUnavailable` or `ProviderBusy` leave the slot as the mark's end left it.
 The web UI reads the marks: a listed title with no copy in the library and a mark is "Cannot be fetched" (`docs/modules/ui.md`).
-A title's page also writes a title's first mark, the one a run's first try would write, when the details TMDB gave of a listed title the library holds no copy of, or a check there, show that it has no IMDB id before any run has tried it (`Store::record_first_no_imdb_id`).
+Before any run has tried a listed title the library holds no copy of, the web UI reads its title record instead: one TMDB gave with no IMDB id is "Cannot be fetched" too, and no page writes a mark, so only the runs pace a title (`titles::says_no_imdb_id`, `docs/modules/ui.md`).
 The budget counts searches started: a title the pacer refuses spends nothing, and one whose request cannot be built still spends one unit on the run that finds it out.
 Only these two jobs use the pacer.
 `observe`'s re-scrape of a rejected or dead copy and the upgrade engine's searches are not limited by it.

@@ -20,7 +20,7 @@ It also fetches again a record whose `details_version` is below `TITLE_DETAILS_V
 A record fetched after that episode's day is kept, so a show TMDB has not moved on costs a single request however often its page is opened.
 The list rules and the other pages use `ensure_title` or `ensure_title_within`, so neither rule costs them a request.
 `says_no_imdb_id` says whether a record tells, as TMDB gave it, that the title has no IMDB id: fetched by this build with its external ids (`details_version` at `TITLE_DETAILS_VERSION`), younger than `TITLE_MAX_AGE_SECS`, and with no IMDB id in it; a search's stub, setup's record of a Trakt row and an older record say nothing of it.
-A title's page draws a listed title it says so of as one DMM cannot fetch, and marks it (`ui.md`, finding 49 of the follow-up).
+The library model reads it for every listed title no run has tried, so every card and the title's page say that such a title cannot be fetched, and nothing is written for it (`ui.md`, finding 49 of the follow-up).
 When TMDB returns no IMDB id and the stored record has one, the stored id is kept.
 `refresh_titles` fetches only the titles whose record is absent, at least `TITLE_MAX_AGE_SECS` old, or below `TITLE_DETAILS_VERSION` however young (`refresh_titles_fetches_a_record_from_an_older_build_however_young`), so after an upgrade the watchlist page, which reads the stored record, has the new details from the next daily pass.
 A permanent failure (`tmdb_client::error_is_permanent`, a 4xx other than 401, 403 and 429, such as a 404 for a title TMDB has removed) skips that title, and the pass goes on to the next.

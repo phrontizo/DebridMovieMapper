@@ -3555,40 +3555,6 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
-    /// Record the first mark of no IMDB id of `slot`'s title, stamped `now`, while no slot of the
-    /// title holds a row, neither a mark nor a miss nor one that does not decode: the record
-    /// [`Self::record_no_imdb_id`] writes for a title with none. One write transaction checks and
-    /// writes, so a second call, or two at once, write one mark. Says whether it wrote. A title's
-    /// page records so what a run's first try would record (finding 49 of the follow-up).
-    pub async fn record_first_no_imdb_id(&self, slot: String, now: u64) -> Result<bool, AppError> {
-        let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
-            let txn = db.begin_write().map_err(db_err)?;
-            let wrote = {
-                let mut table = txn.open_table(FETCH_MISSES_TABLE).map_err(db_err)?;
-                if !title_miss_rows(&table, &slot)
-                    .map_err(AppError::Db)?
-                    .is_empty()
-                {
-                    false
-                } else {
-                    let mark = FetchMiss::after(None, now, true);
-                    let bytes = serde_json::to_vec(&mark).map_err(|e| {
-                        AppError::Task(format!("fetch_misses row {slot} did not serialise: {e}"))
-                    })?;
-                    table
-                        .insert(slot.as_str(), bytes.as_slice())
-                        .map_err(db_err)?;
-                    true
-                }
-            };
-            txn.commit().map_err(db_err)?;
-            Ok(wrote)
-        })
-        .await;
-        Self::flatten_join_app(result)
-    }
-
     /// The blocking part of [`Self::record_fetch_miss`] and [`Self::record_no_imdb_id`], split out
     /// so a test can run it on its own thread and capture what it logs.
     fn record_fetch_miss_in(
@@ -7695,48 +7661,6 @@ mod tests {
         st.put_raw_fetch_miss_row(&movie_slot(2), b"from a later build");
         st.record_fetch_miss(movie_slot(2), 60).await.unwrap();
         assert_eq!(st.all_fetch_misses().await[&movie_slot(2)].misses, 1);
-    }
-
-    /// Finding 49 of the follow-up: `record_first_no_imdb_id` writes a title's first mark, the
-    /// one `record_no_imdb_id` writes for a title that has no row, and only while no slot of the
-    /// title holds a row, so a second call writes nothing; a show's mark on one episode stops a
-    /// mark on another, and a miss on any slot of the title stops it too.
-    #[tokio::test]
-    async fn record_first_no_imdb_id_writes_a_titles_first_mark_once() {
-        let st = Store::in_memory();
-        assert!(st.record_first_no_imdb_id(movie_slot(1), 50).await.unwrap());
-        let first = st.all_fetch_misses().await[&movie_slot(1)];
-        let run = Store::in_memory();
-        run.record_no_imdb_id(movie_slot(1), 50).await.unwrap();
-        assert_eq!(first, run.all_fetch_misses().await[&movie_slot(1)]);
-        assert_eq!(
-            (first.misses, first.last_at, first.no_imdb_id),
-            (1, 50, true)
-        );
-        assert!(!st.record_first_no_imdb_id(movie_slot(1), 60).await.unwrap());
-        assert_eq!(st.all_fetch_misses().await[&movie_slot(1)], first);
-
-        assert!(st
-            .record_first_no_imdb_id(episode_slot(7, 1, 1), 50)
-            .await
-            .unwrap());
-        assert!(!st
-            .record_first_no_imdb_id(episode_slot(7, 2, 1), 60)
-            .await
-            .unwrap());
-        st.record_fetch_miss(episode_slot(8, 1, 3), 40)
-            .await
-            .unwrap();
-        assert!(!st
-            .record_first_no_imdb_id(episode_slot(8, 1, 1), 60)
-            .await
-            .unwrap());
-        // A show never stops a movie that shares its id.
-        assert!(st.record_first_no_imdb_id(movie_slot(7), 70).await.unwrap());
-        let rows = st.all_fetch_misses().await;
-        assert_eq!(rows.len(), 4, "{rows:?}");
-        assert!(!rows.contains_key(&episode_slot(7, 2, 1)));
-        assert!(!rows.contains_key(&episode_slot(8, 1, 1)));
     }
 
     /// A title record with no IMDB id.
