@@ -2056,6 +2056,15 @@ mod tests {
             [pair("gap", "var(--space-2) var(--space-3)")]
         );
         assert!(at(narrow, ".bar .menu").contains(&pair("display", "block")));
+        // Fix round 1 of task 11: DMM's name stands 2 rem from the first link, where the links
+        // stand 1 rem apart (F-M8); and in the open group a name of one long word breaks rather
+        // than push the page sideways (F-M3).
+        assert!(at("", ".bar").contains(&pair("gap", "var(--space-2) var(--space-6)")));
+        assert_eq!(
+            at("", ".bar .who span"),
+            [pair("min-width", "0"), pair("overflow-wrap", "anywhere")]
+        );
+        assert!(at(narrow, ".bar .who").contains(&pair("max-width", "100%")));
         let rest = at(narrow, ".bar .rest");
         for part in [
             pair("display", "none"),
@@ -2254,8 +2263,10 @@ mod tests {
             .contains(&("color", "var(--caution)")));
     }
 
-    /// Round 1, K-M6: a refused tick has no edge a border could mark, so the label of a refused
-    /// switch or tick is in the problem colour, with the keyboard's focus or without it.
+    /// Round 1, K-M6: the label of a refused switch or tick is in the problem colour, with the
+    /// keyboard's focus or without it. Since the stylesheet draws the box (finding 35 of the
+    /// follow-up), the box is edged in the problem colour too, as a refused text box is (fix round
+    /// 1 of task 11): no rule takes the refused field's edge away from a box.
     #[test]
     fn a_refused_ticks_label_is_in_the_problem_colour() {
         let rules = css_rules(crate::ui::APP_CSS);
@@ -2267,6 +2278,14 @@ mod tests {
             .declarations(),
             [("color", "var(--problem)")]
         );
+        for rule in &rules {
+            for selector in rule.selectors.split(',').map(str::trim) {
+                assert!(
+                    !(selector.contains("checkbox") && selector.contains("aria-invalid")),
+                    "{selector}"
+                );
+            }
+        }
     }
 
     /// Round 1, K-M9: a switch's box stands level with the first line of its label, also when the

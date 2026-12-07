@@ -175,7 +175,7 @@ async function tickEdges(page) {
   return edges;
 }
 
-test('finding 2: the edge of every text box, select, plain button and checkbox, ticked and unticked, has 3 to 1 against what is behind it, in light and in dark', async ({ page, context }, testInfo) => {
+test('finding 2: the edge of every text box, select, plain button, "Menu" and checkbox, ticked and unticked, has 3 to 1 against what is behind it, in light and in dark', async ({ page, context, isMobile }, testInfo) => {
   test.setTimeout(SURVEY_TIMEOUT);
   const edges = [];
   await surveyEveryPage(page, context, s, async (name) => {
@@ -209,6 +209,9 @@ test('finding 2: the edge of every text box, select, plain button and checkbox, 
   for (const kind of ['text box', 'select', 'plain button', 'filled button', 'unticked box', 'ticked box']) {
     expect(measured[kind] ?? 0, kind).toBeGreaterThan(0);
   }
+  // The phones draw "Menu", the one edge of their bar while it is closed (fix round 1 of task 11,
+  // F-M4); the desktops' windows are wider than 48 rem and draw none.
+  if (isMobile) expect(measured.menu ?? 0, 'menu').toBeGreaterThan(0);
   expect(faint).toEqual([]);
   // Every ticked box shows its tick over its fill.
   expect(edges.filter((e) => e.kind === 'ticked box' && !(e.tick > 0))).toEqual([]);

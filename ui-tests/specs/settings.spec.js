@@ -1,5 +1,6 @@
 // A Settings save that the page refuses marks the refused field and says why beside it.
 import { test, expect } from '@playwright/test';
+import { keep } from '../lib/measure.js';
 import { at, scenario, signIn } from '../lib/scenario.js';
 
 const s = scenario(test, 'household');
@@ -37,7 +38,23 @@ async function token(page, name) {
   }, name);
 }
 
-test("a refused tick's words are in the problem colour, with the keyboard's focus and without it", async ({ page, context }) => {
+/** The contrast of two colours as the page computes them, `rgb(r, g, b)` (WCAG 2). */
+function contrast(a, b) {
+  const lum = (text) => {
+    const [r, g, bl] = text.match(/[\d.]+/g).slice(0, 3).map(Number).map((c) => {
+      const v = c / 255;
+      return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+  };
+  const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+// Fix round 1 of task 11 (F-I1): the stylesheet draws the box, so the rule that edges a refused
+// field in the problem colour reaches a refused tick too, and its box is marked as a refused text
+// box is, at 3 to 1 or more against the page.
+test("a refused tick's words and its box's edge are in the problem colour, with the keyboard's focus and without it", async ({ page, context }, testInfo) => {
   await signIn(context, s, 'admin');
   await page.goto(at(s, '/ui/settings'));
   // A switch that deletes, turned on without the tick that says what it deletes was read.
@@ -47,11 +64,18 @@ test("a refused tick's words are in the problem colour, with the keyboard's focu
   await expect(tick).toHaveAttribute('aria-invalid', 'true');
   const label = page.locator('label.check').filter({ has: tick });
   const other = page.locator('label.check').filter({ has: page.getByLabel('Prefer HDR') });
+  const edges = {};
   for (const scheme of ['light', 'dark']) {
     await page.emulateMedia({ colorScheme: scheme });
     const problem = await token(page, '--problem');
     await page.locator('h1').click();
     expect(await label.evaluate((l) => getComputedStyle(l).color), scheme).toBe(problem);
+    // The refused box's edge is in the problem colour, and stands out from the page.
+    const edge = await tick.evaluate((t) => getComputedStyle(t).borderTopColor);
+    const paper = await token(page, '--bg');
+    edges[scheme] = { edge, problem, paper, ratio: contrast(edge, paper) };
+    expect(edge, `${scheme}: the box's edge`).toBe(problem);
+    expect(contrast(edge, paper), `${scheme}: the box's edge against the page`).toBeGreaterThanOrEqual(3);
     // A tick the save did not refuse keeps the text colour.
     expect(await other.evaluate((l) => getComputedStyle(l).color), scheme).toBe(await token(page, '--text'));
     await tick.focus();
@@ -61,6 +85,7 @@ test("a refused tick's words are in the problem colour, with the keyboard's focu
     expect(await tick.evaluate((t) => t.matches(':focus-visible')), scheme).toBe(true);
     expect(await label.evaluate((l) => getComputedStyle(l).color), `${scheme}, focused`).toBe(problem);
   }
+  await keep(testInfo, 'followup-35-refused-box', edges);
 });
 
 test("a switch's box is level with the first line of its label, on a phone too", async ({ page, context }) => {

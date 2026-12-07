@@ -2,10 +2,11 @@
 // source in the page, so each holds every helper it uses.
 
 /**
- * The edge of every visible text box, select and button against what is behind it, with the
- * ratio worked out from the computed colours by the WCAG formula. A button whose own fill stands
- * out by 3 to 1 is a filled button, its fill being its edge; any other is a plain button, whose
- * edge is its border. `ratio` is unrounded, for the comparison with 3; `shown` is rounded.
+ * The edge of every visible text box, select, button and the bar's "Menu" against what is behind
+ * it, with the ratio worked out from the computed colours by the WCAG formula. A button whose own
+ * fill stands out by 3 to 1 is a filled button, its fill being its edge; any other is a plain
+ * button, whose edge is its border. `ratio` is unrounded, for the comparison with 3; `shown` is
+ * rounded.
  *
  * WebKit paints a select with a fill of its own, which its computed background does not give, so
  * on the `iphone` project a select's `fill` here is not what is on screen. The border, which is
@@ -65,7 +66,8 @@ export function controlEdges() {
       .slice(0, 60);
   const notText = ['hidden', 'checkbox', 'radio', 'submit', 'button', 'reset', 'image', 'file', 'range', 'color'];
   const textBox = `input${notText.map((t) => `:not([type="${t}"])`).join('')}, textarea`;
-  const controls = document.querySelectorAll(`${textBox}, select, button`);
+  // The bar's "Menu" is a `summary` with a control's edge (finding 36 of the follow-up).
+  const controls = document.querySelectorAll(`${textBox}, select, button, summary`);
   return [...controls].filter(visible).map((el) => {
     plain(el);
     const cs = getComputedStyle(el);
@@ -76,7 +78,15 @@ export function controlEdges() {
     const fillRatio = contrast(fill, back);
     const ratio = Math.max(contrast(border, back), fillRatio);
     const kind =
-      el.tagName === 'BUTTON' ? (fillRatio >= 3 ? 'filled button' : 'plain button') : el.tagName === 'SELECT' ? 'select' : 'text box';
+      el.tagName === 'BUTTON'
+        ? fillRatio >= 3
+          ? 'filled button'
+          : 'plain button'
+        : el.tagName === 'SELECT'
+          ? 'select'
+          : el.tagName === 'SUMMARY'
+            ? 'menu'
+            : 'text box';
     return {
       kind,
       name: nameOf(el),
@@ -154,6 +164,18 @@ export function frameLook() {
             if (!name || !visible(name) || !rows.length) return null;
             const r = name.getBoundingClientRect();
             return r.top < rows[0].bottom && r.bottom > rows[0].top;
+          })(),
+          // The space from DMM's name, where the bar shows it, to the first link, and the space
+          // between the first two links, so that the name is seen to stand apart from them.
+          nameGap: (() => {
+            const name = bar.querySelector('.dmm');
+            const first = bar.querySelector('nav a[href]');
+            if (!name || !visible(name) || !first) return null;
+            return tenth(first.getBoundingClientRect().left - name.getBoundingClientRect().right);
+          })(),
+          linksGap: (() => {
+            const [a, b] = [...bar.querySelectorAll('nav a[href]')].filter(visible);
+            return a && b ? tenth(b.getBoundingClientRect().left - a.getBoundingClientRect().right) : null;
           })(),
         }
       : null,

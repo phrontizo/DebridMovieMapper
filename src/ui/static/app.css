@@ -190,11 +190,13 @@ footer .dmm {
    Above 48 rem the bar is one row, as wide screens always drew it: no "Menu", and the group's
    controls stand in the row, the name and "Sign out" at its end. */
 
+/* DMM's name stands 2 rem from the first link, where the links stand 1 rem apart, so that it does
+   not read as one more link. */
 .bar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-2) var(--space-4);
+  gap: var(--space-2) var(--space-6);
   padding: var(--space-2) var(--space-4);
   background: var(--bg-bar);
   border-bottom: 1px solid var(--border);
@@ -268,12 +270,19 @@ footer .dmm {
   margin: 0;
 }
 
+/* A name may be 40 characters of one word: it breaks anywhere rather than push the page sideways. */
+.bar .who span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 /* Up to 48 rem, the tables' breakpoint, the bar is one row: My watchlist, Library and Search, 12
-   pixels apart, and "Menu" at its end. An admin's full row needs about 710 pixels, and on a desktop
+   pixels apart, and "Menu" at its end. An admin's full row needs about 725 pixels, and on a desktop
    window between 40 rem and that it wrapped into two rows. DMM's name goes to the footer, where
    there is room. What else the bar holds shows under the row while "Menu" is open, which needs no
-   script and no `:has()`: the group follows the `details` in the markup. Each of its controls is a
-   line of its own, 8 pixels from the next. The size of a target keeps its own breakpoint, 40 rem. */
+   script and no `:has()`: the group follows the `details` in the markup. Each of Users, Finished
+   titles and Settings is a line of its own, and the person's name and "Sign out" share one more,
+   8 pixels from the next. The size of a target keeps its own breakpoint, 40 rem. */
 @media (max-width: 48rem) {
   .bar .dmm {
     display: none;
@@ -301,6 +310,7 @@ footer .dmm {
   }
 
   .bar .who {
+    max-width: 100%;
     margin-left: 0;
   }
 
@@ -933,8 +943,8 @@ code {
   }
 }
 
-/* A refused tick has no edge to mark, so its words take the problem colour, with the keyboard's
-   focus or without it. */
+/* A refused tick's words take the problem colour, with the keyboard's focus or without it; its box,
+   which this stylesheet draws, takes the refused field's edge below. */
 .setting-fields label.check:has(> [aria-invalid="true"]) {
   color: var(--problem);
 }
@@ -944,8 +954,9 @@ code {
   margin-left: var(--space-5);
 }
 
-/* A refused field: an edge and an outline in the problem colour. The outline gives way to the
-   focus ring when the field has the keyboard's focus, so the ring is the one every control shows. */
+/* A refused field, and a refused tick's box: an edge and an outline in the problem colour. The
+   outline gives way to the focus ring when the field has the keyboard's focus, so the ring is the
+   one every control shows. */
 .setting-fields [aria-invalid="true"] {
   border-color: var(--problem);
 }

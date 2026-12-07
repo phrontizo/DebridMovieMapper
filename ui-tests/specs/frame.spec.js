@@ -5,7 +5,10 @@
 // opens what else the bar holds: an admin's Users, Finished titles and Settings, then the person's
 // name and "Sign out". Opened on a phone's window, every control of the bar is at least 44 pixels
 // high and 8 from its neighbour, and the current page is marked inside the group as it is in the
-// row. Above 48 rem "Menu" is not drawn and the bar shows everything it holds, as it did before.
+// row. Above 48 rem "Menu" is not drawn and the bar shows everything it holds, as it did before,
+// with DMM's name set further from the first link than the links stand apart. A name of 40
+// characters in one word breaks inside the open group at 320 pixels. Axe, with every rule it runs
+// by default, finds nothing against the bar, closed or open.
 //
 // Finding 43: every page's title ends with " · DMM", and DMM is named once on every page, in plain
 // text and never as a link: at the start of the bar above 48 rem, in the footer up to 48 rem, where
@@ -14,6 +17,7 @@
 // Each spec keeps what it measured and checks that it measured something before its final
 // assertion.
 import { test, expect } from '@playwright/test';
+import AxeBuilder from '@axe-core/playwright';
 import { frameLook } from '../lib/inpage.js';
 import { keep } from '../lib/measure.js';
 import { at, scenario, signIn, start } from '../lib/scenario.js';
@@ -61,53 +65,98 @@ test('finding 36 of the follow-up: the bar is one row at every width, for an adm
   }
 });
 
-test('finding 36 of the follow-up: on a phone\'s window "Menu" opens what else the bar holds, each control a target 8 pixels from the next', async ({ page, context, isMobile }, testInfo) => {
+/** The least height of a target in this window: 44 under a finger or under 40 rem, else 32. */
+const targetHere = (page) => page.evaluate(() => (matchMedia('(pointer: coarse), (max-width: 40rem)').matches ? 44 : 32));
+
+test('finding 36 of the follow-up: up to 48 rem "Menu" opens what else the bar holds, each control a target 8 pixels from the next', async ({ page, context, isMobile }, testInfo) => {
   const size = page.viewportSize();
-  // The phones show it at their own width; a desktop's window is made a phone's width.
-  if (!isMobile) await page.setViewportSize({ width: 390, height: size.height });
+  // The phones show it at their own width. A desktop's window is made a phone's width, and then
+  // 700 pixels, between 40 and 48 rem, where "Menu" is drawn with a mouse's targets.
+  const widths = isMobile ? [size.width] : [390, 700];
   const seen = {};
-  for (const who of ['admin', 'member']) {
-    await context.clearCookies();
-    await signIn(context, s, who);
-    await page.goto(at(s, PAGES[who]));
-    const closed = await page.evaluate(frameLook);
-    const menu = page.locator('header.bar summary');
-    await expect(menu).toHaveText('Menu');
-    if (isMobile) await menu.tap();
-    else await menu.click();
-    const open = await page.evaluate(frameLook);
-    if (isMobile) await menu.tap();
-    else await menu.click();
-    const shut = await page.evaluate(frameLook);
-    seen[who] = { closed, open, shut };
+  for (const width of widths) {
+    await page.setViewportSize({ width, height: size.height });
+    for (const who of ['admin', 'member']) {
+      await context.clearCookies();
+      await signIn(context, s, who);
+      await page.goto(at(s, PAGES[who]));
+      const target = await targetHere(page);
+      const closed = await page.evaluate(frameLook);
+      const menu = page.locator('header.bar summary');
+      await expect(menu).toHaveText('Menu');
+      if (isMobile) await menu.tap();
+      else await menu.click();
+      const open = await page.evaluate(frameLook);
+      if (isMobile) await menu.tap();
+      else await menu.click();
+      const shut = await page.evaluate(frameLook);
+      seen[`${who} at ${width}`] = { who, width, target, closed, open, shut };
+    }
   }
+  await page.setViewportSize(size);
   await keep(testInfo, 'followup-36-menu', seen);
+  expect(Object.keys(seen)).toHaveLength(2 * widths.length);
   const group = {
     admin: ['Users', 'Finished titles', 'Settings', 'Sign out'],
     member: ['Sign out'],
   };
-  for (const [who, { closed, open, shut }] of Object.entries(seen)) {
+  for (const [at, { who, target, closed, open, shut }] of Object.entries(seen)) {
     // Closed, the bar is one row: the three pages and "Menu".
-    expect(closed.bar.rows, who).toEqual([['My watchlist', 'Library', 'Search', 'Menu']]);
-    expect(closed.hidden, who).toEqual(group[who]);
+    expect(closed.bar.rows, at).toEqual([['My watchlist', 'Library', 'Search', 'Menu']]);
+    expect(closed.hidden, at).toEqual(group[who]);
     // Open, what it holds is drawn below the row, every control of the bar a target, 8 apart.
-    expect(open.menu, who).toEqual({ drawn: true, open: true });
-    expect(open.hidden, who).toEqual([]);
-    expect(open.controls.map((c) => c.words), who).toEqual(['My watchlist', 'Library', 'Search', 'Menu', ...group[who]]);
-    expect(open.bar.rows.length, who).toBeGreaterThan(1);
-    for (const c of open.controls) expect(c.height, `${who}: ${c.words}`).toBeGreaterThanOrEqual(TALL);
-    expect(open.gaps.length, who).toBe(open.controls.length - 1);
-    for (const g of open.gaps) expect(g.gap, `${who}: ${g.between.join(' and ')}`).toBeGreaterThanOrEqual(APART);
+    expect(open.menu, at).toEqual({ drawn: true, open: true });
+    expect(open.hidden, at).toEqual([]);
+    expect(open.controls.map((c) => c.words), at).toEqual(['My watchlist', 'Library', 'Search', 'Menu', ...group[who]]);
+    expect(open.bar.rows.length, at).toBeGreaterThan(1);
+    for (const c of open.controls) expect(c.height, `${at}: ${c.words}`).toBeGreaterThanOrEqual(target);
+    expect(open.gaps.length, at).toBe(open.controls.length - 1);
+    for (const g of open.gaps) expect(g.gap, `${at}: ${g.between.join(' and ')}`).toBeGreaterThanOrEqual(APART);
     // The current page is marked inside the group as in the row: an admin's Users, a member's
     // My watchlist.
     const current = open.controls.filter((c) => c.current === 'page');
-    expect(current.map((c) => c.words), who).toEqual([who === 'admin' ? 'Users' : 'My watchlist']);
-    expect(current[0].colour, who).toBe(open.accent);
-    expect(current[0].weight, who).toBe('600');
+    expect(current.map((c) => c.words), at).toEqual([who === 'admin' ? 'Users' : 'My watchlist']);
+    expect(current[0].colour, at).toBe(open.accent);
+    expect(current[0].weight, at).toBe('600');
     // Pressed again, "Menu" closes it.
-    expect(shut.menu, who).toEqual({ drawn: true, open: false });
-    expect(shut.hidden, who).toEqual(group[who]);
+    expect(shut.menu, at).toEqual({ drawn: true, open: false });
+    expect(shut.hidden, at).toEqual(group[who]);
   }
+});
+
+// Fix round 1 (F-M3): a name may be 40 characters, and a name of one word must break inside the
+// open group rather than push the page sideways on a window of 320 pixels. The household's admin
+// adds a user of such a name on the users page, who then signs in.
+test('finding 36 of the follow-up: a name of 40 characters in one word breaks in the open group at 320 pixels', async ({ page, context, isMobile }, testInfo) => {
+  const h = await start('household');
+  const name = 'Constantinopolitanischerdudelsackpfeifen';
+  const password = 'password7';
+  expect(name).toHaveLength(40);
+  await signIn(context, h, 'admin');
+  await page.goto(at(h, '/ui/users'));
+  await page.locator('#name').fill(name);
+  await page.locator('#password').fill(password);
+  await page.getByRole('button', { name: 'Add user' }).click();
+  await expect(page.getByRole('status')).toContainText(name);
+  await context.clearCookies();
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.goto(at(h, '/ui/signin'));
+  await page.getByLabel('Name').fill(name);
+  await page.getByLabel('Password').fill(password);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await expect(page).toHaveURL(at(h, '/ui/watchlist'));
+  const menu = page.locator('header.bar summary');
+  if (isMobile) await menu.tap();
+  else await menu.click();
+  const look = await page.evaluate(frameLook);
+  const sideways = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  const nameBox = await page.locator('header.bar .who span').boundingBox();
+  await keep(testInfo, 'followup-36-long-name', { sideways, nameBox, look });
+  expect(look.menu).toEqual({ drawn: true, open: true });
+  expect(sideways, 'the page scrolls sideways by').toBe(0);
+  expect(nameBox.x + nameBox.width, "the name's right edge").toBeLessThanOrEqual(320);
+  for (const c of look.controls) expect(c.height, c.words).toBeGreaterThanOrEqual(TALL);
+  for (const g of look.gaps) expect(g.gap, g.between.join(' and ')).toBeGreaterThanOrEqual(APART);
 });
 
 test('finding 36 of the follow-up: above 48 rem the bar draws no "Menu" and shows everything it holds', async ({ page, context, isMobile }, testInfo) => {
@@ -121,6 +170,49 @@ test('finding 36 of the follow-up: above 48 rem the bar draws no "Menu" and show
   expect(look.bar.rows).toEqual([['My watchlist', 'Library', 'Search', 'Users', 'Finished titles', 'Settings', s.users.admin.name, 'Sign out']]);
   expect(look.bar.nameBeside).toBe(true);
   expect(look.dmm.map((d) => d.where)).toEqual(['bar']);
+  // DMM's name stands further from the first link than two links stand apart, so that it does not
+  // read as a seventh link (fix round 1, F-M8).
+  expect(look.bar.nameGap, `the name's gap, the links' ${look.bar.linksGap}`).toBeGreaterThanOrEqual(look.bar.linksGap + 8);
+});
+
+// Fix round 1 (F-M5): axe, with every rule it runs by default, over the bar's element, closed and
+// open, finds no violation and leaves nothing incomplete: an empty `details` whose `summary` opens
+// the group after it is nothing axe speaks against. The phones show "Menu" at their own width; a
+// desktop shows it on a phone's window and draws the full row at its own.
+test('finding 36 of the follow-up: axe finds nothing against the bar, with "Menu" closed and open', async ({ page, context, isMobile }, testInfo) => {
+  const size = page.viewportSize();
+  const seen = {};
+  for (const who of ['admin', 'member']) {
+    await context.clearCookies();
+    await signIn(context, s, who);
+    for (const width of isMobile ? [size.width] : [390, size.width]) {
+      await page.setViewportSize({ width, height: size.height });
+      await page.goto(at(s, PAGES[who]));
+      const menu = page.locator('header.bar summary');
+      const states = (await menu.isVisible()) ? ['closed', 'open'] : ['closed'];
+      for (const state of states) {
+        if (state === 'open') {
+          if (isMobile) await menu.tap();
+          else await menu.click();
+        }
+        const results = await new AxeBuilder({ page }).include('header.bar').analyze();
+        seen[`${who} ${width} ${state}`] = {
+          violations: results.violations.map((v) => ({ id: v.id, nodes: v.nodes.map((n) => n.html.slice(0, 120)) })),
+          incomplete: results.incomplete.map((v) => ({ id: v.id, nodes: v.nodes.map((n) => n.html.slice(0, 120)) })),
+          passes: results.passes.map((v) => v.id),
+        };
+      }
+    }
+  }
+  await page.setViewportSize(size);
+  await keep(testInfo, 'followup-36-axe', seen);
+  expect(Object.keys(seen).length).toBeGreaterThan(0);
+  // On a window where "Menu" is drawn, axe checked its name.
+  expect(Object.entries(seen).some(([k, v]) => k.endsWith('open') && v.passes.includes('summary-name'))).toBe(true);
+  for (const [where, v] of Object.entries(seen)) {
+    expect(v.violations, where).toEqual([]);
+    expect(v.incomplete, where).toEqual([]);
+  }
 });
 
 test('finding 43 of the follow-up: every width names DMM once, in plain text, and the title ends with " · DMM"', async ({ page, context }, testInfo) => {

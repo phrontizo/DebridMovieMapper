@@ -346,6 +346,10 @@ async function press(page, context, stop, c, s, previous, watch, touch) {
       if (!ready.filled.valid) p.failures.push('the form would not be sent');
       if (p.failures.length) return p;
     }
+    // The watch of what this press does starts here, before the tap that may open "Menu", so that a
+    // console error or a refused request that tap causes is the press's (fix round 1, F-M7).
+    const from = watch.problems.length;
+    const fromOwn = watch.own.length;
     // No control is pressed while it cannot be seen (finding 36 of the follow-up). Up to 48 rem the
     // bar holds its last controls behind "Menu", which the walk presses first, as a person would.
     // Above 48 rem "Menu" is not drawn, and the walk presses it on a window of a phone's width,
@@ -362,8 +366,6 @@ async function press(page, context, stop, c, s, previous, watch, touch) {
         await locator.waitFor({ state: 'visible', timeout: PRESS }).catch(() => {});
       }
     }
-    const from = watch.problems.length;
-    const fromOwn = watch.own.length;
     const navigations = [];
     const onRequest = (r) => {
       if (r.isNavigationRequest() && r.frame() === page.mainFrame()) navigations.push(r);
