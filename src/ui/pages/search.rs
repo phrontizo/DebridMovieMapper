@@ -190,16 +190,18 @@ struct Found {
     total: u64,
     /// Whether TMDB has a page past those read of any search.
     further: bool,
-    /// The first title of the next page that the view does not show, for "More results" to land
-    /// on: from the first search that has a next page, when fewer than [`MAX_PAGES`] are read
-    /// and TMDB answered for it.
+    /// The card "More results" lands on: the last the view draws from the first search that has
+    /// a page past those read, or from a search before it. With one page more, that search's new
+    /// titles follow it, since a search's part of the list only grows at its end while every page
+    /// but the last holds 20. `None` when no search has a further page, or the view draws no card
+    /// up to the end of that search's part.
     landing: Option<(MediaType, u64)>,
 }
 
 /// Read `pages` of TMDB's pages of each search, films and shows, through the client's own
 /// pacing: first the first page of each, at once, which gives TMDB's totals, then at once every
-/// further page each has, with the next page of the first search that has one. `None` when TMDB
-/// did not answer a page the view shows.
+/// further page each has. It asks for no page past those, so a first page is two requests, or
+/// four with a year search. `None` when TMDB did not answer a page the view shows.
 async fn read_searches(tmdb: &TmdbClient, searches: &[Search], pages: u32) -> Option<Found> {
     // In the order of [`KINDS`]: `streams[2 * s]` is search `s` for films, and the one after it
     // the same search for shows.
@@ -220,57 +222,42 @@ async fn read_searches(tmdb: &TmdbClient, searches: &[Search], pages: u32) -> Op
         .enumerate()
         .flat_map(|(at, first)| (2..=pages.min(first.total_pages)).map(move |page| (at, page)))
         .collect();
-    let further = |at: &usize| firsts[*at].total_pages > pages;
-    let next: Vec<usize> = if pages < MAX_PAGES {
-        (0..searches.len())
-            .map(|s| [2 * s, 2 * s + 1])
-            .find(|pair| pair.iter().any(further))
-            .map(|pair| pair.into_iter().filter(further).collect())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let (later_pages, next_pages) = tokio::join!(
-        join_all(later.iter().map(|(at, page)| ask(*at, *page))),
-        join_all(next.iter().map(|at| ask(*at, pages + 1))),
-    );
+    let later_pages = join_all(later.iter().map(|(at, page)| ask(*at, *page))).await;
+    // The first search, the year search before the text search, with a page past those read.
+    let further = (0..searches.len()).find(|s| {
+        [2 * s, 2 * s + 1]
+            .iter()
+            .any(|at| firsts[*at].total_pages > pages)
+    });
     let mut results: Vec<Vec<TmdbSearchResult>> = Vec::with_capacity(streams.len());
     let mut total = 0;
-    for first in firsts.iter() {
+    for first in firsts {
         total += first.total_results;
-        results.push(first.results.clone());
+        results.push(first.results);
     }
     for ((at, _), page) in later.iter().zip(later_pages) {
         results[*at].extend(page?.results);
     }
     let mut seen = HashSet::new();
     let mut hits = Vec::new();
+    let mut landing = None;
     let mut results = results.into_iter();
+    let mut search = 0;
     while let (Some(films), Some(shows)) = (results.next(), results.next()) {
-        hits.extend(in_turn(films, shows));
-    }
-    hits.retain(|hit| !hit.result.title.trim().is_empty() && seen.insert(hit.key.clone()));
-    let landing = next_pages
-        .into_iter()
-        .collect::<Option<Vec<SearchPage>>>()
-        .and_then(|next_pages| {
-            let mut films = Vec::new();
-            let mut shows = Vec::new();
-            for (at, page) in next.iter().zip(next_pages) {
-                match streams[*at].1 {
-                    MediaType::Movie => films = page.results,
-                    MediaType::Show => shows = page.results,
-                }
-            }
+        hits.extend(
             in_turn(films, shows)
                 .into_iter()
-                .find(|hit| !hit.result.title.trim().is_empty() && !seen.contains(&hit.key))
-                .map(|hit| hit.key)
-        });
+                .filter(|hit| !hit.result.title.trim().is_empty() && seen.insert(hit.key.clone())),
+        );
+        if further == Some(search) && pages < MAX_PAGES {
+            landing = hits.last().map(|hit| hit.key.clone());
+        }
+        search += 1;
+    }
     Some(Found {
         hits,
         total,
-        further: (0..firsts.len()).any(|at| further(&at)),
+        further: further.is_some(),
         landing,
     })
 }
@@ -288,7 +275,8 @@ fn search_address(query: &str, pages: u32) -> String {
 
 /// What stands under the list while TMDB has more than the view shows: a line that counts the
 /// cards against TMDB's totals, and "More results", which leads to one page more and lands on
-/// the first new title, while fewer than [`MAX_PAGES`] are read. With five read, the line says
+/// the last title the view shows before the place where the new ones will stand
+/// ([`Found::landing`]), while fewer than [`MAX_PAGES`] are read. With five read, the line says
 /// so, and asks for the year when the query had none.
 fn more_markup(query: &str, pages: u32, found: &Found, with_year: bool) -> Markup {
     if !found.further {
@@ -324,7 +312,7 @@ fn more_markup(query: &str, pages: u32, found: &Found, with_year: bool) -> Marku
 }
 
 /// Write a record for each hit that has none, and say whether any was written. A record that
-/// exists is left as it is, checked in the write's own transaction (`Store::put_title_if_absent`),
+/// exists is left as it is, checked in the write's own transaction (`Store::put_titles_if_absent`),
 /// so a stub never replaces a record a refresh wrote meanwhile. A failed write is logged, and the
 /// page still shows the result.
 async fn store_stubs(store: &Store, hits: &[Hit]) -> bool {
@@ -815,7 +803,9 @@ mod tests {
 
     /// TMDB's films "Aval": as typed, "Aval (2026)" matches nothing; in 2026, six films, the
     /// Malayalam film 1686046, popularity 0.19, first; and as the one word, 20 films and 20 shows
-    /// on the first page, the film at place 10, the twentieth most popular title scoring 0.31.
+    /// on the first page, the film at place 10 with a popularity of 0.19, the lowest of the 40
+    /// (the other films score 13 to 32 and the shows 0.31 to 19.31), so that a sort by
+    /// popularity that kept 20 would cut it.
     fn aval(a: &Asked) -> Option<String> {
         if a.is(MediaType::Movie, "Aval", Some("2026")) {
             let mut films = vec![(1686046, "Aval".to_string(), "2026".to_string(), 0.19)];
@@ -994,9 +984,6 @@ mod tests {
                 "tv Family 2024 p1",
                 "movie Family 2024 - p1",
                 "tv Family 2024 - p1",
-                // "More results" lands on the first title of the year search's next page.
-                "movie Family 2024 p2",
-                "tv Family 2024 p2",
             ]
         );
         let ids = card_ids(&body);
@@ -1009,6 +996,71 @@ mod tests {
         assert_eq!(ids.last().map(String::as_str), Some("m31"), "{ids:?}");
         assert!(body.contains(r#"value="Family 2024""#), "{body}");
         assert_wording(&body);
+    }
+
+    /// "More results" names the last card of the first search that has a page past those read,
+    /// and of any search before it: with a year search that has one, the last card of the year
+    /// search's part, and not the text search's cards after it, since the year search's new titles
+    /// will follow that card; with only the text search having one, the last card of the list.
+    #[tokio::test]
+    async fn more_results_names_the_last_card_of_the_first_search_that_has_more() {
+        let f = fixture(tmdb_answering(family_2024).await).await;
+        let (_, body) = f.get("/ui/search?q=Family%202024").await;
+        let ids = card_ids(&body);
+        assert_eq!((ids[39].as_str(), ids[40].as_str()), ("s539", "m31"));
+        assert!(
+            body.contains(
+                r#"<a href="/ui/search?q=Family+2024&amp;pages=2#card-s-539">More results</a>"#
+            ),
+            "{body}"
+        );
+
+        let f = fixture(
+            tmdb_answering(|a| {
+                if a.is(MediaType::Movie, "Old", Some("1990")) {
+                    Some(page_of(MediaType::Movie, 1, 1, 3, &rows(1, 3, "Old")))
+                } else if a.is(MediaType::Movie, "Old 1990", None) {
+                    let first = 100 * u64::from(a.page);
+                    Some(page_of(
+                        MediaType::Movie,
+                        a.page,
+                        2,
+                        30,
+                        &rows(first, 20, "Old"),
+                    ))
+                } else if a.path.starts_with("/search/") {
+                    Some(answer(MediaType::Show, 1, 0, 0, &[]))
+                } else {
+                    None
+                }
+            })
+            .await,
+        )
+        .await;
+        let (_, body) = f.get("/ui/search?q=Old%201990").await;
+        let ids = card_ids(&body);
+        assert_eq!(ids.len(), 23, "{ids:?}");
+        assert_eq!(ids.last().map(String::as_str), Some("m119"), "{ids:?}");
+        assert!(
+            body.contains(
+                r#"<a href="/ui/search?q=Old+1990&amp;pages=2#card-m-119">More results</a>"#
+            ),
+            "{body}"
+        );
+    }
+
+    /// A first page asks TMDB nothing for "More results": twice for a query with no year, films and
+    /// shows, and four times for one with a year.
+    #[tokio::test]
+    async fn a_first_page_asks_tmdb_twice_and_with_a_year_four_times() {
+        let f = fixture(tmdb_answering(family).await).await;
+        let (_, body) = f.get("/ui/search?q=family").await;
+        assert!(body.contains(MORE), "{body}");
+        assert_eq!(f.asked().len(), 2, "{:?}", f.asked());
+        let f = fixture(tmdb_answering(family_2024).await).await;
+        let (_, body) = f.get("/ui/search?q=Family%202024").await;
+        assert!(body.contains(MORE), "{body}");
+        assert_eq!(f.asked().len(), 4, "{:?}", f.asked());
     }
 
     /// "Aval (2026)": a year in brackets narrows the search as a bare one does, and the film comes
@@ -1237,8 +1289,7 @@ mod tests {
     }
 
     /// `pages` in the address is how many of TMDB's pages of each search the page reads, from 1 to
-    /// 5, and 1 when it is out of range or no number. Below five it also reads the next page,
-    /// for the title "More results" lands on.
+    /// 5, and 1 when it is out of range or no number. It reads no page past those.
     #[tokio::test]
     async fn pages_says_how_many_of_tmdbs_pages_each_search_reads() {
         for (pages, read, cards) in [
@@ -1257,12 +1308,6 @@ mod tests {
             let mut want: Vec<String> = (1..=read)
                 .flat_map(|p| [format!("movie family - p{p}"), format!("tv family - p{p}")])
                 .collect();
-            if read < 5 {
-                want.extend([
-                    format!("movie family - p{}", read + 1),
-                    format!("tv family - p{}", read + 1),
-                ]);
-            }
             let mut asked = searches_asked(&f);
             asked.sort();
             want.sort();
@@ -1307,24 +1352,31 @@ mod tests {
 
     /// While TMDB has a further page and fewer than five are read, "More results" stands under the
     /// list, after one line that counts the cards against TMDB's totals, and leads to the same
-    /// search with one page more, landing on the first title of the new page by its card's id.
+    /// search with one page more, landing on the last title the view shows already, after which
+    /// the new ones will stand.
     #[tokio::test]
-    async fn more_results_leads_to_one_page_more_at_the_first_new_title() {
+    async fn more_results_leads_to_one_page_more_at_the_last_title_already_shown() {
         let f = fixture(tmdb_answering(family).await).await;
         let (_, body) = f.get("/ui/search?q=family").await;
         let more = concat!(
             r#"<div class="more"><p class="count">Showing 40 of 5,504 titles that match.</p>"#,
-            r#"<p class="alone"><a href="/ui/search?q=family&amp;pages=2#card-m-2000">More results</a></p></div>"#,
+            r#"<p class="alone"><a href="/ui/search?q=family&amp;pages=2#card-s-1519">More results</a></p></div>"#,
         );
         assert!(body.contains(more), "{body}");
+        assert_eq!(card_ids(&body).last().map(String::as_str), Some("s1519"));
         // Under the list.
         assert!(body.find("titles grid").unwrap() < body.find(more).unwrap());
         assert_wording(&body);
         let (_, body) = f.get("/ui/search?q=family&pages=4").await;
         assert!(
-            body.contains(r#"Showing 160 of 5,504 titles that match.</p><p class="alone"><a href="/ui/search?q=family&amp;pages=5#card-m-5000">More results</a>"#),
+            body.contains(r#"Showing 160 of 5,504 titles that match.</p><p class="alone"><a href="/ui/search?q=family&amp;pages=5#card-s-4519">More results</a>"#),
             "{body}"
         );
+        // In the view with one page more, the new titles follow that card.
+        let (_, more) = f.get("/ui/search?q=family&pages=5").await;
+        let ids = card_ids(&more);
+        let at = ids.iter().position(|id| id == "s4519").unwrap();
+        assert_eq!(&ids[at + 1..at + 3], ["m5000", "s5500"], "{ids:?}");
         // Five pages read and more remain: no link, and the count says so.
         let (_, body) = f.get("/ui/search?q=family&pages=5").await;
         assert!(!body.contains(MORE), "{body}");
@@ -1380,10 +1432,10 @@ mod tests {
     }
 
     /// TMDB can give one title on two pages when its order shifts between the requests: it is shown
-    /// once, at its first place, so no two cards share an id. "More results" lands on the first
-    /// title of the next page that is not on the page already.
+    /// once, at its first place, so no two cards share an id. "More results" names the last card
+    /// drawn.
     #[tokio::test]
-    async fn a_title_on_two_pages_is_shown_once_and_more_lands_on_the_first_new_one() {
+    async fn a_title_on_two_pages_is_shown_once() {
         let f = fixture(
             tmdb_answering(|a| {
                 if a.is(MediaType::Movie, "shift", None) {
@@ -1414,15 +1466,16 @@ mod tests {
         assert_eq!(ids.len(), 39, "{ids:?}");
         assert_eq!(body.matches(r#"id="card-m-20""#).count(), 1, "{body}");
         assert!(
-            body.contains(r#"href="/ui/search?q=shift&amp;pages=3#card-m-40">More results</a>"#),
+            body.contains(r#"href="/ui/search?q=shift&amp;pages=3#card-m-39">More results</a>"#),
             "{body}"
         );
     }
 
-    /// When the next page cannot be read, "More results" still leads there, to the top; when a page
-    /// the view shows cannot be read, the page says TMDB gave no answer.
+    /// The view asks for no page past those it shows, so a next page TMDB would not answer does
+    /// not touch it, and "More results" names its last card; when a page the view shows cannot be
+    /// read, the page says TMDB gave no answer.
     #[tokio::test]
-    async fn a_page_tmdb_does_not_answer() {
+    async fn no_page_past_the_view_is_asked_for_and_one_tmdb_does_not_answer_fails_the_view() {
         let f = fixture(
             tmdb_answering(|a| match a.page {
                 1 | 2 => family(a),
@@ -1433,9 +1486,12 @@ mod tests {
         .await;
         let (_, body) = f.get("/ui/search?q=family&pages=2").await;
         assert!(
-            body.contains(r#"<a href="/ui/search?q=family&amp;pages=3">More results</a>"#),
+            body.contains(
+                r#"<a href="/ui/search?q=family&amp;pages=3#card-s-2519">More results</a>"#
+            ),
             "{body}"
         );
+        assert_eq!(f.asked().len(), 4, "{:?}", f.asked());
         let (_, body) = f.get("/ui/search?q=family&pages=3").await;
         assert!(
             body.contains(&format!(r#"<p class="problem">{NO_ANSWER}</p>"#)),
@@ -1515,7 +1571,7 @@ mod tests {
         // "More results" carries the query the same way.
         assert!(
             body.contains(&format!(
-                r#"href="/ui/search?q={encoded}&amp;pages=4#card-m-400">More results</a>"#
+                r#"href="/ui/search?q={encoded}&amp;pages=4#card-m-319">More results</a>"#
             )),
             "{body}"
         );

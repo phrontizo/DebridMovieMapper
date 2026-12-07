@@ -1036,14 +1036,17 @@ The page reads the first page of each search at once, which gives TMDB's `total_
 When any of those requests fails, or TMDB's find does, the page says "Search got no answer from TMDB. Try again in a minute." and shows no results; when every search answers with nothing it says "Nothing matches that. Try the title in its original language, or add the year it came out.".
 While TMDB has a page past those read of any search and fewer than five are read, a `div.more` under the list holds a line, "Showing 40 of 3,004 titles that match.", and "More results", a paragraph that is one link (`p.alone`).
 The line counts the cards drawn against the sum of TMDB's `total_results` for the searches made, films and shows, so a title two searches return counts twice in the sum.
-"More results" leads to the same search with one page more and lands on the first title of the new page by its card's id: to know it, the page also reads the next page of the first search that has one, films and shows, at the same time as its further pages, and takes the first title of it, in turn, that the view does not show.
-When TMDB does not answer for that next page, the link has no fragment and leads to the top of the page.
+"More results" leads to the same search with one page more and lands, by its card's id, on the last title the view already shows before the place where the new ones will stand: the last card the view draws from the first search that has a page past those read, the year search before the text search, or from a search before it (`Found::landing`).
+With one page more, that search's new titles follow that card, since a search's part of the list only grows at its end while every page but the last holds 20, and the cards' own `scroll-margin-top` puts it 1 rem below the window's top, as far as the page can scroll, so the person sees the last title they had seen with the new ones after it.
+When the view draws no card up to the end of that search's part, the link has no fragment.
+The view asks TMDB nothing for the landing.
 With five pages read and more left, the line says "Showing the first 200 of 3,004 titles that match. Add the year to narrow the search.", and there is no link; for a query that ends in a year it leaves out the second sentence, since the year is there already.
 When every page is read, the page draws neither.
 The line is in the small dim text of a secondary line, and the block stands 1.5 rem below the list.
 
 The requests of one view go through the client's own pacing, one every 100 ms whatever else uses the client.
-Against the unit tests' loopback stub, which answers at once, one page of a search with no year, four requests with the next page, takes 0.40 seconds; one page of a search with a year, six requests, 0.59; four pages of a search with a year, 18 requests, 1.79; and five pages, 20 requests, 1.93.
+A first page is two requests, films and shows, or four with a year search, and five pages of a search with a year are twenty.
+Against the unit tests' loopback stub, which answers at once, with one view after another through one client, five pages of a search with a year took 1.93 seconds, then one page of a search with a year 0.38 and one page with no year 0.20; each view after the first includes up to 100 ms of pacing after the last request of the view before.
 A year search doubles a view's requests, and each further page adds two requests, films and shows, 200 ms, for each search made.
 
 A result the library holds or a list names gets the library's own card, so a result the viewer lists shows their progress as it does in the library.
@@ -1051,6 +1054,7 @@ Any other result gets a card with the status `NotInLibrary`, built from the resu
 A result with no title record gets one written from the result: title, year, poster path and overview, with `fetched_at` 0, so its page and poster work and `ensure_title` refreshes it on first use.
 A record that exists is never written over: the stubs of a view, up to 400, go through `Store::put_titles_if_absent`, which checks each in the one write transaction that writes them all, so a record a refresh wrote meanwhile stays and the view commits once.
 A stub that nothing names later (no copy, entry, left record, leaving time or fetch miss) is deleted by the scan loop's daily maintenance, unless it holds an IMDB id (`store.md`), and no stub holds one.
+That maintenance runs in the first scan tick, once a day is up, that gets as far as it: a tick ends before it while no provider token or TMDB key is set, when the listing fails or is an empty one the loop does not trust, and while a move to another debrid account waits, so while any of those lasts the stubs stay.
 Until then each stub is a row of the `titles` table that every page decodes when it reads the library (`Store::all_titles`).
 When a record was written, the library is read again so that the card of a title it holds uses the new name.
 Each card's buttons carry `back=/ui/search?q=`, the percent-encoded query, `&pages=` past the first page, and the card's id as the fragment, so the add returns to the same search, with as many pages, at the same card, which holds the notice.
@@ -1270,7 +1274,7 @@ Four more films the library holds are on James's list, named to come after the s
 Each copy the debrid service lists has its files: one for a film, one for each episode of a show, three for the copy of three films.
 Alex's watchlist has a title in each of its four groups, and an entry in "Left your list in the last 7 days".
 The stub of TMDB finds five titles for "harbour" on its first page and one more film, Harbour Bells, on a second, with TMDB's totals, so the first page of that search draws "Showing 5 of 6 titles that match." and "More results"; it finds none for "zzzz", and refuses "fail" with a 401, which the client does not retry.
-With TMDB's year filter it finds the titles of "harbour" of that year, Harbour Master for 2018, and its find gives each title it knows for its IMDB number, `tt` and the TMDB id in seven digits, and nothing for any other.
+With TMDB's year filter it finds those of the titles "harbour" finds that are of that year, Harbour Master for 2018 and nothing for 2021, and its find gives each title it knows for its IMDB number, `tt` and the TMDB id in seven digits, and nothing for any other.
 No more titles than that: the walk loads every poster of a page before each press of it (`the_tmdb_stub_answers_a_second_page_a_year_and_an_imdb_number`).
 It answers the details of the titles the library does not hold, and its image host draws every poster as a plain coloured rectangle, a PNG the module writes itself, and answers 404 for `missing.jpg`.
 The release search stub finds one 1080p release for any title, so a title's availability box has an answer.
@@ -1378,7 +1382,8 @@ A press fails it when it cannot be made, when the images of its page have not al
 One poster is let through: the household's `missing.jpg`, which answers 404 on purpose so that a page shows a poster whose address fails, by `watchPage(page, { allow: [BROKEN_POSTER] })` in the walk's test.
 Since the walk presses a page whose images have all loaded or failed, any other poster request that fails or is stopped is the page's, in every engine; WebKit cancels a poster it cannot decode, and that fails the press.
 A change of a list must come back with a notice in the good colour that names the title, wherever the page draws it, under its heading or in a card; a change on the users page, a save on the Settings page and "Take these off the lists" with a notice; and each such notice must differ from the one the page showed before the press.
-"More results" must lead to a page with more cards than before, at the fragment of a card the page before did not draw, whose top is inside the window.
+"More results" must lead to a page with more cards than before, at the fragment of a card the page before drew, whose top is inside the window and after which in the page stands a card the page before did not draw.
+A browser can scroll to an address's fragment after the page's `load`, as WebKit did once in eighty presses of "More results", so before it reads the page a press led to, the walk waits, for no longer than the five seconds a press may take to be made, until the element the fragment names, when the page has one, has its top in the window; what it then reads is judged as ever.
 The record keeps where each press ended with its fragment, so a change made from a card ends at the card's id.
 A press on the users page must also lead back to the users page, and setup's "Add user" and "Remove" to its users step; a user added must be in the table and one removed gone from it; setup's "Back" must lead to the step `Setup::previous` goes back to, by the step the press was made on; and "Dismiss" must lead to the Settings page without the move's line.
 A search that TMDB does not answer is kept as refused.

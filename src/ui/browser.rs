@@ -497,13 +497,16 @@ async fn tmdb_stub() -> Stub {
             let page: u32 = value("page").and_then(|p| p.parse().ok()).unwrap_or(1);
             let year = value("primary_release_year").or(value("first_air_date_year"));
             // The titles the search finds, each with the page it is on: with a year, those of
-            // that year, on the first page.
+            // them of that year, on the first page.
             let found: Vec<(&Known, u32)> = KNOWN
                 .iter()
                 .filter(|k| k.media_type == media_type)
                 .filter(|_| searched.as_deref() == Some(SEARCH_SEVERAL))
                 .filter(|k| year.as_deref().is_none_or(|y| y == k.year))
-                .filter_map(|k| Some((k, if year.is_some() { 1 } else { k.found? })))
+                .filter_map(|k| {
+                    let on = k.found?;
+                    Some((k, if year.is_some() { 1 } else { on }))
+                })
                 .collect();
             let results: Vec<Value> = found
                 .iter()
@@ -2501,8 +2504,10 @@ mod tests {
     /// The stub of TMDB answers a second page, TMDB's year filter and its find for an IMDB number,
     /// all on loopback: the search that finds several titles has one more film on a second page,
     /// so its first page draws the count and "More results", which the survey photographs and the
-    /// walk presses, and lands on that film; the words and a year find the film of that year, and
-    /// a title's IMDB number finds that title alone (task 12 of the follow-up fixes).
+    /// walk presses, and lands on the last card it draws, which that film follows on the second;
+    /// the words and a year find the film the search finds of that year, and nothing for a year
+    /// none of its titles has; and a title's IMDB number finds that title alone (task 12 of the
+    /// follow-up fixes).
     #[tokio::test]
     async fn the_tmdb_stub_answers_a_second_page_a_year_and_an_imdb_number() {
         let s = household().await;
@@ -2511,19 +2516,30 @@ mod tests {
         assert!(
             first.contains(concat!(
                 r#"<div class="more"><p class="count">Showing 5 of 6 titles that match.</p>"#,
-                r#"<p class="alone"><a href="/ui/search?q=harbour&amp;pages=2#card-m-304">More results</a></p></div>"#
+                r#"<p class="alone"><a href="/ui/search?q=harbour&amp;pages=2#card-m-303">More results</a></p></div>"#
             )),
             "{first}"
         );
         assert!(!first.contains("Harbour Bells"), "{first}");
         let second = page_of(&s, "admin", &format!("/ui/search?q={several}&pages=2")).await;
-        assert!(second.contains(r#"id="card-m-304""#), "{second}");
+        let after = &second[second
+            .find(r#"id="card-m-303""#)
+            .expect("the card landed on")..];
+        let next = after[1..].find("<article").map(|at| &after[1 + at..]);
+        assert!(
+            next.is_some_and(|card| card.starts_with(r#"<article class="card" id="card-m-304""#)),
+            "{second}"
+        );
         assert!(second.contains("Harbour Bells"), "{second}");
         assert!(!second.contains("More results"), "{second}");
         let year = page_of(&s, "admin", &format!("/ui/search?q={several}%202018")).await;
         let at = |body: &str, name: &str| body.find(name).unwrap_or(usize::MAX);
         assert!(at(&year, "Harbour Master") < usize::MAX, "{year}");
         assert!(!year.contains("Harbour Lights"), "{year}");
+        // Paper Kites is of 2021, but the search for "harbour" does not find it.
+        let other_year = page_of(&s, "admin", &format!("/ui/search?q={several}%202021")).await;
+        assert!(!other_year.contains("<article"), "{other_year}");
+        assert!(other_year.contains("Nothing matches that."), "{other_year}");
         let number = page_of(&s, "admin", &format!("/ui/search?q={}", imdb_of(301))).await;
         assert!(number.contains("Harbour Master"), "{number}");
         assert_eq!(number.matches("<article").count(), 1, "{number}");

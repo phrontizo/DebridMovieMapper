@@ -132,12 +132,25 @@ const LEADS_TO = [
   },
   {
     // Task 12 of the follow-up fixes: "More results" reads one more of TMDB's pages and lands on
-    // the first title of it, a card the page before did not draw, with its top in the window.
-    says: 'shows more of what was found, at the first new title',
+    // the last title the page before showed ahead of where the new ones stand: a card the page
+    // before drew, with its top in the window, and after it in the page a card the page before
+    // did not draw.
+    says: 'shows more of what was found, after the last title already shown',
     when: (c) => c.kind === 'link' && c.words === 'More results',
-    holds: (a, c, w) =>
-      (a.cards > w.before.cards && !!a.landed && a.landed.inWindow && !w.before.cardIds.includes(a.landed.id)) ||
-      `${w.before.cards} cards before and ${a.cards} after, landed on ${a.landed ? `${a.landed.id} at ${a.landed.top}` : 'no card'}`,
+    holds: (a, c, w) => {
+      const landed = a.landed;
+      const drawn = (id) => w.before.cardIds.includes(id);
+      return (
+        (a.cards > w.before.cards && !!landed && drawn(landed.id) && landed.inWindow && !!landed.next && !drawn(landed.next)) ||
+        `${w.before.cards} cards before and ${a.cards} after, landed on ${
+          landed
+            ? `${landed.id} (${drawn(landed.id) ? 'drawn' : 'not drawn'} before) at ${landed.top}, followed by ${landed.next ?? 'no card'}${
+                landed.next && drawn(landed.next) ? ', drawn before' : ''
+              }`
+            : 'no card'
+        }`
+      );
+    },
   },
   { says: 'shows the page it names', when: (c) => c.kind === 'link', holds: () => true },
   {
@@ -448,6 +461,24 @@ async function press(page, context, stop, c, s, previous, watch, touch) {
     for (const r of navigations) p.chain.push((await r.response())?.status() ?? null);
     p.answer = p.chain[0] ?? null;
     p.ended = kept(page.url(), s, typedValues);
+    // A browser can scroll to an address's fragment after the page's `load`: WebKit read once in
+    // eighty presses of "More results" at the top of the page. So the walk waits, for no longer
+    // than a press may take to be made, until the element the fragment names, when the page has
+    // one, has its top in the window, and then reads the page; what it reads is judged as ever, so
+    // a fragment the browser never brings into view still fails its press.
+    await page
+      .waitForFunction(
+        () => {
+          const id = decodeURIComponent(location.hash.slice(1));
+          const el = id ? document.getElementById(id) : null;
+          if (!el) return true;
+          const top = el.getBoundingClientRect().top;
+          return top >= 0 && top < innerHeight;
+        },
+        null,
+        { timeout: PRESS },
+      )
+      .catch(() => {});
     const a = { ...(await page.evaluate(() => window.dmmWalk.pageSays())), path: new URL(page.url()).pathname };
     p.heading = a.heading;
     p.step = a.step;

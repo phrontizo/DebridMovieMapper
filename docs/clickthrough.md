@@ -232,7 +232,7 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Link "Harbour of Glass Not in the library" (Harbour of Glass (1998), hidden from a screen reader) | GET /ui/title/m/303 | 200 | /ui/title/m/303 | "Harbour of Glass (1998)" | Done: shows the page it names |
 | Link "Harbour of Glass (1998)" (Harbour of Glass (1998)) | GET /ui/title/m/303 | 200 | /ui/title/m/303 | "Harbour of Glass (1998)" | Done: shows the page it names |
 | Button "Add to my list" (Harbour of Glass (1998)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/search?q=harbour&did=added&title=m.303#card-m-303 | "Search"; notice: "Harbour of Glass is on your list." | Done: says the title is on the list |
-| Link "More results" | GET /ui/search?q=harbour&pages=2 | 200 | /ui/search?q=harbour&pages=2#card-m-304 | "Search" | Done: shows more of what was found, at the first new title |
+| Link "More results" | GET /ui/search?q=harbour&pages=2 | 200 | /ui/search?q=harbour&pages=2#card-m-303 | "Search" | Done: shows more of what was found, after the last title already shown |
 
 ## search-none
 

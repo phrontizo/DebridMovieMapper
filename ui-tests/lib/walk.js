@@ -121,8 +121,8 @@ export function fillForm(button, plan) {
  * each form's address, hidden fields and buttons' words, the first cell of each table row, the
  * titles setup's library step leaves on no list, the view of each title list and the view switch's
  * pressed button, the lines of the availability box, how many cards there are and their ids, the
- * card the address's fragment lands on, a dim line, and whether the bar's "Menu" is open and how
- * many of the controls it holds cannot be seen.
+ * card the address's fragment lands on and the card after it, a dim line, and whether the bar's
+ * "Menu" is open and how many of the controls it holds cannot be seen.
  */
 export function pageSays() {
   const text = (el) => (el ? el.textContent.replace(/\s+/g, ' ').trim() : null);
@@ -157,13 +157,22 @@ export function pageSays() {
     cards: document.querySelectorAll('.titles .card').length,
     // Each card's id, which the card carries, or the notice in it when it has one.
     cardIds: [...document.querySelectorAll('.titles .card')].map((card) => card.id || card.querySelector('.notice[id]')?.id || null),
-    // The card the address's fragment names, where its top stands and whether that is in the window.
+    // The card the address's fragment names, where its top stands and whether that is in the
+    // window, and the id of the card after it in the page.
     landed: (() => {
       const id = decodeURIComponent(location.hash.slice(1));
       const el = id ? document.getElementById(id) : null;
-      if (!el?.closest('.titles .card')) return null;
+      const card = el?.closest('.titles .card');
+      if (!card) return null;
+      const cards = [...document.querySelectorAll('.titles .card')];
+      const after = cards[cards.indexOf(card) + 1];
       const top = el.getBoundingClientRect().top;
-      return { id, top: Math.round(top), inWindow: top >= 0 && top < innerHeight };
+      return {
+        id,
+        top: Math.round(top),
+        inWindow: top >= 0 && top < innerHeight,
+        next: after ? after.id || after.querySelector('.notice[id]')?.id || null : null,
+      };
     })(),
     dim: text(document.querySelector('main p.dim')),
   };
