@@ -11,12 +11,22 @@ test.use({ javaScriptEnabled: false });
 
 /**
  * What the request `send` makes to `path` with `method` is answered with: its status and where it
- * leads.
+ * leads. It comes back once the page the answer leads to is shown and has loaded. A press does not
+ * wait for that page, and in WebKit a click can return before its form is even sent, so a step
+ * taken at once could find the page the press was made on, or have its `goto` cut short by the
+ * navigation still under way.
  */
 async function answer(page, method, path, send) {
-  const answered = page.waitForResponse((r) => r.request().method() === method && new URL(r.url()).pathname === path);
-  await send();
-  const resp = await answered;
+  const [resp] = await Promise.all([
+    page.waitForResponse((r) => r.request().method() === method && new URL(r.url()).pathname === path),
+    // The next page the tab shows is the one the press leads to. A wait for the address in the
+    // answer could not tell that page from the one pressed on where a redirect leads back to the
+    // same address, and would miss it where that address redirects again, as the end of setup
+    // leads on to signing in.
+    page.waitForEvent('framenavigated', (frame) => frame === page.mainFrame()),
+    send(),
+  ]);
+  await page.waitForLoadState('load');
   return { status: resp.status(), location: resp.headers().location ?? null };
 }
 
@@ -145,18 +155,26 @@ test('every setup form that waits on another service posts and redirects', async
   });
   await walkSetup(page, setup, async () => {}, 'setup-library');
   const form = page.locator('form[action="/ui/setup/library"]');
-  await form.getByRole('button', { name: 'Put everything with no list on mine' }).click();
+  // The press leads back to this screen at the same address, so the step marked cannot show that
+  // its page has come; `answer` waits for that page.
+  const mine = await answer(page, 'POST', '/ui/setup/library', () =>
+    form.getByRole('button', { name: 'Put everything with no list on mine' }).click(),
+  );
+  expect(mine).toEqual({ status: 303, location: '/ui/setup' });
   const marker = page.locator('[aria-current="step"]');
   await expect(marker).toHaveText(/^\d+ Existing library$/);
   await form.getByRole('button', { name: /^Next: / }).click();
   await expect(marker).not.toHaveText(/^\d+ Existing library$/);
+  await page.waitForLoadState('load');
   // The screens that follow, each sent with its own button, up to the end of setup. Each press is
   // followed to the next screen before the page is looked at again: a click does not wait for the
-  // page it leads to, so the screen it left could still be there.
+  // page it leads to, so the screen it left could still be there. The screen is looked at once its
+  // page has loaded, since the step is marked at the top before the buttons below it are parsed.
   for (let step = 0; step < 3 && (await page.getByRole('button', { name: 'Finish setup' }).count()) === 0; step++) {
     const here = (await marker.textContent()).trim();
     await page.locator('main form').filter({ has: page.locator('button.primary') }).getByRole('button', { name: /^Next: / }).click();
     await expect(marker).not.toHaveText(here);
+    await page.waitForLoadState('load');
   }
   const finished = await answer(page, 'POST', '/ui/setup/confirm', () => page.getByRole('button', { name: 'Finish setup' }).click());
   // Finishing setup leads to My watchlist, where a person starts (finding 16 of the follow-up).
