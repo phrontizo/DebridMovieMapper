@@ -21,12 +21,15 @@
 // target/ui-tests/measure/clickthrough-<project>.json, and lib/record.js writes the page for people,
 // docs/clickthrough.md, from them.
 //
-// A press fails the spec when it could not be pressed, when anything answers 500 or more, when the
-// page it leads to has no heading, when a link leads to an address that does not exist, when the
-// console shows an error, a request is refused or fails, or the content security policy refuses
-// anything while it is pressed, when a request goes to any address but loopback, which the route
-// below and the browsers' proxy refuse before it leaves, and when the page it leads to says
-// nothing of what its words promise ([`LEADS_TO`]). A press that is refused for a
+// A press fails the spec when it could not be pressed, when the images of its page had not all
+// loaded or failed five seconds after the walk asked for them, when anything answers 500 or more,
+// when the page it leads to has no heading, when a link leads to an address that does not exist,
+// when the console shows an error, a request is refused or fails, a poster's among them, also one
+// the browser stopped or cancelled, or the content security policy refuses anything while it is
+// pressed, when a request goes to any address but loopback, which the route below and the
+// browsers' proxy refuse before it leaves, and when the page it leads to says nothing of what its
+// words promise ([`LEADS_TO`]). Since the walk presses a page whose images have all loaded, a
+// poster request that fails is the page's, in every engine. A press that is refused for a
 // reason the page gives is kept and does not fail; nor does a link that leaves the pages, which is
 // kept with where it leads and never followed.
 import { test, expect } from '@playwright/test';
@@ -34,7 +37,7 @@ import { BROKEN_POSTER } from '../lib/pages.js';
 import { keepPart } from '../lib/record.js';
 import { end, start } from '../lib/scenario.js';
 import { SETUP_ADMIN } from '../lib/setup.js';
-import { STOPS, SURVEY_TIMEOUT, signedIn } from '../lib/survey.js';
+import { STOPS, SURVEY_TIMEOUT, askForEveryImage, signedIn } from '../lib/survey.js';
 import { CONTROLS, controlsInHtml, prepare, replacedLinks, walkFromInside } from '../lib/walk.js';
 import { watchPage } from '../lib/watch.js';
 
@@ -226,9 +229,6 @@ const LEADS_TO = [
   },
 ];
 
-/** A request the press's leaving abandoned: a poster still loading on the page it left. */
-const LEFT_BEHIND = /^request failed: GET \S+\/ui\/posters\/\S+: (net::ERR_ABORTED|NS_BINDING_ABORTED|cancelled|Load request cancelled)$/;
-
 /** Whether `address` is on loopback, or is no address a request goes to. */
 const onLoopback = (address) => {
   const url = new URL(address);
@@ -294,35 +294,45 @@ function ownAnswers(page) {
   return said;
 }
 
-/** `problems` without one of each of `own` and without a poster the press left behind. */
+/** `problems` without one of each of `own`. */
 function without(problems, own) {
   const left = [...problems];
   for (const x of own) {
     const i = left.indexOf(x);
     if (i >= 0) left.splice(i, 1);
   }
-  return left.filter((x) => !LEFT_BEHIND.test(x));
+  return left;
 }
 
 /**
- * Ask for every image of `page` and wait until each has loaded or failed (`imagesLoaded` in
- * lib/walk.js), for no longer than a press may take to be made. Returns true, or why the page did
- * not come to rest.
+ * Bring `page` to rest before a press: ask for every image of it and wait until each has loaded or
+ * failed (`askForEveryImage` in lib/survey.js), for no longer than a press may take to be made.
+ * Pressed at once, a press starts a navigation while posters still load, among them the lazy ones
+ * that scrolling the control into view has just asked for; the browser stops them, and Firefox
+ * reports each one that had part of its data as "Image corrupt or truncated" for the page left
+ * (task 11b of the follow-up). Every image is asked for, since only so does the wait hold in every
+ * engine: WebKit gives a lazy image it has not asked for yet a source, as it does one that is
+ * loading. Returns true, or why the page did not come to rest, with the images still loading.
  */
-async function imagesLoaded(page) {
+async function pageAtRest(page) {
+  const LATE = Symbol('late');
   let limit;
-  const late = new Promise((done) => {
-    limit = setTimeout(done, PRESS, `the images of its page had not all loaded ${PRESS / 1000} seconds after they were asked for`);
-  });
-  const waited = page.evaluate(() => window.dmmWalk.imagesLoaded()).then(
+  const late = new Promise((done) => (limit = setTimeout(done, PRESS, LATE)));
+  const waited = page.evaluate(askForEveryImage).then(
     () => true,
     (e) => `the images of its page could not be waited for: ${e.message.split('\n')[0]}`,
   );
+  let answer;
   try {
-    return await Promise.race([waited, late]);
+    answer = await Promise.race([waited, late]);
   } finally {
     clearTimeout(limit);
   }
+  if (answer !== LATE) return answer;
+  const loading = await page
+    .evaluate(() => [...document.images].filter((image) => !image.complete).map((image) => new URL(image.currentSrc || image.src, location.href).pathname))
+    .catch(() => []);
+  return `the images of its page had not all loaded ${PRESS / 1000} seconds after they were asked for: ${loading.join(', ') || 'none was named'}`;
 }
 
 /**
@@ -388,11 +398,12 @@ async function press(page, context, stop, c, s, previous, watch, touch) {
         await locator.waitFor({ state: 'visible', timeout: PRESS }).catch(() => {});
       }
     }
-    // The press is made on the page at rest, every image of it loaded or failed (`imagesLoaded` in
-    // lib/walk.js says why). What asking for them brings is the press's, under the watch.
-    const atRest = await imagesLoaded(page);
-    if (atRest !== true) {
-      p.failures.push(atRest);
+    // The press is made on the page at rest, every image of it loaded or failed (`pageAtRest` says
+    // why). What asking for them brings is the press's, under the watch, and when the wait gives up,
+    // what the watch saw meanwhile goes with the reason.
+    const rest = await pageAtRest(page);
+    if (rest !== true) {
+      p.failures.push(rest, ...without(watch.problems.slice(from), watch.own.slice(fromOwn)));
       return p;
     }
     const navigations = [];

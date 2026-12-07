@@ -80,11 +80,11 @@ async function onStep(page, label) {
 
 /**
  * Walk setup scenario `s` from its first screen to the confirmation, calling `visit(name)` on each
- * screen once it is shown. `visit` may measure, change the theme or the window, or take a
- * screenshot, and must leave the page as it found it. With `until`, the name of a screen, the walk
- * stops once that screen is shown and visited. With `from`, the name of the screen the page shows
- * now, as an earlier walk of `s` left it, the walk goes on from there instead of from the first
- * screen, and visits only the screens after it.
+ * screen once it is shown and its page has loaded. `visit` may measure, change the theme or the
+ * window, or take a screenshot, and must leave the page as it found it. With `until`, the name of
+ * a screen, the walk stops once that screen is shown and visited. With `from`, the name of the
+ * screen the page shows now, as an earlier walk of `s` left it, the walk goes on from there
+ * instead of from the first screen, and visits only the screens after it.
  */
 export async function walkSetup(page, s, visit = async () => {}, until = null, from = null) {
   const start = from ? SCREENS.findIndex((screen) => screen.name === from) : -1;
@@ -101,6 +101,11 @@ export async function walkSetup(page, s, visit = async () => {}, until = null, f
       await screen.arrive(page, s);
     }
     await onStep(page, screen.step);
+    // The step list marks the screen as soon as the parser reaches it, which can be before the
+    // page's stylesheet has loaded, and a measure taken then lays the page out with the browser's
+    // own styles: in WebKit a button with its own padding and edge (task 11b of the follow-up). So
+    // the screen is shown once its page has loaded, as `goto` shows a page.
+    await page.waitForLoadState('load');
     await visit(screen.name);
     if (screen.name === until || !screen.leave) return;
     await screen.leave(page, s);

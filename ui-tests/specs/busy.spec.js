@@ -922,16 +922,13 @@ test('finding 6: at rest a waiting button is as wide as without the script', asy
     await plainPage.goto(at(withJellyfin, path));
     add(path, await page.evaluate(restWidths, OLD_WORDS), await plainPage.evaluate(restWidths, OLD_WORDS));
   }
-  // Setup's connections screen and its confirmation, walked with the script and without it. The
-  // walk stops once the step list marks the screen, which can be before the stylesheet has loaded,
-  // so each is measured once its page has loaded, as `goto` waits for the pages above (task 11b of
-  // the follow-up).
+  // Setup's connections screen and its confirmation, walked with the script and without it, each
+  // measured once its page has loaded (`walkSetup` waits for that).
   for (const name of ['setup-connections', 'setup-confirm']) {
     const looks = [];
     for (const p of [page, plainPage]) {
       await p.context().clearCookies();
       await walkSetup(p, await start('setup'), async () => {}, name);
-      await p.waitForLoadState('load');
       looks.push(await p.evaluate(restWidths, OLD_WORDS));
     }
     add(name, looks[0], looks[1]);

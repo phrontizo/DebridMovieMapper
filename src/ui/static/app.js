@@ -296,8 +296,9 @@
       group.hidden = false;
     });
     show(stored());
-    // An image that failed before this script ran. A lazy image that has not started loading is
-    // complete with no width too, but has no current source yet.
+    // An image that failed before this script ran: complete, with a source, and no width. A lazy
+    // image the page has not asked for yet is not complete in Chromium, Firefox or WebKit, so it is
+    // never taken for one that failed; Chromium and Firefox give it no current source, WebKit one.
     document.querySelectorAll(".poster img").forEach(function (image) {
       if (image.complete && image.currentSrc && image.naturalWidth === 0) {
         missing(image);

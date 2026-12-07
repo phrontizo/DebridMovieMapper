@@ -176,34 +176,13 @@ export function settled() {
 }
 
 /**
- * Ask for every image of the page, a lazy one too, and wait until each has loaded or failed. The
- * walk presses a control only then. A press made at once starts a navigation while posters still
- * load, among them the lazy ones that scrolling the control into view has just asked for. The
- * browser stops them, and Firefox reports each one that had part of its data as "Image corrupt or
- * truncated" for the page left, which is no fault of the page (task 11b of the follow-up). Every
- * image is asked for because no engine-wide test tells a lazy image the page has not asked for yet
- * from one still loading: WebKit gives the first a source and calls it incomplete.
- */
-export function imagesLoaded() {
-  const images = [...document.images];
-  for (const image of images) image.loading = 'eager';
-  const done = (image) =>
-    new Promise((settle) => {
-      image.addEventListener('load', settle, { once: true });
-      image.addEventListener('error', settle, { once: true });
-      if (image.complete) settle();
-    });
-  return Promise.all(images.filter((image) => !image.complete).map(done));
-}
-
-/**
  * Make the walk's helpers callable from inside every page `page` loads from now on, as
  * `window.dmmWalk`. An init script runs outside the page's content security policy, and the pages'
  * own script never sees it.
  */
 export async function walkFromInside(page) {
   await page.addInitScript({
-    content: `window.dmmWalk = { controlsOf: ${controlsOf}, fillForm: ${fillForm}, pageSays: ${pageSays}, settled: ${settled}, imagesLoaded: ${imagesLoaded} };`,
+    content: `window.dmmWalk = { controlsOf: ${controlsOf}, fillForm: ${fillForm}, pageSays: ${pageSays}, settled: ${settled} };`,
   });
 }
 

@@ -106,19 +106,40 @@ export async function surveyEveryPage(page, context, household, visit) {
   return visited;
 }
 
-/** The images the page loads lazily, loaded now, so a measurement or a screenshot sees them. */
+/**
+ * In the page: ask for every image of it, a lazy one too, and resolve, with nothing, once each has
+ * loaded or failed. In every engine of the suite a lazy image the page has not asked for yet is not
+ * `complete`, and is still not right after its `loading` is set to `eager`, so it is waited for
+ * (task 11b of the follow-up). Each caller gives up on the wait in its own way.
+ */
+export async function askForEveryImage() {
+  const images = [...document.images];
+  for (const image of images) image.loading = 'eager';
+  const settled = (image) =>
+    new Promise((done) => {
+      image.addEventListener('load', done, { once: true });
+      image.addEventListener('error', done, { once: true });
+      if (image.complete) done();
+    });
+  await Promise.all(images.filter((image) => !image.complete).map(settled));
+}
+
+/**
+ * The images the page loads lazily, loaded now, so a measurement or a screenshot sees them. The
+ * wait gives up after five seconds and says nothing: a survey measures the page as it stands, a
+ * poster's box has its size before the poster has loaded, and a poster that never loads fails
+ * `pages.spec.js`, which waits for the network to go quiet and watches every request.
+ */
 export async function loadImages(page) {
-  await page.evaluate(async () => {
-    const images = [...document.images];
-    for (const image of images) image.loading = 'eager';
-    const settled = (image) =>
-      new Promise((done) => {
-        image.addEventListener('load', done, { once: true });
-        image.addEventListener('error', done, { once: true });
-      });
-    const waits = images.filter((image) => !image.complete).map(settled);
-    await Promise.race([Promise.all(waits), new Promise((done) => setTimeout(done, 5000))]);
-  });
+  const waited = page.evaluate(askForEveryImage);
+  // A failure after the five seconds is no one's to answer.
+  waited.catch(() => {});
+  let limit;
+  try {
+    await Promise.race([waited, new Promise((done) => (limit = setTimeout(done, 5000)))]);
+  } finally {
+    clearTimeout(limit);
+  }
 }
 
 /** Show `page` in the light or the dark theme, as the device's setting would. */
