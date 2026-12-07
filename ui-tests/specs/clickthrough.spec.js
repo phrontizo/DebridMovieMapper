@@ -12,7 +12,8 @@
 // control "Menu" holds, and it presses "Menu" itself in every project, a desktop's on a window of a
 // phone's width, since above 48 rem "Menu" is not drawn (finding 36 of the follow-up). Each press
 // starts from a scenario nothing else has touched, the page shown in it as the survey shows it,
-// signed in as the survey is there, and the scenario is ended once the press is kept. A form is
+// signed in as the survey is there, and is made once every image of the page has loaded or failed,
+// so that it stops no poster part-way; the scenario is ended once the press is kept. A form is
 // sent as the page draws it, but for the text boxes `typed` names, and a select that must have a
 // choice and has none gets its first. The walk is in light: a theme changes nothing a press does,
 // and the surveys look at every page in both. What each press sent, its answers, where the browser
@@ -304,6 +305,27 @@ function without(problems, own) {
 }
 
 /**
+ * Ask for every image of `page` and wait until each has loaded or failed (`imagesLoaded` in
+ * lib/walk.js), for no longer than a press may take to be made. Returns true, or why the page did
+ * not come to rest.
+ */
+async function imagesLoaded(page) {
+  let limit;
+  const late = new Promise((done) => {
+    limit = setTimeout(done, PRESS, `the images of its page had not all loaded ${PRESS / 1000} seconds after they were asked for`);
+  });
+  const waited = page.evaluate(() => window.dmmWalk.imagesLoaded()).then(
+    () => true,
+    (e) => `the images of its page could not be waited for: ${e.message.split('\n')[0]}`,
+  );
+  try {
+    return await Promise.race([waited, late]);
+  } finally {
+    clearTimeout(limit);
+  }
+}
+
+/**
  * Press control `c` of `stop` in scenario `s`, which nothing has touched, and return what it did.
  * The scenario `previous` press used is ended once this one's page has replaced its page.
  * `watch` holds the watch of the page (`problems`), the console errors of pages' own answers
@@ -365,6 +387,13 @@ async function press(page, context, stop, c, s, previous, watch, touch) {
         else await menu.click({ timeout: PRESS });
         await locator.waitFor({ state: 'visible', timeout: PRESS }).catch(() => {});
       }
+    }
+    // The press is made on the page at rest, every image of it loaded or failed (`imagesLoaded` in
+    // lib/walk.js says why). What asking for them brings is the press's, under the watch.
+    const atRest = await imagesLoaded(page);
+    if (atRest !== true) {
+      p.failures.push(atRest);
+      return p;
     }
     const navigations = [];
     const onRequest = (r) => {

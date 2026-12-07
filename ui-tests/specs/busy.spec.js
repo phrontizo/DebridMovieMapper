@@ -848,9 +848,23 @@ const OLD_WORDS = { 'Save debrid service and release search': 'Testing and savin
  * button's width at rest with the script and without it, the width the room for the waiting words
  * gave it at `ab8d144`, worked out from its padding, its edge and the width of those words in its
  * face, and its width while it waits.
+ *
+ * With each button, what gave it its width, so that a width that differs names its cause: the
+ * page's state (whether the document and its stylesheet had loaded, whether the pointer is coarse,
+ * how wide the window is) and the button's padding, edge, face, and whether it was hovered, held
+ * down or focused. A button measured before its stylesheet has loaded has the browser's own padding
+ * and edge (task 11b of the follow-up).
  */
 function restWidths(oldWords) {
   const canvas = document.createElement('canvas').getContext('2d');
+  const sheets = [...document.querySelectorAll('link[rel="stylesheet"]')];
+  const state = {
+    readyState: document.readyState,
+    stylesheets: sheets.length,
+    stylesheetsLoaded: sheets.filter((link) => link.sheet !== null).length,
+    coarse: matchMedia('(pointer: coarse)').matches,
+    innerWidth,
+  };
   return [...document.querySelectorAll('form[data-busy]')].flatMap((form) =>
     [...form.elements]
       .filter((el) => el.tagName === 'BUTTON' && el.type === 'submit' && el.getBoundingClientRect().width > 0)
@@ -868,6 +882,15 @@ function restWidths(oldWords) {
           width,
           then: roomFor(oldWords[own] ?? form.dataset.busy),
           waiting: roomFor(form.dataset.busy),
+          look: {
+            ...state,
+            padding: `${cs.paddingLeft} ${cs.paddingRight}`,
+            edge: `${cs.borderLeftWidth} ${cs.borderRightWidth}`,
+            font: cs.font,
+            hover: button.matches(':hover'),
+            active: button.matches(':active'),
+            focus: button.matches(':focus'),
+          },
         };
       }),
   );
@@ -890,19 +913,25 @@ test('finding 6: at rest a waiting button is as wide as without the script', asy
   await plainPage.route('**/ui/static/app.js*', (route) => route.abort());
   const found = [];
   const add = (where, script, none) => {
-    script.forEach((b, i) => found.push({ page: where, ...b, withoutScript: none[i]?.width ?? null }));
+    script.forEach(({ look, ...b }, i) =>
+      found.push({ page: where, ...b, withoutScript: none[i]?.width ?? null, look: { script: look, withoutScript: none[i]?.look ?? null } }),
+    );
   };
   for (const path of pages) {
     await page.goto(at(withJellyfin, path));
     await plainPage.goto(at(withJellyfin, path));
     add(path, await page.evaluate(restWidths, OLD_WORDS), await plainPage.evaluate(restWidths, OLD_WORDS));
   }
-  // Setup's connections screen and its confirmation, walked with the script and without it.
+  // Setup's connections screen and its confirmation, walked with the script and without it. The
+  // walk stops once the step list marks the screen, which can be before the stylesheet has loaded,
+  // so each is measured once its page has loaded, as `goto` waits for the pages above (task 11b of
+  // the follow-up).
   for (const name of ['setup-connections', 'setup-confirm']) {
     const looks = [];
     for (const p of [page, plainPage]) {
       await p.context().clearCookies();
       await walkSetup(p, await start('setup'), async () => {}, name);
+      await p.waitForLoadState('load');
       looks.push(await p.evaluate(restWidths, OLD_WORDS));
     }
     add(name, looks[0], looks[1]);
