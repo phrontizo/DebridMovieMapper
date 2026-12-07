@@ -27,11 +27,12 @@ pub(crate) const HOME: &str = "/ui/watchlist";
 
 /// The longest a page waits for TMDB before it answers as it does when TMDB fails (finding 47 of
 /// the follow-up): the search's view, whose requests share it, the find for an IMDB number with
-/// the read of a show after it, an add's read of its title, and a title's page that reads its
-/// title before it draws. It is well inside the minute after which `app.js` puts a waiting button
-/// back. Only reads from TMDB are bounded: a write to the store is never cut off. A read dropped
-/// at the bound keeps the place it reserved in the client's pacing, and the client's own tries and
-/// the background jobs are not bounded.
+/// the read of a show after it, an add's read of its title, a title's page that reads its title
+/// before it draws, and a title's check of what can be fetched, whose reads of TMDB share it.
+/// It is well inside the minute after which `app.js` puts a waiting button back. Only reads from
+/// TMDB are bounded: a write to the store is never cut off. A read dropped at the bound keeps the
+/// place it reserved in the client's pacing, and the client's own tries and the background jobs
+/// are not bounded.
 pub(crate) const TMDB_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// The link to [`HOME`] that a page which leads nowhere else ends with.

@@ -384,7 +384,7 @@ Every page names DMM: at the start of the bar on a wider screen, at the foot of 
   A copy still being fetched says so, with how far it had got when the last scan saw it coming in, such as "being fetched (42%)"; once it is in, a copy a list asked for says "fetched for a list".
   A listed title the library holds no copy of yet says DMM looks for it at its next run, unless a search has already found nothing for it or it has no IMDB id to search by.
   A listed title DMM cannot fetch says so once, under its name, and has no box of what can be fetched.
-  A listed title that no run has tried yet, and whose details from TMDB give no IMDB id, is drawn the same way from its first view, and its card says "Cannot be fetched" on every page; a check of what can be fetched that finds no IMDB id draws the page so too.
+  A listed title for which DMM's runs have recorded nothing yet, and whose details from TMDB give no IMDB id, is drawn the same way from its first view, and its card says "Cannot be fetched" on every page; a check of what can be fetched that finds no IMDB id draws the page so too.
   The page records nothing: DMM's next run asks TMDB for the id itself, finds none, starts no search and marks the title.
   When the page could not read the title from TMDB and the check a moment later finds no IMDB id, that one view still says "Waiting" above the box that gives the check's answer; loaded again within ten minutes, the page says "Cannot be fetched", and the card says so once DMM has read the title's details or a run has tried it.
   A show's page says whether the show has ended or is still running and, when TMDB lists one, when its next episode airs.
