@@ -2398,8 +2398,10 @@ mod tests {
         }
     }
 
-    /// A lazy poster that has not started loading is `complete` with no width too, so the script
-    /// treats an image as failed only once it has a source it tried (`currentSrc`).
+    /// The script takes an image for one that failed before it ran only when it is `complete`, has
+    /// a source and has no width. A lazy poster the page has not asked for yet is not `complete` in
+    /// Chromium, Firefox or WebKit, so it is never taken for one that failed; Chromium and Firefox
+    /// give it no current source, WebKit one.
     #[test]
     fn the_script_hides_only_a_poster_that_tried_to_load_and_failed() {
         let js = crate::ui::APP_JS;

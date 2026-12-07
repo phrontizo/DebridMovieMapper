@@ -120,8 +120,9 @@ export function fillForm(button, plan) {
  * whether someone is signed in, and what the walk's checks read:
  * each form's address, hidden fields and buttons' words, the first cell of each table row, the
  * titles setup's library step leaves on no list, the view of each title list and the view switch's
- * pressed button, the lines of the availability box, how many cards there are, a dim line, and
- * whether the bar's "Menu" is open and how many of the controls it holds cannot be seen.
+ * pressed button, the lines of the availability box, how many cards there are and their ids, the
+ * card the address's fragment lands on, a dim line, and whether the bar's "Menu" is open and how
+ * many of the controls it holds cannot be seen.
  */
 export function pageSays() {
   const text = (el) => (el ? el.textContent.replace(/\s+/g, ' ').trim() : null);
@@ -154,6 +155,16 @@ export function pageSays() {
     pressedView: [...document.querySelectorAll('.view-switch button[aria-pressed="true"]')].map((b) => b.dataset.view),
     availability: [...document.querySelectorAll('.availability')].map(text),
     cards: document.querySelectorAll('.titles .card').length,
+    // Each card's id, which the card carries, or the notice in it when it has one.
+    cardIds: [...document.querySelectorAll('.titles .card')].map((card) => card.id || card.querySelector('.notice[id]')?.id || null),
+    // The card the address's fragment names, where its top stands and whether that is in the window.
+    landed: (() => {
+      const id = decodeURIComponent(location.hash.slice(1));
+      const el = id ? document.getElementById(id) : null;
+      if (!el?.closest('.titles .card')) return null;
+      const top = el.getBoundingClientRect().top;
+      return { id, top: Math.round(top), inWindow: top >= 0 && top < innerHeight };
+    })(),
     dim: text(document.querySelector('main p.dim')),
   };
 }

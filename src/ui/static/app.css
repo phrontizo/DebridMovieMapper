@@ -270,10 +270,15 @@ footer .dmm {
   margin: 0;
 }
 
-/* A name may be 40 characters of one word: it breaks anywhere rather than push the page sideways. */
+/* A name may be 40 characters of one word: it breaks anywhere rather than push the page sideways.
+   "Sign out" beside it keeps its one line, so its form does not shrink with the name. */
 .bar .who span {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.bar .who form {
+  flex-shrink: 0;
 }
 
 /* Up to 48 rem, the tables' breakpoint, the bar is one row: My watchlist, Library and Search, 12
@@ -644,6 +649,28 @@ form.search input[type="search"] {
    the button under it on a narrow screen. */
 form.search[aria-busy="true"] input[type="search"] {
   flex-basis: 0;
+}
+
+/* The hint under the box, on a line of its own, a row's gap below the box. */
+form.search .hint {
+  flex-basis: 100%;
+  margin: 0;
+}
+
+/* Under the search's results while TMDB has more: a secondary line that says how much there is,
+   then "More results", a link that stands alone, whose least height sets it off from the line.
+   The two stand a step further from the list than its cards stand from each other. */
+.more {
+  margin-top: var(--space-5);
+}
+
+.more p {
+  margin: 0;
+}
+
+.more .count {
+  color: var(--text-dim);
+  font-size: var(--size-small);
 }
 
 .actions {

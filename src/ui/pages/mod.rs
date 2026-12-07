@@ -30,6 +30,19 @@ pub(crate) fn home_link() -> Markup {
     html! { a href=(HOME) { "Go to your watchlist." } }
 }
 
+/// A count with its thousands grouped by commas, as the pages write one: "1,210".
+pub(crate) fn thousands(n: impl std::fmt::Display) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
 /// Answer a request from a signed-in user.
 pub(crate) async fn signed_in<B>(ctx: Ctx, req: Request<B>) -> Response<Body>
 where

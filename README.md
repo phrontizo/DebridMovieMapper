@@ -391,7 +391,16 @@ Every page names DMM: at the start of the bar on a wider screen, at the foot of 
   Any signed-in user can open any title's page, and every signed-in user sees there who lists the title and how far each of them has got.
   An admin can add the title to, or take it off, another user's list from there.
 - Search finds films and shows on TMDB and adds one to your list from the results.
-  When nothing matches, it suggests trying the title in its original language, and when TMDB gives no answer, it asks you to try again in a minute.
+  The results come in TMDB's own order, films and shows taken in turn, and nothing TMDB returns is left out.
+  TMDB matches the words of a title and nothing else, so an obscure title with a common name can be far down its list.
+  To reach such a title:
+  - Add the year it came out after the name, as "Family 2024" or "Aval (2026)".
+    DMM then also searches for the name in that year and shows those results first, followed by what the words as typed find, so a title that ends in a year, such as "Wonder Woman 1984", is still found.
+  - Type or paste the title's IMDB number, such as `tt30334316`, or its IMDB address.
+    The page then shows that one title.
+  - Press "More results" under the list, which reads TMDB's next page of 20 films and 20 shows, up to five pages.
+    The line above it says how many titles TMDB has for the search, such as "Showing 40 of 3,004 titles that match.".
+  When nothing matches, the page suggests trying the title in its original language or adding the year it came out; a number TMDB knows no title for gets "Nothing matches that number."; and when TMDB gives no answer, it asks you to try again in a minute.
 - Finished titles, for an admin, lists the titles that are on the lists only of users who have already finished them, with nobody else partway through.
   Every list entry of such a title was made at setup, and an entry made at setup counts only plays made after setup, so the title would otherwise stay.
   A title someone keeps forever, or a show that is still running, is never listed.

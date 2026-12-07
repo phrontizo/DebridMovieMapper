@@ -313,23 +313,21 @@ struct Known {
     name: &'static str,
     year: &'static str,
     poster: Option<&'static str>,
-    /// How popular TMDB says it is, which orders the search results.
-    popularity: f64,
-    /// Found by the search that finds several titles.
-    found: bool,
+    /// The page of TMDB's answer it is on when the search that finds several titles finds it, in
+    /// TMDB's order among the titles of its kind on that page; `None` when that search does not.
+    found: Option<u32>,
     /// TMDB answers its details: the titles the library does not hold.
     details: bool,
 }
 
-const KNOWN: [Known; 7] = [
+const KNOWN: [Known; 8] = [
     Known {
         media_type: MediaType::Movie,
         id: 101,
         name: "The Quiet Harbour",
         year: "2019",
         poster: Some("/quiet-harbour.png"),
-        popularity: 50.0,
-        found: true,
+        found: Some(1),
         details: false,
     },
     Known {
@@ -338,8 +336,7 @@ const KNOWN: [Known; 7] = [
         name: "Paper Kites",
         year: "2021",
         poster: Some("/paper-kites.png"),
-        popularity: 5.0,
-        found: false,
+        found: None,
         details: true,
     },
     Known {
@@ -348,8 +345,7 @@ const KNOWN: [Known; 7] = [
         name: "Lost Signal",
         year: "2003",
         poster: Some("/lost-signal.png"),
-        popularity: 5.0,
-        found: false,
+        found: None,
         details: true,
     },
     Known {
@@ -358,8 +354,7 @@ const KNOWN: [Known; 7] = [
         name: "Harbour Lights",
         year: "2014",
         poster: Some("/harbour-lights.png"),
-        popularity: 30.0,
-        found: true,
+        found: Some(1),
         details: false,
     },
     Known {
@@ -368,8 +363,7 @@ const KNOWN: [Known; 7] = [
         name: "Harbour Master",
         year: "2018",
         poster: Some("/harbour-master.png"),
-        popularity: 40.0,
-        found: true,
+        found: Some(1),
         details: true,
     },
     Known {
@@ -378,8 +372,7 @@ const KNOWN: [Known; 7] = [
         name: "A Harbour in Winter",
         year: "2020",
         poster: Some("/harbour-in-winter.png"),
-        popularity: 20.0,
-        found: true,
+        found: Some(1),
         details: true,
     },
     Known {
@@ -388,8 +381,18 @@ const KNOWN: [Known; 7] = [
         name: "Harbour of Glass",
         year: "1998",
         poster: None,
-        popularity: 10.0,
-        found: true,
+        found: Some(1),
+        details: true,
+    },
+    // The one title of a second page, so that the search's first page has "More results"; the
+    // stub gives no more than that, since the walk loads every poster of a page before each press.
+    Known {
+        media_type: MediaType::Movie,
+        id: 304,
+        name: "Harbour Bells",
+        year: "2011",
+        poster: Some("/harbour-bells.png"),
+        found: Some(2),
         details: true,
     },
 ];
@@ -437,11 +440,26 @@ fn details_of(known: &Known) -> Value {
     body
 }
 
+/// A title of [`KNOWN`] as a search result or TMDB's find gives it.
+fn result_of(known: &Known) -> Value {
+    let (name_key, date_key) = name_and_date_keys(&known.media_type);
+    json!({
+        "id": known.id,
+        name_key: known.name,
+        date_key: format!("{}-04-12", known.year),
+        "poster_path": known.poster,
+        "overview": format!("What happens in {}.", known.name),
+    })
+}
+
 /// The stub of TMDB's API. A search for [`SEARCH_SEVERAL`] finds the [`KNOWN`] titles marked
-/// found, one for [`SEARCH_FAILING`] is refused with a 401 (a client error, which the client does
-/// not retry), and any other finds nothing. The details of a title the library does not hold come
-/// from [`KNOWN`]; anything else answers 404, which a page reads as TMDB having no newer record.
-/// The key check (`/authentication`) passes a key that starts with `k`, as the fixtures' do.
+/// found, on the page each is marked with, with TMDB's totals; with TMDB's year filter it finds
+/// those of that year, all on one page. One for [`SEARCH_FAILING`] is refused with a 401 (a
+/// client error, which the client does not retry), and any other finds nothing. TMDB's find gives
+/// the title of [`KNOWN`] whose IMDB number it is asked for, and nothing for any other number. The
+/// details of a title the library does not hold come from [`KNOWN`]; anything else answers 404,
+/// which a page reads as TMDB having no newer record. The key check (`/authentication`) passes a
+/// key that starts with `k`, as the fixtures' do.
 async fn tmdb_stub() -> Stub {
     Stub::start(|req: Request<Incoming>| async move {
         let path = req.uri().path().to_string();
@@ -476,23 +494,52 @@ async fn tmdb_stub() -> Stub {
                     &json!({"status_code": 7, "status_message": "Invalid API key"}),
                 );
             }
-            let (name_key, date_key) = name_and_date_keys(&media_type);
-            let results: Vec<Value> = KNOWN
+            let page: u32 = value("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+            let year = value("primary_release_year").or(value("first_air_date_year"));
+            // The titles the search finds, each with the page it is on: with a year, those of
+            // that year, on the first page.
+            let found: Vec<(&Known, u32)> = KNOWN
                 .iter()
-                .filter(|k| k.found && k.media_type == media_type)
+                .filter(|k| k.media_type == media_type)
                 .filter(|_| searched.as_deref() == Some(SEARCH_SEVERAL))
-                .map(|k| {
-                    json!({
-                        "id": k.id,
-                        name_key: k.name,
-                        date_key: format!("{}-04-12", k.year),
-                        "poster_path": k.poster,
-                        "overview": format!("What happens in {}.", k.name),
-                        "popularity": k.popularity,
-                    })
-                })
+                .filter(|k| year.as_deref().is_none_or(|y| y == k.year))
+                .filter_map(|k| Some((k, if year.is_some() { 1 } else { k.found? })))
                 .collect();
-            return json_reply(StatusCode::OK, &json!({"page": 1, "results": results}));
+            let results: Vec<Value> = found
+                .iter()
+                .filter(|(_, on)| *on == page)
+                .map(|(k, _)| result_of(k))
+                .collect();
+            let total_pages = found.iter().map(|(_, on)| *on).max().unwrap_or(0);
+            return json_reply(
+                StatusCode::OK,
+                &json!({
+                    "page": page,
+                    "results": results,
+                    "total_pages": total_pages,
+                    "total_results": found.len(),
+                }),
+            );
+        }
+        if let Some(number) = path.strip_prefix("/find/") {
+            let title = KNOWN.iter().find(|k| imdb_of(k.id) == number);
+            let of = |media_type: MediaType| -> Vec<Value> {
+                title
+                    .filter(|k| k.media_type == media_type)
+                    .map(result_of)
+                    .into_iter()
+                    .collect()
+            };
+            return json_reply(
+                StatusCode::OK,
+                &json!({
+                    "movie_results": of(MediaType::Movie),
+                    "person_results": [],
+                    "tv_results": of(MediaType::Show),
+                    "tv_episode_results": [],
+                    "tv_season_results": [],
+                }),
+            );
         }
         let mut parts = path.trim_start_matches('/').split('/');
         let media_type = match parts.next() {
@@ -2449,6 +2496,51 @@ mod tests {
             failing.contains("Search got no answer from TMDB."),
             "{failing}"
         );
+    }
+
+    /// The stub of TMDB answers a second page, TMDB's year filter and its find for an IMDB number,
+    /// all on loopback: the search that finds several titles has one more film on a second page,
+    /// so its first page draws the count and "More results", which the survey photographs and the
+    /// walk presses, and lands on that film; the words and a year find the film of that year, and
+    /// a title's IMDB number finds that title alone (task 12 of the follow-up fixes).
+    #[tokio::test]
+    async fn the_tmdb_stub_answers_a_second_page_a_year_and_an_imdb_number() {
+        let s = household().await;
+        let several = s.json["searches"]["several"].as_str().unwrap();
+        let first = page_of(&s, "admin", &format!("/ui/search?q={several}")).await;
+        assert!(
+            first.contains(concat!(
+                r#"<div class="more"><p class="count">Showing 5 of 6 titles that match.</p>"#,
+                r#"<p class="alone"><a href="/ui/search?q=harbour&amp;pages=2#card-m-304">More results</a></p></div>"#
+            )),
+            "{first}"
+        );
+        assert!(!first.contains("Harbour Bells"), "{first}");
+        let second = page_of(&s, "admin", &format!("/ui/search?q={several}&pages=2")).await;
+        assert!(second.contains(r#"id="card-m-304""#), "{second}");
+        assert!(second.contains("Harbour Bells"), "{second}");
+        assert!(!second.contains("More results"), "{second}");
+        let year = page_of(&s, "admin", &format!("/ui/search?q={several}%202018")).await;
+        let at = |body: &str, name: &str| body.find(name).unwrap_or(usize::MAX);
+        assert!(at(&year, "Harbour Master") < usize::MAX, "{year}");
+        assert!(!year.contains("Harbour Lights"), "{year}");
+        let number = page_of(&s, "admin", &format!("/ui/search?q={}", imdb_of(301))).await;
+        assert!(number.contains("Harbour Master"), "{number}");
+        assert_eq!(number.matches("<article").count(), 1, "{number}");
+        let unknown = page_of(&s, "admin", "/ui/search?q=tt0000999").await;
+        assert!(
+            unknown.contains("Nothing matches that number."),
+            "{unknown}"
+        );
+        let asked = s.stubs.tmdb.seen();
+        for part in [
+            "/search/movie?api_key=k&query=harbour&page=2",
+            "primary_release_year=2018",
+            "first_air_date_year=2018",
+            "/find/tt0000301?",
+        ] {
+            assert!(asked.iter().any(|a| a.contains(part)), "{part}: {asked:?}");
+        }
     }
 
     /// The ended show is in a state that lasts: its entry counts from setup, after the plays, so

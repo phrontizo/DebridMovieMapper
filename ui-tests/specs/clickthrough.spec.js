@@ -28,10 +28,12 @@
 // the browser stopped or cancelled, or the content security policy refuses anything while it is
 // pressed, when a request goes to any address but loopback, which the route below and the
 // browsers' proxy refuse before it leaves, and when the page it leads to says nothing of what its
-// words promise ([`LEADS_TO`]). Since the walk presses a page whose images have all loaded, a
-// poster request that fails is the page's, in every engine. A press that is refused for a
-// reason the page gives is kept and does not fail; nor does a link that leaves the pages, which is
-// kept with where it leads and never followed.
+// words promise ([`LEADS_TO`]). One poster is let through: the household's `missing.jpg`
+// ([`BROKEN_POSTER`]), which answers 404 on purpose, so that a page shows a poster whose address
+// fails. Since the walk presses a page whose images have all loaded or failed, any other poster
+// request that fails is the page's, in every engine. A press that is refused for a reason the page
+// gives is kept and does not fail; nor does a link that leaves the pages, which is kept with where
+// it leads and never followed.
 import { test, expect } from '@playwright/test';
 import { BROKEN_POSTER } from '../lib/pages.js';
 import { keepPart } from '../lib/record.js';
@@ -127,6 +129,15 @@ const LEADS_TO = [
     says: 'shows what is available',
     when: (c) => c.kind === 'link' && /[?&]check=1(&|$)/.test(c.path),
     holds: (a) => a.availability.some((t) => t && t !== 'Check what can be fetched') || 'the box still offers its link',
+  },
+  {
+    // Task 12 of the follow-up fixes: "More results" reads one more of TMDB's pages and lands on
+    // the first title of it, a card the page before did not draw, with its top in the window.
+    says: 'shows more of what was found, at the first new title',
+    when: (c) => c.kind === 'link' && c.words === 'More results',
+    holds: (a, c, w) =>
+      (a.cards > w.before.cards && !!a.landed && a.landed.inWindow && !w.before.cardIds.includes(a.landed.id)) ||
+      `${w.before.cards} cards before and ${a.cards} after, landed on ${a.landed ? `${a.landed.id} at ${a.landed.top}` : 'no card'}`,
   },
   { says: 'shows the page it names', when: (c) => c.kind === 'link', holds: () => true },
   {

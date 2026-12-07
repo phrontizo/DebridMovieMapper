@@ -126,12 +126,13 @@ test('finding 36 of the follow-up: up to 48 rem "Menu" opens what else the bar h
 
 // Fix round 1 (F-M3): a name may be 40 characters, and a name of one word must break inside the
 // open group rather than push the page sideways on a window of 320 pixels. The household's admin
-// adds a user of such a name on the users page, who then signs in.
+// adds a user of such a name, 40 characters, on the users page, who then signs in. "Sign out"
+// beside the name keeps its one line, where its form once shrank with the name and broke it in two
+// (task 12 of the follow-up fixes).
 test('finding 36 of the follow-up: a name of 40 characters in one word breaks in the open group at 320 pixels', async ({ page, context, isMobile }, testInfo) => {
   const h = await start('household');
   const name = 'Constantinopolitanischerdudelsackpfeifen';
   const password = 'password7';
-  expect(name).toHaveLength(40);
   await signIn(context, h, 'admin');
   await page.goto(at(h, '/ui/users'));
   await page.locator('#name').fill(name);
@@ -155,6 +156,8 @@ test('finding 36 of the follow-up: a name of 40 characters in one word breaks in
   expect(look.menu).toEqual({ drawn: true, open: true });
   expect(sideways, 'the page scrolls sideways by').toBe(0);
   expect(nameBox.x + nameBox.width, "the name's right edge").toBeLessThanOrEqual(320);
+  const signOut = look.controls.find((c) => c.words === 'Sign out');
+  expect(signOut?.lines, '"Sign out" runs on this many lines').toBe(1);
   for (const c of look.controls) expect(c.height, c.words).toBeGreaterThanOrEqual(TALL);
   for (const g of look.gaps) expect(g.gap, g.between.join(' and ')).toBeGreaterThanOrEqual(APART);
 });

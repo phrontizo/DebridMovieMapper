@@ -3405,29 +3405,37 @@ impl Store {
         self.put_json(TITLES_TABLE, key, &rec, "title").await
     }
 
-    /// Write `rec` as the title's record only while it has none, in one write transaction, and say
-    /// whether it wrote. A record that exists, even one written a moment ago by a refresh, is left
-    /// as it is. The search page stores its stubs with it.
-    pub async fn put_title_if_absent(
+    /// Write each record as its title's record only while the title has none, all in one write
+    /// transaction, and say how many it wrote. A record that exists, even one written a moment ago
+    /// by a refresh, is left as it is, and a title named twice gets its first record. The search
+    /// page stores its stubs with it, up to 400 for one view, so one commit serves them all.
+    pub async fn put_titles_if_absent(
         &self,
-        media_type: crate::vfs::MediaType,
-        tmdb_id: u64,
-        rec: TitleRecord,
-    ) -> Result<bool, AppError> {
-        let key = title_key(&media_type, tmdb_id);
-        let bytes = serde_json::to_vec(&rec).map_err(json_err)?;
+        records: Vec<((crate::vfs::MediaType, u64), TitleRecord)>,
+    ) -> Result<usize, AppError> {
+        if records.is_empty() {
+            return Ok(0);
+        }
+        let rows = records
+            .into_iter()
+            .map(|((media_type, tmdb_id), rec)| {
+                Ok((title_key(&media_type, tmdb_id), serde_json::to_vec(&rec)?))
+            })
+            .collect::<Result<Vec<(String, Vec<u8>)>, serde_json::Error>>()
+            .map_err(json_err)?;
         let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<bool, redb::Error> {
+        let result = tokio::task::spawn_blocking(move || -> Result<usize, redb::Error> {
             let txn = db.begin_write()?;
-            let wrote = {
+            let mut wrote = 0;
+            {
                 let mut table = txn.open_table(TITLES_TABLE)?;
-                if table.get(key.as_str())?.is_some() {
-                    false
-                } else {
-                    table.insert(key.as_str(), bytes.as_slice())?;
-                    true
+                for (key, bytes) in &rows {
+                    if table.get(key.as_str())?.is_none() {
+                        table.insert(key.as_str(), bytes.as_slice())?;
+                        wrote += 1;
+                    }
                 }
-            };
+            }
             txn.commit()?;
             Ok(wrote)
         })
@@ -7670,29 +7678,57 @@ mod tests {
         }
     }
 
-    /// `put_title_if_absent` writes a record only for a title with none, in one transaction, and
-    /// says whether it wrote; a record that exists stays as it is.
+    /// `put_titles_if_absent` writes, in one transaction, a record only for each title with none,
+    /// and says how many it wrote; a record that exists stays as it is, and a title named twice is
+    /// written once, from its first record.
     #[tokio::test]
-    async fn put_title_if_absent_writes_only_a_missing_record() {
+    async fn put_titles_if_absent_writes_only_the_missing_records() {
         let st = Store::in_memory();
-        assert!(st
-            .put_title_if_absent(MediaType::Movie, 1, bare_title("stub"))
-            .await
-            .unwrap());
+        assert_eq!(
+            st.put_titles_if_absent(vec![((MediaType::Movie, 1), bare_title("stub"))])
+                .await
+                .unwrap(),
+            1
+        );
         let mut full = bare_title("Full");
         full.fetched_at = 99;
         st.put_title(MediaType::Movie, 2, full.clone())
             .await
             .unwrap();
-        assert!(!st
-            .put_title_if_absent(MediaType::Movie, 2, bare_title("stub"))
-            .await
-            .unwrap());
-        assert_eq!(st.get_title(MediaType::Movie, 2).await, Some(full));
+        assert_eq!(
+            st.put_titles_if_absent(vec![((MediaType::Movie, 2), bare_title("stub"))])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(st.get_title(MediaType::Movie, 2).await, Some(full.clone()));
         assert_eq!(
             st.get_title(MediaType::Movie, 1).await,
             Some(bare_title("stub"))
         );
+        // Several at once: the film with a record keeps it, the film and the show of the same id
+        // with none each get theirs, and the show named twice keeps its first.
+        assert_eq!(
+            st.put_titles_if_absent(vec![
+                ((MediaType::Movie, 2), bare_title("again")),
+                ((MediaType::Movie, 3), bare_title("film 3")),
+                ((MediaType::Show, 3), bare_title("show 3")),
+                ((MediaType::Show, 3), bare_title("show 3 again")),
+            ])
+            .await
+            .unwrap(),
+            2
+        );
+        assert_eq!(st.get_title(MediaType::Movie, 2).await, Some(full));
+        assert_eq!(
+            st.get_title(MediaType::Movie, 3).await,
+            Some(bare_title("film 3"))
+        );
+        assert_eq!(
+            st.get_title(MediaType::Show, 3).await,
+            Some(bare_title("show 3"))
+        );
+        assert_eq!(st.put_titles_if_absent(Vec::new()).await.unwrap(), 0);
     }
 
     /// The daily prune deletes a title record nothing names. Each of the five references keeps

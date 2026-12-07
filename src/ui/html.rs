@@ -1939,7 +1939,7 @@ mod tests {
     /// screen, and 44 on a narrow screen or under a finger, two tokens of their own. The size comes
     /// from a least height, which only those two tokens give, and from padding, never from larger
     /// text. Two buttons on one card or in one line of a box are 8 pixels apart, and so are the rows
-    /// the admin's navigation wraps into.
+    /// of the bar, should a long name make it wrap.
     #[test]
     fn everything_that_can_be_pressed_is_32_pixels_high_and_44_for_a_thumb() {
         let light = tokens(false);

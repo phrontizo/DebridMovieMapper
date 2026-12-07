@@ -66,6 +66,22 @@ where
 struct TmdbResponse {
     #[serde(default, deserialize_with = "deserialize_lenient_results")]
     pub results: Vec<TmdbSearchResult>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub total_pages: u32,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub total_results: u64,
+}
+
+/// One page of TMDB's answer to a search: its titles, in TMDB's order, and how much there is in
+/// all. TMDB answers 20 titles a page. An answer that gives no totals counts as 0 pages and 0
+/// titles, so no further page is known of.
+#[derive(Debug, Clone, Default)]
+pub struct SearchPage {
+    pub results: Vec<TmdbSearchResult>,
+    /// How many pages TMDB has of this search.
+    pub total_pages: u32,
+    /// How many titles match, over every page.
+    pub total_results: u64,
 }
 
 /// The outcome of a TMDB search. `Results` (possibly empty) is a genuine answer — an empty vec is a
@@ -336,29 +352,49 @@ impl TmdbClient {
     }
 
     pub async fn search_movie(&self, query: &str, year: Option<&str>) -> SearchOutcome {
-        let url = format!("{}/search/movie", self.base_url);
-        let mut params = vec![("query", query)];
-        let year_string;
-        if let Some(y) = year {
-            year_string = y.to_string();
-            params.push(("primary_release_year", &year_string));
-        }
-        self.search(&url, params).await
+        self.search_page(crate::vfs::MediaType::Movie, query, year, 1)
+            .await
+            .map_or(SearchOutcome::Unavailable, |page| {
+                SearchOutcome::Results(page.results)
+            })
     }
 
     pub async fn search_tv(&self, query: &str, year: Option<&str>) -> SearchOutcome {
-        let url = format!("{}/search/tv", self.base_url);
-        let mut params = vec![("query", query)];
-        let year_string;
-        if let Some(y) = year {
-            year_string = y.to_string();
-            params.push(("first_air_date_year", &year_string));
+        self.search_page(crate::vfs::MediaType::Show, query, year, 1)
+            .await
+            .map_or(SearchOutcome::Unavailable, |page| {
+                SearchOutcome::Results(page.results)
+            })
+    }
+
+    /// Page `page` of a search for films or shows, with `year` in the kind's own year filter
+    /// (`primary_release_year` for a film, `first_air_date_year` for a show), and TMDB's totals.
+    /// The first page is asked for with no page number, as TMDB numbers from 1. `None` when the
+    /// request failed, as [`SearchOutcome::Unavailable`] is.
+    pub async fn search_page(
+        &self,
+        kind: crate::vfs::MediaType,
+        query: &str,
+        year: Option<&str>,
+        page: u32,
+    ) -> Option<SearchPage> {
+        let (path, year_filter) = match kind {
+            crate::vfs::MediaType::Movie => ("movie", "primary_release_year"),
+            crate::vfs::MediaType::Show => ("tv", "first_air_date_year"),
+        };
+        let url = format!("{}/search/{path}", self.base_url);
+        let mut params = vec![("query", query.to_string())];
+        if let Some(year) = year {
+            params.push((year_filter, year.to_string()));
+        }
+        if page > 1 {
+            params.push(("page", page.to_string()));
         }
         self.search(&url, params).await
     }
 
     /// A search at `url` with `params`, the key sent first.
-    async fn search(&self, url: &str, params: Vec<(&str, &str)>) -> SearchOutcome {
+    async fn search(&self, url: &str, params: Vec<(&str, String)>) -> Option<SearchPage> {
         match self
             .fetch_with_retry::<TmdbResponse>(|key| {
                 self.client
@@ -368,14 +404,18 @@ impl TmdbClient {
             })
             .await
         {
-            Ok(resp) => SearchOutcome::Results(resp.results),
+            Ok(resp) => Some(SearchPage {
+                results: resp.results,
+                total_pages: resp.total_pages,
+                total_results: resp.total_results,
+            }),
             Err(e) => {
                 // A failed request is NOT "no match" — surface it as `Unavailable` so `identify_name`
                 // stops issuing further doomed fallback searches during a TMDB outage, and flag it to
                 // a `track_search_failures` caller (outside one, there is nothing to flag).
                 error!("TMDB search failed: {}", e.without_url());
                 let _ = SEARCH_FAILED.try_with(|failed| failed.set(true));
-                SearchOutcome::Unavailable
+                None
             }
         }
     }
@@ -385,6 +425,25 @@ impl TmdbClient {
         &self,
         imdb_id: &str,
     ) -> Result<Option<(u64, crate::vfs::MediaType)>, reqwest::Error> {
+        Ok(self
+            .find(imdb_id)
+            .await?
+            .and_then(|v| parse_find_response(&v)))
+    }
+
+    /// The film or show TMDB's find gives for an IMDB id (`tt…`), as a search would give it: its
+    /// id, name, date, poster and overview, which draw a card with no other request. A film wins
+    /// over a show, as in [`Self::find_by_imdb`]. `Ok(None)` when TMDB knows no title for the id,
+    /// and, without a request, when the id is malformed.
+    pub async fn find_title_by_imdb(
+        &self,
+        imdb_id: &str,
+    ) -> Result<Option<(crate::vfs::MediaType, TmdbSearchResult)>, reqwest::Error> {
+        Ok(self.find(imdb_id).await?.and_then(|v| parse_find_title(&v)))
+    }
+
+    /// TMDB's `/find` answer for an IMDB id, or `Ok(None)` without a request for a malformed one.
+    async fn find(&self, imdb_id: &str) -> Result<Option<serde_json::Value>, reqwest::Error> {
         // Refuse a malformed id rather than interpolate it into the path: TMDB /find is IMDB-keyed
         // (`tt<digits>`), so a non-conforming value can only produce a failed request anyway.
         if !is_well_formed_imdb_id(imdb_id) {
@@ -395,14 +454,13 @@ impl TmdbClient {
             return Ok(None);
         }
         let url = format!("{}/find/{}", self.base_url, imdb_id);
-        let v = self
-            .fetch_with_retry::<serde_json::Value>(|key| {
-                self.client
-                    .get(&url)
-                    .query(&[("api_key", key), ("external_source", "imdb_id")])
-            })
-            .await?;
-        Ok(parse_find_response(&v))
+        self.fetch_with_retry::<serde_json::Value>(|key| {
+            self.client
+                .get(&url)
+                .query(&[("api_key", key), ("external_source", "imdb_id")])
+        })
+        .await
+        .map(Some)
     }
 
     /// Fetch a title's [`TitleDetails`] (title, year, original + spoken languages) for a TMDB id.
@@ -746,6 +804,22 @@ pub(crate) fn parse_find_response(v: &serde_json::Value) -> Option<(u64, crate::
         return Some((id, crate::vfs::MediaType::Show));
     }
     None
+}
+
+/// Parse TMDB `/find/{imdb_id}?external_source=imdb_id` into the title it names, as a search
+/// result: the first of `movie_results`, else the first of `tv_results`. A row that does not
+/// decode as a search result counts as none.
+fn parse_find_title(v: &serde_json::Value) -> Option<(crate::vfs::MediaType, TmdbSearchResult)> {
+    [
+        ("movie_results", crate::vfs::MediaType::Movie),
+        ("tv_results", crate::vfs::MediaType::Show),
+    ]
+    .into_iter()
+    .find_map(|(key, kind)| {
+        let first = v.get(key)?.as_array()?.first()?;
+        let result = serde_json::from_value::<TmdbSearchResult>(first.clone()).ok()?;
+        Some((kind, result))
+    })
 }
 
 /// Parse `/{type}/{id}/external_ids` into the IMDB id (non-empty).
@@ -1772,6 +1846,143 @@ mod tests {
         // Well-formed ids pass the shape gate (this asserts the guard, not the network round-trip).
         assert!(is_well_formed_imdb_id("tt0111161"));
         assert!(is_well_formed_imdb_id("tt15239678"));
+    }
+
+    /// A page of a search carries TMDB's totals beside its titles. The first page is asked for
+    /// with no page number, as identification has always asked, and a later one by its number; a
+    /// year goes to each kind's own filter. A search TMDB does not answer gives no page, and counts
+    /// as a failed search.
+    #[tokio::test]
+    async fn a_search_page_reads_tmdbs_totals_and_asks_for_a_later_page_by_number() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let server = spawn(vec![
+            (
+                "/search/movie?api_key=k&query=Family",
+                Reply::json(
+                    r#"{"page":1,"total_pages":151,"total_results":3004,
+                    "results":[{"id":1,"title":"Family One"},{"id":2,"title":"Family Two"}]}"#,
+                ),
+            ),
+            (
+                "/search/movie?api_key=k&query=Family&page=3",
+                Reply::json(
+                    r#"{"page":3,"total_pages":151,"total_results":3004,
+                    "results":[{"id":41,"title":"Family Forty-One"}]}"#,
+                ),
+            ),
+            (
+                "/search/movie?api_key=k&query=Family&primary_release_year=2024",
+                Reply::json(
+                    r#"{"page":1,"total_pages":8,"total_results":146,
+                    "results":[{"id":979356,"title":"Family"}]}"#,
+                ),
+            ),
+            (
+                "/search/tv?api_key=k&query=Family&first_air_date_year=2024&page=2",
+                Reply::json(r#"{"page":2,"total_pages":2,"total_results":27,"results":[]}"#),
+            ),
+            (
+                "/search/tv?api_key=k&query=Old",
+                Reply::json(r#"{"results":[{"id":5,"name":"Old Show"}]}"#),
+            ),
+        ])
+        .await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+
+        let first = tmdb
+            .search_page(MediaType::Movie, "Family", None, 1)
+            .await
+            .expect("an answer");
+        assert_eq!((first.total_pages, first.total_results), (151, 3004));
+        let ids: Vec<u64> = first.results.iter().map(|r| r.id).collect();
+        assert_eq!(ids, [1, 2]);
+        let third = tmdb
+            .search_page(MediaType::Movie, "Family", None, 3)
+            .await
+            .expect("an answer");
+        assert_eq!(third.results[0].title, "Family Forty-One");
+        let year = tmdb
+            .search_page(MediaType::Movie, "Family", Some("2024"), 1)
+            .await
+            .expect("an answer");
+        assert_eq!((year.total_pages, year.total_results), (8, 146));
+        assert_eq!(year.results[0].id, 979356);
+        let shows = tmdb
+            .search_page(MediaType::Show, "Family", Some("2024"), 2)
+            .await
+            .expect("an answer");
+        assert_eq!((shows.total_pages, shows.total_results), (2, 27));
+        // An answer without TMDB's totals has none: no further page is known of.
+        let bare = tmdb
+            .search_page(MediaType::Show, "Old", None, 1)
+            .await
+            .expect("an answer");
+        assert_eq!((bare.total_pages, bare.total_results), (0, 0));
+        assert_eq!(bare.results[0].title, "Old Show");
+
+        let (none, failed) =
+            track_search_failures(tmdb.search_page(MediaType::Show, "Nobody", None, 1)).await;
+        assert!(none.is_none());
+        assert!(failed, "an unanswered page is a failed search");
+        assert_eq!(server.requests().len(), 6, "{:?}", server.requests());
+    }
+
+    /// `find_title_by_imdb` asks TMDB's find once and gives the film or show it names, with what a
+    /// card needs: its name, date, poster and overview. A film wins over a show, a number TMDB
+    /// knows no title for gives none, and a malformed one is refused without a request.
+    #[tokio::test]
+    async fn find_title_by_imdb_gives_the_title_a_number_names() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let server = spawn(vec![
+            (
+                "/find/tt30334316?api_key=k&external_source=imdb_id",
+                Reply::json(
+                    r#"{"movie_results":[{"id":1686046,"title":"Aval","release_date":"2026-01-30",
+                    "poster_path":"/aval.jpg","overview":"A film.","popularity":0.19}],
+                    "person_results":[],"tv_results":[],"tv_episode_results":[]}"#,
+                ),
+            ),
+            (
+                "/find/tt0944947?api_key=k&external_source=imdb_id",
+                Reply::json(
+                    r#"{"movie_results":[],"tv_results":[{"id":1399,"name":"Game of Thrones",
+                    "first_air_date":"2011-04-17","poster_path":"/got.jpg"}]}"#,
+                ),
+            ),
+            (
+                "/find/tt0000002?api_key=k&external_source=imdb_id",
+                Reply::json(r#"{"movie_results":[],"person_results":[{"id":3}],"tv_results":[]}"#),
+            ),
+        ])
+        .await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let (kind, film) = tmdb
+            .find_title_by_imdb("tt30334316")
+            .await
+            .unwrap()
+            .expect("a film");
+        assert_eq!(kind, MediaType::Movie);
+        assert_eq!((film.id, film.title.as_str()), (1686046, "Aval"));
+        assert_eq!(film.release_date.as_deref(), Some("2026-01-30"));
+        assert_eq!(film.poster_path.as_deref(), Some("/aval.jpg"));
+        assert_eq!(film.overview.as_deref(), Some("A film."));
+        let (kind, show) = tmdb
+            .find_title_by_imdb("tt0944947")
+            .await
+            .unwrap()
+            .expect("a show");
+        assert_eq!(kind, MediaType::Show);
+        assert_eq!((show.id, show.title.as_str()), (1399, "Game of Thrones"));
+        assert_eq!(show.release_date.as_deref(), Some("2011-04-17"));
+        assert!(tmdb
+            .find_title_by_imdb("tt0000002")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(tmdb.find_title_by_imdb("tt12a").await.unwrap().is_none());
+        // A number TMDB answers with an error is an error, not "no such title".
+        assert!(tmdb.find_title_by_imdb("tt0000003").await.is_err());
+        assert_eq!(server.requests().len(), 4, "{:?}", server.requests());
     }
 
     #[test]

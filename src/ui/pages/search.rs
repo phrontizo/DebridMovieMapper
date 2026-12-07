@@ -1,4 +1,11 @@
-//! The search page: a form, and TMDB's results for movies and shows through the shared title list.
+//! The search page: a form, and TMDB's results for films and shows through the shared title list.
+//!
+//! What was typed is searched for as text, films and shows, and shown in TMDB's own order: inside
+//! each kind TMDB's, the two taken in turn by their place. When it ends in a year, the words before
+//! the year are searched for in that year as well, with TMDB's year filter, and those results come
+//! first. An IMDB number, alone or in an address, shows the title TMDB's find gives for it instead.
+//! The address's `pages` says how many of TMDB's pages of 20 each search reads, up to five, and
+//! "More results" under the list leads to one more.
 //!
 //! The page changes no list. Each card's add button posts to the list route and comes back here,
 //! where the page says what the change did.
@@ -6,31 +13,48 @@
 //! its page and poster work and the first use of the title fetches it afresh. A record that exists
 //! is never written over.
 
-use super::message;
+use super::{message, thousands};
 use crate::store::Store;
 use crate::titles::TitleRecord;
-use crate::tmdb_client::{SearchOutcome, TmdbSearchResult};
+use crate::tmdb_client::{is_well_formed_imdb_id, SearchPage, TmdbClient, TmdbSearchResult};
 use crate::ui::html::{layout, place_notice, title_list, view_switch, Nav, Notice};
-use crate::ui::http::{page, Form};
+use crate::ui::http::{card_id, page, Form};
 use crate::ui::model::{load_library, poster_file, reason_text, Card, CardStatus, Library};
 use crate::ui::Ctx;
 use crate::vfs::MediaType;
 use dav_server::body::Body;
+use futures_util::future::join_all;
 use hyper::{Request, Response, StatusCode};
 use maud::{html, Markup};
+use std::collections::HashSet;
 use tracing::warn;
 
 /// The most characters of a query that are used.
 const MAX_QUERY_CHARS: usize = 100;
 
-/// The most results shown.
-const MAX_RESULTS: usize = 20;
+/// The most of TMDB's pages a search reads for one view. Five pages of the four searches a query
+/// with a year makes are 20 requests, which the client paces 100 ms apart.
+const MAX_PAGES: u32 = 5;
 
-/// What the page says when either search failed: TMDB answered with an error or not at all.
+/// The first year a query can end in, and how many years past the request's own a year can be.
+const FIRST_YEAR: i32 = 1900;
+const YEARS_AHEAD: i32 = 5;
+
+/// What the page says when a search failed: TMDB answered with an error or not at all.
 const UNAVAILABLE: &str = "Search got no answer from TMDB. Try again in a minute.";
 
-/// What the page says when both searches answered with nothing.
-const NO_MATCH: &str = "Nothing matches that. Try the title in its original language.";
+/// What the page says when every search answered with nothing.
+const NO_MATCH: &str =
+    "Nothing matches that. Try the title in its original language, or add the year it came out.";
+
+/// What the page says when TMDB knows no title for an IMDB number.
+const NO_NUMBER_MATCH: &str = "Nothing matches that number.";
+
+/// The hint under the box.
+const HINT: &str = "A year after the title narrows the search: Aval 2026.";
+
+/// The kinds each search asks for, in the order their results are taken in turn.
+const KINDS: [MediaType; 2] = [MediaType::Movie, MediaType::Show];
 
 pub(crate) fn is_search_path(path: &str) -> bool {
     path == "/ui/search"
@@ -47,6 +71,55 @@ fn query_of(raw: Option<&str>) -> String {
     query.trim_end().to_string()
 }
 
+/// How many of TMDB's pages each search reads: the address's `pages`, from 1 to [`MAX_PAGES`],
+/// and 1 when it is absent, out of range or no number.
+fn pages_of(raw: Option<&str>) -> u32 {
+    raw.and_then(|p| p.parse().ok())
+        .filter(|p| (1..=MAX_PAGES).contains(p))
+        .unwrap_or(1)
+}
+
+/// The IMDB title number a query is, or the first one an address holds, as TMDB's find takes it
+/// (`tt` and digits). A query with a space in it is words, and a number of another shape is none.
+fn imdb_number(query: &str) -> Option<&str> {
+    if query.contains(char::is_whitespace) {
+        return None;
+    }
+    if is_well_formed_imdb_id(query) {
+        return Some(query);
+    }
+    if !query.contains('/') {
+        return None;
+    }
+    query
+        .split(['/', '?', '#', '&', '='])
+        .find(|part| is_well_formed_imdb_id(part))
+}
+
+/// The words before a year a query ends in, and the year: four digits, alone or in round
+/// brackets, after at least one other word, from [`FIRST_YEAR`] to [`YEARS_AHEAD`] years past
+/// the year of `now`. "Family 2024" and "Aval (2026)" end in one; "Blade Runner 2049" does not,
+/// until 2044.
+fn year_search(query: &str, now: u64) -> Option<(String, String)> {
+    let (words, last) = query.rsplit_once(char::is_whitespace)?;
+    let words = words.trim_end();
+    if !words.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    let year = last
+        .strip_prefix('(')
+        .and_then(|y| y.strip_suffix(')'))
+        .unwrap_or(last);
+    if year.len() != 4 || !year.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let number: i32 = year.parse().ok()?;
+    let this_year: i32 = crate::titles::utc_date(now).get(..4)?.parse().ok()?;
+    (FIRST_YEAR..=this_year + YEARS_AHEAD)
+        .contains(&number)
+        .then(|| (words.to_string(), year.to_string()))
+}
+
 /// The year in a TMDB date such as `2011-05-01`.
 fn year_of(date: Option<&str>) -> Option<String> {
     let year = date?.get(..4)?;
@@ -55,26 +128,199 @@ fn year_of(date: Option<&str>) -> Option<String> {
         .then(|| year.to_string())
 }
 
-/// A result and the type it was searched as, most popular first once merged.
+/// A result and the kind it was searched as.
 struct Hit {
     key: (MediaType, u64),
     result: TmdbSearchResult,
 }
 
-fn merged(movies: Vec<TmdbSearchResult>, shows: Vec<TmdbSearchResult>) -> Vec<Hit> {
-    let mut hits: Vec<Hit> = movies
-        .into_iter()
-        .map(|r| (MediaType::Movie, r))
-        .chain(shows.into_iter().map(|r| (MediaType::Show, r)))
-        .filter(|(_, r)| !r.title.trim().is_empty())
-        .map(|(media_type, result)| Hit {
-            key: (media_type, result.id),
+/// A search the page makes: for `words`, in `year` when one is given.
+struct Search {
+    words: String,
+    year: Option<String>,
+}
+
+/// The searches a query makes: for the words before a year it ends in, in that year, first, then
+/// for the words as typed.
+fn searches_of(query: &str, now: u64) -> Vec<Search> {
+    let mut searches = Vec::new();
+    if let Some((words, year)) = year_search(query, now) {
+        searches.push(Search {
+            words,
+            year: Some(year),
+        });
+    }
+    searches.push(Search {
+        words: query.to_string(),
+        year: None,
+    });
+    searches
+}
+
+/// The titles of one search, films and shows taken in turn by their place: the first film, the
+/// first show, the second film, and so on, and the rest of the longer list after the shorter one
+/// runs out.
+fn in_turn(films: Vec<TmdbSearchResult>, shows: Vec<TmdbSearchResult>) -> Vec<Hit> {
+    let hit = |media_type: MediaType| {
+        move |result: TmdbSearchResult| Hit {
+            key: (media_type.clone(), result.id),
             result,
-        })
+        }
+    };
+    let mut films = films.into_iter().map(hit(MediaType::Movie));
+    let mut shows = shows.into_iter().map(hit(MediaType::Show));
+    let mut hits = Vec::new();
+    loop {
+        let (film, show) = (films.next(), shows.next());
+        if film.is_none() && show.is_none() {
+            return hits;
+        }
+        hits.extend(film);
+        hits.extend(show);
+    }
+}
+
+/// What the searches of one view found.
+struct Found {
+    /// The titles to show, in order: each search's in turn, the year search's first, each title
+    /// once, at its first place, and none without a name.
+    hits: Vec<Hit>,
+    /// The sum of TMDB's totals of the searches made, films and shows: a title two searches
+    /// return counts twice.
+    total: u64,
+    /// Whether TMDB has a page past those read of any search.
+    further: bool,
+    /// The first title of the next page that the view does not show, for "More results" to land
+    /// on: from the first search that has a next page, when fewer than [`MAX_PAGES`] are read
+    /// and TMDB answered for it.
+    landing: Option<(MediaType, u64)>,
+}
+
+/// Read `pages` of TMDB's pages of each search, films and shows, through the client's own
+/// pacing: first the first page of each, at once, which gives TMDB's totals, then at once every
+/// further page each has, with the next page of the first search that has one. `None` when TMDB
+/// did not answer a page the view shows.
+async fn read_searches(tmdb: &TmdbClient, searches: &[Search], pages: u32) -> Option<Found> {
+    // In the order of [`KINDS`]: `streams[2 * s]` is search `s` for films, and the one after it
+    // the same search for shows.
+    let streams: Vec<(&Search, MediaType)> = searches
+        .iter()
+        .flat_map(|search| KINDS.map(|kind| (search, kind)))
         .collect();
-    hits.sort_by(|a, b| b.result.popularity.total_cmp(&a.result.popularity));
-    hits.truncate(MAX_RESULTS);
-    hits
+    let ask = |at: usize, page: u32| {
+        let (search, kind) = &streams[at];
+        tmdb.search_page(kind.clone(), &search.words, search.year.as_deref(), page)
+    };
+    let firsts: Vec<SearchPage> = join_all((0..streams.len()).map(|at| ask(at, 1)))
+        .await
+        .into_iter()
+        .collect::<Option<_>>()?;
+    let later: Vec<(usize, u32)> = firsts
+        .iter()
+        .enumerate()
+        .flat_map(|(at, first)| (2..=pages.min(first.total_pages)).map(move |page| (at, page)))
+        .collect();
+    let further = |at: &usize| firsts[*at].total_pages > pages;
+    let next: Vec<usize> = if pages < MAX_PAGES {
+        (0..searches.len())
+            .map(|s| [2 * s, 2 * s + 1])
+            .find(|pair| pair.iter().any(further))
+            .map(|pair| pair.into_iter().filter(further).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let (later_pages, next_pages) = tokio::join!(
+        join_all(later.iter().map(|(at, page)| ask(*at, *page))),
+        join_all(next.iter().map(|at| ask(*at, pages + 1))),
+    );
+    let mut results: Vec<Vec<TmdbSearchResult>> = Vec::with_capacity(streams.len());
+    let mut total = 0;
+    for first in firsts.iter() {
+        total += first.total_results;
+        results.push(first.results.clone());
+    }
+    for ((at, _), page) in later.iter().zip(later_pages) {
+        results[*at].extend(page?.results);
+    }
+    let mut seen = HashSet::new();
+    let mut hits = Vec::new();
+    let mut results = results.into_iter();
+    while let (Some(films), Some(shows)) = (results.next(), results.next()) {
+        hits.extend(in_turn(films, shows));
+    }
+    hits.retain(|hit| !hit.result.title.trim().is_empty() && seen.insert(hit.key.clone()));
+    let landing = next_pages
+        .into_iter()
+        .collect::<Option<Vec<SearchPage>>>()
+        .and_then(|next_pages| {
+            let mut films = Vec::new();
+            let mut shows = Vec::new();
+            for (at, page) in next.iter().zip(next_pages) {
+                match streams[*at].1 {
+                    MediaType::Movie => films = page.results,
+                    MediaType::Show => shows = page.results,
+                }
+            }
+            in_turn(films, shows)
+                .into_iter()
+                .find(|hit| !hit.result.title.trim().is_empty() && !seen.contains(&hit.key))
+                .map(|hit| hit.key)
+        });
+    Some(Found {
+        hits,
+        total,
+        further: (0..firsts.len()).any(|at| further(&at)),
+        landing,
+    })
+}
+
+/// The address of the search for `query` that reads `pages` of TMDB's pages, which a card's way
+/// back and "More results" lead to: the query percent-encoded, and `pages` only past the first.
+fn search_address(query: &str, pages: u32) -> String {
+    let encoded: String = form_urlencoded::byte_serialize(query.as_bytes()).collect();
+    if pages > 1 {
+        format!("/ui/search?q={encoded}&pages={pages}")
+    } else {
+        format!("/ui/search?q={encoded}")
+    }
+}
+
+/// What stands under the list while TMDB has more than the view shows: a line that counts the
+/// cards against TMDB's totals, and "More results", which leads to one page more and lands on
+/// the first new title, while fewer than [`MAX_PAGES`] are read. With five read, the line says
+/// so, and asks for the year when the query had none.
+fn more_markup(query: &str, pages: u32, found: &Found, with_year: bool) -> Markup {
+    if !found.further {
+        return html! {};
+    }
+    let shown = found.hits.len() as u64;
+    // The sum can be short of the cards only when an answer gave no totals.
+    let total = thousands(found.total.max(shown));
+    let shown = thousands(shown);
+    let more = (pages < MAX_PAGES).then(|| {
+        let mut href = search_address(query, pages + 1);
+        if let Some(title) = &found.landing {
+            href.push('#');
+            href.push_str(&card_id(title));
+        }
+        href
+    });
+    let count = match (&more, with_year) {
+        (Some(_), _) => format!("Showing {shown} of {total} titles that match."),
+        (None, true) => format!("Showing the first {shown} of {total} titles that match."),
+        (None, false) => format!(
+            "Showing the first {shown} of {total} titles that match. Add the year to narrow the search."
+        ),
+    };
+    html! {
+        div.more {
+            p.count { (count) }
+            @if let Some(href) = more {
+                p.alone { a href=(href) { "More results" } }
+            }
+        }
+    }
 }
 
 /// Write a record for each hit that has none, and say whether any was written. A record that
@@ -82,27 +328,31 @@ fn merged(movies: Vec<TmdbSearchResult>, shows: Vec<TmdbSearchResult>) -> Vec<Hi
 /// so a stub never replaces a record a refresh wrote meanwhile. A failed write is logged, and the
 /// page still shows the result.
 async fn store_stubs(store: &Store, hits: &[Hit]) -> bool {
-    let mut wrote = false;
-    for hit in hits {
-        let (media_type, id) = hit.key.clone();
-        let r = &hit.result;
-        let stub = TitleRecord {
-            title: r.title.trim().to_string(),
-            year: year_of(r.release_date.as_deref()),
-            status: None,
-            overview: r.overview.clone().unwrap_or_default(),
-            poster_path: r.poster_path.clone(),
-            imdb_id: None,
-            episode_count: None,
-            fetched_at: 0,
-            ..Default::default()
-        };
-        match store.put_title_if_absent(media_type, id, stub).await {
-            Ok(written) => wrote |= written,
-            Err(e) => warn!("A search result's title record could not be stored: {e}"),
+    let stubs = hits
+        .iter()
+        .map(|hit| {
+            let r = &hit.result;
+            let stub = TitleRecord {
+                title: r.title.trim().to_string(),
+                year: year_of(r.release_date.as_deref()),
+                status: None,
+                overview: r.overview.clone().unwrap_or_default(),
+                poster_path: r.poster_path.clone(),
+                imdb_id: None,
+                episode_count: None,
+                fetched_at: 0,
+                ..Default::default()
+            };
+            (hit.key.clone(), stub)
+        })
+        .collect();
+    match store.put_titles_if_absent(stubs).await {
+        Ok(written) => written > 0,
+        Err(e) => {
+            warn!("The search results' title records could not be stored: {e}");
+            false
         }
     }
-    wrote
 }
 
 /// The card for a hit: the library's when it knows the title, with the viewer's progress when they
@@ -136,8 +386,9 @@ fn form(query: &str) -> Markup {
         // A search asks TMDB, so the button says so while it waits (finding 6).
         form method="get" action="/ui/search" role="search" class="search" data-busy="Searching…" {
             label for="q" { "Search for a film or show" }
-            input #q type="search" name="q" value=(query) maxlength="100" autofocus;
+            input #q type="search" name="q" value=(query) maxlength="100" aria-describedby="q-hint" autofocus;
             button.primary type="submit" { "Search" }
+            p class="hint" id="q-hint" { (HINT) }
         }
     }
 }
@@ -203,21 +454,39 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         Err(e) => return library_unreadable(&ctx, &e),
     };
     let notice = super::watchlist::list_notice(&ctx, req.uri().query(), &library).await;
-    let tmdb = &ctx.app.tmdb_client;
-    let (movies, shows) = tokio::join!(
-        tmdb.search_movie(&query, None),
-        tmdb.search_tv(&query, None)
-    );
-    let (SearchOutcome::Results(movies), SearchOutcome::Results(shows)) = (movies, shows) else {
-        let notice = notice.map(|n| n.notice);
-        return search_page(
-            &ctx,
-            notice.as_ref(),
-            &query,
-            html! { p.problem { (UNAVAILABLE) } },
-        );
+    let pages = pages_of(form.as_ref().and_then(|f| f.get("pages")));
+    // The page with a sentence in place of results, and the notice under the heading.
+    let without_results = |notice: Option<crate::ui::html::TitleNotice>, said: Markup| {
+        search_page(&ctx, notice.map(|n| n.notice).as_ref(), &query, said)
     };
-    let hits = merged(movies, shows);
+    let tmdb = &ctx.app.tmdb_client;
+    let (hits, more, nothing) = if let Some(number) = imdb_number(&query) {
+        // A number names one title, so its card stands alone and no text search is made.
+        match tmdb.find_title_by_imdb(number).await {
+            Ok(found) => {
+                let hits: Vec<Hit> = found
+                    .filter(|(_, result)| !result.title.trim().is_empty())
+                    .map(|(kind, result)| Hit {
+                        key: (kind, result.id),
+                        result,
+                    })
+                    .into_iter()
+                    .collect();
+                (hits, html! {}, NO_NUMBER_MATCH)
+            }
+            Err(e) => {
+                warn!("The search page's find got no answer from TMDB: {e}");
+                return without_results(notice, html! { p.problem { (UNAVAILABLE) } });
+            }
+        }
+    } else {
+        let searches = searches_of(&query, ctx.now);
+        let Some(found) = read_searches(tmdb, &searches, pages).await else {
+            return without_results(notice, html! { p.problem { (UNAVAILABLE) } });
+        };
+        let more = more_markup(&query, pages, &found, searches.len() > 1);
+        (found.hits, more, NO_MATCH)
+    };
     if store_stubs(&ctx.app.store, &hits).await {
         // The library names a title it knows from the records, so read it again.
         library = match load_library(&ctx.app, &ctx.config, &ctx.user, ctx.now).await {
@@ -226,17 +495,10 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         };
     }
     if hits.is_empty() {
-        let notice = notice.map(|n| n.notice);
-        return search_page(
-            &ctx,
-            notice.as_ref(),
-            &query,
-            html! { p.dim { (NO_MATCH) } },
-        );
+        return without_results(notice, html! { p.dim { (nothing) } });
     }
     let cards: Vec<Card> = hits.iter().map(|hit| card_for(hit, &library)).collect();
-    let encoded: String = form_urlencoded::byte_serialize(query.as_bytes()).collect();
-    let back = format!("/ui/search?q={encoded}");
+    let back = search_address(&query, pages);
     // In the card of the change's title when the results hold it, else under the heading
     // (finding 42 of the follow-up).
     let (notice, in_card) = place_notice(notice, &cards);
@@ -247,6 +509,7 @@ pub(crate) async fn handle<B>(ctx: Ctx, req: Request<B>) -> Response<Body> {
         html! {
             div.toolbar { (view_switch()) }
             (title_list(&cards, &back, in_card.as_ref()))
+            (more)
         },
     )
 }
@@ -343,6 +606,244 @@ mod tests {
     const MOVIE: &str = r#"{"results":[{"id":10,"title":"Movie Hit","release_date":"2011-05-01","popularity":40.0,"poster_path":"/m.jpg","overview":"A movie."}]}"#;
     const SHOW: &str = r#"{"results":[{"id":20,"name":"Show Hit","first_air_date":"2015-03-02","popularity":90.0,"poster_path":"/s.jpg","overview":"A show."}]}"#;
 
+    /// A request TMDB received, read: its path, and for a search the words, the year of the kind's
+    /// own filter and the page asked for (1 when it names none).
+    struct Asked {
+        path: String,
+        query: Option<String>,
+        year: Option<String>,
+        page: u32,
+    }
+
+    impl Asked {
+        fn of(target: &str) -> Asked {
+            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+            let fields: Vec<(String, String)> = form_urlencoded::parse(query.as_bytes())
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            let field = |name: &str| {
+                fields
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.clone())
+            };
+            Asked {
+                path: path.to_string(),
+                query: field("query"),
+                year: field("primary_release_year").or(field("first_air_date_year")),
+                page: field("page").map_or(1, |p| p.parse().unwrap()),
+            }
+        }
+
+        /// Whether this is a search of `kind` for `words`, in `year`.
+        fn is(&self, kind: MediaType, words: &str, year: Option<&str>) -> bool {
+            let path = match kind {
+                MediaType::Movie => "/search/movie",
+                MediaType::Show => "/search/tv",
+            };
+            self.path == path
+                && self.query.as_deref() == Some(words)
+                && self.year.as_deref() == year
+        }
+    }
+
+    /// A fake TMDB that answers each request with `answer`'s JSON body, or 404 for `None`.
+    async fn tmdb_answering(
+        answer: impl Fn(&Asked) -> Option<String> + Send + Sync + 'static,
+    ) -> Loopback {
+        serve_fn(move |req| {
+            let target = req.split(' ').nth(1).unwrap_or_default();
+            match answer(&Asked::of(target)) {
+                Some(body) => Reply::json(200, body),
+                None => Reply::json(404, "{}"),
+            }
+        })
+        .await
+    }
+
+    /// One page of TMDB's answer to a search, shaped as TMDB shapes it: `rows` of (id, name,
+    /// year, popularity) as films or as shows, with TMDB's totals.
+    fn answer(
+        kind: MediaType,
+        page: u32,
+        total_pages: u32,
+        total_results: u64,
+        rows: &[(u64, &str, &str, f64)],
+    ) -> String {
+        let (name, original, date) = match kind {
+            MediaType::Movie => ("title", "original_title", "release_date"),
+            MediaType::Show => ("name", "original_name", "first_air_date"),
+        };
+        let results: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|(id, title, year, popularity)| {
+                serde_json::json!({
+                    "adult": false,
+                    "backdrop_path": null,
+                    "genre_ids": [18],
+                    "id": id,
+                    name: title,
+                    original: title,
+                    "original_language": "ml",
+                    "overview": format!("What happens in {title}."),
+                    "popularity": popularity,
+                    "poster_path": format!("/p{id}.jpg"),
+                    date: format!("{year}-04-12"),
+                    "vote_average": 6.5,
+                    "vote_count": 3,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "page": page,
+            "results": results,
+            "total_pages": total_pages,
+            "total_results": total_results,
+        })
+        .to_string()
+    }
+
+    /// `n` rows of a page, numbered from `first`, each of `kind`'s own name, from 1990 on, with a
+    /// popularity above 1.
+    fn rows(first: u64, n: u64, name: &str) -> Vec<(u64, String, String, f64)> {
+        (first..first + n)
+            .map(|id| {
+                (
+                    id,
+                    format!("{name} {id}"),
+                    (1990 + id % 30).to_string(),
+                    2.0 + id as f64 % 50.0,
+                )
+            })
+            .collect()
+    }
+
+    /// [`answer`] for rows [`rows`] made.
+    fn page_of(
+        kind: MediaType,
+        page: u32,
+        pages: u32,
+        total: u64,
+        rows: &[(u64, String, String, f64)],
+    ) -> String {
+        let rows: Vec<(u64, &str, &str, f64)> = rows
+            .iter()
+            .map(|(id, name, year, pop)| (*id, name.as_str(), year.as_str(), *pop))
+            .collect();
+        answer(kind, page, pages, total, &rows)
+    }
+
+    /// The ids of the cards a page draws, in order, as `m10` or `s20`.
+    fn card_ids(body: &str) -> Vec<String> {
+        let marker = r#"<a href="/ui/title/"#;
+        body.match_indices(r#"<h3 class="name">"#)
+            .map(|(at, _)| {
+                let rest = &body[at..];
+                let from = rest.find(marker).unwrap() + marker.len();
+                let (kind, rest) = rest[from..].split_once('/').unwrap();
+                let id: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                format!("{kind}{id}")
+            })
+            .collect()
+    }
+
+    /// The requests of searches TMDB received, as `movie <words> <year or -> p<page>`.
+    fn searches_asked(f: &Fixture) -> Vec<String> {
+        f.asked()
+            .iter()
+            .map(|t| Asked::of(t))
+            .filter(|a| a.path.starts_with("/search/"))
+            .map(|a| {
+                format!(
+                    "{} {} {} p{}",
+                    a.path.trim_start_matches("/search/"),
+                    a.query.unwrap_or_default(),
+                    a.year.unwrap_or_else(|| "-".into()),
+                    a.page
+                )
+            })
+            .collect()
+    }
+
+    /// TMDB's films "Family" of 2024, as its year filter gives them: 146 films on 8 pages, the
+    /// Malayalam film 979356, popularity 0.38, at place 12 of the first page, every other title
+    /// more popular. Its shows of that year: 27 on 2 pages, each more popular still. The text
+    /// search for the words as typed finds two films and no show.
+    fn family_2024(a: &Asked) -> Option<String> {
+        let mut films = rows(1, 20, "Family");
+        films[11] = (979356, "Family".into(), "2024".into(), 0.38);
+        if a.is(MediaType::Movie, "Family", Some("2024")) {
+            return Some(match a.page {
+                1 => page_of(MediaType::Movie, 1, 8, 146, &films),
+                n => page_of(
+                    MediaType::Movie,
+                    n,
+                    8,
+                    146,
+                    &rows(100 * u64::from(n), 20, "Family"),
+                ),
+            });
+        }
+        if a.is(MediaType::Show, "Family", Some("2024")) {
+            let shows: Vec<_> = rows(
+                500 + 20 * u64::from(a.page),
+                if a.page == 1 { 20 } else { 7 },
+                "Family Show",
+            )
+            .into_iter()
+            .map(|(id, n, y, p)| (id, n, y, p + 60.0))
+            .collect();
+            return Some(page_of(MediaType::Show, a.page, 2, 27, &shows));
+        }
+        if a.is(MediaType::Movie, "Family 2024", None) {
+            return Some(answer(
+                MediaType::Movie,
+                1,
+                1,
+                2,
+                &[
+                    (31, "Family 2024: The Reunion", "2024", 1.2),
+                    (979356, "Family", "2024", 0.38),
+                ],
+            ));
+        }
+        if a.is(MediaType::Show, "Family 2024", None) {
+            return Some(answer(MediaType::Show, 1, 0, 0, &[]));
+        }
+        None
+    }
+
+    /// TMDB's films "Aval": as typed, "Aval (2026)" matches nothing; in 2026, six films, the
+    /// Malayalam film 1686046, popularity 0.19, first; and as the one word, 20 films and 20 shows
+    /// on the first page, the film at place 10, the twentieth most popular title scoring 0.31.
+    fn aval(a: &Asked) -> Option<String> {
+        if a.is(MediaType::Movie, "Aval", Some("2026")) {
+            let mut films = vec![(1686046, "Aval".to_string(), "2026".to_string(), 0.19)];
+            films.extend(rows(41, 5, "Aval"));
+            return Some(page_of(MediaType::Movie, 1, 1, 6, &films));
+        }
+        if a.is(MediaType::Movie, "Aval", None) {
+            let mut films = rows(61, 20, "Aval");
+            films[9] = (1686046, "Aval".into(), "2026".into(), 0.19);
+            return Some(page_of(MediaType::Movie, 1, 3, 52, &films));
+        }
+        if a.is(MediaType::Show, "Aval", None) {
+            let shows: Vec<_> = rows(301, 20, "Aval Show")
+                .into_iter()
+                .enumerate()
+                .map(|(i, (id, n, y, _))| (id, n, y, 0.31 + i as f64))
+                .collect();
+            return Some(page_of(MediaType::Show, 1, 1, 20, &shows));
+        }
+        if a.path.starts_with("/search/") {
+            return Some(answer(MediaType::Movie, 1, 0, 0, &[]));
+        }
+        None
+    }
+
+    /// The words the page shows under its list while TMDB has more.
+    const MORE: &str = ">More results</a>";
+
     #[tokio::test]
     async fn an_empty_query_shows_the_form_and_asks_tmdb_nothing() {
         let f = fixture(fake_tmdb(Some(MOVIE), Some(SHOW)).await).await;
@@ -391,14 +892,16 @@ mod tests {
         assert!(f.asked().is_empty(), "{:?}", f.asked());
     }
 
+    /// The results come in TMDB's order inside each kind, films and shows taken in turn by their
+    /// place, whatever their popularity: the less popular film first here.
     #[tokio::test]
-    async fn results_from_both_searches_are_merged_by_popularity() {
+    async fn results_from_both_searches_come_in_tmdbs_order_films_and_shows_in_turn() {
         let f = fixture(fake_tmdb(Some(MOVIE), Some(SHOW)).await).await;
         let (status, body) = f.get("/ui/search?q=hit").await;
         assert_eq!(status, StatusCode::OK);
         let show = body.find("Show Hit").expect("the show");
         let movie = body.find("Movie Hit").expect("the movie");
-        assert!(show < movie, "the more popular show comes first: {body}");
+        assert!(movie < show, "the first film, then the first show: {body}");
         assert!(body.contains("(2015)") && body.contains("(2011)"), "{body}");
         assert!(
             body.contains(r#"value="hit""#),
@@ -411,28 +914,642 @@ mod tests {
         assert_eq!(f.asked().len(), 2);
     }
 
+    /// With films and shows of unequal number, each is taken in turn by its place until one runs
+    /// out, and the rest of the other follow in TMDB's order.
     #[tokio::test]
-    async fn only_the_twenty_most_popular_results_are_shown() {
-        let many: &'static str = Box::leak(
-            format!(
-                r#"{{"results":[{}]}}"#,
-                (1..=30)
-                    .map(|n| format!(r#"{{"id":{n},"title":"Film {n:02}","popularity":{n}.0}}"#))
-                    .collect::<Vec<_>>()
-                    .join(",")
+    async fn films_and_shows_of_unequal_number_are_taken_in_turn_until_one_runs_out() {
+        for (films, shows, want) in [
+            (3, 1, ["m1", "s11", "m2", "m3"]),
+            (1, 3, ["m1", "s11", "s12", "s13"]),
+        ] {
+            let f = fixture(
+                tmdb_answering(move |a| {
+                    if a.is(MediaType::Movie, "even", None) {
+                        Some(page_of(
+                            MediaType::Movie,
+                            1,
+                            1,
+                            films,
+                            &rows(1, films, "Film"),
+                        ))
+                    } else if a.is(MediaType::Show, "even", None) {
+                        Some(page_of(
+                            MediaType::Show,
+                            1,
+                            1,
+                            shows,
+                            &rows(11, shows, "Show"),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .await,
             )
-            .into_boxed_str(),
-        );
-        let f = fixture(fake_tmdb(Some(many), Some(r#"{"results":[]}"#)).await).await;
-        let (_, body) = f.get("/ui/search?q=film").await;
-        assert_eq!(body.matches("<article").count(), 20, "{body}");
-        assert!(
-            body.contains("Film 30") && body.contains("Film 11"),
-            "{body}"
-        );
-        assert!(!body.contains("Film 10"), "{body}");
+            .await;
+            let (_, body) = f.get("/ui/search?q=even").await;
+            assert_eq!(card_ids(&body), want, "{films} films, {shows} shows");
+        }
+    }
+
+    /// Nothing TMDB answers is cut: the 40 titles of a first page of films and of shows are all
+    /// shown, the least popular among them, each with a title record for its page.
+    #[tokio::test]
+    async fn every_result_of_the_searches_is_shown() {
+        let f = fixture(tmdb_answering(aval).await).await;
+        let (_, body) = f.get("/ui/search?q=Aval").await;
+        let ids = card_ids(&body);
+        assert_eq!(ids.len(), 40, "{body}");
+        // TMDB's film at place 10, which a sort by popularity put below the twentieth title.
+        assert_eq!(ids[18], "m1686046", "{ids:?}");
+        assert!(body.contains(r#"href="/ui/title/m/1686046""#), "{body}");
+        for id in &ids {
+            let (kind, id) = id.split_at(1);
+            let kind = if kind == "m" {
+                MediaType::Movie
+            } else {
+                MediaType::Show
+            };
+            assert!(
+                f.store.get_title(kind, id.parse().unwrap()).await.is_some(),
+                "{id}"
+            );
+        }
         // A page of results, each card "Not in the library" with its add, in the pages' words.
         assert_wording(&body);
+    }
+
+    /// "Family 2024": the text search finds the title as typed, and the year search, for "Family"
+    /// with TMDB's year filter, finds the film beyond the twentieth by popularity; its results
+    /// come first, and the film both searches return is shown once, at its first place.
+    #[tokio::test]
+    async fn a_year_after_the_words_also_searches_the_words_in_that_year_first() {
+        let f = fixture(tmdb_answering(family_2024).await).await;
+        let (status, body) = f.get("/ui/search?q=Family%202024").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            searches_asked(&f),
+            [
+                "movie Family 2024 p1",
+                "tv Family 2024 p1",
+                "movie Family 2024 - p1",
+                "tv Family 2024 - p1",
+                // "More results" lands on the first title of the year search's next page.
+                "movie Family 2024 p2",
+                "tv Family 2024 p2",
+            ]
+        );
+        let ids = card_ids(&body);
+        // The year search's first page, films and shows in turn, then the text search's film
+        // the year search did not find; 979356 is shown once.
+        assert_eq!(ids.len(), 41, "{ids:?}");
+        assert_eq!(&ids[..4], ["m1", "s520", "m2", "s521"], "{ids:?}");
+        assert_eq!(ids[22], "m979356", "{ids:?}");
+        assert_eq!(ids.iter().filter(|id| *id == "m979356").count(), 1);
+        assert_eq!(ids.last().map(String::as_str), Some("m31"), "{ids:?}");
+        assert!(body.contains(r#"value="Family 2024""#), "{body}");
+        assert_wording(&body);
+    }
+
+    /// "Aval (2026)": a year in brackets narrows the search as a bare one does, and the film comes
+    /// first, though the words as typed find nothing.
+    #[tokio::test]
+    async fn a_year_in_brackets_narrows_the_search_too() {
+        let f = fixture(tmdb_answering(aval).await).await;
+        let (_, body) = f.get("/ui/search?q=Aval%20%282026%29").await;
+        assert_eq!(
+            searches_asked(&f),
+            [
+                "movie Aval 2026 p1",
+                "tv Aval 2026 p1",
+                "movie Aval (2026) - p1",
+                "tv Aval (2026) - p1",
+            ]
+        );
+        assert_eq!(
+            card_ids(&body),
+            ["m1686046", "m41", "m42", "m43", "m44", "m45"]
+        );
+        assert!(!body.contains(MORE), "{body}");
+    }
+
+    /// A title can end in a year: "Wonder Woman 1984" is found as typed, though the year search
+    /// for "Wonder Woman" in 1984 finds nothing; and "Blade Runner 2049" ends in no year DMM takes,
+    /// so only the words as typed are searched.
+    #[tokio::test]
+    async fn a_title_that_ends_in_a_year_is_found_as_typed() {
+        let f = fixture(
+            tmdb_answering(|a| {
+                if a.is(MediaType::Movie, "Wonder Woman 1984", None) {
+                    Some(answer(
+                        MediaType::Movie,
+                        1,
+                        1,
+                        1,
+                        &[(464052, "Wonder Woman 1984", "2020", 60.0)],
+                    ))
+                } else if a.is(MediaType::Movie, "Blade Runner 2049", None) {
+                    Some(answer(
+                        MediaType::Movie,
+                        1,
+                        1,
+                        1,
+                        &[(335984, "Blade Runner 2049", "2017", 40.0)],
+                    ))
+                } else if a.path.starts_with("/search/") {
+                    Some(answer(MediaType::Show, 1, 0, 0, &[]))
+                } else {
+                    None
+                }
+            })
+            .await,
+        )
+        .await;
+        let (_, body) = f.get("/ui/search?q=Wonder%20Woman%201984").await;
+        assert_eq!(card_ids(&body), ["m464052"], "{body}");
+        assert_eq!(
+            searches_asked(&f),
+            [
+                "movie Wonder Woman 1984 p1",
+                "tv Wonder Woman 1984 p1",
+                "movie Wonder Woman 1984 - p1",
+                "tv Wonder Woman 1984 - p1",
+            ]
+        );
+        let (_, body) = f.get("/ui/search?q=Blade%20Runner%202049").await;
+        assert_eq!(card_ids(&body), ["m335984"], "{body}");
+        assert_eq!(searches_asked(&f).len(), 6, "{:?}", searches_asked(&f));
+    }
+
+    /// What counts as a year after the words: four digits, alone or in round brackets, after at
+    /// least one other word, from 1900 to five years past the request's own year.
+    #[test]
+    fn a_year_is_four_digits_after_a_word_from_1900_to_five_years_on() {
+        // 7 December 2026.
+        let now = 1_796_601_600;
+        let year = |q: &str| super::year_search(q, now);
+        assert_eq!(year("Family 2024"), Some(("Family".into(), "2024".into())));
+        assert_eq!(year("Aval (2026)"), Some(("Aval".into(), "2026".into())));
+        assert_eq!(
+            year("The Lost  City 1900"),
+            Some(("The Lost  City".into(), "1900".into()))
+        );
+        assert_eq!(year("Future 2031"), Some(("Future".into(), "2031".into())));
+        for not in [
+            "2024",
+            "(2026)",
+            "Family 1899",
+            "Future 2032",
+            "Blade Runner 2049",
+            "Family 20245",
+            "Family 202",
+            "Family (2024",
+            "Family [2024]",
+            "Family2024",
+            "Aval(2026)",
+            "- 2024",
+            "Family 2O24",
+        ] {
+            assert_eq!(year(not), None, "{not}");
+        }
+    }
+
+    const AVAL_FOUND: &str = r#"{"movie_results":[{"id":1686046,"title":"Aval","original_title":"Aval",
+        "release_date":"2026-01-30","poster_path":"/aval.jpg","overview":"A film.","popularity":0.19}],
+        "person_results":[],"tv_results":[],"tv_episode_results":[],"tv_season_results":[]}"#;
+
+    /// TMDB's find for an IMDB number: "Aval" for tt30334316, nothing for tt0000002.
+    fn find(a: &Asked) -> Option<String> {
+        match a.path.as_str() {
+            "/find/tt30334316" => Some(AVAL_FOUND.to_string()),
+            "/find/tt0000002" => Some(
+                r#"{"movie_results":[],"person_results":[],"tv_results":[],"tv_episode_results":[]}"#
+                    .to_string(),
+            ),
+            p if p.starts_with("/search/") => Some(answer(MediaType::Movie, 1, 0, 0, &[])),
+            _ => None,
+        }
+    }
+
+    /// An IMDB number, alone or in an address, shows the title TMDB's find gives for it, its card
+    /// alone, from that one request: no text search is made.
+    #[tokio::test]
+    async fn an_imdb_number_or_an_address_that_holds_one_shows_its_title_alone() {
+        for typed in [
+            "tt30334316",
+            "%20tt30334316%20",
+            "https%3A%2F%2Fwww.imdb.com%2Ftitle%2Ftt30334316%2F%3Fref_%3Dfn_al_tt_1",
+            "imdb.com%2Ftitle%2Ftt30334316",
+            "https%3A%2F%2Fm.imdb.com%2Ftitle%2Ftt30334316%2Freviews",
+        ] {
+            let f = fixture(tmdb_answering(find).await).await;
+            let (status, body) = f.get(&format!("/ui/search?q={typed}")).await;
+            assert_eq!(status, StatusCode::OK, "{typed}");
+            assert_eq!(card_ids(&body), ["m1686046"], "{typed}: {body}");
+            assert!(body.contains("Aval") && body.contains("(2026)"), "{body}");
+            assert!(body.contains("/ui/posters/w342/aval.jpg"), "{body}");
+            assert_eq!(
+                f.asked(),
+                ["/find/tt30334316?api_key=k&external_source=imdb_id"],
+                "{typed}"
+            );
+            assert!(!body.contains(MORE), "{body}");
+            // The card's title record is written from the find's answer.
+            let rec = f
+                .store
+                .get_title(MediaType::Movie, 1686046)
+                .await
+                .expect("a record");
+            assert_eq!((rec.title.as_str(), rec.fetched_at), ("Aval", 0));
+            assert_wording(&body);
+        }
+    }
+
+    /// A number TMDB knows no title for says so, and no text search is made; a number of the
+    /// wrong shape is searched for as text.
+    #[tokio::test]
+    async fn a_number_tmdb_does_not_know_says_so_and_a_malformed_one_is_searched_as_text() {
+        let f = fixture(tmdb_answering(find).await).await;
+        let (status, body) = f.get("/ui/search?q=tt0000002").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains(r#"<p class="dim">Nothing matches that number.</p>"#),
+            "{body}"
+        );
+        assert!(!body.contains(NO_MATCH), "{body}");
+        assert_eq!(
+            f.asked(),
+            ["/find/tt0000002?api_key=k&external_source=imdb_id"]
+        );
+        assert_wording(&body);
+
+        for typed in ["tt12a34", "TT30334316", "tt", "imdb.com%2Ftitle%2Ftt12x"] {
+            let f = fixture(tmdb_answering(find).await).await;
+            let (_, body) = f.get(&format!("/ui/search?q={typed}")).await;
+            let words = urlencoding::decode(typed).unwrap().into_owned();
+            assert_eq!(
+                searches_asked(&f),
+                [format!("movie {words} - p1"), format!("tv {words} - p1")],
+                "{typed}"
+            );
+            assert!(
+                body.contains(&format!(r#"<p class="dim">{NO_MATCH}</p>"#)),
+                "{body}"
+            );
+        }
+    }
+
+    /// A find TMDB does not answer is a search with no answer.
+    #[tokio::test]
+    async fn a_find_tmdb_does_not_answer_shows_the_message() {
+        let f = fixture(tmdb_answering(|_| None).await).await;
+        let (_, body) = f.get("/ui/search?q=tt30334316").await;
+        assert!(
+            body.contains(&format!(r#"<p class="problem">{NO_ANSWER}</p>"#)),
+            "{body}"
+        );
+        assert_eq!(f.asked().len(), 1);
+    }
+
+    /// TMDB's search for "family": 3,004 films on 151 pages and 2,500 shows on 125.
+    fn family(a: &Asked) -> Option<String> {
+        if a.is(MediaType::Movie, "family", None) {
+            let first = 1000 * u64::from(a.page);
+            return Some(page_of(
+                MediaType::Movie,
+                a.page,
+                151,
+                3004,
+                &rows(first, 20, "Family"),
+            ));
+        }
+        if a.is(MediaType::Show, "family", None) {
+            let first = 1000 * u64::from(a.page) + 500;
+            return Some(page_of(
+                MediaType::Show,
+                a.page,
+                125,
+                2500,
+                &rows(first, 20, "Family Show"),
+            ));
+        }
+        None
+    }
+
+    /// `pages` in the address is how many of TMDB's pages of each search the page reads, from 1 to
+    /// 5, and 1 when it is out of range or no number. Below five it also reads the next page,
+    /// for the title "More results" lands on.
+    #[tokio::test]
+    async fn pages_says_how_many_of_tmdbs_pages_each_search_reads() {
+        for (pages, read, cards) in [
+            ("1", 1, 40),
+            ("3", 3, 120),
+            ("5", 5, 200),
+            ("0", 1, 40),
+            ("6", 1, 40),
+            ("two", 1, 40),
+            ("", 1, 40),
+        ] {
+            let f = fixture(tmdb_answering(family).await).await;
+            let (status, body) = f.get(&format!("/ui/search?q=family&pages={pages}")).await;
+            assert_eq!(status, StatusCode::OK, "{pages}");
+            assert_eq!(card_ids(&body).len(), cards, "{pages}");
+            let mut want: Vec<String> = (1..=read)
+                .flat_map(|p| [format!("movie family - p{p}"), format!("tv family - p{p}")])
+                .collect();
+            if read < 5 {
+                want.extend([
+                    format!("movie family - p{}", read + 1),
+                    format!("tv family - p{}", read + 1),
+                ]);
+            }
+            let mut asked = searches_asked(&f);
+            asked.sort();
+            want.sort();
+            assert_eq!(asked, want, "{pages}");
+        }
+    }
+
+    /// A search reads no page TMDB does not have, and with every page read there is no more.
+    #[tokio::test]
+    async fn a_search_reads_only_the_pages_tmdb_has() {
+        let f = fixture(
+            tmdb_answering(|a| {
+                if a.is(MediaType::Movie, "few", None) {
+                    Some(page_of(
+                        MediaType::Movie,
+                        a.page,
+                        2,
+                        25,
+                        &rows(
+                            100 * u64::from(a.page),
+                            if a.page == 1 { 20 } else { 5 },
+                            "Few",
+                        ),
+                    ))
+                } else if a.is(MediaType::Show, "few", None) {
+                    Some(page_of(MediaType::Show, 1, 1, 3, &rows(501, 3, "Few Show")))
+                } else {
+                    None
+                }
+            })
+            .await,
+        )
+        .await;
+        let (_, body) = f.get("/ui/search?q=few&pages=5").await;
+        let mut asked = searches_asked(&f);
+        asked.sort();
+        assert_eq!(asked, ["movie few - p1", "movie few - p2", "tv few - p1"]);
+        assert_eq!(card_ids(&body).len(), 28);
+        assert!(!body.contains(MORE), "{body}");
+        assert!(!body.contains("Showing"), "{body}");
+    }
+
+    /// While TMDB has a further page and fewer than five are read, "More results" stands under the
+    /// list, after one line that counts the cards against TMDB's totals, and leads to the same
+    /// search with one page more, landing on the first title of the new page by its card's id.
+    #[tokio::test]
+    async fn more_results_leads_to_one_page_more_at_the_first_new_title() {
+        let f = fixture(tmdb_answering(family).await).await;
+        let (_, body) = f.get("/ui/search?q=family").await;
+        let more = concat!(
+            r#"<div class="more"><p class="count">Showing 40 of 5,504 titles that match.</p>"#,
+            r#"<p class="alone"><a href="/ui/search?q=family&amp;pages=2#card-m-2000">More results</a></p></div>"#,
+        );
+        assert!(body.contains(more), "{body}");
+        // Under the list.
+        assert!(body.find("titles grid").unwrap() < body.find(more).unwrap());
+        assert_wording(&body);
+        let (_, body) = f.get("/ui/search?q=family&pages=4").await;
+        assert!(
+            body.contains(r#"Showing 160 of 5,504 titles that match.</p><p class="alone"><a href="/ui/search?q=family&amp;pages=5#card-m-5000">More results</a>"#),
+            "{body}"
+        );
+        // Five pages read and more remain: no link, and the count says so.
+        let (_, body) = f.get("/ui/search?q=family&pages=5").await;
+        assert!(!body.contains(MORE), "{body}");
+        assert!(
+            body.contains(r#"<div class="more"><p class="count">Showing the first 200 of 5,504 titles that match. Add the year to narrow the search.</p></div>"#),
+            "{body}"
+        );
+        assert_wording(&body);
+    }
+
+    /// A query with a year says only how much was shown when five pages leave more, since the year
+    /// is there already; the count is of both searches' totals.
+    #[tokio::test]
+    async fn the_count_of_a_search_with_a_year_gives_no_advice_to_add_one() {
+        let f = fixture(
+            tmdb_answering(|a| {
+                let total = if a.year.is_some() {
+                    (8, 146)
+                } else {
+                    (151, 3004)
+                };
+                let kind = if a.path == "/search/movie" {
+                    MediaType::Movie
+                } else {
+                    MediaType::Show
+                };
+                let first = 1000 * u64::from(a.page)
+                    + if a.year.is_some() { 0 } else { 500 }
+                    + if kind == MediaType::Show { 100_000 } else { 0 };
+                Some(page_of(
+                    kind,
+                    a.page,
+                    total.0,
+                    total.1,
+                    &rows(first, 20, "Family"),
+                ))
+            })
+            .await,
+        )
+        .await;
+        let (_, body) = f.get("/ui/search?q=Family%202024&pages=5").await;
+        assert!(
+            body.contains(
+                r#"<p class="count">Showing the first 400 of 6,300 titles that match.</p>"#
+            ),
+            "{body}"
+        );
+        let (_, body) = f.get("/ui/search?q=Family%202024").await;
+        assert!(
+            body.contains(r#"<p class="count">Showing 80 of 6,300 titles that match.</p>"#),
+            "{body}"
+        );
+    }
+
+    /// TMDB can give one title on two pages when its order shifts between the requests: it is shown
+    /// once, at its first place, so no two cards share an id. "More results" lands on the first
+    /// title of the next page that is not on the page already.
+    #[tokio::test]
+    async fn a_title_on_two_pages_is_shown_once_and_more_lands_on_the_first_new_one() {
+        let f = fixture(
+            tmdb_answering(|a| {
+                if a.is(MediaType::Movie, "shift", None) {
+                    // Page 2 begins with the last film of page 1, and page 3 with the last of page 2.
+                    let first = 19 * u64::from(a.page) - 18;
+                    Some(page_of(
+                        MediaType::Movie,
+                        a.page,
+                        9,
+                        180,
+                        &rows(first, 20, "Shift"),
+                    ))
+                } else if a.is(MediaType::Show, "shift", None) {
+                    Some(answer(MediaType::Show, 1, 0, 0, &[]))
+                } else {
+                    None
+                }
+            })
+            .await,
+        )
+        .await;
+        let (_, body) = f.get("/ui/search?q=shift&pages=2").await;
+        let ids = card_ids(&body);
+        let mut unique = ids.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "{ids:?}");
+        assert_eq!(ids.len(), 39, "{ids:?}");
+        assert_eq!(body.matches(r#"id="card-m-20""#).count(), 1, "{body}");
+        assert!(
+            body.contains(r#"href="/ui/search?q=shift&amp;pages=3#card-m-40">More results</a>"#),
+            "{body}"
+        );
+    }
+
+    /// When the next page cannot be read, "More results" still leads there, to the top; when a page
+    /// the view shows cannot be read, the page says TMDB gave no answer.
+    #[tokio::test]
+    async fn a_page_tmdb_does_not_answer() {
+        let f = fixture(
+            tmdb_answering(|a| match a.page {
+                1 | 2 => family(a),
+                _ => None,
+            })
+            .await,
+        )
+        .await;
+        let (_, body) = f.get("/ui/search?q=family&pages=2").await;
+        assert!(
+            body.contains(r#"<a href="/ui/search?q=family&amp;pages=3">More results</a>"#),
+            "{body}"
+        );
+        let (_, body) = f.get("/ui/search?q=family&pages=3").await;
+        assert!(
+            body.contains(&format!(r#"<p class="problem">{NO_ANSWER}</p>"#)),
+            "{body}"
+        );
+        assert!(card_ids(&body).is_empty(), "{body}");
+    }
+
+    /// Five pages of four searches are twenty requests, through the client's own pacing, and a
+    /// view at five pages reads no sixth.
+    #[tokio::test]
+    async fn five_pages_of_a_search_with_a_year_are_twenty_requests() {
+        let f = fixture(
+            tmdb_answering(|a| {
+                let kind = if a.path == "/search/movie" {
+                    MediaType::Movie
+                } else {
+                    MediaType::Show
+                };
+                let first = 1000 * u64::from(a.page)
+                    + if a.year.is_some() { 0 } else { 500 }
+                    + if kind == MediaType::Show { 100_000 } else { 0 };
+                Some(page_of(kind, a.page, 151, 3004, &rows(first, 20, "Family")))
+            })
+            .await,
+        )
+        .await;
+        let (_, body) = f.get("/ui/search?q=Family%202024&pages=5").await;
+        assert_eq!(card_ids(&body).len(), 400);
+        let asked = searches_asked(&f);
+        assert_eq!(asked.len(), 20, "{asked:?}");
+        assert!(asked.iter().all(|a| !a.ends_with(" p6")), "{asked:?}");
+    }
+
+    /// A card's way back carries `pages` as it carries the query, so that a change to a list comes
+    /// back to the same list, at the card; a first page carries none.
+    #[tokio::test]
+    async fn the_way_back_carries_the_pages_and_a_query_that_needs_escaping() {
+        let q = "a b&c\"d#e";
+        let encoded: String = form_urlencoded::byte_serialize(q.as_bytes()).collect();
+        let f = fixture(
+            tmdb_answering(move |a| {
+                if a.is(MediaType::Movie, q, None) {
+                    let first = 100 * u64::from(a.page);
+                    Some(page_of(
+                        MediaType::Movie,
+                        a.page,
+                        4,
+                        80,
+                        &rows(first, 20, "Film"),
+                    ))
+                } else if a.is(MediaType::Show, q, None) {
+                    Some(answer(MediaType::Show, 1, 0, 0, &[]))
+                } else {
+                    None
+                }
+            })
+            .await,
+        )
+        .await;
+        let (_, body) = f.get(&format!("/ui/search?q={encoded}&pages=3")).await;
+        let marker = r#"name="back" value=""#;
+        let at = body.find(marker).expect("a back field") + marker.len();
+        let back = &body[at..at + body[at..].find('"').unwrap()];
+        assert_eq!(
+            back,
+            format!("/ui/search?q={encoded}&amp;pages=3#card-m-100")
+        );
+        let back = back.replace("&amp;", "&");
+        assert_eq!(crate::ui::http::safe_back(Some(&back), "/x"), back);
+        // Followed as a browser does, without its fragment, it is the same view.
+        let (search, _) = back.split_once('#').unwrap();
+        let (status, again) = f.get(search).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(card_ids(&again), card_ids(&body));
+        assert!(again.contains(r#"value="a b&amp;c&quot;d#e""#), "{again}");
+        // "More results" carries the query the same way.
+        assert!(
+            body.contains(&format!(
+                r#"href="/ui/search?q={encoded}&amp;pages=4#card-m-400">More results</a>"#
+            )),
+            "{body}"
+        );
+        let (_, first) = f.get(&format!("/ui/search?q={encoded}")).await;
+        assert!(
+            first.contains(&format!(
+                r#"name="back" value="/ui/search?q={encoded}#card-m-100""#
+            )),
+            "{first}"
+        );
+    }
+
+    /// Under the box, a hint in the size and colour hints have says that a year narrows the
+    /// search, and the box names it as its description.
+    #[tokio::test]
+    async fn the_hint_under_the_box_says_a_year_narrows_the_search() {
+        let film = r#"{"results":[{"id":10,"title":"Film Hit","release_date":"2011-05-01"}]}"#;
+        let f = fixture(fake_tmdb(Some(film), Some(SHOW)).await).await;
+        for path in ["/ui/search", "/ui/search?q=hit"] {
+            let (_, body) = f.get(path).await;
+            assert!(
+                body.contains(r#"<input id="q" type="search" name="q" value=""#)
+                    && body.contains(r#"maxlength="100" aria-describedby="q-hint" autofocus>"#),
+                "{body}"
+            );
+            assert!(
+                body.contains(concat!(
+                    r#"<button class="primary" type="submit">Search</button>"#,
+                    r#"<p class="hint" id="q-hint">A year after the title narrows the search: Aval 2026.</p></form>"#
+                )),
+                "{body}"
+            );
+            assert_wording(&body);
+        }
     }
 
     #[tokio::test]
@@ -571,7 +1688,8 @@ mod tests {
     /// What the page says when TMDB answered a search with an error or not at all.
     const NO_ANSWER: &str = "Search got no answer from TMDB. Try again in a minute.";
     /// What the page says when both searches answered with nothing.
-    const NO_MATCH: &str = "Nothing matches that. Try the title in its original language.";
+    const NO_MATCH: &str =
+        "Nothing matches that. Try the title in its original language, or add the year it came out.";
 
     #[tokio::test]
     async fn no_results_says_so() {

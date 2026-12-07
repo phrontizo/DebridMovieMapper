@@ -15,7 +15,7 @@
 
 use super::{
     chosen_link, finished, form_error, jellyfin_field, jellyfin_users, message, password_label,
-    user_error_message, JellyfinUsers,
+    thousands, user_error_message, JellyfinUsers,
 };
 use crate::app_state::AppState;
 use crate::auth::{hash_password_limited, random_hex, MIN_PASSWORD_CHARS};
@@ -1335,19 +1335,6 @@ fn unreadable(s: &Setup, step: Screen) -> Response<Body> {
             div.actions { (back_button()) }
         },
     )
-}
-
-/// "1,210".
-fn thousands(n: usize) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
 }
 
 /// How far the first read of the library has got, in words: how many of the listing's torrents

@@ -10,6 +10,11 @@ With no key, every request that needs one fails at once without a request, with 
 `poster` sends no key and is unaffected.
 `check_key` is `GET /authentication`, the request TMDB documents for testing a key, which changes nothing: a 2xx is `Ok`, and a rejected key is the error's 401, which is not retried (`check_key_asks_the_authentication_endpoint_with_the_key`).
 It is what `Connections::test_tmdb` sends.
+`search_page(kind, query, year, page)` asks for one page of a search for films or shows, with `year` in the kind's own filter (`primary_release_year` for a film, `first_air_date_year` for a show), and gives a `SearchPage`: the page's results in TMDB's order, TMDB's `total_pages` and `total_results`, each 0 when the answer gives none, or `None` when the request failed, as `SearchOutcome::Unavailable` is (`a_search_page_reads_tmdbs_totals_and_asks_for_a_later_page_by_number`).
+The first page is asked for with no page number and a later one with `page`, so `search_movie` and `search_tv`, which ask for the first page through it, send what identification has always sent.
+The search page reads up to five pages of each of its searches through it.
+`find_title_by_imdb` makes the same one request to TMDB's find as `find_by_imdb` and gives the title found as a search result, with its name, date, poster and overview, the first of `movie_results`, else the first of `tv_results`; `Ok(None)` when TMDB knows no title for the number, and, without a request, for a malformed one (`find_title_by_imdb_gives_the_title_a_number_names`).
+The search page draws a card from it with no other request.
 `track_search_failures` reports whether a search inside a future failed; `is_well_formed_imdb_id` (`pub(crate)`) also guards the scraper; `error_is_permanent` = a 4xx other than 401, 403 and 429 (a rejected key fails every request until it is fixed, so it counts as transient: the upgrade language backfill defers, `backfill_missing_imdb_ids` stops, and the mirror's IMDB lookup trips its breaker)
 `title_card` makes one request, `/movie/{id}` or `/tv/{id}` with `append_to_response=external_ids,videos`, and `parse_title_card` turns the answer into a `TitleCard`.
 For a show the card carries the next episode, from `next_episode_to_air`, when that has a season, an episode and a real date.

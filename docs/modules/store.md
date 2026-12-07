@@ -108,7 +108,8 @@ A reading that would write is merged again in its write transaction, so a change
 `begin_server_move(settings, users, server)` makes a move to another Jellyfin server in one write transaction (rules 37 and 39): it saves `settings` as the settings record, writes `users`, the records `users::relink_by_name` made again, and notes every stored mark of every user as still to be written to the new server (`TitleWatch::note_unwritten`).
 A watch row that does not decode is logged by its key and left as it is, and a transaction that fails changes nothing (`a_server_move_is_one_transaction`).
 The `titles` table holds the cached `TitleRecord` of a title under its `title_key` (`get_title`, `put_title`, `all_titles`).
-`put_title_if_absent` writes a record only while the title has none, checked in its own write transaction, and says whether it wrote; the search page stores its stubs with it.
+`put_titles_if_absent` writes each of a list of records only while its title has none, all in one write transaction that checks each, and says how many it wrote; a title named twice gets its first record (`put_titles_if_absent_writes_only_the_missing_records`).
+The search page stores the stubs of one view with it, up to 400, so the view commits once.
 `prune_unnamed_titles` deletes, in one write transaction, every title record nothing names: no owned record, no list entry, no left record, no leaving time and no fetch miss is for that title.
 It keeps a record that holds an IMDB id, which may be the only copy of an id setup imported, and one that does not decode; a table or row read that fails fails the call with nothing deleted.
 The `fetch_misses` table holds a `FetchMiss` per slot, keyed by `movie_slot` or `episode_slot`, as JSON; a row written before `no_imdb_id` existed reads as a miss (`fetch_pacing.md`).

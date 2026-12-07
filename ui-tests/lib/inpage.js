@@ -105,7 +105,8 @@ export function controlEdges() {
  * bottom, with each row's words, and whether DMM's name, which the bar centres on its height and so
  * could bridge two rows, stands beside the first; whether "Menu" is drawn and open; each control
  * drawn in the bar, with its words, its
- * box and whether it marks the current page, and its colour and weight; the gap between each two
+ * box and whether it marks the current page, its colour and weight, and on how many lines its words
+ * run; the gap between each two
  * controls of the bar that follow each other; every element drawn whose words are "DMM", where it
  * stands and whether it is a link; the page's title; and the box of the page's heading.
  */
@@ -119,6 +120,18 @@ export function frameLook() {
   const box = (el) => {
     const r = el.getBoundingClientRect();
     return { left: tenth(r.left), top: tenth(r.top), right: tenth(r.right), bottom: tenth(r.bottom), width: tenth(r.width), height: tenth(r.height) };
+  };
+  // On how many lines an element's words run: the tops of its texts' boxes that have a size.
+  const lines = (el) => {
+    const tops = new Set();
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (!node.textContent.trim()) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      for (const r of range.getClientRects()) if (r.width > 0 && r.height > 0) tops.add(Math.round(r.top));
+    }
+    return tops.size;
   };
   const bar = document.querySelector('header.bar');
   const parts = bar ? [...bar.querySelectorAll('a[href], summary, button, .who > span')].filter(visible) : [];
@@ -187,6 +200,7 @@ export function frameLook() {
       current: el.getAttribute('aria-current'),
       colour: getComputedStyle(el).color,
       weight: getComputedStyle(el).fontWeight,
+      lines: lines(el),
     })),
     gaps,
     hidden: bar ? [...bar.querySelectorAll('a[href], button')].filter((el) => !visible(el)).map(words) : [],
