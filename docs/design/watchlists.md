@@ -152,6 +152,7 @@ Two limits keep the number of searches down (`fetch_pacing.rs`).
   An entry made by started watching, a direct add or setup leaves them.
 - A title with no IMDB id anywhere cannot be searched (below).
   The run that finds that out records a mark against the slot it tried, which waits as a miss does, a day and then a week, counting on from the title's other marks, and until it is due no slot of the title is tried, so the title spends none of the budget.
+  A title's page records the same first mark, on the slot a run tries first, when the listed title's details from TMDB, or a check there, show it has no IMDB id before any run has tried it, so the title's card and the next run agree with the page (`docs/modules/ui.md`).
   A failure to reach TMDB records nothing.
   A later search of any slot of the title that starts ends every mark of the title, and an add in the UI clears them with the misses.
 - While a move to another debrid account still asks the new account for a title's release, neither job fetches the title; once that release is given up the title is fetched as any listed title the library lacks (`docs/modules/account_move.md`).

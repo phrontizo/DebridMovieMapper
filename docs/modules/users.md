@@ -16,6 +16,7 @@ They return a `UserError`; its `Store` variant carries only the store error's te
 Every one of them but `add_user`, and `refresh_jellyfin_name`, reads the user it changes through `find`, which reads the row with `Store::try_get_user`.
 No row is `UserError::NotFound`.
 A row that is there and cannot be read, because it does not decode or the read failed, is `UserError::Unreadable`, logged at warn with the user's id and no other field of the row, and nothing is written; it is not taken for a user who is gone.
+`find` is `pub(crate)`: the list routes read through it the user an admin names (`ui.md`).
 `set_role` gives back the role it replaced, read under the lock it sets the role under, so the users page tells a change from none without a read of its own.
 A name is 1 to 40 characters after trimming and is unique without regard to case; the stored name keeps the case the admin typed.
 A user needs a password (at least 8 characters) or a Jellyfin link, and a Jellyfin account links to one user, by its id and by its user name.

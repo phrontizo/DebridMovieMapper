@@ -117,18 +117,42 @@ const listNotice = (done) => (a, c, w) => {
   return (a.noticeGood && fresh(a, w) && named && done.test(said)) || `no notice says it: ${said || 'none'}`;
 };
 
+/** What the search page says above "More results" when TMDB gave no answer for more. */
+const MORE_REFUSED = 'Search got no answer from TMDB for more results. Try again in a minute.';
+
 /**
  * What each press should lead to, from what its handler does, by what the control sends: the
- * first rule whose `when` holds for a control is its own. `holds(a, c, w)` reads the page the press
- * led to (`a`, from `pageSays`), the control (`c`), and the press (`w`: the page before it, what
- * was sent, and who was viewing), and gives true, or what the page lacks. A control no rule
- * covers is kept with no check, and the record says so.
+ * first rule whose `when(c, w)` holds for a control and the page it is pressed on is its own.
+ * `holds(a, c, w)` reads the page the press led to (`a`, from `pageSays`), the control (`c`), and
+ * the press (`w`: the page before it, what was sent, and who was viewing), and gives true, or what
+ * the page lacks. A rule's `refused(a)`, where it has one, says that a press it holds for was
+ * refused for a reason the page gives, and the press is kept so. A control no rule covers is kept
+ * with no check, and the record says so.
  */
 const LEADS_TO = [
   {
     says: 'shows what is available',
     when: (c) => c.kind === 'link' && /[?&]check=1(&|$)/.test(c.path),
     holds: (a) => a.availability.some((t) => t && t !== 'Check what can be fetched') || 'the box still offers its link',
+  },
+  {
+    // Task 13 of the follow-up fixes: a view whose later page TMDB did not answer shows the pages
+    // every search answered whole and says so above "More results", which asks TMDB again for one
+    // page more than the view drew and lands on the last title the page before showed. Once TMDB
+    // answers, the page it leads to shows more, as below; while TMDB still refuses, as the
+    // household's stub refuses the second page of its search for "harbours", it is the same view
+    // saying so again, at that title, and the press is kept as refused.
+    says: 'asks TMDB again for more of what was found',
+    when: (c, w) => c.kind === 'link' && c.words === 'More results' && w.before.refusal === MORE_REFUSED,
+    holds: (a, c, w) => {
+      const landed = a.landed;
+      const drawn = (id) => w.before.cardIds.includes(id);
+      const there = !!landed && drawn(landed.id) && landed.inWindow;
+      const more = a.cards > w.before.cards && there && !!landed.next && !drawn(landed.next);
+      const again = a.refusal === MORE_REFUSED && a.cards === w.before.cards && there;
+      return more || again || `${w.before.cards} cards before and ${a.cards} after, ${a.refusal ? `"${a.refusal}"` : 'no refusal'}, landed on ${landed ? `${landed.id} at ${landed.top}` : 'no card'}`;
+    },
+    refused: (a) => a.refusal === MORE_REFUSED,
   },
   {
     // Task 12 of the follow-up fixes: "More results" reads one more of TMDB's pages and lands on
@@ -494,12 +518,14 @@ async function press(page, context, stop, c, s, previous, watch, touch) {
     if (c.kind === 'link' && last === 404) p.failures.push('the link leads to an address that does not exist');
     else if (c.kind === 'link' && last >= 400) p.failures.push(`the link leads to a page that answered ${last}`);
     if (navigates && !first) p.failures.push('the press sent nothing');
-    const rule = LEADS_TO.find((r) => r.when(c));
+    const rule = LEADS_TO.find((r) => r.when(c, w));
     p.leadsTo = rule?.says ?? null;
     const held = rule ? rule.holds(a, c, w) : true;
     if (held !== true) {
       if (a.refusal && c.kind === 'submit') p.outcome = 'refused';
       else p.failures.push(`says nothing of what it did: ${held}`);
+    } else if (rule?.refused?.(a)) {
+      p.outcome = 'refused';
     }
     p.outcome ??= 'done';
     for (const address of watch.off.splice(0)) p.failures.push(`a request was made to an address off loopback, ${address}`);

@@ -518,10 +518,15 @@ button:active:not([aria-disabled="true"]) {
 
 /* A button whose form waits on another service cannot be pressed until the answer comes (app.js),
    and the pointer over it says the page is at work. It keeps the width its waiting words need: in a
-   row that holds its line for the wait, the control beside it gives way instead. */
+   row that holds its line for the wait, the control beside it gives way instead. A link that waits,
+   as "More results" does, shows the same pointer. */
 button[aria-disabled="true"] {
   cursor: progress;
   flex-shrink: 0;
+}
+
+a[aria-disabled="true"] {
+  cursor: progress;
 }
 
 /* The sign-in card, centred on the page. */
@@ -659,16 +664,24 @@ form.search .hint {
 
 /* Under the search's results while TMDB has more: a secondary line that says how much there is,
    then "More results", a link that stands alone, whose least height sets it off from the line.
-   The two stand a step further from the list than its cards stand from each other. */
-.more {
+   The two stand a step further from the list than its cards stand from each other. The block has
+   a class of its own, so these rules space nothing else, a title's overview among them (finding
+   50 of the follow-up). When TMDB gave no answer for more, its sentence stands above the count, in
+   the problem colour and the body's size, half a step apart from the count so it reads as a
+   sentence of its own about the list. */
+.search-more {
   margin-top: var(--space-5);
 }
 
-.more p {
+.search-more p {
   margin: 0;
 }
 
-.more .count {
+.search-more .problem {
+  margin-bottom: var(--space-2);
+}
+
+.search-more .count {
   color: var(--text-dim);
   font-size: var(--size-small);
 }

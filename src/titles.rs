@@ -3,6 +3,7 @@
 use crate::store::Store;
 use crate::tmdb_client::TmdbClient;
 use crate::vfs::MediaType;
+use std::time::Duration;
 use tracing::debug;
 
 /// A cached record younger than this is served without asking TMDB again.
@@ -87,6 +88,17 @@ fn current_for_page(rec: &TitleRecord, now: u64) -> bool {
     })
 }
 
+/// Whether `rec` says, as TMDB gave it, that the title has no IMDB id: it was fetched by this build,
+/// with the title's external ids ([`TITLE_DETAILS_VERSION`]), it is young enough to be served
+/// without asking TMDB again, and it holds no IMDB id. A record a search or setup wrote without
+/// asking TMDB, or one that old, says nothing of the id. A title's page draws a listed title it
+/// says so of as one DMM cannot fetch (finding 49 of the follow-up).
+pub fn says_no_imdb_id(rec: &TitleRecord, now: u64) -> bool {
+    young(rec, now)
+        && rec.details_version >= TITLE_DETAILS_VERSION
+        && rec.imdb_id.as_deref().is_none_or(|id| id.trim().is_empty())
+}
+
 /// Fetch a fresh record from TMDB, keeping the stored IMDB id when TMDB has none.
 async fn fetch_record(
     store: &Store,
@@ -97,6 +109,19 @@ async fn fetch_record(
     stored: Option<&TitleRecord>,
 ) -> Result<TitleRecord, reqwest::Error> {
     let card = tmdb.title_card(tmdb_id, media_type.clone()).await?;
+    Ok(store_card(store, media_type, tmdb_id, now, card, stored).await)
+}
+
+/// The record `card`, which TMDB gave at `now`, makes, keeping the stored IMDB id when TMDB has
+/// none, and stored. A failed write is logged at debug, and the record is still returned.
+async fn store_card(
+    store: &Store,
+    media_type: MediaType,
+    tmdb_id: u64,
+    now: u64,
+    card: crate::tmdb_client::TitleCard,
+    stored: Option<&TitleRecord>,
+) -> TitleRecord {
     let rec = TitleRecord {
         title: card.title,
         year: card.year,
@@ -117,7 +142,7 @@ async fn fetch_record(
     if let Err(e) = store.put_title(media_type, tmdb_id, rec.clone()).await {
         debug!("titles: could not store tmdb {tmdb_id}: {e}");
     }
-    Ok(rec)
+    rec
 }
 
 /// The cached record when it is younger than TITLE_MAX_AGE_SECS, otherwise a fresh one from TMDB.
@@ -129,25 +154,51 @@ pub async fn ensure_title(
     tmdb_id: u64,
     now: u64,
 ) -> Option<TitleRecord> {
-    ensure(store, tmdb, media_type, tmdb_id, now, young).await
+    ensure(store, tmdb, media_type, tmdb_id, now, young, None).await
 }
 
-/// [`ensure_title`] for a title's own page, which shows the next episode, the season coming, the
-/// trailer and the watched count out of the aired episodes. It also fetches again a record written
-/// before those were fetched, and one whose next episode has aired since (`current_for_page`).
-/// The list rules and the other pages use [`ensure_title`], so neither costs them a request.
+/// [`ensure_title`] for a page, which waits `wait` for TMDB at most: when TMDB has not answered by
+/// then, it returns what a failed fetch returns, the stored record or none. Only the read from
+/// TMDB is bounded; a record TMDB gave in time is stored whatever the time.
+pub async fn ensure_title_within(
+    store: &Store,
+    tmdb: &TmdbClient,
+    media_type: MediaType,
+    tmdb_id: u64,
+    now: u64,
+    wait: Duration,
+) -> Option<TitleRecord> {
+    ensure(store, tmdb, media_type, tmdb_id, now, young, Some(wait)).await
+}
+
+/// [`ensure_title_within`] for a title's own page, which shows the next episode, the season
+/// coming, the trailer and the watched count out of the aired episodes. It also fetches again a
+/// record written before those were fetched, and one whose next episode has aired since
+/// (`current_for_page`). The list rules and the other pages use [`ensure_title`] or
+/// [`ensure_title_within`], so neither costs them a request.
 pub async fn ensure_title_for_page(
     store: &Store,
     tmdb: &TmdbClient,
     media_type: MediaType,
     tmdb_id: u64,
     now: u64,
+    wait: Duration,
 ) -> Option<TitleRecord> {
-    ensure(store, tmdb, media_type, tmdb_id, now, current_for_page).await
+    ensure(
+        store,
+        tmdb,
+        media_type,
+        tmdb_id,
+        now,
+        current_for_page,
+        Some(wait),
+    )
+    .await
 }
 
 /// The stored record when `fresh` accepts it, otherwise a fetched one, or the stored one again
-/// when the fetch fails.
+/// when the fetch fails or, with a `wait`, when TMDB has not answered within it. The read from
+/// TMDB dropped at the bound keeps the place it reserved in the client's pacing.
 async fn ensure(
     store: &Store,
     tmdb: &TmdbClient,
@@ -155,6 +206,7 @@ async fn ensure(
     tmdb_id: u64,
     now: u64,
     fresh: fn(&TitleRecord, u64) -> bool,
+    wait: Option<Duration>,
 ) -> Option<TitleRecord> {
     let stored = store.get_title(media_type.clone(), tmdb_id).await;
     if let Some(rec) = &stored {
@@ -162,8 +214,19 @@ async fn ensure(
             return stored;
         }
     }
-    match fetch_record(store, tmdb, media_type, tmdb_id, now, stored.as_ref()).await {
-        Ok(rec) => Some(rec),
+    let read = tmdb.title_card(tmdb_id, media_type.clone());
+    let card = match wait {
+        None => read.await,
+        Some(wait) => match tokio::time::timeout(wait, read).await {
+            Ok(card) => card,
+            Err(_) => {
+                debug!("titles: TMDB did not answer for {tmdb_id} within {wait:?}");
+                return stored;
+            }
+        },
+    };
+    match card {
+        Ok(card) => Some(store_card(store, media_type, tmdb_id, now, card, stored.as_ref()).await),
         Err(e) => {
             debug!("titles: TMDB fetch for {tmdb_id} failed ({e})");
             stored
@@ -271,6 +334,9 @@ async fn fetch_where(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How long the tests' page waits for TMDB: as long as a page does.
+    const WAIT: Duration = Duration::from_secs(15);
     use crate::test_loopback::routes::{spawn, Reply};
     use crate::tmdb_client::TmdbClient;
 
@@ -637,11 +703,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((rec.title.as_str(), server.hits("/tv/9")), ("Old", 0));
-        let rec = ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 60)
+        let rec = ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 60, WAIT)
             .await
             .unwrap();
         assert_eq!((rec.title.as_str(), server.hits("/tv/9")), ("Show", 1));
-        ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 120).await;
+        ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 120, WAIT).await;
         assert_eq!(server.hits("/tv/9"), 1);
     }
 
@@ -685,7 +751,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((rec.aired_episode_count, server.hits("/tv/9")), (None, 0));
-        let rec = ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 60)
+        let rec = ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 60, WAIT)
             .await
             .unwrap();
         assert_eq!(server.hits("/tv/9"), 1);
@@ -699,7 +765,7 @@ mod tests {
             ("Show", Some(8), Some(14), TITLE_DETAILS_VERSION)
         );
         assert_eq!(store.get_title(MediaType::Show, 9).await, Some(rec));
-        ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 120).await;
+        ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 120, WAIT).await;
         assert_eq!(server.hits("/tv/9"), 1);
     }
 
@@ -743,7 +809,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((rec.last_season, server.hits("/tv/9")), (None, 0));
-        let rec = ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 60)
+        let rec = ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 60, WAIT)
             .await
             .unwrap();
         assert_eq!(server.hits("/tv/9"), 1);
@@ -760,7 +826,7 @@ mod tests {
             )
         );
         assert_eq!(store.get_title(MediaType::Show, 9).await, Some(rec));
-        ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 120).await;
+        ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 120, WAIT).await;
         assert_eq!(server.hits("/tv/9"), 1);
     }
 
@@ -793,7 +859,7 @@ mod tests {
         let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
         let store = Store::in_memory();
         store.put_title(MediaType::Show, 9, old).await.unwrap();
-        let rec = ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 60)
+        let rec = ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, nov(28) + 60, WAIT)
             .await
             .unwrap();
         assert_eq!(server.hits("/tv/9"), 1);
@@ -849,7 +915,7 @@ mod tests {
         let server = spawn(vec![(SHOW, Reply::json(&show_json("2026-11-25")))]).await;
         let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
         let store = Store::in_memory();
-        let page = |now: u64| ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, now);
+        let page = |now: u64| ensure_title_for_page(&store, &tmdb, MediaType::Show, 9, now, WAIT);
         page(nov(24)).await.unwrap();
         assert_eq!(server.hits("/tv/9"), 1, "the first fetch");
         page(nov(25)).await.unwrap();

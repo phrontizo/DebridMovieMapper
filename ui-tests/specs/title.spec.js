@@ -137,6 +137,49 @@ test('on a desktop the select of the list to add to is as wide as its names, wit
   expect(select.width).toBeLessThan(box.width / 2);
 });
 
+/**
+ * Finding 50 of the follow-up: the rules of the search page's foot spaced a title's overview too,
+ * 24 pixels below the row above it where its own margin of 1 em gave 16, with none below it. On a
+ * title the library does not hold, with an overview and no trailer: the space from the row above
+ * the overview's area, the lowest bottom of the page's parts that end above it, to the overview;
+ * the space under the overview to the end of its area; and, where its area ends the title's block,
+ * as on a phone, the space to "Who lists it", the overview's margin and the box's 1.5 rem.
+ */
+function overviewSpacing() {
+  const box = (el) => el.getBoundingClientRect();
+  const article = document.querySelector('article.title-page');
+  const more = article.querySelector(':scope > .more');
+  const overview = more.querySelector('.overview');
+  const top = box(more).top;
+  const above = Math.max(
+    ...[...article.children].filter((el) => el !== more && box(el).height > 0 && box(el).bottom <= top + 0.5).map((el) => box(el).bottom),
+  );
+  const why = document.querySelector('section.why');
+  return {
+    em: parseFloat(getComputedStyle(overview).fontSize),
+    rem: parseFloat(getComputedStyle(document.documentElement).fontSize),
+    above: box(overview).top - above,
+    below: box(more).bottom - box(overview).bottom,
+    areaEndsBlock: Math.abs(box(article).bottom - box(more).bottom) < 0.5,
+    toWhy: box(why).top - box(overview).bottom,
+  };
+}
+
+test('finding 50 of the follow-up: a title\'s overview keeps its own margins, apart from the search page\'s foot', async ({ page, context, isMobile }, testInfo) => {
+  await signIn(context, s, 'member');
+  await page.goto(at(s, s.titles.waiting.path));
+  await expect(page.locator('.title-page .overview')).toBeVisible();
+  await expect(page.locator('.title-page .trailer')).toHaveCount(0);
+  const spacing = await page.evaluate(overviewSpacing);
+  await keep(testInfo, 'followup-50', spacing);
+  expect(spacing.em).toBeGreaterThan(0);
+  expect(spacing.above).toBeCloseTo(spacing.em, 0);
+  expect(spacing.below).toBeCloseTo(spacing.em, 0);
+  // On a phone the overview's area runs across the width under the poster and ends the block.
+  if (isMobile) expect(spacing.areaEndsBlock).toBe(true);
+  if (spacing.areaEndsBlock) expect(spacing.toWhy).toBeCloseTo(spacing.em + 1.5 * spacing.rem, 0);
+});
+
 test('a poster that fails to load becomes the block with the title', async ({ page, context }) => {
   await signIn(context, s, 'admin');
   const name = s.titles.broken_poster.name;

@@ -601,6 +601,214 @@ test('the small fault under finding 6 of the follow-up: a page that arrives is n
   expect(navigations).toEqual([]);
 });
 
+/**
+ * Finding 45 of the follow-up: "More results" reads the whole view again from TMDB, and so says,
+ * as the Search button does, that it is searching while the page it leads to is read. How the
+ * link stands now, from inside the page: its words, its marks, the least sizes app.js set on it,
+ * its box, and the boxes of what stands around it, which must not move.
+ */
+const MORE = 'p.alone a[data-busy]';
+
+function moreStands(selector) {
+  const link = document.querySelector(selector);
+  const box = (el) => {
+    const r = el.getBoundingClientRect();
+    return { left: r.left + scrollX, top: r.top + scrollY, width: r.width, height: r.height };
+  };
+  const cards = [...document.querySelectorAll('.titles .card')];
+  return {
+    words: link.textContent.replace(/\s+/g, ' ').trim(),
+    busy: link.getAttribute('aria-busy'),
+    disabled: link.getAttribute('aria-disabled'),
+    sent: link.dataset.sent ?? null,
+    sizes: link.style.minWidth + link.style.minHeight,
+    link: box(link),
+    around: {
+      heading: box(document.querySelector('h1')),
+      count: box(document.querySelector('.search-more .count')),
+      paragraph: box(link.parentElement),
+      lastCard: box(cards[cards.length - 1]),
+      footer: box(document.querySelector('footer')),
+    },
+  };
+}
+
+/** A link at rest: its own words, no mark and no size of the script's. */
+const linkAtRest = (words) => ({ words, busy: null, disabled: null, sent: null, sizes: '' });
+
+/** Cancel the next click's navigation once app.js has handled it, so the page stays waiting. */
+async function cancelNextClick(page) {
+  await page.evaluate(() => {
+    // The window hears a click after the document, where app.js listens.
+    window.addEventListener('click', (event) => event.preventDefault(), { once: true });
+  });
+}
+
+/**
+ * Make [`moreStands`] callable from inside every page `page` loads from now on, as
+ * `window.dmmMoreStands`. An init script runs outside the page's content security policy.
+ */
+async function moreFromInside(page) {
+  await page.addInitScript({ content: `window.dmmMoreStands = ${moreStands.toString()};` });
+}
+
+/**
+ * When the next click is made, once app.js has handled it, report how "More results" stands in a
+ * console message, since Chromium answers nothing from a page whose navigation is held. Resolves,
+ * once the listener is in the page, with `{ stands }`, a promise of what it reported. Needs
+ * [`moreFromInside`] before the page was loaded.
+ */
+async function moreOnClick(page) {
+  const seen = new Promise((done) => {
+    const heard = (message) => {
+      const text = message.text();
+      if (!text.startsWith('dmm-more:')) return;
+      page.off('console', heard);
+      done(JSON.parse(text.slice('dmm-more:'.length)));
+    };
+    page.on('console', heard);
+  });
+  await page.evaluate((selector) => {
+    // The window hears a click after the document, where app.js listens.
+    window.addEventListener('click', () => console.log(`dmm-more:${JSON.stringify(window.dmmMoreStands(selector))}`), { once: true });
+  }, MORE);
+  return { stands: seen };
+}
+
+/** Whether `url` is the search page's view of `pages` pages. */
+const viewOf = (pages) => (url) => {
+  const u = new URL(url);
+  return u.pathname === '/ui/search' && u.searchParams.get('pages') === String(pages);
+};
+
+test('finding 45 of the follow-up: "More results" says it is searching while TMDB is asked, moves nothing, and is followed once', async ({ page, context, isMobile }, testInfo) => {
+  const s = await start('household');
+  await signIn(context, s, 'admin');
+  const search = at(s, `/ui/search?q=${s.searches.several}`);
+  const link = page.locator(MORE);
+
+  // The look of the waiting link in each theme, on a press whose navigation is cancelled, on a page
+  // of its own, as the screenshots of "Link" are taken.
+  const shots = await context.newPage();
+  await shots.goto(search);
+  await shots.locator(MORE).scrollIntoViewIfNeeded();
+  await cancelNextClick(shots);
+  await shots.locator(MORE).click();
+  await expect(shots.locator(MORE)).toHaveText('Searching…');
+  const looks = {};
+  for (const scheme of ['light', 'dark']) {
+    await theme(shots, scheme);
+    looks[scheme] = await shots.locator(MORE).evaluate(buttonLook);
+    await shots.screenshot({ path: shotPath(testInfo, scheme, 'search-more-searching') });
+  }
+  await shots.close();
+
+  const problems = await watchPage(page);
+  await moreFromInside(page);
+  await page.goto(search);
+  await link.scrollIntoViewIfNeeded();
+  const rest = await page.evaluate(moreStands, MORE);
+
+  // A press whose navigation is cancelled, as a stopped request leaves the page.
+  await cancelNextClick(page);
+  const box = await press(page, link);
+  const waiting = await page.evaluate(moreStands, MORE);
+  // The page's own `pageshow` leaves it waiting; one from the back-forward cache puts it back.
+  await pageshow(page, false);
+  const afterFirstShow = await page.evaluate(moreStands, MORE);
+  await pageshow(page, true);
+  const shownAgain = await page.evaluate(moreStands, MORE);
+
+  // The press that is followed, held at the browser while the view of two pages is asked for, is
+  // measured as it is made; a second press while it waits asks for nothing.
+  const recorded = await moreOnClick(page);
+  const asked = [];
+  let arrived;
+  const first = new Promise((done) => {
+    arrived = done;
+  });
+  let release;
+  const released = new Promise((done) => {
+    release = done;
+  });
+  await page.route(viewOf(2), async (route) => {
+    asked.push(route.request().url());
+    arrived();
+    await released;
+    await route.continue().catch(() => {});
+  });
+  await press(page, null, box);
+  await first;
+  const sending = await recorded.stands;
+  await press(page, null, box);
+  await expect.poll(() => asked.length, { timeout: 2_000 }).toBe(2).catch(() => {});
+  const sent = [...asked];
+  release();
+  await page.waitForURL(viewOf(2));
+  await expect(page.locator('.titles .card')).toHaveCount(6);
+  await page.unroute(viewOf(2));
+
+  // Back in the history the link reads "More results" again, and is followed.
+  await page.goBack();
+  await expect(page).toHaveURL(search);
+  const back = await page.evaluate(moreStands, MORE);
+  await link.click();
+  await page.waitForURL(viewOf(2));
+
+  await keep(testInfo, 'followup-45', { rest, waiting, afterFirstShow, shownAgain, sending, sent, back, looks, problems });
+  expect(problems).toEqual([]);
+  expect(rest).toMatchObject(linkAtRest('More results'));
+  for (const [where, look] of Object.entries({ waiting, afterFirstShow, sending })) {
+    expect(look, where).toMatchObject({ words: 'Searching…', busy: 'true', disabled: 'true', sent: 'yes' });
+    // It keeps its height and at least its width, and stays where it was.
+    expect(look.link.width, where).toBeGreaterThanOrEqual(rest.link.width - 0.5);
+    expect(look.link.height, where).toBeCloseTo(rest.link.height, 1);
+    expect(look.link.left, where).toBeCloseTo(rest.link.left, 1);
+    expect(look.link.top, where).toBeCloseTo(rest.link.top, 1);
+    // Nothing else on the page moves.
+    for (const [part, at] of Object.entries(rest.around)) {
+      for (const side of ['left', 'top', 'width', 'height']) {
+        expect(look.around[part][side], `${where}: ${part} ${side}`).toBeCloseTo(at[side], 1);
+      }
+    }
+  }
+  expect(rest.link.height).toBeGreaterThanOrEqual(target(isMobile));
+  for (const [scheme, look] of Object.entries(looks)) {
+    expect(look.words, scheme).toBe('Searching…');
+    expect(look.wordsRatio, scheme).toBeGreaterThanOrEqual(4.5);
+  }
+  expect(shownAgain).toMatchObject(linkAtRest('More results'));
+  expect(shownAgain.link.width).toBeCloseTo(rest.link.width, 1);
+  expect(sent).toHaveLength(1);
+  expect(back).toMatchObject(linkAtRest('More results'));
+});
+
+test('finding 45 of the follow-up: "More results" stopped on its way still waits at 59 seconds, is put back after a minute, and can be followed again', async ({ page, context }, testInfo) => {
+  const s = await start('household');
+  await signIn(context, s, 'admin');
+  await page.clock.install();
+  await page.goto(at(s, `/ui/search?q=${s.searches.several}`));
+  const link = page.locator(MORE);
+  await link.scrollIntoViewIfNeeded();
+  await cancelNextClick(page);
+  await link.click();
+  const pressed = await page.evaluate(moreStands, MORE);
+  await page.clock.runFor(MINUTE - 1_000);
+  const at59 = await page.evaluate(moreStands, MORE);
+  await page.clock.runFor(1_500);
+  const at60 = await page.evaluate(moreStands, MORE);
+  const again = page
+    .waitForRequest((r) => r.isNavigationRequest() && viewOf(2)(r.url()), { timeout: 5_000 })
+    .then((r) => r.url(), () => null);
+  await link.click({ timeout: 5_000 });
+  const sent = (await again) !== null;
+  await keep(testInfo, 'followup-45-minute', { pressed, at59, at60, sent });
+  expect(pressed).toMatchObject({ words: 'Searching…', busy: 'true', disabled: 'true', sent: 'yes' });
+  expect(at59).toMatchObject({ words: 'Searching…', busy: 'true', disabled: 'true', sent: 'yes' });
+  expect(at60).toMatchObject(linkAtRest('More results'));
+  expect(sent).toBe(true);
+});
+
 /** A waiting form whose work can rightly take minutes, which app.js leaves waiting past its minute. */
 const LONG = 'long';
 

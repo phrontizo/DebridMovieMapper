@@ -11,7 +11,7 @@ use super::users::is_user_id;
 use super::{form_error, message, user_error_message};
 use crate::error::AppError;
 use crate::store::ListSnapshot;
-use crate::titles::ensure_title;
+use crate::titles::ensure_title_within;
 use crate::ui::html::{
     layout, list_form, place_notice, title_list, view_switch, Nav, Notice, TitleNotice,
 };
@@ -40,8 +40,9 @@ const WATCHLIST: &str = "/ui/watchlist";
 /// The words of a link to the page.
 const TO_WATCHLIST: &str = "Go to your watchlist.";
 
-/// What the add says when it has no details for the title. `ensure_title` cannot tell a title
-/// TMDB does not know from a TMDB outage, so the sentence covers both.
+/// What the add says when it has no details for the title. `ensure_title_within` cannot tell a
+/// title TMDB does not know from a TMDB outage, or from a TMDB that did not answer within the
+/// page's bound, so the sentence covers them all.
 const TITLE_UNREADABLE: &str =
     "That title could not be found, or its details could not be read. Try again.";
 
@@ -378,6 +379,8 @@ enum Refused {
     NotYours,
     /// An admin named a user who does not exist.
     NoSuchUser,
+    /// An admin named a user whose record is there and cannot be read; `users::find` logged it.
+    UserUnreadable,
     /// The add has no details for the title.
     NoTitle,
     /// The store failed; the failure was logged where it happened.
@@ -399,6 +402,12 @@ fn refused(ctx: &Ctx, why: Refused) -> Response<Body> {
             StatusCode::NOT_FOUND,
             "User not found",
             user_error_message(&UserError::NotFound),
+        ),
+        // As the users page answers a change to such a user.
+        Refused::UserUnreadable => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "User not read",
+            user_error_message(&UserError::Unreadable),
         ),
         Refused::NoTitle => (StatusCode::NOT_FOUND, "Title not found", TITLE_UNREADABLE),
         Refused::Unsaved => (
@@ -422,19 +431,21 @@ fn refused(ctx: &Ctx, why: Refused) -> Response<Body> {
 
 /// The user whose list the form changes: the one its `user_id` names, else the signed-in user.
 /// Naming anyone else is refused unless the signed-in user is an admin, and an admin naming a user
-/// who does not exist is refused too.
+/// who does not exist is refused too. The named user is read as the users page reads one
+/// (`users::find`), so a record that is there and cannot be read is refused as unreadable, not
+/// taken for a user who is gone.
 async fn whose_list(ctx: &Ctx, form: &Form) -> Result<UserRecord, Refused> {
     let named = form.get("user_id").filter(|id| !id.is_empty());
     match named {
         None => Ok(ctx.user.clone()),
         Some(id) if id == ctx.user.id => Ok(ctx.user.clone()),
         Some(_) if ctx.user.role != Role::Admin => Err(Refused::NotYours),
-        Some(id) => ctx
-            .app
-            .store
-            .get_user(id.to_string())
+        Some(id) => crate::users::find(&ctx.app.store, id)
             .await
-            .ok_or(Refused::NoSuchUser),
+            .map_err(|e| match e {
+                UserError::Unreadable => Refused::UserUnreadable,
+                _ => Refused::NoSuchUser,
+            }),
     }
 }
 
@@ -454,8 +465,10 @@ async fn apply(ctx: &Ctx, change: ListChange) -> Result<(), Refused> {
 
 /// Put a title on `user`'s list, as added in the UI.
 ///
-/// The title's details come first, from `ensure_title`, so the add makes no TMDB request while it
-/// holds the user-changes lock. Under that lock it reads the user's watch state and writes the
+/// The title's details come first, from `ensure_title_within`, which waits for TMDB no longer than
+/// the page's bound (`Ctx::tmdb_wait`, finding 47 of the follow-up) and then gives the stored
+/// record, as when TMDB fails, so the add makes no TMDB request while it holds the user-changes
+/// lock. Under that lock it reads the user's watch state and writes the
 /// entry, which counts watching from now when the title `counts_as_finished`; a Jellyfin link's
 /// reading cannot fall between the two. When that watch state cannot be read the add is refused
 /// ([`Refused::Unreadable`]) and writes nothing. A title already on the list changes nothing. A
@@ -471,7 +484,16 @@ async fn add(
 ) -> Result<ListDone, Refused> {
     let store = &ctx.app.store;
     let tmdb = &ctx.app.tmdb_client;
-    let Some(record) = ensure_title(store, tmdb, media_type.clone(), tmdb_id, ctx.now).await else {
+    let Some(record) = ensure_title_within(
+        store,
+        tmdb,
+        media_type.clone(),
+        tmdb_id,
+        ctx.now,
+        ctx.tmdb_wait,
+    )
+    .await
+    else {
         return Err(Refused::NoTitle);
     };
     let (counts_from, done) = {
@@ -1808,6 +1830,99 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
             let body = body_text(resp).await;
             assert!(body.contains("That user no longer exists."), "{body}");
+            assert_wording(&body);
+            assert_eq!(f.lists().await, before, "{path}");
+        }
+    }
+
+    /// Finding 47 of the follow-up: an add waits for TMDB's answer for its title no longer than the
+    /// page's bound. With no record of the title it is then refused as when TMDB fails, and adds
+    /// nothing; with a record stored, such as a search's, it adds the title from that record, as
+    /// when TMDB fails. Either answers well before the client's own timeout of 10 seconds.
+    #[tokio::test]
+    async fn an_add_waits_for_tmdb_no_longer_than_the_bound() {
+        let f = fixture().await;
+        let tmdb = crate::test_loopback::serve(
+            Vec::new(),
+            Some(crate::test_loopback::Step::HangUntilClosed),
+        )
+        .await;
+        let mut app = f.app.clone();
+        app.tmdb_client = std::sync::Arc::new(
+            crate::tmdb_client::TmdbClient::with_base_url("k".into(), tmdb.base.clone()).unwrap(),
+        );
+        let wait = Duration::from_millis(300);
+        let ui = UiService::new(app).with_tmdb_wait(wait);
+        let add = |form: &'static str| {
+            let ui = ui.clone();
+            let token = f.token.clone();
+            async move {
+                let at = std::time::Instant::now();
+                let resp = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    ui.handle(signed(post("/ui/list/add", form), &token)),
+                )
+                .await
+                .expect("the add answers within the bound");
+                (resp, at.elapsed())
+            }
+        };
+        let (resp, took) = add("media_type=m&tmdb_id=1").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(took >= wait, "{took:?}");
+        let body = body_text(resp).await;
+        assert!(body.contains(TITLE_UNREADABLE), "{body}");
+        assert!(f.store.all_list_entries().await.is_empty());
+
+        let stub = TitleRecord {
+            title: "Stub Film".into(),
+            fetched_at: 0,
+            ..Default::default()
+        };
+        f.store
+            .put_title(MediaType::Movie, 2, stub.clone())
+            .await
+            .unwrap();
+        let (resp, _) = add("media_type=m&tmdb_id=2").await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert!(f
+            .entry_of(&f.store.all_list_entries().await, &f.sam, 2)
+            .is_some());
+        assert_eq!(
+            f.store.get_title(MediaType::Movie, 2).await,
+            Some(stub),
+            "nothing came from TMDB to write over the stub"
+        );
+    }
+
+    /// Task 13 of the follow-up fixes: a user whose record is there and cannot be read is not a
+    /// user who is gone. An admin's add, keep or remove on such a user's list is refused as the
+    /// users page refuses a change to them, with 500 and "That user's record could not be read, so
+    /// nothing was changed.", and nothing changes.
+    #[tokio::test]
+    async fn an_admin_naming_a_user_whose_record_cannot_be_read_gets_500_and_nothing_changes() {
+        let f = fixture().await;
+        let alex = person(&f.store, "Alex", Role::Admin).await;
+        let alex_token = session(&f.store, &alex).await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        known(&f.store, MediaType::Movie, 1, "Alpha", None, None).await;
+        list(&f.store, &jo, MediaType::Movie, 1, false).await;
+        f.store.put_raw_user_row(&jo.id, b"not a user");
+        let before = f.lists().await;
+        for (path, extra) in [
+            ("/ui/list/add", ""),
+            ("/ui/list/remove", ""),
+            ("/ui/list/keep", "&keep=1"),
+        ] {
+            let form = format!("media_type=m&tmdb_id=1&user_id={}{extra}", jo.id);
+            let resp = f.post_as(&alex_token, path, &form).await;
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "{path}");
+            let body = body_text(resp).await;
+            assert!(
+                body.contains("That user's record could not be read, so nothing was changed."),
+                "{body}"
+            );
+            assert!(!body.contains("no longer exists"), "{body}");
             assert_wording(&body);
             assert_eq!(f.lists().await, before, "{path}");
         }

@@ -36,6 +36,13 @@ test('every form that waits on another service posts and redirects, in the house
   const searched = await answer(page, 'GET', '/ui/search', () => page.getByRole('button', { name: 'Search' }).click());
   expect(searched.status).toBe(200);
   await expect(page.locator('.titles .card').first()).toBeVisible();
+  // "More results", which says it is searching with the script (finding 45 of the follow-up), is a
+  // plain link without it, and leads to one page more.
+  const cards = await page.locator('.titles .card').count();
+  const more = await answer(page, 'GET', '/ui/search', () => page.getByRole('link', { name: 'More results' }).click());
+  expect(more.status).toBe(200);
+  expect(new URL(page.url()).searchParams.get('pages')).toBe('2');
+  await expect(page.locator('.titles .card')).toHaveCount(cards + 1);
 
   await page.goto(at(h, '/ui/watchlist'));
   const putBack = await answer(page, 'POST', '/ui/list/add', () =>

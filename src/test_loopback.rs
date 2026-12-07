@@ -1,7 +1,8 @@
 //! A scripted loopback HTTP/1.1 server for the HTTP clients' tests, shared by every module's tests
 //! (as [`crate::test_log`] is). [`serve`] runs one [`Step`] per accepted connection: answer the
 //! request, close the connection before or after reading it, or hold it open without answering.
-//! [`serve_fn`] answers every request with a reply built from its text. Both count the connections
+//! [`serve_fn`] answers every request with a reply built from its text, and [`serve_fn_or_hold`]
+//! answers each in a task of its own or holds it unanswered. All three count the connections
 //! they accept, record each request they read, and wake a test waiting for it
 //! ([`Loopback::requests_reach`]). Every reply carries `Connection: close`, so each
 //! request the client sends arrives on a connection of its own and takes the next step.
@@ -158,6 +159,38 @@ pub(crate) async fn serve_fn(respond: impl Fn(&str) -> Reply + Send + 'static) -
             log.lock().unwrap().push(req);
             arrived.notify_waiters();
             write_reply(&mut sock, &reply).await;
+        }
+    });
+    server
+}
+
+/// Answer every connection in a task of its own with the reply `respond` builds from its request,
+/// or, where it builds none, never: that connection is held until the client closes it, as
+/// [`Step::HangUntilClosed`] holds one, while the connections after it are answered.
+pub(crate) async fn serve_fn_or_hold(
+    respond: impl Fn(&str) -> Option<Reply> + Send + Sync + 'static,
+) -> Loopback {
+    let (listener, server) = bind().await;
+    let (count, log) = (server.connections.clone(), server.requests.clone());
+    let arrived = server.arrived.clone();
+    let respond = Arc::new(respond);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            let (log, arrived, respond) = (log.clone(), arrived.clone(), respond.clone());
+            tokio::spawn(async move {
+                let req = read_request(&mut sock).await;
+                let reply = respond(&req);
+                log.lock().unwrap().push(req);
+                arrived.notify_waiters();
+                match reply {
+                    Some(reply) => write_reply(&mut sock, &reply).await,
+                    None => {
+                        let mut sink = [0u8; 1024];
+                        while matches!(sock.read(&mut sink).await, Ok(n) if n > 0) {}
+                    }
+                }
+            });
         }
     });
     server

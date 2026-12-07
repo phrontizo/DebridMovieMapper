@@ -433,13 +433,38 @@ impl TmdbClient {
 
     /// The film or show TMDB's find gives for an IMDB id (`tt…`), as a search would give it: its
     /// id, name, date, poster and overview, which draw a card with no other request. A film wins
-    /// over a show, as in [`Self::find_by_imdb`]. `Ok(None)` when TMDB knows no title for the id,
-    /// and, without a request, when the id is malformed.
+    /// over a show, as in [`Self::find_by_imdb`]. The id of an episode or of a season, which TMDB's
+    /// find answers with the id of its show (`show_id`), gives that show, read with one request
+    /// more ([`Self::show_as_result`]), and a show TMDB refuses for good (a 4xx such as a 404,
+    /// [`error_is_permanent`]) gives none. `Ok(None)` when TMDB knows no title for the id, and,
+    /// without a request, when the id is malformed.
     pub async fn find_title_by_imdb(
         &self,
         imdb_id: &str,
     ) -> Result<Option<(crate::vfs::MediaType, TmdbSearchResult)>, reqwest::Error> {
-        Ok(self.find(imdb_id).await?.and_then(|v| parse_find_title(&v)))
+        let Some(found) = self.find(imdb_id).await? else {
+            return Ok(None);
+        };
+        if let Some(title) = parse_find_title(&found) {
+            return Ok(Some(title));
+        }
+        let Some(show) = parse_find_show_of_a_part(&found) else {
+            return Ok(None);
+        };
+        match self.show_as_result(show).await {
+            Ok(result) => Ok(Some((crate::vfs::MediaType::Show, result))),
+            Err(e) if error_is_permanent(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The show `tmdb_id`, from `/tv/{id}`, as a search would give it.
+    async fn show_as_result(&self, tmdb_id: u64) -> Result<TmdbSearchResult, reqwest::Error> {
+        let url = format!("{}/tv/{}", self.base_url, tmdb_id);
+        self.fetch_with_retry::<TmdbSearchResult>(|key| {
+            self.client.get(&url).query(&[("api_key", key)])
+        })
+        .await
     }
 
     /// TMDB's `/find` answer for an IMDB id, or `Ok(None)` without a request for a malformed one.
@@ -820,6 +845,15 @@ fn parse_find_title(v: &serde_json::Value) -> Option<(crate::vfs::MediaType, Tmd
         let result = serde_json::from_value::<TmdbSearchResult>(first.clone()).ok()?;
         Some((kind, result))
     })
+}
+
+/// Parse TMDB `/find/{imdb_id}?external_source=imdb_id` into the show of the episode or season it
+/// names: the `show_id` of the first of `tv_episode_results`, else of the first of
+/// `tv_season_results`.
+fn parse_find_show_of_a_part(v: &serde_json::Value) -> Option<u64> {
+    ["tv_episode_results", "tv_season_results"]
+        .into_iter()
+        .find_map(|key| v.get(key)?.as_array()?.first()?.get("show_id")?.as_u64())
 }
 
 /// Parse `/{type}/{id}/external_ids` into the IMDB id (non-empty).

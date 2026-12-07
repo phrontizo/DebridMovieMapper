@@ -12,10 +12,15 @@ The pages count a user's watched episodes out of the aired count, while the list
 `TITLE_MAX_AGE_SECS` is seven days.
 `ensure_title` returns the cached record while it is younger than that, and otherwise fetches a fresh one with `TmdbClient::title_card` and stores it.
 A failed fetch returns the stale record, or `None` when there is none.
-`ensure_title_for_page` is the same for a title's own page, which shows the next episode, the season coming, the trailer and the watched count out of the aired episodes.
+`ensure_title_within` is `ensure_title` for a page, which waits for TMDB `wait` at most (`ui::pages::TMDB_WAIT`, 15 seconds) and, when TMDB has not answered by then, returns what a failed fetch returns, the stored record or `None`.
+Only the read from TMDB is bounded: a card TMDB gave in time is stored whatever the time, and a read dropped at the bound keeps the place it reserved in the client's pacing.
+A list add calls it (`ui.md`); the episode monitor's use of `ensure_title` is not bounded.
+`ensure_title_for_page` is `ensure_title_within` for a title's own page, which shows the next episode, the season coming, the trailer and the watched count out of the aired episodes.
 It also fetches again a record whose `details_version` is below `TITLE_DETAILS_VERSION`, and one whose next episode has aired since the record was fetched (`current_for_page`, comparing dates in UTC).
 A record fetched after that episode's day is kept, so a show TMDB has not moved on costs a single request however often its page is opened.
-The list rules and the other pages use `ensure_title`, so neither rule costs them a request.
+The list rules and the other pages use `ensure_title` or `ensure_title_within`, so neither rule costs them a request.
+`says_no_imdb_id` says whether a record tells, as TMDB gave it, that the title has no IMDB id: fetched by this build with its external ids (`details_version` at `TITLE_DETAILS_VERSION`), younger than `TITLE_MAX_AGE_SECS`, and with no IMDB id in it; a search's stub, setup's record of a Trakt row and an older record say nothing of it.
+A title's page draws a listed title it says so of as one DMM cannot fetch, and marks it (`ui.md`, finding 49 of the follow-up).
 When TMDB returns no IMDB id and the stored record has one, the stored id is kept.
 `refresh_titles` fetches only the titles whose record is absent, at least `TITLE_MAX_AGE_SECS` old, or below `TITLE_DETAILS_VERSION` however young (`refresh_titles_fetches_a_record_from_an_older_build_however_young`), so after an upgrade the watchlist page, which reads the stored record, has the new details from the next daily pass.
 A permanent failure (`tmdb_client::error_is_permanent`, a 4xx other than 401, 403 and 429, such as a 404 for a title TMDB has removed) skips that title, and the pass goes on to the next.

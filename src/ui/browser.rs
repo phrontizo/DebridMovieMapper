@@ -402,6 +402,11 @@ const SEARCH_SEVERAL: &str = "harbour";
 const SEARCH_NONE: &str = "zzzz";
 const SEARCH_FAILING: &str = "fail";
 
+/// A search that finds on its first page what [`SEARCH_SEVERAL`] finds there, and whose second
+/// page TMDB refuses, so that its view of two pages falls back to the first and says that TMDB
+/// gave no answer for more (finding 47 of the follow-up).
+const SEARCH_MORE_FAILING: &str = "harbours";
+
 /// A title's IMDB id in the stubs.
 fn imdb_of(id: u64) -> String {
     format!("tt{id:07}")
@@ -455,7 +460,9 @@ fn result_of(known: &Known) -> Value {
 /// The stub of TMDB's API. A search for [`SEARCH_SEVERAL`] finds the [`KNOWN`] titles marked
 /// found, on the page each is marked with, with TMDB's totals; with TMDB's year filter it finds
 /// those of that year, all on one page. One for [`SEARCH_FAILING`] is refused with a 401 (a
-/// client error, which the client does not retry), and any other finds nothing. TMDB's find gives
+/// client error, which the client does not retry), one for [`SEARCH_MORE_FAILING`] finds what the
+/// first finds, with its totals, but has every page past its first refused the same way, and any
+/// other finds nothing. TMDB's find gives
 /// the title of [`KNOWN`] whose IMDB number it is asked for, and nothing for any other number. The
 /// details of a title the library does not hold come from [`KNOWN`]; anything else answers 404,
 /// which a page reads as TMDB having no newer record. The key check (`/authentication`) passes a
@@ -495,13 +502,20 @@ async fn tmdb_stub() -> Stub {
                 );
             }
             let page: u32 = value("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+            if searched.as_deref() == Some(SEARCH_MORE_FAILING) && page > 1 {
+                return json_reply(
+                    StatusCode::UNAUTHORIZED,
+                    &json!({"status_code": 7, "status_message": "Invalid API key"}),
+                );
+            }
             let year = value("primary_release_year").or(value("first_air_date_year"));
             // The titles the search finds, each with the page it is on: with a year, those of
             // them of that year, on the first page.
+            let finds = [Some(SEARCH_SEVERAL), Some(SEARCH_MORE_FAILING)];
             let found: Vec<(&Known, u32)> = KNOWN
                 .iter()
                 .filter(|k| k.media_type == media_type)
-                .filter(|_| searched.as_deref() == Some(SEARCH_SEVERAL))
+                .filter(|_| finds.contains(&searched.as_deref()))
                 .filter(|k| year.as_deref().is_none_or(|y| y == k.year))
                 .filter_map(|k| {
                     let on = k.found?;
@@ -1655,7 +1669,12 @@ async fn household_of(jellyfin: bool) -> Scenario {
         },
         "titles": titles,
         "unmatched": "Holiday Video 2019",
-        "searches": {"several": SEARCH_SEVERAL, "none": SEARCH_NONE, "failing": SEARCH_FAILING},
+        "searches": {
+            "several": SEARCH_SEVERAL,
+            "none": SEARCH_NONE,
+            "failing": SEARCH_FAILING,
+            "more_failing": SEARCH_MORE_FAILING,
+        },
         "broken_poster": "/ui/posters/w342/missing.jpg",
         "another_account_token": ANOTHER_ACCOUNT_TOKEN,
     });
@@ -2506,8 +2525,9 @@ mod tests {
     /// so its first page draws the count and "More results", which the survey photographs and the
     /// walk presses, and lands on the last card it draws, which that film follows on the second;
     /// the words and a year find the film the search finds of that year, and nothing for a year
-    /// none of its titles has; and a title's IMDB number finds that title alone (task 12 of the
-    /// follow-up fixes).
+    /// none of its titles has; a title's IMDB number finds that title alone (task 12 of the
+    /// follow-up fixes); and the search whose second page TMDB refuses draws the view of its first
+    /// with the line that says so, which the survey photographs (task 13).
     #[tokio::test]
     async fn the_tmdb_stub_answers_a_second_page_a_year_and_an_imdb_number() {
         let s = household().await;
@@ -2515,8 +2535,8 @@ mod tests {
         let first = page_of(&s, "admin", &format!("/ui/search?q={several}")).await;
         assert!(
             first.contains(concat!(
-                r#"<div class="more"><p class="count">Showing 5 of 6 titles that match.</p>"#,
-                r#"<p class="alone"><a href="/ui/search?q=harbour&amp;pages=2#card-m-303">More results</a></p></div>"#
+                r#"<div class="search-more"><p class="count">Showing 5 of 6 titles that match.</p>"#,
+                r#"<p class="alone"><a href="/ui/search?q=harbour&amp;pages=2#card-m-303" data-busy="Searching…">More results</a></p></div>"#
             )),
             "{first}"
         );
@@ -2548,9 +2568,23 @@ mod tests {
             unknown.contains("Nothing matches that number."),
             "{unknown}"
         );
+        // The search whose second page TMDB refuses at once: its view of two pages falls back to
+        // the first, says so above the count, and "More results" asks again (task 13).
+        let part = s.json["searches"]["more_failing"].as_str().unwrap();
+        let fell = page_of(&s, "admin", &format!("/ui/search?q={part}&pages=2")).await;
+        assert_eq!(fell.matches("<article").count(), 5, "{fell}");
+        assert!(
+            fell.contains(concat!(
+                r#"<div class="search-more"><p class="problem">Search got no answer from TMDB for more results. Try again in a minute.</p>"#,
+                r#"<p class="count">Showing 5 of 6 titles that match.</p>"#,
+                r#"<p class="alone"><a href="/ui/search?q=harbours&amp;pages=2&amp;again=1#card-m-303" data-busy="Searching…">More results</a></p></div>"#
+            )),
+            "{fell}"
+        );
         let asked = s.stubs.tmdb.seen();
         for part in [
             "/search/movie?api_key=k&query=harbour&page=2",
+            "/search/movie?api_key=k&query=harbours&page=2",
             "primary_release_year=2018",
             "first_air_date_year=2018",
             "/find/tt0000301?",

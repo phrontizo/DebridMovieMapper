@@ -413,9 +413,9 @@ pub(crate) mod wording {
     use regex::Regex;
 
     /// What a person reads of `body`: the text between its tags, the `title`, `alt`, `aria-label`
-    /// and `placeholder` of its elements, and the words `app.js` shows from a form's `data-busy`
-    /// and a line's `data-checking` and `data-failed`. The markup, and every other attribute such
-    /// as an address, a class or a form value, is left out.
+    /// and `placeholder` of its elements, and the words `app.js` shows from a form's or a link's
+    /// `data-busy` and a line's `data-checking` and `data-failed`. The markup, and every other
+    /// attribute such as an address, a class or a form value, is left out.
     pub(crate) fn readable(body: &str) -> String {
         let read_aloud = Regex::new(
             r#"\s(?:title|alt|aria-label|placeholder|data-busy|data-checking|data-failed)="([^"]*)""#,

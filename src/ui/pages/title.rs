@@ -31,7 +31,7 @@ use maud::{html, Markup};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 /// How long a request waits for the check that is running before it answers
 /// [`Availability::Unknown`] without scraping.
@@ -245,6 +245,51 @@ async fn check(app: &AppState, config: &Config, title: &(MediaType, u64)) -> Ava
         Err(e) => {
             debug!("The check of {media_type:?} {tmdb_id} could not scrape: {e}");
             Availability::Unknown
+        }
+    }
+}
+
+/// Record that `title` has no IMDB id, as the run's first try of it would record it (finding 49 of
+/// the follow-up). The caller has found a listed title the library holds no copy of, which no run
+/// has marked and no search has missed (its card is `Waiting`), and that has no IMDB id. The mark
+/// goes on the slot the check tries and the run tries first, a movie's own or a show's first
+/// episode, and only while no slot of the title holds a row (`Store::record_first_no_imdb_id`), so
+/// it is the first mark a run writes, and a second view writes nothing. Setup is finished, since no
+/// title's page is drawn before. A title whose release a move to another account still waits for
+/// is left alone, as both runs leave it, and so is any title when that move's state cannot be read.
+/// Says whether the title holds the mark now; a failure is logged at warn.
+async fn mark_as_a_run_would(ctx: &Ctx, title: &(MediaType, u64)) -> bool {
+    match crate::account_move::waiting_titles(&ctx.app.store).await {
+        Ok(moving) if moving.contains(title) => return false,
+        Ok(_) => {}
+        Err(e) => {
+            warn!("A title's page could not read the state of the account move, so it marks nothing: {e}");
+            return false;
+        }
+    }
+    let slot = match title.0 {
+        MediaType::Movie => crate::store::movie_slot(title.1),
+        MediaType::Show => crate::store::episode_slot(title.1, 1, 1),
+    };
+    match ctx
+        .app
+        .store
+        .record_first_no_imdb_id(slot.clone(), ctx.now)
+        .await
+    {
+        Ok(wrote) => {
+            if wrote {
+                info!(
+                    "DMM cannot fetch {slot}: TMDB gives it no IMDB id, which every search needs. \
+                     A title's page recorded the mark the next run would, and DMM asks TMDB again \
+                     in 1 day(s)."
+                );
+            }
+            true
+        }
+        Err(e) => {
+            warn!("A title's page could not record that {slot} has no IMDB id: {e}");
+            false
         }
     }
 }
@@ -570,7 +615,10 @@ fn holds_lines(
 /// available: checked here with `check`, else by `app.js` from the fragment route, with a link to
 /// check for a browser without the script. A listed title DMM cannot fetch has no second box, since
 /// its status line says so already, and a listed title whose check, here or kept from an earlier
-/// one, found no IMDB id is drawn the same way. What a list change made here did, from the page's own
+/// one, found no IMDB id is drawn the same way, as is a waiting one whose record, as TMDB gave it,
+/// has none; a waiting title drawn so is marked as the run would mark it ([`mark_as_a_run_would`]).
+/// The title's record is read from TMDB within `Ctx::tmdb_wait`, and the stored record stands in
+/// for an answer that does not come by then. What a list change made here did, from the page's own
 /// `query` ([`super::watchlist::list_notice`], judged against the library the page loaded), stands
 /// under the title's name: the page draws no card, so the notice is never in one, and its forms'
 /// way back names none.
@@ -597,12 +645,15 @@ async fn show(
         .await
         .map(|n| n.notice);
     let store = &ctx.app.store;
+    // TMDB is waited for no longer than the page's bound; the stored record stands in for an
+    // answer that does not come, as for a failed one (finding 47 of the follow-up).
     let record = ensure_title_for_page(
         store,
         &ctx.app.tmdb_client,
         title.0.clone(),
         title.1,
         ctx.now,
+        ctx.tmdb_wait,
     )
     .await;
     let card = library.card(title.clone());
@@ -613,12 +664,26 @@ async fn show(
     let holds = holds_lines(&store.all_owned().await, &title, |hash| {
         ctx.app.engine.download_progress(hash)
     });
+    // A listed title with no copy that no run has marked or missed, whose record TMDB gave with
+    // no IMDB id, has none, as the run's first try would find: the page draws it as a marked
+    // title from its first view, and records the mark that try would record, so that its card
+    // and the next run agree (finding 49 of the follow-up).
+    let waiting = holds.is_none()
+        && card
+            .as_ref()
+            .is_some_and(|c| c.status == CardStatus::Waiting);
+    let known_without_id = waiting
+        && record
+            .as_ref()
+            .is_some_and(|r| crate::titles::says_no_imdb_id(r, ctx.now))
+        && mark_as_a_run_would(ctx, &title).await;
     // A listed title DMM found it cannot fetch says so in its status line, so the page neither
     // checks what can be fetched for it nor draws that box, which would only say it again
     // (finding 34 of the follow-up).
-    let marked = card
-        .as_ref()
-        .is_some_and(|c| c.status == CardStatus::CannotBeFetched);
+    let marked = known_without_id
+        || card
+            .as_ref()
+            .is_some_and(|c| c.status == CardStatus::CannotBeFetched);
     let answer = match (&holds, check) {
         (None, true) if !marked => {
             availability(&ctx.app, &ctx.config, &ctx.checks, title.0.clone(), title.1).await
@@ -631,16 +696,23 @@ async fn show(
             .filter(|answer| *answer == Availability::NoImdbId),
         _ => None,
     };
-    // A listed title with no copy whose check answers that it has no IMDB id is drawn as one a
-    // run marked: the status line and the ribbon of "Cannot be fetched", and no box (fix round 1,
-    // P-M3). Its status and the line the page says it in.
+    // A waiting title whose check here, or one kept from an earlier check, answers that it has no
+    // IMDB id is marked as the run would mark it too, so its card agrees the next time it is drawn
+    // (finding 49 of the follow-up).
+    if waiting && answer == Some(Availability::NoImdbId) {
+        mark_as_a_run_would(ctx, &title).await;
+    }
+    // A listed title with no copy whose check answers that it has no IMDB id, or whose record
+    // says so (above), is drawn as one a run marked: the status line and the ribbon of "Cannot
+    // be fetched", and no box (fix round 1, P-M3). Its status and the line the page says it in.
     let shown: Option<(CardStatus, String)> = card.as_ref().map(|c| {
-        let checked_without_id = holds.is_none()
-            && answer == Some(Availability::NoImdbId)
-            && matches!(
-                c.status,
-                CardStatus::Waiting | CardStatus::NotFoundYet { .. }
-            );
+        let checked_without_id = known_without_id
+            || (holds.is_none()
+                && answer == Some(Availability::NoImdbId)
+                && matches!(
+                    c.status,
+                    CardStatus::Waiting | CardStatus::NotFoundYet { .. }
+                ));
         if checked_without_id {
             let status = CardStatus::CannotBeFetched;
             let line = reason_text(&status, &c.lister_names, c.on_my_list);
@@ -1920,6 +1992,180 @@ mod tests {
         reads_as_a_page_should(&body);
     }
 
+    /// A title record as this build fetches it from TMDB, with its external ids, read `now`, and
+    /// with no IMDB id: TMDB gave none.
+    fn read_without_imdb_id(name: &str, now: u64) -> TitleRecord {
+        TitleRecord {
+            title: name.into(),
+            year: Some("2010".into()),
+            overview: format!("What happens in {name}."),
+            fetched_at: now,
+            details_version: crate::titles::TITLE_DETAILS_VERSION,
+            ..Default::default()
+        }
+    }
+
+    /// Finding 49 of the follow-up: a listed title the library holds no copy of, which no run has
+    /// marked and whose record, read from TMDB, gives no IMDB id, is drawn from its first view as a
+    /// marked title is, the ribbon, the status line and no box, with the script or without, since
+    /// the page draws it so before any script runs; and the page records the mark the run would
+    /// record, once, so the title's card says the same the next time it is drawn, and the next run
+    /// asks TMDB nothing and searches nothing for it.
+    #[tokio::test]
+    async fn a_listed_title_tmdb_gave_no_imdb_id_agrees_with_itself_from_its_first_view() {
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![remux_2160()],
+            ..Default::default()
+        });
+        let r = rig(scraper.clone()).await;
+        let store = &r.store;
+        let now = crate::now_unix_secs();
+        store
+            .put_title(MediaType::Movie, 3, read_without_imdb_id("Charlie", now))
+            .await
+            .unwrap();
+        listed(store, &r.sam, (MediaType::Movie, 3), EntryOrigin::Ui, now).await;
+        assert!(store.all_fetch_misses().await.is_empty());
+
+        for view in ["first", "second"] {
+            let (status, body) = r.page("/ui/title/m/3").await;
+            assert_eq!(status, StatusCode::OK, "{view}");
+            assert!(
+                body.contains(
+                    r#"<span class="ribbon ribbon-miss" aria-hidden="true">Cannot be fetched</span>"#
+                ),
+                "{view}: {body}"
+            );
+            assert!(
+                body.contains(
+                    r#"<p class="status">On your list, cannot be fetched: its details are incomplete</p>"#
+                ),
+                "{view}: {body}"
+            );
+            for absent in [
+                "What can be fetched",
+                "data-availability",
+                "?check=1",
+                "next-run",
+                "Waiting",
+            ] {
+                assert!(!body.contains(absent), "{view}: {absent}: {body}");
+            }
+            reads_as_a_page_should(&body);
+            // The mark a run's first try writes, written once.
+            let marks = store.all_fetch_misses().await;
+            assert_eq!(marks.len(), 1, "{view}: {marks:?}");
+            let mark = marks[&crate::store::movie_slot(3)];
+            assert_eq!(
+                (mark.misses, mark.no_imdb_id),
+                (1, true),
+                "{view}: {mark:?}"
+            );
+            assert!(now <= mark.last_at && mark.last_at <= now + 60, "{mark:?}");
+        }
+        assert_eq!(r._tmdb.hits("/movie/3/external_ids"), 0, "nothing checked");
+
+        // The title's card says the same the next time it is drawn.
+        let (_, watchlist) = r.page("/ui/watchlist").await;
+        let card = card_of(&watchlist, "Charlie");
+        assert!(card.contains(">Cannot be fetched</span>"), "{card}");
+        assert!(!card.contains("Waiting"), "{card}");
+
+        // The next run agrees: it admits no search of the title, so it asks TMDB nothing and
+        // scrapes nothing for it.
+        let config = r.app.config.get();
+        let before = r._tmdb.requests().len();
+        crate::tasks::reconcile_wanted(
+            &r.app.engine,
+            &r.app.provider,
+            &r.app.tmdb_client,
+            store,
+            &r.app.read_activity,
+            Duration::from_secs(300),
+            crate::tasks::WatchlistRun {
+                now: crate::now_unix_secs(),
+                config: &config,
+                gate: &r.app.run_gate,
+            },
+        )
+        .await;
+        assert_eq!(r._tmdb.requests().len(), before, "{:?}", r._tmdb.requests());
+        assert_eq!(scraper.call_count(), 0);
+        assert_eq!(
+            store.all_fetch_misses().await[&crate::store::movie_slot(3)].misses,
+            1
+        );
+    }
+
+    /// Finding 49 of the follow-up: a show is marked at the episode the check and the episode
+    /// monitor try first, its first, and the pacer of the next run then admits none of its
+    /// episodes. A title the page draws as marked because its check found no IMDB id, with no
+    /// record read from TMDB, is marked too; a title a search has missed, or one on no list, is not.
+    #[tokio::test]
+    async fn a_show_or_a_checked_title_is_marked_as_a_run_would_mark_it_and_no_other() {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        let store = &r.store;
+        let now = crate::now_unix_secs();
+        let mut show = read_without_imdb_id("Bravo", now);
+        show.aired_episode_count = Some(8);
+        store.put_title(MediaType::Show, 2, show).await.unwrap();
+        listed(store, &r.sam, (MediaType::Show, 2), EntryOrigin::Ui, now).await;
+        let (_, body) = r.page("/ui/title/s/2").await;
+        assert!(body.contains(">Cannot be fetched</span>"), "{body}");
+        let marks = store.all_fetch_misses().await;
+        assert_eq!(
+            marks.keys().collect::<Vec<_>>(),
+            [&crate::store::episode_slot(2, 1, 1)]
+        );
+        let mut pacer = crate::fetch_pacing::FetchPacer::load(store, 60, now + 60).await;
+        assert!(!pacer.admit(&crate::store::episode_slot(2, 1, 4)));
+        assert!(!pacer.admit(&crate::store::episode_slot(2, 2, 1)));
+        assert_eq!(pacer.deferred(), 2);
+
+        // Movie 7's record was written by no read of TMDB, which has no IMDB id for it: listed,
+        // its first view waits, and the check without the script marks it.
+        known(store, MediaType::Movie, 7, "Golf", None).await;
+        listed(store, &r.sam, (MediaType::Movie, 7), EntryOrigin::Ui, now).await;
+        let (_, body) = r.page("/ui/title/m/7").await;
+        assert!(body.contains("data-availability"), "{body}");
+        assert!(!store
+            .all_fetch_misses()
+            .await
+            .contains_key(&crate::store::movie_slot(7)));
+        let (_, body) = r.page("/ui/title/m/7?check=1").await;
+        assert!(body.contains(">Cannot be fetched</span>"), "{body}");
+        assert!(
+            store.all_fetch_misses().await[&crate::store::movie_slot(7)].no_imdb_id,
+            "marked"
+        );
+
+        // A title a search missed keeps its miss, and one on no list is not marked.
+        store
+            .put_title(MediaType::Movie, 4, read_without_imdb_id("Delta", now))
+            .await
+            .unwrap();
+        listed(store, &r.sam, (MediaType::Movie, 4), EntryOrigin::Ui, now).await;
+        store
+            .record_fetch_miss(crate::store::movie_slot(4), now - DAY)
+            .await
+            .unwrap();
+        store
+            .put_title(MediaType::Movie, 5, read_without_imdb_id("Echo", now))
+            .await
+            .unwrap();
+        for path in ["/ui/title/m/4", "/ui/title/m/5"] {
+            let (status, body) = r.page(path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert!(
+                !body.contains(">Cannot be fetched</span>"),
+                "{path}: {body}"
+            );
+        }
+        let marks = store.all_fetch_misses().await;
+        assert!(!marks[&crate::store::movie_slot(4)].no_imdb_id);
+        assert!(!marks.contains_key(&crate::store::movie_slot(5)));
+    }
+
     /// The viewer's progress, between the dimmed kind line and the dimmed next-episode line, is
     /// the page's main fact about the viewer, so it is in the text colour and the strong weight,
     /// where the lines around it are dimmed and regular. Nothing moves for it.
@@ -1958,6 +2204,67 @@ mod tests {
         assert!(rule.contains("margin:"), "{rule}");
         let availability = css.find(".availability {").unwrap();
         assert!(css.find(".next-run {").unwrap() > availability);
+    }
+
+    /// Finding 47 of the follow-up: a title's page that reads its title from TMDB before it draws
+    /// waits no longer than the page's bound, then draws what it draws when that read fails: the
+    /// stored record, here a search's, with the name, the year and the overview it holds; and a
+    /// title it has no record of and the library neither holds nor lists answers 404, as when
+    /// TMDB does not know it.
+    #[tokio::test]
+    async fn a_titles_page_waits_for_tmdb_no_longer_than_the_bound() {
+        let r = rig(Arc::new(MockScraper::default())).await;
+        let tmdb = crate::test_loopback::serve(
+            Vec::new(),
+            Some(crate::test_loopback::Step::HangUntilClosed),
+        )
+        .await;
+        let mut app = r.app.clone();
+        app.tmdb_client =
+            Arc::new(TmdbClient::with_base_url("k".into(), tmdb.base.clone()).unwrap());
+        let wait = Duration::from_millis(300);
+        let ui = UiService::new(app).with_tmdb_wait(wait);
+        let stub = TitleRecord {
+            title: "Stub Film".into(),
+            year: Some("2011".into()),
+            overview: "What happens in it.".into(),
+            fetched_at: 0,
+            ..Default::default()
+        };
+        r.store
+            .put_title(MediaType::Movie, 8, stub.clone())
+            .await
+            .unwrap();
+        for (path, status) in [
+            ("/ui/title/m/8", StatusCode::OK),
+            ("/ui/title/m/9", StatusCode::NOT_FOUND),
+        ] {
+            let at = Instant::now();
+            let resp = tokio::time::timeout(
+                Duration::from_secs(8),
+                ui.handle(signed(get(path), &r.token)),
+            )
+            .await
+            .expect("the page answers within the bound");
+            let took = at.elapsed();
+            assert_eq!(resp.status(), status, "{path}");
+            assert!(took >= wait, "{path}: {took:?}");
+            let body = body_text(resp).await;
+            if status == StatusCode::OK {
+                assert!(
+                    body.contains(r#"<h1>Stub Film <span class="year">(2011)</span></h1>"#),
+                    "{body}"
+                );
+                assert!(
+                    body.contains(r#"<p class="overview">What happens in it.</p>"#),
+                    "{body}"
+                );
+                reads_as_a_page_should(&body);
+            } else {
+                assert!(body.contains("There is no page at this address."), "{body}");
+            }
+        }
+        assert_eq!(r.store.get_title(MediaType::Movie, 8).await, Some(stub));
     }
 
     #[tokio::test]

@@ -153,14 +153,60 @@
     }
   });
 
-  // A page the browser brings back from its back-forward cache has its forms as they were before
-  // the press, and can be sent again. The `pageshow` of a page's own first load changes nothing,
-  // so a press made before it goes on waiting.
+  // A link that waits on another service says so as a form's button does: "More results" on the
+  // search page, whose next page waits on TMDB as the Search button does. A link that carries
+  // `data-busy` shows those words once it is pressed, keeps the width and height it had, so that
+  // nothing on the page moves, is marked busy and as one that cannot be pressed, and a second
+  // press goes nowhere. It goes back to rest after the same minute as a form, and when the page
+  // comes back from the back-forward cache. A press that opens the link somewhere else, with a
+  // key held or another mouse button, leaves this page as it was, and so does one that only moves
+  // to a card of the address the page already has, which the browser does not ask for again.
+  function linkAtRest(link) {
+    clearTimeout(timers.get(link));
+    timers.delete(link);
+    delete link.dataset.sent;
+    link.removeAttribute("aria-busy");
+    link.removeAttribute("aria-disabled");
+    showOwn(link);
+  }
+
+  document.addEventListener("click", function (event) {
+    var link = event.target.closest && event.target.closest("a[data-busy]");
+    if (!link) {
+      return;
+    }
+    if (link.dataset.sent === "yes") {
+      event.preventDefault();
+      return;
+    }
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+      return;
+    }
+    // A link to a card of this very address only moves within the page, and waits on nothing.
+    if (link.hash && link.href.split("#")[0] === location.href.split("#")[0]) {
+      return;
+    }
+    link.dataset.sent = "yes";
+    link.setAttribute("aria-busy", "true");
+    link.setAttribute("aria-disabled", "true");
+    showWaiting(link, link.dataset.busy);
+    timers.set(
+      link,
+      setTimeout(function () {
+        linkAtRest(link);
+      }, GIVE_UP)
+    );
+  });
+
+  // A page the browser brings back from its back-forward cache has its forms and links as they
+  // were before the press, and can be sent again. The `pageshow` of a page's own first load
+  // changes nothing, so a press made before it goes on waiting.
   window.addEventListener("pageshow", function (event) {
     if (!event.persisted) {
       return;
     }
     document.querySelectorAll("form[data-sent]").forEach(atRest);
+    document.querySelectorAll("a[data-sent]").forEach(linkAtRest);
   });
 
   // Safari on an iPhone has shown a button's pressed state (`:active`) only on a page that listens

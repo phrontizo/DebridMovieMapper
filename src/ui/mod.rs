@@ -74,6 +74,8 @@ pub struct UiService {
     /// The moves to another debrid account or Jellyfin server that wait for an admin's
     /// confirmation on the Settings page, in memory only.
     moves: Arc<pages::settings::PendingMoves>,
+    /// How long a page waits for TMDB: [`pages::TMDB_WAIT`], or less in a test.
+    tmdb_wait: std::time::Duration,
 }
 
 /// A signed-in request, handed to every page.
@@ -95,6 +97,8 @@ pub(crate) struct Ctx {
     pub(crate) checks: Arc<pages::title::AvailabilityChecks>,
     /// The moves waiting for an admin's confirmation (`pages::settings::PendingMoves`).
     pub(crate) moves: Arc<pages::settings::PendingMoves>,
+    /// How long the page waits for TMDB at most ([`pages::TMDB_WAIT`]).
+    pub(crate) tmdb_wait: std::time::Duration,
 }
 
 impl UiService {
@@ -111,7 +115,16 @@ impl UiService {
                 pages::title::CHECK_WAIT,
             )),
             moves: Arc::new(pages::settings::PendingMoves::new()),
+            tmdb_wait: pages::TMDB_WAIT,
         }
+    }
+
+    /// This service with its pages waiting `wait` for TMDB at most, so a test of the bound need
+    /// not wait [`pages::TMDB_WAIT`].
+    #[cfg(test)]
+    pub(crate) fn with_tmdb_wait(mut self, wait: std::time::Duration) -> Self {
+        self.tmdb_wait = wait;
+        self
     }
 
     /// Answer one `/ui` request.
@@ -276,6 +289,7 @@ impl UiService {
                 posters: self.posters.clone(),
                 checks: self.checks.clone(),
                 moves: self.moves.clone(),
+                tmdb_wait: self.tmdb_wait,
             },
             req,
         )

@@ -157,8 +157,9 @@ async fn hash_off_thread(password: String) -> Result<String, UserError> {
 
 /// The user `id`, for a change to them: [`UserError::NotFound`] when there is no such row, and
 /// [`UserError::Unreadable`] when the row is there and cannot be read, which is logged at warn by
-/// the user's id alone (`Store::try_get_user` names nothing else of the row).
-async fn find(store: &Store, id: &str) -> Result<UserRecord, UserError> {
+/// the user's id alone (`Store::try_get_user` names nothing else of the row). The list routes read
+/// the user an admin names through it too.
+pub(crate) async fn find(store: &Store, id: &str) -> Result<UserRecord, UserError> {
     match store.try_get_user(id.to_string()).await {
         Ok(Some(user)) => Ok(user),
         Ok(None) => Err(UserError::NotFound),

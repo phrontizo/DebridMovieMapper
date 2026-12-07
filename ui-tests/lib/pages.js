@@ -41,6 +41,9 @@ export const householdPages = [
   page('search-several', (s) => `/ui/search?q=${s.searches.several}`),
   page('search-none', (s) => `/ui/search?q=${s.searches.none}`),
   page('search-failing', (s) => `/ui/search?q=${s.searches.failing}`),
+  // The view of two pages of a search whose second page TMDB refuses, which falls back to the first
+  // and says so above "More results" (finding 47 of the follow-up).
+  page('search-more-failing', (s) => `/ui/search?q=${s.searches.more_failing}&pages=2`),
   ...TITLES.map((key) => page(`title-${key.replaceAll('_', '-')}`, (s) => s.titles[key].path)),
   page('users', () => '/ui/users', false),
   page('finished', () => '/ui/finished', false),
