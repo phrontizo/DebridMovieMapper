@@ -1234,8 +1234,9 @@ mod tests {
     // ── maintain_lists and direct adds ───────────────────────────────────
 
     use crate::scraper::MediaKind;
-    use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Provenance};
+    use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus};
     use crate::tasks::test_support::finish_setup;
+    use crate::torrents::Origin;
     use crate::vfs::MediaMetadata;
     use crate::watch_state::WatchUpdate;
 
@@ -1262,7 +1263,7 @@ mod tests {
         };
         let rec = OwnedRecord {
             request,
-            provenance: Provenance { entries: vec![] },
+            origin: Origin::AddedDirectly,
             added_at: 1,
             status: OwnedStatus::Verified,
             provides: vec![],

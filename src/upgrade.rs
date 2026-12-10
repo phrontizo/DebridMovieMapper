@@ -11,6 +11,7 @@ use crate::release::{self, QualitySummary};
 use crate::scraper::MediaKind;
 use crate::store::{movie_slot, OwnedRecord, OwnedStatus};
 use crate::tmdb_client::TitleDetails;
+use crate::torrents::Origin;
 use crate::vfs::MediaType;
 use std::future::Future;
 use std::time::Duration;
@@ -1651,14 +1652,8 @@ async fn try_upgrade_movie(
     let old_hash = owned_hashes.first().map(String::as_str).unwrap_or("");
     // Prune the superseded copies — but NOT an over-ceiling copy unless corrective downgrade is
     // enabled (`supersede_hashes`), so a within-ceiling upgrade never deletes an over-ceiling copy
-    // as collateral. The staged copy inherits the provenance of exactly the copies it supersedes.
+    // as collateral.
     let supersede = supersede_hashes(app, owned_hashes).await;
-    let prov = superseded_provenance(
-        group_owned
-            .iter()
-            .filter(|(h, _)| supersede.iter().any(|s| s.eq_ignore_ascii_case(h)))
-            .map(|(_, r)| r),
-    );
     // The swap prunes the superseded copies and repoints the film's slot, so a read of any copy
     // holds it back (conservative: an over-ceiling copy `supersede_hashes` keeps counts too).
     let copies = copies_serving(app, MediaKind::Movie, tmdb_id, None).await;
@@ -1676,7 +1671,7 @@ async fn try_upgrade_movie(
                 "a copy of the film is being read; deferring upgrade".into(),
             ));
         }
-        match stage_and_verify(app, tmdb_id, &req, &cand, &prov).await {
+        match stage_and_verify(app, tmdb_id, &req, &cand).await {
             Ok(staged) => {
                 apply_upgrade(
                     app,
@@ -1759,14 +1754,13 @@ async fn staged_torrent_info(
 
 /// Add the candidate, select its feature file and wait for it to resolve (it should be cached) via
 /// [`stage_and_await_cached`], run the shared title and probe gates ([`check_staged`]), record it
-/// Verified with sticky provenance, and return (hash, torrent_id, selected_file_path). On any
+/// Verified and `Fetched`, and return (hash, torrent_id, selected_file_path). On any
 /// failure the candidate is cleaned up and the current release is left untouched (non-destructive).
 async fn stage_and_verify(
     app: &UpgradePass<'_>,
     tmdb_id: u64,
     base_req: &crate::store::AcquireRequest,
     cand: &release::ReleaseInfo,
-    prov: &crate::store::Provenance,
 ) -> Result<(String, String, String), UpgradeSkip> {
     let hash = cand.info_hash.clone();
     // A provider add/info failure is transient → Deferred (retry next tick, keep the cursor) rather
@@ -1818,17 +1812,15 @@ async fn stage_and_verify(
     )
     .await
     .map_err(StagedReject::into_skip)?;
-    // Record Verified with sticky provenance from the owned record we are upgrading; on a failed
-    // write the candidate is rolled back and the title deferred ([`record_staged`]). Sticky
-    // provenance = that of the copies the swap supersedes, computed ONCE by the caller from records
-    // already in hand (no full owned-table re-scan) — see `superseded_provenance`.
+    // Record it Verified and `Fetched`; on a failed write the candidate is rolled back and the
+    // title deferred ([`record_staged`]).
     record_staged(
         app,
         &hash,
         &torrent_id,
         OwnedRecord {
             request: base_req.clone(),
-            provenance: prov.clone(),
+            origin: Origin::Fetched,
             added_at: now_secs(),
             status: OwnedStatus::Verified,
             provides: vec![],
@@ -2151,33 +2143,6 @@ async fn prune_owned_hash_in(
     if all_gone {
         forget_deleted_copy(app, hash).await;
     }
-}
-
-/// The provenance a staged replacement inherits: that of the copies it SUPERSEDES (prunes, or takes
-/// slots from), never the whole title group's. EMPTY (account-mirror semantics) as soon as one
-/// superseded copy is a mirror record (empty provenance): upgrading a copy the user added
-/// themselves must not hand its replacement a watchlist provenance, or the user's own content
-/// (the old mirror copy is pruned by the swap) would read as a copy the service fetched.
-/// Otherwise the merge of the superseded copies' provenance, so a watchlist acquisition keeps
-/// its record of who it was fetched for. Nothing superseded (every copy raced
-/// away) folds to EMPTY as well — a plain mirror, NOT `manual()` (which would mislabel an
-/// engine-staged copy as one added outside the watchlists). NB: it builds `entries: []` explicitly,
-/// since `Provenance::default()` == `manual()`.
-pub(crate) fn superseded_provenance<'a>(
-    superseded: impl IntoIterator<Item = &'a OwnedRecord>,
-) -> crate::store::Provenance {
-    let mut prov = crate::store::Provenance {
-        entries: Vec::new(),
-    };
-    for r in superseded {
-        if r.provenance.entries.is_empty() {
-            return crate::store::Provenance {
-                entries: Vec::new(),
-            };
-        }
-        prov.merge(&r.provenance);
-    }
-    prov
 }
 
 /// Inputs to the pure consolidation decision for ONE season.
@@ -2539,7 +2504,7 @@ async fn stage_and_await_cached(
 /// locate the target `(season, episode)` among the resolved files (rejecting a multi-season pack —
 /// that belongs to consolidation, not the per-episode path — and a candidate that turns out to lack
 /// the target episode), validate the title, and probe the same audio/subtitle gate as acquisition.
-/// On success records the episode `OwnedRecord` (Verified, sticky provenance) + authoritative id and
+/// On success records the episode `OwnedRecord` (Verified, `Fetched`) + authoritative id and
 /// returns `(hash, torrent_id, file_path)`. On any failure the staged torrent is cleaned up and the
 /// current release is left untouched (non-destructive). Episodes are read as acquisition reads them
 /// ([`crate::vfs::show_episode_files`]), so a single-file release that names its episode by an
@@ -2553,7 +2518,6 @@ async fn stage_episode_candidate(
     base_req: &crate::store::AcquireRequest,
     cand: &release::ReleaseInfo,
     (season, episode): (u32, u32),
-    prov: &crate::store::Provenance,
     not_singles: &mut std::collections::HashSet<String>,
 ) -> Result<(String, String, String), UpgradeSkip> {
     let hash = cand.info_hash.clone();
@@ -2622,7 +2586,7 @@ async fn stage_episode_candidate(
         &torrent_id,
         OwnedRecord {
             request: base_req.clone(),
-            provenance: prov.clone(),
+            origin: Origin::Fetched,
             added_at: now_secs(),
             status: OwnedStatus::Verified,
             provides: vec![(season, episode)],
@@ -2883,7 +2847,6 @@ async fn upgrade_episode_slot(
     tmdb_id: u64,
     target: EpisodeTarget<'_>,
     ranked: Vec<(release::ReleaseInfo, release::Improvement)>,
-    prov: &crate::store::Provenance,
     idle_window: Duration,
     tick: &mut EpisodeTick,
 ) -> EpisodeUpgrade {
@@ -2933,7 +2896,6 @@ async fn upgrade_episode_slot(
             req,
             &cand,
             (season, episode),
-            prov,
             &mut tick.not_singles,
         )
         .await
@@ -3199,8 +3161,7 @@ async fn correct_over_ceiling_packs(
                 &torrent_id,
                 OwnedRecord {
                     request: base_req,
-                    // The replacement supersedes this pack: it inherits the pack's provenance.
-                    provenance: superseded_provenance([rec]),
+                    origin: Origin::Fetched,
                     added_at: now_secs(),
                     status: OwnedStatus::Verified,
                     provides,
@@ -3430,19 +3391,7 @@ async fn upgrade_show_episodes_and_packs(
             baseline: &q,
             supersede: EpisodeSupersede::Singleton(hash),
         };
-        // The replacement supersedes this singleton: it inherits the singleton's provenance (a
-        // mirror copy's replacement stays a mirror record).
-        match upgrade_episode_slot(
-            app,
-            tmdb_id,
-            target,
-            ranked,
-            &superseded_provenance([rec]),
-            idle_window,
-            &mut tick,
-        )
-        .await
-        {
+        match upgrade_episode_slot(app, tmdb_id, target, ranked, idle_window, &mut tick).await {
             EpisodeUpgrade::Deferred => {
                 return ShowEpisodePass {
                     deferred: true,
@@ -3584,18 +3533,7 @@ async fn upgrade_show_episodes_and_packs(
                     served_by: &served_by,
                 },
             };
-            // The single takes the slot from the pack: it inherits the pack's provenance.
-            match upgrade_episode_slot(
-                app,
-                tmdb_id,
-                target,
-                ranked,
-                &superseded_provenance([rec]),
-                idle_window,
-                &mut tick,
-            )
-            .await
-            {
+            match upgrade_episode_slot(app, tmdb_id, target, ranked, idle_window, &mut tick).await {
                 EpisodeUpgrade::Deferred => {
                     return ShowEpisodePass {
                         deferred: true,
@@ -4149,7 +4087,7 @@ async fn consolidate_show_seasons(
                 .collect();
             // Except a copy holding a video file with no episode code: the new pack can't be
             // checked to hold that file, so pruning the copy would delete it. It is kept (its
-            // slots still move to the pack), and not counted for the pack's provenance.
+            // slots still move to the pack), and not counted among the copies the pack supersedes.
             let codeless = copies_holding_codeless_files(
                 app,
                 &superseded
@@ -4206,14 +4144,12 @@ async fn consolidate_show_seasons(
                     "s{season} copy being read; dropped staged pack"
                 )));
             }
-            // Record the pack owned+verified with full-season provides + sticky provenance, BEFORE
+            // Record the pack owned+verified with full-season provides, `Fetched`, BEFORE
             // the repoint+prune: on a failed write the pack is rolled back ([`record_staged`]) and,
             // like any consolidation deferral, consolidation is deferred for the rest of the show,
             // so the scattered episodes are never pruned against an unrecorded pack, and the next
             // tick stages it afresh.
             let provides: Vec<(u32, u32)> = eps.iter().map(|(s, e, _)| (*s, *e)).collect();
-            // The pack inherits the provenance of exactly the copies it supersedes.
-            let prov = superseded_provenance(superseded.iter().map(|(_, rec)| rec));
             record_staged(
                 app,
                 &r.info_hash,
@@ -4224,7 +4160,7 @@ async fn consolidate_show_seasons(
                         episode: Some(1),
                         ..sample.request.clone()
                     }, // episode: Some(1) is a sentinel — the authoritative full-season set is in `provides`.
-                    provenance: prov.clone(),
+                    origin: Origin::Fetched,
                     added_at: now_secs(),
                     status: OwnedStatus::Verified,
                     provides: provides.clone(),
@@ -4304,7 +4240,7 @@ mod tests {
     use crate::repair::RepairManager;
     use crate::scraper::{MockScraper, Scraper};
     use crate::store::fail_writes::{fail_after_arm_store, syncs_per_commit};
-    use crate::store::{AcquireRequest, Provenance, SelectionEntry, Store};
+    use crate::store::{AcquireRequest, SelectionEntry, Store};
     use crate::tmdb_client::TmdbClient;
     use crate::vfs::{DebridVfs, MediaMetadata, MediaType};
     use async_trait::async_trait;
@@ -4634,7 +4570,7 @@ mod tests {
         };
         let rec = |req: AcquireRequest| OwnedRecord {
             request: req,
-            provenance: Provenance::watchlist("a"),
+            origin: Origin::Fetched,
             added_at: 1,
             status: OwnedStatus::Verified,
             provides: vec![(1, 1)],
@@ -4685,21 +4621,6 @@ mod tests {
         assert_eq!(got2, vec!["se1new".to_string(), "se2".to_string()]);
     }
 
-    #[test]
-    fn superseded_provenance_of_a_vanished_group_is_empty_not_manual() {
-        // If every owned copy of a title is concurrently pruned between grouping and staging, the
-        // staged upgrade must inherit EMPTY provenance (a plain mirror) — NOT manual(), which would
-        // mislabel an engine-staged copy as one added outside the watchlists.
-        // superseded_provenance over no records folds to empty (it builds `entries: []`, not
-        // Provenance::default() == manual()) — the fallback the movie/show upgrade paths rely on.
-        let prov = superseded_provenance(std::iter::empty());
-        assert!(
-            prov.entries.is_empty(),
-            "a vanished group must fall back to EMPTY provenance, got {:?}",
-            prov.entries
-        );
-    }
-
     #[tokio::test]
     async fn movie_upgrade_defers_without_blacklisting_when_tmdb_is_unreachable() {
         // The staged REMUX can't be title-checked (TMDB outage / rejected key): it must be deleted
@@ -4708,7 +4629,7 @@ mod tests {
         let store = mem_store().await;
         let hold = OwnedRecord {
             request: movie_req(),
-            provenance: Provenance::watchlist("a"),
+            origin: Origin::Fetched,
             added_at: 1,
             status: OwnedStatus::Verified,
             provides: vec![],
@@ -4803,9 +4724,9 @@ mod tests {
             .await
             .expect("new release recorded owned+verified");
         assert_eq!(
-            new_rec.provenance,
-            Provenance::watchlist("a"),
-            "the staged upgrade inherits the superseded copy's sticky provenance"
+            new_rec.origin,
+            Origin::Fetched,
+            "the staged upgrade is recorded as fetched"
         );
         assert!(
             store.get_owned("hold".into()).await.is_none(),
@@ -4842,7 +4763,6 @@ mod tests {
     #[tokio::test]
     async fn a_staging_cut_off_mid_probe_leaves_its_intent_and_a_finished_one_none() {
         let cand = release::parse(&remux_candidate());
-        let prov = Provenance::watchlist("a");
         // Cut off while the probe runs: the candidate is in the account, unchecked and unowned, and
         // its intent (with the id the add returned) says so.
         let store = mem_store().await;
@@ -4855,7 +4775,7 @@ mod tests {
         );
         let staged = tokio::time::timeout(
             Duration::from_secs(2),
-            stage_and_verify(&UpgradePass::new(&app), 27205, &movie_req(), &cand, &prov),
+            stage_and_verify(&UpgradePass::new(&app), 27205, &movie_req(), &cand),
         )
         .await;
         assert!(
@@ -4880,7 +4800,7 @@ mod tests {
             hnew_staging_provider(deleted.clone(), false),
             store.clone(),
         );
-        stage_and_verify(&UpgradePass::new(&app), 27205, &movie_req(), &cand, &prov)
+        stage_and_verify(&UpgradePass::new(&app), 27205, &movie_req(), &cand)
             .await
             .unwrap();
         assert!(store.get_owned("hnew".into()).await.is_some());
@@ -4890,7 +4810,6 @@ mod tests {
     #[tokio::test]
     async fn a_rejected_staging_candidate_closes_its_intent_only_once_deleted() {
         let cand = release::parse(&remux_candidate());
-        let prov = Provenance::watchlist("a");
         for fail_delete in [false, true] {
             let store = mem_store().await;
             let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -4901,8 +4820,7 @@ mod tests {
                 store.clone(),
                 unverifiable_prober(),
             );
-            let r =
-                stage_and_verify(&UpgradePass::new(&app), 27205, &movie_req(), &cand, &prov).await;
+            let r = stage_and_verify(&UpgradePass::new(&app), 27205, &movie_req(), &cand).await;
             assert!(matches!(r, Err(UpgradeSkip::NoChange(_))), "{r:?}");
             assert_eq!(*deleted.lock().unwrap(), vec!["tnew".to_string()]);
             let intents = store.all_staging_intents().await;
@@ -4928,7 +4846,6 @@ mod tests {
             27205,
             &movie_req(),
             &release::parse(&remux_candidate()),
-            &Provenance::watchlist("a"),
         )
         .await;
         assert!(matches!(r, Err(UpgradeSkip::Deferred(_))), "{r:?}");
@@ -4978,7 +4895,7 @@ mod tests {
                 "howned".into(),
                 OwnedRecord {
                     request: movie_req(),
-                    provenance: Provenance::watchlist("a"),
+                    origin: Origin::Fetched,
                     added_at: 100,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -5204,7 +5121,7 @@ mod tests {
                 "hold".into(),
                 OwnedRecord {
                     request: movie_req(),
-                    provenance: Provenance::watchlist("a"),
+                    origin: Origin::Fetched,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -5247,7 +5164,7 @@ mod tests {
                 "hold".into(),
                 OwnedRecord {
                     request: movie_req(),
-                    provenance: Provenance::watchlist("a"),
+                    origin: Origin::Fetched,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -5261,7 +5178,7 @@ mod tests {
                 "h2160".into(),
                 OwnedRecord {
                     request: movie_req(),
-                    provenance: Provenance::watchlist("a"),
+                    origin: Origin::Fetched,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -5356,7 +5273,7 @@ mod tests {
                     hash.into(),
                     OwnedRecord {
                         request: movie_req(),
-                        provenance: Provenance::watchlist("a"),
+                        origin: Origin::Fetched,
                         added_at: 1,
                         status: OwnedStatus::Verified,
                         provides: vec![],
@@ -5454,7 +5371,7 @@ mod tests {
                         imdb_id: "".into(), // mirror record: id never resolved
                         ..movie_req()
                     },
-                    provenance: Provenance { entries: vec![] }, // empty provenance = account mirror
+                    origin: Origin::AddedDirectly, // account mirror
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -5468,7 +5385,7 @@ mod tests {
                 "zengine".into(),
                 OwnedRecord {
                     request: movie_req(), // imdb_id "tt1"
-                    provenance: Provenance::watchlist("a"),
+                    origin: Origin::Fetched,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -5548,7 +5465,7 @@ mod tests {
                         imdb_id: imdb.into(),
                         ..movie_req()
                     },
-                    provenance: Provenance { entries: vec![] },
+                    origin: Origin::AddedDirectly,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -5765,7 +5682,7 @@ mod tests {
         let store = mem_store().await;
         let rec = |q: i64| OwnedRecord {
             request: movie_req(),
-            provenance: Provenance::watchlist("a"),
+            origin: Origin::Fetched,
             added_at: 1,
             status: OwnedStatus::Verified,
             provides: vec![],
@@ -6205,7 +6122,7 @@ mod tests {
                 "hold".into(),
                 OwnedRecord {
                     request: movie_req(),
-                    provenance: Provenance::watchlist("a"),
+                    origin: Origin::Fetched,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -6382,7 +6299,7 @@ mod tests {
                 "hold".into(),
                 OwnedRecord {
                     request: fi_film,
-                    provenance: Provenance::watchlist("a"),
+                    origin: Origin::Fetched,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -6486,7 +6403,7 @@ mod tests {
                 spoken_languages: None,
                 ..movie_req()
             },
-            provenance: Provenance::watchlist("a"),
+            origin: Origin::Fetched,
             added_at: 7,
             status: OwnedStatus::Verified,
             provides: vec![(season, episode)],
@@ -6520,7 +6437,7 @@ mod tests {
             .unwrap();
         let mut mirror = legacy_episode(1, 3);
         mirror.request.original_language = None;
-        mirror.provenance = Provenance { entries: vec![] };
+        mirror.origin = Origin::AddedDirectly;
         store.put_owned("hc".into(), mirror).await.unwrap();
         let app = empty_app(store.clone());
         let mut rec = store.get_owned("ha".into()).await.unwrap();
@@ -6778,7 +6695,7 @@ mod tests {
                         spoken_languages: None,
                         ..movie_req()
                     },
-                    provenance: Provenance::watchlist("a"),
+                    origin: Origin::Fetched,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -6890,7 +6807,7 @@ mod tests {
         let app = legacy_fi_film_app(store).await;
         let mut hold = store.get_owned("hold".into()).await.unwrap();
         hold.request.original_language = None;
-        hold.provenance = Provenance { entries: vec![] };
+        hold.origin = Origin::AddedDirectly;
         store.put_owned("hold".into(), hold).await.unwrap();
         app
     }
@@ -6959,7 +6876,6 @@ mod tests {
             27205,
             &req,
             &release::parse(&remux_candidate()),
-            &Provenance { entries: vec![] },
         )
         .await;
         assert!(matches!(r, Err(UpgradeSkip::NoChange(_))), "{r:?}");
@@ -6979,7 +6895,6 @@ mod tests {
             27205,
             &movie_req(),
             &release::parse(&remux_candidate()),
-            &Provenance { entries: vec![] },
         )
         .await;
         assert!(r.is_ok(), "{r:?}");
@@ -7035,7 +6950,7 @@ mod tests {
                 hash.into(),
                 OwnedRecord {
                     request: movie_req_for(tmdb_id, imdb_id),
-                    provenance: Provenance::watchlist("a"),
+                    origin: Origin::Fetched,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -7236,14 +7151,14 @@ mod tests {
     }
 
     /// Rule 56 of the torrent-holds-files design: how a copy arrived plays no part in the pass. A
-    /// film whose only copy has `Manual` provenance is searched and upgraded like any other, and the
+    /// film whose only copy was added directly is searched and upgraded like any other, and the
     /// copy the swap replaces is deleted.
     #[tokio::test]
-    async fn the_pass_visits_a_title_whose_copy_has_manual_provenance() {
+    async fn the_pass_visits_a_title_whose_copy_was_added_directly() {
         let store = mem_store().await;
         let old = put_movie_copy(&store, 27205, "tt1", "hold").await;
         let mut rec = store.get_owned("hold".into()).await.unwrap();
-        rec.provenance = Provenance::manual();
+        rec.origin = Origin::AddedDirectly;
         store.put_owned("hold".into(), rec).await.unwrap();
         let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider = remux_staging_provider(vec![old], deleted.clone());
@@ -7527,19 +7442,19 @@ mod tests {
         assert_eq!(show_episode_selection(&store).await, "e720");
     }
 
-    fn mirror() -> Provenance {
-        Provenance { entries: vec![] }
+    fn mirror() -> Origin {
+        Origin::AddedDirectly
     }
 
-    /// Re-record `hash`'s owned record as an account-mirror copy (empty provenance).
+    /// Re-record `hash`'s owned record as an account-mirror copy (added directly).
     async fn make_mirror(store: &Store, hash: &str) {
         let mut rec = store.get_owned(hash.into()).await.unwrap();
-        rec.provenance = mirror();
+        rec.origin = mirror();
         store.put_owned(hash.into(), rec).await.unwrap();
     }
 
-    /// The hashes of a title's owned records that carry a provenance (copies the service fetched),
-    /// in hash order; account-mirror records (empty provenance) are left out.
+    /// The hashes of a title's owned records that DMM fetched, in hash order; account-mirror
+    /// records (added directly) are left out.
     async fn engine_hashes(store: &Store, media_type: MediaType, tmdb_id: u64) -> Vec<String> {
         store
             .all_owned()
@@ -7551,7 +7466,7 @@ mod tests {
                         (&r.request.kind, &media_type),
                         (MediaKind::Movie, MediaType::Movie) | (MediaKind::Series, MediaType::Show)
                     )
-                    && !r.provenance.entries.is_empty()
+                    && r.origin == Origin::Fetched
             })
             .map(|(h, _)| h.to_ascii_lowercase())
             .collect()
@@ -7565,7 +7480,7 @@ mod tests {
         let store = mem_store().await;
         let copy = put_movie_copy(&store, 27205, "tt1", "hmir").await;
         let mut rec = store.get_owned("hmir".into()).await.unwrap();
-        rec.provenance = mirror();
+        rec.origin = mirror();
         rec.quality = Some(QualitySummary {
             source_tier: 0,
             ..q1080_web_scored(10)
@@ -7617,12 +7532,10 @@ mod tests {
         assert_eq!(healed.resolution, 1080);
     }
 
-    /// A film owned both as an engine copy and as the user's own (mirror) copy: the swap prunes
-    /// both, so the upgrade inherits the mirror copy's EMPTY provenance. Handing it the engine
-    /// copy's watchlist provenance would make the user's own copy, once pruned, read as one the
-    /// service fetched.
+    /// Rule 2: a film owned both as a copy DMM fetched and as the user's own (mirror) copy: the swap
+    /// prunes both, and the replacement DMM staged is recorded as fetched, whichever it replaced.
     #[tokio::test]
-    async fn a_movie_upgrade_that_supersedes_a_mirror_copy_stays_a_mirror_record() {
+    async fn a_replacement_of_a_hand_added_copy_is_recorded_as_fetched() {
         let store = mem_store().await;
         let engine = put_movie_copy(&store, 27205, "tt1", "hold").await;
         let mirror_copy = put_movie_copy(&store, 27205, "tt1", "hmirror").await;
@@ -7642,16 +7555,12 @@ mod tests {
             "hnew"
         );
         let rec = store.get_owned("hnew".into()).await.unwrap();
+        assert_eq!(rec.origin, Origin::Fetched);
         assert!(
-            rec.provenance.entries.is_empty(),
-            "the upgrade of a mirror copy stays a mirror record, got {:?}",
-            rec.provenance
-        );
-        assert!(
-            !engine_hashes(&store, MediaType::Movie, 27205)
+            engine_hashes(&store, MediaType::Movie, 27205)
                 .await
                 .contains(&"hnew".to_string()),
-            "so it does not read as a copy the service fetched"
+            "so it reads as a copy the service fetched"
         );
     }
 
@@ -7813,7 +7722,7 @@ mod tests {
                 "hold".into(),
                 OwnedRecord {
                     request: movie_req(),
-                    provenance: Provenance::watchlist("a"),
+                    origin: Origin::Fetched,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -7846,7 +7755,7 @@ mod tests {
                 "hold".into(),
                 OwnedRecord {
                     request: movie_req(),
-                    provenance: Provenance::watchlist("a"),
+                    origin: Origin::Fetched,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -7903,7 +7812,7 @@ mod tests {
                     format!("h{id}"),
                     OwnedRecord {
                         request: req,
-                        provenance: Provenance::watchlist("a"),
+                        origin: Origin::Fetched,
                         added_at: 1,
                         status: OwnedStatus::Verified,
                         provides: vec![],
@@ -7996,7 +7905,7 @@ mod tests {
                     format!("h{id}"),
                     OwnedRecord {
                         request: req,
-                        provenance: Provenance::watchlist("a"),
+                        origin: Origin::Fetched,
                         added_at: 1,
                         status: OwnedStatus::Verified,
                         provides: vec![],
@@ -8057,7 +7966,7 @@ mod tests {
                     format!("h{id}"),
                     OwnedRecord {
                         request: req,
-                        provenance: Provenance::watchlist("a"),
+                        origin: Origin::Fetched,
                         added_at: 1,
                         status: OwnedStatus::Verified,
                         provides: vec![],
@@ -8140,7 +8049,7 @@ mod tests {
     fn needs_attention_flags_settled_copies_of_unknown_or_unchecked_quality() {
         let rec = |status: OwnedStatus, quality: Option<QualitySummary>| OwnedRecord {
             request: movie_req(),
-            provenance: Provenance { entries: vec![] },
+            origin: Origin::AddedDirectly,
             added_at: 1,
             status,
             provides: vec![],
@@ -8180,7 +8089,7 @@ mod tests {
         let store = mem_store().await;
         let rec = |resolution: u16, tier: i64, score: i64| OwnedRecord {
             request: movie_req(),
-            provenance: Provenance::watchlist("a"),
+            origin: Origin::Fetched,
             added_at: 1,
             status: OwnedStatus::Verified,
             provides: vec![],
@@ -8244,7 +8153,7 @@ mod tests {
         let store = mem_store().await;
         let rec = |tier: i64, score: i64| OwnedRecord {
             request: movie_req(),
-            provenance: Provenance::watchlist("a"),
+            origin: Origin::Fetched,
             added_at: 1,
             status: OwnedStatus::Verified,
             provides: vec![],
@@ -8450,7 +8359,7 @@ mod tests {
                 owned_2160_hash.clone(),
                 OwnedRecord {
                     request: movie_req(),
-                    provenance: Provenance::watchlist("a"),
+                    origin: Origin::Fetched,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -8678,7 +8587,7 @@ mod tests {
         let store = mem_store().await;
         let rec = |q: QualitySummary| OwnedRecord {
             request: movie_req(),
-            provenance: Provenance::watchlist("a"),
+            origin: Origin::Fetched,
             added_at: 1,
             status: OwnedStatus::Verified,
             provides: vec![],
@@ -8896,7 +8805,7 @@ mod tests {
                 owned_hash.clone(),
                 OwnedRecord {
                     request: movie_req_for(TMDB, "tt0137523"),
-                    provenance: Provenance::watchlist("a"),
+                    origin: Origin::Fetched,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -9049,7 +8958,7 @@ mod tests {
                 owned_hash.clone(),
                 OwnedRecord {
                     request: movie_req_for(TMDB, "tt0137523"),
-                    provenance: Provenance::watchlist("a"),
+                    origin: Origin::Fetched,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -9220,7 +9129,7 @@ mod tests {
                 owned.clone(),
                 OwnedRecord {
                     request: movie_req_for(TMDB, "tt0133093"),
-                    provenance: Provenance::watchlist("a"),
+                    origin: Origin::Fetched,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -9435,7 +9344,7 @@ mod tests {
                     "hold".into(),
                     OwnedRecord {
                         request: movie_req(),
-                        provenance: Provenance { entries: vec![] }, // pre-existing mirror copy
+                        origin: Origin::AddedDirectly, // pre-existing mirror copy
                         added_at: 1,
                         status: OwnedStatus::Verified,
                         provides: vec![],
@@ -9511,7 +9420,7 @@ mod tests {
                     "hold".into(),
                     OwnedRecord {
                         request: movie_req(),
-                        provenance: Provenance { entries: vec![] },
+                        origin: Origin::AddedDirectly,
                         added_at: 1,
                         status: OwnedStatus::Verified,
                         provides: vec![],
@@ -9574,7 +9483,7 @@ mod tests {
     fn season_owned_quality_includes_packs_and_ranks_unknown_lowest() {
         let rec = |provides: Vec<(u32, u32)>, quality: Option<QualitySummary>| OwnedRecord {
             request: movie_req(),
-            provenance: Provenance { entries: vec![] },
+            origin: Origin::AddedDirectly,
             added_at: 1,
             status: OwnedStatus::Verified,
             provides,
@@ -9946,7 +9855,7 @@ mod tests {
     fn season_has_scatter_requires_two_in_season_records() {
         let rec = |provides: Vec<(u32, u32)>| OwnedRecord {
             request: movie_req(),
-            provenance: Provenance { entries: vec![] },
+            origin: Origin::AddedDirectly,
             added_at: 1,
             status: OwnedStatus::Verified,
             provides,
@@ -10010,7 +9919,7 @@ mod tests {
                 spoken_languages: Some(vec![]),
                 metadata: show_meta(),
             },
-            provenance: Provenance::watchlist("a"),
+            origin: Origin::Fetched,
             added_at: 1,
             status: OwnedStatus::Verified,
             provides: vec![(season, episode)],
@@ -10764,7 +10673,7 @@ mod tests {
         let (store, switch) = fail_after_arm_store();
         let hold = OwnedRecord {
             request: movie_req(),
-            provenance: Provenance::watchlist("a"),
+            origin: Origin::Fetched,
             added_at: 1,
             status: OwnedStatus::Verified,
             provides: vec![],
@@ -10818,7 +10727,6 @@ mod tests {
             &ep_record(1, 1, q720_web()).request,
             &release::parse(&ep_1080_web_candidate()),
             (1, 1),
-            &Provenance::watchlist("a"),
             &mut std::collections::HashSet::new(),
         )
         .await;
@@ -11372,7 +11280,7 @@ mod tests {
                 spoken_languages: Some(vec![]),
                 metadata: show_meta(),
             },
-            provenance: Provenance::watchlist("a"),
+            origin: Origin::Fetched,
             added_at: 1,
             status: OwnedStatus::Verified,
             provides: vec![(1, 1), (1, 2)],
@@ -11486,7 +11394,7 @@ mod tests {
                 spoken_languages: Some(vec![]),
                 metadata: show_meta(),
             },
-            provenance: Provenance::watchlist("a"),
+            origin: Origin::Fetched,
             added_at: 1,
             status: OwnedStatus::Verified,
             provides: vec![(1, 1), (1, 2)],
@@ -12467,7 +12375,7 @@ mod tests {
                 spoken_languages: Some(vec![]),
                 metadata: show_meta(),
             },
-            provenance: Provenance::watchlist("a"),
+            origin: Origin::Fetched,
             added_at: 1,
             status: OwnedStatus::Verified,
             provides: vec![(1, 1), (1, 2)],
@@ -13681,7 +13589,7 @@ mod tests {
                 spoken_languages: Some(vec![]),
                 metadata: show_meta(),
             },
-            provenance: Provenance::watchlist("a"),
+            origin: Origin::Fetched,
             added_at: 1,
             status: OwnedStatus::Verified,
             provides: vec![(1, 1), (1, 2)],
@@ -14588,7 +14496,6 @@ mod tests {
                 &ep_record(1, 1, q720_web()).request,
                 &release::parse(&cand),
                 (1, 1),
-                &Provenance::watchlist("a"),
                 &mut not_singles,
             )
             .await;
@@ -16586,14 +16493,13 @@ mod tests {
         );
     }
 
-    // ── provenance, Pending, single-episode streams, the show dispatch ──────────
+    // ── origin, Pending, single-episode streams, the show dispatch ──────────
 
-    /// A show the user already held part of (a mirror singleton, empty provenance) with the rest
-    /// acquired for a watchlist: upgrading the mirror episode gives the replacement the MIRROR
-    /// copy's provenance, not the group's watchlist one, so the user's own episode, once pruned,
-    /// does not read as one the service fetched.
+    /// Rule 2: a show the user already held part of (a mirror singleton) with the rest acquired
+    /// for a watchlist: upgrading the mirror episode records the replacement DMM staged as
+    /// fetched.
     #[tokio::test]
-    async fn upgrading_a_mirror_episode_in_a_mixed_show_keeps_it_a_mirror_record() {
+    async fn upgrading_a_mirror_episode_in_a_mixed_show_records_it_as_fetched() {
         let store = mem_store().await;
         let h = show_harness_singleton_720_ep_in(store.clone(), false).await;
         make_mirror(&store, "e720").await;
@@ -16612,30 +16518,25 @@ mod tests {
             .get_owned(h.cand_1080_hash.clone())
             .await
             .expect("the 1080p E01 is adopted");
-        assert!(
-            new.provenance.entries.is_empty(),
-            "got {:?}",
-            new.provenance
-        );
+        assert_eq!(new.origin, Origin::Fetched);
         assert!(
             store.get_owned("e720".into()).await.is_none(),
             "mirror copy pruned"
         );
         let engine = engine_hashes(&store, MediaType::Show, SHOW_TMDB).await;
-        assert!(!engine.contains(&h.cand_1080_hash));
+        let mut expected = vec![h.cand_1080_hash.clone(), "e2".to_string()];
+        expected.sort();
         assert_eq!(
-            engine,
-            vec!["e2".to_string()],
-            "the watchlist episode stays engine-acquired"
+            engine, expected,
+            "the replacement and the watchlist episode are both fetched"
         );
     }
 
-    /// Over-ceiling pack correction in a show whose other season was acquired for a watchlist: the
-    /// replacement of the user's own (mirror) pack is a mirror record too, so the user's only copy
-    /// of that season (the old pack is pruned) does not read as one the service fetched. A
-    /// watchlist pack's replacement keeps the watchlist provenance.
+    /// Rule 2: over-ceiling pack correction in a show whose other season was acquired for a
+    /// watchlist: the replacement of the user's own (mirror) pack is recorded as fetched, like the
+    /// replacement of a watchlist pack.
     #[tokio::test]
-    async fn correcting_a_mirror_pack_records_the_replacement_as_a_mirror_record() {
+    async fn correcting_a_mirror_pack_records_the_replacement_as_fetched() {
         for mirror_pack in [true, false] {
             let store = mem_store().await;
             let mut h = show_harness_pack_2160_in(
@@ -16677,21 +16578,19 @@ mod tests {
                 .await
                 .expect("the 1080p pack is adopted");
             let engine = engine_hashes(&store, MediaType::Show, SHOW_TMDB).await;
-            if mirror_pack {
-                assert!(new.provenance.entries.is_empty(), "{:?}", new.provenance);
-                assert_eq!(engine, vec!["s2e1".to_string()]);
-            } else {
-                assert_eq!(new.provenance, Provenance::watchlist("a"));
-                assert!(engine.contains(&"hpack1080".to_string()));
-            }
+            assert_eq!(new.origin, Origin::Fetched, "mirror pack: {mirror_pack}");
+            assert_eq!(
+                engine,
+                vec!["hpack1080".to_string(), "s2e1".to_string()],
+                "mirror pack: {mirror_pack}"
+            );
         }
     }
 
-    /// Phase (a2) splitting an episode off the user's own (mirror) pack: the adopted single
-    /// supersedes the mirror pack's slot, so it is a mirror record; the watchlist singles stay
-    /// engine-acquired.
+    /// Rule 2: phase (a2) splitting an episode off the user's own (mirror) pack: the adopted single
+    /// is recorded as fetched, and the watchlist singles stay fetched.
     #[tokio::test]
-    async fn splitting_an_episode_off_a_mirror_pack_records_the_single_as_a_mirror_record() {
+    async fn splitting_an_episode_off_a_mirror_pack_records_the_single_as_fetched() {
         let f = pack_fixture(
             &[(1, q1080_web()), (2, q1080_web()), (3, q1080_web())],
             &[1, 2, 3, 4],
@@ -16710,24 +16609,19 @@ mod tests {
         )
         .await;
         let single = f.store.get_owned("hy4".into()).await.expect("adopted");
-        assert!(
-            single.provenance.entries.is_empty(),
-            "{:?}",
-            single.provenance
-        );
+        assert_eq!(single.origin, Origin::Fetched);
         let engine = engine_hashes(&f.store, MediaType::Show, SHOW_TMDB).await;
-        assert!(!engine.contains(&"hy4".to_string()), "{:?}", engine);
+        assert!(engine.contains(&"hy4".to_string()), "{:?}", engine);
         for e in 1..=3u32 {
             assert!(engine.contains(&format!("s{e}")), "{:?}", engine);
         }
     }
 
-    /// Consolidating a season held partly as the user's own singles (mirror) and partly as engine
-    /// singles: the pack supersedes a mirror copy, so it is recorded as a mirror record. An
-    /// all-engine season's pack keeps the engine provenance.
+    /// Rule 2: consolidating a season held partly as the user's own singles (mirror) and partly as
+    /// engine singles: the pack is recorded as fetched, as is an all-engine season's pack.
     #[tokio::test]
-    async fn consolidating_mirror_singles_records_the_pack_as_a_mirror_record() {
-        for (e1_mirror, want_empty) in [(true, true), (false, false)] {
+    async fn consolidating_mirror_singles_records_the_pack_as_fetched() {
+        for e1_mirror in [true, false] {
             let store = mem_store().await;
             seed_two_scattered_episodes(&store).await;
             if e1_mirror {
@@ -16767,11 +16661,7 @@ mod tests {
             .await
             .unwrap();
             let pack = store.get_owned("hpack".into()).await.expect("adopted");
-            if want_empty {
-                assert!(pack.provenance.entries.is_empty(), "{:?}", pack.provenance);
-            } else {
-                assert_eq!(pack.provenance, Provenance::watchlist("a"));
-            }
+            assert_eq!(pack.origin, Origin::Fetched, "e1 mirror: {e1_mirror}");
         }
     }
 
@@ -17480,7 +17370,7 @@ mod tests {
                     "hold".into(),
                     OwnedRecord {
                         request: movie_req(),
-                        provenance: Provenance { entries: vec![] },
+                        origin: Origin::AddedDirectly,
                         added_at: 1,
                         status: OwnedStatus::Verified,
                         provides: vec![],
@@ -17554,7 +17444,7 @@ mod tests {
                     hash.into(),
                     OwnedRecord {
                         request: movie_req(),
-                        provenance: Provenance { entries: vec![] },
+                        origin: Origin::AddedDirectly,
                         added_at: 1,
                         status: OwnedStatus::Verified,
                         provides: vec![],
@@ -17603,7 +17493,7 @@ mod tests {
                     hash.into(),
                     OwnedRecord {
                         request: movie_req(),
-                        provenance: Provenance { entries: vec![] },
+                        origin: Origin::AddedDirectly,
                         added_at: 1,
                         status: OwnedStatus::Verified,
                         provides: vec![],
@@ -17672,7 +17562,7 @@ mod tests {
                     "hold".into(),
                     OwnedRecord {
                         request: movie_req(),
-                        provenance: Provenance { entries: vec![] },
+                        origin: Origin::AddedDirectly,
                         added_at: 1,
                         status: OwnedStatus::Verified,
                         provides: vec![],
@@ -17942,7 +17832,7 @@ mod tests {
     async fn own_under_another_title(store: &Store, hash: &str) -> OwnedRecord {
         let rec = OwnedRecord {
             request: movie_req_for(4242, "tt4242"),
-            provenance: Provenance::watchlist("a"),
+            origin: Origin::Fetched,
             added_at: 1,
             status: OwnedStatus::Verified,
             provides: vec![],
@@ -18043,7 +17933,7 @@ mod tests {
                 format!("h{tmdb_id}{suffix}"),
                 OwnedRecord {
                     request: req,
-                    provenance: Provenance::watchlist("a"),
+                    origin: Origin::Fetched,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],

@@ -1041,7 +1041,8 @@ pub async fn confirm(
 pub(crate) mod test_support {
     use super::{DraftUser, SetupDraft, SetupStep};
     use crate::scraper::MediaKind;
-    use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Provenance, Store, TraktTokens};
+    use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Store, TraktTokens};
+    use crate::torrents::Origin;
     use crate::users::Role;
     use crate::vfs::{MediaMetadata, MediaType};
 
@@ -1082,11 +1083,7 @@ pub(crate) mod test_support {
     }
 
     /// An owned record of a title, identified as "Owned <id>" (2001).
-    pub(crate) fn owned(
-        media_type: MediaType,
-        tmdb_id: u64,
-        provenance: Provenance,
-    ) -> OwnedRecord {
+    pub(crate) fn owned(media_type: MediaType, tmdb_id: u64, origin: Origin) -> OwnedRecord {
         let kind = match media_type {
             MediaType::Movie => MediaKind::Movie,
             MediaType::Show => MediaKind::Series,
@@ -1107,7 +1104,7 @@ pub(crate) mod test_support {
                     external_id: Some(format!("tmdb:{tmdb_id}")),
                 },
             },
-            provenance,
+            origin,
             added_at: 0,
             status: OwnedStatus::Verified,
             provides: vec![],
@@ -1115,9 +1112,9 @@ pub(crate) mod test_support {
         }
     }
 
-    /// The provenance of an account-mirror record: empty.
-    pub(crate) fn mirror() -> Provenance {
-        Provenance { entries: vec![] }
+    /// The origin of an account-mirror record.
+    pub(crate) fn mirror() -> Origin {
+        Origin::AddedDirectly
     }
 
     fn hash_of(media_type: &MediaType, tmdb_id: u64) -> String {
@@ -1350,7 +1347,7 @@ mod tests {
     // ── the plan ─────────────────────────────────────────────────────────────
 
     /// Rule 56 of the torrent-holds-files design: how a copy arrived plays no part in the
-    /// suggestion. A title whose copy has `Manual` provenance is suggested for the admin's list like
+    /// suggestion. A title whose copy was added directly is suggested for the admin's list like
     /// any title nobody has started, and its entry is not kept forever.
     #[tokio::test]
     async fn no_title_is_suggested_keep_forever_because_of_how_its_copy_arrived() {
@@ -1358,7 +1355,7 @@ mod tests {
         store
             .put_owned(
                 "manual".into(),
-                owned(MediaType::Movie, 1, crate::store::Provenance::manual()),
+                owned(MediaType::Movie, 1, crate::torrents::Origin::AddedDirectly),
             )
             .await
             .unwrap();

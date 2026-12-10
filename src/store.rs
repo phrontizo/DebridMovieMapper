@@ -2,6 +2,7 @@ use crate::error::AppError;
 use crate::fetch_pacing::FetchMiss;
 use crate::rd_client::TorrentInfo;
 use crate::titles::TitleRecord;
+use crate::torrents::Origin;
 use crate::users::{SessionRecord, UserRecord};
 use crate::vfs::MediaMetadata;
 use crate::watch_state::{TitleWatch, WatchUpdate};
@@ -792,67 +793,65 @@ pub enum OwnedStatus {
     Verified,
 }
 
-/// One reason a title is engine-owned: a manual origin, or a specific user via a specific
-/// source.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum ProvenanceEntry {
-    /// Added outside the watchlists (legacy records only). The reconciler, dedup, the upgrade pass,
-    /// `reap_lapsed_superseded` and setup treat such a copy like any other.
-    Manual,
-    /// A user's watchlist caused the add.
-    Watchlist { user: String },
-    /// A user's in-progress title caused the add. Only records written before the watchlist
-    /// tables carry it; new fetches record `Watchlist` entries.
-    InProgress { user: String },
-}
+/// The version 9 shape of how a copy arrived, which the file keeps while the stored records have
+/// their version 9 shape: a `provenance` object that lists who asked for the copy. In memory only
+/// the fact that remains is held, as an [`Origin`]. A row with a `Watchlist` or an `InProgress`
+/// entry was fetched by DMM; a row with `Manual` only, no entry or no key was added directly.
+/// It is `pub(crate)` because `account_move::MoveItem` stores its origin in the same shape.
+pub(crate) mod v9_provenance {
+    use crate::torrents::Origin;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// Why a title is engine-owned — the de-duplicated set of (user, source) reasons.
-/// Multiple users / sources can keep one shared library title alive.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Provenance {
-    pub entries: Vec<ProvenanceEntry>,
-}
+    #[derive(Serialize, Deserialize)]
+    enum Entry {
+        Manual,
+        Watchlist { user: String },
+        InProgress { user: String },
+    }
 
-impl Default for Provenance {
-    /// An owned record with no recorded provenance (e.g. decoded from the pre-provenance
-    /// schema) reads as a manual add ([`ProvenanceEntry::Manual`]).
-    fn default() -> Self {
-        Provenance::manual()
+    #[derive(Serialize, Deserialize)]
+    struct Shape {
+        entries: Vec<Entry>,
     }
-}
 
-impl Provenance {
-    pub fn manual() -> Self {
-        Provenance {
-            entries: vec![ProvenanceEntry::Manual],
-        }
+    /// What a row with no `provenance` key reads as.
+    pub fn missing() -> Origin {
+        Origin::AddedDirectly
     }
-    pub fn watchlist(user: impl Into<String>) -> Self {
-        Provenance {
-            entries: vec![ProvenanceEntry::Watchlist { user: user.into() }],
-        }
+
+    pub fn serialize<S: Serializer>(origin: &Origin, serializer: S) -> Result<S::Ok, S::Error> {
+        let entries = match origin {
+            Origin::Fetched => vec![Entry::Watchlist {
+                user: String::new(),
+            }],
+            Origin::AddedDirectly => Vec::new(),
+        };
+        Shape { entries }.serialize(serializer)
     }
-    pub fn in_progress(user: impl Into<String>) -> Self {
-        Provenance {
-            entries: vec![ProvenanceEntry::InProgress { user: user.into() }],
-        }
-    }
-    /// Union `other`'s entries into `self`, de-duplicating identical (variant, user) entries.
-    // O(n²) dedup, but n is small in practice (Manual + at most one entry per user per source).
-    pub fn merge(&mut self, other: &Provenance) {
-        for e in &other.entries {
-            if !self.entries.contains(e) {
-                self.entries.push(e.clone());
-            }
-        }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Origin, D::Error> {
+        let shape = Shape::deserialize(deserializer)?;
+        let fetched = shape
+            .entries
+            .iter()
+            .any(|e| matches!(e, Entry::Watchlist { .. } | Entry::InProgress { .. }));
+        Ok(if fetched {
+            Origin::Fetched
+        } else {
+            Origin::AddedDirectly
+        })
     }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct OwnedRecord {
     pub request: AcquireRequest,
-    #[serde(default)]
-    pub provenance: Provenance,
+    #[serde(
+        rename = "provenance",
+        with = "v9_provenance",
+        default = "v9_provenance::missing"
+    )]
+    pub origin: Origin,
     pub added_at: u64,
     pub status: OwnedStatus,
     /// (season, episode) pairs this hash supplies. Single-episode ⇒ one pair; season pack ⇒ the
@@ -5876,7 +5875,7 @@ mod tests {
         let store = Store::in_memory();
         let rec = OwnedRecord {
             request: req("tt1", 27205),
-            provenance: Provenance::manual(),
+            origin: Origin::AddedDirectly,
             added_at: 100,
             status: OwnedStatus::Pending,
             provides: vec![],
@@ -5905,7 +5904,7 @@ mod tests {
         let store = Store::in_memory();
         let engine_rec = OwnedRecord {
             request: req("tt1", 27205),
-            provenance: Provenance::watchlist("alice"), // provenance-bearing (engine) record
+            origin: Origin::Fetched, // fetched (engine) record
             added_at: 1,
             status: OwnedStatus::Pending,
             provides: vec![],
@@ -5918,7 +5917,7 @@ mod tests {
             .unwrap());
         // Present → does NOT write, returns false, and the existing engine record is preserved.
         let mirror_rec = OwnedRecord {
-            provenance: Provenance { entries: vec![] }, // empty-provenance mirror
+            origin: Origin::AddedDirectly, // mirror record, added directly
             ..engine_rec.clone()
         };
         assert!(!store
@@ -5927,8 +5926,8 @@ mod tests {
             .unwrap());
         let kept = store.get_owned("h1".into()).await.unwrap();
         assert!(
-            !kept.provenance.entries.is_empty(),
-            "the existing engine record's provenance must NOT be clobbered by the mirror write"
+            kept.origin == Origin::Fetched,
+            "the existing engine record's origin must NOT be clobbered by the mirror write"
         );
     }
 
@@ -5941,7 +5940,7 @@ mod tests {
         let store = Store::in_memory();
         let rec = OwnedRecord {
             request: req("tt1", 27205),
-            provenance: Provenance::watchlist("alice"),
+            origin: Origin::Fetched,
             added_at: 1,
             status: OwnedStatus::Pending,
             provides: vec![],
@@ -6024,7 +6023,7 @@ mod tests {
         assert!(!store.has_owned().await.unwrap());
         let rec = OwnedRecord {
             request: req("tt1", 27205),
-            provenance: Provenance::manual(),
+            origin: Origin::AddedDirectly,
             added_at: 100,
             status: OwnedStatus::Verified,
             provides: vec![],
@@ -6066,7 +6065,7 @@ mod tests {
                 "good".to_string(),
                 OwnedRecord {
                     request: req("tt1", 27205),
-                    provenance: Provenance::manual(),
+                    origin: Origin::AddedDirectly,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -6719,7 +6718,7 @@ mod tests {
                 let mut ot = txn.open_table(odef).unwrap();
                 let rec = OwnedRecord {
                     request: req("tt2", 99_999),
-                    provenance: Provenance::manual(),
+                    origin: Origin::AddedDirectly,
                     added_at: 42,
                     status: OwnedStatus::Pending,
                     provides: vec![],
@@ -6787,7 +6786,7 @@ mod tests {
                 let mut ot = txn.open_table(odef).unwrap();
                 let rec = OwnedRecord {
                     request: req("tt4", 4242),
-                    provenance: Provenance::manual(),
+                    origin: Origin::AddedDirectly,
                     added_at: 7,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -6841,7 +6840,7 @@ mod tests {
                 let mut ot = txn.open_table(odef).unwrap();
                 let rec = OwnedRecord {
                     request: req("tt3", 3333),
-                    provenance: Provenance::manual(),
+                    origin: Origin::AddedDirectly,
                     added_at: 5,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -6888,7 +6887,7 @@ mod tests {
                 let mut ot = txn.open_table(odef).unwrap();
                 let rec = OwnedRecord {
                     request: req("tt9", 999),
-                    provenance: Provenance::manual(),
+                    origin: Origin::AddedDirectly,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -6938,7 +6937,7 @@ mod tests {
                 let mut ot = txn.open_table(odef).unwrap();
                 let rec = OwnedRecord {
                     request: req("tt5", 1396),
-                    provenance: Provenance::manual(),
+                    origin: Origin::AddedDirectly,
                     added_at: 9,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -7002,7 +7001,7 @@ mod tests {
                 let mut ot = txn.open_table(odef).unwrap();
                 let rec = OwnedRecord {
                     request: req("tt4", 1396),
-                    provenance: Provenance::manual(),
+                    origin: Origin::AddedDirectly,
                     added_at: 9,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -7060,7 +7059,7 @@ mod tests {
                 let mut ot = txn.open_table(odef).unwrap();
                 let rec = OwnedRecord {
                     request: req("tt6", 1396),
-                    provenance: Provenance::manual(),
+                    origin: Origin::AddedDirectly,
                     added_at: 11,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -7133,7 +7132,7 @@ mod tests {
                 for (h, quality) in [("a", q()), ("b", q()), ("c", None), ("d", q()), ("e", q())] {
                     let rec = OwnedRecord {
                         request: req("tt7", 5150),
-                        provenance: Provenance::watchlist("u"),
+                        origin: Origin::Fetched,
                         added_at: 1,
                         status: OwnedStatus::Verified,
                         provides: vec![],
@@ -7203,7 +7202,7 @@ mod tests {
         // Owned + selection rows are otherwise intact.
         let a = store.get_owned("a".into()).await.unwrap();
         assert_eq!(a.status, OwnedStatus::Verified);
-        assert_eq!(a.provenance, Provenance::watchlist("u"));
+        assert_eq!(a.origin, Origin::Fetched);
         assert_eq!(a.quality.unwrap().score, 1_111_000);
         assert_eq!(
             store.get_selection("e|5150|1|4".into()).await.unwrap().hash,
@@ -7373,7 +7372,7 @@ mod tests {
         request.kind = kind;
         OwnedRecord {
             request,
-            provenance: Provenance::manual(),
+            origin: Origin::AddedDirectly,
             added_at: 1,
             status: OwnedStatus::Verified,
             provides: vec![],
@@ -8498,7 +8497,7 @@ mod tests {
                 let odef: TableDefinition<&str, &[u8]> = TableDefinition::new("owned_hashes");
                 let rec = OwnedRecord {
                     request: req("tt8", 808),
-                    provenance: Provenance::watchlist("u"),
+                    origin: Origin::Fetched,
                     added_at: 3,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -8567,7 +8566,7 @@ mod tests {
                 let mut ot = txn.open_table(odef).unwrap();
                 let rec = OwnedRecord {
                     request: req("tt3", 1396),
-                    provenance: Provenance::manual(),
+                    origin: Origin::AddedDirectly,
                     added_at: 3,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -8689,13 +8688,13 @@ mod tests {
         );
     }
 
-    // ── per-user provenance on OwnedRecord tests ──────────────────────────────
+    // ── how a copy arrived, on OwnedRecord tests ──────────────────────────────
 
     /// Old-schema records (with `"source"` key, no `"provenance"` key) must decode as
-    /// `Provenance::manual()` — the safe default the reconciler never auto-removes.
+    /// `Origin::AddedDirectly`: a copy nobody is recorded as having asked for.
     /// The decode must be invariant to the old string's value, not just the literal `"manual"`.
     #[tokio::test]
-    async fn old_encoding_decodes_to_manual() {
+    async fn old_encoding_decodes_to_added_directly() {
         let old = serde_json::json!({
             "request": serde_json::to_value(req("tt1", 27205)).unwrap(),
             "source": "manual",
@@ -8703,10 +8702,10 @@ mod tests {
             "status": "Pending",
         });
         let decoded: OwnedRecord = serde_json::from_value(old).unwrap();
-        assert_eq!(decoded.provenance, Provenance::manual());
+        assert_eq!(decoded.origin, Origin::AddedDirectly);
         assert_eq!(decoded.status, OwnedStatus::Pending);
 
-        // An arbitrary old "source" value must also decode as manual() — the field is ignored.
+        // An arbitrary old "source" value must also decode as added directly: the field is ignored.
         let old_arbitrary = serde_json::json!({
             "request": serde_json::to_value(req("tt1", 27205)).unwrap(),
             "source": "test",
@@ -8714,7 +8713,7 @@ mod tests {
             "status": "Pending",
         });
         let decoded2: OwnedRecord = serde_json::from_value(old_arbitrary).unwrap();
-        assert_eq!(decoded2.provenance, Provenance::manual());
+        assert_eq!(decoded2.origin, Origin::AddedDirectly);
     }
 
     /// A record persisted before `AcquireRequest.spoken_languages` existed must still decode, with the
@@ -8723,7 +8722,7 @@ mod tests {
     fn acquire_request_without_spoken_languages_decodes_as_none() {
         let rec = OwnedRecord {
             request: req("tt1", 27205),
-            provenance: Provenance::watchlist("alice"),
+            origin: Origin::Fetched,
             added_at: 100,
             status: OwnedStatus::Verified,
             provides: vec![],
@@ -8756,7 +8755,7 @@ mod tests {
         let store = Store::in_memory();
         let mut legacy = OwnedRecord {
             request: req("tt1", 27205),
-            provenance: Provenance::watchlist("alice"),
+            origin: Origin::Fetched,
             added_at: 100,
             status: OwnedStatus::Pending,
             provides: vec![(1, 2)],
@@ -8789,7 +8788,7 @@ mod tests {
         );
         assert_eq!(got.status, OwnedStatus::Pending, "other fields intact");
         assert_eq!(got.provides, vec![(1, 2)]);
-        assert_eq!(got.provenance, Provenance::watchlist("alice"));
+        assert_eq!(got.origin, Origin::Fetched);
         // Account-mirror record: both fields were never fetched → both filled.
         assert!(store
             .backfill_title_languages_if_unset("hmir".into(), fi.clone(), langs.clone())
@@ -8912,7 +8911,7 @@ mod tests {
         let store = Store::in_memory();
         let rec = OwnedRecord {
             request: req("", 603),
-            provenance: Provenance { entries: vec![] },
+            origin: Origin::AddedDirectly,
             added_at: 100,
             status: OwnedStatus::Verified,
             provides: vec![(1, 2)],
@@ -9055,7 +9054,7 @@ mod tests {
         };
         let rec = OwnedRecord {
             request: req("tt1", 27205),
-            provenance: Provenance { entries: vec![] },
+            origin: Origin::AddedDirectly,
             added_at: 100,
             status: OwnedStatus::Verified,
             provides: vec![(1, 2)],
@@ -9111,7 +9110,7 @@ mod tests {
         let store = Store::in_memory();
         let rec = OwnedRecord {
             request: req("tt1", 27205),
-            provenance: Provenance { entries: vec![] },
+            origin: Origin::AddedDirectly,
             added_at: 100,
             status: OwnedStatus::Verified,
             provides: vec![(1, 2)],
@@ -9150,7 +9149,7 @@ mod tests {
         assert_eq!(got.quality, Some(derived.clone()));
         assert_eq!(got.provides, vec![(1, 2)], "other fields intact");
         assert_eq!(got.added_at, 100);
-        assert!(got.provenance.entries.is_empty());
+        assert_eq!(got.origin, Origin::AddedDirectly);
         assert!(!store
             .set_quality_if_unset("hsome".into(), derived.clone())
             .await
@@ -9180,7 +9179,7 @@ mod tests {
                 kind: MediaKind::Series,
                 ..req("tt1", 1396)
             },
-            provenance: Provenance { entries: vec![] },
+            origin: Origin::AddedDirectly,
             added_at: 100,
             status: OwnedStatus::Verified,
             provides: vec![],
@@ -9261,55 +9260,88 @@ mod tests {
         );
     }
 
-    /// A new-format record with multi-user provenance must survive a put→get round-trip
-    /// through the store with all entries intact.
-    #[tokio::test]
-    async fn provenance_round_trips_through_store() {
-        let store = Store::in_memory();
-        let expected_prov = Provenance {
-            entries: vec![
-                ProvenanceEntry::Watchlist {
-                    user: "alice".into(),
-                },
-                ProvenanceEntry::InProgress { user: "bob".into() },
-            ],
-        };
-        let rec = OwnedRecord {
-            request: req("tt1", 27205),
-            provenance: expected_prov.clone(),
-            added_at: 100,
-            status: OwnedStatus::Pending,
-            provides: vec![],
-            quality: None,
-        };
-        store.put_owned("h1".to_string(), rec).await.unwrap();
-        let got = store.get_owned("h1".to_string()).await.unwrap();
-        assert_eq!(got.provenance, expected_prov);
+    /// A row that names a user's watchlist or in-progress title as the reason reads as fetched,
+    /// whichever other entries it holds (rule 2).
+    #[test]
+    fn a_v9_row_with_a_watchlist_or_an_in_progress_entry_reads_as_fetched() {
+        for entries in [
+            serde_json::json!([{"Watchlist": {"user": "alice"}}]),
+            serde_json::json!([{"InProgress": {"user": "bob"}}]),
+            serde_json::json!(["Manual", {"Watchlist": {"user": "alice"}}]),
+        ] {
+            let row = serde_json::json!({
+                "request": serde_json::to_value(req("tt1", 27205)).unwrap(),
+                "provenance": {"entries": entries},
+                "added_at": 1,
+                "status": "Verified",
+            });
+            let decoded: OwnedRecord = serde_json::from_value(row).unwrap();
+            assert_eq!(decoded.origin, Origin::Fetched, "{entries}");
+        }
     }
 
-    #[tokio::test]
-    async fn empty_provenance_round_trips_as_empty_not_manual() {
-        // The mirror-vs-manual distinction is load-bearing for the removal lifecycle: an
-        // account-mirror record carries an EXPLICITLY-empty provenance that must NOT read as manual.
-        // `#[serde(default)]` only fires on an ABSENT key (that path → manual, covered separately),
-        // so an explicitly-empty vec must round-trip as empty. A regression (e.g. a custom
-        // (de)serializer) could silently flip empty→manual and hide mirror content from the
-        // mirror's own reapers.
-        let store = Store::in_memory();
-        let rec = OwnedRecord {
+    /// A row with `Manual` only, no entry or no key reads as added directly (rule 2).
+    #[test]
+    fn a_v9_row_with_manual_or_no_provenance_reads_as_added_directly() {
+        let request = serde_json::to_value(req("tt1", 27205)).unwrap();
+        for provenance in [
+            Some(serde_json::json!({"entries": ["Manual"]})),
+            Some(serde_json::json!({"entries": []})),
+            None,
+        ] {
+            let mut row = serde_json::json!({
+                "request": request,
+                "added_at": 1,
+                "status": "Verified",
+            });
+            if let Some(p) = &provenance {
+                row["provenance"] = p.clone();
+            }
+            let decoded: OwnedRecord = serde_json::from_value(row).unwrap();
+            assert_eq!(decoded.origin, Origin::AddedDirectly, "{provenance:?}");
+        }
+    }
+
+    /// The bytes stay in the version 9 shape: a `provenance` key, no `origin` key.
+    #[test]
+    fn a_record_is_written_in_the_v9_shape() {
+        let mut rec = OwnedRecord {
             request: req("tt1", 27205),
-            provenance: Provenance { entries: vec![] },
-            added_at: 100,
+            origin: Origin::Fetched,
+            added_at: 1,
             status: OwnedStatus::Verified,
             provides: vec![],
             quality: None,
         };
-        store.put_owned("h1".to_string(), rec).await.unwrap();
-        let got = store.get_owned("h1".to_string()).await.unwrap();
-        assert!(
-            got.provenance.entries.is_empty(),
-            "an explicitly-empty provenance must round-trip as empty"
+        let fetched = serde_json::to_value(&rec).unwrap();
+        assert!(fetched.get("origin").is_none());
+        assert_eq!(
+            fetched["provenance"],
+            serde_json::json!({"entries": [{"Watchlist": {"user": ""}}]})
         );
+        rec.origin = Origin::AddedDirectly;
+        let direct = serde_json::to_value(&rec).unwrap();
+        assert!(direct.get("origin").is_none());
+        assert_eq!(direct["provenance"], serde_json::json!({"entries": []}));
+    }
+
+    /// Each origin survives a put and a get through the store.
+    #[tokio::test]
+    async fn origin_round_trips_through_store() {
+        let store = Store::in_memory();
+        for (hash, origin) in [("h1", Origin::Fetched), ("h2", Origin::AddedDirectly)] {
+            let rec = OwnedRecord {
+                request: req("tt1", 27205),
+                origin,
+                added_at: 100,
+                status: OwnedStatus::Verified,
+                provides: vec![],
+                quality: None,
+            };
+            store.put_owned(hash.to_string(), rec).await.unwrap();
+            let got = store.get_owned(hash.to_string()).await.unwrap();
+            assert_eq!(got.origin, origin);
+        }
     }
 
     // ── OwnedRecord provides/quality, selection, upgrade_checks tests ─────────
@@ -9319,7 +9351,7 @@ mod tests {
         let store = Store::in_memory();
         let rec = OwnedRecord {
             request: req("tt1", 1396),
-            provenance: Provenance::manual(),
+            origin: Origin::AddedDirectly,
             added_at: 100,
             status: OwnedStatus::Pending,
             provides: vec![(1, 1), (1, 2)],
@@ -9348,7 +9380,7 @@ mod tests {
         let store = Store::in_memory();
         let rec = OwnedRecord {
             request: req("tt1", 1396),
-            provenance: Provenance::manual(),
+            origin: Origin::AddedDirectly,
             added_at: 100,
             status: OwnedStatus::Pending,
             provides: vec![(1, 1)],
@@ -9400,7 +9432,7 @@ mod tests {
     fn owned_record_old_encoding_defaults_provides_and_quality() {
         let old = serde_json::json!({
             "request": serde_json::to_value(req("tt1", 27205)).unwrap(),
-            "provenance": serde_json::to_value(Provenance::manual()).unwrap(),
+            "provenance": {"entries": ["Manual"]},
             "added_at": 1,
             "status": "Verified",
         });
@@ -9442,7 +9474,7 @@ mod tests {
                 hash.into(),
                 OwnedRecord {
                     request: req("tt1", 1),
-                    provenance: Provenance { entries: vec![] },
+                    origin: Origin::AddedDirectly,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -9577,7 +9609,7 @@ mod tests {
                 "h101".into(),
                 OwnedRecord {
                     request: req("tt101", 101),
-                    provenance: Provenance::manual(),
+                    origin: Origin::AddedDirectly,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -9593,7 +9625,7 @@ mod tests {
                 "h303".into(),
                 OwnedRecord {
                     request: show_req,
-                    provenance: Provenance::manual(),
+                    origin: Origin::AddedDirectly,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![(1, 1)],
@@ -9628,42 +9660,6 @@ mod tests {
 
         // Idempotent: a second prune with the same owned set removes nothing.
         assert_eq!(store.prune_upgrade_checks_not_owned().await, 0);
-    }
-
-    /// `Provenance::merge` unions entries in order and deduplicates.
-    #[test]
-    fn provenance_merge_deduplicates() {
-        let mut p = Provenance::watchlist("alice");
-        p.merge(&Provenance::in_progress("bob"));
-        assert_eq!(p.entries.len(), 2);
-
-        // Merging an identical entry must not grow the list.
-        p.merge(&Provenance::watchlist("alice"));
-        assert_eq!(p.entries.len(), 2, "duplicate entry must not be added");
-        assert_eq!(
-            p.entries,
-            vec![
-                ProvenanceEntry::Watchlist {
-                    user: "alice".into()
-                },
-                ProvenanceEntry::InProgress { user: "bob".into() },
-            ],
-            "a watchlist and an in-progress entry merge to no Manual entry"
-        );
-
-        // A Manual entry merged with a watchlist one keeps both.
-        let mut mixed = Provenance::manual();
-        mixed.merge(&Provenance::watchlist("alice"));
-        assert_eq!(
-            mixed.entries,
-            vec![
-                ProvenanceEntry::Manual,
-                ProvenanceEntry::Watchlist {
-                    user: "alice".into()
-                },
-            ],
-            "[Manual, Watchlist] should have 2 entries"
-        );
     }
 }
 
@@ -10007,7 +10003,7 @@ mod account_move_tests {
                     external_id: Some(format!("tmdb:{tmdb_id}")),
                 },
             },
-            provenance: Provenance::watchlist("a0a0a0a0a0a0a0a0"),
+            origin: Origin::Fetched,
             added_at: 1,
             status: OwnedStatus::Verified,
             provides: vec![],

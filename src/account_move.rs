@@ -14,7 +14,8 @@ use crate::acquire::Added;
 use crate::app_state::AppState;
 use crate::error::AppError;
 use crate::settings::{DebridSettings, Settings};
-use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Provenance, Store};
+use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Store};
+use crate::torrents::Origin;
 use crate::vfs::MediaType;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -119,7 +120,7 @@ impl RunGate {
 }
 
 /// A release the move asks the new account for: the copy's release (its hash), the request it was
-/// fetched for, why the library holds it, the episodes it supplies and its quality, all as its old
+/// fetched for, how it came to the library, the episodes it supplies and its quality, all as its old
 /// record held them; whether its title was on no list when the move noted it; and how many of its
 /// adds have failed, with no refusal from the provider or with a 401 or a 403 counted against it
 /// ([`MAX_FAILED_ADDS`]).
@@ -128,7 +129,12 @@ impl RunGate {
 pub struct MoveItem {
     pub hash: String,
     pub request: AcquireRequest,
-    pub provenance: Provenance,
+    #[serde(
+        rename = "provenance",
+        with = "crate::store::v9_provenance",
+        default = "crate::store::v9_provenance::missing"
+    )]
+    pub origin: Origin,
     pub provides: Vec<(u32, u32)>,
     pub quality: Option<crate::release::QualitySummary>,
     pub on_no_list: bool,
@@ -156,7 +162,7 @@ impl Default for MoveItem {
                     external_id: None,
                 },
             },
-            provenance: Provenance { entries: vec![] },
+            origin: Origin::AddedDirectly,
             provides: Vec::new(),
             quality: None,
             on_no_list: false,
@@ -192,7 +198,7 @@ fn title_of(req: &AcquireRequest) -> (MediaType, u64) {
 }
 
 /// Rule 30: every copy in `owned` as an item with its release (the hash, lowercased), its request,
-/// its provenance and the episodes it supplies, in `owned`'s order, except a copy whose title is
+/// its origin and the episodes it supplies, in `owned`'s order, except a copy whose title is
 /// `leaving`. A show request that names no episode (an account-mirror season pack's record) names
 /// the first episode the copy supplies instead, since `observe` checks a show's copy by the file of
 /// its requested episode; one that supplies none it knows of keeps its request, and [`run_once`]
@@ -230,7 +236,7 @@ pub fn plan(
             MoveItem {
                 hash: hash.to_ascii_lowercase(),
                 request,
-                provenance: rec.provenance.clone(),
+                origin: rec.origin,
                 provides: rec.provides.clone(),
                 quality: rec.quality.clone(),
                 ..MoveItem::default()
@@ -658,7 +664,7 @@ struct RunReads {
 /// given up when its title was listed when the move noted it, or has a leaving time now (rule 30 at
 /// the time of the run); one whose title was on no list then and has no leaving time is asked for.
 /// Any other is added through the path a fetched copy takes (`AcquisitionEngine::add_release`) and
-/// recorded `Pending`, with its request, provenance, episodes and quality. An add the provider
+/// recorded `Pending`, with its request, origin, episodes and quality. An add the provider
 /// refuses for the release (a 4xx other than 401, 403, 408 and 429) gives the release up; a 401 or
 /// a 403 is [`Handled::AuthRefused`], for [`run_once`] to decide; one that fails otherwise is
 /// [`Handled::AddFailed`]. An add the account took whose record could not be written is
@@ -712,7 +718,7 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
         .engine
         .add_release(
             &item.request,
-            &item.provenance,
+            item.origin,
             &hash,
             item.provides.clone(),
             item.quality.clone(),
@@ -1015,7 +1021,7 @@ pub async fn run_once(app: &AppState) -> usize {
 mod tests {
     use super::*;
     use crate::scraper::MediaKind;
-    use crate::store::{OwnedStatus, ProvenanceEntry};
+    use crate::store::OwnedStatus;
 
     /// An owned record of the `kind` title `tmdb_id`, for the request's `episode` (season 1) when
     /// given, supplying `provides`, `Verified`, listed by Alex.
@@ -1042,7 +1048,7 @@ mod tests {
                     external_id: Some(format!("tmdb:{tmdb_id}")),
                 },
             },
-            provenance: Provenance::watchlist("alex"),
+            origin: Origin::Fetched,
             added_at: 5,
             status: OwnedStatus::Verified,
             provides: provides.to_vec(),
@@ -1058,7 +1064,7 @@ mod tests {
     #[test]
     fn every_copy_becomes_an_item_except_those_of_a_leaving_title() {
         let mut mirror_pack = owned(MediaKind::Series, 7, None, &[(2, 1), (1, 2), (1, 1)]);
-        mirror_pack.provenance = Provenance { entries: vec![] };
+        mirror_pack.origin = Origin::AddedDirectly;
         let quality = crate::release::QualitySummary {
             resolution: 2160,
             unverified: true,
@@ -1086,12 +1092,7 @@ mod tests {
         assert_eq!(hashes, ["aaaa", "bbbb", "dddd", "eeee"]);
         assert_eq!(items[0].request.tmdb_id, 1);
         assert_eq!(items[0].request.kind, MediaKind::Movie);
-        assert_eq!(
-            items[0].provenance.entries,
-            [ProvenanceEntry::Watchlist {
-                user: "alex".into()
-            }]
-        );
+        assert_eq!(items[0].origin, Origin::Fetched);
         assert!(items[0].provides.is_empty());
         assert_eq!(items[0].quality, Some(quality), "the old record's quality");
         assert_eq!(items[1].quality, None);
@@ -1108,7 +1109,7 @@ mod tests {
             (Some(1), Some(1))
         );
         assert_eq!(pack.provides, [(2, 1), (1, 2), (1, 1)]);
-        assert!(pack.provenance.entries.is_empty());
+        assert_eq!(pack.origin, Origin::AddedDirectly);
     }
 
     /// C-I1 of the final review: a film's copy whose release holds several films (`collections`)
@@ -1221,6 +1222,59 @@ mod tests {
         assert_eq!(back.waiting[0].hash, "");
         assert_eq!((back.brought_over, back.given_up), (0, 4));
         assert_eq!(back.several_films_left, 0);
+    }
+
+    /// A stored item keeps the version 9 shape: a `provenance` key and no `origin` key, and an
+    /// item written by an earlier build reads back as `Fetched` or `AddedDirectly` by its entries.
+    #[tokio::test]
+    async fn a_stored_item_keeps_writing_a_provenance_key() {
+        let store = Store::in_memory();
+        let state = MoveState {
+            waiting: vec![
+                MoveItem {
+                    hash: "fetched".into(),
+                    origin: Origin::Fetched,
+                    ..MoveItem::default()
+                },
+                MoveItem {
+                    hash: "direct".into(),
+                    origin: Origin::AddedDirectly,
+                    ..MoveItem::default()
+                },
+            ],
+            ..MoveState::default()
+        };
+        save_state(&store, &state).await.unwrap();
+        let row = store.raw_ui_setting_row(MOVE_KEY).unwrap();
+        let text: String = serde_json::from_slice(&row).unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for item in raw["waiting"].as_array().unwrap() {
+            assert!(item.get("origin").is_none(), "{item}");
+        }
+        assert_eq!(
+            raw["waiting"][0]["provenance"],
+            serde_json::json!({"entries": [{"Watchlist": {"user": ""}}]})
+        );
+        assert_eq!(
+            raw["waiting"][1]["provenance"],
+            serde_json::json!({"entries": []})
+        );
+
+        let legacy = r#"{"waiting":[
+            {"hash":"a","provenance":{"entries":[{"Watchlist":{"user":"u"}}]}},
+            {"hash":"b","provenance":{"entries":["Manual"]}},
+            {"hash":"c"}]}"#;
+        store.set_ui_setting(MOVE_KEY, legacy.into()).await.unwrap();
+        let back = load_state(&store).await.unwrap().unwrap();
+        let origins: Vec<Origin> = back.waiting.iter().map(|i| i.origin).collect();
+        assert_eq!(
+            origins,
+            [
+                Origin::Fetched,
+                Origin::AddedDirectly,
+                Origin::AddedDirectly
+            ]
+        );
     }
 
     // ── start ────────────────────────────────────────────────────────────────
@@ -2393,7 +2447,7 @@ mod tests {
         MoveItem {
             hash: hash.into(),
             request: rec.request,
-            provenance: rec.provenance,
+            origin: rec.origin,
             provides: rec.provides,
             ..MoveItem::default()
         }
@@ -2499,7 +2553,7 @@ mod tests {
     }
 
     /// Rules 32 to 34. A release the new account supplies is added and recorded `Pending`, as a
-    /// fetched copy is, with its title, its provenance and the episodes it had; `observe` checks it,
+    /// fetched copy is, with its title, its origin and the episodes it had; `observe` checks it,
     /// and once settled it counts as brought over. One the account refuses is given up at once, and
     /// one whose check fails is given up once `observe` has rejected it; neither is asked for again.
     /// One already in the new account counts as brought over with no add. A show pack keeps its
@@ -2541,7 +2595,7 @@ mod tests {
         )
         .items
         .remove(0);
-        pack_item.provenance = Provenance { entries: vec![] };
+        pack_item.origin = Origin::AddedDirectly;
         let film_quality = crate::release::QualitySummary {
             resolution: 1080,
             source_tier: 3,
@@ -2579,7 +2633,7 @@ mod tests {
         let film = store.get_owned("film".into()).await.unwrap();
         assert_eq!(film.status, crate::store::OwnedStatus::Pending);
         assert_eq!(film.request.tmdb_id, 1);
-        assert_eq!(film.provenance, Provenance::watchlist("alex"));
+        assert_eq!(film.origin, Origin::Fetched);
         assert_eq!(
             film.quality,
             Some(film_quality.clone()),
@@ -2592,7 +2646,7 @@ mod tests {
         assert!(store.all_staging_intents().await.is_empty());
         let recorded_pack = store.get_owned("pack".into()).await.unwrap();
         assert_eq!(recorded_pack.provides, [(1, 1), (1, 2)]);
-        assert!(recorded_pack.provenance.entries.is_empty());
+        assert_eq!(recorded_pack.origin, Origin::AddedDirectly);
         assert!(
             store.get_owned("held".into()).await.is_none(),
             "left to the mirror"
@@ -2626,8 +2680,9 @@ mod tests {
         .await;
         let held = store.get_owned("held".into()).await.expect("adopted");
         assert_eq!(held.status, crate::store::OwnedStatus::Verified);
-        assert!(
-            held.provenance.entries.is_empty(),
+        assert_eq!(
+            held.origin,
+            Origin::AddedDirectly,
             "as a copy added directly"
         );
         assert!(store.get_owned("corrupt".into()).await.is_none());

@@ -284,10 +284,7 @@ async fn run_acquire(kind: ProviderKind, provider_token: String, label: &str) {
     let added = AddedIds::default();
     let body = async {
         // Optimistic acquire: adds the best candidate and returns Pending; observe checks it below.
-        let hash = match engine
-            .acquire(req.clone(), debridmoviemapper::store::Provenance::manual())
-            .await
-        {
+        let hash = match engine.acquire(req.clone()).await {
             debridmoviemapper::acquire::AcquireOutcome::Pending(h)
             | debridmoviemapper::acquire::AcquireOutcome::Acquired(h) => h,
             other => panic!("[{label}] unexpected acquire outcome: {other:?}"),
@@ -462,7 +459,7 @@ async fn run_move(kind: ProviderKind, provider_token: String, label: &str) {
                 external_id: Some(format!("tmdb:{tmdb_id}")),
             },
         },
-        provenance: debridmoviemapper::store::Provenance::watchlist("a1a1a1a1a1a1a1a1"),
+        origin: debridmoviemapper::torrents::Origin::Fetched,
         provides: Vec::new(),
         ..MoveItem::default()
     };
@@ -1570,7 +1567,7 @@ fn owned_movie(tmdb_id: u64, kind: MediaKind) -> OwnedRecord {
                 external_id: None,
             },
         },
-        provenance: Default::default(),
+        origin: debridmoviemapper::torrents::Origin::AddedDirectly,
         added_at: 0,
         status: OwnedStatus::Verified,
         provides: Vec::new(),

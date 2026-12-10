@@ -1045,7 +1045,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_sync_puts_a_started_library_movie_on_the_users_list_once_setup_is_finished() {
         use crate::scraper::MediaKind;
-        use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Provenance};
+        use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus};
+        use crate::torrents::Origin;
         use crate::vfs::MediaMetadata;
         use crate::watchlist::EntryOrigin;
         for setup in [false, true] {
@@ -1073,7 +1074,7 @@ pub(crate) mod tests {
             };
             let copy = OwnedRecord {
                 request,
-                provenance: Provenance { entries: vec![] },
+                origin: Origin::AddedDirectly,
                 added_at: 1,
                 status: OwnedStatus::Verified,
                 provides: vec![],

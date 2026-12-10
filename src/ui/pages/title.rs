@@ -10,10 +10,11 @@ use crate::app_state::AppState;
 use crate::config::Config;
 use crate::release::{quality_rank, QualitySummary};
 use crate::scraper::MediaKind;
-use crate::store::{ListSnapshot, OwnedRecord, OwnedStatus, ProvenanceEntry};
+use crate::store::{ListSnapshot, OwnedRecord, OwnedStatus};
 use crate::tasks::{build_acquire_request, group_owned, group_owned_by_tmdb, RecordCoverage};
 use crate::titles::{ensure_title_for_page, TitleRecord};
 use crate::tmdb_client::{is_youtube_key, ShowStatus};
+use crate::torrents::Origin;
 use crate::ui::html::{layout, list_form, ribbon_mark, title_path, Nav, ADDING};
 use crate::ui::http::{media_code, page, safe_back, Form};
 use crate::ui::model::{
@@ -509,9 +510,8 @@ fn episodes_text(episodes: &[(u32, u32)]) -> String {
 }
 
 /// One copy as "What the library holds" says it: what it holds, its quality, and then, once it is
-/// in (`Verified`), "fetched for a list" when a list caused the fetch (a `Watchlist` or an
-/// `InProgress` entry in its provenance), or, while its record is `Pending`, that it is being
-/// fetched. `progress` is the percentage the fetch
+/// in (`Verified`), "fetched for a list" when DMM fetched it (`Origin::Fetched`), or, while its
+/// record is `Pending`, that it is being fetched. `progress` is the percentage the fetch
 /// engine's last scan saw it downloading at (`AcquisitionEngine::download_progress`), shown rounded
 /// down in brackets while it is below 100: "being fetched (42%)". Nothing else of the copy is
 /// shown, so a copy no list caused ends its line after its quality (finding 38 of the follow-up).
@@ -530,15 +530,9 @@ fn copy_line(
         .clone()
         .unwrap_or_else(QualitySummary::unknown)
         .label();
-    // The record cannot tell a user's own copy from the upgrade that replaced it (both have an
-    // empty provenance), nor who brought a legacy `Manual` one, so the line says only that a list
-    // caused the fetch, when one did.
-    let for_a_list = rec.provenance.entries.iter().any(|entry| {
-        matches!(
-            entry,
-            ProvenanceEntry::Watchlist { .. } | ProvenanceEntry::InProgress { .. }
-        )
-    });
+    // The record says only whether DMM fetched the copy, so the line says that a list caused the
+    // fetch when it did.
+    let for_a_list = rec.origin == Origin::Fetched;
     // While the copy is coming in, "being fetched" says it, and "fetched for a list" would say
     // "fetched" again in another tense (fix round 1, P-M7).
     let arrived = if for_a_list && rec.status == OwnedStatus::Verified {
@@ -1421,7 +1415,8 @@ mod tests {
     // ── the page ──────────────────────────────────────────────────────────────
 
     use crate::release::QualitySummary;
-    use crate::store::{OwnedRecord, OwnedStatus, Provenance};
+    use crate::store::{OwnedRecord, OwnedStatus};
+    use crate::torrents::Origin;
     use crate::ui::model::short_date;
     use crate::ui::model::test_support::{hash, hold, record};
     use crate::watch_state::{ItemWatch, WatchUpdate};
@@ -1601,16 +1596,16 @@ mod tests {
         reads_as_a_page_should(&body);
     }
 
-    /// An owned copy of `title` with `quality`, arrived with `provenance` and settled or not.
+    /// An owned copy of `title` with `quality`, arrived with `origin` and settled or not.
     fn copy(
         title: (MediaType, u64),
         status: OwnedStatus,
-        provenance: Provenance,
+        origin: Origin,
         quality: Option<(u16, i64)>,
         provides: Vec<(u32, u32)>,
     ) -> OwnedRecord {
         let mut rec = record(title.0, title.1, status);
-        rec.provenance = provenance;
+        rec.origin = origin;
         rec.quality = quality.map(|(resolution, source_tier)| QualitySummary {
             resolution,
             source_tier,
@@ -1627,15 +1622,15 @@ mod tests {
         let (movie, show) = ((MediaType::Movie, 1), (MediaType::Show, 2));
         known(store, MediaType::Movie, 1, "Alpha", Some("tt0000001")).await;
         known(store, MediaType::Show, 2, "Bravo", Some("tt0000002")).await;
-        let fetched = Provenance::watchlist("a1b2c3d4e5f60718");
-        let direct = Provenance { entries: vec![] };
+        let fetched = Origin::Fetched;
+        let direct = Origin::AddedDirectly;
         let copies = [
             (
                 hash(11),
                 copy(
                     movie.clone(),
                     OwnedStatus::Pending,
-                    direct.clone(),
+                    direct,
                     Some((1080, 3_000)),
                     vec![],
                 ),
@@ -1645,7 +1640,7 @@ mod tests {
                 copy(
                     movie.clone(),
                     OwnedStatus::Verified,
-                    fetched.clone(),
+                    fetched,
                     Some((2160, 8_000)),
                     vec![],
                 ),
@@ -1655,7 +1650,7 @@ mod tests {
                 copy(
                     show.clone(),
                     OwnedStatus::Verified,
-                    fetched.clone(),
+                    fetched,
                     Some((1080, 6_000)),
                     (1..=10)
                         .map(|e| (1, e))
@@ -1668,7 +1663,7 @@ mod tests {
                 copy(
                     show.clone(),
                     OwnedStatus::Verified,
-                    direct.clone(),
+                    direct,
                     None,
                     vec![(3, 4)],
                 ),
@@ -1732,7 +1727,7 @@ mod tests {
             let rec = copy(
                 (MediaType::Movie, 1),
                 status,
-                Provenance::watchlist("a1b2c3d4e5f60718"),
+                Origin::Fetched,
                 Some((1080, 3_000)),
                 vec![],
             );
@@ -1769,54 +1764,27 @@ mod tests {
         reads_as_a_page_should(&body);
     }
 
-    /// Finding L-I2 of round 1: a copy's line says what its record knows, which is whether it was
-    /// fetched for a list, by the kind of its provenance. A `Watchlist` or an `InProgress` entry
-    /// was fetched for a list. An empty provenance (the account mirror's, and the one an upgrade
-    /// gives the replacement of a user's own copy) and a legacy provenance of `Manual` entries
-    /// only were not, whoever brought the copy. Finding 38 of the follow-up: such a copy's line
-    /// ends after the quality, since what did not happen to a copy tells a person nothing.
+    /// A copy's line says what its record knows, which is whether DMM fetched it (rule 2). A
+    /// fetched copy reads "fetched for a list"; one added directly says nothing of it. Finding 38
+    /// of the follow-up: such a copy's line ends after the quality, since what did not happen to a
+    /// copy tells a person nothing.
     #[test]
-    fn a_copys_line_says_whether_it_was_fetched_for_a_list() {
-        use crate::store::ProvenanceEntry;
-        let record = |provenance: Provenance| {
+    fn a_copy_dmm_fetched_reads_fetched_for_a_list() {
+        let record = |origin: Origin| {
             copy(
                 (MediaType::Movie, 1),
                 OwnedStatus::Verified,
-                provenance,
+                origin,
                 Some((1080, 3_000)),
                 vec![],
             )
         };
-        let users_own = record(Provenance { entries: vec![] });
-        let replacement = crate::upgrade::superseded_provenance([&users_own]);
-        let for_a_list = "Film · 1080p WEB · fetched for a list";
-        let not_for_a_list = "Film · 1080p WEB";
-        for (provenance, says) in [
-            (Provenance::watchlist("a1b2c3d4e5f60718"), for_a_list),
-            (Provenance::in_progress("a1b2c3d4e5f60718"), for_a_list),
-            (
-                Provenance {
-                    entries: vec![
-                        ProvenanceEntry::Manual,
-                        ProvenanceEntry::Watchlist {
-                            user: "a1b2c3d4e5f60718".into(),
-                        },
-                    ],
-                },
-                for_a_list,
-            ),
-            (Provenance { entries: vec![] }, not_for_a_list),
-            (replacement, not_for_a_list),
-            (Provenance::manual(), not_for_a_list),
-            (
-                Provenance {
-                    entries: vec![ProvenanceEntry::Manual, ProvenanceEntry::Manual],
-                },
-                not_for_a_list,
-            ),
+        for (origin, says) in [
+            (Origin::Fetched, "Film · 1080p WEB · fetched for a list"),
+            (Origin::AddedDirectly, "Film · 1080p WEB"),
         ] {
-            let line = copy_line(&MediaType::Movie, &[], &record(provenance.clone()), None);
-            assert_eq!(line, says, "{provenance:?}");
+            let line = copy_line(&MediaType::Movie, &[], &record(origin), None);
+            assert_eq!(line, says, "{origin:?}");
             crate::ui::html::wording::assert_wording(&format!("<li>{line}</li>"));
         }
     }
@@ -1829,7 +1797,7 @@ mod tests {
         let rec = copy(
             (MediaType::Movie, 1),
             OwnedStatus::Pending,
-            Provenance::watchlist("a1b2c3d4e5f60718"),
+            Origin::Fetched,
             Some((1080, 3_000)),
             vec![],
         );

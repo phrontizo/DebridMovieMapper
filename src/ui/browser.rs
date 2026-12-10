@@ -32,11 +32,12 @@ use crate::scraper::{MediaKind, Scraper, TorrentioScraper};
 use crate::settings::Settings;
 use crate::setup::SetupStep;
 use crate::store::{
-    movie_slot, AcquireRequest, OwnedRecord, OwnedStatus, Provenance, ProvenanceEntry, Store,
-    WantedRecord, WantedSources, WatchedState,
+    movie_slot, AcquireRequest, OwnedRecord, OwnedStatus, Store, WantedRecord, WantedSources,
+    WatchedState,
 };
 use crate::titles::{utc_date, TitleRecord, TITLE_DETAILS_VERSION};
 use crate::tmdb_client::{LastSeason, NextEpisode, ShowStatus, TmdbClient};
+use crate::torrents::Origin;
 use crate::ui::test_support::{person, put_draft, session};
 use crate::ui::{is_ui_path, UiService};
 use crate::users::{Role, UserRecord};
@@ -917,7 +918,7 @@ struct Copy {
     /// Its files; with none given, one film file, or one file for each episode it provides.
     files: Vec<crate::rd_client::TorrentFile>,
     listed: bool,
-    provenance: Vec<ProvenanceEntry>,
+    origin: Origin,
 }
 
 impl Copy {
@@ -928,7 +929,7 @@ impl Copy {
             provides: Vec::new(),
             files: Vec::new(),
             listed: true,
-            provenance: Vec::new(),
+            origin: Origin::AddedDirectly,
         }
     }
 }
@@ -974,9 +975,7 @@ async fn hold(store: &Store, title: (MediaType, u64), name: &str, copy: Copy, no
             spoken_languages: Some(vec![]),
             metadata: meta.clone(),
         },
-        provenance: Provenance {
-            entries: copy.provenance,
-        },
+        origin: copy.origin,
         added_at: now.saturating_sub(20 * DAY),
         status: copy.status,
         provides: copy.provides,
@@ -1538,9 +1537,7 @@ async fn household_of(jellyfin: bool) -> Scenario {
             status: OwnedStatus::Pending,
             provides: vec![(1, 1)],
             listed: false,
-            provenance: vec![ProvenanceEntry::Watchlist {
-                user: alex.id.clone(),
-            }],
+            origin: Origin::Fetched,
             ..Copy::held()
         },
         now,

@@ -2325,7 +2325,8 @@ mod tests {
         use crate::provider::MockProvider;
         use crate::rd_client::{Torrent, TorrentFile, TorrentInfo};
         use crate::scraper::MediaKind;
-        use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Provenance};
+        use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus};
+        use crate::torrents::Origin;
         use crate::vfs::{MediaMetadata, MediaType};
         use crate::watch_state::{ItemWatch, WatchUpdate};
         let mut app = make_test_app();
@@ -2349,7 +2350,7 @@ mod tests {
         };
         let copy = OwnedRecord {
             request,
-            provenance: Provenance { entries: vec![] },
+            origin: Origin::AddedDirectly,
             added_at: 1,
             status: OwnedStatus::Verified,
             provides: vec![],

@@ -69,7 +69,7 @@ This matches the selection repoint, so that pass never moves the slot back); on 
 Only once every delete has succeeded does it blacklist the hash, drop its records (`Store::forget_owned`) and re-scrape for the next candidate.
 A failed delete keeps the records, unblacklisted, along with the state that triggered the rejection (stall timer, info-failure timer, probe back-off, WrongTitle strike), so the delete is retried on the next tick (`ProbeUnfetchable` on its next back-off re-probe).
 The kept owned record stops the mirror re-adopting the hash.
-The blacklist is written only after the delete because a kept Pending record may still settle `Verified`, and for an empty-provenance one a non-"Dead" entry would let the phantom reaper drop that present copy.
+The blacklist is written only after the delete because a kept Pending record may still settle `Verified`, and for one added directly a non-"Dead" entry would let the phantom reaper drop that present copy.
 `observe` returns the hashes whose listed torrents it deleted.
 Before re-acquiring from a stored request that has no TMDB languages (`spoken_languages == None`: an account-mirror record the upgrade pass has not backfilled yet) under `AUDIO_LANGUAGE=original`, it looks them up (`fill_missing_languages` → `TitleValidator::title_languages`; `TmdbTitleValidator` calls TMDB `details`).
 Ranking then resolves the audio requirement, and the replacement's record carries the languages.

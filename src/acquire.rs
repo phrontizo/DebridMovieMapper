@@ -5,7 +5,8 @@ use crate::provider::{DebridProvider, FileLocator};
 use crate::rd_client::TorrentInfo;
 use crate::release::{self, ReleaseInfo};
 use crate::scraper::{MediaKind, Scraper};
-use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Provenance, Store};
+use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Store};
+use crate::torrents::Origin;
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -669,13 +670,13 @@ impl AcquisitionEngine {
     /// non-blacklisted candidate, record it `Pending`, and return without validating or probing it
     /// (beyond a best-effort `select_files` for an already-cached add); that is `observe`'s job
     /// once the torrent's files resolve. A slow-to-seed release is therefore no longer judged or
-    /// deleted prematurely. `provenance` is recorded and preserved across `observe`'s re-acquire
-    /// (sticky). While fetching is off ([`Self::set_fetching_enabled`]) it does none of this and
-    /// answers `TemporarilyUnavailable`. The call reads the configuration once, when it starts, and
-    /// keeps it to its end: a change made meanwhile applies from the next call.
-    pub async fn acquire(&self, req: AcquireRequest, provenance: Provenance) -> AcquireOutcome {
+    /// deleted prematurely. The record is `Origin::Fetched`. While fetching is off
+    /// ([`Self::set_fetching_enabled`]) it does none of this and answers `TemporarilyUnavailable`.
+    /// The call reads the configuration once, when it starts, and keeps it to its end: a change
+    /// made meanwhile applies from the next call.
+    pub async fn acquire(&self, req: AcquireRequest) -> AcquireOutcome {
         let config = self.config.get();
-        self.acquire_under(&config, req, provenance).await
+        self.acquire_under(&config, req).await
     }
 
     /// [`Self::acquire`] under `config`: the configuration of the caller's run, which the reconcile
@@ -684,7 +685,6 @@ impl AcquisitionEngine {
         &self,
         config: &crate::config::Config,
         req: AcquireRequest,
-        provenance: Provenance,
     ) -> AcquireOutcome {
         let dead_timeout = dead_timeout(config);
         if !self.fetching_enabled() {
@@ -861,7 +861,7 @@ impl AcquisitionEngine {
             match self
                 .add_release(
                     &req,
-                    &provenance,
+                    Origin::Fetched,
                     &cand.info_hash,
                     provides,
                     Some(quality),
@@ -923,8 +923,8 @@ impl AcquisitionEngine {
         })
     }
 
-    /// Add the release `hash` for `req` and record it `Pending`, with `provenance`, `provides` and
-    /// `quality`, for `observe` to check and settle: the path every fetched copy takes, which
+    /// Add the release `hash` for `req` and record it `Pending` with `origin` (`acquire` passes
+    /// `Fetched`, a move its item's), `provides` and `quality`, for `observe` to check and settle: the path every fetched copy takes, which
     /// `acquire` takes for its candidate and `account_move::run_once` for a release it brings over.
     /// The caller has checked a provider listing first, so that nothing adds a hash already in the
     /// account. The staging intent is claimed before the add; with `recheck_owned`, the store is
@@ -935,7 +935,7 @@ impl AcquisitionEngine {
     pub(crate) async fn add_release(
         &self,
         req: &AcquireRequest,
-        provenance: &Provenance,
+        origin: Origin,
         hash: &str,
         provides: Vec<(u32, u32)>,
         quality: Option<release::QualitySummary>,
@@ -1017,16 +1017,15 @@ impl AcquisitionEngine {
         // Record Pending immediately (the verdict belongs to observe). If either write fails, roll
         // the add back (as the upgrade engine's `record_staged` does): an untracked torrent would be
         // skipped by every later acquire as already in the account, and the account mirror would
-        // adopt it with no provenance (never removed by the lifecycle, never title-checked or
-        // probed). The hash was absent from the listing before the add, so `added.id` is ours to
-        // delete, on TorBox too.
+        // adopt it unchecked (never title-checked or probed). The hash was absent from the
+        // listing before the add, so `added.id` is ours to delete, on TorBox too.
         let recorded = match self
             .store
             .put_owned(
                 hash.to_string(),
                 OwnedRecord {
                     request: req.clone(),
-                    provenance: provenance.clone(),
+                    origin,
                     added_at: now_secs(),
                     status: OwnedStatus::Pending,
                     provides,
@@ -1813,14 +1812,7 @@ impl AcquisitionEngine {
     ) -> bool {
         self.forget_downloading(hash);
         let removed = self
-            .fail_and_reacquire(
-                config,
-                hash,
-                torrent_ids,
-                &rec.request,
-                reason,
-                &rec.provenance,
-            )
+            .fail_and_reacquire(config, hash, torrent_ids, &rec.request, reason)
             .await;
         if removed && !torrent_ids.is_empty() {
             deleted.insert(hash.to_ascii_lowercase());
@@ -1830,12 +1822,11 @@ impl AcquisitionEngine {
 
     /// Reject the owned `hash`: delete it from the provider under every listing id in
     /// `torrent_ids` (empty = absent from the listing, nothing to delete), then blacklist it, drop
-    /// its records and re-acquire `req` with the failed record's (sticky) `provenance` under
-    /// `config`, the configuration `observe` started with (unless fetching is off, see
-    /// [`Self::set_fetching_enabled`]). Returns
-    /// `false` when a delete failed: then nothing else happens, and the state that led to the
-    /// rejection (the stall timer, the info-failure timer, the probe back-off) is kept, so the next
-    /// `observe` that sees the hash in that state rejects it again and retries the delete.
+    /// its records and re-acquire `req` under `config`, the configuration `observe` started with
+    /// (unless fetching is off, see [`Self::set_fetching_enabled`]). Returns `false` when a delete
+    /// failed: then nothing else happens, and the state that led to the rejection (the stall timer,
+    /// the info-failure timer, the probe back-off) is kept, so the next `observe` that sees the
+    /// hash in that state rejects it again and retries the delete.
     async fn fail_and_reacquire(
         &self,
         config: &crate::config::Config,
@@ -1843,7 +1834,6 @@ impl AcquisitionEngine {
         torrent_ids: &[&str],
         req: &AcquireRequest,
         reason: &str,
-        provenance: &Provenance,
     ) -> bool {
         warn!(
             "owned torrent {} failed ({}) — blacklist + re-acquire",
@@ -1875,9 +1865,9 @@ impl AcquisitionEngine {
         // Blacklist only once the torrent is gone: the entry records a completed removal, and until
         // then the kept record (not the blacklist) is what stops the mirror re-adopting the torrent.
         // A kept `Pending` record may also still settle `Verified` (a stalled download that resumes,
-        // a probe that recovers); for an empty-provenance one (a dead mirror movie's re-acquire
-        // passes its empty provenance on) a non-"Dead" entry written before the failed delete would
-        // let `record_mirror_owned`'s phantom reaper drop that present, playing copy.
+        // a probe that recovers). The only `Pending` copy recorded as added directly is one an
+        // account move brought over; for it a non-"Dead" entry written before the failed delete
+        // would let `record_mirror_owned`'s phantom reaper drop that present, playing copy.
         let _ = self
             .store
             .blacklist_add(req.kind, req.tmdb_id, hash.to_string(), reason, now_secs())
@@ -1906,8 +1896,7 @@ impl AcquisitionEngine {
         // Re-acquire ONLY once the dead record was actually cleared (a failed delete returned above
         // with the record kept for the retry): adding a replacement then would leave the dead hash
         // present alongside a second torrent for the title, re-scraped on every stuck tick until the
-        // delete succeeds. Sticky provenance: re-acquire preserves the failed record's origin, so
-        // the copy keeps the users whose lists wanted it.
+        // delete succeeds. The re-acquire records the replacement as `Fetched`.
         //
         // SCOPE for a multi-episode pack: `req` carries only the single episode the record names
         // (the one an acquired pack was added for, a consolidated pack's S{n}E01 sentinel, or the
@@ -1971,7 +1960,7 @@ impl AcquisitionEngine {
         self.fill_missing_languages(&config.acquisition.prefs, &mut req)
             .await;
         // Promotes the next candidate (the bad hash is now blacklisted).
-        let _ = self.acquire_under(config, req, provenance.clone()).await;
+        let _ = self.acquire_under(config, req).await;
         true
     }
 
@@ -2077,13 +2066,12 @@ impl AcquisitionEngine {
 
     /// After adding a NEW hash for `req`, reap a DIFFERENT owned record for this EXACT slot that has
     /// lapsed off the provider (absent from `present`). The reaped record is any record for the
-    /// exact slot, however it arrived: engine-provenance, an empty-provenance account-mirror copy or
-    /// a legacy `Manual` one. `dedup`/`observe` ignore an absent hash, and
-    /// the only other absent-record reaper (`reap_absent_mirror_owned`) is empty-provenance-only and
-    /// daily — so an engine-provenance lapse would otherwise linger as a `Verified`-but-absent zombie
-    /// until the daily upgrade or the removal of its title once nobody lists it, while a mirror
-    /// lapse is merely cleaned sooner here than
-    /// on the next daily prune. Store-only — the torrent is already gone, so there is no provider delete and no
+    /// exact slot, however it arrived: fetched by DMM or added directly. `dedup`/`observe` ignore an
+    /// absent hash, and the only other absent-record reaper (`reap_absent_mirror_owned`) is for
+    /// copies added directly only and daily, so a fetched copy's lapse would otherwise linger as a
+    /// `Verified`-but-absent zombie until the daily upgrade or the removal of its title once nobody
+    /// lists it, while a mirror lapse is merely cleaned sooner here than on the next daily prune.
+    /// Store-only — the torrent is already gone, so there is no provider delete and no
     /// stream to interrupt (hence no idle-gate). Conservative to avoid ever reaping a live record:
     /// only an EXACT slot supersede (a same-tmdb movie, or a singleton episode == the requested one)
     /// is reaped; a pack covering other episodes, any
@@ -2145,7 +2133,7 @@ mod tests {
     use crate::rd_client::{AddMagnetResponse, TorrentFile, TorrentInfo as TI};
     use crate::release::RawCandidate;
     use crate::scraper::MockScraper;
-    use crate::store::Provenance;
+    use crate::torrents::Origin;
     use crate::vfs::{MediaMetadata, MediaType};
 
     #[test]
@@ -2593,7 +2581,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
         );
-        let out = eng.acquire(req(), Provenance::watchlist("alice")).await;
+        let out = eng.acquire(req()).await;
         assert_eq!(
             out,
             AcquireOutcome::Pending("h1".into()),
@@ -2601,7 +2589,7 @@ mod tests {
         );
         let rec = st.get_owned("h1".into()).await.unwrap();
         assert_eq!(rec.status, OwnedStatus::Pending);
-        assert_eq!(rec.provenance, Provenance::watchlist("alice"));
+        assert_eq!(rec.origin, Origin::Fetched);
         assert!(
             rec.quality.unwrap().cached,
             "cached candidate's quality recorded"
@@ -2752,7 +2740,7 @@ mod tests {
             vec!["hash2160", "hash1080"]
         );
         assert_eq!(
-            eng.acquire(req(), Provenance::watchlist("a")).await,
+            eng.acquire(req()).await,
             AcquireOutcome::Pending("hash2160".into())
         );
         assert_eq!(*added.lock().unwrap(), vec!["hash2160".to_string()]);
@@ -2810,7 +2798,7 @@ mod tests {
         );
 
         assert_eq!(
-            eng.acquire(req(), Provenance::watchlist("a")).await,
+            eng.acquire(req()).await,
             AcquireOutcome::Pending("hash1080".into())
         );
         assert_eq!(
@@ -2824,7 +2812,7 @@ mod tests {
         other.imdb_id = "tt999".into();
         other.metadata.external_id = Some("tmdb:999".into());
         assert_eq!(
-            eng.acquire(other, Provenance::watchlist("a")).await,
+            eng.acquire(other).await,
             AcquireOutcome::Pending("hash2160".into())
         );
         assert_eq!(
@@ -2885,7 +2873,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
         );
-        let out = eng.acquire(req(), Provenance::watchlist("alice")).await;
+        let out = eng.acquire(req()).await;
         assert_eq!(out, AcquireOutcome::Pending("h2".into()));
         assert_eq!(
             *added.lock().unwrap(),
@@ -2919,7 +2907,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
         );
-        let out = eng.acquire(req(), Provenance::watchlist("alice")).await;
+        let out = eng.acquire(req()).await;
         assert_eq!(out, AcquireOutcome::TemporarilyUnavailable);
         assert!(added.lock().unwrap().is_empty());
     }
@@ -2938,7 +2926,7 @@ mod tests {
             "deadhash".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::watchlist("u1"),
+                origin: Origin::Fetched,
                 added_at: 1,
                 status: OwnedStatus::Verified,
                 provides: vec![],
@@ -2972,7 +2960,7 @@ mod tests {
 
         eng.set_fetching_enabled(false);
         assert_eq!(
-            eng.acquire(req(), Provenance::watchlist("u1")).await,
+            eng.acquire(req()).await,
             AcquireOutcome::TemporarilyUnavailable
         );
         eng.observe(&[dead_torrent("d1", "deadhash")]).await;
@@ -3008,7 +2996,7 @@ mod tests {
                 hash.into(),
                 OwnedRecord {
                     request: req(),
-                    provenance: Provenance::watchlist("u1"),
+                    origin: Origin::Fetched,
                     added_at: 1,
                     status,
                     provides: vec![],
@@ -3181,7 +3169,7 @@ mod tests {
                 "hbad".into(),
                 OwnedRecord {
                     request: req(),
-                    provenance: Provenance::watchlist("u1"),
+                    origin: Origin::Fetched,
                     added_at: 1,
                     status: OwnedStatus::Pending,
                     provides: vec![],
@@ -3245,7 +3233,7 @@ mod tests {
             "deadhash".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::watchlist("u1"),
+                origin: Origin::Fetched,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -3337,7 +3325,7 @@ mod tests {
                 hash.into(),
                 OwnedRecord {
                     request,
-                    provenance: Provenance::watchlist("u1"),
+                    origin: Origin::Fetched,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -3529,7 +3517,7 @@ mod tests {
             "deadfilm".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::watchlist("u1"),
+                origin: Origin::Fetched,
                 added_at: 1,
                 status: OwnedStatus::Verified,
                 provides: vec![],
@@ -3591,7 +3579,7 @@ mod tests {
             "hbad".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::watchlist("u1"),
+                origin: Origin::Fetched,
                 added_at: 1,
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -3665,9 +3653,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: other,
-                provenance: Provenance {
-                    entries: Vec::new(),
-                },
+                origin: Origin::AddedDirectly,
                 added_at: 1,
                 status: OwnedStatus::Verified,
                 provides: vec![],
@@ -3696,7 +3682,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
         );
-        let out = eng.acquire(req(), Provenance::watchlist("alice")).await;
+        let out = eng.acquire(req()).await;
         assert_eq!(out, AcquireOutcome::Pending("h2".into()));
         assert_eq!(*added.lock().unwrap(), vec!["h2".to_string()]);
         assert_eq!(
@@ -3715,7 +3701,7 @@ mod tests {
             "h2".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::watchlist("alice"),
+                origin: Origin::Fetched,
                 added_at: 1,
                 status: OwnedStatus::Verified,
                 provides: vec![],
@@ -3745,7 +3731,7 @@ mod tests {
             st.clone(),
             config_with(prefs(), 1, 1800, 600),
         );
-        let out = eng.acquire(req(), Provenance::watchlist("alice")).await;
+        let out = eng.acquire(req()).await;
         assert_eq!(out, AcquireOutcome::Acquired("h2".into()));
         assert!(added.lock().unwrap().is_empty(), "no duplicate is added");
     }
@@ -3754,7 +3740,7 @@ mod tests {
     async fn acquire_rolls_back_an_add_whose_owned_record_cannot_be_written() {
         // The add succeeded but the Pending record couldn't be written: the torrent would sit in the
         // account untracked — skipped by every later acquire as "already in the account", then
-        // adopted by the account mirror with no provenance (never removed, never title-checked or
+        // adopted by the account mirror as a copy added directly (never title-checked or
         // probed). Delete it (it was absent before the add, so the id is ours) and retry later.
         // The staging intent and its torrent id are written; every write after them fails.
         for fail_delete in [false, true] {
@@ -3781,7 +3767,7 @@ mod tests {
                 st,
             );
             switch.arm_after(2, per_commit);
-            let out = eng.acquire(req(), Provenance::watchlist("alice")).await;
+            let out = eng.acquire(req()).await;
             assert_eq!(out, AcquireOutcome::TemporarilyUnavailable);
             assert_eq!(
                 *deleted.lock().unwrap(),
@@ -3857,11 +3843,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
         );
-        let cut = tokio::time::timeout(
-            Duration::from_millis(300),
-            eng.acquire(req(), Provenance::watchlist("alice")),
-        )
-        .await;
+        let cut = tokio::time::timeout(Duration::from_millis(300), eng.acquire(req())).await;
         assert!(cut.is_err(), "the add never answers, so acquire is cut off");
         assert!(st.get_owned("h1".into()).await.is_none());
         let intents = st.all_staging_intents().await;
@@ -3925,7 +3907,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
         );
-        let out = eng.acquire(req(), Provenance::watchlist("alice")).await;
+        let out = eng.acquire(req()).await;
         assert_eq!(out, AcquireOutcome::TemporarilyUnavailable);
         assert!(provider.added.lock().unwrap().is_empty(), "nothing added");
         assert!(
@@ -3959,7 +3941,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
         );
-        let out = eng.acquire(req(), Provenance::watchlist("alice")).await;
+        let out = eng.acquire(req()).await;
         assert_eq!(out, AcquireOutcome::ProviderBusy);
         assert_eq!(provider.added.lock().unwrap().len(), 1, "one add attempt");
         assert!(st.all_staging_intents().await.is_empty());
@@ -3984,7 +3966,7 @@ mod tests {
             let st = store();
             let pack = OwnedRecord {
                 request: series_req_for(1),
-                provenance: Provenance::watchlist("alice"),
+                origin: Origin::Fetched,
                 added_at: now_secs() - age,
                 status: OwnedStatus::Pending,
                 provides: vec![(1, 1)],
@@ -4009,9 +3991,7 @@ mod tests {
                 Arc::new(CannedProber(Ok(vec![]))),
                 st.clone(),
             );
-            let out = eng
-                .acquire(series_req_for(2), Provenance::watchlist("alice"))
-                .await;
+            let out = eng.acquire(series_req_for(2)).await;
             if in_flight {
                 assert_eq!(out, AcquireOutcome::Acquired("hp".into()));
                 assert!(provider.added.lock().unwrap().is_empty(), "nothing added");
@@ -4087,7 +4067,7 @@ mod tests {
     async fn acquire_never_adds_a_candidate_recorded_since_its_scan() {
         let mirror = OwnedRecord {
             request: req(),
-            provenance: Provenance { entries: vec![] },
+            origin: Origin::AddedDirectly,
             added_at: 1,
             status: OwnedStatus::Verified,
             provides: vec![],
@@ -4123,7 +4103,7 @@ mod tests {
                 Arc::new(CannedProber(Ok(vec![]))),
                 st.clone(),
             );
-            let out = eng.acquire(req(), Provenance::watchlist("alice")).await;
+            let out = eng.acquire(req()).await;
             let added = provider.inner.added.lock().unwrap().clone();
             if this_title {
                 assert_eq!(out, AcquireOutcome::Acquired("h1".into()));
@@ -4194,7 +4174,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
         );
-        let out = eng.acquire(req(), Provenance::watchlist("alice")).await;
+        let out = eng.acquire(req()).await;
         assert_eq!(
             out,
             AcquireOutcome::Pending("h2".into()),
@@ -4222,7 +4202,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: 1,
                 status: OwnedStatus::Verified,
                 provides: vec![],
@@ -4242,11 +4222,11 @@ mod tests {
             st.clone(),
         );
         assert_eq!(
-            eng.acquire(req(), Provenance::manual()).await,
+            eng.acquire(req()).await,
             AcquireOutcome::Acquired("h1".into())
         );
         // Idempotent means the existing record is UNTOUCHED — a spurious re-add would overwrite it
-        // (reset status to Pending, bump added_at, drop the manual provenance). Assert it's intact.
+        // (reset status to Pending, bump added_at, rewrite the origin). Assert it's intact.
         let rec = st.get_owned("h1".into()).await.expect("record kept");
         assert_eq!(
             rec.status,
@@ -4255,9 +4235,9 @@ mod tests {
         );
         assert_eq!(rec.added_at, 1, "added_at must not be bumped (no re-add)");
         assert_eq!(
-            rec.provenance,
-            Provenance::manual(),
-            "the manual provenance must be preserved"
+            rec.origin,
+            Origin::AddedDirectly,
+            "the origin must be preserved"
         );
     }
 
@@ -4271,7 +4251,7 @@ mod tests {
             "h_owned".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: 1,
                 status: OwnedStatus::Verified,
                 provides: vec![],
@@ -4300,7 +4280,7 @@ mod tests {
             st.clone(),
         );
         assert_eq!(
-            eng.acquire(req(), Provenance::manual()).await,
+            eng.acquire(req()).await,
             AcquireOutcome::Acquired("h_owned".into()),
             "must short-circuit on the owned+present candidate, not add the higher-ranked h_new"
         );
@@ -4318,7 +4298,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::watchlist("alice"),
+                origin: Origin::Fetched,
                 added_at: 1,
                 status: OwnedStatus::Verified,
                 provides: vec![],
@@ -4352,7 +4332,7 @@ mod tests {
             st.clone(),
         );
         assert_eq!(
-            eng.acquire(req(), Provenance::watchlist("alice")).await,
+            eng.acquire(req()).await,
             AcquireOutcome::Pending("h1".into()),
             "an owned-but-absent title must be re-acquired, not treated as already-acquired"
         );
@@ -4363,13 +4343,13 @@ mod tests {
         // A watchlist-owned copy hB has lapsed off the provider (absent), while the scrape now tops
         // with a BETTER, un-owned release hA. acquire adds hA (Pending) and must reap hB's
         // now-orphaned record — otherwise it lingers as a Verified-but-absent zombie
-        // (`reap_absent_mirror_owned` cleans only empty-provenance mirrors).
+        // (`reap_absent_mirror_owned` cleans only copies added directly).
         let st = store();
         st.put_owned(
             "hB".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::watchlist("alice"),
+                origin: Origin::Fetched,
                 added_at: 1,
                 status: OwnedStatus::Verified,
                 provides: vec![],
@@ -4413,7 +4393,7 @@ mod tests {
             st.clone(),
         );
         assert_eq!(
-            eng.acquire(req(), Provenance::watchlist("alice")).await,
+            eng.acquire(req()).await,
             AcquireOutcome::Pending("hA".into()),
         );
         assert!(
@@ -4428,20 +4408,16 @@ mod tests {
 
     /// Rule 56 of the torrent-holds-files design: how a copy arrived plays no part in the reap. A
     /// lapsed record of the slot is forgotten whether it was fetched for a list, is the account's
-    /// own, or has `Manual` provenance.
+    /// own.
     #[tokio::test]
     async fn a_lapsed_record_is_reaped_whatever_way_it_arrived() {
-        for provenance in [
-            Provenance::manual(),
-            Provenance::watchlist("alice"),
-            Provenance { entries: vec![] },
-        ] {
+        for origin in [Origin::Fetched, Origin::AddedDirectly] {
             let st = store();
             st.put_owned(
                 "hold".into(),
                 OwnedRecord {
                     request: req(),
-                    provenance: provenance.clone(),
+                    origin,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -4460,10 +4436,7 @@ mod tests {
             let present: std::collections::HashSet<String> = ["hnew".to_string()].into();
             eng.reap_lapsed_superseded(&req(), "hnew", &present, Duration::from_secs(600))
                 .await;
-            assert!(
-                st.get_owned("hold".into()).await.is_none(),
-                "{provenance:?}"
-            );
+            assert!(st.get_owned("hold".into()).await.is_none(), "{origin:?}");
         }
     }
 
@@ -4478,7 +4451,7 @@ mod tests {
             let st = store();
             let old = OwnedRecord {
                 request: req(),
-                provenance: Provenance::watchlist("alice"),
+                origin: Origin::Fetched,
                 added_at: now_secs() - age,
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -4510,7 +4483,7 @@ mod tests {
                 st.clone(),
             );
             assert_eq!(
-                eng.acquire(req(), Provenance::watchlist("alice")).await,
+                eng.acquire(req()).await,
                 AcquireOutcome::Pending("hNew".into()),
                 "age {age}"
             );
@@ -4557,7 +4530,7 @@ mod tests {
             "hB".into(),
             OwnedRecord {
                 request: series_req.clone(),
-                provenance: Provenance::watchlist("alice"),
+                origin: Origin::Fetched,
                 added_at: 1,
                 status: OwnedStatus::Verified,
                 provides: vec![(1, 1)],
@@ -4571,7 +4544,7 @@ mod tests {
             "hOther".into(),
             OwnedRecord {
                 request: series_req.clone(),
-                provenance: Provenance::watchlist("alice"),
+                origin: Origin::Fetched,
                 added_at: 1,
                 status: OwnedStatus::Verified,
                 provides: vec![(1, 2)],
@@ -4585,7 +4558,7 @@ mod tests {
             "hPack".into(),
             OwnedRecord {
                 request: series_req.clone(),
-                provenance: Provenance::watchlist("alice"),
+                origin: Origin::Fetched,
                 added_at: 1,
                 status: OwnedStatus::Verified,
                 provides: vec![(1, 1), (1, 2)],
@@ -4599,7 +4572,7 @@ mod tests {
             "hPresent".into(),
             OwnedRecord {
                 request: series_req.clone(),
-                provenance: Provenance::watchlist("alice"),
+                origin: Origin::Fetched,
                 added_at: 1,
                 status: OwnedStatus::Verified,
                 provides: vec![(1, 1)],
@@ -4645,8 +4618,7 @@ mod tests {
             st.clone(),
         );
         assert_eq!(
-            eng.acquire(series_req.clone(), Provenance::watchlist("alice"))
-                .await,
+            eng.acquire(series_req.clone()).await,
             AcquireOutcome::Pending("hA".into()),
         );
         assert!(
@@ -4702,9 +4674,7 @@ mod tests {
             "hpack".into(),
             OwnedRecord {
                 request: series_req_for(1),
-                provenance: Provenance {
-                    entries: Vec::new(),
-                },
+                origin: Origin::AddedDirectly,
                 added_at: 1,
                 status,
                 provides,
@@ -4747,9 +4717,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
         );
-        let out = eng
-            .acquire(series_req_for(6), Provenance::watchlist("alice"))
-            .await;
+        let out = eng.acquire(series_req_for(6)).await;
         let added = added.lock().unwrap().clone();
         (out, added, st)
     }
@@ -4818,7 +4786,7 @@ mod tests {
             store(),
         );
         assert_eq!(
-            eng.acquire(req(), Provenance::manual()).await,
+            eng.acquire(req()).await,
             AcquireOutcome::TemporarilyUnavailable
         );
     }
@@ -4835,7 +4803,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: 7,
                 status: OwnedStatus::Verified,
                 provides: vec![],
@@ -4860,16 +4828,16 @@ mod tests {
             st.clone(),
         );
         assert_eq!(
-            eng.acquire(req(), Provenance::manual()).await,
+            eng.acquire(req()).await,
             AcquireOutcome::Acquired("h1".into()),
             "a listing blip must preserve idempotency (treat owned as present), not re-add"
         );
         let rec = st.get_owned("h1".into()).await.expect("record kept");
         assert_eq!(rec.added_at, 7, "no spurious re-add on a listing blip");
         assert_eq!(
-            rec.provenance,
-            Provenance::manual(),
-            "the manual provenance must be preserved"
+            rec.origin,
+            Origin::AddedDirectly,
+            "the origin must be preserved"
         );
     }
 
@@ -4883,7 +4851,7 @@ mod tests {
             store(),
         );
         assert_eq!(
-            eng.acquire(req(), Provenance::manual()).await,
+            eng.acquire(req()).await,
             AcquireOutcome::NoAcceptableRelease
         );
     }
@@ -4898,7 +4866,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(), // recent ⇒ well within the verify deadline
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -4943,7 +4911,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: 1, // epoch ⇒ far past the verify deadline
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -5005,7 +4973,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: 1, // epoch ⇒ far past the verify deadline
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -5062,7 +5030,7 @@ mod tests {
                 h.into(),
                 OwnedRecord {
                     request: req(),
-                    provenance: Provenance::manual(),
+                    origin: Origin::AddedDirectly,
                     added_at: now_secs(),
                     status: OwnedStatus::Pending,
                     provides: vec![],
@@ -5142,7 +5110,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -5197,7 +5165,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -5250,7 +5218,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -5292,7 +5260,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -5339,7 +5307,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -5387,7 +5355,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::watchlist("alice"),
+                origin: Origin::Fetched,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -5480,7 +5448,7 @@ mod tests {
                 h.into(),
                 OwnedRecord {
                     request: req(),
-                    provenance: Provenance::watchlist("alice"),
+                    origin: Origin::Fetched,
                     added_at: now_secs(),
                     status: OwnedStatus::Pending,
                     provides: vec![],
@@ -5728,7 +5696,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -5814,7 +5782,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -5852,7 +5820,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -5911,9 +5879,7 @@ mod tests {
             "hpack".into(),
             OwnedRecord {
                 request: episodeless_series_req(),
-                provenance: Provenance {
-                    entries: Vec::new(),
-                },
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(),
                 status: OwnedStatus::Verified,
                 provides: vec![(2, 1), (2, 2)],
@@ -5985,9 +5951,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
         );
-        let out = eng
-            .acquire(episodeless_series_req(), Provenance::watchlist("alice"))
-            .await;
+        let out = eng.acquire(episodeless_series_req()).await;
         assert_eq!(out, AcquireOutcome::NoAcceptableRelease);
         assert!(added.lock().unwrap().is_empty());
         assert!(st.get_owned("hs1e1".into()).await.is_none());
@@ -6005,7 +5969,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: r,
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(),
                 status: OwnedStatus::Verified,
                 provides: vec![],
@@ -6051,7 +6015,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(), // imdb_id = "tt1"
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(),
                 status: OwnedStatus::Verified,
                 provides: vec![],
@@ -6097,7 +6061,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(), // imdb tt1 → re-scrapable
-                provenance: Provenance::watchlist("a"),
+                origin: Origin::Fetched,
                 added_at: now_secs(),
                 status: OwnedStatus::Verified,
                 provides: vec![],
@@ -6169,7 +6133,7 @@ mod tests {
     fn mirror_movie_record(request: AcquireRequest) -> OwnedRecord {
         OwnedRecord {
             request,
-            provenance: Provenance { entries: vec![] },
+            origin: Origin::AddedDirectly,
             added_at: now_secs(),
             status: OwnedStatus::Verified,
             provides: vec![],
@@ -6323,6 +6287,38 @@ mod tests {
         );
     }
 
+    /// Rule 2: a record DMM writes when it fetches again is `Fetched`, even where the copy it
+    /// replaces was added directly.
+    #[tokio::test]
+    async fn a_refetch_after_a_rejection_is_recorded_as_fetched() {
+        let st = store();
+        st.put_owned("h1".into(), mirror_movie_record(req()))
+            .await
+            .unwrap();
+        let added = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let validator = Arc::new(LangValidator {
+            langs: None,
+            lookups: Default::default(),
+        });
+        let eng = engine(
+            provider_with_dead_h1(added.clone(), deleted.clone()),
+            Arc::new(MockScraper {
+                candidates: dub_and_english_candidates(),
+                ..Default::default()
+            }),
+            validator,
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+        );
+        eng.observe(&[torrent("tid_h1", "h1", "dead", 0.0)]).await;
+
+        let added = added.lock().unwrap().clone();
+        assert_eq!(added.len(), 1, "one replacement is added: {added:?}");
+        let rec = st.get_owned(added[0].clone()).await.expect("recorded");
+        assert_eq!(rec.origin, Origin::Fetched);
+    }
+
     #[tokio::test]
     async fn dead_mirror_replacement_with_unknown_languages_is_flagged_unverified() {
         // Backstop: when the title's languages can't be looked up, the replacement is ranked and
@@ -6384,7 +6380,7 @@ mod tests {
                     spoken_languages: Some(vec!["en".into()]),
                     ..req()
                 },
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -6511,7 +6507,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::watchlist("a"),
+                origin: Origin::Fetched,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -6729,7 +6725,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::watchlist("a"),
+                origin: Origin::Fetched,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -6789,7 +6785,7 @@ mod tests {
     async fn observe_returns_the_hashes_it_deleted() {
         let pending = OwnedRecord {
             request: req(),
-            provenance: Provenance::watchlist("a"),
+            origin: Origin::Fetched,
             added_at: now_secs(),
             status: OwnedStatus::Pending,
             provides: vec![],
@@ -6845,7 +6841,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::watchlist("a"),
+                origin: Origin::Fetched,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -6904,7 +6900,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::watchlist("a"),
+                origin: Origin::Fetched,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -6945,7 +6941,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::watchlist("a"),
+                origin: Origin::Fetched,
                 added_at: now_secs(),
                 status: OwnedStatus::Verified,
                 provides: vec![],
@@ -6989,7 +6985,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::watchlist("a"),
+                origin: Origin::Fetched,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -7032,7 +7028,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: 1,
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -7072,7 +7068,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: 1,
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -7110,7 +7106,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: 1,
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -7171,7 +7167,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: 1,
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -7216,7 +7212,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: 1, // ancient — a naive `age > dead_timeout` check would wrongly reap.
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -7258,7 +7254,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -7294,7 +7290,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -7371,7 +7367,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -7408,7 +7404,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(), // original_language = Some("eng"); prefs.audio = Original
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -7454,7 +7450,7 @@ mod tests {
                     spoken_languages: Some(vec!["en".into(), "fi".into()]),
                     ..req()
                 },
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -7494,7 +7490,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -7550,7 +7546,7 @@ mod tests {
             "hd".into(),
             OwnedRecord {
                 request,
-                provenance: Provenance::watchlist("alice"),
+                origin: Origin::Fetched,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![(1, 6)],
@@ -7710,7 +7706,7 @@ mod tests {
             spoken_languages: Some(vec!["en".into(), "fi".into()]),
             ..req()
         };
-        let out = eng.acquire(request, Provenance::manual()).await;
+        let out = eng.acquire(request).await;
         let hash = match out {
             AcquireOutcome::Pending(h) | AcquireOutcome::Acquired(h) => h,
             other => panic!("unexpected outcome: {other:?}"),
@@ -7745,7 +7741,7 @@ mod tests {
             Arc::new(CannedProber(Ok(vec![]))),
             st.clone(),
         );
-        let outcome = eng.acquire(req(), Provenance::manual()).await;
+        let outcome = eng.acquire(req()).await;
         assert_eq!(
             outcome,
             AcquireOutcome::Pending("h2".into()),
@@ -7783,7 +7779,7 @@ mod tests {
             st.clone(),
         );
         assert_eq!(
-            eng.acquire(req(), Provenance::manual()).await,
+            eng.acquire(req()).await,
             AcquireOutcome::NoAcceptableRelease,
             "all candidates blacklisted → nothing acquirable"
         );
@@ -7799,7 +7795,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -7871,7 +7867,7 @@ mod tests {
             "hp".into(),
             OwnedRecord {
                 request: series_req.clone(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs().saturating_sub(10), // older than the (0s) dead-timeout
                 status: OwnedStatus::Pending,
                 provides: vec![(1, 1)],
@@ -7949,7 +7945,7 @@ mod tests {
             "hp".into(),
             OwnedRecord {
                 request: series_req.clone(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(), // fresh — well within the 600s dead-timeout
                 status: OwnedStatus::Pending,
                 provides: vec![(1, 1)],
@@ -8013,7 +8009,7 @@ mod tests {
             "h1".into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![],
@@ -8152,7 +8148,7 @@ mod tests {
             "hp".into(),
             OwnedRecord {
                 request,
-                provenance: Provenance::watchlist("alice"),
+                origin: Origin::Fetched,
                 added_at: now_secs() - 3_600,
                 status: OwnedStatus::Pending,
                 provides: vec![(season, episode)],
@@ -8363,7 +8359,7 @@ mod tests {
             "hp".into(),
             OwnedRecord {
                 request,
-                provenance: Provenance::watchlist("alice"),
+                origin: Origin::Fetched,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![(4, 9)],
@@ -8467,7 +8463,7 @@ mod tests {
             "hp".into(),
             OwnedRecord {
                 request: series_req.clone(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![(1, 1)],
@@ -8600,7 +8596,7 @@ mod tests {
                     episode: Some(1),
                     ..base.clone()
                 },
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(),
                 status: OwnedStatus::Verified,
                 provides: vec![(1, 1)],
@@ -8613,7 +8609,7 @@ mod tests {
             "hpack".into(),
             OwnedRecord {
                 request: base.clone(),
-                provenance: Provenance::manual(),
+                origin: Origin::AddedDirectly,
                 added_at: now_secs(),
                 status: OwnedStatus::Pending,
                 provides: vec![(1, 2)],
@@ -8858,7 +8854,7 @@ mod tests {
             hash.into(),
             OwnedRecord {
                 request: req(),
-                provenance: Provenance::watchlist("alice"),
+                origin: Origin::Fetched,
                 added_at: 1,
                 status,
                 provides: vec![],
@@ -8924,15 +8920,8 @@ mod tests {
         );
         switch.arm_after(2, per_commit); // the blacklist entry, then the forget
         assert!(
-            eng.fail_and_reacquire(
-                &eng.config.get(),
-                "h1",
-                &["tid_h1"],
-                &req(),
-                "Dead",
-                &Provenance::watchlist("alice"),
-            )
-            .await
+            eng.fail_and_reacquire(&eng.config.get(), "h1", &["tid_h1"], &req(), "Dead")
+                .await
         );
         switch.disarm();
         let st = switch.reopen();

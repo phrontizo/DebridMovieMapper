@@ -975,8 +975,8 @@ The list routes refuse a user who is not an admin and names someone else, whatev
 A movie copy reads "Film · 4K Remux · fetched for a list", and a show copy "13 episodes, seasons 1 to 2 · 1080p BluRay".
 A show copy's episodes are the ones `tasks::group_owned` counts for its record: its `provides`, else its request's episode.
 One episode reads "1 episode, season 3", and a copy with none known reads "Episodes not known".
-A copy whose provenance has a `Watchlist` or an `InProgress` entry was "fetched for a list", and once it is in (`Verified`) its line says so; any other, with an empty provenance or one of `Manual` entries only, ends its line after the quality (finding 38 of the follow-up).
-The line names nobody as the one who brought the copy, since the record cannot tell a user's own copy from the upgrade that replaced it (both have an empty provenance, `upgrade::superseded_provenance`), nor who added a legacy `Manual` one.
+A copy with `Origin::Fetched` was "fetched for a list", and once it is in (`Verified`) its line says so; one added directly ends its line after the quality (finding 38 of the follow-up).
+The line names nobody as the one who brought the copy, since the record holds only whether DMM fetched it.
 A copy with no recorded quality is "Unknown quality".
 A `Pending` copy adds " · being fetched", and " · being fetched (42%)" when the fetch engine's last scan saw it still downloading at 42.9 percent (`AcquisitionEngine::download_progress`, by the copy's hash), in place of "fetched for a list", so a line does not say "fetched" twice: "1 episode, season 1 · 1080p BluRay · being fetched (42%)" (fix round 1, P-M7).
 The figure is rounded down and shown only below 100, and it can be a scan interval old: the page asks the provider nothing.

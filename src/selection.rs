@@ -739,7 +739,8 @@ mod tests {
     use crate::rd_client::TorrentFile;
     use crate::release::QualitySummary;
     use crate::scraper::MediaKind;
-    use crate::store::{episode_slot, movie_slot, AcquireRequest, Provenance};
+    use crate::store::{episode_slot, movie_slot, AcquireRequest};
+    use crate::torrents::Origin;
     use crate::vfs::{MediaMetadata, MediaType};
 
     /// The default rules: `ALLOW_RESOLUTION_DOWNGRADE` off, so the ceiling plays no part.
@@ -795,7 +796,7 @@ mod tests {
                     external_id: Some(format!("tmdb:{tmdb}")),
                 },
             },
-            provenance: Provenance { entries: vec![] },
+            origin: Origin::AddedDirectly,
             added_at: 1,
             status: OwnedStatus::Verified,
             provides,

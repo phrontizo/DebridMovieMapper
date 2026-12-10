@@ -42,6 +42,7 @@ pub(crate) mod test_loopback;
 pub mod titles;
 pub mod tmdb_client;
 pub mod torbox_client;
+pub mod torrents;
 pub mod ui;
 pub mod upgrade;
 pub mod users;

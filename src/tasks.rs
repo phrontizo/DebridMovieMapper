@@ -6,8 +6,9 @@ use crate::provider::DebridProvider;
 use crate::rd_client::Torrent;
 use crate::repair::RepairManager;
 use crate::scraper::MediaKind;
-use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Provenance, ProvenanceEntry, Store};
+use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Store};
 use crate::tmdb_client::TmdbClient;
+use crate::torrents::Origin;
 use crate::vfs::{DebridVfs, MediaMetadata, MediaType};
 use crate::wanted::Lister;
 use futures_util::StreamExt;
@@ -1681,8 +1682,8 @@ fn mirror_quality(
 /// records are touched (a `Pending` one gets its quality from `observe`), and only where the store
 /// still has no quality ([`Store::set_quality_if_unset`] — atomic, never overwrites).
 ///
-/// It also heals a `Verified` record with empty provenance (an account-mirror copy, or an engine
-/// copy that replaced one and kept its empty provenance) whose recorded quality leaves an axis
+/// It also heals a `Verified` record that was added directly (an account-mirror copy) whose
+/// recorded quality leaves an axis
 /// untagged (a resolution or source tier of 0) that its file names now tag: older builds read no
 /// resolution glued in by underscores (`Movie_2019_2160p_UHD_BluRay`), so such a 2160p copy was
 /// recorded as unknown-lowest, and the upgrade engine would have replaced it with a cached 1080p
@@ -1691,7 +1692,7 @@ fn mirror_quality(
 /// [`Store::replace_quality_if_eq`] (a compare-and-set against the stored value, so a concurrent
 /// `observe` or upgrade write wins). It keeps the stored `unverified` flag (`observe` sets it on a
 /// copy whose tracks or audio it could not check), so a healed unchecked copy is still replaced by
-/// a checked one. A record with watchlist or other provenance keeps its scraped release's quality.
+/// a checked one. A copy DMM fetched keeps its scraped release's quality.
 ///
 /// Run by the scan loop's account-mirror pass (so the dedup pass right after it sees the result)
 /// and at the start of every upgrade tick (from the persisted identification cache). Returns how
@@ -1709,7 +1710,7 @@ pub(crate) async fn backfill_owned_quality(
         .collect();
     let untagged: HashMap<String, &crate::release::QualitySummary> = owned
         .iter()
-        .filter(|(_, r)| r.status == OwnedStatus::Verified && r.provenance.entries.is_empty())
+        .filter(|(_, r)| r.status == OwnedStatus::Verified && r.origin == Origin::AddedDirectly)
         .filter_map(|(h, r)| {
             let q = r.quality.as_ref()?;
             (q.resolution == 0 || q.source_tier == 0).then(|| (h.to_ascii_lowercase(), q))
@@ -1740,9 +1741,8 @@ pub(crate) async fn backfill_owned_quality(
                 if !(tags_more && loses_none) {
                     continue;
                 }
-                // Empty provenance doesn't mean a mirror copy: a dead mirror copy's replacement
-                // keeps it, and `observe` may have flagged that copy `unverified` (its audio could
-                // not be checked). The heal fixes the axes, never that flag.
+                // `observe` may have flagged the copy `unverified` (its audio could not be
+                // checked). The heal fixes the axes, never that flag.
                 let healed = crate::release::QualitySummary {
                     unverified: q.unverified || old.unverified,
                     ..q
@@ -1848,7 +1848,7 @@ fn absent_mirror_records_to_reap(
         .iter()
         .filter(|(hash, rec)| {
             rec.status == OwnedStatus::Verified
-                && rec.provenance.entries.is_empty()
+                && rec.origin == Origin::AddedDirectly
                 && !present.contains(&hash.to_ascii_lowercase())
         })
         .map(|(hash, _)| hash.clone())
@@ -2207,7 +2207,7 @@ pub(crate) async fn record_mirror_owned(
     let phantoms: Vec<String> = all_owned
         .iter()
         .filter(|(h, rec)| {
-            rec.provenance.entries.is_empty()
+            rec.origin == Origin::AddedDirectly
                 && rec.status == OwnedStatus::Verified
                 && newest_rejection
                     .get(&h.to_ascii_lowercase())
@@ -2250,7 +2250,7 @@ pub(crate) async fn record_mirror_owned(
         .collect();
     for (h, rec) in &all_owned {
         if rec.status == OwnedStatus::Verified
-            && rec.provenance.entries.is_empty()
+            && rec.origin == Origin::AddedDirectly
             && rec.quality.is_none()
             && rec.provides.is_empty()
             && fileless.contains(&h.to_ascii_lowercase())
@@ -2380,9 +2380,9 @@ pub(crate) async fn record_mirror_owned(
                 spoken_languages: None,
                 metadata: metadata.clone(),
             },
-            // Empty provenance: owned + upgradeable, NOT a protected manual class. It marks a copy
+            // Added directly: owned + upgradeable, NOT a protected manual class. It marks a copy
             // added to the library directly; the lifecycle keeps or removes it with its title.
-            provenance: Provenance { entries: vec![] },
+            origin: Origin::AddedDirectly,
             added_at: now,
             status: OwnedStatus::Verified,
             provides,
@@ -2436,24 +2436,6 @@ pub(crate) struct MirrorPass {
     pub(crate) stopped: bool,
 }
 
-/// The provenance an acquisition records: one `Watchlist` entry per user who lists the title, in
-/// the listers' order. It never holds `Manual`. The lifecycle does not read provenance; it tells a
-/// copy the service fetched from one added to the library directly.
-pub(crate) fn provenance_from_listers(listers: &[Lister]) -> Provenance {
-    let mut prov = Provenance {
-        entries: Vec::new(),
-    };
-    for l in listers {
-        let e = ProvenanceEntry::Watchlist {
-            user: l.user_id.clone(),
-        };
-        if !prov.entries.contains(&e) {
-            prov.entries.push(e);
-        }
-    }
-    prov
-}
-
 /// One reconcile decision, derived from the store and the provider listing. Executed by
 /// `execute_acquire` / `execute_remove`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2463,7 +2445,6 @@ pub(crate) enum ReconcileOp {
         kind: MediaKind,
         season: Option<u32>,
         episode: Option<u32>,
-        provenance: Provenance,
         /// The IMDB id of an owned copy, else of the title record (preferred over asking TMDB's
         /// `external_ids` again).
         imdb_id: Option<String>,
@@ -2557,13 +2538,12 @@ pub(crate) async fn build_acquire_request(
 }
 
 /// An aggregated view of every owned record sharing a `tmdb_id`: all (lowercased) hashes, the
-/// merged provenance across those hashes, the union of owned `(season, episode)` pairs, and the
+/// union of owned `(season, episode)` pairs, and the
 /// `media_type` taken from the records' requests. Built by [`group_owned_by_tmdb`].
 pub(crate) struct OwnedGroup {
     /// Every copy of the title, engine-acquired and account-mirror alike, in hash order. A
     /// removal takes all of them.
     pub hashes: Vec<String>,
-    pub provenance: Provenance,
     pub owned_episodes: Vec<(u32, u32)>,
     pub media_type: MediaType,
     /// Per record: what it supplies, so `monitor_episodes` can count an episode as covered only
@@ -2617,16 +2597,12 @@ pub(crate) fn group_owned(
             .entry((mt.clone(), rec.request.tmdb_id))
             .or_insert_with(|| OwnedGroup {
                 hashes: Vec::new(),
-                provenance: Provenance {
-                    entries: Vec::new(),
-                },
                 owned_episodes: Vec::new(),
                 media_type: mt.clone(),
                 coverage: Vec::new(),
                 imdb_id: None,
             });
         let lc = hash.to_ascii_lowercase();
-        group.provenance.merge(&rec.provenance);
         if group.imdb_id.is_none() && !rec.request.imdb_id.trim().is_empty() {
             group.imdb_id = Some(rec.request.imdb_id.clone());
         }
@@ -3328,18 +3304,11 @@ pub(crate) async fn plan_reconcile_ops(
         for action in reconcile_title(&view, now, removal_delay_secs) {
             match action {
                 Action::AcquireMovie { tmdb_id } => {
-                    // Every lister, plus whatever the group already records (so a lapsed copy
-                    // fetched again keeps its provenance).
-                    let mut provenance = provenance_from_listers(listers);
-                    if let Some(g) = owned_group {
-                        provenance.merge(&g.provenance);
-                    }
                     ops.push(ReconcileOp::Acquire {
                         tmdb_id,
                         kind: MediaKind::Movie,
                         season: None,
                         episode: None,
-                        provenance,
                         imdb_id: stored_imdb_id(store, MediaType::Movie, tmdb_id, owned_group)
                             .await,
                         ui_added_at: listers.iter().filter_map(|l| l.ui_added_at).min(),
@@ -3527,7 +3496,7 @@ impl Fetched {
 }
 
 /// Execute an `Acquire`: build the request from TMDB (preferring the stored `imdb_hint`), then drive
-/// the acquisition engine (SP3 optimistic-add), recording the supplied provenance. A title with no
+/// the acquisition engine (SP3 optimistic-add). A title with no
 /// IMDB id anywhere cannot be searched (Torrentio is IMDB-keyed): it gives [`Fetched::NoImdbId`],
 /// which the caller records. Its request building is tested offline ([`build_acquire_request`]);
 /// the engine drive itself is `acquire.rs`'s. The engine fetches under `config`, the configuration
@@ -3541,12 +3510,11 @@ async fn execute_acquire(
     kind: MediaKind,
     season: Option<u32>,
     episode: Option<u32>,
-    provenance: Provenance,
     imdb_hint: Option<String>,
 ) -> Fetched {
     match build_acquire_request(tmdb, tmdb_id, kind, season, episode, imdb_hint).await {
         Ok(Some(req)) => {
-            let outcome = engine.acquire_under(config, req, provenance).await;
+            let outcome = engine.acquire_under(config, req).await;
             info!("reconcile: acquire tmdb {} -> {:?}", tmdb_id, outcome);
             Fetched::Searched(outcome)
         }
@@ -3616,8 +3584,7 @@ async fn start_leaving_if_unlisted_after_fetch(
     }
 }
 
-/// The reconcile job: fetch the listed movies the library lacks or has lost (recording each
-/// lister in the provenance), and remove every copy of a title nobody has listed for
+/// The reconcile job: fetch the listed movies the library lacks or has lost, and remove every copy of a title nobody has listed for
 /// `REMOVAL_DELAY_SECS` (from `run.config`). Idempotent — re-derives every decision from the
 /// store + provider listing each call. Until first-start setup is finished it returns at once. A
 /// listing that cannot be fetched ends the run without action; a removal waits for an idle library
@@ -3795,7 +3762,6 @@ pub async fn reconcile_wanted(
             kind,
             season,
             episode,
-            provenance,
             imdb_id,
             ui_added_at: _,
         } = op
@@ -3813,7 +3779,7 @@ pub async fn reconcile_wanted(
             continue;
         }
         let fetched = execute_acquire(
-            engine, run.config, tmdb, tmdb_id, kind, season, episode, provenance, imdb_id,
+            engine, run.config, tmdb, tmdb_id, kind, season, episode, imdb_id,
         )
         .await;
         // No outcome: the request could not be built, so no search started.
@@ -4373,12 +4339,6 @@ pub async fn monitor_episodes(
         if actions.is_empty() {
             continue;
         }
-        // Every lister left, plus whatever the group already records (so a lapsed copy fetched
-        // again keeps its provenance).
-        let mut provenance = provenance_from_listers(&listers);
-        if let Some(g) = owned_group {
-            provenance.merge(&g.provenance);
-        }
         let imdb_hint = stored_imdb_id(store, MediaType::Show, tmdb_id, owned_group).await;
         for action in actions {
             // `plan_episode_actions` plans episode fetches only.
@@ -4410,7 +4370,6 @@ pub async fn monitor_episodes(
                 MediaKind::Series,
                 Some(season),
                 Some(episode),
-                provenance.clone(),
                 imdb_hint.clone(),
             )
             .await;
@@ -5022,7 +4981,7 @@ mod tests {
     #[tokio::test]
     async fn group_owned_uses_provides_for_episode_set() {
         use crate::scraper::MediaKind;
-        use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Provenance, Store};
+        use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Store};
         use crate::vfs::{MediaMetadata, MediaType};
         let store = Store::in_memory();
         // A single season-pack hash acquired via an S01E01 request, but `provides` records the WHOLE
@@ -5047,7 +5006,7 @@ mod tests {
                 "pack".into(),
                 OwnedRecord {
                     request: req,
-                    provenance: Provenance::watchlist("a"),
+                    origin: Origin::Fetched,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![(1, 1), (1, 2), (1, 3)],
@@ -5274,8 +5233,8 @@ mod tests {
         let store = Store::in_memory();
         let legacy = qs(0, 6_000, 1);
         let name = "Movie_2019_2160p_UHD_BluRay_x265.mkv";
-        let movie = |provenance: Provenance| OwnedRecord {
-            provenance,
+        let movie = |origin: Origin| OwnedRecord {
+            origin,
             ..dedup_rec(MediaKind::Movie, 603, vec![], None)
         };
         for (hash, rec) in [
@@ -5283,7 +5242,7 @@ mod tests {
                 "mir",
                 OwnedRecord {
                     quality: Some(legacy.clone()),
-                    ..movie(Provenance { entries: vec![] })
+                    ..movie(Origin::AddedDirectly)
                 },
             ),
             (
@@ -5293,21 +5252,21 @@ mod tests {
                         unverified: true,
                         ..legacy.clone()
                     }),
-                    ..movie(Provenance { entries: vec![] })
+                    ..movie(Origin::AddedDirectly)
                 },
             ),
             (
                 "eng",
                 OwnedRecord {
                     quality: Some(legacy.clone()),
-                    ..movie(Provenance::watchlist("alice"))
+                    ..movie(Origin::Fetched)
                 },
             ),
             (
                 "bare",
                 OwnedRecord {
                     quality: Some(qs(0, 0, 1)),
-                    ..movie(Provenance { entries: vec![] })
+                    ..movie(Origin::AddedDirectly)
                 },
             ),
         ] {
@@ -5508,7 +5467,7 @@ mod tests {
             .put_owned(
                 "eng".into(),
                 OwnedRecord {
-                    provenance: Provenance::watchlist("alice"),
+                    origin: Origin::Fetched,
                     ..dedup_rec(MediaKind::Movie, 605, vec![], None)
                 },
             )
@@ -6205,7 +6164,7 @@ mod tests {
                 spoken_languages: None,
                 metadata: mirror_movie("x", tmdb_id).1,
             },
-            provenance: Provenance { entries: vec![] },
+            origin: Origin::AddedDirectly,
             added_at: 1,
             status,
             provides: vec![],
@@ -6386,7 +6345,7 @@ mod tests {
     #[tokio::test]
     async fn record_mirror_owned_adds_owned_records_and_preserves_engine() {
         use crate::scraper::MediaKind;
-        use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Provenance, Store};
+        use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Store};
         use crate::vfs::{MediaMetadata, MediaType};
         let store = Store::in_memory();
         // Offline TMDB (404) → external_imdb_id fails → empty imdb (record still written, just not
@@ -6413,7 +6372,7 @@ mod tests {
                             external_id: Some("tmdb:27205".into()),
                         },
                     },
-                    provenance: Provenance::watchlist("alice"),
+                    origin: Origin::Fetched,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -6487,8 +6446,8 @@ mod tests {
             .get_owned("moviehash".into())
             .await
             .expect("movie recorded");
-        // Empty provenance — owned + upgradeable, NOT a protected manual class.
-        assert!(m.provenance.entries.is_empty());
+        // Added directly — owned + upgradeable, NOT a protected manual class.
+        assert_eq!(m.origin, Origin::AddedDirectly);
         assert_eq!(m.status, OwnedStatus::Verified);
         assert_eq!(m.request.tmdb_id, 603);
         assert!(m.provides.is_empty(), "a movie provides no episodes");
@@ -6497,7 +6456,7 @@ mod tests {
             .get_owned("packhash".into())
             .await
             .expect("pack recorded");
-        assert!(p.provenance.entries.is_empty());
+        assert_eq!(p.origin, Origin::AddedDirectly);
         let mut eps = p.provides.clone();
         eps.sort_unstable();
         assert_eq!(
@@ -6508,7 +6467,7 @@ mod tests {
 
         // Engine record untouched (still Watchlist, never overwritten).
         let e = store.get_owned("eng".into()).await.expect("engine present");
-        assert_eq!(e.provenance, Provenance::watchlist("alice"));
+        assert_eq!(e.origin, Origin::Fetched);
     }
 
     #[tokio::test]
@@ -6561,11 +6520,11 @@ mod tests {
     #[tokio::test]
     async fn record_mirror_owned_reaps_blacklisted_phantom_mirror_records() {
         use crate::scraper::MediaKind;
-        use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Provenance, Store};
+        use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Store};
         use crate::vfs::{MediaMetadata, MediaType};
         let store = Store::in_memory();
         let tmdb = TmdbClient::offline().await;
-        let rec = |prov: Provenance| OwnedRecord {
+        let rec = |origin: Origin| OwnedRecord {
             request: AcquireRequest {
                 imdb_id: String::new(),
                 tmdb_id: 603,
@@ -6581,7 +6540,7 @@ mod tests {
                     external_id: Some("tmdb:603".into()),
                 },
             },
-            provenance: prov,
+            origin,
             added_at: 1,
             status: OwnedStatus::Verified,
             provides: vec![],
@@ -6590,7 +6549,7 @@ mod tests {
         // A phantom: a MIRROR (empty-provenance) owned record whose hash is blacklisted (e.g. left by
         // a staging-reject race). Must be reaped.
         store
-            .put_owned("phantom".into(), rec(Provenance { entries: vec![] }))
+            .put_owned("phantom".into(), rec(Origin::AddedDirectly))
             .await
             .unwrap();
         store
@@ -6606,7 +6565,7 @@ mod tests {
         // An ENGINE record (non-empty provenance) that is also blacklisted must NOT be reaped — its
         // lifecycle belongs to `fail_and_reacquire` (which may keep it for a delete-retry).
         store
-            .put_owned("engine".into(), rec(Provenance::watchlist("alice")))
+            .put_owned("engine".into(), rec(Origin::Fetched))
             .await
             .unwrap();
         store
@@ -6643,7 +6602,7 @@ mod tests {
     async fn record_mirror_owned_reaps_only_records_adopted_before_their_blacklisting() {
         let store = Store::in_memory();
         let tmdb = TmdbClient::offline().await;
-        let mirror = || Provenance { entries: vec![] };
+        let mirror = || Origin::AddedDirectly;
         // Staged for this title (added_at 100) long after another title blacklisted the hash (50).
         let staged = OwnedRecord {
             added_at: 100,
@@ -6703,9 +6662,9 @@ mod tests {
         let rec = OwnedRecord {
             request: AcquireRequest {
                 imdb_id: "tt0133093".into(),
-                ..reaper_rec(603, Provenance { entries: vec![] }).request
+                ..reaper_rec(603, Origin::AddedDirectly).request
             },
-            ..reaper_rec(603, Provenance { entries: vec![] })
+            ..reaper_rec(603, Origin::AddedDirectly)
         };
         store.put_owned("hdead".into(), rec).await.unwrap();
         let listing = vec![Torrent {
@@ -6766,8 +6725,8 @@ mod tests {
         );
     }
 
-    /// Minimal `Verified` movie `OwnedRecord` with the given provenance, for the reaper tests.
-    fn reaper_rec(tmdb: u64, prov: Provenance) -> OwnedRecord {
+    /// Minimal `Verified` movie `OwnedRecord` with the given origin, for the reaper tests.
+    fn reaper_rec(tmdb: u64, origin: Origin) -> OwnedRecord {
         OwnedRecord {
             request: AcquireRequest {
                 imdb_id: String::new(),
@@ -6784,7 +6743,7 @@ mod tests {
                     external_id: Some(format!("tmdb:{tmdb}")),
                 },
             },
-            provenance: prov,
+            origin,
             added_at: 1,
             status: OwnedStatus::Verified,
             provides: vec![],
@@ -6794,11 +6753,11 @@ mod tests {
 
     #[test]
     fn absent_mirror_records_to_reap_only_reaps_verified_empty_provenance_absent() {
-        let mirror_absent = reaper_rec(1, Provenance { entries: vec![] });
-        let mirror_present = reaper_rec(2, Provenance { entries: vec![] });
-        let mut mirror_pending = reaper_rec(3, Provenance { entries: vec![] });
+        let mirror_absent = reaper_rec(1, Origin::AddedDirectly);
+        let mirror_present = reaper_rec(2, Origin::AddedDirectly);
+        let mut mirror_pending = reaper_rec(3, Origin::AddedDirectly);
         mirror_pending.status = OwnedStatus::Pending; // observe owns absent Pending records
-        let engine_absent = reaper_rec(4, Provenance::watchlist("alice")); // provenance → not a mirror
+        let engine_absent = reaper_rec(4, Origin::Fetched); // provenance → not a mirror
         let owned = vec![
             ("aaa".to_string(), mirror_absent),
             ("BBB".to_string(), mirror_present),
@@ -6823,10 +6782,7 @@ mod tests {
         let store = Store::in_memory();
         // An absent mirror record (empty provenance) with a selection entry → fully reaped.
         store
-            .put_owned(
-                "gone".into(),
-                reaper_rec(10, Provenance { entries: vec![] }),
-            )
+            .put_owned("gone".into(), reaper_rec(10, Origin::AddedDirectly))
             .await
             .unwrap();
         store
@@ -6841,14 +6797,11 @@ mod tests {
             .unwrap();
         // A present mirror record and an absent ENGINE record must both be kept.
         store
-            .put_owned(
-                "here".into(),
-                reaper_rec(11, Provenance { entries: vec![] }),
-            )
+            .put_owned("here".into(), reaper_rec(11, Origin::AddedDirectly))
             .await
             .unwrap();
         store
-            .put_owned("eng".into(), reaper_rec(12, Provenance::watchlist("bob")))
+            .put_owned("eng".into(), reaper_rec(12, Origin::Fetched))
             .await
             .unwrap();
 
@@ -6901,7 +6854,7 @@ mod tests {
                     external_id: Some(format!("tmdb:{tmdb}")),
                 },
             },
-            provenance: Provenance { entries: vec![] },
+            origin: Origin::AddedDirectly,
             added_at: 0,
             status: OwnedStatus::Verified,
             provides,
@@ -6947,17 +6900,17 @@ mod tests {
         crate::config::AcquisitionConfig::default().prefs
     }
 
-    /// A dedup fixture record with an explicit quality and provenance.
+    /// A dedup fixture record with an explicit quality and origin.
     fn qrec(
         kind: crate::scraper::MediaKind,
         tmdb: u64,
         provides: Vec<(u32, u32)>,
         quality: Option<crate::release::QualitySummary>,
-        provenance: Provenance,
+        origin: Origin,
     ) -> OwnedRecord {
         OwnedRecord {
             quality,
-            provenance,
+            origin,
             ..dedup_rec(kind, tmdb, provides, None)
         }
     }
@@ -6992,7 +6945,7 @@ mod tests {
                     1,
                     vec![],
                     Some(qs(1080, 8_000, 9)),
-                    Provenance { entries: vec![] },
+                    Origin::AddedDirectly,
                 ),
             ),
             (
@@ -7002,7 +6955,7 @@ mod tests {
                     1,
                     vec![],
                     Some(qs(720, 3_000, 1)),
-                    Provenance { entries: vec![] },
+                    Origin::AddedDirectly,
                 ),
             ),
         ];
@@ -7028,7 +6981,7 @@ mod tests {
         // The reverse: the collection ranks ABOVE the single (its record's quality is its largest
         // file's, which may be another film). It never makes a single redundant; only a worse
         // single of the same film is.
-        let mirror = || Provenance { entries: vec![] };
+        let mirror = || Origin::AddedDirectly;
         let owned = vec![
             (
                 "trilogy".to_string(),
@@ -7107,7 +7060,7 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        let mirror = || Provenance { entries: vec![] };
+        let mirror = || Origin::AddedDirectly;
         let run = |pack_files: &[(&str, u64)],
                    pack_provides: Vec<(u32, u32)>,
                    pack_q: crate::release::QualitySummary,
@@ -7211,7 +7164,7 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        let mirror = || Provenance { entries: vec![] };
+        let mirror = || Origin::AddedDirectly;
         // `pack_files` is pack A's file list, `(a_q, b_q)` the two copies' qualities, `b_eps` the
         // episodes B provides (its files are `Show.S01Exx.1080p.BluRay.mkv`).
         let run = |pack_files: &[&str],
@@ -7317,13 +7270,9 @@ mod tests {
             }],
             ..Default::default()
         };
-        for (provenance, provides, removed) in [
-            (
-                Provenance::watchlist("u"),
-                vec![(1, 12)],
-                vec!["a".to_string()],
-            ),
-            (Provenance { entries: vec![] }, vec![], vec![]),
+        for (origin, provides, removed) in [
+            (Origin::Fetched, vec![(1, 12)], vec!["a".to_string()]),
+            (Origin::AddedDirectly, vec![], vec![]),
         ] {
             let owned = vec![
                 (
@@ -7333,7 +7282,7 @@ mod tests {
                         7,
                         provides.clone(),
                         Some(qs(720, 3_000, 1)),
-                        provenance,
+                        origin,
                     ),
                 ),
                 (
@@ -7343,7 +7292,7 @@ mod tests {
                         7,
                         vec![(1, 12)],
                         Some(qs(1080, 6_000, 1)),
-                        Provenance { entries: vec![] },
+                        Origin::AddedDirectly,
                     ),
                 ),
             ];
@@ -7390,7 +7339,7 @@ mod tests {
                     7,
                     vec![(1, 12)],
                     Some(qs(1080, 6_000, 1)),
-                    Provenance::watchlist("u"),
+                    Origin::Fetched,
                 ),
             ),
             (
@@ -7400,7 +7349,7 @@ mod tests {
                     7,
                     vec![(1, 12)],
                     Some(qs(720, 3_000, 1)),
-                    Provenance { entries: vec![] },
+                    Origin::AddedDirectly,
                 ),
             ),
         ];
@@ -7457,7 +7406,7 @@ mod tests {
                 1,
                 vec![],
                 Some(quality),
-                Provenance { entries: vec![] },
+                Origin::AddedDirectly,
             );
             r.request.original_language = original_language.map(str::to_string);
             r
@@ -7522,7 +7471,7 @@ mod tests {
             7,
             vec![(1, 1)],
             Some(qs(720, 3_000, 1)),
-            Provenance::watchlist("u"),
+            Origin::Fetched,
         );
         single.request.original_language = Some("en".into());
         let owned = vec![
@@ -7534,7 +7483,7 @@ mod tests {
                     7,
                     vec![(1, 1), (1, 2)],
                     Some(qs(1080, 6_000, 9)),
-                    Provenance { entries: vec![] },
+                    Origin::AddedDirectly,
                 ),
             ),
         ];
@@ -7687,13 +7636,13 @@ mod tests {
     }
 
     /// Rule 56 of the torrent-holds-files design: how a copy arrived plays no part in dedup. A film
-    /// copy with `Manual` provenance that ranks below the kept copy is removed with the other worse
-    /// duplicate.
+    /// copy DMM fetched that ranks below the kept copy is removed with the other worse duplicate,
+    /// which was added directly.
     #[test]
     fn dedup_removes_a_worse_duplicate_whatever_way_it_arrived() {
         use crate::scraper::MediaKind;
         let mut man = dedup_rec(MediaKind::Movie, 1, vec![], Some(10));
-        man.provenance = Provenance::manual();
+        man.origin = Origin::Fetched;
         let owned = vec![
             ("man".to_string(), man),
             (
@@ -7713,7 +7662,7 @@ mod tests {
         assert_eq!(rm, vec!["man", "mir2"]);
     }
 
-    /// Rule 56, for a show: a pack with `Manual` provenance that another pack covers in full is
+    /// Rule 56, for a show: a pack DMM fetched that another pack covers in full is
     /// removed. The greedy pass removes it behind a better pack, and the second sweep removes it
     /// when it sorted first, ahead of a pack of the same quality that holds one episode more.
     #[test]
@@ -7721,7 +7670,7 @@ mod tests {
         use crate::scraper::MediaKind;
         let manual_pack = |score| {
             let mut man = dedup_rec(MediaKind::Series, 1, vec![(1, 1), (1, 2)], Some(score));
-            man.provenance = Provenance::manual();
+            man.origin = Origin::Fetched;
             man
         };
         let wide = |score| {
@@ -7881,24 +7830,8 @@ mod tests {
         use crate::scraper::MediaKind;
         // Pre-existing account-mirror copies (empty provenance) get NO dedup protection: the better
         // copy is kept whichever side it is on.
-        let mirror = |q| {
-            qrec(
-                MediaKind::Movie,
-                1,
-                vec![],
-                q,
-                Provenance { entries: vec![] },
-            )
-        };
-        let engine = |q| {
-            qrec(
-                MediaKind::Movie,
-                1,
-                vec![],
-                q,
-                Provenance::watchlist("alice"),
-            )
-        };
+        let mirror = |q| qrec(MediaKind::Movie, 1, vec![], q, Origin::AddedDirectly);
+        let engine = |q| qrec(MediaKind::Movie, 1, vec![], q, Origin::Fetched);
         let both = hset(&["mirror", "engine"]);
         // A pre-existing WEB copy loses to a better engine REMUX…
         let owned = vec![
@@ -7947,15 +7880,7 @@ mod tests {
         use crate::scraper::MediaKind;
         // Two packs with IDENTICAL coverage: the higher-tier one is kept even though the other is
         // the one being served (removal is idle-gated and the slots re-derive from the kept pack).
-        let pack = |q| {
-            qrec(
-                MediaKind::Series,
-                2,
-                eps(1, 1, 2),
-                q,
-                Provenance::watchlist("a"),
-            )
-        };
+        let pack = |q| qrec(MediaKind::Series, 2, eps(1, 1, 2), q, Origin::Fetched);
         let owned = vec![
             ("served".to_string(), pack(Some(qs(1080, 3_000, 1_113_000)))),
             ("better".to_string(), pack(Some(qs(1080, 6_000, 1_116_000)))),
@@ -8041,17 +7966,15 @@ mod tests {
     #[test]
     fn plan_dedup_incident_replay_keeps_every_better_copy() {
         use crate::scraper::MediaKind::Series;
-        let w = || Provenance::watchlist("u");
-        let i = || Provenance::in_progress("u");
-        let mirror = || Provenance { entries: vec![] };
+        let w = || Origin::Fetched;
+        let i = || Origin::Fetched;
+        let mirror = || Origin::AddedDirectly;
         let q = |res: u16, tier: i64, score: i64, unverified: bool| {
             Some(crate::release::QualitySummary {
                 unverified,
                 ..qs(res, tier, score)
             })
         };
-        let mut wi = w();
-        wi.merge(&i());
         let show_b_pack: Vec<(u32, u32)> = (1..=4)
             .flat_map(|s| eps(s, 1, 10))
             .chain(eps(5, 1, 10))
@@ -8068,7 +7991,7 @@ mod tests {
                     900500,
                     eps(1, 1, 4),
                     q(0, 3_000, 1_003_002, true),
-                    wi,
+                    w(),
                 ),
             ),
             (
@@ -8242,7 +8165,7 @@ mod tests {
         // Every engine copy served at least one slot; the mirror copies served none.
         let selected: std::collections::HashSet<String> = owned
             .iter()
-            .filter(|(_, r)| !r.provenance.entries.is_empty())
+            .filter(|(_, r)| r.origin == Origin::Fetched)
             .map(|(h, _)| h.clone())
             .collect();
         let plans = plan(&owned, &present, &selected);
@@ -8276,8 +8199,8 @@ mod tests {
     fn plan_dedup_removes_equal_or_worse_season_packs_inside_a_complete_pack() {
         use crate::scraper::MediaKind::Series;
         let complete: Vec<(u32, u32)> = (1..=3).flat_map(|s| eps(s, 1, 10)).collect();
-        let engine = || Provenance::in_progress("u");
-        let mirror = || Provenance { entries: vec![] };
+        let engine = || Origin::Fetched;
+        let mirror = || Origin::AddedDirectly;
         let owned: Vec<(String, OwnedRecord)> = vec![
             (
                 "complete",
@@ -8354,7 +8277,7 @@ mod tests {
     #[test]
     fn plan_dedup_second_sweep_needs_same_or_better_coverage() {
         use crate::scraper::MediaKind::Series;
-        let p = || Provenance::watchlist("a");
+        let p = || Origin::Fetched;
         let all = hset(&["single", "pack"]);
         // A higher-tier single covered only by a lower-tier pack is kept…
         let owned = vec![
@@ -8440,7 +8363,7 @@ mod tests {
     #[test]
     fn plan_dedup_never_trades_an_over_ceiling_copy_down() {
         use crate::scraper::MediaKind::{Movie, Series};
-        let p = || Provenance { entries: vec![] };
+        let p = || Origin::AddedDirectly;
         for over in [qs(2160, 3_000, 1_216_000), qs(2160, 0, 1_216_000)] {
             let owned = vec![
                 (
@@ -8488,7 +8411,7 @@ mod tests {
     #[test]
     fn plan_dedup_orders_unknown_copies_below_known_ones() {
         use crate::scraper::MediaKind::Movie;
-        let p = || Provenance { entries: vec![] };
+        let p = || Origin::AddedDirectly;
         let owned = vec![
             ("none".to_string(), qrec(Movie, 7, vec![], None, p())),
             (
@@ -8551,7 +8474,7 @@ mod tests {
     #[test]
     fn plan_dedup_never_removes_a_known_resolution_for_a_lower_one() {
         use crate::scraper::MediaKind::Series;
-        let p = || Provenance { entries: vec![] };
+        let p = || Origin::AddedDirectly;
         let owned = vec![
             (
                 "single1080".to_string(),
@@ -8577,7 +8500,7 @@ mod tests {
     #[test]
     fn plan_dedup_keeps_a_checked_single_over_an_unchecked_pack_of_equal_quality() {
         use crate::scraper::MediaKind::Series;
-        let p = || Provenance { entries: vec![] };
+        let p = || Origin::AddedDirectly;
         let mut unchecked = qs(1080, 3_000, 9);
         unchecked.unverified = true;
         let owned = vec![
@@ -8613,7 +8536,7 @@ mod tests {
     fn plan_dedup_ignores_unsettled_pending_copies() {
         use crate::release::QualitySummary;
         use crate::scraper::MediaKind::{Movie, Series};
-        let p = || Provenance { entries: vec![] };
+        let p = || Origin::AddedDirectly;
         let pending = |rec: OwnedRecord| OwnedRecord {
             status: OwnedStatus::Pending,
             ..rec
@@ -8710,7 +8633,7 @@ mod reconcile_wanted_tests {
         Store::in_memory()
     }
 
-    fn owned_record(tmdb_id: u64, kind: MediaKind, provenance: Provenance) -> OwnedRecord {
+    fn owned_record(tmdb_id: u64, kind: MediaKind, origin: Origin) -> OwnedRecord {
         OwnedRecord {
             request: AcquireRequest {
                 imdb_id: String::new(),
@@ -8727,7 +8650,7 @@ mod reconcile_wanted_tests {
                     external_id: None,
                 },
             },
-            provenance,
+            origin,
             added_at: 0,
             status: OwnedStatus::Pending,
             provides: vec![],
@@ -8735,8 +8658,8 @@ mod reconcile_wanted_tests {
         }
     }
 
-    fn mirror() -> Provenance {
-        Provenance { entries: vec![] }
+    fn mirror() -> Origin {
+        Origin::AddedDirectly
     }
 
     fn torrent(id: &str, hash: &str) -> Torrent {
@@ -8799,7 +8722,7 @@ mod reconcile_wanted_tests {
         store.put_matches(rows).await.unwrap();
     }
 
-    // ── group_listers_by_title / provenance_from_listers ─────────────────────
+    // ── group_listers_by_title ─────────────────────
 
     /// Each title's listers, sorted by user id: the entry's keep-forever mark, its UI time only
     /// when it was added in the UI, and the user's watched episodes from the entry's `counts_from`
@@ -8871,24 +8794,6 @@ mod reconcile_wanted_tests {
         );
     }
 
-    #[test]
-    fn provenance_from_listers_records_one_watchlist_entry_per_lister() {
-        assert!(provenance_from_listers(&[]).entries.is_empty());
-        assert_eq!(
-            provenance_from_listers(&[lister("alice", &[])]),
-            Provenance::watchlist("alice")
-        );
-        assert_eq!(
-            provenance_from_listers(&[lister("alice", &[]), lister("bob", &[(1, 1)])]).entries,
-            vec![
-                ProvenanceEntry::Watchlist {
-                    user: "alice".into()
-                },
-                ProvenanceEntry::Watchlist { user: "bob".into() },
-            ]
-        );
-    }
-
     // ── plan_reconcile_ops (mem Store, no TMDB / engine) ──────────────────────
 
     #[tokio::test]
@@ -8906,7 +8811,6 @@ mod reconcile_wanted_tests {
                 kind: MediaKind::Movie,
                 season: None,
                 episode: None,
-                provenance: Provenance::watchlist("u1"),
                 imdb_id: Some("tt1375666".into()),
                 ui_added_at: Some(50)
             }]
@@ -8935,11 +8839,9 @@ mod reconcile_wanted_tests {
         let imdb_of = |ops: Vec<ReconcileOp>| match ops.as_slice() {
             [ReconcileOp::Acquire {
                 imdb_id,
-                provenance,
                 ui_added_at,
                 ..
             }] => {
-                assert_eq!(*provenance, Provenance::watchlist("u1"));
                 assert_eq!(*ui_added_at, None, "a Setup entry is not a UI add");
                 imdb_id.clone()
             }
@@ -9024,7 +8926,7 @@ mod reconcile_wanted_tests {
         store
             .put_owned(
                 "abc".into(),
-                owned_record(27205, MediaKind::Movie, Provenance::watchlist("alice")),
+                owned_record(27205, MediaKind::Movie, Origin::Fetched),
             )
             .await
             .unwrap();
@@ -9036,42 +8938,10 @@ mod reconcile_wanted_tests {
                 kind: MediaKind::Movie,
                 season: None,
                 episode: None,
-                provenance: Provenance::watchlist("alice"),
                 imdb_id: None,
                 ui_added_at: Some(5),
             }]
         );
-    }
-
-    /// The re-acquire of a lapsed copy records its listers merged with the provenance the group
-    /// already holds, `Manual` included.
-    #[tokio::test]
-    async fn plan_lapsed_reacquire_keeps_the_groups_provenance() {
-        let store = mem_store();
-        list(&store, "bob", MediaType::Movie, 27205, EntryOrigin::Ui, 5).await;
-        let mut combined = Provenance::manual();
-        combined.merge(&Provenance::watchlist("alice"));
-        store
-            .put_owned(
-                "abc".into(),
-                owned_record(27205, MediaKind::Movie, combined),
-            )
-            .await
-            .unwrap();
-        let ops = plan_reconcile_ops(&store, &[], 100, 604_800).await.unwrap();
-        match ops.as_slice() {
-            [ReconcileOp::Acquire { provenance, .. }] => assert_eq!(
-                provenance.entries,
-                vec![
-                    ProvenanceEntry::Watchlist { user: "bob".into() },
-                    ProvenanceEntry::Manual,
-                    ProvenanceEntry::Watchlist {
-                        user: "alice".into()
-                    },
-                ]
-            ),
-            other => panic!("expected one Acquire, got {other:?}"),
-        }
     }
 
     /// A listed movie the library holds is left alone, watched or not: watching a title does not
@@ -9083,7 +8953,7 @@ mod reconcile_wanted_tests {
         store
             .put_owned(
                 "abc".into(),
-                owned_record(27205, MediaKind::Movie, Provenance::watchlist("alice")),
+                owned_record(27205, MediaKind::Movie, Origin::Fetched),
             )
             .await
             .unwrap();
@@ -9123,7 +8993,7 @@ mod reconcile_wanted_tests {
         store
             .put_owned(
                 "eng".into(),
-                owned_record(1, MediaKind::Movie, Provenance::watchlist("alice")),
+                owned_record(1, MediaKind::Movie, Origin::Fetched),
             )
             .await
             .unwrap();
@@ -9153,14 +9023,14 @@ mod reconcile_wanted_tests {
         );
     }
 
-    /// A `Manual` copy (a legacy record) has no protection from the lifecycle any more.
+    /// A copy DMM fetched has no protection from the lifecycle beyond its title's lists.
     #[tokio::test]
-    async fn plan_removes_a_manual_copy_of_an_unlisted_title_too() {
+    async fn plan_removes_a_fetched_copy_of_an_unlisted_title_too() {
         let store = mem_store();
         store
             .put_owned(
                 "man".into(),
-                owned_record(2, MediaKind::Movie, Provenance::manual()),
+                owned_record(2, MediaKind::Movie, Origin::Fetched),
             )
             .await
             .unwrap();
@@ -9285,7 +9155,7 @@ mod reconcile_wanted_tests {
     async fn a_scan_tick_identifies_an_engine_copy_so_its_leaving_title_is_removed() {
         let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
         let store = mem_store();
-        let mut record = owned_record(5, MediaKind::Movie, Provenance::watchlist("u1"));
+        let mut record = owned_record(5, MediaKind::Movie, Origin::Fetched);
         record.status = OwnedStatus::Verified;
         store.put_owned("h5".into(), record).await.unwrap();
         // `acquire` records the copy's identification when it adds it.
@@ -9358,7 +9228,7 @@ mod reconcile_wanted_tests {
         store
             .put_owned(
                 "kept".into(),
-                owned_record(10, MediaKind::Series, Provenance::watchlist("u1")),
+                owned_record(10, MediaKind::Series, Origin::Fetched),
             )
             .await
             .unwrap();
@@ -9469,7 +9339,7 @@ mod reconcile_wanted_tests {
         store
             .put_owned(
                 "abc".into(),
-                owned_record(27205, MediaKind::Movie, Provenance::watchlist("alice")),
+                owned_record(27205, MediaKind::Movie, Origin::Fetched),
             )
             .await
             .unwrap();
@@ -9486,7 +9356,7 @@ mod reconcile_wanted_tests {
         store
             .put_owned(
                 "film".into(),
-                owned_record(1, MediaKind::Movie, Provenance::watchlist("alice")),
+                owned_record(1, MediaKind::Movie, Origin::Fetched),
             )
             .await
             .unwrap();
@@ -9516,7 +9386,7 @@ mod reconcile_wanted_tests {
         store
             .put_owned(
                 "abc".into(),
-                owned_record(27205, MediaKind::Movie, Provenance::watchlist("alice")),
+                owned_record(27205, MediaKind::Movie, Origin::Fetched),
             )
             .await
             .unwrap();
@@ -9524,7 +9394,7 @@ mod reconcile_wanted_tests {
         store
             .put_owned(
                 "old".into(),
-                owned_record(603, MediaKind::Movie, Provenance::watchlist("bob")),
+                owned_record(603, MediaKind::Movie, Origin::Fetched),
             )
             .await
             .unwrap();
@@ -9634,7 +9504,6 @@ mod reconcile_wanted_tests {
                 })
                 .collect(),
             hashes: hv,
-            provenance: mirror(),
             owned_episodes: owned_eps.to_vec(),
             media_type: MediaType::Show,
             imdb_id: None,
@@ -9740,7 +9609,7 @@ mod reconcile_wanted_tests {
         let rec = |provides: Vec<(u32, u32)>, status: OwnedStatus| OwnedRecord {
             status,
             provides,
-            ..owned_record(100, MediaKind::Series, Provenance::watchlist("alice"))
+            ..owned_record(100, MediaKind::Series, Origin::Fetched)
         };
         store
             .put_owned(
@@ -9806,7 +9675,6 @@ mod reconcile_wanted_tests {
         kept.keep_forever = true;
         let group = OwnedGroup {
             hashes: vec!["packa".to_string(), "packb".to_string()],
-            provenance: Provenance::watchlist("alice"),
             owned_episodes: vec![(1, 1), (1, 2), (2, 1), (2, 2)],
             media_type: MediaType::Show,
             coverage: vec![
@@ -9959,7 +9827,7 @@ mod reconcile_wanted_tests {
                 "h1".into(),
                 OwnedRecord {
                     request: req,
-                    provenance: Provenance::watchlist("a"),
+                    origin: Origin::Fetched,
                     added_at: 1,
                     status: OwnedStatus::Verified,
                     provides: vec![],
@@ -10016,7 +9884,7 @@ mod reconcile_wanted_tests {
         store
             .put_owned(
                 "h1".into(),
-                owned_record(27205, MediaKind::Movie, Provenance::watchlist("alice")),
+                owned_record(27205, MediaKind::Movie, Origin::Fetched),
             )
             .await
             .unwrap();
@@ -10076,7 +9944,7 @@ mod reconcile_wanted_tests {
         store
             .put_owned(
                 "h1".into(),
-                owned_record(27205, MediaKind::Movie, Provenance::watchlist("alice")),
+                owned_record(27205, MediaKind::Movie, Origin::Fetched),
             )
             .await
             .unwrap();
@@ -10119,7 +9987,7 @@ mod reconcile_wanted_tests {
         store
             .put_owned(
                 "h1".into(),
-                owned_record(27205, MediaKind::Movie, Provenance::watchlist("alice")),
+                owned_record(27205, MediaKind::Movie, Origin::Fetched),
             )
             .await
             .unwrap();
@@ -10161,7 +10029,7 @@ mod reconcile_wanted_tests {
         store
             .put_owned(
                 "h1".into(),
-                owned_record(27205, MediaKind::Movie, Provenance::watchlist("alice")),
+                owned_record(27205, MediaKind::Movie, Origin::Fetched),
             )
             .await
             .unwrap();
@@ -10220,7 +10088,7 @@ mod reconcile_wanted_tests {
         store
             .put_owned(
                 "h1".into(),
-                owned_record(27205, MediaKind::Movie, Provenance::watchlist("alice")),
+                owned_record(27205, MediaKind::Movie, Origin::Fetched),
             )
             .await
             .unwrap();
@@ -10272,7 +10140,7 @@ mod reconcile_wanted_tests {
         store
             .put_owned(
                 "aaa".into(),
-                owned_record(1396, MediaKind::Series, Provenance::watchlist("alice")),
+                owned_record(1396, MediaKind::Series, Origin::Fetched),
             )
             .await
             .unwrap();
@@ -10618,7 +10486,7 @@ mod reconcile_wanted_tests {
         store
             .put_owned(
                 "aaa".into(),
-                owned_record(1396, MediaKind::Series, Provenance::watchlist("alice")),
+                owned_record(1396, MediaKind::Series, Origin::Fetched),
             )
             .await
             .unwrap();
@@ -10907,7 +10775,7 @@ mod reconcile_wanted_tests {
     async fn a_listed_movie_reaped_while_a_leaving_row_is_unreadable_is_replaced_by_the_reap() {
         let store = mem_store();
         list_movie(&store, 1, EntryOrigin::Ui, 10).await;
-        let mut dead = owned_record(1, MediaKind::Movie, Provenance::watchlist("u1"));
+        let mut dead = owned_record(1, MediaKind::Movie, Origin::Fetched);
         dead.request.imdb_id = "tt0000001".into();
         dead.status = OwnedStatus::Verified;
         store.put_owned("deadhash".into(), dead).await.unwrap();
@@ -11369,7 +11237,7 @@ mod reconcile_wanted_tests {
         reconcile_and_monitor(&engine, &provider, &tmdb, &store).await;
         let probe = owned_record(1, MediaKind::Movie, mirror()).request;
         assert_eq!(
-            engine.acquire(probe, mirror()).await,
+            engine.acquire(probe).await,
             AcquireOutcome::TemporarilyUnavailable,
             "neither job turned fetching on before setup"
         );
@@ -11748,7 +11616,7 @@ mod monitor_episodes_tests {
     fn show_record(
         tmdb_id: u64,
         imdb_id: &str,
-        provenance: crate::store::Provenance,
+        origin: Origin,
         provides: Vec<(u32, u32)>,
     ) -> crate::store::OwnedRecord {
         crate::store::OwnedRecord {
@@ -11767,7 +11635,7 @@ mod monitor_episodes_tests {
                     external_id: Some(format!("tmdb:{tmdb_id}")),
                 },
             },
-            provenance,
+            origin,
             added_at: 1,
             status: crate::store::OwnedStatus::Verified,
             provides,
@@ -11790,8 +11658,8 @@ mod monitor_episodes_tests {
     #[tokio::test]
     async fn monitor_episodes_only_fetches_for_listed_shows_and_removes_nothing() {
         use crate::provider::MockProvider;
-        use crate::store::Provenance;
         use crate::test_loopback::routes::{spawn, Reply};
+        use crate::torrents::Origin;
         let server = spawn(vec![
             (
                 "/tv/51?api_key=k",
@@ -11808,7 +11676,7 @@ mod monitor_episodes_tests {
         let tmdb =
             Arc::new(TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap());
         let store = Store::in_memory();
-        let mirror = || Provenance { entries: vec![] };
+        let mirror = || Origin::AddedDirectly;
         store
             .put_owned(
                 "unlisted".into(),
@@ -11931,8 +11799,8 @@ mod monitor_episodes_tests {
     async fn monitor_episodes_does_not_re_plan_episodes_a_pack_of_unknown_coverage_was_found_to_supply(
     ) {
         use crate::provider::MockProvider;
-        use crate::store::Provenance;
         use crate::test_loopback::routes::{spawn, Reply};
+        use crate::torrents::Origin;
         use std::sync::atomic::Ordering;
         let server = spawn(vec![
             (
@@ -11962,7 +11830,7 @@ mod monitor_episodes_tests {
         store
             .put_owned(
                 "hpack".into(),
-                show_record(60, "tt0000060", Provenance { entries: vec![] }, vec![]),
+                show_record(60, "tt0000060", Origin::AddedDirectly, vec![]),
             )
             .await
             .unwrap();
@@ -12609,7 +12477,7 @@ mod monitor_episodes_tests {
     #[tokio::test]
     async fn the_monitor_fetches_for_the_listers_left_after_taking_finished_ones_off() {
         use crate::provider::MockProvider;
-        use crate::store::Provenance;
+        use crate::torrents::Origin;
         let store = Store::in_memory();
         both_finished_show_7(&store).await;
         show_7_status(&store, Some(ShowStatus::Ended)).await;
@@ -12617,12 +12485,7 @@ mod monitor_episodes_tests {
         store
             .put_owned(
                 "old".into(),
-                show_record(
-                    7,
-                    "tt0000007",
-                    Provenance { entries: vec![] },
-                    vec![(1, 1), (1, 2)],
-                ),
+                show_record(7, "tt0000007", Origin::AddedDirectly, vec![(1, 1), (1, 2)]),
             )
             .await
             .unwrap();
@@ -12652,8 +12515,8 @@ mod monitor_episodes_tests {
             "S01E01 adds the copy, which answers S01E02 while it is in flight"
         );
         assert_eq!(
-            store.get_owned("hc".into()).await.unwrap().provenance,
-            Provenance::watchlist("u2")
+            store.get_owned("hc".into()).await.unwrap().origin,
+            Origin::Fetched
         );
         assert!(
             store.all_leaving().await.is_empty(),
@@ -12911,7 +12774,7 @@ mod monitor_episodes_tests {
     #[tokio::test]
     async fn the_monitor_stops_when_the_owned_records_cannot_be_read() {
         use crate::provider::MockProvider;
-        use crate::store::Provenance;
+        use crate::torrents::Origin;
         let store = Store::in_memory();
         super::test_support::list(&store, "u1", MediaType::Show, 7, EntryOrigin::Ui, 10).await;
         store
@@ -12925,12 +12788,7 @@ mod monitor_episodes_tests {
         store
             .put_owned(
                 "pack".into(),
-                show_record(
-                    7,
-                    "tt0000007",
-                    Provenance { entries: vec![] },
-                    vec![(1, 1), (1, 2)],
-                ),
+                show_record(7, "tt0000007", Origin::AddedDirectly, vec![(1, 1), (1, 2)]),
             )
             .await
             .unwrap();
@@ -13034,7 +12892,7 @@ mod monitor_episodes_tests {
     #[tokio::test]
     async fn rewatching_a_finished_show_after_marking_it_unwatched_keeps_it_until_watched_again() {
         use crate::provider::MockProvider;
-        use crate::store::Provenance;
+        use crate::torrents::Origin;
         let store = Store::in_memory();
         super::test_support::finish_setup(&store).await;
         store
@@ -13054,12 +12912,7 @@ mod monitor_episodes_tests {
         store
             .put_owned(
                 "pack7".into(),
-                show_record(
-                    7,
-                    "tt0000007",
-                    Provenance { entries: vec![] },
-                    vec![(1, 1), (1, 2)],
-                ),
+                show_record(7, "tt0000007", Origin::AddedDirectly, vec![(1, 1), (1, 2)]),
             )
             .await
             .unwrap();
@@ -13251,7 +13104,7 @@ mod dedup_owned_tests {
     use crate::rd_client::Torrent;
     use crate::scraper::MediaKind;
     use crate::store::{
-        movie_slot, AcquireRequest, OwnedRecord, OwnedStatus, Provenance, SelectionEntry, Store,
+        movie_slot, AcquireRequest, OwnedRecord, OwnedStatus, SelectionEntry, Store,
     };
     use crate::vfs::{MediaMetadata, MediaType};
     use std::sync::Arc;
@@ -13286,7 +13139,7 @@ mod dedup_owned_tests {
                     external_id: Some(format!("tmdb:{tmdb}")),
                 },
             },
-            provenance: Provenance { entries: vec![] }, // mirror (empty) — dedup operates on these
+            origin: Origin::AddedDirectly, // mirror (empty) — dedup operates on these
             added_at: 0,
             status: OwnedStatus::Verified,
             provides: vec![],
@@ -13853,7 +13706,8 @@ mod scan_tick_tests {
     use crate::provider::MockProvider;
     use crate::rd_client::{TorrentFile, TorrentInfo};
     use crate::scraper::MediaKind;
-    use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Provenance};
+    use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus};
+    use crate::torrents::Origin;
     use crate::vfs::{MediaMetadata, MediaType};
     use std::collections::VecDeque;
     use std::sync::Mutex;
@@ -14198,7 +14052,7 @@ mod scan_tick_tests {
                 spoken_languages: Some(vec![]),
                 metadata: movie_meta(tmdb),
             },
-            provenance: Provenance { entries: vec![] },
+            origin: Origin::AddedDirectly,
             added_at: 0,
             status,
             provides: vec![],

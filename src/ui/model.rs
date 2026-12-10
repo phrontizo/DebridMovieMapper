@@ -1173,7 +1173,8 @@ impl Library {
 pub(crate) mod test_support {
     use super::*;
     use crate::scraper::MediaKind;
-    use crate::store::{AcquireRequest, Provenance, Store};
+    use crate::store::{AcquireRequest, Store};
+    use crate::torrents::Origin;
     use crate::users::{add_user, NewUser, Role};
     use crate::vfs::MediaMetadata;
     use crate::watchlist::{new_entry, EntryOrigin, ListChange};
@@ -1226,7 +1227,7 @@ pub(crate) mod test_support {
                     external_id: Some(format!("tmdb:{id}")),
                 },
             },
-            provenance: Provenance { entries: vec![] },
+            origin: Origin::AddedDirectly,
             added_at: 0,
             status,
             provides: vec![],

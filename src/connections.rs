@@ -1793,7 +1793,7 @@ mod tests {
                     external_id: Some("tmdb:1".into()),
                 },
             },
-            provenance: crate::store::Provenance { entries: vec![] },
+            origin: crate::torrents::Origin::AddedDirectly,
             added_at: 0,
             status: crate::store::OwnedStatus::Verified,
             provides: vec![],
