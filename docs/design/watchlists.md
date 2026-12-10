@@ -47,7 +47,7 @@ When the viewer's watch state cannot be read, no page says anything of their pro
    A title is kept while it is on a list, while its delay is still running, or while it waits to go on the designated user's list.
    So a title nobody lists stays while a torrent that holds it is kept for another title, and a set fetched for one film goes with that film, whatever else it holds.
    A torrent in the account whose files DMM has not read yet is not removed; once it has left the account, its record goes with the title's removal.
-   The library still shows a film whose copy holds several films as "Collection" in place of "Leaving".
+   The pages call a torrent that holds more than one title "a set", and say why such a title stays in place of "Leaving" (rule 57): its card reads "In a set with Quantum of Solace, so it stays", or "In a set of 24 films, so it stays" when the set holds several kept titles (`keeping::stays_with`).
 
 Rule 5 starts only from a title's last entry leaving.
 A title in the library that is on no list and has no leaving time is not leaving.

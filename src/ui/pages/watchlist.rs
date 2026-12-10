@@ -20,8 +20,8 @@ use crate::ui::http::{
     FormError, MAX_FORM_BYTES,
 };
 use crate::ui::model::{
-    in_group_order, load_library, possessives, short_date, Card, CardStatus, Library, Stage,
-    UNKNOWN_TITLE,
+    in_a_set_sentence, in_group_order, load_library, possessives, short_date, Card, CardStatus,
+    Library, Stage, UNKNOWN_TITLE,
 };
 use crate::ui::Ctx;
 use crate::users::{user_changes_guard, Role, UserError, UserRecord};
@@ -791,8 +791,8 @@ async fn left_lines(ctx: &Ctx, library: &Library) -> Vec<LeftLine> {
 
 /// What happens to a title that left the list, given its card (none when the library neither
 /// holds nor lists it), and whether it can be put back. A title another user lists stays, and so
-/// does a collection; any other is leaving or already gone, and "Put back" lists it again. A
-/// title's page says the same of a title nobody lists.
+/// does one a set keeps (rule 57), which leaves with the set; any other is leaving or already
+/// gone, and "Put back" lists it again. A title's page says the same of a title nobody lists.
 pub(crate) fn fate_of(card: Option<&Card>) -> (String, bool) {
     match card {
         Some(c) if !c.lister_names.is_empty() => {
@@ -817,12 +817,10 @@ pub(crate) fn fate_of(card: Option<&Card>) -> (String, bool) {
             true,
         ),
         Some(Card {
-            status: CardStatus::Collection,
+            status: CardStatus::InASet(set),
+            set_with,
             ..
-        }) => (
-            "It is on no list, but stays because it holds several films.".to_string(),
-            false,
-        ),
+        }) => (in_a_set_sentence(set, set_with.as_deref()), false),
         Some(Card {
             status: CardStatus::NotInLibrary,
             ..
@@ -3190,6 +3188,139 @@ mod tests {
         let (_, body) = f.page().await;
         assert!(left_line(&body, "Delta").is_none(), "{body}");
         assert!(card_of(&body, "Delta").contains(">Remove</button>"));
+    }
+
+    /// Rule 57: a title Sam took off their list that a set keeps says so, and that it leaves with
+    /// the set, in place of a day it would not leave on, and offers no "Put back". A set whose one
+    /// kept title is another's names it; a set with several kept titles gives its size.
+    #[tokio::test]
+    async fn a_title_a_set_keeps_says_so_once_it_has_left_the_list() {
+        use crate::torrents::fixtures::{added_directly, fetched, film, film_file};
+        use crate::ui::model::test_support::{hash, hold_torrent};
+        let f = fixture().await;
+        let jo = person(&f.store, "Jo", Role::User).await;
+        let now = crate::now_unix_secs();
+        let films = [
+            (1, "Skyfall", "2012"),
+            (2, "Quantum of Solace", "2008"),
+            (3, "Spectre", "2015"),
+            (4, "Casino Royale", "2006"),
+            (5, "Dr. No", "1962"),
+        ];
+        for (id, name, _) in films {
+            named(&f.store, MediaType::Movie, id, name, None).await;
+        }
+        let held = |ids: &[u64]| {
+            let titles: Vec<_> = films
+                .iter()
+                .filter(|(id, _, _)| ids.contains(id))
+                .map(|(id, name, year)| film(*id, name, year))
+                .collect();
+            let files = ids
+                .iter()
+                .map(|id| film_file(&format!("{id}.mkv"), 8_000_000_000, *id))
+                .collect();
+            (titles, files)
+        };
+        // DMM fetched a set for Skyfall, which Jo lists, and Quantum of Solace came with it.
+        let (titles, files) = held(&[1, 2]);
+        hold_torrent(
+            &f.store,
+            &hash(81),
+            fetched(&titles[0], titles.clone(), files),
+        )
+        .await;
+        // A set added directly holds Spectre and Casino Royale, which Jo lists, and Dr. No.
+        let (titles, files) = held(&[3, 4, 5]);
+        hold_torrent(&f.store, &hash(82), added_directly(titles, files)).await;
+        for id in [1, 3, 4] {
+            list(&f.store, &jo, MediaType::Movie, id, false).await;
+        }
+        for id in [2, 5] {
+            list(&f.store, &f.sam, MediaType::Movie, id, false).await;
+        }
+        let removed = |id: u64| ListChange::Remove {
+            user_id: f.sam.id.clone(),
+            media_type: MediaType::Movie,
+            tmdb_id: id,
+            reason: LeftReason::Removed,
+        };
+        f.store
+            .apply_list_changes(vec![removed(2), removed(5)], now - 86_400)
+            .await
+            .unwrap();
+
+        let (status, body) = f.page().await;
+        assert_eq!(status, StatusCode::OK);
+        let quantum = left_line(&body, "Quantum of Solace").expect("its line");
+        assert!(
+            quantum.contains(
+                "It is on no list, but stays: it is part of a set with Skyfall, and leaves when \
+                 that does."
+            ),
+            "{quantum}"
+        );
+        assert!(!quantum.contains("Put back"), "{quantum}");
+        let dr_no = left_line(&body, "Dr. No").expect("its line");
+        assert!(
+            dr_no.contains(
+                "It is on no list, but stays: it is part of a set of 3 films, and leaves once \
+                 none of them is on a list."
+            ),
+            "{dr_no}"
+        );
+        assert!(!dr_no.contains("Put back"), "{dr_no}");
+        assert!(!body.contains("It is on no list and leaves on"), "{body}");
+        assert_wording(&body);
+    }
+
+    /// Rules 24 and 57: two films of a set added directly that Sam takes off the list together
+    /// leave on their day, since nothing then keeps the set, so each line gives that day and
+    /// offers "Put back".
+    #[tokio::test]
+    async fn films_of_one_set_taken_off_together_are_leaving_and_can_be_put_back() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        use crate::ui::model::test_support::{hash, hold_torrent};
+        let f = fixture().await;
+        let now = crate::now_unix_secs();
+        let day = 86_400;
+        for (id, name) in [(1, "Skyfall"), (2, "Quantum of Solace")] {
+            named(&f.store, MediaType::Movie, id, name, None).await;
+            list(&f.store, &f.sam, MediaType::Movie, id, false).await;
+        }
+        let set = added_directly(
+            vec![
+                film(1, "Skyfall", "2012"),
+                film(2, "Quantum of Solace", "2008"),
+            ],
+            vec![
+                film_file("Skyfall.mkv", 8_000_000_000, 1),
+                film_file("Quantum.of.Solace.mkv", 8_000_000_000, 2),
+            ],
+        );
+        hold_torrent(&f.store, &hash(84), set).await;
+        let removed = |id: u64| ListChange::Remove {
+            user_id: f.sam.id.clone(),
+            media_type: MediaType::Movie,
+            tmdb_id: id,
+            reason: LeftReason::Removed,
+        };
+        f.store
+            .apply_list_changes(vec![removed(1), removed(2)], now - day)
+            .await
+            .unwrap();
+
+        let (_, body) = f.page().await;
+        let leaves = short_date(now - day + f.app.config.get().watchlist.removal_delay_secs);
+        for (name, id) in [("Skyfall", 1), ("Quantum of Solace", 2)] {
+            let line = left_line(&body, name).expect("its line");
+            assert!(
+                line.contains(&format!("It is on no list and leaves on {leaves}.")),
+                "{line}"
+            );
+            assert!(puts_back(line, "m", id), "{line}");
+        }
+        assert_wording(&body);
     }
 
     // Notes ruling 10a, and finding P-M3 of round 1: a kept card under "Watched" says why it

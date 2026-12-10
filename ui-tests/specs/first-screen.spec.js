@@ -30,7 +30,7 @@ test('finding 36 of the follow-up: on a phone the bar is one row, for an admin a
 });
 
 // The titles the admin does not list, whose pages have the add button.
-const NOT_LISTED = ['leaving', 'waiting', 'collection', 'long_name', 'no_poster', 'season_coming', 'search_only'];
+const NOT_LISTED = ['leaving', 'waiting', 'in_a_set', 'long_name', 'no_poster', 'season_coming', 'search_only'];
 
 test("finding 10: on a phone a title's name and its add button are on the first screen", async ({ page, context, isMobile }, testInfo) => {
   test.skip(!isMobile, 'measured on the two phone projects');
@@ -67,7 +67,7 @@ const RIBBONED = [
   'kept',
   'waiting',
   'fetching',
-  'collection',
+  'in_a_set',
   'search_only',
   'no_poster',
 ];

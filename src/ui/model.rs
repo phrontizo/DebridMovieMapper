@@ -4,13 +4,14 @@
 
 use crate::app_state::AppState;
 use crate::error::AppError;
+use crate::keeping::{self, StaysWith, TitleKey};
 use crate::release::{quality_rank, QualitySummary};
 use crate::store::{title_of_miss_slot, ListSnapshot, OwnedRecord, OwnedStatus};
-use crate::tasks::{group_owned, multi_feature_hashes};
+use crate::tasks::media_type_of;
 use crate::titles::TitleRecord;
 use crate::tmdb_client::{NextEpisode, ShowStatus};
 use crate::users::UserRecord;
-use crate::vfs::{tmdb_id_of, MediaType};
+use crate::vfs::MediaType;
 use crate::wanted::is_regular_episode;
 use crate::watch_state::{TitleWatch, MOVIE_ITEM};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -41,7 +42,10 @@ pub(crate) enum CardStatus {
     /// gives it none while no run has tried it, so DMM cannot search for it: its details are
     /// incomplete.
     CannotBeFetched,
-    Collection,
+    /// A title on no list that stays because a set that holds it holds a kept title (rules 24
+    /// and 57, [`keeping::stays_with`]). Its card names that title when it is the set's only kept
+    /// one ([`Card::set_with`]).
+    InASet(StaysWith),
     Unmatched,
     NotInLibrary,
 }
@@ -53,7 +57,8 @@ pub(crate) struct TitleFacts {
     pub in_library: bool,
     pub available: bool,
     pub leaving_since: Option<u64>,
-    pub has_collection_copy: bool,
+    /// The set that keeps the title, when it is on no list and stays because of one.
+    pub stays_with: Option<StaysWith>,
     /// A search of the title's slot, or of one of a show's, found nothing.
     pub missed: bool,
     /// When DMM next searches for a film a search missed, when that falls on a later day than the
@@ -68,14 +73,14 @@ pub(crate) struct TitleFacts {
     pub cannot_fetch: bool,
 }
 
-/// The status of a title, the first rule that matches: a collection copy keeps an unlisted title,
+/// The status of a title, the first rule that matches: a set keeps an unlisted title (rule 57),
 /// then a leaving time, then a title not in the library, then a listed title with no available
 /// copy (one with no copy that DMM cannot fetch, then one a search missed, then one with no copy,
 /// then one whose copy is coming in), then a kept or an ordinary listed title.
 pub(crate) fn status_of(f: &TitleFacts, removal_delay_secs: u64) -> CardStatus {
     if !f.listed {
-        if f.has_collection_copy {
-            return CardStatus::Collection;
+        if let Some(set) = &f.stays_with {
+            return CardStatus::InASet(set.clone());
         }
         if let Some(since) = f.leaving_since {
             return CardStatus::Leaving {
@@ -145,7 +150,8 @@ fn who_lists(lister_names: &[String], viewer_is_lister: bool) -> String {
 /// when `viewer_is_lister`, then the other users who list the title. It is the one line of a card
 /// that names who lists the title, so a title on a list says whose, also while it waits, is
 /// fetched, is not found yet or cannot be fetched (finding 4 of the audit), in the words of
-/// [`listed_state_words`].
+/// [`listed_state_words`]. A title a set keeps is said by the set's size, since no title's name
+/// is given here; its card names the set's one kept title (`Library::card_of`).
 pub(crate) fn reason_text(
     status: &CardStatus,
     lister_names: &[String],
@@ -156,7 +162,7 @@ pub(crate) fn reason_text(
     }
     match status {
         CardStatus::Leaving { on } => format!("Leaving on {}", short_date(*on)),
-        CardStatus::Collection => "Collection: several films in one, so it stays".to_string(),
+        CardStatus::InASet(set) => in_a_set_line(set, None),
         CardStatus::Unmatched => "Unmatched: DMM could not identify this".to_string(),
         CardStatus::NotInLibrary => "Not in the library".to_string(),
         // A plain listed title says whose list it is on; the states of a listed title are said
@@ -168,6 +174,41 @@ pub(crate) fn reason_text(
         | CardStatus::NotFoundYet { .. }
         | CardStatus::CannotBeFetched => who_lists(lister_names, viewer_is_lister),
     }
+}
+
+/// What a page calls a torrent of `titles` titles: "a set of 24 films", or "a set of 3 titles"
+/// when it holds a show (ruling 10 of the plan). A page never says "torrent".
+pub(crate) fn a_set_of(titles: usize, all_films: bool) -> String {
+    let kind = if all_films { "films" } else { "titles" };
+    format!("a set of {titles} {kind}")
+}
+
+/// A card's line for a title on no list that `set` keeps (rule 57): "In a set with Quantum of
+/// Solace, so it stays", `with` naming the set's one kept title, or, when it is not given, "In a
+/// set of 24 films, so it stays".
+pub(crate) fn in_a_set_line(set: &StaysWith, with: Option<&str>) -> String {
+    match with {
+        Some(name) => format!("In a set with {name}, so it stays"),
+        None => format!(
+            "In {}, so it stays",
+            a_set_of(set.titles_in_set, set.all_films)
+        ),
+    }
+}
+
+/// The sentence of a title's page and of My watchlist for a title on no list that `set` keeps
+/// (rule 57): "It is on no list, but stays: it is part of a set with Quantum of Solace, and leaves
+/// when that does.", `with` naming the set's one kept title, or, when it is not given, "… a set of
+/// 24 films, and leaves once none of them is on a list."
+pub(crate) fn in_a_set_sentence(set: &StaysWith, with: Option<&str>) -> String {
+    let (part_of, leaves) = match with {
+        Some(name) => (format!("a set with {name}"), "when that does"),
+        None => (
+            a_set_of(set.titles_in_set, set.all_films),
+            "once none of them is on a list",
+        ),
+    };
+    format!("It is on no list, but stays: it is part of {part_of}, and leaves {leaves}.")
 }
 
 /// The state of a listed title, as a line says it after whose list the title is on: "kept
@@ -729,6 +770,10 @@ pub(crate) struct Card {
     /// The users other than the viewer who keep the title forever, by name, in the order of
     /// `lister_names`, so a line can say whose keep it is ([`card_reason`]).
     pub keeper_names: Vec<String>,
+    /// The name of the kept title a set keeps this title with ([`CardStatus::InASet`]), when the
+    /// set holds exactly one and the library knows its name; the card's line and the sentence of
+    /// its title's page name it.
+    pub set_with: Option<String>,
     /// The line that says why the title is here and who lists it ([`reason_text`]). Empty where a
     /// card has no such line: a plain title on My watchlist that nobody else lists
     /// ([`own_list_line`]).
@@ -819,7 +864,7 @@ pub(crate) struct Library {
 
 /// Read the library as `viewer` sees it at `now`, with the removal delay of `config`, the
 /// request's reading of the configuration, behind each leaving date. Each store table it needs is
-/// read once, whatever the number of titles: the lists, the owned records, the title records, the
+/// read once, whatever the number of titles: the lists, the torrent records, the title records, the
 /// fetch misses, the identifications, the users and the viewer's watch state. Fails when the
 /// lists cannot be read, so a title is never shown as on no list because of a failed read. When
 /// the viewer's watch state cannot be read, the failure is logged at warn and the library is read
@@ -861,7 +906,7 @@ async fn read_library(
 ) -> Result<Library, AppError> {
     let store = &app.store;
     let lists = store.list_snapshot().await?;
-    let owned = store.all_owned().await;
+    let torrents = store.all_torrents().await;
     let records: HashMap<(MediaType, u64), TitleRecord> = store
         .all_titles()
         .await
@@ -886,22 +931,30 @@ async fn read_library(
     let matches = store.load_all_matches().await;
     let users = store.all_users().await;
 
-    let groups = group_owned(&owned);
-    let by_hash: HashMap<String, &OwnedRecord> = owned
-        .iter()
-        .map(|(hash, rec)| (hash.to_ascii_lowercase(), rec))
-        .collect();
+    // Each title's copies, by hash: a torrent of several titles gives a copy of each of them
+    // (`TorrentRecord::copy_of`), with that title's own quality.
+    let mut copies_of: BTreeMap<TitleKey, Vec<(String, OwnedRecord)>> = BTreeMap::new();
+    for (hash, rec) in &torrents {
+        for title in &rec.titles {
+            if let Some(copy) = rec.copy_of(title.kind, title.tmdb_id) {
+                copies_of
+                    .entry((media_type_of(title.kind), title.tmdb_id))
+                    .or_default()
+                    .push((hash.to_ascii_lowercase(), copy));
+            }
+        }
+    }
     // A copy is available when it is checked and the provider still lists it.
     let present: HashSet<String> = matches
         .values()
         .map(|(info, _)| info.hash.to_ascii_lowercase())
         .collect();
-    let collections = multi_feature_hashes(matches.values().map(|(info, _)| info));
-    let leaving: HashMap<(MediaType, u64), u64> = lists
-        .leaving
-        .iter()
-        .map(|(media_type, id, since)| ((media_type.clone(), *id), *since))
-        .collect();
+    // What keeps each title, and until when (rule 23), and the torrents in the account by the
+    // titles they hold, for the titles on no list that a set keeps (rule 57).
+    let (on_a_list, leaving) = keeping::listed_and_leaving(&lists);
+    let delay = config.watchlist.removal_delay_secs;
+    let kept = keeping::kept_until(&torrents, &on_a_list, &leaving, now, delay);
+    let sets = keeping::TorrentsByTitle::new(&torrents, &present);
     let mut listed: BTreeMap<(MediaType, u64), Vec<(String, bool)>> = BTreeMap::new();
     let mut viewer_listed_at: HashMap<(MediaType, u64), u64> = HashMap::new();
     for e in &lists.entries {
@@ -915,15 +968,11 @@ async fn read_library(
             .push((e.user_id.clone(), e.keep_forever));
     }
 
-    let keys: BTreeSet<(MediaType, u64)> = groups.keys().chain(listed.keys()).cloned().collect();
+    let keys: BTreeSet<(MediaType, u64)> = copies_of.keys().chain(listed.keys()).cloned().collect();
     let mut titles = Vec::with_capacity(keys.len());
     for key in keys {
-        let group = groups.get(&key);
-        let hashes: &[String] = group.map_or(&[], |g| g.hashes.as_slice());
-        let copies: Vec<(&String, &OwnedRecord)> = hashes
-            .iter()
-            .filter_map(|h| by_hash.get(h).map(|r| (h, *r)))
-            .collect();
+        let copies: &[(String, OwnedRecord)] =
+            copies_of.get(&key).map(Vec::as_slice).unwrap_or_default();
         let record = records.get(&key).filter(|r| !r.title.trim().is_empty());
         let identified = copies
             .iter()
@@ -949,18 +998,29 @@ async fn read_library(
                 && records
                     .get(&key)
                     .is_some_and(|r| crate::titles::says_no_imdb_id(r, now)));
+        // A title on no list stays with a set that holds a title still kept when the list rule
+        // would remove what holds this one: for a title with a leaving time, when its own delay
+        // runs out, so that its card gives no day it does not leave on, and for any other, now.
+        // A title that waits for the designated user is kept, so no set keeps it: it is being
+        // added to a list.
+        let stays_with = if who.is_empty() {
+            let at = leaving
+                .get(&key)
+                .and_then(|since| since.checked_add(delay))
+                .map_or(now, |end| now.max(end));
+            keeping::stays_with(&key, &sets, &kept, at)
+        } else {
+            None
+        };
         let facts = TitleFacts {
             listed: !who.is_empty(),
             kept: who.iter().any(|(_, keep)| *keep),
-            in_library: group.is_some(),
+            in_library: !copies.is_empty(),
             available: copies
                 .iter()
-                .any(|(h, r)| r.status == OwnedStatus::Verified && present.contains(*h)),
+                .any(|(h, r)| r.status == OwnedStatus::Verified && present.contains(h)),
             leaving_since: leaving.get(&key).copied(),
-            // A show's season pack holds several large files too, but only a movie title shows as
-            // a collection.
-            has_collection_copy: key.0 == MediaType::Movie
-                && hashes.iter().any(|h| collections.contains(h)),
+            stays_with,
             missed: next_try.is_some(),
             // Only a film names the day: its one slot's miss is its next search. The episode
             // monitor goes on to a show's episodes no search has missed yet, sooner than any of
@@ -992,13 +1052,21 @@ async fn read_library(
         });
     }
 
-    // Items the provider lists that no title claims.
-    let held: HashSet<&String> = groups.values().flat_map(|g| g.hashes.iter()).collect();
-    let mut unmatched: Vec<String> = matches
-        .values()
-        .filter(|(info, meta)| {
-            tmdb_id_of(meta).is_none() && !held.contains(&info.hash.to_ascii_lowercase())
-        })
+    // The items the library could not identify: the torrents whose record holds no title (rule
+    // 7), one item each, named as the debrid service lists them. A record whose torrent the
+    // listing does not show is not in the library.
+    let mut by_id: Vec<_> = matches.iter().collect();
+    by_id.sort_by_key(|(id, _)| *id);
+    let mut listing_of = HashMap::new();
+    for (_, (info, meta)) in by_id {
+        listing_of
+            .entry(info.hash.to_ascii_lowercase())
+            .or_insert((info, meta));
+    }
+    let mut unmatched: Vec<String> = torrents
+        .iter()
+        .filter(|(_, rec)| rec.titles.is_empty())
+        .filter_map(|(hash, _)| listing_of.get(&hash.to_ascii_lowercase()))
         .map(|(info, meta)| {
             let name = meta.title.trim();
             let name = if name.is_empty() {
@@ -1098,7 +1166,20 @@ impl Library {
         let keeper_names = others_of(&t.keepers);
         let status = status_of(&t.facts, self.removal_delay_secs);
         let others_keeping: &[String] = if kept_by_me { &[] } else { &keeper_names };
-        let reason = card_reason(&status, &lister_names, on_my_list, others_keeping);
+        // A set's one kept title is named by the name its own card gives it; `reason_text` knows
+        // no title's name, so the card's line is written here.
+        let set_with = match &status {
+            CardStatus::InASet(set) => set
+                .named
+                .as_ref()
+                .and_then(|named| self.name_of(named))
+                .map(str::to_string),
+            _ => None,
+        };
+        let reason = match &status {
+            CardStatus::InASet(set) => in_a_set_line(set, set_with.as_deref()),
+            _ => card_reason(&status, &lister_names, on_my_list, others_keeping),
+        };
         // Only the viewer's own progress, and only on a title they list. When their watch state
         // was not read, a card says neither how far they have got nor what comes next, and
         // carries nothing to order it by on My watchlist.
@@ -1124,6 +1205,7 @@ impl Library {
             status,
             lister_names,
             keeper_names,
+            set_with,
             reason,
             detail: t.detail.clone(),
             on_my_list,
@@ -1146,6 +1228,7 @@ impl Library {
             status: CardStatus::Unmatched,
             lister_names: Vec::new(),
             keeper_names: Vec::new(),
+            set_with: None,
             reason: reason_text(&CardStatus::Unmatched, &[], false),
             detail: None,
             on_my_list: false,
@@ -1267,6 +1350,20 @@ pub(crate) mod test_support {
             .unwrap();
     }
 
+    /// A torrent the debrid service lists, under `hash`, whose record is `rec`: the library holds
+    /// what the record holds. The listing is cached as the scan caches it.
+    pub(crate) async fn hold_torrent(
+        store: &Store,
+        hash: &str,
+        rec: crate::torrents::TorrentRecord,
+    ) {
+        store.put_torrent(hash.to_string(), rec).await.unwrap();
+        store
+            .put_infos(vec![(format!("id-{hash}"), info(hash, "set"))])
+            .await
+            .unwrap();
+    }
+
     pub(crate) async fn title(
         store: &Store,
         media_type: MediaType,
@@ -1320,38 +1417,71 @@ mod tests {
                 again: Some(1_700_000_000),
             },
             CardStatus::CannotBeFetched,
-            CardStatus::Collection,
+            in_a_set(Some(1), 2, true),
+            in_a_set(None, 24, true),
+            in_a_set(None, 3, false),
             CardStatus::Unmatched,
             CardStatus::NotInLibrary,
         ]
     }
 
+    /// The status of a title a set keeps, `named` naming the film the set keeps it with.
+    fn in_a_set(named: Option<u64>, titles_in_set: usize, all_films: bool) -> CardStatus {
+        CardStatus::InASet(StaysWith {
+            named: named.map(|id| (MediaType::Movie, id)),
+            titles_in_set,
+            all_films,
+        })
+    }
+
     #[test]
     fn status_precedence() {
-        let base = TitleFacts {
+        let base = || TitleFacts {
             listed: false,
             kept: false,
             in_library: true,
             available: true,
             leaving_since: None,
-            has_collection_copy: false,
+            stays_with: None,
             missed: false,
             looks_again_on: None,
             cannot_fetch: false,
         };
         let with = |f: TitleFacts| status_of(&f, 604_800);
+        // Rule 57: a set that keeps a title on no list says so in place of "Leaving".
+        let set = StaysWith {
+            named: Some((MediaType::Movie, 10764)),
+            titles_in_set: 2,
+            all_films: true,
+        };
         assert_eq!(
             with(TitleFacts {
-                has_collection_copy: true,
+                stays_with: Some(set.clone()),
                 leaving_since: Some(100),
-                ..base
+                ..base()
             }),
-            CardStatus::Collection
+            CardStatus::InASet(set.clone())
+        );
+        assert_eq!(
+            with(TitleFacts {
+                stays_with: Some(set.clone()),
+                ..base()
+            }),
+            CardStatus::InASet(set.clone())
+        );
+        // A listed title is said by its list, whatever set holds it.
+        assert_eq!(
+            with(TitleFacts {
+                listed: true,
+                stays_with: Some(set),
+                ..base()
+            }),
+            CardStatus::Listed
         );
         assert_eq!(
             with(TitleFacts {
                 leaving_since: Some(100),
-                ..base
+                ..base()
             }),
             CardStatus::Leaving { on: 604_900 }
         );
@@ -1359,7 +1489,7 @@ mod tests {
             with(TitleFacts {
                 in_library: false,
                 available: false,
-                ..base
+                ..base()
             }),
             CardStatus::NotInLibrary
         );
@@ -1370,7 +1500,7 @@ mod tests {
                 listed: true,
                 in_library: false,
                 available: false,
-                ..base
+                ..base()
             }),
             CardStatus::Waiting
         );
@@ -1378,7 +1508,7 @@ mod tests {
             with(TitleFacts {
                 listed: true,
                 available: false,
-                ..base
+                ..base()
             }),
             CardStatus::Fetching
         );
@@ -1387,7 +1517,7 @@ mod tests {
                 listed: true,
                 available: false,
                 missed: true,
-                ..base
+                ..base()
             }),
             CardStatus::NotFoundYet { again: None }
         );
@@ -1398,7 +1528,7 @@ mod tests {
                 available: false,
                 missed: true,
                 looks_again_on: Some(9_000),
-                ..base
+                ..base()
             }),
             CardStatus::NotFoundYet { again: Some(9_000) }
         );
@@ -1412,7 +1542,7 @@ mod tests {
                     available: false,
                     missed,
                     cannot_fetch: true,
-                    ..base
+                    ..base()
                 }),
                 CardStatus::CannotBeFetched
             );
@@ -1423,7 +1553,7 @@ mod tests {
                 listed: true,
                 available: false,
                 cannot_fetch: true,
-                ..base
+                ..base()
             }),
             CardStatus::Fetching
         );
@@ -1433,7 +1563,7 @@ mod tests {
                 in_library: false,
                 available: false,
                 cannot_fetch: true,
-                ..base
+                ..base()
             }),
             CardStatus::NotInLibrary
         );
@@ -1441,14 +1571,14 @@ mod tests {
             with(TitleFacts {
                 listed: true,
                 kept: true,
-                ..base
+                ..base()
             }),
             CardStatus::Kept
         );
         assert_eq!(
             with(TitleFacts {
                 listed: true,
-                ..base
+                ..base()
             }),
             CardStatus::Listed
         );
@@ -1533,10 +1663,6 @@ mod tests {
             "Not found yet. DMM keeps looking."
         );
         assert_eq!(
-            reason_text(&CardStatus::Collection, &[], false),
-            "Collection: several films in one, so it stays"
-        );
-        assert_eq!(
             reason_text(&CardStatus::Unmatched, &[], false),
             "Unmatched: DMM could not identify this"
         );
@@ -1548,6 +1674,65 @@ mod tests {
             reason_text(&CardStatus::Leaving { on: 1_700_000_000 }, &[], false)
                 .starts_with("Leaving on ")
         );
+    }
+
+    /// Rule 57 and ruling 10: a card of a title a set keeps names the set's one kept title, or
+    /// gives the set's size when it keeps several or the name is not known, in films, or in
+    /// titles when the set holds a show; the title's page and My watchlist say it as a sentence.
+    #[test]
+    fn a_title_a_set_keeps_says_which_set_and_why_it_stays() {
+        let one = StaysWith {
+            named: Some((MediaType::Movie, 10764)),
+            titles_in_set: 24,
+            all_films: true,
+        };
+        let films = StaysWith {
+            named: None,
+            ..one.clone()
+        };
+        let titles = StaysWith {
+            named: None,
+            titles_in_set: 3,
+            all_films: false,
+        };
+        assert_eq!(
+            in_a_set_line(&one, Some("Quantum of Solace")),
+            "In a set with Quantum of Solace, so it stays"
+        );
+        assert_eq!(
+            in_a_set_line(&films, None),
+            "In a set of 24 films, so it stays"
+        );
+        assert_eq!(
+            in_a_set_line(&titles, None),
+            "In a set of 3 titles, so it stays"
+        );
+        assert_eq!(
+            in_a_set_line(&one, None),
+            "In a set of 24 films, so it stays",
+            "a kept title whose name is not known is not named"
+        );
+        assert_eq!(
+            in_a_set_sentence(&one, Some("Quantum of Solace")),
+            "It is on no list, but stays: it is part of a set with Quantum of Solace, and leaves \
+             when that does."
+        );
+        assert_eq!(
+            in_a_set_sentence(&films, None),
+            "It is on no list, but stays: it is part of a set of 24 films, and leaves once none \
+             of them is on a list."
+        );
+        assert_eq!(
+            in_a_set_sentence(&titles, None),
+            "It is on no list, but stays: it is part of a set of 3 titles, and leaves once none \
+             of them is on a list."
+        );
+        assert_eq!(
+            reason_text(&CardStatus::InASet(titles), &[], false),
+            "In a set of 3 titles, so it stays"
+        );
+        assert_eq!(a_set_of(2, true), "a set of 2 films");
+        assert_eq!(a_set_of(2, false), "a set of 2 titles");
     }
 
     /// Findings 34, 37 and 39 of the follow-up: the line of each state of a listed title, with the
@@ -1744,6 +1929,7 @@ mod tests {
             status,
             lister_names: names.iter().map(|s| s.to_string()).collect(),
             keeper_names: Vec::new(),
+            set_with: None,
             detail: None,
             on_my_list: true,
             notes: Vec::new(),
@@ -2021,6 +2207,7 @@ mod tests {
             status: CardStatus::Listed,
             lister_names: vec!["Sam".into()],
             keeper_names: Vec::new(),
+            set_with: None,
             reason: String::new(),
             detail: None,
             on_my_list: true,
@@ -3057,6 +3244,62 @@ mod tests {
         assert!(library.card((MediaType::Movie, 404)).is_none());
     }
 
+    /// The unmatched items are the torrents whose record holds no title (rule 7), one item for
+    /// each, named as the debrid service lists it, also when it lists the torrent twice. A record
+    /// whose torrent the listing no longer shows is not in the library, and a torrent whose record
+    /// holds a title is no unmatched item, also when it is only shown.
+    #[tokio::test]
+    async fn a_torrent_that_holds_no_title_is_listed_as_unmatched() {
+        use crate::torrents::fixtures::{added_directly, film, unplaced};
+        let l = lib().await;
+        let sam = person(&l.store, "Sam").await;
+        let nothing = added_directly(Vec::new(), vec![unplaced("Home Video.mkv", 900_000_000)]);
+        l.store
+            .put_torrent(hash(90), nothing.clone())
+            .await
+            .unwrap();
+        let unread = MediaMetadata {
+            title: String::new(),
+            year: None,
+            media_type: MediaType::Movie,
+            external_id: None,
+        };
+        l.store
+            .put_matches(
+                ["id-a", "id-b"]
+                    .into_iter()
+                    .map(|id| {
+                        (
+                            id.to_string(),
+                            info(&hash(90), "Home Video.mkv"),
+                            unread.clone(),
+                        )
+                    })
+                    .collect(),
+            )
+            .await
+            .unwrap();
+        l.store.put_torrent(hash(91), nothing).await.unwrap();
+        hold_torrent(
+            &l.store,
+            &hash(92),
+            crate::torrents::TorrentRecord {
+                shown_only: true,
+                ..added_directly(vec![film(9, "Nine", "2009")], Vec::new())
+            },
+        )
+        .await;
+
+        let cards = library_for(&l, &sam).await.cards();
+        let unmatched: Vec<&str> = cards
+            .iter()
+            .filter(|c| c.status == CardStatus::Unmatched)
+            .map(|c| c.title.as_str())
+            .collect();
+        assert_eq!(unmatched, ["Home Video"]);
+        assert!(cards.iter().all(|c| c.title != "Nine"), "{cards:?}");
+    }
+
     #[tokio::test]
     async fn a_title_with_a_pending_copy_is_fetching_and_one_with_a_miss_is_not_found_yet() {
         let l = lib().await;
@@ -3093,7 +3336,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_leaving_title_a_collection_and_the_best_copys_quality_show_on_the_card() {
+    async fn a_leaving_title_and_the_best_copys_quality_show_on_the_card() {
         let l = lib().await;
         let sam = person(&l.store, "Sam").await;
         // Leaving: owned, on no list, with a clock. The better copy replaces `hold`'s record.
@@ -3116,37 +3359,6 @@ mod tests {
             .set_leaving_if_unlisted(vec![(MediaType::Movie, 1)], 1_000)
             .await
             .unwrap();
-        // A collection: one torrent holding several films, on no list, with a clock.
-        l.store
-            .put_owned(hash(2), record(MediaType::Movie, 2, OwnedStatus::Verified))
-            .await
-            .unwrap();
-        let mut multi = info(&hash(2), "Trilogy");
-        multi.files = ["A (2001)/a.mkv", "B (2003)/b.mkv", "C (2005)/c.mkv"]
-            .iter()
-            .enumerate()
-            .map(|(i, p)| crate::rd_client::TorrentFile {
-                id: i as u32,
-                path: (*p).into(),
-                bytes: 5_000_000_000,
-                selected: 1,
-            })
-            .collect();
-        assert!(crate::tasks::is_multi_feature_collection(&multi));
-        let meta = MediaMetadata {
-            title: "Trilogy".into(),
-            year: None,
-            media_type: MediaType::Movie,
-            external_id: Some("tmdb:2".into()),
-        };
-        l.store
-            .put_matches(vec![("id-trilogy".into(), multi, meta)])
-            .await
-            .unwrap();
-        l.store
-            .set_leaving_if_unlisted(vec![(MediaType::Movie, 2)], 1_000)
-            .await
-            .unwrap();
 
         let cards = library_for(&l, &sam).await.cards();
         let leaving = by_id(&cards, 1);
@@ -3158,41 +3370,253 @@ mod tests {
         );
         assert_eq!(leaving.detail.as_deref(), Some("1080p BluRay"));
         assert!(!leaving.on_my_list);
-        assert_eq!(by_id(&cards, 2).status, CardStatus::Collection);
     }
 
-    /// A show held as a season pack of two large episode files is not a collection: on no list,
-    /// with a clock, its card says it is leaving.
+    /// Rule 57: a film on no list that stays because its set holds a kept title says so in place
+    /// of "Leaving", and names that title when it is the set's one kept title. Past its delay
+    /// (Quantum of Solace) or within it (Spectre), the film stays while Skyfall is listed, so
+    /// neither card gives a day it does not leave on. A film whose sets hold several kept titles
+    /// gives the size of the first set by hash. Each card's quality is its own film's copy's, not
+    /// another film's of the same set. A title waiting for the designated user is being added to
+    /// a list, whatever set holds it, and a film in no kept set is leaving.
     #[tokio::test]
-    async fn a_show_held_as_a_pack_is_leaving_not_a_collection() {
+    async fn a_film_that_stays_because_of_its_set_shows_that_before_leaving() {
+        use crate::torrents::fixtures::{added_directly, fetched, film, film_file};
         let l = lib().await;
         let sam = person(&l.store, "Sam").await;
-        l.store
-            .put_owned(hash(3), record(MediaType::Show, 3, OwnedStatus::Verified))
-            .await
-            .unwrap();
-        let mut pack = info(&hash(3), "Show.S01");
-        pack.files = ["Show.S01E01.1080p.mkv", "Show.S01E02.1080p.mkv"]
-            .iter()
-            .enumerate()
-            .map(|(i, p)| crate::rd_client::TorrentFile {
-                id: i as u32,
-                path: (*p).into(),
-                bytes: 1_500_000_000,
-                selected: 1,
+        let quality = |resolution: u16| {
+            Some(QualitySummary {
+                resolution,
+                source_tier: 6_000,
+                ..Default::default()
             })
-            .collect();
-        assert!(crate::tasks::is_multi_feature_collection(&pack));
-        let meta = MediaMetadata {
-            title: "Show".into(),
-            year: None,
-            media_type: MediaType::Show,
-            external_id: Some("tmdb:3".into()),
         };
+        let file = |id: u64, resolution: u16| crate::torrents::FileRecord {
+            quality: quality(resolution),
+            ..film_file(&format!("{id}.mkv"), 8_000_000_000, id)
+        };
+        let skyfall = film(1, "Skyfall", "2012");
+        let quantum = film(2, "Quantum of Solace", "2008");
+        let spectre = film(3, "Spectre", "2015");
+        let casino = film(4, "Casino Royale", "2006");
+        let dr_no = film(5, "Dr. No", "1962");
+        let goldfinger = film(6, "Goldfinger", "1964");
+        // DMM fetched a set for Skyfall, which Sam lists; Quantum of Solace and Spectre came with
+        // it.
+        hold_torrent(
+            &l.store,
+            &hash(81),
+            fetched(
+                &skyfall,
+                vec![skyfall.clone(), quantum.clone(), spectre.clone()],
+                vec![file(1, 2160), file(2, 720), file(3, 1080)],
+            ),
+        )
+        .await;
+        list(&l.store, &sam, MediaType::Movie, 1, false).await;
+        // Casino Royale and Dr. No, which Sam lists, were added directly with Goldfinger and
+        // Quantum of Solace, so the first set by hash keeps Quantum of Solace with neither named.
+        hold_torrent(
+            &l.store,
+            &hash(80),
+            added_directly(
+                vec![
+                    casino.clone(),
+                    dr_no.clone(),
+                    goldfinger.clone(),
+                    quantum.clone(),
+                ],
+                vec![file(4, 1080), file(5, 1080), file(6, 1080), file(2, 720)],
+            ),
+        )
+        .await;
+        list(&l.store, &sam, MediaType::Movie, 4, false).await;
+        list(&l.store, &sam, MediaType::Movie, 5, false).await;
+        // A film added directly on its own, leaving with no set to keep it.
+        let alone = film(7, "Thunderball", "1965");
+        hold_torrent(
+            &l.store,
+            &hash(7),
+            added_directly(vec![alone], vec![file(7, 1080)]),
+        )
+        .await;
+        let now = crate::now_unix_secs();
         l.store
-            .put_matches(vec![("id-pack".into(), pack, meta)])
+            .set_leaving_if_unlisted(
+                vec![(MediaType::Movie, 2), (MediaType::Movie, 7)],
+                now - 30 * 86_400,
+            )
             .await
             .unwrap();
+        l.store
+            .set_leaving_if_unlisted(vec![(MediaType::Movie, 3)], now - 86_400)
+            .await
+            .unwrap();
+
+        let cards = library_for(&l, &sam).await.cards();
+        let quantum = by_id(&cards, 2);
+        let several = StaysWith {
+            named: None,
+            titles_in_set: 4,
+            all_films: true,
+        };
+        assert_eq!(quantum.status, CardStatus::InASet(several));
+        assert_eq!(quantum.reason, "In a set of 4 films, so it stays");
+        assert_eq!(quantum.set_with, None);
+        assert_eq!(quantum.detail.as_deref(), Some("720p BluRay"));
+        let spectre = by_id(&cards, 3);
+        assert_eq!(
+            spectre.status,
+            CardStatus::InASet(StaysWith {
+                named: Some((MediaType::Movie, 1)),
+                titles_in_set: 3,
+                all_films: true,
+            })
+        );
+        assert_eq!(spectre.reason, "In a set with Skyfall, so it stays");
+        assert_eq!(spectre.set_with.as_deref(), Some("Skyfall"));
+        assert_eq!(spectre.detail.as_deref(), Some("1080p BluRay"));
+        assert!(!spectre.on_my_list);
+        // Goldfinger, added directly with no leaving time, waits for the designated user.
+        let goldfinger = by_id(&cards, 6);
+        assert_eq!(goldfinger.status, CardStatus::Listed);
+        assert_eq!(goldfinger.reason, "Being added to a list");
+        assert!(matches!(
+            by_id(&cards, 7).status,
+            CardStatus::Leaving { .. }
+        ));
+        assert_eq!(by_id(&cards, 1).detail.as_deref(), Some("4K BluRay"));
+    }
+
+    /// Rules 24 and 57: the films of a set that leave their lists are asked about when their own
+    /// delay runs out. Two taken off together are both leaving on their day, since nothing then
+    /// keeps the set. Of two taken off a day apart, the first stays with the second until the
+    /// second's delay runs out, when the list rule removes the set, and the second is leaving on
+    /// its own day.
+    #[tokio::test]
+    async fn the_films_of_a_set_that_leave_their_lists_leave_on_the_last_ones_day() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        use crate::watchlist::{LeftReason, ListChange};
+        let l = lib().await;
+        let sam = person(&l.store, "Sam").await;
+        let now = crate::now_unix_secs();
+        let day = 86_400;
+        let delay = l.app.config.get().watchlist.removal_delay_secs;
+        let set = |ids: [u64; 2]| {
+            added_directly(
+                ids.iter()
+                    .map(|id| film(*id, &format!("Film {id}"), "2001"))
+                    .collect(),
+                ids.iter()
+                    .map(|id| film_file(&format!("{id}.mkv"), 8_000_000_000, *id))
+                    .collect(),
+            )
+        };
+        hold_torrent(&l.store, &hash(60), set([1, 2])).await;
+        hold_torrent(&l.store, &hash(61), set([3, 4])).await;
+        for id in 1..=4 {
+            list(&l.store, &sam, MediaType::Movie, id, false).await;
+        }
+        let removed = |id: u64| ListChange::Remove {
+            user_id: sam.id.clone(),
+            media_type: MediaType::Movie,
+            tmdb_id: id,
+            reason: LeftReason::Removed,
+        };
+        for (ids, at) in [
+            (vec![1, 2], now - day),
+            (vec![3], now - 2 * day),
+            (vec![4], now - day),
+        ] {
+            let changes = ids.into_iter().map(&removed).collect();
+            l.store.apply_list_changes(changes, at).await.unwrap();
+        }
+
+        let cards = library_for(&l, &sam).await.cards();
+        let leaves = CardStatus::Leaving {
+            on: now - day + delay,
+        };
+        assert_eq!(by_id(&cards, 1).status, leaves);
+        assert_eq!(by_id(&cards, 2).status, leaves);
+        let first = by_id(&cards, 3);
+        assert_eq!(
+            first.status,
+            CardStatus::InASet(StaysWith {
+                named: Some((MediaType::Movie, 4)),
+                titles_in_set: 2,
+                all_films: true,
+            })
+        );
+        assert_eq!(first.reason, "In a set with Film 4, so it stays");
+        assert_eq!(by_id(&cards, 4).status, leaves);
+    }
+
+    /// Rule 6: a set whose files are placed counts for each of its films while DMM still checks
+    /// it, since the tree already serves them all. Sam lists the film it was fetched for and another
+    /// of its films, and both are being fetched; its third film is in the library, kept by the set.
+    #[tokio::test]
+    async fn the_films_of_a_placed_set_still_being_checked_are_in_the_library() {
+        use crate::torrents::fixtures::{fetched, film, film_file};
+        let l = lib().await;
+        let sam = person(&l.store, "Sam").await;
+        let skyfall = film(1, "Skyfall", "2012");
+        let titles = vec![
+            skyfall.clone(),
+            film(2, "Quantum of Solace", "2008"),
+            film(3, "Spectre", "2015"),
+        ];
+        let files = (1..=3)
+            .map(|id| film_file(&format!("{id}.mkv"), 8_000_000_000, id))
+            .collect();
+        hold_torrent(
+            &l.store,
+            &hash(62),
+            crate::torrents::TorrentRecord {
+                status: OwnedStatus::Pending,
+                ..fetched(&skyfall, titles, files)
+            },
+        )
+        .await;
+        list(&l.store, &sam, MediaType::Movie, 1, false).await;
+        list(&l.store, &sam, MediaType::Movie, 3, false).await;
+
+        let cards = library_for(&l, &sam).await.cards();
+        for id in [1, 3] {
+            let card = by_id(&cards, id);
+            assert_eq!(card.status, CardStatus::Fetching, "{id}");
+            assert_eq!(card.reason, "On your list, being fetched", "{id}");
+        }
+        let quantum = by_id(&cards, 2);
+        assert_eq!(
+            quantum.status,
+            CardStatus::InASet(StaysWith {
+                named: None,
+                titles_in_set: 3,
+                all_films: true,
+            })
+        );
+        assert_eq!(quantum.reason, "In a set of 3 films, so it stays");
+    }
+
+    /// A show held as a season pack is one title, whatever its files, so no set keeps it: on no
+    /// list, with a clock, its card says it is leaving.
+    #[tokio::test]
+    async fn a_show_held_as_a_pack_is_one_title_and_leaving() {
+        use crate::torrents::fixtures::{added_directly, episode_file, show};
+        let l = lib().await;
+        let sam = person(&l.store, "Sam").await;
+        hold_torrent(
+            &l.store,
+            &hash(3),
+            added_directly(
+                vec![show(3, "Show", "2020")],
+                vec![
+                    episode_file("Show.S01E01.1080p.mkv", 1_500_000_000, 3, &[(1, 1)]),
+                    episode_file("Show.S01E02.1080p.mkv", 1_500_000_000, 3, &[(1, 2)]),
+                ],
+            ),
+        )
+        .await;
         l.store
             .set_leaving_if_unlisted(vec![(MediaType::Show, 3)], 1_000)
             .await

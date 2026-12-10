@@ -8,18 +8,19 @@
 use super::{message, not_found};
 use crate::app_state::AppState;
 use crate::config::Config;
+use crate::keeping::{self, TitleKey};
 use crate::release::{quality_rank, QualitySummary};
 use crate::scraper::MediaKind;
-use crate::store::{ListSnapshot, OwnedRecord, OwnedStatus};
-use crate::tasks::{build_acquire_request, group_owned, group_owned_by_tmdb, RecordCoverage};
+use crate::store::{ListSnapshot, OwnedStatus};
+use crate::tasks::{build_acquire_request, group_owned, RecordCoverage};
 use crate::titles::{ensure_title_for_page, TitleRecord};
 use crate::tmdb_client::{is_youtube_key, ShowStatus};
-use crate::torrents::Origin;
+use crate::torrents::{Origin, TorrentRecord};
 use crate::ui::html::{layout, list_form, ribbon_mark, title_path, Nav, ADDING};
 use crate::ui::http::{media_code, page, safe_back, Form};
 use crate::ui::model::{
-    is_poster_file, load_library, next_episode_text, possessives, progress_text, reason_text,
-    season_coming, short_date, Card, CardStatus, SeasonComing, Stage, UNKNOWN_TITLE,
+    a_set_of, is_poster_file, load_library, next_episode_text, possessives, progress_text,
+    reason_text, season_coming, short_date, Card, CardStatus, SeasonComing, Stage, UNKNOWN_TITLE,
 };
 use crate::ui::pages::watchlist::{fate_of, listed_since, Whose};
 use crate::ui::Ctx;
@@ -165,9 +166,9 @@ impl AvailabilityChecks {
     }
 }
 
-/// Whether the library holds a copy of `title`.
+/// Whether the library holds a copy of `title`: a counting torrent holds it.
 async fn in_library(app: &AppState, title: &(MediaType, u64)) -> bool {
-    group_owned_by_tmdb(&app.store).await.contains_key(title)
+    !keeping::holders(&app.store.all_torrents().await, title).is_empty()
 }
 
 /// What could be fetched for a title, or `None` when the library holds it: such a title is never
@@ -509,76 +510,123 @@ fn episodes_text(episodes: &[(u32, u32)]) -> String {
     }
 }
 
-/// One copy as "What the library holds" says it: what it holds, its quality, and then, once it is
-/// in (`Verified`), "fetched for a list" when DMM fetched it (`Origin::Fetched`), or, while its
-/// record is `Pending`, that it is being fetched. `progress` is the percentage the fetch
-/// engine's last scan saw it downloading at (`AcquisitionEngine::download_progress`), shown rounded
-/// down in brackets while it is below 100: "being fetched (42%)". Nothing else of the copy is
-/// shown, so a copy no list caused ends its line after its quality (finding 38 of the follow-up).
+/// One copy of `title` as "What the library holds" says it, from `torrent`, the record of the
+/// torrent that holds it: what it holds and its quality; then "part of a set of 24 films" when the
+/// torrent holds more than one title (ruling 10 of the plan); then, once it is in (`Verified`),
+/// how the torrent came to hold it (rule 58), or, while its record is `Pending`, that it is being
+/// fetched. `progress` is the percentage the fetch engine's last scan saw it downloading at
+/// (`AcquisitionEngine::download_progress`), shown rounded down in brackets while it is below
+/// 100: "being fetched (42%)". `name_of` names a title as its card does.
 fn copy_line(
-    media_type: &MediaType,
+    title: &TitleKey,
     episodes: &[(u32, u32)],
-    rec: &OwnedRecord,
+    torrent: &TorrentRecord,
     progress: Option<f64>,
+    name_of: impl Fn(&TitleKey) -> Option<String>,
 ) -> String {
-    let holds = match media_type {
+    let holds = match title.0 {
         MediaType::Movie => "Film".to_string(),
         MediaType::Show => episodes_text(episodes),
     };
-    let quality = rec
-        .quality
-        .clone()
+    let quality = torrent
+        .quality_of(kind_of(&title.0), title.1)
+        .cloned()
         .unwrap_or_else(QualitySummary::unknown)
         .label();
-    // The record says only whether DMM fetched the copy, so the line says that a list caused the
-    // fetch when it did.
-    let for_a_list = rec.origin == Origin::Fetched;
+    let mut parts = vec![holds, quality];
+    let held: BTreeSet<TitleKey> = torrent.title_keys().into_iter().collect();
+    if held.len() > 1 {
+        let all_films = held
+            .iter()
+            .all(|(media_type, _)| *media_type == MediaType::Movie);
+        parts.push(format!("part of {}", a_set_of(held.len(), all_films)));
+    }
     // While the copy is coming in, "being fetched" says it, and "fetched for a list" would say
     // "fetched" again in another tense (fix round 1, P-M7).
-    let arrived = if for_a_list && rec.status == OwnedStatus::Verified {
-        " · fetched for a list"
-    } else {
-        ""
-    };
-    let fetching = match (&rec.status, progress) {
+    parts.push(match (&torrent.status, progress) {
         (OwnedStatus::Pending, Some(percent)) if percent < 100.0 => {
-            format!(" · being fetched ({}%)", percent.floor() as u32)
+            format!("being fetched ({}%)", percent.floor() as u32)
         }
-        (OwnedStatus::Pending, _) => " · being fetched".to_string(),
-        (OwnedStatus::Verified, _) => String::new(),
-    };
-    format!("{holds} · {quality}{arrived}{fetching}")
+        (OwnedStatus::Pending, _) => "being fetched".to_string(),
+        (OwnedStatus::Verified, _) => arrival(title, torrent, name_of),
+    });
+    parts.join(" · ")
+}
+
+/// How `torrent` came to hold its copy of `title` (rule 58): "fetched for a list" when DMM fetched
+/// it for this title (`keeping::holds_as_its_own`), "came with Skyfall" when DMM fetched it for
+/// another title, which `name_of` names, or "came with another title" when the record names none
+/// it holds, and "added directly" when it was added at the debrid service. Whether DMM fetched it
+/// is read from its origin alone (ruling 14), so a torrent added directly whose record names an
+/// episode, as a move writes one, still reads "added directly".
+fn arrival(
+    title: &TitleKey,
+    torrent: &TorrentRecord,
+    name_of: impl Fn(&TitleKey) -> Option<String>,
+) -> String {
+    match torrent.origin {
+        Origin::AddedDirectly => "added directly".to_string(),
+        Origin::Fetched if keeping::holds_as_its_own(torrent, title) => {
+            "fetched for a list".to_string()
+        }
+        Origin::Fetched => {
+            let fetched_for = torrent
+                .fetched_for
+                .filter(|f| torrent.holds(f.kind, f.tmdb_id))
+                .and_then(|f| name_of(&(crate::tasks::media_type_of(f.kind), f.tmdb_id)));
+            format!(
+                "came with {}",
+                fetched_for.as_deref().unwrap_or("another title")
+            )
+        }
+    }
+}
+
+/// The kind of a title of the type `media_type`.
+fn kind_of(media_type: &MediaType) -> MediaKind {
+    match media_type {
+        MediaType::Movie => MediaKind::Movie,
+        MediaType::Show => MediaKind::Series,
+    }
 }
 
 /// One line per copy of `title` the library holds, the best first as dedup ranks them, or `None`
-/// when it holds none. A show copy holds the episodes its record supplies, as the episode monitor
-/// counts them (`tasks::group_owned`). `progress` gives a copy's download progress by its hash.
+/// when it holds none. Each copy is a counting torrent of `records` that holds the title
+/// (`TorrentRecord::copy_of`), and a show copy holds the episodes its record supplies, as the
+/// episode monitor counts them (`tasks::group_owned`). `progress` gives a copy's download progress
+/// by its hash, and `name_of` names a title as its card does.
 fn holds_lines(
-    owned: &[(String, OwnedRecord)],
-    title: &(MediaType, u64),
+    records: &[(String, TorrentRecord)],
+    title: &TitleKey,
     progress: impl Fn(&str) -> Option<f64>,
+    name_of: impl Fn(&TitleKey) -> Option<String>,
 ) -> Option<Vec<String>> {
-    let groups = group_owned(owned);
+    let kind = kind_of(&title.0);
+    let owned: Vec<_> = records
+        .iter()
+        .filter_map(|(hash, rec)| rec.copy_of(kind, title.1).map(|copy| (hash.clone(), copy)))
+        .collect();
+    let groups = group_owned(&owned);
     let group = groups.get(title)?;
-    let by_hash: HashMap<String, &OwnedRecord> = owned
+    let by_hash: HashMap<String, &TorrentRecord> = records
         .iter()
         .map(|(hash, rec)| (hash.to_ascii_lowercase(), rec))
         .collect();
-    let mut copies: Vec<(&RecordCoverage, &OwnedRecord)> = group
+    let mut copies: Vec<(&RecordCoverage, &TorrentRecord)> = group
         .coverage
         .iter()
         .filter_map(|c| by_hash.get(&c.hash).map(|rec| (c, *rec)))
         .collect();
     copies.sort_by(|(a, a_rec), (b, b_rec)| {
-        quality_rank(b_rec.quality.as_ref())
-            .cmp(&quality_rank(a_rec.quality.as_ref()))
+        quality_rank(b_rec.quality_of(kind, title.1))
+            .cmp(&quality_rank(a_rec.quality_of(kind, title.1)))
             .then_with(|| a.episodes.iter().min().cmp(&b.episodes.iter().min()))
             .then_with(|| a.hash.cmp(&b.hash))
     });
     Some(
         copies
             .into_iter()
-            .map(|(c, rec)| copy_line(&title.0, &c.episodes, rec, progress(&c.hash)))
+            .map(|(c, rec)| copy_line(title, &c.episodes, rec, progress(&c.hash), &name_of))
             .collect(),
     )
 }
@@ -637,9 +685,12 @@ async fn show(
         return not_found(Some(&ctx.user));
     }
     // The figure the fetch engine's last scan saw: the page asks the provider nothing.
-    let holds = holds_lines(&store.all_owned().await, &title, |hash| {
-        ctx.app.engine.download_progress(hash)
-    });
+    let holds = holds_lines(
+        &store.all_torrents().await,
+        &title,
+        |hash| ctx.app.engine.download_progress(hash),
+        |key| library.name_of(key).map(str::to_string),
+    );
     // A listed title DMM cannot fetch says so in its status line, so the page neither checks what
     // can be fetched for it nor draws that box, which would only say it again (finding 34 of the
     // follow-up). The card says so when a run marked the title, or when no run has tried it and
@@ -1688,7 +1739,7 @@ mod tests {
         let (status, body) = r.page("/ui/title/m/1").await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("<h2>What the library holds</h2>"), "{body}");
-        // Finding 38 of the follow-up: a copy no list caused ends its line after the quality.
+        // A copy coming in says so in place of how it arrived (fix round 1, P-M7).
         assert_eq!(
             items(&body, "holds"),
             vec![
@@ -1705,11 +1756,12 @@ mod tests {
         reads_as_a_page_should(&body);
 
         let (_, body) = r.page("/ui/title/s/2").await;
+        // Rule 58: a copy added at the debrid service says so.
         assert_eq!(
             items(&body, "holds"),
             vec![
                 "13 episodes, seasons 1 to 2 · 1080p BluRay · fetched for a list",
-                "1 episode, season 3 · Unknown quality",
+                "1 episode, season 3 · Unknown quality · added directly",
             ]
         );
         reads_as_a_page_should(&body);
@@ -1731,7 +1783,8 @@ mod tests {
                 Some((1080, 3_000)),
                 vec![],
             );
-            copy_line(&MediaType::Movie, &[], &rec, progress)
+            let torrent = TorrentRecord::single_title(&rec);
+            copy_line(&(MediaType::Movie, 1), &[], &torrent, progress, |_| None)
         };
         let fetching = "Film · 1080p WEB · being fetched";
         assert_eq!(
@@ -1764,29 +1817,151 @@ mod tests {
         reads_as_a_page_should(&body);
     }
 
-    /// A copy's line says what its record knows, which is whether DMM fetched it (rule 2). A
-    /// fetched copy reads "fetched for a list"; one added directly says nothing of it. Finding 38
-    /// of the follow-up: such a copy's line ends after the quality, since what did not happen to a
-    /// copy tells a person nothing.
+    /// The line of a copy of the film `id` in `torrent`, with the names the set's films have.
+    fn line_of(id: u64, torrent: &TorrentRecord) -> String {
+        let line = copy_line(&(MediaType::Movie, id), &[], torrent, None, |key| {
+            torrent
+                .titles
+                .iter()
+                .find(|t| t.tmdb_id == key.1)
+                .map(|t| t.title.clone())
+        });
+        crate::ui::html::wording::assert_wording(&format!("<li>{line}</li>"));
+        line
+    }
+
+    /// A single copy of `origin`, settled, of film 1 in 1080p WEB.
+    fn single_copy(origin: Origin) -> TorrentRecord {
+        TorrentRecord::single_title(&copy(
+            (MediaType::Movie, 1),
+            OwnedStatus::Verified,
+            origin,
+            Some((1080, 3_000)),
+            vec![],
+        ))
+    }
+
+    /// A set of `count` films, 1 to `count`, each file in 1080p BluRay.
+    fn set_of(count: u64, origin: Origin, fetched_for: u64) -> TorrentRecord {
+        use crate::torrents::fixtures::{added_directly, fetched, film, film_file};
+        let titles: Vec<_> = (1..=count)
+            .map(|id| match id {
+                1 => film(1, "Quantum of Solace", "2008"),
+                2 => film(2, "Skyfall", "2012"),
+                _ => film(id, &format!("Film {id}"), "2001"),
+            })
+            .collect();
+        let files = (1..=count)
+            .map(|id| crate::torrents::FileRecord {
+                quality: Some(QualitySummary {
+                    resolution: 1080,
+                    source_tier: 6_000,
+                    ..QualitySummary::default()
+                }),
+                ..film_file(&format!("{id}.mkv"), 8_000_000_000, id)
+            })
+            .collect();
+        match origin {
+            Origin::Fetched => {
+                let for_title = titles[fetched_for as usize - 1].clone();
+                fetched(&for_title, titles, files)
+            }
+            Origin::AddedDirectly => added_directly(titles, files),
+        }
+    }
+
+    /// Rule 58: a copy in a torrent DMM fetched for this title reads "fetched for a list".
     #[test]
     fn a_copy_dmm_fetched_reads_fetched_for_a_list() {
-        let record = |origin: Origin| {
-            copy(
-                (MediaType::Movie, 1),
-                OwnedStatus::Verified,
-                origin,
-                Some((1080, 3_000)),
-                vec![],
-            )
-        };
-        for (origin, says) in [
-            (Origin::Fetched, "Film · 1080p WEB · fetched for a list"),
-            (Origin::AddedDirectly, "Film · 1080p WEB"),
-        ] {
-            let line = copy_line(&MediaType::Movie, &[], &record(origin), None);
-            assert_eq!(line, says, "{origin:?}");
-            crate::ui::html::wording::assert_wording(&format!("<li>{line}</li>"));
+        assert_eq!(
+            line_of(1, &single_copy(Origin::Fetched)),
+            "Film · 1080p WEB · fetched for a list"
+        );
+    }
+
+    /// Rule 58: a copy in a torrent added at the debrid service says so. Until the records knew
+    /// it, such a line ended after the quality (finding 38 of the follow-up).
+    #[test]
+    fn a_hand_added_single_copy_ends_added_directly() {
+        assert_eq!(
+            line_of(1, &single_copy(Origin::AddedDirectly)),
+            "Film · 1080p WEB · added directly"
+        );
+    }
+
+    /// Rule 58 and ruling 10: a copy in a set DMM fetched for another film says it is part of the
+    /// set and names the film it came with.
+    #[test]
+    fn a_copy_in_a_set_dmm_fetched_for_another_film_says_what_it_came_with() {
+        assert_eq!(
+            line_of(2, &set_of(24, Origin::Fetched, 1)),
+            "Film · 1080p BluRay · part of a set of 24 films · came with Quantum of Solace"
+        );
+    }
+
+    /// Rule 58: a copy in a set added directly says it is part of the set, and how it arrived.
+    #[test]
+    fn a_copy_in_a_set_added_directly_says_so() {
+        assert_eq!(
+            line_of(2, &set_of(24, Origin::AddedDirectly, 0)),
+            "Film · 1080p BluRay · part of a set of 24 films · added directly"
+        );
+    }
+
+    /// Rule 58: the copy of the film DMM fetched a set for reads "fetched for a list" after the set.
+    #[test]
+    fn a_copy_of_the_film_a_set_was_fetched_for_reads_fetched_for_a_list() {
+        assert_eq!(
+            line_of(1, &set_of(2, Origin::Fetched, 1)),
+            "Film · 1080p BluRay · part of a set of 2 films · fetched for a list"
+        );
+    }
+
+    /// Ruling 10: a set that holds a show is a set of titles, on the line of each of its copies.
+    #[test]
+    fn a_copy_in_a_set_of_films_and_shows_is_part_of_a_set_of_titles() {
+        use crate::torrents::fixtures::{episode_file, show};
+        let mut torrent = set_of(2, Origin::AddedDirectly, 0);
+        torrent.titles.push(show(3, "Breaking Bad", "2008"));
+        if let crate::torrents::Files::Read(files) = &mut torrent.files {
+            files.push(episode_file("BB.S01E01.mkv", 1_000_000_000, 3, &[(1, 1)]));
         }
+        assert_eq!(
+            line_of(2, &torrent),
+            "Film · 1080p BluRay · part of a set of 3 titles · added directly"
+        );
+        assert_eq!(
+            copy_line(&(MediaType::Show, 3), &[(1, 1)], &torrent, None, |_| None),
+            "1 episode, season 1 · Unknown quality · part of a set of 3 titles · added directly"
+        );
+    }
+
+    /// Ruling 14: a torrent added directly whose record names a fetch, as a move writes one, still
+    /// reads "added directly", and a fetched torrent whose record names no title it holds names
+    /// none as the one its copies came with.
+    #[test]
+    fn whether_dmm_fetched_a_copy_is_read_from_its_origin() {
+        let moved = TorrentRecord {
+            fetched_for: Some(crate::torrents::FetchedFor {
+                kind: MediaKind::Movie,
+                tmdb_id: 1,
+                season: None,
+                episode: None,
+            }),
+            ..set_of(2, Origin::AddedDirectly, 0)
+        };
+        assert_eq!(
+            line_of(1, &moved),
+            "Film · 1080p BluRay · part of a set of 2 films · added directly"
+        );
+        let for_none = TorrentRecord {
+            fetched_for: None,
+            ..set_of(2, Origin::Fetched, 1)
+        };
+        assert_eq!(
+            line_of(2, &for_none),
+            "Film · 1080p BluRay · part of a set of 2 films · came with another title"
+        );
     }
 
     /// On the page, a copy the engine's last scan saw downloading says how far it had got.
@@ -1812,6 +1987,280 @@ mod tests {
             vec!["Film · 1080p WEB · being fetched (42%)"]
         );
         reads_as_a_page_should(&body);
+    }
+
+    /// The page of the title `title`, held in a set the debrid service lists under `hash`, whose
+    /// record is `set`: its status line, its last line under "Who lists it", its ribbon's words and
+    /// its copy lines.
+    async fn page_of_a_set(
+        r: &Rig,
+        title: (MediaType, u64),
+        hash: &str,
+        set: TorrentRecord,
+    ) -> (String, String, String, Vec<String>) {
+        crate::ui::model::test_support::hold_torrent(&r.store, hash, set).await;
+        let path = crate::ui::html::title_path(&title);
+        let (status, body) = r.page(&path).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        reads_as_a_page_should(&body);
+        let line = body
+            .split(r#"<p class="status">"#)
+            .nth(1)
+            .and_then(|s| s.split("</p>").next())
+            .unwrap_or_else(|| panic!("no status line in {body}"))
+            .to_string();
+        let fate = why_lines(&body).pop().unwrap_or_default();
+        let ribbon = body
+            .split(r#"<span class="ribbon ribbon-other" aria-hidden="true">"#)
+            .nth(1)
+            .and_then(|s| s.split("</span>").next())
+            .unwrap_or_default()
+            .to_string();
+        let holds = items(&body, "holds")
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        (line, fate, ribbon, holds)
+    }
+
+    /// The films of the set tests, by TMDB id.
+    const SET_FILMS: [(u64, &str, &str); 3] = [
+        (1, "Skyfall", "2012"),
+        (2, "Quantum of Solace", "2008"),
+        (3, "Spectre", "2015"),
+    ];
+
+    /// Rule 57: the page of a film on no list that a set keeps for its one kept film names that
+    /// film in its status line, as its card does, and in the sentence under "Who lists it"; its
+    /// ribbon is "In a set", and its copy's line says it came with that film (rule 58).
+    #[tokio::test]
+    async fn the_page_of_a_film_a_set_keeps_for_one_kept_film_names_that_film() {
+        use crate::torrents::fixtures::{fetched, film, film_file};
+        let r = rig(Arc::new(MockScraper::default())).await;
+        for (id, name, _) in SET_FILMS {
+            known(&r.store, MediaType::Movie, id, name, Some("tt0000001")).await;
+        }
+        let films: Vec<_> = SET_FILMS[..2]
+            .iter()
+            .map(|(id, name, year)| film(*id, name, year))
+            .collect();
+        let files = vec![
+            film_file("Skyfall.mkv", 8_000_000_000, 1),
+            film_file("Quantum.of.Solace.mkv", 8_000_000_000, 2),
+        ];
+        listed(&r.store, &r.sam, (MediaType::Movie, 1), EntryOrigin::Ui, 10).await;
+        let set = fetched(&films[0], films.clone(), files);
+
+        let (line, fate, ribbon, holds) =
+            page_of_a_set(&r, (MediaType::Movie, 2), &hash(70), set).await;
+
+        assert_eq!(line, "In a set with Skyfall, so it stays");
+        assert_eq!(
+            fate,
+            "It is on no list, but stays: it is part of a set with Skyfall, and leaves when that \
+             does."
+        );
+        assert_eq!(ribbon, "In a set");
+        assert_eq!(
+            holds,
+            ["Film · Unknown quality · part of a set of 2 films · came with Skyfall"]
+        );
+    }
+
+    /// Rule 57: the page of a film on no list that a set keeps for several kept films gives the
+    /// set's size, in its status line and its sentence, and its copy's line says the set was added
+    /// directly (rule 58).
+    #[tokio::test]
+    async fn the_page_of_a_film_a_set_keeps_for_several_kept_films_gives_the_sets_size() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let r = rig(Arc::new(MockScraper::default())).await;
+        for (id, name, _) in SET_FILMS {
+            known(&r.store, MediaType::Movie, id, name, Some("tt0000001")).await;
+        }
+        let films: Vec<_> = SET_FILMS
+            .iter()
+            .map(|(id, name, year)| film(*id, name, year))
+            .collect();
+        let files = SET_FILMS
+            .iter()
+            .map(|(id, name, _)| film_file(&format!("{name}.mkv"), 8_000_000_000, *id))
+            .collect();
+        for id in [1, 2, 3] {
+            listed(
+                &r.store,
+                &r.sam,
+                (MediaType::Movie, id),
+                EntryOrigin::Ui,
+                10,
+            )
+            .await;
+        }
+        r.store
+            .apply_list_changes(
+                vec![ListChange::Remove {
+                    user_id: r.sam.id.clone(),
+                    media_type: MediaType::Movie,
+                    tmdb_id: 2,
+                    reason: LeftReason::Removed,
+                }],
+                crate::now_unix_secs(),
+            )
+            .await
+            .unwrap();
+
+        let (line, fate, ribbon, holds) = page_of_a_set(
+            &r,
+            (MediaType::Movie, 2),
+            &hash(71),
+            added_directly(films, files),
+        )
+        .await;
+
+        assert_eq!(line, "In a set of 3 films, so it stays");
+        assert_eq!(
+            fate,
+            "It is on no list, but stays: it is part of a set of 3 films, and leaves once none of \
+             them is on a list."
+        );
+        assert_eq!(ribbon, "In a set");
+        assert_eq!(
+            holds,
+            ["Film · Unknown quality · part of a set of 3 films · added directly"]
+        );
+    }
+
+    /// Rule 6: a set whose files are placed counts for each of its films while DMM still checks
+    /// it, since the tree already serves them all. The page of the film that came along in it says
+    /// the set keeps it and draws its copy as being fetched, with no check of what can be fetched;
+    /// the page of the film it was fetched for says the same of its copy.
+    #[tokio::test]
+    async fn a_film_in_a_placed_set_still_being_checked_shows_its_copy_being_fetched() {
+        use crate::torrents::fixtures::{fetched, film, film_file};
+        let r = rig(Arc::new(MockScraper::default())).await;
+        for (id, name, _) in &SET_FILMS[..2] {
+            known(&r.store, MediaType::Movie, *id, name, Some("tt0000001")).await;
+        }
+        let skyfall = film(1, "Skyfall", "2012");
+        let files = vec![
+            film_file("Skyfall.mkv", 8_000_000_000, 1),
+            film_file("Quantum.of.Solace.mkv", 8_000_000_000, 2),
+        ];
+        let set = TorrentRecord {
+            status: OwnedStatus::Pending,
+            ..fetched(
+                &skyfall,
+                vec![skyfall.clone(), film(2, "Quantum of Solace", "2008")],
+                files,
+            )
+        };
+        crate::ui::model::test_support::hold_torrent(&r.store, &hash(73), set).await;
+        listed(&r.store, &r.sam, (MediaType::Movie, 1), EntryOrigin::Ui, 10).await;
+
+        let copy = "Film · Unknown quality · part of a set of 2 films · being fetched";
+        let (status, body) = r.page("/ui/title/m/2").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body.contains(r#"<p class="status">In a set with Skyfall, so it stays</p>"#),
+            "{body}"
+        );
+        assert_eq!(items(&body, "holds"), vec![copy]);
+        assert!(!body.contains("What can be fetched"), "{body}");
+        reads_as_a_page_should(&body);
+
+        let (_, body) = r.page("/ui/title/m/1").await;
+        assert!(
+            body.contains(r#"<p class="status">On your list, being fetched</p>"#),
+            "{body}"
+        );
+        assert_eq!(items(&body, "holds"), vec![copy]);
+        reads_as_a_page_should(&body);
+    }
+
+    /// Rule 7 and ruling 16: a record that is only shown, as the scan writes one for a torrent the
+    /// engine rejected, counts for nothing, so the page of the title it holds says the library
+    /// does not hold it, draws no copy of it and offers the check of what can be fetched.
+    #[tokio::test]
+    async fn a_title_held_only_by_a_record_that_is_only_shown_is_not_in_the_library() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let r = rig(Arc::new(MockScraper::default())).await;
+        known(
+            &r.store,
+            MediaType::Movie,
+            2,
+            "Quantum of Solace",
+            Some("tt0000002"),
+        )
+        .await;
+        let shown = TorrentRecord {
+            shown_only: true,
+            ..added_directly(
+                vec![film(2, "Quantum of Solace", "2008")],
+                vec![film_file("Quantum.of.Solace.mkv", 8_000_000_000, 2)],
+            )
+        };
+        crate::ui::model::test_support::hold_torrent(&r.store, &hash(74), shown).await;
+
+        let (status, body) = r.page("/ui/title/m/2").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body.contains(r#"<p class="status">Not in the library</p>"#),
+            "{body}"
+        );
+        assert!(!body.contains("What the library holds"), "{body}");
+        assert!(body.contains("<h2>What can be fetched</h2>"), "{body}");
+        reads_as_a_page_should(&body);
+    }
+
+    /// Ruling 10: a set that holds a show is a set of titles, in the status line, the sentence and
+    /// the copy's line.
+    #[tokio::test]
+    async fn the_page_of_a_film_a_set_of_films_and_shows_keeps_says_titles() {
+        use crate::torrents::fixtures::{episode_file, fetched, film, film_file, show};
+        let r = rig(Arc::new(MockScraper::default())).await;
+        for (id, name, _) in SET_FILMS {
+            known(&r.store, MediaType::Movie, id, name, Some("tt0000001")).await;
+        }
+        known(
+            &r.store,
+            MediaType::Show,
+            4,
+            "Breaking Bad",
+            Some("tt0000004"),
+        )
+        .await;
+        let skyfall = film(1, "Skyfall", "2012");
+        let titles = vec![
+            skyfall.clone(),
+            film(2, "Quantum of Solace", "2008"),
+            show(4, "Breaking Bad", "2008"),
+        ];
+        let files = vec![
+            film_file("Skyfall.mkv", 8_000_000_000, 1),
+            film_file("Quantum.of.Solace.mkv", 8_000_000_000, 2),
+            episode_file("Breaking.Bad.S01E01.mkv", 1_000_000_000, 4, &[(1, 1)]),
+        ];
+        listed(&r.store, &r.sam, (MediaType::Movie, 1), EntryOrigin::Ui, 10).await;
+        listed(&r.store, &r.sam, (MediaType::Show, 4), EntryOrigin::Ui, 10).await;
+
+        let (line, fate, ribbon, holds) = page_of_a_set(
+            &r,
+            (MediaType::Movie, 2),
+            &hash(72),
+            fetched(&skyfall, titles, files),
+        )
+        .await;
+
+        assert_eq!(line, "In a set of 3 titles, so it stays");
+        assert_eq!(
+            fate,
+            "It is on no list, but stays: it is part of a set of 3 titles, and leaves once none \
+             of them is on a list."
+        );
+        assert_eq!(ribbon, "In a set");
+        assert_eq!(
+            holds,
+            ["Film · Unknown quality · part of a set of 3 titles · came with Skyfall"]
+        );
     }
 
     /// Every sentence of what is available. A show's is a movie's, naming no episode, though its

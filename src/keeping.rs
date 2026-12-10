@@ -5,6 +5,7 @@
 //!
 //! Every function here is pure: the callers read the records, the lists and the provider listing.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::store::ListSnapshot;
@@ -192,9 +193,152 @@ pub fn holders(records: &[(String, TorrentRecord)], key: &TitleKey) -> Vec<Strin
         .collect()
 }
 
+/// The set that keeps a title nobody keeps (rules 24 and 57): a torrent that holds the title and a
+/// kept title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaysWith {
+    /// The one kept title the set holds, when it holds exactly one.
+    pub named: Option<TitleKey>,
+    /// How many titles the set holds, the title that stays among them (ruling 10 of the plan).
+    pub titles_in_set: usize,
+    /// Whether every title the set holds is a film.
+    pub all_films: bool,
+}
+
+/// Rule 23, with when each kept title stops being kept: the titles [`kept_titles`] gives at `now`,
+/// each with `None` for one that stays kept while the lists do not change (on a list, or waiting
+/// for the designated user), and with the end of its delay for one kept by its delay, the moment
+/// from which [`crate::wanted::removal_due`] calls it due.
+pub fn kept_until(
+    records: &[(String, TorrentRecord)],
+    listed: &HashSet<TitleKey>,
+    leaving: &HashMap<TitleKey, u64>,
+    now: u64,
+    removal_delay_secs: u64,
+) -> HashMap<TitleKey, Option<u64>> {
+    let mut until: HashMap<TitleKey, Option<u64>> = listed
+        .iter()
+        .cloned()
+        .chain(waiting_for_the_designated_user(records, listed, leaving))
+        .map(|key| (key, None))
+        .collect();
+    for (key, since) in leaving {
+        if !until.contains_key(key) && !removal_due(Some(*since), now, removal_delay_secs) {
+            until.insert(key.clone(), since.checked_add(removal_delay_secs));
+        }
+    }
+    until
+}
+
+/// The counting torrents in the account, by the titles they hold, read once for a page and asked
+/// by [`stays_with`] for each title on no list. A placed torrent DMM is still checking (`Pending`)
+/// holds its titles as one that is in does, since the tree serves them all (rule 6).
+pub struct TorrentsByTitle {
+    /// Each such torrent, in the order of its lowercased hash.
+    torrents: Vec<HeldTitles>,
+    /// Where the torrents that hold each title are in `torrents`, in that order.
+    by_title: HashMap<TitleKey, Vec<usize>>,
+}
+
+/// One torrent of [`TorrentsByTitle`].
+struct HeldTitles {
+    /// The titles it holds.
+    titles: BTreeSet<TitleKey>,
+    /// Whether every title it holds is a film.
+    all_films: bool,
+}
+
+impl TorrentsByTitle {
+    /// The counting records of `records` whose torrent is in `present`, the lowercased hashes of
+    /// the provider listing.
+    pub fn new(records: &[(String, TorrentRecord)], present: &HashSet<String>) -> Self {
+        let mut in_account: Vec<(String, &TorrentRecord)> = records
+            .iter()
+            .filter(|(_, rec)| rec.counts())
+            .map(|(hash, rec)| (hash.to_ascii_lowercase(), rec))
+            .filter(|(hash, _)| present.contains(hash))
+            .collect();
+        in_account.sort_by(|a, b| a.0.cmp(&b.0));
+        let torrents: Vec<HeldTitles> = in_account
+            .into_iter()
+            .map(|(_, rec)| {
+                let titles: BTreeSet<TitleKey> = rec.title_keys().into_iter().collect();
+                let all_films = titles
+                    .iter()
+                    .all(|(media_type, _)| *media_type == MediaType::Movie);
+                HeldTitles { titles, all_films }
+            })
+            .collect();
+        let mut by_title: HashMap<TitleKey, Vec<usize>> = HashMap::new();
+        for (place, torrent) in torrents.iter().enumerate() {
+            for title in &torrent.titles {
+                by_title.entry(title.clone()).or_default().push(place);
+            }
+        }
+        TorrentsByTitle { torrents, by_title }
+    }
+}
+
+/// Rules 24 and 57: why the title `key` stays in the library at `at` although it is not kept
+/// then: a torrent of `torrents` that holds it and a title kept at `at`, by `kept`
+/// ([`kept_until`]), which the list rule does not remove then. Of several, one with a title kept
+/// while the lists do not change comes first, then the one whose kept titles are kept longest,
+/// then the first by hash, so that the title a page names is kept at least as long as any other
+/// that keeps `key`. `None` for a title kept at `at`, and for one no such torrent holds.
+pub fn stays_with(
+    key: &TitleKey,
+    torrents: &TorrentsByTitle,
+    kept: &HashMap<TitleKey, Option<u64>>,
+    at: u64,
+) -> Option<StaysWith> {
+    // Until when a title kept at `at` is kept; one kept while the lists do not change counts as
+    // kept longest.
+    let kept_at = |title: &TitleKey| match kept.get(title) {
+        Some(None) => Some(u64::MAX),
+        Some(Some(end)) if at < *end => Some(*end),
+        _ => None,
+    };
+    if kept_at(key).is_some() {
+        return None;
+    }
+    torrents
+        .by_title
+        .get(key)?
+        .iter()
+        .filter_map(|&place| {
+            let torrent = &torrents.torrents[place];
+            let kept_here: Vec<(&TitleKey, u64)> = torrent
+                .titles
+                .iter()
+                .filter_map(|title| kept_at(title).map(|end| (title, end)))
+                .collect();
+            let lasts = kept_here.iter().map(|(_, end)| *end).max()?;
+            let named = match kept_here.as_slice() {
+                [(only, _)] => Some((*only).clone()),
+                _ => None,
+            };
+            let set = StaysWith {
+                named,
+                titles_in_set: torrent.titles.len(),
+                all_films: torrent.all_films,
+            };
+            Some((Reverse(lasts), place, set))
+        })
+        .min_by_key(|(lasts, place, _)| (*lasts, *place))
+        .map(|(_, _, set)| set)
+}
+
+/// Whether the record holds the title `key` as its own (ruling 21): every title of a torrent added
+/// directly, and of a torrent DMM fetched the title it was fetched for ([`own_titles`]). A title's
+/// page says of a fetched torrent's copy of such a title that it was fetched for a list (rule 58).
+pub fn holds_as_its_own(rec: &TorrentRecord, key: &TitleKey) -> bool {
+    own_titles(rec).contains(key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::OwnedStatus;
     use crate::torrents::fixtures::{added_directly, fetched, film, film_file, show};
     use crate::torrents::{Files, HeldTitle};
 
@@ -444,6 +588,359 @@ mod tests {
             vec!["set".to_string(), "single".to_string()]
         );
         assert_eq!(holders(&records, &movie(QUANTUM)), vec!["set".to_string()]);
+    }
+
+    fn casino() -> HeldTitle {
+        film(36557, "Casino Royale", "2006")
+    }
+
+    /// [`stays_with`], with `kept` the titles on a list, which stay kept while the lists do not
+    /// change.
+    fn stays(
+        key: &TitleKey,
+        records: &[(String, TorrentRecord)],
+        kept: &HashSet<TitleKey>,
+        present: &HashSet<String>,
+    ) -> Option<StaysWith> {
+        let kept = kept.iter().map(|key| (key.clone(), None)).collect();
+        stays_with(key, &TorrentsByTitle::new(records, present), &kept, 0)
+    }
+
+    /// Rule 57: a title nobody keeps stays with a torrent in the account that holds it and a kept
+    /// title, the first by hash of those that keep it as long, and names that title when it is
+    /// the set's one kept title. A set that is not in the account, or is only shown, keeps
+    /// nothing.
+    #[test]
+    fn a_title_nobody_keeps_stays_with_the_one_kept_title_of_its_set() {
+        let records = records(vec![
+            (
+                "b-set",
+                set(Origin::Fetched, vec![skyfall(), quantum(), spectre()]),
+            ),
+            ("a-set", set(Origin::Fetched, vec![casino(), quantum()])),
+            ("gone", set(Origin::Fetched, vec![spectre(), quantum()])),
+            (
+                "shown",
+                TorrentRecord {
+                    shown_only: true,
+                    ..set(Origin::AddedDirectly, vec![spectre(), quantum()])
+                },
+            ),
+        ]);
+        let present = hashes(&["a-set", "b-set", "shown"]);
+
+        assert_eq!(
+            stays(
+                &movie(QUANTUM),
+                &records,
+                &keys(&[movie(SKYFALL)]),
+                &present
+            ),
+            Some(StaysWith {
+                named: Some(movie(SKYFALL)),
+                titles_in_set: 3,
+                all_films: true,
+            })
+        );
+        assert_eq!(
+            stays(
+                &movie(QUANTUM),
+                &records,
+                &keys(&[movie(SKYFALL), movie(36557)]),
+                &present
+            ),
+            Some(StaysWith {
+                named: Some(movie(36557)),
+                titles_in_set: 2,
+                all_films: true,
+            }),
+            "the first set by hash"
+        );
+        assert_eq!(
+            stays(
+                &movie(QUANTUM),
+                &records,
+                &keys(&[movie(SPECTRE)]),
+                &hashes(&["a-set", "gone", "shown"])
+            ),
+            Some(StaysWith {
+                named: Some(movie(SPECTRE)),
+                titles_in_set: 2,
+                all_films: true,
+            }),
+            "a set in the account that counts"
+        );
+        assert_eq!(
+            stays(
+                &movie(QUANTUM),
+                &records,
+                &keys(&[movie(SPECTRE)]),
+                &hashes(&["a-set", "shown"])
+            ),
+            None,
+            "neither a set gone from the account nor one only shown keeps it"
+        );
+    }
+
+    /// Rule 57: with more than one kept title in the set, none is named.
+    #[test]
+    fn with_several_kept_titles_none_is_named() {
+        let records = records(vec![(
+            "set",
+            set(
+                Origin::AddedDirectly,
+                vec![skyfall(), quantum(), spectre(), casino()],
+            ),
+        )]);
+        assert_eq!(
+            stays(
+                &movie(QUANTUM),
+                &records,
+                &keys(&[movie(SKYFALL), movie(SPECTRE)]),
+                &hashes(&["set"])
+            ),
+            Some(StaysWith {
+                named: None,
+                titles_in_set: 4,
+                all_films: true,
+            })
+        );
+    }
+
+    #[test]
+    fn a_kept_title_and_a_title_in_no_kept_torrent_stay_with_nothing() {
+        let records = records(vec![
+            ("set", set(Origin::Fetched, vec![skyfall(), quantum()])),
+            ("single", single(Origin::Fetched, spectre())),
+            ("other", set(Origin::Fetched, vec![spectre(), casino()])),
+        ]);
+        let kept = keys(&[movie(SKYFALL), movie(QUANTUM)]);
+        let present = hashes(&["set", "single", "other"]);
+        assert_eq!(
+            stays(&movie(QUANTUM), &records, &kept, &present),
+            None,
+            "a kept title"
+        );
+        assert_eq!(
+            stays(&movie(SPECTRE), &records, &kept, &present),
+            None,
+            "no torrent that holds it holds a kept title"
+        );
+        assert_eq!(
+            stays(&movie(1), &records, &kept, &present),
+            None,
+            "not in the library at all"
+        );
+    }
+
+    /// Ruling 10: a set that holds a show is a set of titles.
+    #[test]
+    fn a_set_of_films_and_shows_is_not_all_films() {
+        let breaking_bad = show(BREAKING_BAD, "Breaking Bad", "2008");
+        let records = records(vec![(
+            "mixed",
+            added_directly(
+                vec![skyfall(), breaking_bad, quantum()],
+                vec![film_file("Skyfall.mkv", 8 * GB, SKYFALL)],
+            ),
+        )]);
+        assert_eq!(
+            stays(
+                &movie(QUANTUM),
+                &records,
+                &keys(&[(MediaType::Show, BREAKING_BAD)]),
+                &hashes(&["mixed"])
+            ),
+            Some(StaysWith {
+                named: Some((MediaType::Show, BREAKING_BAD)),
+                titles_in_set: 3,
+                all_films: false,
+            })
+        );
+    }
+
+    /// Rule 23: each kept title, and when it stops being kept: never while the lists do not change
+    /// for a listed title or one waiting for the designated user, and at the end of its delay for
+    /// one kept by its delay. The titles are those `kept_titles` gives.
+    #[test]
+    fn kept_until_says_when_each_kept_title_stops_being_kept() {
+        let records = records(vec![
+            ("listed", single(Origin::Fetched, skyfall())),
+            ("in-delay", single(Origin::Fetched, quantum())),
+            ("past", single(Origin::Fetched, casino())),
+            ("hand", single(Origin::AddedDirectly, spectre())),
+        ]);
+        let listed = keys(&[movie(SKYFALL)]);
+        let leaving = HashMap::from([(movie(QUANTUM), 500), (movie(36557), 0)]);
+        let until = kept_until(&records, &listed, &leaving, 1_000, 1_000);
+        assert_eq!(
+            until,
+            HashMap::from([
+                (movie(SKYFALL), None),
+                (movie(SPECTRE), None),
+                (movie(QUANTUM), Some(1_500)),
+            ])
+        );
+        assert_eq!(
+            until.keys().cloned().collect::<HashSet<_>>(),
+            kept_titles(&records, &listed, &leaving, 1_000, 1_000)
+        );
+    }
+
+    /// `kept_until` at `now` 1000 with `listed`, `leaving` and `delay`, over one fetched film for
+    /// each title they name, checked against `kept_titles`.
+    fn kept_at_1000(
+        listed: &[TitleKey],
+        leaving: &[(TitleKey, u64)],
+        delay: u64,
+    ) -> HashMap<TitleKey, Option<u64>> {
+        let named: BTreeSet<TitleKey> = listed
+            .iter()
+            .chain(leaving.iter().map(|(key, _)| key))
+            .cloned()
+            .collect();
+        let records: Vec<(String, TorrentRecord)> = named
+            .iter()
+            .map(|(_, id)| {
+                let title = film(*id, "Film", "2001");
+                (format!("hash-{id}"), single(Origin::Fetched, title))
+            })
+            .collect();
+        let listed = keys(listed);
+        let leaving: HashMap<TitleKey, u64> = leaving.iter().cloned().collect();
+        let until = kept_until(&records, &listed, &leaving, 1_000, delay);
+        assert_eq!(
+            until.keys().cloned().collect::<HashSet<_>>(),
+            kept_titles(&records, &listed, &leaving, 1_000, delay)
+        );
+        until
+    }
+
+    /// With no delay, a title whose leaving time is now or before is due and not kept, and one
+    /// whose leaving time is still ahead is kept until that time.
+    #[test]
+    fn with_no_delay_only_a_leaving_time_still_ahead_is_kept() {
+        let until = kept_at_1000(
+            &[],
+            &[
+                (movie(QUANTUM), 1_000),
+                (movie(SPECTRE), 999),
+                (movie(36557), 1_500),
+            ],
+            0,
+        );
+        assert_eq!(until, HashMap::from([(movie(36557), Some(1_500))]));
+    }
+
+    /// A leaving time ahead of `now` is kept until its delay has run from it.
+    #[test]
+    fn a_leaving_time_ahead_of_now_is_kept_until_its_delay_runs_out() {
+        let until = kept_at_1000(&[], &[(movie(36557), 1_500)], 100);
+        assert_eq!(until, HashMap::from([(movie(36557), Some(1_600))]));
+    }
+
+    /// A listed title is kept while the lists do not change, whatever leaving time is left over
+    /// from before it went on a list again.
+    #[test]
+    fn a_listed_title_with_a_leaving_time_left_over_is_kept_with_no_end() {
+        let until = kept_at_1000(&[movie(SKYFALL)], &[(movie(SKYFALL), 10)], 100);
+        assert_eq!(until, HashMap::from([(movie(SKYFALL), None)]));
+        let until = kept_at_1000(&[movie(SKYFALL)], &[(movie(SKYFALL), 950)], 100);
+        assert_eq!(until, HashMap::from([(movie(SKYFALL), None)]));
+    }
+
+    /// Rule 57, as the controller rules it: of the sets that keep a title, a set with a title that
+    /// stays kept while the lists do not change comes first, then the set whose kept titles are
+    /// kept longest, then the order by hash. C is in a set with A, in its delay, and in a later
+    /// set by hash with B, which is listed: it stays with B, whose set outlasts A's.
+    #[test]
+    fn a_title_in_two_sets_stays_with_the_set_that_keeps_it_longest() {
+        let (a, b, c) = (skyfall(), spectre(), quantum());
+        let records = records(vec![
+            ("a-set", set(Origin::Fetched, vec![a.clone(), c.clone()])),
+            ("b-set", set(Origin::Fetched, vec![b.clone(), c.clone()])),
+        ]);
+        let torrents = TorrentsByTitle::new(&records, &hashes(&["a-set", "b-set"]));
+        let named = |kept: &HashMap<TitleKey, Option<u64>>| {
+            stays_with(&movie(QUANTUM), &torrents, kept, 1_000).and_then(|set| set.named)
+        };
+        let listed_b = HashMap::from([(movie(SKYFALL), Some(2_000)), (movie(SPECTRE), None)]);
+        assert_eq!(named(&listed_b), Some(movie(SPECTRE)));
+        let b_later = HashMap::from([(movie(SKYFALL), Some(2_000)), (movie(SPECTRE), Some(3_000))]);
+        assert_eq!(
+            named(&b_later),
+            Some(movie(SPECTRE)),
+            "B's delay ends later"
+        );
+        let a_later = HashMap::from([(movie(SKYFALL), Some(3_000)), (movie(SPECTRE), Some(2_000))]);
+        assert_eq!(
+            named(&a_later),
+            Some(movie(SKYFALL)),
+            "A's delay ends later"
+        );
+        let both_listed = HashMap::from([(movie(SKYFALL), None), (movie(SPECTRE), None)]);
+        assert_eq!(
+            named(&both_listed),
+            Some(movie(SKYFALL)),
+            "as long, so the first by hash"
+        );
+    }
+
+    /// Rule 57: a title stays with its set only while a title of the set is kept at `at`, the
+    /// moment the caller asks about: for a title with a leaving time, when its own delay runs out.
+    /// Of two titles of one set taken off their lists at different times, the one whose delay ends
+    /// first stays with the other; the other is kept by nothing when its own delay ends.
+    #[test]
+    fn a_title_stays_with_its_set_only_while_a_title_of_it_is_kept_at_the_time_asked() {
+        let records = records(vec![(
+            "set",
+            set(Origin::AddedDirectly, vec![skyfall(), quantum()]),
+        )]);
+        let torrents = TorrentsByTitle::new(&records, &hashes(&["set"]));
+        let kept = HashMap::from([(movie(SKYFALL), Some(2_000)), (movie(QUANTUM), Some(3_000))]);
+        assert_eq!(
+            stays_with(&movie(SKYFALL), &torrents, &kept, 2_000).and_then(|set| set.named),
+            Some(movie(QUANTUM))
+        );
+        assert_eq!(stays_with(&movie(QUANTUM), &torrents, &kept, 3_000), None);
+        let together =
+            HashMap::from([(movie(SKYFALL), Some(2_000)), (movie(QUANTUM), Some(2_000))]);
+        assert_eq!(
+            stays_with(&movie(SKYFALL), &torrents, &together, 2_000),
+            None
+        );
+        assert_eq!(
+            stays_with(&movie(QUANTUM), &torrents, &together, 2_000),
+            None
+        );
+        assert_eq!(
+            stays_with(&movie(QUANTUM), &torrents, &kept, 1_000),
+            None,
+            "a title kept at the time asked stays with nothing"
+        );
+    }
+
+    /// Rule 6: a set whose files are placed counts for each of its films while DMM still checks
+    /// it, as the tree already serves them all, so it keeps its other films as it does once it is
+    /// in.
+    #[test]
+    fn a_placed_set_still_being_checked_keeps_its_films_as_a_settled_one_does() {
+        let listed = HashMap::from([(movie(SKYFALL), None)]);
+        for status in [OwnedStatus::Pending, OwnedStatus::Verified] {
+            let records = records(vec![(
+                "set",
+                TorrentRecord {
+                    status,
+                    ..set(Origin::Fetched, vec![skyfall(), quantum()])
+                },
+            )]);
+            let torrents = TorrentsByTitle::new(&records, &hashes(&["set"]));
+            assert_eq!(
+                stays_with(&movie(QUANTUM), &torrents, &listed, 0).and_then(|set| set.named),
+                Some(movie(SKYFALL)),
+                "{status:?}"
+            );
+        }
     }
 
     #[test]

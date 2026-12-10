@@ -55,6 +55,6 @@ test('without the script, the same two presses send the form twice', async ({ pa
   await signIn(context, s, 'admin');
   await page.route('**/ui/static/app.js*', (route) => route.abort());
   await page.goto(at(s, '/ui/library'));
-  const posts = await pressTwice(page, s.titles.collection.name);
+  const posts = await pressTwice(page, s.titles.in_a_set.name);
   expect(posts).toEqual([at(s, '/ui/list/add'), at(s, '/ui/list/add')]);
 });

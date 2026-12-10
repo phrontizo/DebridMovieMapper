@@ -204,7 +204,7 @@ test('the pages load and the switch that needs the script is absent', async ({ p
 
 test('a form posts and redirects', async ({ page, context }) => {
   await signIn(context, s, 'admin');
-  const name = s.titles.collection.name;
+  const name = s.titles.in_a_set.name;
   await page.goto(at(s, '/ui/library'));
   const card = page.locator('article.card').filter({
     has: page.getByRole('heading', { name: new RegExp(`^${name}\\b`) }),
@@ -215,8 +215,8 @@ test('a form posts and redirects', async ({ page, context }) => {
   expect(answer.status()).toBe(303);
   // Back to the library, with what the change did beside it, which the page says (finding 33), at
   // the card the change was made from, which holds the notice (finding 42 of the follow-up).
-  const value = s.titles.collection.path.replace(/^\/ui\/title\/([ms])\/(\d+)$/, '$1.$2');
-  const id = s.titles.collection.path.replace(/^\/ui\/title\/([ms])\/(\d+)$/, 'card-$1-$2');
+  const value = s.titles.in_a_set.path.replace(/^\/ui\/title\/([ms])\/(\d+)$/, '$1.$2');
+  const id = s.titles.in_a_set.path.replace(/^\/ui\/title\/([ms])\/(\d+)$/, 'card-$1-$2');
   expect(answer.headers().location).toBe(`/ui/library?did=added&title=${value}#${id}`);
   await expect(page).toHaveURL(at(s, `/ui/library?did=added&title=${value}#${id}`));
   await expect(card.getByRole('status')).toHaveText(`${name} is on your list.`);

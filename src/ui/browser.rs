@@ -982,8 +982,6 @@ fn video(id: u32, path: String, bytes: u64) -> crate::rd_client::TorrentFile {
 struct Copy {
     status: OwnedStatus,
     provides: Vec<(u32, u32)>,
-    /// Its files; with none given, one film file, or one file for each episode it provides.
-    files: Vec<crate::rd_client::TorrentFile>,
     listed: bool,
     origin: Origin,
 }
@@ -994,14 +992,14 @@ impl Copy {
         Copy {
             status: OwnedStatus::Verified,
             provides: Vec::new(),
-            files: Vec::new(),
             listed: true,
             origin: Origin::AddedDirectly,
         }
     }
 }
 
-/// Put `copy` of `title`, known as `name`, in the library.
+/// Put `copy` of `title`, known as `name`, in the library, with one film file, or one file for each
+/// episode it provides.
 async fn hold(store: &Store, title: (MediaType, u64), name: &str, copy: Copy, now: u64) {
     let hash = hash_of(&title);
     let release = format!("{}.1080p.BluRay.x264", name.replace(' ', "."));
@@ -1011,9 +1009,7 @@ async fn hold(store: &Store, title: (MediaType, u64), name: &str, copy: Copy, no
         media_type: title.0.clone(),
         external_id: Some(format!("tmdb:{}", title.1)),
     };
-    let files = if !copy.files.is_empty() {
-        copy.files
-    } else if title.0 == MediaType::Movie {
+    let files = if title.0 == MediaType::Movie {
         vec![video(1, format!("/{release}.mkv"), 8_000_000_000)]
     } else {
         (1..)
@@ -1065,6 +1061,54 @@ async fn hold(store: &Store, title: (MediaType, u64), name: &str, copy: Copy, no
             .await
             .unwrap();
     }
+}
+
+/// Put in the library a set the debrid service lists: one torrent DMM fetched for the first of
+/// `films`, each `(TMDB id, name, year)`, that holds them all, each in a 1080p BluRay file of its
+/// own.
+async fn hold_set(store: &Store, films: &[(u64, &str, &str)]) {
+    use crate::torrents::fixtures::{fetched, film, film_file};
+    let hash = hash_of(&(MediaType::Movie, films[0].0));
+    let path = |name: &str, year: &str| {
+        format!(
+            "/Lighthouse.Trilogy/{}.{year}.1080p.BluRay.x264.mkv",
+            name.replace(' ', ".")
+        )
+    };
+    let titles: Vec<_> = films
+        .iter()
+        .map(|(id, name, year)| film(*id, name, year))
+        .collect();
+    let files = films
+        .iter()
+        .map(|(id, name, year)| crate::torrents::FileRecord {
+            quality: Some(hd()),
+            ..film_file(&path(name, year), 8_000_000_000, *id)
+        })
+        .collect();
+    store
+        .put_torrent(hash.clone(), fetched(&titles[0], titles.clone(), files))
+        .await
+        .unwrap();
+    let videos: Vec<_> = (1..)
+        .zip(films)
+        .map(|(n, (_, name, year))| video(n, path(name, year), 8_000_000_000))
+        .collect();
+    let info = crate::rd_client::TorrentInfo {
+        id: format!("id-{hash}"),
+        hash: hash.clone(),
+        filename: "Lighthouse.Trilogy.1080p.BluRay.x264".into(),
+        bytes: videos.iter().map(|f| f.bytes).sum(),
+        status: "downloaded".into(),
+        progress: 100.0,
+        files: videos,
+        ..Default::default()
+    };
+    // The listing is cached as the scan caches it; the record above already names its titles.
+    store
+        .put_infos(vec![(format!("id-{hash}"), info)])
+        .await
+        .unwrap();
 }
 
 /// Every episode of `seasons`, each `(season, episodes in it)`.
@@ -1308,36 +1352,30 @@ async fn household_of(jellyfin: bool) -> Scenario {
     list(&store, &alex, &kept, EntryOrigin::Ui, true, ago(40)).await;
     titles.insert("kept".into(), title_json(&kept, "Evergreen"));
 
-    // A copy that holds several films, on no list.
-    let collection = movie(106);
-    film(
-        106,
-        "The Lighthouse Trilogy",
-        "2001",
-        Some("/lighthouse-trilogy.png"),
-    )
-    .await;
-    let feature = |id, part: &str| {
-        video(
-            id,
-            format!("/Lighthouse.{part}.2001.1080p.BluRay.x264.mkv"),
-            1_500_000_000,
+    // A set of three films DMM fetched for the one James lists; the two that came with it are on
+    // no list, and the set keeps them (rule 57 of the torrent-holds-files design).
+    let set_films = [
+        (106, "The Lighthouse Keeper", "2001"),
+        (116, "Return to the Lighthouse", "2003"),
+        (117, "The Last Lighthouse", "2005"),
+    ];
+    for (id, name, year) in set_films {
+        let poster = format!("/{}.png", name.to_lowercase().replace(' ', "-"));
+        put(
+            movie(id),
+            record(name, year, Some(&poster), Some(imdb_of(id)), now),
         )
-    };
-    hold(
-        &store,
-        collection.clone(),
-        "The Lighthouse Trilogy",
-        Copy {
-            files: vec![feature(1, "One"), feature(2, "Two"), feature(3, "Three")],
-            ..Copy::held()
-        },
-        now,
-    )
-    .await;
+        .await;
+    }
+    hold_set(&store, &set_films).await;
+    list(&store, &james, &movie(106), EntryOrigin::Ui, false, ago(7)).await;
     titles.insert(
-        "collection".into(),
-        title_json(&collection, "The Lighthouse Trilogy"),
+        "set_kept".into(),
+        title_json(&movie(106), "The Lighthouse Keeper"),
+    );
+    titles.insert(
+        "in_a_set".into(),
+        title_json(&movie(116), "Return to the Lighthouse"),
     );
 
     // An item DMM could not identify.
@@ -1602,7 +1640,6 @@ async fn household_of(jellyfin: bool) -> Scenario {
             provides: vec![(1, 1)],
             listed: false,
             origin: Origin::Fetched,
-            ..Copy::held()
         },
         now,
     )
@@ -2118,7 +2155,7 @@ mod tests {
             ("waiting", "Waiting"),
             ("fetching", "Fetching"),
             ("cannot_fetch", "Cannot be fetched"),
-            ("collection", "Collection"),
+            ("in_a_set", "In a set"),
         ] {
             let name = s.json["titles"][key]["name"].as_str().unwrap();
             let card = crate::ui::test_support::card_of(&library, name);
@@ -2336,7 +2373,7 @@ mod tests {
             ">Not found yet<",
             ">Cannot be fetched<",
             ">Waiting<",
-            ">Collection<",
+            ">In a set<",
             ">Unmatched<",
         ] {
             assert!(library.contains(ribbon), "{ribbon}: {library}");
@@ -2359,6 +2396,9 @@ mod tests {
             ("cannot_fetch", &["Alex", "Jo"][..]),
             ("under_way", &["Alex", "Jo"][..]),
             ("leaving", &[][..]),
+            ("in_a_set", &[][..]),
+            // Every listed title has a key, so `listers.spec.js` can match each initial it draws.
+            ("set_kept", &["James"][..]),
             ("search_only", &[][..]),
         ] {
             assert_eq!(s.json["titles"][key]["listers"], json!(listers), "{key}");
@@ -2489,9 +2529,24 @@ mod tests {
                 "It is on a list, so DMM looks for it at its next run.".to_string(),
             ),
             ("kept", "kept forever".to_string()),
+            // A film the set keeps says so as its card does, names the film it stays with, and
+            // its copy's line says it came in the set DMM fetched for that film (rules 57 and 58).
             (
-                "collection",
-                "Collection: several films in one, so it stays".to_string(),
+                "in_a_set",
+                r#"<p class="status">In a set with The Lighthouse Keeper, so it stays</p>"#
+                    .to_string(),
+            ),
+            (
+                "in_a_set",
+                "It is on no list, but stays: it is part of a set with The Lighthouse Keeper, and \
+                 leaves when that does."
+                    .to_string(),
+            ),
+            (
+                "in_a_set",
+                "<li>Film · 1080p BluRay · part of a set of 3 films · came with The Lighthouse \
+                 Keeper</li>"
+                    .to_string(),
             ),
             // Missed twice, the last a day ago: searched again in six days (finding 37 of the
             // follow-up).

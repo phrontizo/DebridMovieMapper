@@ -33,9 +33,20 @@ A smaller file of a film beside the film's copy does not protect it, a torrent D
 
 `holders` gives the hashes of the counting records that hold a title.
 
+`kept_until` gives the titles `kept_titles` gives, each with when it stops being kept: never while the lists do not change, for a title on a list or waiting for the designated user, and at the end of its delay for one kept by its delay.
+`TorrentsByTitle` indexes the counting torrents in the account by the titles they hold, once for a page, also a placed torrent DMM is still checking (`Pending`), since the tree serves all its titles (rule 6).
+`stays_with` says why a title stays in the library at a given moment although nothing else keeps it (rules 24 and 57).
+It looks among the torrents of the index that hold the title and a title kept at that moment, which the list rule does not remove then.
+A torrent with a title kept while the lists do not change comes first, then the one whose kept titles are kept longest, then the first by hash, so the title it names is kept at least as long as any other that keeps this title.
+It returns a `StaysWith`: `named` is that torrent's one kept title when it holds exactly one, `titles_in_set` how many titles the torrent holds, and `all_films` whether each of them is a film, so a page can say "a set of 24 films" or "a set of 3 titles" (ruling 10 of the plan).
+It gives nothing for a title kept at that moment, and for one no such torrent holds.
+`holds_as_its_own` says whether a record holds a title as its own, so a title's page can tell a copy DMM fetched for that title from one that came with another (rule 58).
+
 A record that is only shown (`TorrentRecord::shown_only`, rule 7) counts for nothing here.
 It keeps no title, makes no title wait for the designated user, is not among a title's holders, and is never named for removal.
 
 `tasks::plan_reconcile_ops` plans the reconcile job's removals with `kept_titles` and `list_rule_removals`, and `tasks::still_due_for_removal` asks them again just before each torrent's deletes.
 `tasks::dedup_owned` gives dedup the titles `kept_titles` names, and `tasks::plan_dedup` leaves out a torrent `protected` names.
 `watchlist::maintain_lists` reads `waiting_for_the_designated_user`, and `setup::gather` reads `only_came_along`.
+The library's cards read `kept_until`, `TorrentsByTitle` and `stays_with` (`ui::model`): a title with a leaving time is asked about at the moment its own delay runs out, when the list rule would remove what holds it, and any other title now (`docs/modules/ui.md`).
+A title's page reads `holders` and `holds_as_its_own` (`ui/pages/title.rs`).

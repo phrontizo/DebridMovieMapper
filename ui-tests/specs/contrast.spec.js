@@ -45,7 +45,7 @@ const RIBBONS = [
   'Fetching',
   'Not found yet',
   'Cannot be fetched',
-  'Collection',
+  'In a set',
   'Unmatched',
   'Not in the library',
 ];

@@ -15,7 +15,7 @@ Each table is a page and each row a control.
 "Result" says whether the press did what its words promise, by the check the walk makes for it, whether it was refused for a reason the page gives, or whether it failed.
 A link that leaves the pages is listed with where it leads, and not followed.
 
-45 pages, 658 controls on them, 373 presses.
+45 pages, 664 controls on them, 379 presses.
 
 ## signin
 
@@ -27,7 +27,7 @@ In the `household` scenario, with nobody signed in: 1 control, 1 control pressed
 
 ## library
 
-In the `household` scenario, signed in as the admin: 90 controls, 90 controls pressed here.
+In the `household` scenario, signed in as the admin: 96 controls, 96 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is pressed here for every page of this scenario and person, which draw the same 9 controls.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
@@ -81,6 +81,9 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Link "Paper Kites Waiting" (Paper Kites (2021), hidden from a screen reader) | GET /ui/title/m/103 | 200 | /ui/title/m/103 | "Paper Kites (2021)" | Done: shows the page it names |
 | Link "Paper Kites (2021)" (Paper Kites (2021)) | GET /ui/title/m/103 | 200 | /ui/title/m/103 | "Paper Kites (2021)" | Done: shows the page it names |
 | Button "Add to my list" (Paper Kites (2021)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.103#card-m-103 | "Library"; notice: "Paper Kites is on your list." | Done: says the title is on the list |
+| Link "Return to the Lighthouse In a set" (Return to the Lighthouse (2003), hidden from a screen reader) | GET /ui/title/m/116 | 200 | /ui/title/m/116 | "Return to the Lighthouse (2003)" | Done: shows the page it names |
+| Link "Return to the Lighthouse (2003)" (Return to the Lighthouse (2003)) | GET /ui/title/m/116 | 200 | /ui/title/m/116 | "Return to the Lighthouse (2003)" | Done: shows the page it names |
+| Button "Add to my list" (Return to the Lighthouse (2003)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.116#card-m-116 | "Library"; notice: "Return to the Lighthouse is on your list." | Done: says the title is on the list |
 | Link "Slow Rivers Kept" (Slow Rivers (2022), hidden from a screen reader) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
 | Link "Slow Rivers (2022)" (Slow Rivers (2022)) | GET /ui/title/s/202 | 200 | /ui/title/s/202 | "Slow Rivers (2022)" | Done: shows the page it names |
 | Button "Keep forever" (Slow Rivers (2022)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=s.202#card-s-202 | "Library"; notice: "Slow Rivers is kept forever." | Done: says the title is kept forever |
@@ -98,9 +101,12 @@ Its frame, the navigation with "Sign out" and the footer, is pressed here for ev
 | Link "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every…" (The Extraordinarily Long and Winding Chronicle of the Family…, hidden from a screen reader) | GET /ui/title/m/107 | 200 | /ui/title/m/107 | "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives (2017)" | Done: shows the page it names |
 | Link "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every…" (The Extraordinarily Long and Winding Chronicle of the Family…) | GET /ui/title/m/107 | 200 | /ui/title/m/107 | "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives (2017)" | Done: shows the page it names |
 | Button "Add to my list" (The Extraordinarily Long and Winding Chronicle of the Family…) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.107#card-m-107 | "Library"; notice: "The Extraordinarily Long and Winding Chronicle of the Family Who Recorded Every Single Evening of Their Lives is on your list." | Done: says the title is on the list |
-| Link "The Lighthouse Trilogy Collection" (The Lighthouse Trilogy (2001), hidden from a screen reader) | GET /ui/title/m/106 | 200 | /ui/title/m/106 | "The Lighthouse Trilogy (2001)" | Done: shows the page it names |
-| Link "The Lighthouse Trilogy (2001)" (The Lighthouse Trilogy (2001)) | GET /ui/title/m/106 | 200 | /ui/title/m/106 | "The Lighthouse Trilogy (2001)" | Done: shows the page it names |
-| Button "Add to my list" (The Lighthouse Trilogy (2001)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.106#card-m-106 | "Library"; notice: "The Lighthouse Trilogy is on your list." | Done: says the title is on the list |
+| Link "The Last Lighthouse In a set" (The Last Lighthouse (2005), hidden from a screen reader) | GET /ui/title/m/117 | 200 | /ui/title/m/117 | "The Last Lighthouse (2005)" | Done: shows the page it names |
+| Link "The Last Lighthouse (2005)" (The Last Lighthouse (2005)) | GET /ui/title/m/117 | 200 | /ui/title/m/117 | "The Last Lighthouse (2005)" | Done: shows the page it names |
+| Button "Add to my list" (The Last Lighthouse (2005)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.117#card-m-117 | "Library"; notice: "The Last Lighthouse is on your list." | Done: says the title is on the list |
+| Link "The Lighthouse Keeper" (The Lighthouse Keeper (2001), hidden from a screen reader) | GET /ui/title/m/106 | 200 | /ui/title/m/106 | "The Lighthouse Keeper (2001)" | Done: shows the page it names |
+| Link "The Lighthouse Keeper (2001)" (The Lighthouse Keeper (2001)) | GET /ui/title/m/106 | 200 | /ui/title/m/106 | "The Lighthouse Keeper (2001)" | Done: shows the page it names |
+| Button "Add to my list" (The Lighthouse Keeper (2001)) | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/library?did=added&title=m.106#card-m-106 | "Library"; notice: "The Lighthouse Keeper is on your list." | Done: says the title is on the list |
 | Link "The Quiet Harbour" (The Quiet Harbour (2019), hidden from a screen reader) | GET /ui/title/m/101 | 200 | /ui/title/m/101 | "The Quiet Harbour (2019)" | Done: shows the page it names |
 | Link "The Quiet Harbour (2019)" (The Quiet Harbour (2019)) | GET /ui/title/m/101 | 200 | /ui/title/m/101 | "The Quiet Harbour (2019)" | Done: shows the page it names |
 | Button "Keep forever" (The Quiet Harbour (2019)) | POST /ui/list/keep (media_type, tmdb_id, keep, back) | 303, 200 | /ui/library?did=kept&title=m.101#card-m-101 | "Library"; notice: "The Quiet Harbour is kept forever." | Done: says the title is kept forever |
@@ -352,15 +358,15 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Remove" (On your list since {date}, added here.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/105?did=removed&title=m.105 | "Evergreen (2012)"; notice: "Evergreen is off your list." | Done: says the title is off the list |
 | Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/105?did=added&title=m.105&user=James | "Evergreen (2012)"; notice: "Evergreen is on James's list." | Done: says the title is on the list |
 
-## title-collection
+## title-in-a-set
 
 In the `household` scenario, signed in as the admin: 11 controls, 2 controls pressed here.
 Its frame, the navigation with "Sign out" and the footer, is the same 9 controls as on `library`, where they were pressed.
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
-| Button "Add to my list" | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/title/m/106?did=added&title=m.106 | "The Lighthouse Trilogy (2001)"; notice: "The Lighthouse Trilogy is on your list." | Done: says the title is on the list |
-| Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/106?did=added&title=m.106&user=James | "The Lighthouse Trilogy (2001)"; notice: "The Lighthouse Trilogy is on James's list." | Done: says the title is on the list |
+| Button "Add to my list" | POST /ui/list/add (media_type, tmdb_id, back) | 303, 200 | /ui/title/m/116?did=added&title=m.116 | "Return to the Lighthouse (2003)"; notice: "Return to the Lighthouse is on your list." | Done: says the title is on the list |
+| Button "Add" (Who lists it) | POST /ui/list/add (media_type, tmdb_id, back, user_id) | 303, 200 | /ui/title/m/116?did=added&title=m.116&user=James | "Return to the Lighthouse (2003)"; notice: "Return to the Lighthouse is on James's list." | Done: says the title is on the list |
 
 ## title-long-name
 

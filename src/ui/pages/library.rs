@@ -414,6 +414,77 @@ mod tests {
             .collect()
     }
 
+    /// Rule 57: a film on no list that a set keeps is not leaving, so the Leaving filter leaves it
+    /// out, also while its own removal delay runs, and its card says why it stays.
+    #[tokio::test]
+    async fn the_leaving_filter_leaves_out_a_film_its_set_keeps() {
+        use crate::torrents::fixtures::{fetched, film, film_file};
+        let f = fixture(None).await;
+        seed(&f).await;
+        let alpha = film(1, "Alpha", "2010");
+        let echo = film(5, "Echo", "2011");
+        title(&f.store, MediaType::Movie, 5, "Echo", None).await;
+        let files = vec![
+            film_file("Alpha.mkv", 8_000_000_000, 1),
+            film_file("Echo.mkv", 8_000_000_000, 5),
+        ];
+        hold_torrent(
+            &f.store,
+            &hash(50),
+            fetched(&alpha, vec![alpha.clone(), echo], files),
+        )
+        .await;
+        f.store
+            .set_leaving_if_unlisted(vec![(MediaType::Movie, 5)], crate::now_unix_secs())
+            .await
+            .unwrap();
+
+        let (_, leaving) = f.get("/ui/library?show=leaving").await;
+        assert!(leaving.contains("Charlie"), "{leaving}");
+        assert!(!leaving.contains("Echo"), "{leaving}");
+        let (_, all) = f.get("/ui/library").await;
+        let echo = card_of(&all, "Echo");
+        assert!(
+            echo.contains(r#"<p class="reason">In a set with Alpha, so it stays</p>"#),
+            "{echo}"
+        );
+        assert!(echo.contains(">In a set</span>"), "{echo}");
+        assert_wording(&all);
+    }
+
+    /// Rules 24 and 57: the films of a set that all leave their lists at once are under the
+    /// Leaving filter, since nothing then keeps the set.
+    #[tokio::test]
+    async fn a_set_whose_films_all_leave_is_under_the_leaving_filter() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let f = fixture(None).await;
+        seed(&f).await;
+        for (id, name) in [(5, "Echo"), (6, "Foxtrot")] {
+            title(&f.store, MediaType::Movie, id, name, None).await;
+        }
+        let set = added_directly(
+            vec![film(5, "Echo", "2011"), film(6, "Foxtrot", "2012")],
+            vec![
+                film_file("Echo.mkv", 8_000_000_000, 5),
+                film_file("Foxtrot.mkv", 8_000_000_000, 6),
+            ],
+        );
+        hold_torrent(&f.store, &hash(51), set).await;
+        f.store
+            .set_leaving_if_unlisted(
+                vec![(MediaType::Movie, 5), (MediaType::Movie, 6)],
+                crate::now_unix_secs(),
+            )
+            .await
+            .unwrap();
+
+        let (_, leaving) = f.get("/ui/library?show=leaving").await;
+        for name in ["Charlie", "Echo", "Foxtrot"] {
+            assert!(leaving.contains(name), "{name}: {leaving}");
+        }
+        assert!(!leaving.contains("In a set"), "{leaving}");
+    }
+
     #[tokio::test]
     async fn the_library_page_lists_every_title_and_the_filters_narrow_it() {
         let f = fixture(None).await;

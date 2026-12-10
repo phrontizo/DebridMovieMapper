@@ -665,17 +665,28 @@ The links read "All", "Films", "Shows", "On my list" and "Leaving", and the valu
 A page with no title says why in a sentence of its own for its filter, with "Search" a link to `/ui/search` where a search is the next step: "The library is empty. Search for a film or show to add it to your list.", "The library holds no films. Search for a film to add it to your list.", "The library holds no shows. Search for a show to add it to your list.", "Nothing is on your list yet. Search for a film or show to add it." or "Nothing is leaving the library." (`Filter::empty`).
 Every signed-in user sees every title and who lists it.
 `model::load_library` reads the lists with `Store::list_snapshot`, so a failed read gives a 503 page ("The library could not be read. Try again.") and no card, never titles shown as on no list.
-It reads the library for the signed-in user at the request's time, and reads each table it needs once, whatever the number of titles: the lists, the viewer's watch state (`Store::watch_of_user`), the owned records, the title records, the fetch misses, the identifications and the users.
+It reads the library for the signed-in user at the request's time, and reads each table it needs once, whatever the number of titles: the lists, the viewer's watch state (`Store::watch_of_user`), the torrent records, the title records, the fetch misses, the identifications and the users.
 A library page of a few hundred titles therefore makes seven store reads, and no card makes one of its own.
 The Finished titles page, which draws no card, reads the library without the watch state (`model::load_library_without_progress`), and the search page with nothing searched for reads it only for the notice of a list change its address carries, and draws the form with no notice when that read fails.
 When the viewer's watch state cannot be read, `load_library` logs the failure at warn and reads the rest (`Library::progress_read` is then false): no card carries a progress line, the line under it or what orders it inside a group, My watchlist draws its titles in one list (below), and a title's page leaves out the viewer's line.
 The page lists every title the library holds and every listed title, plus the items the library could not identify.
+Those items are the torrents the debrid service lists whose record holds no title (rule 7 of the torrent-holds-files design), one item for each torrent, named as the listing names it; a record whose torrent the listing no longer shows is not an item.
+A title's copies are the counting torrents that hold it (`TorrentRecord::copy_of`), each with the quality of its own copy of the title, so the films of one set each show their own quality.
 A title with no title record is named as one of its copies was identified, as the setup table does, and "Title not known yet" (`titles::UNKNOWN_TITLE`, which `model` uses) when there is nothing, never by its TMDB number.
 The watchlist's left lines, the finished titles table and a title's page name such a title the same way.
 
 `model::status_of` gives each title one status, the first rule that matches.
-A title on no list is a collection, then leaving, then not in the library.
-Only a movie title can be a collection: a show held as a season pack of large episode files is leaving like any other show.
+A title on no list is in a set, then leaving, then not in the library.
+It is in a set (`CardStatus::InASet`) when a counting torrent in the account holds it and a title that is still kept when the title's own delay runs out, or now for a title with no leaving time (`keeping::stays_with`, rules 24 and 57 of the torrent-holds-files design), since the list rule removes no such torrent then.
+This comes before "Leaving".
+So a title in its delay whose set holds a listed title, or a title that left its last list later, says it stays and gives no day it will not leave on.
+The films of a set that all left their lists together are each "Leaving" on their day, since nothing then keeps the set, and of two that left on different days, the earlier says it stays with the later.
+A torrent that holds more than one title is "a set", and a show held as a season pack is one title, so no set keeps it.
+A set whose files are placed counts for every title it holds while DMM still checks it (`Pending`), as the tree already serves them all (rule 6): a listed title it holds that has no settled copy and no search on record that found nothing is "Fetching", and a title that came along in it stays with it as with a set that is in.
+A title that waits for the designated user is never in a set: it is being added to a list (below).
+Its card reads "In a set with Quantum of Solace, so it stays" when the set holds exactly one kept title and the library knows its name, which the card carries (`Card::set_with`), and otherwise gives the set's size: "In a set of 24 films, so it stays", or "In a set of 3 titles, so it stays" when the set holds a show (`model::in_a_set_line`).
+When several sets keep the title, a set that holds a title on a list or waiting for the designated user comes first, then the set whose kept titles are kept longest, then the order by hash, so the title it names is kept at least as long as any other that keeps this one.
+The torrents in the account are indexed by the titles they hold once for the page (`keeping::TorrentsByTitle`).
 A listed title with no available copy is, in this order:
 "Cannot be fetched" (`CannotBeFetched`) when the library holds no copy of it and a run found it has no IMDB id (a mark, `FetchMiss::no_imdb_id`, on the movie's slot or any of the show's episodes, finding 34 of the follow-up), or when no slot of the title holds a miss or a mark and its stored record says TMDB gives it no IMDB id (`titles::says_no_imdb_id`, finding 49);
 "Not found yet" (`NotFoundYet`) when a search missed (a fetch miss for the movie, or for any of the show's episodes);
@@ -686,11 +697,11 @@ Any other listed title is kept when a user keeps it forever, and listed otherwis
 It reads the title records it already reads for the cards for the second case of "Cannot be fetched", and writes nothing for it (`a_listed_title_whose_record_tmdb_gave_without_an_imdb_id_cannot_be_fetched`).
 For a film, when that try falls on a later day than the page's, by the clock `short_date` writes (`model::on_a_later_day`), "Not found yet" carries it (`NotFoundYet { again }`); on the day itself, when the day cannot be told, or when the try was due before, it carries none.
 A show's never carries one: the episode monitor goes on to a show's episodes no search has missed yet, which it can search sooner than any of its misses says, so only a film's one miss is its next search (fix round 1, P-I1).
-A title in the library that is on no list, has no leaving time and is not a collection is `Listed` with "Being added to a list".
+A title in the library that is on no list, has no leaving time and is in no set is `Listed` with "Being added to a list".
 That lasts until the next list maintenance gives the title to a user or starts it leaving.
-A title that only came along inside a torrent DMM fetched for another title keeps that status, since the list maintenance gives it to nobody (rule 27 of the torrent-holds-files design).
-The owned records and the identifications are read without a failure signal: when a read fails, it logs an error and returns nothing.
-Listed titles then show as "Waiting", and a collection that has a leaving time shows as leaving; the list rule removes its torrent once no title the torrent holds is kept (`keeping.md`).
+A title that only came along in a set DMM fetched for another title goes on nobody's list (rule 27); it shows "Being added to a list" only after that other title has run out its delay and before the list rule removes the set, or while the listing does not show the set.
+The torrent records and the identifications are read without a failure signal: when a read fails, it logs an error and returns nothing.
+When the records cannot be read, listed titles show as "Waiting" and a title on no list has no card; when the identifications cannot be read, no torrent counts as in the account, so a listed title with a copy shows as "Fetching" and a title on no list is shown as if no set held it.
 The viewer's watch state is read with a failure signal (`Store::watch_of_user`), which a row of theirs that does not decode sets off too, so a state that was not read is never taken for one with nothing watched.
 A copy is available when it is checked (`Verified`) and the provider listing still holds it, which the persisted identifications show.
 `model::reason_text` writes the sentence for each status, and the first name in a card's `lister_names` is the viewer's when they list the title.
@@ -726,7 +737,7 @@ The grid shows the reason, small and dimmed as in the rows, since it names who l
 In the rows the small poster starts at the top of the row's text (`align-items: start`), however many lines the text has.
 A card with no reason, a plain title on My watchlist that nobody else lists, goes from the lines under its name to its buttons, which keep their own space above them.
 The initials repeat the names at a glance: each is a letter in a circle with no `title`, in a line marked `aria-hidden="true"`, so a screen reader reads the names once, in the reason.
-A ribbon takes its state's colour, the same everywhere: "Kept" the good colour, "Leaving 3 Dec" the caution colour, "Not found yet" and "Cannot be fetched" the problem colour, since both say that a listed title has no copy and DMM is not getting one, and "Fetching" the accent, while "Waiting", "Collection", "Unmatched" and "Not in the library" state a plain fact and are neutral.
+A ribbon takes its state's colour, the same everywhere: "Kept" the good colour, "Leaving 3 Dec" the caution colour, "Not found yet" and "Cannot be fetched" the problem colour, since both say that a listed title has no copy and DMM is not getting one, and "Fetching" the accent, while "Waiting", "In a set", "Unmatched" and "Not in the library" state a plain fact and are neutral.
 The poster of a title the viewer lists has a one-pixel outline in the accent, two pixels off the poster so that a band of the page lies between them, in the library and the search results; My watchlist, whose page is a `.watchlist`, draws none, since every card there is the viewer's.
 It is half as wide as the focus ring, so a poster is not taken for the thing that has the focus, and the name stands 0.75 rem below the poster, so its focus ring keeps at least 0.25 rem, a step of the spacing scale, from the outline.
 A card of a title the viewer lists has two more lines, straight under the name: the viewer's progress (`Card::progress`, below), and then, for a show, where the viewer stopped or what is coming (`Card::coming`, from `model::coming_line`).
@@ -909,7 +920,7 @@ Each line names the title, says "You removed it on 20 Nov." or "You finished it 
 |---|---|---|
 | Another user lists it | "It stays, because it is on Alex's list." | no |
 | On no list, with a leaving time | "It is on no list and leaves on 3 Dec." | yes |
-| A collection on no list | "It is on no list, but stays because it holds several films." | no |
+| On no list, kept by its set (rule 57) | "It is on no list, but stays: it is part of a set with Quantum of Solace, and leaves when that does.", or, when the set holds several kept titles or the kept one's name is not known, "It is on no list, but stays: it is part of a set of 24 films, and leaves once none of them is on a list." (`model::in_a_set_sentence`) | no |
 | Neither listed nor in the library | "It is no longer in the library." | yes |
 | In the library on no list, with no leaving time yet | "It is on no list." | yes |
 
@@ -972,14 +983,19 @@ A line's buttons stand 0.5 rem apart, and from its words, as a card's do.
 An admin also gets a form that puts the title on the list of another user who does not list it, chosen from a drop-down: "Add to the list of", a select as wide as the longest name, and "Add", in one row (`.box .add-for`), the select and the button one height.
 The list routes refuse a user who is not an admin and names someone else, whatever the page shows.
 
-"What the library holds" has one line per owned copy, the best first by `release::quality_rank`.
-A movie copy reads "Film · 4K Remux · fetched for a list", and a show copy "13 episodes, seasons 1 to 2 · 1080p BluRay".
+"What the library holds" has one line per copy, the best first by `release::quality_rank`: one for each counting torrent that holds the title, read from the torrent records, with the quality of that torrent's own copy of the title (`TorrentRecord::quality_of`).
+A placed set DMM is still checking gives a line on the page of each title it holds, ending "being fetched".
+A movie copy reads "Film · 4K Remux · fetched for a list", and a show copy "13 episodes, seasons 1 to 2 · 1080p BluRay · added directly".
 A show copy's episodes are the ones `tasks::group_owned` counts for its record: its `provides`, else its request's episode.
 One episode reads "1 episode, season 3", and a copy with none known reads "Episodes not known".
-A copy with `Origin::Fetched` was "fetched for a list", and once it is in (`Verified`) its line says so; one added directly ends its line after the quality (finding 38 of the follow-up).
-The line names nobody as the one who brought the copy, since the record holds only whether DMM fetched it.
+A copy whose torrent holds more than one title then says "part of a set of 24 films", or "part of a set of 3 titles" when the set holds a show (rule 58 of the torrent-holds-files design, ruling 10 of its plan); the number counts every title the torrent holds.
+Once the copy is in (`Verified`), the line ends with how its torrent arrived (rule 58): "fetched for a list" when DMM fetched it for this title (`keeping::holds_as_its_own`), "came with Quantum of Solace" when DMM fetched it for another title, named as that title's card names it, and "added directly" when it was added at the debrid service.
+A fetched torrent whose record names no title it holds as the one it was fetched for reads "came with another title".
+Whether DMM fetched a torrent is read from its origin alone (ruling 14), so a torrent added directly whose record names an episode, as a move writes one, still reads "added directly".
+A copy in a set therefore reads "Film · 1080p BluRay · part of a set of 24 films · came with Quantum of Solace" or "Film · 1080p BluRay · part of a set of 24 films · added directly".
+The line names nobody as the one who brought the copy.
 A copy with no recorded quality is "Unknown quality".
-A `Pending` copy adds " · being fetched", and " · being fetched (42%)" when the fetch engine's last scan saw it still downloading at 42.9 percent (`AcquisitionEngine::download_progress`, by the copy's hash), in place of "fetched for a list", so a line does not say "fetched" twice: "1 episode, season 1 · 1080p BluRay · being fetched (42%)" (fix round 1, P-M7).
+A `Pending` copy ends " · being fetched", and " · being fetched (42%)" when the fetch engine's last scan saw it still downloading at 42.9 percent (`AcquisitionEngine::download_progress`, by the copy's hash), in place of how it arrived, so a line does not say "fetched" twice: "1 episode, season 1 · 1080p BluRay · being fetched (42%)" (fix round 1, P-M7).
 The figure is rounded down and shown only below 100, and it can be a scan interval old: the page asks the provider nothing.
 A copy the engine has no figure for, such as one the provider already held or one no scan has seen downloading since the service started, reads " · being fetched".
 No line shows a hash or a file name.
@@ -1310,10 +1326,10 @@ The browsers ask for `127.0.0.1`, an IP literal, which the `Host` check always a
 A path outside `/ui` answers 404 there.
 
 The `household` scenario has setup finished and three users: the admin Alex and the members Jo and James, two names with one initial.
-Its library holds a film all three list; one Alex took off their list yesterday, which is on no list and leaving; one Jo listed that the library does not hold yet, which waits for DMM's next run (`waiting`); one a search has not found twice, the last yesterday, so DMM looks again in six days; a show on Alex's list and Jo's with no IMDB id, which the episode monitor marked yesterday, so DMM cannot fetch it (`cannot_fetch`, finding 34 of the follow-up); one Alex keeps forever; a copy that holds three films; an item DMM could not identify; a film with a very long name, one with no poster and one whose poster answers 404.
+Its library holds a film all three list; one Alex took off their list yesterday, which is on no list and leaving; one Jo listed that the library does not hold yet, which waits for DMM's next run (`waiting`); one a search has not found twice, the last yesterday, so DMM looks again in six days; a show on Alex's list and Jo's with no IMDB id, which the episode monitor marked yesterday, so DMM cannot fetch it (`cannot_fetch`, finding 34 of the follow-up); one Alex keeps forever; a set of three films DMM fetched for The Lighthouse Keeper (`set_kept`), which James lists, whose other two films are on no list and stay with it (`in_a_set` is one of them, Return to the Lighthouse); an item DMM could not identify; a film with a very long name, one with no poster and one whose poster answers 404.
 It also holds an ended show Alex had watched to the end before setup put it on Alex's list, as setup writes such an entry, counting from setup, so it stays there and is a row of the Finished titles page; a show under way with 6 of its 12 aired episodes watched, the last an hour ago, so that it comes before the film Alex stopped a day ago under "Continue watching", which Jo lists too and keeps and Alex does not; a running show whose next season has a day; a show whose one copy is still coming in, at 42%, which DMM is fetching (`fetching`); a running show Alex is up to date with, all 9 of its aired episodes watched and the next in three days; a film Alex stopped 40 minutes in; and a film added at the debrid service whose details were never read, on Alex's list with no title record and its copy identified as "Low Tide", so its card, its page and its notices name it by that copy.
 Four more films the library holds are on James's list, named to come after the show under way in the library's order, so that on a desktop's window the library runs to a fourth row of cards and that show's card, in the second row, can be landed on at the scroll's margin (round 1 of task 10).
-Each copy the debrid service lists has its files: one for a film, one for each episode of a show, three for the copy of three films.
+Each copy the debrid service lists has its files: one for a film, one for each episode of a show, three for the set, each placed on its film in the set's torrent record.
 Alex's watchlist has a title in each of its four groups, and an entry in "Left your list in the last 7 days".
 The stub of TMDB finds five titles for "harbour" on its first page and one more film, Harbour Bells, on a second, with TMDB's totals, so the first page of that search draws "Showing 5 of 6 titles that match." and "More results"; it finds none for "zzzz", and refuses "fail" with a 401, which the client does not retry.
 For "harbours" it finds on the first page what it finds for "harbour", with the same totals, and refuses every later page with a 401 at once, so the view of two pages of that search falls back to its first and says "Search got no answer from TMDB for more results. Try again in a minute." above its count (finding 47 of the follow-up); the survey visits that view, `search-more-failing`, so the screenshots, the contrast and the target specs see it.
@@ -1328,7 +1344,7 @@ James has a password of his own and is linked to the account whose name, `Family
 The name has no hyphen or space, so a line can break inside it only where the page allows, and its capitals make it wider than the select's greatest width.
 The stub lists an account for each of the three, that one and `guest`, which is no user's name, so a new user can be linked to it; it answers its id and version 10.10.7, refuses every sign-in, and takes a second over each page of an item listing, so a link, which reads two, waits as it waits on a real server.
 The `setup` scenario is a database in which setup has not started: the settings record an environment with the stubs' connections would seed and a Jellyfin server, as a save of the connection leaves it, and three films in the library with the first read done.
-Its Jellyfin stub, a different one from the household's, lists two accounts, `sam` and `robin`, answers at once, and its item listing has `sam` with the first film, Northern Lights, played.
+Its Jellyfin stub is the household's stub serving other data (`SETUP_JELLYFIN`): it lists two accounts, `sam` and `robin`, answers at once, and its item listing has `sam` with the first film, Northern Lights, played.
 The walk links the admin to `sam` on the admin step, since Jellyfin is now the only source of watch history at setup and the finished titles screen offers a title only to someone who has watched it.
 Walked with its suggestions, setup shows each of its seven screens, and the finished titles screen offers that one film.
 With Jellyfin there, the admin step's form and the users step's "Add user" read Jellyfin's accounts and say so while they wait, so the survey sees all sixteen kinds of form that wait.
@@ -1351,6 +1367,7 @@ The specs check, in each of the four projects, that:
 - a title's page fills its "What can be fetched" box from the fragment route; while the request is held the line reads "Checking what can be fetched…", is `aria-live="polite"` and busy, and shows no link, the answer then takes its place and the busy mark goes, and a request that fails, one answered with 500, one redirected to sign-in because the session ended, and one answered with something that is not the fragment each put the link back, with "DMM could not check. Try again." before it (finding 7, and the small fault the follow-up files under it);
 - on a desktop, an admin's "Add to the list of" is one line: the label, a select narrower than half its box, and the button, one height with the select;
 - a poster whose address fails becomes the plain block with the title's name, on a title's page and on a card;
+- the card and the page of the household's film in a set, which nobody lists, say "In a set with The Lighthouse Keeper, so it stays" under a ribbon "In a set"; the page says under "Who lists it" "It is on no list, but stays: it is part of a set with The Lighthouse Keeper, and leaves when that does.", and its copy's line reads "Film · 1080p BluRay · part of a set of 3 films · came with The Lighthouse Keeper" (rules 57 and 58 of the torrent-holds-files design);
 - a second press of a submit button, while the first form is held on its way, sends no second request, and without `app.js` the same two presses send it twice;
 - "Link", in the household with Jellyfin, is as wide at rest as without the script, and while it waits shows "Saving…", marked as one that cannot be pressed in a form marked busy, as high as before and no narrower, its left edge moved only leftward and by no more than it grew, nothing in its row on another line, on the two desktops no cell of the users table started anywhere else, at least as high as its target, with words of 4.5 to 1 and an edge of 3 to 1 in light and in dark, and with no violation of the content security policy; a `pageshow` whose `persisted` is false leaves it waiting and one whose `persisted` is true puts its own words and width back; a second press sends nothing; the request carries the account chosen; and back in the history the button reads "Link" and sends again (finding 6);
 - on setup's library step, each of the form's two submit buttons is where a press at its middle lands; the one pressed shows "Saving…" and the other keeps its words, both marked and unmoved, a press of the other sends nothing, and the request carries `action=mine` or `action=next`, whichever was pressed; without the script the same two presses send the form twice, once with each value (finding 6);
@@ -1367,7 +1384,7 @@ The specs check, in each of the four projects, that:
 - setup can be walked from its first screen to "Finish setup", after which its admin signs in and lands on My watchlist;
 - a Settings save the page refuses marks the refused field and says why beside it;
 - in light and in dark, the outline of the viewer's own titles in the library is one pixel wide, stands two pixels off the poster in the accent, and My watchlist draws none;
-- in light and in dark, the page of each title that carries a ribbon (leaving, not found yet, cannot be fetched, kept, waiting, fetching, and the collection) carries on its poster the ribbon its card carries, with the same words, fill and colour of its words;
+- in light and in dark, the page of each title that carries a ribbon (leaving, not found yet, cannot be fetched, kept, waiting, fetching, and the film in a set) carries on its poster the ribbon its card carries, with the same words, fill and colour of its words;
 - the search box and its button are one height, and so are the controls of a row form on the users page whose top and bottom overlap, which share a line; on a desktop, in each user's row of the table, every form with a select or a text box has it on one line with its button;
 - a focused card name's ring stands at least 0.25 rem off the outline of the poster above it, in light and in dark;
 - a tick the Settings page refuses has its words and its box's edge in the problem colour, the edge 3 to 1 or more against the page, with the keyboard's focus and without it, and on a phone every switch's box is level with the first line of its words;

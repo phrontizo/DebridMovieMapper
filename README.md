@@ -378,7 +378,9 @@ Every page names DMM: at the start of the bar on a wider screen, at the foot of 
   A card never shows anyone else's progress, and shows none on a title you do not list.
 - A title's page says under its kind how far you have got, when you list the title or have watched any of it.
   It also shows, under "Who lists it", who lists it, since when and how each entry got on its list, then what the library holds and, for a title it does not hold, what can be fetched.
-  A copy still being fetched says so, with how far it had got when the last scan saw it coming in, such as "being fetched (42%)"; once it is in, a copy a list asked for says "fetched for a list".
+  A copy still being fetched says so, with how far it had got when the last scan saw it coming in, such as "being fetched (42%)".
+  Once it is in, a copy says how it arrived: "fetched for a list" when DMM fetched it for this title, "came with Quantum of Solace" when DMM fetched it for another title, and "added directly" when someone added it at the debrid service.
+  A copy whose torrent holds several titles, which the pages call a set, says so first, such as "Film · 1080p BluRay · part of a set of 24 films · came with Quantum of Solace".
   A listed title the library holds no copy of yet says DMM looks for it at its next run, unless a search has already found nothing for it or it has no IMDB id to search by.
   A listed title DMM cannot fetch says so once, under its name, and has no box of what can be fetched.
   A listed title for which DMM's runs have recorded nothing yet, and whose details from TMDB give no IMDB id, is drawn the same way from its first view, and its card says "Cannot be fetched" on every page; a check of what can be fetched that finds no IMDB id draws the page so too.
@@ -439,7 +441,7 @@ Every page names DMM: at the start of the bar on a wider screen, at the foot of 
   A change to a user who has been removed says "That user no longer exists.", and a change to a user whose stored record cannot be read is refused with "That user's record could not be read, so nothing was changed." and changes nothing; the page that asks to confirm removing such a user says "That user's record could not be read." and offers no button.
   An admin who makes themselves a user lands on their own watchlist, which says "You are now a user.".
 
-A title shows one status: on a list, kept forever, leaving on a date, waiting, fetching, not found yet, cannot be fetched, collection or unmatched.
+A title shows one status: on a list, kept forever, leaving on a date, waiting, fetching, not found yet, cannot be fetched, in a set or unmatched.
 "Waiting" means the title is on a list and the library holds no copy yet; DMM looks for it at its next run.
 "Fetching" means a copy is coming in.
 "Not found yet" means the title is on a list and the last search found no usable copy; DMM tries again a day later, then weekly.
@@ -449,7 +451,10 @@ A film whose next search is due today, was due before or falls on a day that can
 A run marks such a title when it tries it; until then every page reads it from the title's details as TMDB gave them, and a title whose details gain an IMDB id says "Waiting" again.
 DMM asks TMDB again a day later, then weekly, and spends none of a run's searches on the title in between.
 "Not found yet" and "Cannot be fetched" are red: a listed title has no copy and DMM is not getting one.
-"Collection" marks a film whose copy holds several films; that copy leaves once none of the titles it holds is on a list or in its removal delay, and a show held as a season pack leaves like any other show.
+"In a set" marks a title on no list that stays because a torrent holding it, a set, also holds a title that is on a list, about to go on the designated user's list, or still in its removal delay at the moment this title would leave.
+The card of such a title names the title that keeps it, "In a set with Quantum of Solace, so it stays", or gives the set's size when the set holds several such titles, "In a set of 24 films, so it stays" (or "of 3 titles" when the set holds a show).
+Its page says it leaves when that title does, or once none of them is on a list.
+When every title of a set has left the lists, those that left last are leaving on the day their delay runs out, and the others say they stay in the set until then.
 "Unmatched" marks something DMM could not identify, which it leaves alone.
 
 ### How a title gets on and off a list

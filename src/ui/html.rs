@@ -112,7 +112,7 @@ pub(crate) fn ribbon_mark(status: &CardStatus, hidden: bool) -> Markup {
 }
 
 /// The ribbon over a poster: its text and the style class that colours it. A plain listed title
-/// has none. "Waiting" states a plain fact, as "Collection" does, and takes the neutral class;
+/// has none. "Waiting" states a plain fact, as "In a set" does, and takes the neutral class;
 /// "Cannot be fetched" takes the problem colour of "Not found yet", since both say that a listed
 /// title has no copy and DMM is not getting one (findings 34 and 37 of the follow-up).
 fn ribbon(status: &CardStatus) -> Option<(String, &'static str)> {
@@ -124,7 +124,7 @@ fn ribbon(status: &CardStatus) -> Option<(String, &'static str)> {
         CardStatus::Fetching => ("Fetching".to_string(), "fetch"),
         CardStatus::NotFoundYet { .. } => ("Not found yet".to_string(), "miss"),
         CardStatus::CannotBeFetched => ("Cannot be fetched".to_string(), "miss"),
-        CardStatus::Collection => ("Collection".to_string(), "other"),
+        CardStatus::InASet(_) => ("In a set".to_string(), "other"),
         CardStatus::Unmatched => ("Unmatched".to_string(), "other"),
         CardStatus::NotInLibrary => ("Not in the library".to_string(), "other"),
     })
@@ -459,7 +459,8 @@ pub(crate) mod wording {
     /// that a download, in any form (finding 38 of the follow-up). `names` are the names this page may use
     /// although they are, or hold, one of those words, such as TorBox and Real-Debrid on the
     /// Settings page ([`SETTINGS_NAMES`]) or DebridMovieMapper on the About page
-    /// ([`ABOUT_NAMES`]); every other page passes none.
+    /// ([`ABOUT_NAMES`]); every other page passes none. A torrent of several titles is "a set", and
+    /// a page never calls one a collection (rule 57 of the torrent-holds-files design).
     pub(crate) fn breaks_naming(body: &str, names: &[&str]) -> Vec<String> {
         let text = readable(body);
         let named = names.iter().fold(text.to_lowercase(), |text, name| {
@@ -487,6 +488,9 @@ pub(crate) mod wording {
         }
         if Regex::new(r"(?i)\b(we|our)\b").unwrap().is_match(&text) {
             broken.push("says \"we\" or \"our\" where a page says DMM".to_string());
+        }
+        if Regex::new(r"\bcollection").unwrap().is_match(&named) {
+            broken.push("says \"collection\" where a page says \"a set\"".to_string());
         }
         if Regex::new(r"\bUI\b").unwrap().is_match(&text) {
             broken.push("says \"UI\"".to_string());
@@ -587,6 +591,12 @@ pub(crate) mod wording {
             ("Being fetched, 42% downloaded", "download"),
             ("What is available to download", "download"),
             ("Downloads", "download"),
+            // Rule 57 of the torrent-holds-files design: a torrent of several titles is "a set".
+            (
+                "Collection: several films in one, so it stays",
+                "collection",
+            ),
+            ("It holds two collections", "collection"),
         ] {
             let broken = breaks(&format!("<p>{text}</p>"));
             assert!(
@@ -598,7 +608,7 @@ pub(crate) mod wording {
         }
         // A word that holds one of them is not one of them.
         assert_eq!(
-            breaks("<p>Wednesday, an hour, a UI_ALLOWED_HOSTS name</p>"),
+            breaks("<p>Wednesday, an hour, a UI_ALLOWED_HOSTS name, a recollection</p>"),
             Vec::<String>::new()
         );
     }
@@ -622,6 +632,7 @@ mod tests {
             status: CardStatus::Kept,
             lister_names: vec!["Sam".into(), "Jo".into()],
             keeper_names: Vec::new(),
+            set_with: None,
             reason: "On your list and Jo's, kept forever".into(),
             detail: Some("1080p BluRay".into()),
             on_my_list: true,
@@ -1617,8 +1628,13 @@ mod tests {
         // Each status's ribbon takes its state's colour. Findings 34 and 37 of the follow-up:
         // "Cannot be fetched" shares the problem colour with "Not found yet", since both say that
         // a listed title has no copy and DMM is not getting one, and "Waiting" is a plain fact,
-        // neutral, as "Collection" is.
+        // neutral, as "In a set" is.
         let on = 1_765_000_000;
+        let in_a_set = CardStatus::InASet(crate::keeping::StaysWith {
+            named: None,
+            titles_in_set: 3,
+            all_films: true,
+        });
         let mut coloured = 0;
         for (status, token) in [
             (CardStatus::Kept, "--good"),
@@ -1628,7 +1644,7 @@ mod tests {
             (CardStatus::NotFoundYet { again: Some(on) }, "--problem"),
             (CardStatus::CannotBeFetched, "--problem"),
             (CardStatus::Waiting, "--text-dim"),
-            (CardStatus::Collection, "--text-dim"),
+            (in_a_set, "--text-dim"),
             (CardStatus::Unmatched, "--text-dim"),
             (CardStatus::NotInLibrary, "--text-dim"),
         ] {
@@ -1674,7 +1690,14 @@ mod tests {
                 "Not found yet".to_string(),
             ),
             (CardStatus::CannotBeFetched, "Cannot be fetched".to_string()),
-            (CardStatus::Collection, "Collection".to_string()),
+            (
+                CardStatus::InASet(crate::keeping::StaysWith {
+                    named: None,
+                    titles_in_set: 3,
+                    all_films: true,
+                }),
+                "In a set".to_string(),
+            ),
             (CardStatus::Unmatched, "Unmatched".to_string()),
             (CardStatus::NotInLibrary, "Not in the library".to_string()),
         ] {

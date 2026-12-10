@@ -1132,7 +1132,7 @@ code {
   display: none;
 }
 
-/* A ribbon states a plain fact ("Waiting", "Collection", "Unmatched", "Not in the library")
+/* A ribbon states a plain fact ("Waiting", "In a set", "Unmatched", "Not in the library")
    unless its class names a state. On a small poster its words wrap, with as much of the poster at
    its right as at its left. */
 .ribbon {

@@ -205,3 +205,31 @@ test('a poster that fails to load becomes the block with the title', async ({ pa
   await expect(cardPoster.locator('.fallback')).toHaveText(name);
   await expect(cardPoster.locator('img')).toBeHidden();
 });
+
+// Rules 57 and 58 of the torrent-holds-files design. The household holds a set of three films DMM
+// fetched for The Lighthouse Keeper, which James lists. The page of a film of the set that nobody
+// lists says what its card says, that the set keeps it and with which film, says it again as a
+// sentence under "Who lists it", and its copy's line says it is part of the set and came with that
+// film.
+test("a film a set keeps says why it stays, and its copy's line says how it came", async ({ page, context }) => {
+  await signIn(context, s, 'member');
+  const title = s.titles.in_a_set;
+  const stays = 'In a set with The Lighthouse Keeper, so it stays';
+  await page.goto(at(s, '/ui/library'));
+  const card = page.locator('article.card').filter({
+    has: page.getByRole('heading', { name: new RegExp(`^${title.name}\\b`) }),
+  });
+  await expect(card.locator('.reason')).toHaveText(stays);
+  await expect(card.locator('.ribbon')).toHaveText('In a set');
+
+  await page.goto(at(s, title.path));
+  await expect(page.locator('.title-page .status')).toHaveText(stays);
+  await expect(page.locator('.title-page .poster .ribbon')).toHaveText('In a set');
+  await expect(page.locator('section.why li')).toHaveText([
+    'It is on no list, but stays: it is part of a set with The Lighthouse Keeper, and leaves when that does.',
+  ]);
+  const holds = page.locator('section').filter({ has: page.getByRole('heading', { name: 'What the library holds' }) });
+  await expect(holds.getByRole('listitem')).toHaveText([
+    'Film · 1080p BluRay · part of a set of 3 films · came with The Lighthouse Keeper',
+  ]);
+});
