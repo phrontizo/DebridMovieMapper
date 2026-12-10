@@ -924,8 +924,9 @@ impl AcquisitionEngine {
     }
 
     /// Add the release `hash` for `req` and record it `Pending` with `origin` (`acquire` passes
-    /// `Fetched`, a move its item's), `provides` and `quality`, for `observe` to check and settle: the path every fetched copy takes, which
-    /// `acquire` takes for its candidate and `account_move::run_once` for a release it brings over.
+    /// `Fetched`, a move its item's), `provides` and `quality`, for `observe` to check and settle:
+    /// the path every fetched copy takes, which `acquire` takes for its candidate and
+    /// `account_move::run_once` for a release it brings over.
     /// The caller has checked a provider listing first, so that nothing adds a hash already in the
     /// account. The staging intent is claimed before the add; with `recheck_owned`, the store is
     /// asked once more under it whether the hash is owned now, since another stager may have

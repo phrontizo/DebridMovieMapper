@@ -1683,10 +1683,10 @@ fn mirror_quality(
 /// still has no quality ([`Store::set_quality_if_unset`] — atomic, never overwrites).
 ///
 /// It also heals a `Verified` record that was added directly (an account-mirror copy) whose
-/// recorded quality leaves an axis
-/// untagged (a resolution or source tier of 0) that its file names now tag: older builds read no
-/// resolution glued in by underscores (`Movie_2019_2160p_UHD_BluRay`), so such a 2160p copy was
-/// recorded as unknown-lowest, and the upgrade engine would have replaced it with a cached 1080p
+/// recorded quality leaves an axis untagged (a resolution or source tier of 0) that its file
+/// names now tag: older builds read no resolution glued in by underscores
+/// (`Movie_2019_2160p_UHD_BluRay`), so such a 2160p copy was recorded as unknown-lowest, and the
+/// upgrade engine would have replaced it with a cached 1080p
 /// release and deleted it with no `ALLOW_RESOLUTION_DOWNGRADE`. The re-derived quality is written
 /// only when it tags an axis the stored one left at 0 and untags none, through
 /// [`Store::replace_quality_if_eq`] (a compare-and-set against the stored value, so a concurrent
@@ -2538,8 +2538,8 @@ pub(crate) async fn build_acquire_request(
 }
 
 /// An aggregated view of every owned record sharing a `tmdb_id`: all (lowercased) hashes, the
-/// union of owned `(season, episode)` pairs, and the
-/// `media_type` taken from the records' requests. Built by [`group_owned_by_tmdb`].
+/// union of owned `(season, episode)` pairs, and the `media_type` taken from the records'
+/// requests. Built by [`group_owned_by_tmdb`].
 pub(crate) struct OwnedGroup {
     /// Every copy of the title, engine-acquired and account-mirror alike, in hash order. A
     /// removal takes all of them.
@@ -3584,11 +3584,11 @@ async fn start_leaving_if_unlisted_after_fetch(
     }
 }
 
-/// The reconcile job: fetch the listed movies the library lacks or has lost, and remove every copy of a title nobody has listed for
-/// `REMOVAL_DELAY_SECS` (from `run.config`). Idempotent — re-derives every decision from the
-/// store + provider listing each call. Until first-start setup is finished it returns at once. A
-/// listing that cannot be fetched ends the run without action; a removal waits for an idle library
-/// (`execute_remove`) and is retried on a later run.
+/// The reconcile job: fetch the listed movies the library lacks or has lost, and remove every
+/// copy of a title nobody has listed for `REMOVAL_DELAY_SECS` (from `run.config`). Idempotent —
+/// re-derives every decision from the store + provider listing each call. Until first-start setup
+/// is finished it returns at once. A listing that cannot be fetched ends the run without action; a
+/// removal waits for an idle library (`execute_remove`) and is retried on a later run.
 ///
 /// The run first clears the leaving time and fetch misses of each title whose removal is complete
 /// ([`Store::clear_leaving_where_unowned`]); when that fails, the run ends there. Once it finds setup
@@ -5224,9 +5224,9 @@ mod tests {
     /// replace a 2160p film with any cached 1080p release and delete it, with no
     /// `ALLOW_RESOLUTION_DOWNGRADE`. The backfill re-derives such a mirror record's quality when the
     /// file names now tag an axis it left at 0. An engine record (it holds its scraped release's
-    /// quality) and a record whose names still tag nothing new are left alone. An empty-provenance
-    /// record `observe` flagged `unverified` (a dead mirror copy's replacement whose audio could not
-    /// be checked) keeps the flag through the heal, so the upgrade pass still replaces it.
+    /// quality) and a record whose names still tag nothing new are left alone. A record added
+    /// directly that `observe` flagged `unverified` (its audio could not be checked) keeps the
+    /// flag through the heal, so the upgrade pass still replaces it.
     #[tokio::test]
     async fn backfill_owned_quality_heals_a_mirror_quality_left_untagged_by_an_older_parser() {
         use crate::scraper::MediaKind;
@@ -7641,10 +7641,10 @@ mod tests {
     #[test]
     fn dedup_removes_a_worse_duplicate_whatever_way_it_arrived() {
         use crate::scraper::MediaKind;
-        let mut man = dedup_rec(MediaKind::Movie, 1, vec![], Some(10));
-        man.origin = Origin::Fetched;
+        let mut fetched = dedup_rec(MediaKind::Movie, 1, vec![], Some(10));
+        fetched.origin = Origin::Fetched;
         let owned = vec![
-            ("man".to_string(), man),
+            ("fetched".to_string(), fetched),
             (
                 "mir1".to_string(),
                 dedup_rec(MediaKind::Movie, 1, vec![], Some(999)),
@@ -7654,12 +7654,16 @@ mod tests {
                 dedup_rec(MediaKind::Movie, 1, vec![], Some(1)),
             ),
         ];
-        let plans = plan(&owned, &hset(&["man", "mir1", "mir2"]), &hset(&["mir1"]));
+        let plans = plan(
+            &owned,
+            &hset(&["fetched", "mir1", "mir2"]),
+            &hset(&["mir1"]),
+        );
         assert_eq!(plans.len(), 1);
         assert_eq!(plans[0].keep, vec!["mir1"]);
         let mut rm = plans[0].remove.clone();
         rm.sort();
-        assert_eq!(rm, vec!["man", "mir2"]);
+        assert_eq!(rm, vec!["fetched", "mir2"]);
     }
 
     /// Rule 56, for a show: a pack DMM fetched that another pack covers in full is
@@ -7668,10 +7672,10 @@ mod tests {
     #[test]
     fn dedup_removes_a_covered_show_pack_whatever_way_it_arrived() {
         use crate::scraper::MediaKind;
-        let manual_pack = |score| {
-            let mut man = dedup_rec(MediaKind::Series, 1, vec![(1, 1), (1, 2)], Some(score));
-            man.origin = Origin::Fetched;
-            man
+        let fetched_pack = |score| {
+            let mut pack = dedup_rec(MediaKind::Series, 1, vec![(1, 1), (1, 2)], Some(score));
+            pack.origin = Origin::Fetched;
+            pack
         };
         let wide = |score| {
             dedup_rec(
@@ -7681,15 +7685,17 @@ mod tests {
                 Some(score),
             )
         };
-        for (man_score, wide_score, pass) in [(10, 999, "greedy pass"), (999, 10, "second sweep")] {
+        for (fetched_score, wide_score, pass) in
+            [(10, 999, "greedy pass"), (999, 10, "second sweep")]
+        {
             let owned = vec![
-                ("man".to_string(), manual_pack(man_score)),
+                ("fetched".to_string(), fetched_pack(fetched_score)),
                 ("wide".to_string(), wide(wide_score)),
             ];
-            let plans = plan(&owned, &hset(&["man", "wide"]), &hset(&[]));
+            let plans = plan(&owned, &hset(&["fetched", "wide"]), &hset(&[]));
             assert_eq!(plans.len(), 1, "{pass}");
             assert_eq!(plans[0].keep, vec!["wide"], "{pass}");
-            assert_eq!(plans[0].remove, vec!["man"], "{pass}");
+            assert_eq!(plans[0].remove, vec!["fetched"], "{pass}");
         }
     }
 
@@ -7958,7 +7964,7 @@ mod tests {
     }
 
     /// Replay of the 2026-11-11 incident: five titles where the old planner's second sweep deleted a
-    /// BETTER copy because a worse one covered its episodes (the per-title data — provenance,
+    /// BETTER copy because a worse one covered its episodes (the per-title data — origin,
     /// `provides`, recorded quality, served slots — is the live library's at the time, but the
     /// titles, TMDB ids and 8-char hash prefixes are made up, in the same relative order). Under
     /// the quality-first keep-priority and the same-or-better second sweep none of those removals
@@ -7966,8 +7972,7 @@ mod tests {
     #[test]
     fn plan_dedup_incident_replay_keeps_every_better_copy() {
         use crate::scraper::MediaKind::Series;
-        let w = || Origin::Fetched;
-        let i = || Origin::Fetched;
+        let fetched = || Origin::Fetched;
         let mirror = || Origin::AddedDirectly;
         let q = |res: u16, tier: i64, score: i64, unverified: bool| {
             Some(crate::release::QualitySummary {
@@ -7991,7 +7996,7 @@ mod tests {
                     900500,
                     eps(1, 1, 4),
                     q(0, 3_000, 1_003_002, true),
-                    w(),
+                    fetched(),
                 ),
             ),
             (
@@ -8001,7 +8006,7 @@ mod tests {
                     900500,
                     vec![(1, 3)],
                     q(1080, 3_000, 1_118_222, false),
-                    w(),
+                    fetched(),
                 ),
             ),
             (
@@ -8011,7 +8016,7 @@ mod tests {
                     900500,
                     vec![(1, 2)],
                     q(1080, 3_000, 1_118_302, false),
-                    w(),
+                    fetched(),
                 ),
             ),
             (
@@ -8021,7 +8026,7 @@ mod tests {
                     900500,
                     vec![(1, 1)],
                     q(1080, 3_000, 1_118_328, false),
-                    w(),
+                    fetched(),
                 ),
             ),
             // A mirror copy of E01 that had already left the account (absent → ignored).
@@ -8043,7 +8048,7 @@ mod tests {
                     900200,
                     show_b_pack,
                     q(1080, 6_000, 1_122_052, false),
-                    i(),
+                    fetched(),
                 ),
             ),
             (
@@ -8053,14 +8058,14 @@ mod tests {
                     900200,
                     eps(6, 1, 13),
                     q(1080, 8_000, 1_123_016, false),
-                    i(),
+                    fetched(),
                 ),
             ),
             // Show C (tmdb 900100): a WEB copy (resolution untagged) + an untagged .avi pack.
             ("78000000", {
                 let mut all = eps(1, 1, 22);
                 all.extend(eps(2, 1, 13));
-                qrec(Series, 900100, all, q(0, 0, 1_000_022, true), w())
+                qrec(Series, 900100, all, q(0, 0, 1_000_022, true), fetched())
             }),
             (
                 "e4000000",
@@ -8069,7 +8074,7 @@ mod tests {
                     900100,
                     show_c_s1_web,
                     q(0, 3_000, 1_005_022, false),
-                    w(),
+                    fetched(),
                 ),
             ),
             // Show D (tmdb 900400): S03E01–07 1080p WEB + unknown-quality copies.
@@ -8084,7 +8089,7 @@ mod tests {
                     900400,
                     eps(1, 1, 5),
                     q(1080, 0, 1_115_200, false),
-                    i(),
+                    fetched(),
                 ),
             ),
             (
@@ -8094,7 +8099,7 @@ mod tests {
                     900400,
                     vec![(2, 7)],
                     q(1080, 3_000, 1_113_434, false),
-                    i(),
+                    fetched(),
                 ),
             ),
             (
@@ -8104,7 +8109,7 @@ mod tests {
                     900400,
                     vec![(2, 6)],
                     q(1080, 3_000, 1_113_220, false),
-                    i(),
+                    fetched(),
                 ),
             ),
             (
@@ -8114,7 +8119,7 @@ mod tests {
                     900400,
                     eps(3, 1, 8),
                     q(720, 0, 1_079_004, false),
-                    i(),
+                    fetched(),
                 ),
             ),
             (
@@ -8124,14 +8129,20 @@ mod tests {
                     900400,
                     eps(3, 1, 7),
                     q(1080, 3_000, 1_118_022, false),
-                    i(),
+                    fetched(),
                 ),
             ),
             ("90000000", qrec(Series, 900400, vec![], None, mirror())), // absent
             // Show E (tmdb 900300): pre-existing S01 + S03 1080p REMUX + the S01–S03 BluRay pack.
             ("3c000000", {
                 let all: Vec<(u32, u32)> = (1..=3).flat_map(|s| eps(s, 1, 10)).collect();
-                qrec(Series, 900300, all, q(1080, 6_000, 1_121_274, false), i())
+                qrec(
+                    Series,
+                    900300,
+                    all,
+                    q(1080, 6_000, 1_121_274, false),
+                    fetched(),
+                )
             }),
             (
                 "a8000000",
@@ -9019,32 +9030,6 @@ mod reconcile_wanted_tests {
                 tmdb_id: 1,
                 hashes: vec!["eng".into(), "mir".into()],
                 leaving_since: 100,
-            }]
-        );
-    }
-
-    /// A copy DMM fetched has no protection from the lifecycle beyond its title's lists.
-    #[tokio::test]
-    async fn plan_removes_a_fetched_copy_of_an_unlisted_title_too() {
-        let store = mem_store();
-        store
-            .put_owned(
-                "man".into(),
-                owned_record(2, MediaKind::Movie, Origin::Fetched),
-            )
-            .await
-            .unwrap();
-        leaving(&store, (MediaType::Movie, 2), 0).await;
-        identify(&store, &[("t1", "man")]).await;
-        assert_eq!(
-            plan_reconcile_ops(&store, &[torrent("t1", "man")], 1, 0)
-                .await
-                .unwrap(),
-            vec![ReconcileOp::Remove {
-                media_type: MediaType::Movie,
-                tmdb_id: 2,
-                hashes: vec!["man".into()],
-                leaving_since: 0,
             }]
         );
     }
