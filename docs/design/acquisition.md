@@ -19,9 +19,19 @@ The title a fetched torrent's record was fetched for (`Store::authoritative_meta
 
 ## SP3 — Optimistic-add + asynchronous reconcile (always-on robustness + daily quality)
 
-`acquire` now **adds the best candidate optimistically** and records it `Pending` — no synchronous 15s poll, pack-guard, title-validation, or probe.
+`acquire` now **adds the best candidate optimistically** and records it `Pending`, with no synchronous 15s poll, title validation or probe; of the pack guard it keeps only a look at a film release's file list as the add returns it (below).
 `observe` (every scan tick, no scraping) is the resolver: once files appear, the deferred gates run; on pass it marks `Verified`, records `provides` (which `(season, episode)` pairs the hash supplies) and a `quality` summary, and writes `selection` entries; on fail it blacklists the hash and re-scrapes for the next-best candidate.
 Genuinely-dead torrents (provider error status, or no resolution after `ACQUIRE_DEAD_TIMEOUT_SECS`) are reaped and re-scraped.
+
+**What the library holds already, and sets:** `acquire` fetches nothing for a title that a torrent the library holds already holds, whatever that torrent was fetched for, while it is in the account or still coming in (rule 32 of `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`).
+A film is fetched from a release of several films (a set) only once no single-film release is left: none passes the ranking's limits, or each that does was rejected and blacklisted (rule 33).
+A release is taken for a set when its search result names a file inside the torrent whose title differs from the torrent's (`release::search_result_shows_a_set`), or when its whole file list, as the add returns it, holds more than one video of 700 MB or more (rules 35 and 36).
+One found after the add while a single-film release is untried is deleted again, remembered in memory as a set and not blacklisted, and waits as the last resort; one none of whose files is named after the film is never fetched for it.
+A fetched set selects the listed film's file alone (rule 34), so Real-Debrid holds that file only, while TorBox holds every file and the other films come along.
+A candidate whose torrent is already in the account is never added, whatever its record holds (rule 37), and neither is one the library records for another title, gone or still coming in.
+Nothing is added while the listing comes back empty and the scan still holds identifications (`tasks::listing_is_suspect`, the rule the reconcile job, the episode monitor, the upgrade pass and the account move follow too); once the scan has accepted the account as empty, the copy of a listed title that left it is fetched again.
+A release `acquire` deletes again gets a removal mark, so the account mirror does not take it for one added directly while the listing still shows it.
+`observe` still rejects a film's copy that holds several feature-length videos as a `MoviePack`.
 
 **Selection inversion:** "which release represents this title/episode" is a persisted `selection` table (slot → `{hash, file_path}`) that `vfs::build` consults on every scan; a slot with no managed selection keeps the pre-SP3 behaviour (for a movie, the streamable torrent that holds the most bytes of it, where a torrent of several titles counts with the film's file and a torrent of one title with its whole size; every distinct file name of an unmanaged show episode, which under canonical episode names is one file per episode).
 

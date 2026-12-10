@@ -182,7 +182,8 @@ The first start writes the record whatever it lacks, so after a start that lacke
   While events from Jellyfin's Webhook plugin arrive, the job still wakes this often but does its full read once an hour (`scheduler.md`).
 - `STALL_TIMEOUT_SECS` (default: 1800, minimum: 60) — seconds without download progress before a Pending torrent is re-acquired.
 - `ACQUIRE_DEAD_TIMEOUT_SECS` (default: 600, minimum: 120) — seconds an optimistically-added `Pending` torrent may remain unresolved before `observe` reaps it as dead, blacklists the hash, and re-scrapes.
-- `MAX_ACQUIRE_ATTEMPTS` (default: 5, minimum: 1) — how many of the top-ranked candidates one acquisition pass tries to add, moving to the next only when the add itself fails (an add the provider reports busy, e.g. TorBox at its active-download limit, stops the acquisition instead; see `docs/modules/acquire.md`).
+- `MAX_ACQUIRE_ATTEMPTS` (default: 5, minimum: 1) — how many failed adds one acquisition pass allows, moving to the next candidate when the add itself fails (an add the provider reports busy, e.g. TorBox at its active-download limit, stops the acquisition instead; see `docs/modules/acquire.md`).
+  For a film it also moves on when the added release holds several films while a single-film release is untried, or names no file after the film; such a release is deleted again and spends no attempt.
   A release later rejected by `observe` (wrong title or audio, corrupt, stalled, dead) is blacklisted and the next-best candidate is tried, so over time every non-blacklisted candidate may be tried.
 - `CDN_FIRST_READ_MB` (default: 8, clamped 2–16) — size (MB) of the FIRST read-ahead CDN fetch when a media file is opened.
   Front-loads the container header + early index so a player's open/ffprobe burst is served from one cold fetch instead of several round-trips (the dominant on-demand-streaming startup cost).

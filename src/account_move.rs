@@ -717,7 +717,6 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
             &hash,
             item.provides.clone(),
             item.quality.clone(),
-            true,
         )
         .await;
     match added {
@@ -766,7 +765,7 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
         }
         Added::Failed { .. } => Handled::AddFailed,
         Added::NotClaimed => Handled::NotAsked,
-        Added::OwnedMeanwhile(_) => Handled::NotYet,
+        Added::OwnedMeanwhile => Handled::NotYet,
         Added::NotRecorded => Handled::Asked,
     }
 }

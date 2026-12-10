@@ -6,9 +6,9 @@ use crate::rd_client::TorrentInfo;
 use crate::release::{self, ReleaseInfo};
 use crate::scraper::{MediaKind, Scraper};
 use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Store};
-use crate::torrents::Origin;
+use crate::torrents::{Origin, TorrentRecord};
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -18,21 +18,21 @@ use crate::vfs::show_episode_files;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcquireOutcome {
-    /// A candidate is already owned for this title, supplies the request (for a show, the requested
-    /// episode, or coverage not yet known) and is present on the provider, so nothing was added. It
-    /// may itself still be `Pending` (`observe` settles it). Presence is checked against the
-    /// provider listing; when that listing can't be fetched, an owned copy that supplies the request
-    /// is assumed present. So is a `Pending` one added no more than `ACQUIRE_DEAD_TIMEOUT_SECS` ago,
-    /// and one recorded by another stager while this acquire ran: the listing may not show either
-    /// yet.
+    /// A torrent the library holds holds the title, whatever it was fetched for (rule 32), supplies
+    /// the request (for a show, the requested episode, or coverage not yet known) and is present on
+    /// the provider, so nothing was added. It may itself still be `Pending` (`observe` settles it).
+    /// Presence is checked against the provider listing; when that listing can't be fetched, a
+    /// torrent that supplies the request is assumed present. So is a `Pending` one added no more
+    /// than `ACQUIRE_DEAD_TIMEOUT_SECS` ago, and one recorded by another stager while this acquire
+    /// ran: the listing may not show either yet.
     Acquired(String),
     /// This candidate was added and recorded `Pending`; `observe` resolves it (title check, probe)
     /// once its files appear.
     Pending(String),
     /// No non-blacklisted candidate within the ceiling and filters could be added: none scraped or
-    /// all filtered/blacklisted, every remaining candidate already in the account (untracked, owned
-    /// under another title, or a present copy of the show that doesn't provide the episode), the
-    /// `MAX_ACQUIRE_ATTEMPTS` add attempts all failed, or the request names no episode for a show.
+    /// all filtered/blacklisted, every remaining candidate already in the account (rule 37) or, for
+    /// a film, a release of several films none of whose files is named after it, the
+    /// `MAX_ACQUIRE_ATTEMPTS` add attempts all spent, or the request names no episode for a show.
     NoAcceptableRelease,
     /// Retry later: the scraper or the provider listing was unreachable, the staging intent could
     /// not be written or another stager holds it (nothing was added), or an added candidate couldn't
@@ -54,8 +54,8 @@ pub(crate) enum Added {
     /// The staging intent could not be claimed (another stager holds it, or the write failed), so
     /// nothing was added.
     NotClaimed,
-    /// The hash was recorded as owned since the caller looked (this record), so nothing was added.
-    OwnedMeanwhile(Box<OwnedRecord>),
+    /// The hash was recorded since the caller looked, so nothing was added.
+    OwnedMeanwhile,
     /// The add failed, so nothing was added; `busy` when the provider is busy (TorBox queued the
     /// add at the account's active-download limit, or a 429 outlasted the client's retries), and
     /// `status` the provider's answer when it gave one.
@@ -64,8 +64,50 @@ pub(crate) enum Added {
         status: Option<reqwest::StatusCode>,
     },
     /// Added, but its record could not be written: the add was deleted again, or left for the
-    /// staging sweep when that delete failed.
+    /// staging sweep when that delete failed. Or the hash was recorded while it was added, and the
+    /// torrent was left to that record.
     NotRecorded,
+}
+
+/// Why [`AcquisitionEngine::claim_and_add`] added nothing: [`Added`]'s cases, with the record
+/// written since the caller looked.
+#[derive(Debug)]
+enum NotAdded {
+    NotClaimed,
+    OwnedMeanwhile(Box<TorrentRecord>),
+    Failed {
+        busy: bool,
+        status: Option<reqwest::StatusCode>,
+    },
+}
+
+impl From<NotAdded> for Added {
+    fn from(not_added: NotAdded) -> Added {
+        match not_added {
+            NotAdded::NotClaimed => Added::NotClaimed,
+            NotAdded::OwnedMeanwhile(_) => Added::OwnedMeanwhile,
+            NotAdded::Failed { busy, status } => Added::Failed { busy, status },
+        }
+    }
+}
+
+/// What a fetch saw of the record of the hash it adds before it claimed the staging intent, which
+/// [`AcquisitionEngine::claim_and_add`] checks again once the claim is held.
+enum Seen<'a> {
+    /// No record that counts: one written since means another stager recorded the hash.
+    Nothing,
+    /// This record of a torrent of the title no longer in the account, which the fetch replaces:
+    /// one that differs now was written since.
+    Lapsed(&'a TorrentRecord),
+}
+
+/// A release [`AcquisitionEngine::claim_and_add`] added: its torrent id, its file list when the
+/// debrid service could list it at once, and whether its record replaces the lapsed one the
+/// caller saw.
+struct Adding {
+    torrent_id: String,
+    info: Option<TorrentInfo>,
+    replace: bool,
 }
 
 /// The verdict of a [`TitleValidator`].
@@ -262,11 +304,13 @@ fn release_summary(r: &ReleaseInfo) -> String {
     )
 }
 
-/// What one scrape for a request found: how many candidates it returned, and those left after the
-/// title's blacklist and the filters, best first.
+/// What one scrape for a request found: how many candidates it returned, those left after the
+/// title's blacklist and the filters, best first, and the lowercased hashes of those whose search
+/// result shows a torrent of several films ([`release::search_result_shows_a_set`]).
 struct Scraped {
     found: usize,
     ranked: Vec<ReleaseInfo>,
+    shown_sets: HashSet<String>,
 }
 
 pub struct AcquisitionEngine {
@@ -308,6 +352,16 @@ pub struct AcquisitionEngine {
     info_fail_since: Arc<Mutex<HashMap<String, Instant>>>,
     /// Whether the engine may start a fetch (see [`Self::set_fetching_enabled`]). On by default.
     fetching_enabled: std::sync::atomic::AtomicBool,
+    /// The lowercased hashes whose file lists showed a torrent of several films (rule 35): a fetch
+    /// for a film tries them only once no single-film release is left ([`Self::is_known_set`]). A
+    /// hash holds the same files in any account, so a switch of account keeps them. In memory
+    /// only, for the life of the process, and never held across an await.
+    known_sets: std::sync::Mutex<HashSet<String>>,
+    /// `(lowercased hash, film's TMDB id)` of every set whose file list names no file after that
+    /// film (`placing::fetch_target`), so a fetch for the film never adds it again. In memory, like
+    /// `known_sets`, and not on the title's blacklist: a hash blacklisted for any title counts for
+    /// nothing in the account mirror, and the set may well be added by hand for its other films.
+    sets_lacking_films: std::sync::Mutex<HashSet<(String, u64)>>,
     /// Test only: run once right after [`Self::fail_and_reacquire`] forgets a reaped record, so a
     /// test can land another job's store write at that point (see [`Self::run_after_forget`]).
     #[cfg(test)]
@@ -329,33 +383,39 @@ enum LeavingVerdict {
     Unknown { leaving: AppError, lists: AppError },
 }
 
-/// Whether `rec`, an owned record of the requested title, already supplies `req`. A movie copy
-/// always does. A show copy does when it lists the requested episode in `provides`, when it is still
-/// `Pending` (its `provides` is settled only once `observe` verifies it, so an in-flight pack lists
-/// just the episode it was added for), or when its `provides` is empty (file names `parse_se_all`
-/// can't decode, e.g. absolute numbering such as `Show - 041 [1080p]`, or an account-mirror record
-/// written before `parse_se_all` read the `NxM` form: the VFS still emits those files, so the
-/// coverage is unknown and assumed — adding a singleton for every episode would duplicate them all).
-/// An empty `provides` never means no files: the account mirror doesn't adopt a torrent that lists
-/// no video file (`tasks::record_mirror_owned`), and drops such a record an earlier build wrote.
-fn supplies_request(rec: &OwnedRecord, req: &AcquireRequest) -> bool {
+/// Whether `rec`, the record of a torrent that holds the requested title, already supplies `req`, as
+/// far as the record tells. A film's copy always does. For an episode, the torrent does when an
+/// episode file of it is placed on the requested episode (while its files are unread, when the
+/// episode is the one it was fetched for), or when no file of it is placed on an episode of the
+/// show (rule 42): its files sit beside the show, or are unread with no episode known. Such a
+/// torrent's coverage is unknown and assumed, as the tree still shows its files, and fetching a
+/// single for every episode would duplicate them all. A `Pending` torrent is placed only once it is
+/// complete, so its record names just the episode it was fetched for; whether it holds another is
+/// [`supplies_as_listed`]'s question.
+fn supplies_request(rec: &TorrentRecord, req: &AcquireRequest) -> bool {
     match (req.kind, req.season, req.episode) {
         (MediaKind::Series, Some(s), Some(e)) => {
-            rec.status == OwnedStatus::Pending
-                || rec.provides.is_empty()
-                || rec.provides.contains(&(s, e))
+            let episodes = rec.episodes_of(req.tmdb_id);
+            episodes.is_empty() || episodes.contains(&(s, e))
         }
         _ => true,
     }
 }
 
-/// Whether `rec` is an acquisition still in flight at `now`: `Pending` and added no more than
-/// `dead_timeout` ago. The provider listing may not show its torrent yet (TorBox lags an add by tens
-/// of seconds), so an unlisted one is not lapsed: `observe` reaps an absent `Pending` record only
-/// once it is older, and `tasks::plan_episode_actions` counts a `Pending` record as covering its
-/// episode whether listed or not.
-fn in_flight(rec: &OwnedRecord, now: u64, dead_timeout: Duration) -> bool {
-    rec.status == OwnedStatus::Pending && now.saturating_sub(rec.added_at) <= dead_timeout.as_secs()
+/// Whether `rec`, the record of a torrent the release search returned for `req`, supplies it: as
+/// [`supplies_request`] answers, or when it is still `Pending`, since the search listing an
+/// in-flight torrent for this episode says it holds it too (a pack fetched for an earlier one).
+fn supplies_as_listed(rec: &TorrentRecord, req: &AcquireRequest) -> bool {
+    rec.status == OwnedStatus::Pending || supplies_request(rec, req)
+}
+
+/// Whether a copy of `status` recorded at `added_at` is an acquisition still in flight at `now`:
+/// `Pending` and added no more than `dead_timeout` ago. The provider listing may not show its
+/// torrent yet (TorBox lags an add by tens of seconds), so an unlisted one is not lapsed: `observe`
+/// reaps an absent `Pending` record only once it is older, and `tasks::plan_episode_actions` counts
+/// a `Pending` record as covering its episode whether listed or not.
+fn in_flight(status: OwnedStatus, added_at: u64, now: u64, dead_timeout: Duration) -> bool {
+    status == OwnedStatus::Pending && now.saturating_sub(added_at) <= dead_timeout.as_secs()
 }
 
 /// `ACQUIRE_DEAD_TIMEOUT_SECS` from `config`.
@@ -369,12 +429,12 @@ pub(crate) fn requests_no_episode(req: &AcquireRequest) -> bool {
     req.kind == MediaKind::Series && (req.season.is_none() || req.episode.is_none())
 }
 
-/// The representative video for a movie request: the largest video file (the feature). Used both to
-/// choose what to select and to identify the served file afterwards — the latter matters because
-/// some providers (TorBox) auto-select *every* file, so "first selected" is not the video (it could
-/// be a `.srt`/`.nfo`). `acquire` and `observe` must select the same file. A misleading addon file
-/// hint/index would have diverged them (one selecting a sample, the other the feature → a broken
-/// locator / stuck Pending), so neither passes a hint and the largest video is always taken.
+/// The video `observe` checks of a film's copy: the largest video file (the feature). It is also
+/// how the served file is found afterwards, since some providers (TorBox) auto-select *every*
+/// file, so "first selected" is not the video (it could be a `.srt`/`.nfo`). The file a fetch
+/// selects ([`select_ids_for`]) is this one in a torrent with at most one video of feature length,
+/// so a misleading addon file hint/index (a sample, say) can't diverge the two into a broken
+/// locator and a stuck `Pending`: neither passes a hint.
 fn select_target(info: &TorrentInfo) -> Option<&crate::rd_client::TorrentFile> {
     info.files
         .iter()
@@ -382,17 +442,16 @@ fn select_target(info: &TorrentInfo) -> Option<&crate::rd_client::TorrentFile> {
         .max_by_key(|f| f.bytes)
 }
 
-/// Choose file ids to select for a movie candidate (see `select_target`).
-fn select_file_ids(info: &TorrentInfo) -> Vec<u32> {
-    select_target(info).map(|f| vec![f.id]).unwrap_or_default()
-}
-
-/// Select file ids appropriate to the request kind: a single target video for a movie (so the
-/// movie-pack guard can reject multi-feature packs), or ALL video files for a series (so a season
-/// pack downloads fully on providers that don't auto-select, and `provides` covers every episode).
-fn select_ids_for(kind: MediaKind, info: &TorrentInfo) -> Vec<u32> {
-    match kind {
-        MediaKind::Movie => select_file_ids(info),
+/// The file ids a fetch for `req` selects: for a film, the file it checks
+/// ([`crate::placing::fetch_target`]) alone, the largest video unless the torrent holds several of
+/// feature length (rule 34), so on Real-Debrid only the listed film's file is held; for a show,
+/// ALL video files (so a season pack downloads fully on providers that don't auto-select, and every
+/// episode it holds is placed).
+fn select_ids_for(info: &TorrentInfo, req: &AcquireRequest) -> Vec<u32> {
+    match req.kind {
+        MediaKind::Movie => crate::placing::fetch_target(info, req)
+            .map(|f| vec![f.id])
+            .unwrap_or_default(),
         MediaKind::Series => info
             .files
             .iter()
@@ -510,9 +569,47 @@ impl AcquisitionEngine {
             validate_fails: Arc::new(Mutex::new(HashMap::new())),
             info_fail_since: Arc::new(Mutex::new(HashMap::new())),
             fetching_enabled: std::sync::atomic::AtomicBool::new(true),
+            known_sets: std::sync::Mutex::new(HashSet::new()),
+            sets_lacking_films: std::sync::Mutex::new(HashSet::new()),
             #[cfg(test)]
             after_forget: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Whether the file list of the torrent `hash` was found to hold several films (rule 35).
+    pub(crate) fn is_known_set(&self, hash: &str) -> bool {
+        self.sets().contains(hash.to_ascii_lowercase().as_str())
+    }
+
+    /// Note that the file list of the torrent `hash` holds several films (rule 35).
+    pub(crate) fn note_set(&self, hash: &str) {
+        self.sets().insert(hash.to_ascii_lowercase());
+    }
+
+    /// The hashes known to hold several films, for a moment's read or write.
+    fn sets(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.known_sets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the set `hash` was found to name no file after the film `tmdb_id`.
+    fn lacks_the_film(&self, hash: &str, tmdb_id: u64) -> bool {
+        self.sets_lacking()
+            .contains(&(hash.to_ascii_lowercase(), tmdb_id))
+    }
+
+    /// Note that the set `hash` names no file after the film `tmdb_id`.
+    fn note_lacks_the_film(&self, hash: &str, tmdb_id: u64) {
+        self.sets_lacking()
+            .insert((hash.to_ascii_lowercase(), tmdb_id));
+    }
+
+    /// The sets known to lack a film, for a moment's read or write.
+    fn sets_lacking(&self) -> std::sync::MutexGuard<'_, HashSet<(String, u64)>> {
+        self.sets_lacking_films
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Test only: run `step` once, right after the next reaped record is forgotten.
@@ -635,11 +732,15 @@ impl AcquisitionEngine {
             .await;
         let mut parsed: Vec<ReleaseInfo> = Vec::new();
         let mut blacklisted = 0usize;
+        let mut shown_sets = HashSet::new();
         for c in &candidates {
             let r = release::parse(c);
             if blacklist.contains(&r.info_hash.to_ascii_lowercase()) {
                 blacklisted += 1;
                 continue;
+            }
+            if release::search_result_shows_a_set(c) {
+                shown_sets.insert(r.info_hash.to_ascii_lowercase());
             }
             parsed.push(r);
         }
@@ -666,14 +767,17 @@ impl AcquisitionEngine {
         Ok(Scraped {
             found: candidates.len(),
             ranked,
+            shown_sets,
         })
     }
 
-    /// Optimistically acquire `req`: scrape and rank ([`Self::rank_candidates`]), add the best
-    /// non-blacklisted candidate, record it `Pending`, and return without validating or probing it
-    /// (beyond a best-effort `select_files` for an already-cached add); that is `observe`'s job
-    /// once the torrent's files resolve. A slow-to-seed release is therefore no longer judged or
-    /// deleted prematurely. The record is `Origin::Fetched`. While fetching is off
+    /// Optimistically acquire `req`: unless a torrent the library holds holds it already (rule 32),
+    /// scrape and rank ([`Self::rank_candidates`]), add the best non-blacklisted candidate (for a
+    /// film, a release of several films only once no single-film release is left: rule 33),
+    /// record it `Pending`, and return without validating or probing it (beyond a best-effort
+    /// `select_files` for an already-cached add); that is `observe`'s job once the torrent's files
+    /// resolve. A slow-to-seed release is therefore no longer judged or deleted prematurely. The
+    /// record is `Origin::Fetched`. While fetching is off
     /// ([`Self::set_fetching_enabled`]) it does none of this and answers `TemporarilyUnavailable`.
     /// The call reads the configuration once, when it starts, and keeps it to its end: a change
     /// made meanwhile applies from the next call.
@@ -707,72 +811,66 @@ impl AcquisitionEngine {
             );
             return AcquireOutcome::NoAcceptableRelease;
         }
-        let Scraped { found, ranked } =
-            match self.scrape_and_rank(&config.acquisition.prefs, &req).await {
-                Ok(scraped) => scraped,
-                Err(e) => {
-                    warn!("scrape failed for {}: {}", req.imdb_id, e);
-                    return AcquireOutcome::TemporarilyUnavailable;
-                }
-            };
-
-        // Live provider listing (lazily fetched once: at the first candidate owned for this title,
-        // or before the first add). Outer Option = "fetched?", inner = "fetch succeeded?". Used to
-        // distinguish "already acquired" from a lapsed/externally-deleted owned record that must be
-        // RE-added, and to keep untracked torrents already in the account out of the add loop.
-        let mut present: Option<Option<std::collections::HashSet<String>>> = None;
-
-        // Order-independent idempotency pre-scan over EVERY ranked candidate (owned lookups only;
-        // adds stay limited to `MAX_ACQUIRE_ATTEMPTS` add attempts below, and candidates skipped
-        // there as already in the account don't count): if ANY is already owned for THIS title,
-        // supplies the request (`supplies_request`: for a show, the requested episode, or
-        // unknown/unsettled coverage) and is confirmed present on the provider, the request is
-        // already acquired — short-circuit regardless of rank order. Without this, a higher-ranked
-        // NON-owned candidate would be `add_magnet`'d (a DUPLICATE torrent) even though a
-        // lower-ranked owned+present candidate exists. A present owned copy of the show that does
-        // NOT provide the episode (a pack with only some files selected) is no short-circuit — the
-        // episode would never be added — and the add loop never re-adds it either. A transient
-        // listing failure (inner `None`) preserves the old idempotent behaviour (treat an owned
-        // record as present) rather than re-adding on a listing blip.
-        //
-        // Cache each candidate's owner (`(kind, tmdb_id)` of its owned record, `None` = not owned)
-        // as we read it so the add loop below need not re-issue the same `get_owned` (a
-        // spawn_blocking redb read): the pre-scan visits every candidate before the add loop runs
-        // unless it short-circuits first, so the cache is complete by the time the add loop reads it.
-        let this_title = (req.kind, req.tmdb_id);
-        let mut owner: std::collections::HashMap<String, Option<(MediaKind, u64)>> =
-            std::collections::HashMap::new();
-        for cand in &ranked {
-            let rec = self.store.get_owned(cand.info_hash.clone()).await;
-            let rec_owner = rec.as_ref().map(|r| (r.request.kind, r.request.tmdb_id));
-            owner.insert(cand.info_hash.clone(), rec_owner);
-            let Some(rec) =
-                rec.filter(|r| rec_owner == Some(this_title) && supplies_request(r, &req))
-            else {
-                continue;
-            };
-            if present.is_none() {
-                present = Some(self.present_hashes().await);
-            }
-            // A young `Pending` copy the listing lacks is still in flight (TorBox lags an add by tens
-            // of seconds; `monitor_episodes` asks about a show's next episode seconds after adding a
-            // pack for the last), not lapsed: `observe` and the episode planner count it too. As it
-            // always supplies the request (`supplies_request`), the add loop below never meets one.
-            let owned_present = match present.as_ref().expect("just fetched") {
-                Some(p) => {
-                    p.contains(&cand.info_hash.to_ascii_lowercase())
-                        || in_flight(&rec, now_secs(), dead_timeout)
-                }
-                None => true, // listing unavailable → keep the old idempotent behaviour
-            };
-            if owned_present {
-                debug!(
-                    "acquire: tmdb {} — {} already owned + present (idempotent, no re-add)",
-                    req.tmdb_id, cand.info_hash
+        // The library's records, read once: an unread library is not an empty one, so a read that
+        // fails fetches nothing.
+        let records = match self.store.try_all_torrents().await {
+            Ok(records) => records,
+            Err(e) => {
+                warn!(
+                    "acquire: tmdb {} — the library's records could not be read ({}); not fetching, retrying later",
+                    req.tmdb_id, e
                 );
-                return AcquireOutcome::Acquired(cand.info_hash.clone());
+                return AcquireOutcome::TemporarilyUnavailable;
+            }
+        };
+        let now = now_secs();
+
+        // Rule 32: a title the library holds is not fetched, whatever torrent holds its copy. A
+        // counting record that holds the title and supplies the request (`supplies_request`: for a
+        // show, the requested episode, or unknown coverage) answers before any search, when its
+        // torrent is in the account or still in flight: a young `Pending` copy the listing lacks
+        // (TorBox lags an add by tens of seconds; `monitor_episodes` asks about a show's next
+        // episode seconds after adding a pack for the last) is not lapsed, and `observe` and the
+        // episode planner count it too. A listing that can't be fetched, or is suspect
+        // (`trusted_listing`: empty while the scan still holds identifications), keeps the old
+        // idempotent answer (the record is taken as present) rather than fetching again on a
+        // listing blip. A present torrent of the show that does not hold the episode (a pack with
+        // only some files selected) answers nothing, and the add loop never adds it again (rule
+        // 37).
+        let holding: Vec<&(String, TorrentRecord)> = records
+            .iter()
+            .filter(|(_, rec)| {
+                rec.counts() && rec.holds(req.kind, req.tmdb_id) && supplies_request(rec, &req)
+            })
+            .collect();
+        if !holding.is_empty() {
+            let listing = self.trusted_listing().await;
+            for (hash, rec) in holding {
+                let here = listing.as_ref().is_none_or(|p| {
+                    p.contains(&hash.to_ascii_lowercase())
+                        || in_flight(rec.status, rec.added_at, now, dead_timeout)
+                });
+                if here {
+                    debug!(
+                        "acquire: tmdb {} — {} already holds it (no fetch)",
+                        req.tmdb_id, hash
+                    );
+                    return AcquireOutcome::Acquired(hash.clone());
+                }
             }
         }
+
+        let Scraped {
+            found,
+            ranked,
+            shown_sets,
+        } = match self.scrape_and_rank(&config.acquisition.prefs, &req).await {
+            Ok(scraped) => scraped,
+            Err(e) => {
+                warn!("scrape failed for {}: {}", req.imdb_id, e);
+                return AcquireOutcome::TemporarilyUnavailable;
+            }
+        };
 
         if ranked.is_empty() {
             debug!(
@@ -786,101 +884,161 @@ impl AcquisitionEngine {
         // adopt a torrent it never added (a still-downloading manual add, an unidentified torrent)
         // as its own Pending record — and delete it on any rejection, or remove it later as an
         // engine copy. So the listing must be known before the first add: if it can't be fetched,
-        // add nothing and retry later (mirrors the upgrade engine's `add_staging_candidate`).
-        if present.is_none() {
-            present = Some(self.present_hashes().await);
+        // or is suspect (`trusted_listing`), add nothing and retry later (mirrors the upgrade
+        // engine's `add_staging_candidate`). It is read here, after the search, even when rule 32
+        // read it before: the search can wait on the scraper's limiter and back-off.
+        let listing = self.trusted_listing().await;
+        let listing = listing.as_ref();
+        let by_hash: HashMap<String, &TorrentRecord> = records
+            .iter()
+            .map(|(hash, rec)| (hash.to_ascii_lowercase(), rec))
+            .collect();
+
+        // A torrent still coming in names only the episode it was fetched for, so rule 32 above
+        // could not tell whether it holds this one. The search returning it for this episode says
+        // it does (a pack fetched for an earlier episode), so it is the answer whatever its rank,
+        // while it is in the account or in flight, or the listing can't be read.
+        for cand in &ranked {
+            let hash = cand.info_hash.to_ascii_lowercase();
+            let Some(rec) = by_hash.get(&hash) else {
+                continue;
+            };
+            let here = listing.is_none_or(|p| {
+                p.contains(&hash) || in_flight(rec.status, rec.added_at, now, dead_timeout)
+            });
+            if here
+                && rec.counts()
+                && rec.holds(req.kind, req.tmdb_id)
+                && supplies_as_listed(rec, &req)
+            {
+                debug!(
+                    "acquire: tmdb {} — {} is still coming in and holds it (no fetch)",
+                    req.tmdb_id, cand.info_hash
+                );
+                return AcquireOutcome::Acquired(cand.info_hash.clone());
+            }
         }
-        let Some(Some(present_set)) = present.as_ref() else {
+
+        let Some(present_set) = listing else {
             warn!(
-                "acquire: tmdb {} — provider listing unavailable; not adding a candidate this time",
+                "acquire: tmdb {} — provider listing unavailable, or empty while torrents are known; not adding a candidate this time",
                 req.tmdb_id
             );
             return AcquireOutcome::TemporarilyUnavailable;
         };
 
-        // Add the best eligible candidate, trying the next one only when the add itself fails, for
-        // at most `MAX_ACQUIRE_ATTEMPTS` adds.
+        // Rule 37: a candidate whose torrent is already in the account is never added, whatever its
+        // record holds. On TorBox an add of a present infohash returns the EXISTING torrent's id, so
+        // the engine would take over a torrent it never added (a still-downloading manual add, an
+        // unidentified torrent, a pack of the show without the episode) and delete it on any
+        // rejection. Nor is one whose counting record does not hold the title, listed or not: it is
+        // another title's copy, still coming in (the listing may not show it yet) or gone, and a
+        // fetch for this title would take it over or write over its record. A record of this title
+        // still coming in was the answer above.
+        let listed =
+            |cand: &ReleaseInfo| present_set.contains(&cand.info_hash.to_ascii_lowercase());
+        let of_another_title = |cand: &ReleaseInfo| {
+            by_hash
+                .get(&cand.info_hash.to_ascii_lowercase())
+                .is_some_and(|rec| rec.counts() && !rec.holds(req.kind, req.tmdb_id))
+        };
+
+        // Rule 33: a film is fetched from a release of several films only when no single-film
+        // release is left. Such a release waits in `sets`, in rank order, when its search result
+        // shows it (`release::search_result_shows_a_set`), when an earlier file list did
+        // (`Self::is_known_set`), or when its file list after the add does (rule 35). A release
+        // found to name no file after this film is never tried for it again.
+        let film = req.kind == MediaKind::Movie;
+        let mut queue: std::collections::VecDeque<(usize, ReleaseInfo)> = Default::default();
+        let mut sets: Vec<(usize, ReleaseInfo)> = Vec::new();
+        for (rank, cand) in ranked.into_iter().enumerate() {
+            let hash = cand.info_hash.to_ascii_lowercase();
+            if film && self.lacks_the_film(&hash, req.tmdb_id) {
+                debug!(
+                    "acquire: tmdb {} — {} names no file after it; not trying it",
+                    req.tmdb_id, cand.info_hash
+                );
+            } else if film && (shown_sets.contains(&hash) || self.is_known_set(&hash)) {
+                sets.push((rank, cand));
+            } else {
+                queue.push_back((rank, cand));
+            }
+        }
+        let mut last_resort = false;
+
+        // Add the best eligible candidate, trying the next one only when the add itself fails or
+        // finds a release of several films, for at most `MAX_ACQUIRE_ATTEMPTS` failed adds. A
+        // release of several films deleted again spends no attempt: there is at most one per
+        // candidate and pass, and the next run tries it last or not at all.
         let mut attempts = 0u32;
-        for cand in ranked {
-            let hash_lc = cand.info_hash.to_ascii_lowercase();
-            match owner.get(&cand.info_hash).copied().flatten() {
-                // Owned for this title and present, yet not a short-circuit in the pre-scan: a copy
-                // of the show that doesn't provide the requested episode. Re-adding it would add
-                // nothing (on TorBox it would adopt the torrent over its record, and `observe` would
-                // then delete it as EpisodeMissing), so try the next candidate.
-                Some(o) if o == this_title && present_set.contains(&hash_lc) => {
-                    debug!(
-                        "acquire: tmdb {} — owned {} is present but doesn't provide S{:02}E{:02}; not re-adding it",
-                        req.tmdb_id,
-                        cand.info_hash,
-                        req.season.unwrap_or_default(),
-                        req.episode.unwrap_or_default()
-                    );
-                    continue;
+        loop {
+            let Some((rank, cand)) = queue.pop_front() else {
+                if last_resort || sets.is_empty() {
+                    break;
                 }
-                // Owned for this title but not present (the pre-scan returned on a present one that
-                // supplies the request, or on one still in flight): the title lapsed (cache lost /
-                // externally deleted), the documented re-acquire case.
-                Some(o) if o == this_title => {
-                    debug!(
-                        "acquire: tmdb {} — owned {} is absent (lapsed) — re-adding",
-                        req.tmdb_id, cand.info_hash
-                    );
-                }
-                // Owned under ANOTHER title: adding it would overwrite that title's owned record (and
-                // on TorBox adopt its torrent). Most likely one of the two is misidentified.
-                Some((kind, other)) => {
-                    warn!(
-                        "acquire: tmdb {} — candidate {} is owned under {:?} tmdb {} (possible misidentification); skipping it",
-                        req.tmdb_id, cand.info_hash, kind, other
-                    );
-                    continue;
-                }
-                None if present_set.contains(&hash_lc) => {
-                    debug!(
-                        "acquire: tmdb {} — {} is already in the provider account but not tracked; not adding it",
-                        req.tmdb_id, cand.info_hash
-                    );
-                    continue;
-                }
-                None => {}
+                last_resort = true;
+                sets.sort_by_key(|(rank, _)| *rank);
+                queue.extend(sets.drain(..));
+                continue;
+            };
+            if listed(&cand) {
+                debug!(
+                    "acquire: tmdb {} — {} is already in the provider account; not adding it",
+                    req.tmdb_id, cand.info_hash
+                );
+                continue;
+            }
+            if of_another_title(&cand) {
+                debug!(
+                    "acquire: tmdb {} — {} is recorded for another title; not adding it",
+                    req.tmdb_id, cand.info_hash
+                );
+                continue;
             }
             if attempts >= config.acquisition.max_acquire_attempts {
                 break;
             }
-            // A record the pre-scan saw is a lapsed copy of this title, absent and not in flight,
-            // re-added on purpose; any other is looked for again once the claim is held.
-            let owned_at_scan = owner.get(&cand.info_hash).copied().flatten().is_some();
+            // A counting record of this title whose torrent is neither listed nor coming in (lost,
+            // or deleted at the debrid service) is a lapsed copy, replaced by this fetch's record.
+            let seen = match by_hash
+                .get(&cand.info_hash.to_ascii_lowercase())
+                .copied()
+                .filter(|rec| rec.counts())
+            {
+                Some(lapsed) => {
+                    debug!(
+                        "acquire: tmdb {} — {} is recorded but absent (lapsed) — re-adding",
+                        req.tmdb_id, cand.info_hash
+                    );
+                    Seen::Lapsed(lapsed)
+                }
+                None => Seen::Nothing,
+            };
+            let lapsed = matches!(seen, Seen::Lapsed(_));
             debug!(
                 "acquire: tmdb {} — trying {}",
                 req.tmdb_id,
                 release_summary(&cand)
             );
-            let provides = match (req.kind, req.season, req.episode) {
-                (MediaKind::Series, Some(s), Some(e)) => vec![(s, e)],
-                _ => vec![],
-            };
-            let quality = release::QualitySummary::of(&cand, &config.acquisition.prefs);
-            match self
-                .add_release(
-                    &req,
-                    Origin::Fetched,
-                    &cand.info_hash,
-                    provides,
-                    Some(quality),
-                    !owned_at_scan,
-                )
-                .await
-            {
-                Added::Pending => {}
+            let adding = match self.claim_and_add(&req, &cand.info_hash, seen).await {
+                Ok(adding) => adding,
                 // Another stager may be adding this very torrent: retry later rather than add it or
                 // the next candidate.
-                Added::NotClaimed | Added::NotRecorded => {
-                    return AcquireOutcome::TemporarilyUnavailable
+                Err(NotAdded::NotClaimed) => return AcquireOutcome::TemporarilyUnavailable,
+                // The lapsed record was written again since it was read (the scan found its
+                // torrent again, say): what this fetch read of it and of the listing no longer
+                // holds, so a later run decides with fresh reads.
+                Err(NotAdded::OwnedMeanwhile(_)) if lapsed => {
+                    debug!(
+                        "acquire: tmdb {} — the record of {} changed while it was looked at; retrying later",
+                        req.tmdb_id, cand.info_hash
+                    );
+                    return AcquireOutcome::TemporarilyUnavailable;
                 }
-                Added::OwnedMeanwhile(rec) => {
-                    if (rec.request.kind, rec.request.tmdb_id) == this_title
-                        && supplies_request(&rec, &req)
+                Err(NotAdded::OwnedMeanwhile(rec)) => {
+                    if rec.counts()
+                        && rec.holds(req.kind, req.tmdb_id)
+                        && supplies_as_listed(&rec, &req)
                     {
                         debug!(
                             "acquire: tmdb {} — {} was recorded since the scan; not adding it again",
@@ -889,17 +1047,73 @@ impl AcquisitionEngine {
                         return AcquireOutcome::Acquired(cand.info_hash.clone());
                     }
                     debug!(
-                        "acquire: tmdb {} — {} was recorded since the scan under another request; skipping it",
+                        "acquire: tmdb {} — {} was recorded since the scan for another request; skipping it",
                         req.tmdb_id, cand.info_hash
                     );
                     continue;
                 }
                 // The next candidate's add, or another title's, would fare no better: stop.
-                Added::Failed { busy: true, .. } => return AcquireOutcome::ProviderBusy,
-                Added::Failed { busy: false, .. } => {
+                Err(NotAdded::Failed { busy: true, .. }) => return AcquireOutcome::ProviderBusy,
+                Err(NotAdded::Failed { busy: false, .. }) => {
                     attempts += 1;
                     continue;
                 }
+            };
+            // Rules 35 and 36: a film's release whose whole file list, before anything is
+            // selected, holds more than one feature-sized video holds several films. It is deleted
+            // again, and not blacklisted, while a single-film release is still untried, and set
+            // aside as a last resort; and it is never fetched for a film none of its files is
+            // named after (`placing::fetch_target`).
+            if let Some(info) = adding
+                .info
+                .as_ref()
+                .filter(|info| film && count_feature_videos(info) > 1)
+            {
+                self.note_set(&cand.info_hash);
+                let holds_the_film = crate::placing::fetch_target(info, &req).is_some();
+                if !holds_the_film {
+                    self.note_lacks_the_film(&cand.info_hash, req.tmdb_id);
+                }
+                let singles_left = !last_resort
+                    && queue
+                        .iter()
+                        .any(|(_, c)| !listed(c) && !of_another_title(c));
+                if !holds_the_film || singles_left {
+                    debug!(
+                        "acquire: tmdb {} — {} holds several films{}; deleting it again",
+                        req.tmdb_id,
+                        cand.info_hash,
+                        if holds_the_film {
+                            ", and single-film releases are untried"
+                        } else {
+                            ", none named after this film"
+                        }
+                    );
+                    self.discard_added(&req, &cand.info_hash, &adding.torrent_id)
+                        .await;
+                    if holds_the_film {
+                        sets.push((rank, cand));
+                    }
+                    continue;
+                }
+            }
+            let provides = match (req.kind, req.season, req.episode) {
+                (MediaKind::Series, Some(s), Some(e)) => vec![(s, e)],
+                _ => vec![],
+            };
+            let quality = release::QualitySummary::of(&cand, &config.acquisition.prefs);
+            let recorded = self
+                .record_added(
+                    &req,
+                    Origin::Fetched,
+                    &cand.info_hash,
+                    adding,
+                    provides,
+                    Some(quality),
+                )
+                .await;
+            if !recorded {
+                return AcquireOutcome::TemporarilyUnavailable;
             }
             // A DIFFERENT owned hash for this exact slot may have lapsed off the provider (we just
             // added a better/replacement release above it). Reap its orphaned records — but only
@@ -917,24 +1131,37 @@ impl AcquisitionEngine {
         AcquireOutcome::NoAcceptableRelease
     }
 
-    /// The provider listing's info hashes, lowercased; `None` when the listing can't be fetched.
-    async fn present_hashes(&self) -> Option<std::collections::HashSet<String>> {
-        self.provider.get_torrents().await.ok().map(|ts| {
-            ts.iter()
+    /// The provider listing's info hashes, lowercased, as far as a fetch may trust them: `None`
+    /// when the listing can't be fetched, or when it is suspect as the rest of the service judges
+    /// one (`tasks::listing_is_suspect`, as the upgrade engine's `add_staging_candidate` does):
+    /// empty while the scan still holds identifications, so that every torrent of the library would
+    /// read as gone. The scan keeps them through a run of empty listings and drops them once it
+    /// accepts the account as empty; from then on an empty listing is trusted, and a lapsed copy is
+    /// fetched again. A new account's listing, empty before the scan has identified anything, is
+    /// trusted at once, even while it lags the run's first fetches.
+    async fn trusted_listing(&self) -> Option<HashSet<String>> {
+        let listing = self.provider.get_torrents().await.ok()?;
+        if crate::tasks::listing_is_suspect(&self.store, &listing).await {
+            return None;
+        }
+        Some(
+            listing
+                .iter()
                 .map(|t| t.hash.to_ascii_lowercase())
-                .collect::<std::collections::HashSet<String>>()
-        })
+                .collect(),
+        )
     }
 
     /// Add the release `hash` for `req` and record it `Pending` with `origin` (`acquire` passes
     /// `Fetched`, a move its item's), `provides` and `quality`, for `observe` to check and settle:
-    /// the path every fetched copy takes, which `acquire` takes for its candidate and
-    /// `account_move::run_once` for a release it brings over.
+    /// the path every fetched copy takes, which `acquire` takes for its candidate
+    /// ([`Self::claim_and_add`], then [`Self::record_added`]) and `account_move::run_once` for a
+    /// release it brings over.
     /// The caller has checked a provider listing first, so that nothing adds a hash already in the
-    /// account. The staging intent is claimed before the add; with `recheck_owned`, the store is
-    /// asked once more under it whether the hash is owned now, since another stager may have
-    /// recorded it since the caller looked (the provider listing can lag that add by tens of
-    /// seconds, the store doesn't), and adding it then would return that torrent's id on TorBox.
+    /// account. The staging intent is claimed before the add, and the store is asked once more
+    /// under it whether the hash is recorded now, since another stager may have recorded it since
+    /// the caller looked (the provider listing can lag that add by tens of seconds, the store
+    /// doesn't), and adding it then would return that torrent's id on TorBox.
     /// Once recorded, a best-effort `select_files` makes a cached add resolvable at once.
     pub(crate) async fn add_release(
         &self,
@@ -943,11 +1170,34 @@ impl AcquisitionEngine {
         hash: &str,
         provides: Vec<(u32, u32)>,
         quality: Option<release::QualitySummary>,
-        recheck_owned: bool,
     ) -> Added {
+        let adding = match self.claim_and_add(req, hash, Seen::Nothing).await {
+            Ok(adding) => adding,
+            Err(not_added) => return not_added.into(),
+        };
+        let recorded = self
+            .record_added(req, origin, hash, adding, provides, quality)
+            .await;
+        if recorded {
+            Added::Pending
+        } else {
+            Added::NotRecorded
+        }
+    }
+
+    /// The add [`Self::add_release`] makes, up to its record: claim the hash's staging intent, ask
+    /// the store again under it whether the hash's record is still what the caller saw (`seen`),
+    /// add the release, note its torrent id on the intent, and read its file list. On `Err` nothing
+    /// was added, and the intent is closed unless another stager holds it.
+    async fn claim_and_add(
+        &self,
+        req: &AcquireRequest,
+        hash: &str,
+        seen: Seen<'_>,
+    ) -> Result<Adding, NotAdded> {
         // Claim the hash's staging intent BEFORE the add, as the upgrade engine's
-        // `add_staging_candidate` does: from the add until the Pending record below is written the
-        // account holds a torrent no owned record names, and an add cut off in between (a dropped
+        // `add_staging_candidate` does: from the add until `record_added` writes the Pending record
+        // the account holds a torrent no record names, and an add cut off in between (a dropped
         // job on shutdown, a caught panic, an OOM kill) must leave a trace, or the account mirror
         // would adopt the never-checked release as a `Verified` copy. The scan loop's staging sweep
         // deletes the torrent of an intent left open. Nothing is added without it. The claim is
@@ -964,21 +1214,25 @@ impl AcquisitionEngine {
                     "acquire: tmdb {} — {} is being staged or acquired elsewhere; retrying later",
                     req.tmdb_id, hash
                 );
-                return Added::NotClaimed;
+                return Err(NotAdded::NotClaimed);
             }
             Err(e) => {
                 warn!(
                     "acquire: tmdb {} — staging intent write failed for {} ({}); not adding, retrying later",
                     req.tmdb_id, hash, e
                 );
-                return Added::NotClaimed;
+                return Err(NotAdded::NotClaimed);
             }
         }
-        if recheck_owned {
-            if let Some(rec) = self.store.get_owned(hash.to_string()).await {
-                let _ = self.store.clear_staging_intent(hash.to_string()).await;
-                return Added::OwnedMeanwhile(Box::new(rec));
-            }
+        let replace = matches!(seen, Seen::Lapsed(_));
+        let now = self.store.get_torrent(hash.to_string()).await;
+        let since = match seen {
+            Seen::Nothing => now.filter(TorrentRecord::counts),
+            Seen::Lapsed(lapsed) => now.filter(|now| now != lapsed),
+        };
+        if let Some(rec) = since {
+            let _ = self.store.clear_staging_intent(hash.to_string()).await;
+            return Err(NotAdded::OwnedMeanwhile(Box::new(rec)));
         }
         debug!("acquire: tmdb {} — adding {}", req.tmdb_id, hash);
         let magnet = format!("magnet:?xt=urn:btih:{hash}");
@@ -995,16 +1249,16 @@ impl AcquisitionEngine {
                         "acquire: tmdb {} — the provider is busy ({}); not adding more, retrying later",
                         req.tmdb_id, e
                     );
-                    return Added::Failed {
+                    return Err(NotAdded::Failed {
                         busy: true,
                         status: e.status(),
-                    };
+                    });
                 }
                 warn!("add_magnet failed for {}: {}", hash, e);
-                return Added::Failed {
+                return Err(NotAdded::Failed {
                     busy: false,
                     status: e.status(),
-                };
+                });
             }
         };
         if let Err(e) = self
@@ -1018,28 +1272,71 @@ impl AcquisitionEngine {
                 added.id, hash, e
             );
         }
-        // Record Pending immediately (the verdict belongs to observe). If either write fails, roll
-        // the add back (as the upgrade engine's `record_staged` does): an untracked torrent would be
+        // The whole file list, before anything is selected (rule 36): a cached add lists it at
+        // once, and an uncached one lists none until its metadata resolves.
+        let info = self.provider.get_torrent_info(&added.id).await.ok();
+        Ok(Adding {
+            torrent_id: added.id,
+            info,
+            replace,
+        })
+    }
+
+    /// Record the release `hash` that [`Self::claim_and_add`] added for `req`, and return whether
+    /// it is recorded. The record is the torrent's (rule 6): `Pending`, `origin`, the one title
+    /// `req` names with what it was fetched for, and its files unread, holding `provides` and
+    /// `quality` until they are read. With `adding.replace` it is written over the record the hash
+    /// has (a lapsed copy the caller re-adds); otherwise only where the hash has none.
+    async fn record_added(
+        &self,
+        req: &AcquireRequest,
+        origin: Origin,
+        hash: &str,
+        adding: Adding,
+        provides: Vec<(u32, u32)>,
+        quality: Option<release::QualitySummary>,
+    ) -> bool {
+        let record = TorrentRecord::single_title(&OwnedRecord {
+            request: req.clone(),
+            origin,
+            added_at: now_secs(),
+            status: OwnedStatus::Pending,
+            provides,
+            quality,
+        });
+        let names_what_it_was_fetched_for = record.fetched_for.is_some();
+        // Record Pending immediately (the verdict belongs to observe). If a write fails, roll the
+        // add back (as the upgrade engine's `record_staged` does): an untracked torrent would be
         // skipped by every later acquire as already in the account, and the account mirror would
         // adopt it unchecked (never title-checked or probed). The hash was absent from the
-        // listing before the add, so `added.id` is ours to delete, on TorBox too.
-        let recorded = match self
-            .store
-            .put_owned(
-                hash.to_string(),
-                OwnedRecord {
-                    request: req.clone(),
-                    origin,
-                    added_at: now_secs(),
-                    status: OwnedStatus::Pending,
-                    provides,
-                    quality,
-                },
-            )
-            .await
-        {
-            Err(e) => Err(("owned-record", e)),
-            Ok(()) => match self
+        // listing before the add, so the added torrent is ours to delete, on TorBox too.
+        let written = if adding.replace {
+            self.store
+                .put_torrent(hash.to_string(), record)
+                .await
+                .map(|()| true)
+        } else {
+            self.store
+                .put_torrent_if_absent(hash.to_string(), record)
+                .await
+        };
+        let recorded = match written {
+            Err(e) => Err(("record", e)),
+            // Recorded since the look under the claim: the torrent the add returned is that
+            // record's, so it stays, and so does the record.
+            Ok(false) => {
+                warn!(
+                    "acquire: tmdb {} — {} was recorded while it was added; leaving it to its record",
+                    req.tmdb_id, hash
+                );
+                let _ = self.store.clear_staging_intent(hash.to_string()).await;
+                return false;
+            }
+            Ok(true) if names_what_it_was_fetched_for => Ok(()),
+            // A film added directly, as only an account move brings one: its title goes into
+            // `fetched_for` as the version 9 `authoritative_ids` row did, which keeps the move's
+            // records as they were until the move writes the whole record itself.
+            Ok(true) => match self
                 .store
                 .put_authoritative(hash.to_string(), req.metadata.clone())
                 .await
@@ -1056,44 +1353,60 @@ impl AcquisitionEngine {
                 "acquire: tmdb {} — added {} but its {} write failed ({}); deleting the add, retrying later",
                 req.tmdb_id, hash, what, e
             );
-            // Close the intent only once the torrent is gone: a failed delete keeps it, so the
-            // account mirror leaves the unchecked torrent alone and the staging sweep deletes it
-            // (as the upgrade engine's `discard_staged` does).
-            match self.provider.delete_torrent(&added.id).await {
-                Ok(()) => {
-                    let _ = self.store.clear_staging_intent(hash.to_string()).await;
-                }
-                Err(e) => warn!(
-                    "acquire: deleting the unrecorded add {} ({}) failed: {}; the staging sweep retries it",
-                    hash, added.id, e
-                ),
-            }
-            return Added::NotRecorded;
+            self.discard_added(req, hash, &adding.torrent_id).await;
+            return false;
         }
         // Recorded `Pending`: the intent is done. A failed clear is harmless — the sweep closes an
         // intent whose hash is owned without deleting anything.
         let _ = self.store.clear_staging_intent(hash.to_string()).await;
         // Best-effort: if the file list is already present (cached), select now so it is
-        // immediately resolvable; otherwise observe selects once metadata resolves.
-        //
-        // Select WITHOUT the addon hint (None, None) so the chosen file matches what `observe`
-        // later records/probes (`select_target` = the largest video). A valid single-feature
-        // movie's feature IS the largest (the pack-guard rejects multi-feature), so this is
-        // correct; and it keeps acquire and observe on the same file when a misleading hint points
-        // at a non-largest file (e.g. a sample) — acquire would select that while observe probes
-        // the largest, leaving the largest unselected → a broken locator → a stuck Pending.
-        if let Ok(info) = self.provider.get_torrent_info(&added.id).await {
-            let ids = select_ids_for(req.kind, &info);
+        // immediately resolvable; otherwise observe selects once metadata resolves. The addon's
+        // file hint is not used: the file is chosen from the torrent's own list
+        // (`select_ids_for`), as `observe` chooses it, so a hint that points at a sample can't
+        // leave the checked file unselected (a broken locator, a stuck Pending).
+        if let Some(info) = &adding.info {
+            let ids = select_ids_for(info, req);
             if !ids.is_empty() {
                 let csv = ids
                     .iter()
                     .map(|i| i.to_string())
                     .collect::<Vec<_>>()
                     .join(",");
-                let _ = self.provider.select_files(&added.id, &csv).await;
+                let _ = self.provider.select_files(&adding.torrent_id, &csv).await;
             }
         }
-        Added::Pending
+        true
+    }
+
+    /// Delete again the release `hash` that [`Self::claim_and_add`] added as `torrent_id` and that
+    /// is not recorded. Once the torrent is gone, the hash gets a removal mark, and any record of
+    /// it goes in the same write (`Store::mark_removed_and_forget`), before its staging intent is
+    /// closed: the provider's listing can lag a delete as it lags an add, and the mark keeps the
+    /// account mirror from recording a torrent it still lists as added directly (for a set, its
+    /// films would then go on the designated user's list). A failed delete, or a mark that can't be
+    /// written, keeps the intent, so the mirror leaves the torrent alone and the staging sweep
+    /// deletes it (as the upgrade engine's `discard_staged` does). Nothing is blacklisted.
+    async fn discard_added(&self, req: &AcquireRequest, hash: &str, torrent_id: &str) {
+        if let Err(e) = self.provider.delete_torrent(torrent_id).await {
+            warn!(
+                "acquire: tmdb {} — deleting the add {} ({}) again failed: {}; the staging sweep retries it",
+                req.tmdb_id, hash, torrent_id, e
+            );
+            return;
+        }
+        match self
+            .store
+            .mark_removed_and_forget(hash.to_string(), now_secs())
+            .await
+        {
+            Ok(_) => {
+                let _ = self.store.clear_staging_intent(hash.to_string()).await;
+            }
+            Err(e) => warn!(
+                "acquire: tmdb {} — the removal mark of {} failed: {}; its staging intent stays for the sweep",
+                req.tmdb_id, hash, e
+            ),
+        }
     }
 
     /// Validate a file against the expected title: `file_path` is the file's path in its torrent and
@@ -1520,8 +1833,9 @@ impl AcquisitionEngine {
                         .await;
                     continue;
                 }
-                // No candidate hint preserved in OwnedRecord; use the kind-appropriate fallback (largest video for movies, all videos for series).
-                let ids = select_ids_for(rec.request.kind, &info);
+                // No candidate hint preserved in OwnedRecord; select what a fetch selects (the
+                // film's file, all videos for series).
+                let ids = select_ids_for(&info, &rec.request);
                 debug!(
                     "observe: hash {} nothing selected yet — selecting {} file(s)",
                     hash,
@@ -2109,7 +2423,7 @@ impl AcquisitionEngine {
             if present.contains(&hash.to_ascii_lowercase()) {
                 continue; // still present on the provider → keep
             }
-            if in_flight(&rec, now_secs(), dead_timeout) {
+            if in_flight(rec.status, rec.added_at, now_secs(), dead_timeout) {
                 // A young `Pending` add the listing may not show yet: keep it (`observe` reaps it
                 // if it is still absent past the dead timeout).
                 continue;
@@ -3639,11 +3953,11 @@ mod tests {
         assert_eq!(scraper.call_count(), 0);
     }
 
+    /// Rule 37: the top candidate's torrent is in the account, recorded for a DIFFERENT title. It
+    /// does not count as this title being acquired (it does not hold it), and it is not added
+    /// again over that record: the next candidate is added instead.
     #[tokio::test]
-    async fn acquire_skips_a_candidate_owned_under_another_title() {
-        // The top candidate is owned + present under a DIFFERENT tmdb id (a misidentified mirror
-        // copy, say). It must not count as this title being acquired, nor be added over that title's
-        // record: the next candidate is added instead.
+    async fn a_candidate_already_in_the_account_is_skipped_whatever_title_it_holds() {
         let st = store();
         let other = AcquireRequest {
             tmdb_id: 999,
@@ -3696,6 +4010,459 @@ mod tests {
         );
     }
 
+    /// The record of a torrent added directly that holds the film 999 and not the requested one.
+    fn other_titles_record() -> TorrentRecord {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        added_directly(
+            vec![film(999, "Other", "2001")],
+            vec![film_file("/Other.2001.1080p.mkv", 2_000_000_000, 999)],
+        )
+    }
+
+    /// Note in the listing cache a torrent the scan identified, as the running service has for
+    /// every torrent of its library: while the cache holds one, an empty listing is suspect
+    /// (`tasks::listing_is_suspect`).
+    async fn the_scan_has_identified_torrents(st: &Store) {
+        st.put_infos(vec![(
+            "tid_known".into(),
+            TI {
+                id: "tid_known".into(),
+                hash: "known".into(),
+                ..Default::default()
+            },
+        )])
+        .await
+        .unwrap();
+    }
+
+    /// A listing that comes back empty while the scan still holds identifications is suspect
+    /// (`tasks::listing_is_suspect`) and reads nothing as lapsed: nothing is added, and the record
+    /// of another title among the candidates stays as it was.
+    #[tokio::test]
+    async fn an_empty_listing_adds_nothing_over_a_record_of_another_title() {
+        let st = store();
+        st.put_torrent("h1".into(), other_titles_record())
+            .await
+            .unwrap();
+        the_scan_has_identified_torrents(&st).await;
+        let provider = Arc::new(MockProvider {
+            add_magnet: Some(AddMagnetResponse {
+                id: "tid_h1".into(),
+                uri: String::new(),
+            }),
+            ..Default::default()
+        });
+        let eng = engine_on(provider.clone(), two_ranked_candidates(), &st);
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::TemporarilyUnavailable
+        );
+        assert!(provider.added.lock().unwrap().is_empty(), "nothing added");
+        assert_eq!(
+            st.get_torrent("h1".into()).await,
+            Some(other_titles_record())
+        );
+    }
+
+    /// The same on TorBox, which answers an add of a hash it holds with that torrent: the search
+    /// lists the other title's torrent for Part II, and the listing that would have shown it came
+    /// back empty. Nothing is added or selected, and its record stays as it was.
+    #[tokio::test]
+    async fn an_empty_listing_adds_nothing_where_the_add_would_return_the_existing_torrent() {
+        let st = store();
+        st.put_torrent("hother".into(), other_titles_record())
+            .await
+            .unwrap();
+        the_scan_has_identified_torrents(&st).await;
+        let existing = TI {
+            id: "hother".into(),
+            hash: "hother".into(),
+            status: "downloaded".into(),
+            files: vec![video(1, "/Other.2001.1080p.mkv", 2_000_000_000, 1)],
+            ..Default::default()
+        };
+        let provider = Arc::new(OneTorrent::new("torbox", existing));
+        let misattributed = part_two_result(
+            "hother",
+            "Other.2001.1080p.BluRay.REMUX",
+            "Other.2001.1080p.BluRay.REMUX.mkv",
+            false,
+        );
+        let eng = engine_on(
+            provider.clone(),
+            vec![misattributed, single_film("hsingle")],
+            &st,
+        );
+        assert_eq!(
+            eng.acquire(part_two_req()).await,
+            AcquireOutcome::TemporarilyUnavailable
+        );
+        assert!(provider.selections.lock().unwrap().is_empty());
+        assert!(provider.deleted.lock().unwrap().is_empty());
+        assert_eq!(
+            st.get_torrent("hother".into()).await,
+            Some(other_titles_record())
+        );
+    }
+
+    /// A set the library holds for Part II, which a suspect empty listing leaves out, is taken as
+    /// present: it answers, and TorBox's torrent of it is neither added again nor deleted.
+    #[tokio::test]
+    async fn an_empty_listing_never_deletes_a_set_the_library_holds() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let held = added_directly(
+            vec![
+                film(105, "Back to the Future", "1985"),
+                film(165, "Back to the Future Part II", "1989"),
+            ],
+            vec![
+                film_file("/Back.to.the.Future.1985.mkv", 30_000_000_000, 105),
+                film_file("/Back.to.the.Future.Part.II.1989.mkv", 28_000_000_000, 165),
+            ],
+        );
+        let st = store();
+        st.put_torrent("hset".into(), held.clone()).await.unwrap();
+        the_scan_has_identified_torrents(&st).await;
+        let provider = Arc::new(OneTorrent::new("torbox", trilogy("hset", 1)));
+        let eng = engine_on(
+            provider.clone(),
+            vec![unshown("hset"), single_film("hsingle")],
+            &st,
+        );
+        assert_eq!(
+            eng.acquire(part_two_req()).await,
+            AcquireOutcome::Acquired("hset".into())
+        );
+        assert!(provider.deleted.lock().unwrap().is_empty());
+        assert_eq!(st.get_torrent("hset".into()).await, Some(held));
+    }
+
+    /// The scan accepts an empty account once its listing has stayed empty long enough, and drops
+    /// the identifications it held. Until then the record of a listed title's copy that left the
+    /// account answers, and nothing is added. From then on an empty listing is trusted, and the
+    /// copy is fetched again.
+    #[tokio::test]
+    async fn a_lapsed_copy_is_fetched_again_once_the_scan_accepts_the_empty_account() {
+        let st = store();
+        st.put_owned(
+            "h1".into(),
+            OwnedRecord {
+                request: req(),
+                origin: Origin::AddedDirectly,
+                added_at: 1,
+                status: OwnedStatus::Verified,
+                provides: vec![],
+                quality: None,
+            },
+        )
+        .await
+        .unwrap();
+        the_scan_has_identified_torrents(&st).await;
+        let provider = Arc::new(MockProvider {
+            add_magnet: Some(AddMagnetResponse {
+                id: "tid_h1".into(),
+                uri: String::new(),
+            }),
+            ..Default::default()
+        });
+        let eng = engine_on(provider.clone(), vec![cand("h1", true)], &st);
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::Acquired("h1".into())
+        );
+        assert!(provider.added.lock().unwrap().is_empty(), "nothing added");
+        st.remove_infos(vec!["tid_known".into()]).await.unwrap();
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::Pending("h1".into())
+        );
+        let fetched = st.get_torrent("h1".into()).await.expect("recorded");
+        assert_eq!(fetched.origin, Origin::Fetched);
+        assert_eq!(fetched.status, OwnedStatus::Pending);
+    }
+
+    /// Once the scan has accepted the account as empty, the listing is trusted, and a settled
+    /// record of another title among the candidates is still never claimed or written over: the
+    /// fetch skips it and adds the next candidate.
+    #[tokio::test]
+    async fn an_accepted_empty_account_never_takes_a_record_of_another_title() {
+        let st = store();
+        st.put_torrent("h1".into(), other_titles_record())
+            .await
+            .unwrap();
+        let provider = Arc::new(MockProvider {
+            add_magnet: Some(AddMagnetResponse {
+                id: "tid_h2".into(),
+                uri: String::new(),
+            }),
+            ..Default::default()
+        });
+        let eng = engine_on(provider.clone(), two_ranked_candidates(), &st);
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::Pending("h2".into())
+        );
+        assert_eq!(*provider.added.lock().unwrap(), vec!["h2".to_string()]);
+        assert_eq!(
+            st.get_torrent("h1".into()).await,
+            Some(other_titles_record())
+        );
+    }
+
+    /// An empty listing in an account the library holds nothing of is a new account: the fetch
+    /// goes ahead.
+    #[tokio::test]
+    async fn an_empty_listing_in_an_account_with_no_record_still_fetches() {
+        let st = store();
+        let provider = Arc::new(MockProvider {
+            add_magnet: Some(AddMagnetResponse {
+                id: "tid_h1".into(),
+                uri: String::new(),
+            }),
+            ..Default::default()
+        });
+        let eng = engine_on(provider.clone(), vec![cand("h1", true)], &st);
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::Pending("h1".into())
+        );
+    }
+
+    /// A new account's listing can lag the first fetch of a run, and come back empty while the
+    /// only record is that fetch, still coming in. The scan has identified nothing yet, so the
+    /// listing is not suspect, and the run fetches its next title too (`h1`, the first title's, is
+    /// skipped for the second).
+    #[tokio::test]
+    async fn an_empty_listing_while_every_record_is_still_coming_in_is_trusted() {
+        let st = store();
+        let provider = Arc::new(MockProvider {
+            add_magnet: Some(AddMagnetResponse {
+                id: "tid_new".into(),
+                uri: String::new(),
+            }),
+            ..Default::default()
+        });
+        let eng = engine_on(provider.clone(), two_ranked_candidates(), &st);
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::Pending("h1".into())
+        );
+        let mut second = req();
+        second.tmdb_id = 999;
+        second.metadata.external_id = Some("tmdb:999".into());
+        assert_eq!(
+            eng.acquire(second).await,
+            AcquireOutcome::Pending("h2".into())
+        );
+    }
+
+    /// A lapsed record (its torrent neither listed nor coming in) of another title is skipped: a
+    /// fetch for this title never writes over it. A lapsed record of this title is fetched again,
+    /// and the fetch's record replaces it.
+    #[tokio::test]
+    async fn a_lapsed_record_of_another_title_is_skipped_and_one_of_the_title_is_replaced() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let st = store();
+        st.put_torrent("h1".into(), other_titles_record())
+            .await
+            .unwrap();
+        let lapsed = added_directly(
+            vec![film(27205, "Movie", "2023")],
+            vec![film_file("/Movie.2023.1080p.WEB.mkv", 4_000_000_000, 27205)],
+        );
+        st.put_torrent("h2".into(), lapsed).await.unwrap();
+        let provider = Arc::new(MockProvider {
+            torrents: vec![torrent("tid_other", "other", "downloaded", 100.0)],
+            add_magnet: Some(AddMagnetResponse {
+                id: "tid_h2".into(),
+                uri: String::new(),
+            }),
+            ..Default::default()
+        });
+        let eng = engine_on(provider.clone(), two_ranked_candidates(), &st);
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::Pending("h2".into())
+        );
+        assert_eq!(*provider.added.lock().unwrap(), vec!["h2".to_string()]);
+        assert_eq!(
+            st.get_torrent("h1".into()).await,
+            Some(other_titles_record())
+        );
+        let replaced = st.get_torrent("h2".into()).await.expect("recorded");
+        assert_eq!(replaced.origin, Origin::Fetched);
+        assert_eq!(replaced.status, OwnedStatus::Pending);
+        assert!(!replaced.files_read());
+    }
+
+    /// A candidate whose record of another title is still coming in (young and `Pending`) is in
+    /// the account though the listing doesn't show it yet: it is never added, so TorBox can't hand
+    /// this fetch the other title's torrent.
+    #[tokio::test]
+    async fn a_candidate_still_coming_in_for_another_title_is_never_added() {
+        let st = store();
+        let mut other = req();
+        other.tmdb_id = 999;
+        other.metadata.external_id = Some("tmdb:999".into());
+        st.put_owned(
+            "h1".into(),
+            OwnedRecord {
+                request: other,
+                origin: Origin::Fetched,
+                added_at: now_secs(),
+                status: OwnedStatus::Pending,
+                provides: vec![],
+                quality: None,
+            },
+        )
+        .await
+        .unwrap();
+        let coming_in = st.get_torrent("h1".into()).await;
+        let provider = Arc::new(MockProvider {
+            torrents: vec![torrent("tid_other", "other", "downloaded", 100.0)],
+            add_magnet: Some(AddMagnetResponse {
+                id: "tid_h2".into(),
+                uri: String::new(),
+            }),
+            ..Default::default()
+        });
+        let eng = engine_on(provider.clone(), two_ranked_candidates(), &st);
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::Pending("h2".into())
+        );
+        assert_eq!(*provider.added.lock().unwrap(), vec!["h2".to_string()]);
+        assert_eq!(st.get_torrent("h1".into()).await, coming_in);
+    }
+
+    /// The lapsed record `acquire` read is written again before the claim (the scan found its
+    /// torrent again, say). The fetch adds nothing, writes nothing over it, and answers that it
+    /// could not fetch this time, since what it read no longer holds.
+    #[tokio::test]
+    async fn a_lapsed_record_written_again_before_the_claim_is_left_alone() {
+        let lapsed = OwnedRecord {
+            request: req(),
+            origin: Origin::AddedDirectly,
+            added_at: 1,
+            status: OwnedStatus::Verified,
+            provides: vec![],
+            quality: None,
+        };
+        let written_again = OwnedRecord {
+            added_at: 2,
+            ..lapsed.clone()
+        };
+        let st = store();
+        st.put_owned("h1".into(), lapsed).await.unwrap();
+        let provider = Arc::new(RecordsOnListing {
+            inner: MockProvider {
+                torrents: vec![torrent("tid_other", "other", "downloaded", 100.0)],
+                add_magnet: Some(AddMagnetResponse {
+                    id: "tid_h1".into(),
+                    uri: String::new(),
+                }),
+                ..Default::default()
+            },
+            store: st.clone(),
+            write: std::sync::Mutex::new(Some(("h1".into(), written_again.clone()))),
+        });
+        let eng = engine_on(provider.clone(), vec![cand("h1", true)], &st);
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::TemporarilyUnavailable
+        );
+        assert!(provider.inner.added.lock().unwrap().is_empty());
+        assert_eq!(
+            record_json(st.get_owned("h1".into()).await),
+            record_json(Some(written_again))
+        );
+        assert!(st.all_staging_intents().await.is_empty());
+    }
+
+    /// A provider whose listing is `listings`, one per call, the last one repeated.
+    #[derive(Debug)]
+    struct ListingChanges {
+        listings: std::sync::Mutex<std::collections::VecDeque<Vec<crate::rd_client::Torrent>>>,
+        inner: MockProvider,
+    }
+    #[async_trait]
+    impl DebridProvider for ListingChanges {
+        fn name(&self) -> &'static str {
+            "listing-changes"
+        }
+        async fn get_torrents(&self) -> Result<Vec<crate::rd_client::Torrent>, reqwest::Error> {
+            let mut listings = self.listings.lock().unwrap();
+            Ok(if listings.len() > 1 {
+                listings.pop_front().unwrap_or_default()
+            } else {
+                listings.front().cloned().unwrap_or_default()
+            })
+        }
+        async fn get_torrent_info(&self, id: &str) -> Result<TI, reqwest::Error> {
+            self.inner.get_torrent_info(id).await
+        }
+        async fn add_magnet(&self, magnet: &str) -> Result<AddMagnetResponse, reqwest::Error> {
+            self.inner.add_magnet(magnet).await
+        }
+        async fn select_files(&self, t: &str, f: &str) -> Result<(), reqwest::Error> {
+            self.inner.select_files(t, f).await
+        }
+        async fn delete_torrent(&self, t: &str) -> Result<(), reqwest::Error> {
+            self.inner.delete_torrent(t).await
+        }
+        async fn resolve_url(
+            &self,
+            l: &crate::provider::FileLocator,
+        ) -> Result<String, crate::error::AppError> {
+            self.inner.resolve_url(l).await
+        }
+        async fn invalidate(&self, l: &crate::provider::FileLocator) {
+            self.inner.invalidate(l).await
+        }
+    }
+
+    /// A record of the title whose torrent is gone has the listing read before the search; the
+    /// listing that guards the add is read again after it, since the search can wait on its
+    /// limiter and back-off. A torrent added by hand meanwhile is not added again.
+    #[tokio::test]
+    async fn the_listing_that_guards_the_add_is_read_after_the_search() {
+        let st = store();
+        st.put_owned(
+            "hgone".into(),
+            OwnedRecord {
+                request: req(),
+                origin: Origin::Fetched,
+                added_at: 1,
+                status: OwnedStatus::Verified,
+                provides: vec![],
+                quality: None,
+            },
+        )
+        .await
+        .unwrap();
+        let other = torrent("tid_other", "other", "downloaded", 100.0);
+        let by_hand = torrent("tid_h1", "h1", "downloaded", 100.0);
+        let provider = Arc::new(ListingChanges {
+            listings: std::sync::Mutex::new([vec![other.clone()], vec![other, by_hand]].into()),
+            inner: MockProvider {
+                add_magnet: Some(AddMagnetResponse {
+                    id: "tid_h2".into(),
+                    uri: String::new(),
+                }),
+                ..Default::default()
+            },
+        });
+        let eng = engine_on(provider.clone(), two_ranked_candidates(), &st);
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::Pending("h2".into())
+        );
+        assert_eq!(
+            *provider.inner.added.lock().unwrap(),
+            vec!["h2".to_string()]
+        );
+    }
+
     #[tokio::test]
     async fn acquire_is_idempotent_on_an_owned_copy_ranked_below_the_add_attempts() {
         // With MAX_ACQUIRE_ATTEMPTS=1 only the top candidate may be added, but an owned + present
@@ -3738,6 +4505,739 @@ mod tests {
         let out = eng.acquire(req()).await;
         assert_eq!(out, AcquireOutcome::Acquired("h2".into()));
         assert!(added.lock().unwrap().is_empty(), "no duplicate is added");
+    }
+
+    /// Back to the Future Part II, which the tests below find inside sets of the trilogy.
+    fn part_two_req() -> AcquireRequest {
+        AcquireRequest {
+            imdb_id: "tt0096874".into(),
+            tmdb_id: 165,
+            kind: MediaKind::Movie,
+            season: None,
+            episode: None,
+            original_language: Some("eng".into()),
+            spoken_languages: Some(vec![]),
+            metadata: MediaMetadata {
+                title: "Back to the Future Part II".into(),
+                year: Some("1989".into()),
+                media_type: MediaType::Movie,
+                external_id: Some("tmdb:165".into()),
+            },
+        }
+    }
+
+    /// A cached 1080p search result for Part II, in Torrentio's form: the torrent's name, then,
+    /// with `file_line`, the file the result plays inside it (as for a film in a set), then the
+    /// seeders and size. A REMUX ranks above a WEB-DL.
+    fn part_two_result(
+        hash: &str,
+        torrent_name: &str,
+        file_name: &str,
+        file_line: bool,
+    ) -> RawCandidate {
+        let file = if file_line {
+            format!("\n{file_name}")
+        } else {
+            String::new()
+        };
+        RawCandidate {
+            name: "Torrentio\n1080p".into(),
+            description: format!("{torrent_name}{file}\n👤 50 💾 4 GB\nRD+"),
+            info_hash: hash.into(),
+            file_idx: Some(1),
+            file_name: Some(file_name.into()),
+        }
+    }
+
+    /// A REMUX of the trilogy whose search result shows the set.
+    fn shown_set(hash: &str) -> RawCandidate {
+        part_two_result(
+            hash,
+            "Back.to.the.Future.Trilogy.1985-1990.1080p.BluRay.REMUX",
+            "Back.to.the.Future.Part.II.1989.1080p.BluRay.REMUX.mkv",
+            true,
+        )
+    }
+
+    /// A REMUX whose search result shows a single film: only its file list tells.
+    fn unshown(hash: &str) -> RawCandidate {
+        part_two_result(
+            hash,
+            "Back.to.the.Future.Part.II.1989.1080p.BluRay.REMUX",
+            "Back.to.the.Future.Part.II.1989.1080p.BluRay.REMUX.mkv",
+            false,
+        )
+    }
+
+    /// A WEB-DL of Part II alone, ranked below the REMUXes.
+    fn single_film(hash: &str) -> RawCandidate {
+        part_two_result(
+            hash,
+            "Back.to.the.Future.Part.II.1989.1080p.WEB-DL.x264",
+            "Back.to.the.Future.Part.II.1989.1080p.WEB-DL.x264.mkv",
+            false,
+        )
+    }
+
+    fn video(id: u32, path: &str, bytes: u64, selected: u32) -> TorrentFile {
+        TorrentFile {
+            id,
+            path: path.into(),
+            bytes,
+            selected,
+        }
+    }
+
+    /// The file list of a torrent of the trilogy, each file `selected` or not: Part II is not
+    /// the largest film.
+    fn trilogy(hash: &str, selected: u32) -> TI {
+        TI {
+            id: hash.into(),
+            hash: hash.into(),
+            filename: "Back.to.the.Future.Trilogy.1985-1990.1080p.BluRay.REMUX".into(),
+            status: "downloaded".into(),
+            files: vec![
+                video(
+                    1,
+                    "/Back.to.the.Future.1985.1080p.BluRay.REMUX.mkv",
+                    30_000_000_000,
+                    selected,
+                ),
+                video(
+                    2,
+                    "/Back.to.the.Future.Part.II.1989.1080p.BluRay.REMUX.mkv",
+                    28_000_000_000,
+                    selected,
+                ),
+                video(
+                    3,
+                    "/Back.to.the.Future.Part.III.1990.1080p.BluRay.REMUX.mkv",
+                    29_000_000_000,
+                    selected,
+                ),
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// The file list of a torrent of Part II alone.
+    fn part_two_alone(hash: &str) -> TI {
+        TI {
+            id: hash.into(),
+            hash: hash.into(),
+            filename: "Back.to.the.Future.Part.II.1989.1080p.WEB-DL.x264".into(),
+            status: "downloaded".into(),
+            files: vec![video(
+                1,
+                "/Back.to.the.Future.Part.II.1989.1080p.WEB-DL.x264.mkv",
+                4_000_000_000,
+                1,
+            )],
+            ..Default::default()
+        }
+    }
+
+    /// A provider whose adds answer with the hash as the torrent id, and whose file lists are
+    /// `infos`; its listing is empty.
+    fn provider_listing(infos: Vec<TI>) -> Arc<MockProvider> {
+        Arc::new(MockProvider {
+            torrent_info_by_id: infos.into_iter().map(|i| (i.id.clone(), i)).collect(),
+            ..Default::default()
+        })
+    }
+
+    fn engine_on(
+        provider: Arc<dyn DebridProvider>,
+        candidates: Vec<RawCandidate>,
+        st: &Store,
+    ) -> AcquisitionEngine {
+        engine(
+            provider,
+            Arc::new(MockScraper {
+                candidates,
+                ..Default::default()
+            }),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+        )
+    }
+
+    /// Rule 32: a set fetched for Part I holds Part II too. Listing Part II fetches nothing, and
+    /// the release search is not asked.
+    #[tokio::test]
+    async fn a_film_held_inside_another_titles_torrent_is_not_fetched() {
+        use crate::torrents::fixtures::{fetched, film, film_file};
+        let st = store();
+        let part_one = film(105, "Back to the Future", "1985");
+        let part_two = film(165, "Back to the Future Part II", "1989");
+        st.put_torrent(
+            "hset".into(),
+            fetched(
+                &part_one,
+                vec![part_one.clone(), part_two],
+                vec![
+                    film_file("/Back.to.the.Future.1985.mkv", 30_000_000_000, 105),
+                    film_file("/Back.to.the.Future.Part.II.1989.mkv", 28_000_000_000, 165),
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+        let provider = Arc::new(MockProvider {
+            torrents: vec![torrent("tid_hset", "hset", "downloaded", 100.0)],
+            ..Default::default()
+        });
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![single_film("hsingle")],
+            ..Default::default()
+        });
+        let eng = engine(
+            provider.clone(),
+            scraper.clone(),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+        );
+        assert_eq!(
+            eng.acquire(part_two_req()).await,
+            AcquireOutcome::Acquired("hset".into())
+        );
+        assert!(provider.added.lock().unwrap().is_empty(), "nothing added");
+        assert_eq!(scraper.call_count(), 0, "no search");
+    }
+
+    /// Rules 7 and 32: a torrent that is only shown counts for nothing, so the film it holds is
+    /// still fetched.
+    #[tokio::test]
+    async fn a_torrent_that_is_only_shown_holds_nothing_a_fetch_counts() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let st = store();
+        st.put_torrent(
+            "hshown".into(),
+            TorrentRecord {
+                shown_only: true,
+                ..added_directly(
+                    vec![film(27205, "Movie", "2023")],
+                    vec![film_file("/Movie.2023.1080p.mkv", 4_000_000_000, 27205)],
+                )
+            },
+        )
+        .await
+        .unwrap();
+        let provider = Arc::new(MockProvider {
+            torrents: vec![torrent("tid_hshown", "hshown", "downloaded", 100.0)],
+            add_magnet: Some(AddMagnetResponse {
+                id: "tid_h1".into(),
+                uri: String::new(),
+            }),
+            ..Default::default()
+        });
+        let eng = engine_on(provider.clone(), vec![cand("h1", true)], &st);
+        assert_eq!(
+            eng.acquire(req()).await,
+            AcquireOutcome::Pending("h1".into())
+        );
+    }
+
+    /// Rule 32 for an episode: a torrent fetched for one show holds an episode of another. That
+    /// episode is not fetched; one it does not hold is.
+    #[tokio::test]
+    async fn an_episode_a_set_already_holds_is_not_fetched() {
+        use crate::torrents::fixtures::{episode_file, fetched, show};
+        let st = store();
+        let other_show = show(1399, "Other Show", "2011");
+        let this_show = show(27205, "Show", "2023");
+        st.put_torrent(
+            "hset".into(),
+            fetched(
+                &other_show,
+                vec![other_show.clone(), this_show],
+                vec![
+                    episode_file("/Other.Show.S01E01.mkv", 2_000_000_000, 1399, &[(1, 1)]),
+                    episode_file("/Show.S01E01.mkv", 2_000_000_000, 27205, &[(1, 1)]),
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+        let provider = Arc::new(MockProvider {
+            torrents: vec![torrent("tid_hset", "hset", "downloaded", 100.0)],
+            add_magnet: Some(AddMagnetResponse {
+                id: "tid_hep2".into(),
+                uri: String::new(),
+            }),
+            ..Default::default()
+        });
+        let episode_two = RawCandidate {
+            name: "Torrentio\n1080p".into(),
+            description: "Show.S01E02.1080p.WEB.x265\nRD+".into(),
+            info_hash: "hep2".into(),
+            file_idx: Some(0),
+            file_name: Some("Show.S01E02.1080p.WEB.x265.mkv".into()),
+        };
+        let eng = engine_on(provider.clone(), vec![episode_two], &st);
+        assert_eq!(
+            eng.acquire(series_req_for(1)).await,
+            AcquireOutcome::Acquired("hset".into())
+        );
+        assert!(provider.added.lock().unwrap().is_empty(), "nothing added");
+        assert_eq!(
+            eng.acquire(series_req_for(2)).await,
+            AcquireOutcome::Pending("hep2".into())
+        );
+    }
+
+    /// Rule 33: the set ranks first, yet the single film is fetched while one passes. The set is
+    /// fetched when the single's resolution is past the ceiling, or when it was rejected.
+    #[tokio::test]
+    async fn a_set_is_fetched_only_when_no_single_film_release_passes() {
+        let over_ceiling = RawCandidate {
+            name: "Torrentio\n4k".into(),
+            ..part_two_result(
+                "hsingle",
+                "Back.to.the.Future.Part.II.1989.2160p.WEB-DL.x264",
+                "Back.to.the.Future.Part.II.1989.2160p.WEB-DL.x264.mkv",
+                false,
+            )
+        };
+        for (single, rejected, fetched) in [
+            (single_film("hsingle"), false, "hsingle"),
+            (over_ceiling, false, "hset"),
+            (single_film("hsingle"), true, "hset"),
+        ] {
+            let st = store();
+            if rejected {
+                st.blacklist_add(
+                    MediaKind::Movie,
+                    165,
+                    "hsingle".into(),
+                    "WrongTitle",
+                    now_secs(),
+                )
+                .await
+                .unwrap();
+            }
+            let provider = provider_listing(vec![trilogy("hset", 1), part_two_alone("hsingle")]);
+            let eng = engine_on(provider.clone(), vec![shown_set("hset"), single], &st);
+            assert_eq!(
+                eng.acquire(part_two_req()).await,
+                AcquireOutcome::Pending(fetched.into())
+            );
+            assert_eq!(*provider.added.lock().unwrap(), vec![fetched.to_string()]);
+        }
+    }
+
+    /// Rule 35: the top release's search result shows one film, but its file list holds three.
+    /// While a single-film release is untried it is deleted again, noted as a set and not
+    /// blacklisted, and the single film is fetched.
+    #[tokio::test]
+    async fn a_set_found_after_the_add_is_removed_again_while_singles_remain_and_is_not_blacklisted(
+    ) {
+        let st = store();
+        let provider = provider_listing(vec![trilogy("hset", 1), part_two_alone("hsingle")]);
+        let eng = engine_on(
+            provider.clone(),
+            vec![unshown("hset"), single_film("hsingle")],
+            &st,
+        );
+        assert_eq!(
+            eng.acquire(part_two_req()).await,
+            AcquireOutcome::Pending("hsingle".into())
+        );
+        assert_eq!(
+            *provider.added.lock().unwrap(),
+            vec!["hset".to_string(), "hsingle".to_string()]
+        );
+        assert_eq!(*provider.deleted.lock().unwrap(), vec!["hset".to_string()]);
+        assert!(eng.is_known_set("hset"));
+        assert!(st.get_torrent("hset".into()).await.is_none());
+        assert!(st
+            .blacklisted_hashes_for(MediaKind::Movie, 165)
+            .await
+            .is_empty());
+        assert!(st.all_staging_intents().await.is_empty());
+    }
+
+    /// Rule 35: the set set aside above is the last resort. Once the single film was rejected, it
+    /// is fetched, and kept.
+    #[tokio::test]
+    async fn it_is_used_once_every_single_was_rejected() {
+        let st = store();
+        let provider = provider_listing(vec![trilogy("hset", 1), part_two_alone("hsingle")]);
+        let eng = engine_on(
+            provider.clone(),
+            vec![unshown("hset"), single_film("hsingle")],
+            &st,
+        );
+        assert_eq!(
+            eng.acquire(part_two_req()).await,
+            AcquireOutcome::Pending("hsingle".into())
+        );
+        // `observe` rejects the single film: blacklisted for the title, and forgotten.
+        st.blacklist_add(
+            MediaKind::Movie,
+            165,
+            "hsingle".into(),
+            "WrongTitle",
+            now_secs(),
+        )
+        .await
+        .unwrap();
+        st.forget_torrent("hsingle".into()).await.unwrap();
+        assert_eq!(
+            eng.acquire(part_two_req()).await,
+            AcquireOutcome::Pending("hset".into())
+        );
+        assert_eq!(
+            *provider.added.lock().unwrap(),
+            vec![
+                "hset".to_string(),
+                "hsingle".to_string(),
+                "hset".to_string()
+            ]
+        );
+        assert_eq!(
+            *provider.deleted.lock().unwrap(),
+            vec!["hset".to_string()],
+            "kept this time"
+        );
+        assert!(st.get_torrent("hset".into()).await.is_some());
+    }
+
+    /// A debrid service of one `kind` that holds one torrent, `info`, whatever is added. On
+    /// Real-Debrid a selection is what the service holds of the torrent; TorBox holds every file of
+    /// it whatever is selected.
+    #[derive(Debug)]
+    struct OneTorrent {
+        kind: &'static str,
+        info: std::sync::Mutex<TI>,
+        selections: std::sync::Mutex<Vec<String>>,
+        deleted: std::sync::Mutex<Vec<String>>,
+    }
+    impl OneTorrent {
+        fn new(kind: &'static str, info: TI) -> OneTorrent {
+            OneTorrent {
+                kind,
+                info: std::sync::Mutex::new(info),
+                selections: Default::default(),
+                deleted: Default::default(),
+            }
+        }
+        /// The ids of the files the service holds.
+        fn held(&self) -> Vec<u32> {
+            let info = self.info.lock().unwrap();
+            info.files
+                .iter()
+                .filter(|f| f.selected == 1)
+                .map(|f| f.id)
+                .collect()
+        }
+    }
+    #[async_trait]
+    impl DebridProvider for OneTorrent {
+        fn name(&self) -> &'static str {
+            self.kind
+        }
+        async fn get_torrents(&self) -> Result<Vec<crate::rd_client::Torrent>, reqwest::Error> {
+            Ok(vec![])
+        }
+        async fn get_torrent_info(&self, _id: &str) -> Result<TI, reqwest::Error> {
+            Ok(self.info.lock().unwrap().clone())
+        }
+        async fn add_magnet(&self, _magnet: &str) -> Result<AddMagnetResponse, reqwest::Error> {
+            Ok(AddMagnetResponse {
+                id: self.info.lock().unwrap().id.clone(),
+                uri: String::new(),
+            })
+        }
+        async fn select_files(&self, _t: &str, ids: &str) -> Result<(), reqwest::Error> {
+            self.selections.lock().unwrap().push(ids.to_string());
+            if self.kind == "real-debrid" {
+                let ids: Vec<&str> = ids.split(',').collect();
+                for f in &mut self.info.lock().unwrap().files {
+                    f.selected = u32::from(ids.contains(&f.id.to_string().as_str()));
+                }
+            }
+            Ok(())
+        }
+        async fn delete_torrent(&self, t: &str) -> Result<(), reqwest::Error> {
+            self.deleted.lock().unwrap().push(t.to_string());
+            Ok(())
+        }
+        async fn resolve_url(
+            &self,
+            _l: &crate::provider::FileLocator,
+        ) -> Result<String, crate::error::AppError> {
+            Err(crate::error::AppError::Unavailable)
+        }
+        async fn invalidate(&self, _l: &crate::provider::FileLocator) {}
+    }
+
+    /// Rule 34: on Real-Debrid, which holds only what is selected, a fetch of Part II from the
+    /// trilogy selects Part II's file alone, though Part I is larger.
+    #[tokio::test]
+    async fn on_real_debrid_a_film_fetch_selects_the_listed_films_file_alone() {
+        let st = store();
+        let provider = Arc::new(OneTorrent::new("real-debrid", trilogy("hset", 0)));
+        let eng = engine_on(provider.clone(), vec![shown_set("hset")], &st);
+        assert_eq!(
+            eng.acquire(part_two_req()).await,
+            AcquireOutcome::Pending("hset".into())
+        );
+        assert_eq!(*provider.selections.lock().unwrap(), vec!["2".to_string()]);
+        assert_eq!(provider.held(), vec![2]);
+    }
+
+    /// Rule 34: TorBox holds every file of a torrent, so a fetch of Part II from the trilogy
+    /// brings the other two films along, and nothing is deleted.
+    #[tokio::test]
+    async fn on_torbox_the_whole_set_arrives() {
+        let st = store();
+        let provider = Arc::new(OneTorrent::new("torbox", trilogy("hset", 1)));
+        let eng = engine_on(provider.clone(), vec![shown_set("hset")], &st);
+        assert_eq!(
+            eng.acquire(part_two_req()).await,
+            AcquireOutcome::Pending("hset".into())
+        );
+        assert_eq!(provider.held(), vec![1, 2, 3]);
+        assert!(provider.deleted.lock().unwrap().is_empty());
+    }
+
+    /// Rule 6: the record of a set fetched for Part II is fetched, pending, and holds Part II as
+    /// the title it was fetched for, its files unread until the scan places the other films.
+    #[tokio::test]
+    async fn the_record_of_a_fetched_set_names_the_film_it_was_fetched_for() {
+        let st = store();
+        let provider = provider_listing(vec![trilogy("hset", 1)]);
+        let eng = engine_on(provider, vec![shown_set("hset")], &st);
+        assert_eq!(
+            eng.acquire(part_two_req()).await,
+            AcquireOutcome::Pending("hset".into())
+        );
+        let rec = st.get_torrent("hset".into()).await.expect("recorded");
+        assert_eq!(rec.origin, Origin::Fetched);
+        assert_eq!(rec.status, OwnedStatus::Pending);
+        assert_eq!(
+            rec.fetched_for,
+            Some(crate::torrents::FetchedFor {
+                kind: MediaKind::Movie,
+                tmdb_id: 165,
+                season: None,
+                episode: None,
+            })
+        );
+        assert!(rec.counts());
+        assert_eq!(
+            rec.titles,
+            vec![crate::torrents::HeldTitle::from_request(&part_two_req())]
+        );
+        assert!(!rec.files_read());
+    }
+
+    /// Rule 34: a set none of whose files is named after Part II is never fetched for it: neither
+    /// one whose search result showed a single film, nor one whose result showed the set. Each is
+    /// deleted again, and neither is blacklisted.
+    #[tokio::test]
+    async fn a_set_that_names_no_file_after_the_film_is_never_fetched_for_it() {
+        let st = store();
+        let provider = provider_listing(vec![
+            godfather_collection("hunshown"),
+            godfather_collection("hshown"),
+        ]);
+        let eng = engine_on(
+            provider.clone(),
+            vec![unshown("hunshown"), shown_set("hshown")],
+            &st,
+        );
+        assert_eq!(
+            eng.acquire(part_two_req()).await,
+            AcquireOutcome::NoAcceptableRelease
+        );
+        assert_eq!(
+            *provider.deleted.lock().unwrap(),
+            vec!["hunshown".to_string(), "hshown".to_string()]
+        );
+        assert!(st.all_torrents().await.is_empty());
+        assert!(st
+            .blacklisted_hashes_for(MediaKind::Movie, 165)
+            .await
+            .is_empty());
+        assert!(st.all_staging_intents().await.is_empty());
+    }
+
+    /// The file list of a collection of two other films, listed for Part II by mistake.
+    fn godfather_collection(hash: &str) -> TI {
+        TI {
+            id: hash.into(),
+            hash: hash.into(),
+            filename: "The.Godfather.Collection.1080p.BluRay".into(),
+            status: "downloaded".into(),
+            files: vec![
+                video(1, "/The.Godfather.1972.1080p.BluRay.mkv", 20_000_000_000, 1),
+                video(
+                    2,
+                    "/The.Godfather.Part.II.1974.1080p.BluRay.mkv",
+                    22_000_000_000,
+                    1,
+                ),
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// A set none of whose files is named after the film is remembered for that film, so a later
+    /// fetch for it does not add it again.
+    #[tokio::test]
+    async fn a_set_without_the_film_is_not_tried_again_for_it() {
+        let st = store();
+        let provider = provider_listing(vec![godfather_collection("hunshown")]);
+        let eng = engine_on(provider.clone(), vec![unshown("hunshown")], &st);
+        for _ in 0..2 {
+            assert_eq!(
+                eng.acquire(part_two_req()).await,
+                AcquireOutcome::NoAcceptableRelease
+            );
+        }
+        assert_eq!(
+            *provider.added.lock().unwrap(),
+            vec!["hunshown".to_string()]
+        );
+    }
+
+    /// A set set aside while a single-film release is untried spends no add attempt: with one
+    /// attempt allowed, the single film behind it is still fetched.
+    #[tokio::test]
+    async fn a_set_set_aside_spends_no_add_attempt() {
+        let st = store();
+        let provider = provider_listing(vec![trilogy("hset", 1), part_two_alone("hsingle")]);
+        let eng = AcquisitionEngine::new(
+            provider.clone(),
+            Arc::new(MockScraper {
+                candidates: vec![unshown("hset"), single_film("hsingle")],
+                ..Default::default()
+            }),
+            Arc::new(OkValidator(true)),
+            Arc::new(CannedProber(Ok(vec![]))),
+            st.clone(),
+            config_with(prefs(), 1, 1800, 600),
+        );
+        assert_eq!(
+            eng.acquire(part_two_req()).await,
+            AcquireOutcome::Pending("hsingle".into())
+        );
+    }
+
+    /// Rule 33: once no single-film release is left (the one here fails to add), the sets are
+    /// tried in rank order, a set found after its add among them: the REMUX found after the add
+    /// goes before the BluRay the search showed.
+    #[tokio::test]
+    async fn sets_are_tried_in_rank_order_once_no_single_film_release_is_left() {
+        let st = store();
+        let shown_bluray = part_two_result(
+            "hshown",
+            "Back.to.the.Future.Trilogy.1985-1990.1080p.BluRay.x264",
+            "Back.to.the.Future.Part.II.1989.1080p.BluRay.x264.mkv",
+            true,
+        );
+        let provider = Arc::new(MockProvider {
+            torrent_info_by_id: [
+                ("hfound".to_string(), trilogy("hfound", 1)),
+                ("hshown".to_string(), trilogy("hshown", 1)),
+            ]
+            .into_iter()
+            .collect(),
+            fail_add_magnet_hashes: ["hsingle".to_string()].into_iter().collect(),
+            ..Default::default()
+        });
+        let eng = engine_on(
+            provider.clone(),
+            vec![unshown("hfound"), shown_bluray, single_film("hsingle")],
+            &st,
+        );
+        assert_eq!(
+            eng.acquire(part_two_req()).await,
+            AcquireOutcome::Pending("hfound".into())
+        );
+        assert_eq!(
+            *provider.added.lock().unwrap(),
+            vec![
+                "hfound".to_string(),
+                "hsingle".to_string(),
+                "hfound".to_string()
+            ]
+        );
+    }
+
+    /// Rule 36: Real-Debrid lists a torrent's files unselected right after the add, and the whole
+    /// list counts: three unselected films still make a set.
+    #[tokio::test]
+    async fn a_release_whose_files_are_unselected_after_the_add_is_judged_on_all_of_them() {
+        let st = store();
+        let provider = provider_listing(vec![trilogy("hset", 0), part_two_alone("hsingle")]);
+        let eng = engine_on(
+            provider.clone(),
+            vec![unshown("hset"), single_film("hsingle")],
+            &st,
+        );
+        assert_eq!(
+            eng.acquire(part_two_req()).await,
+            AcquireOutcome::Pending("hsingle".into())
+        );
+        assert_eq!(*provider.deleted.lock().unwrap(), vec!["hset".to_string()]);
+        assert!(eng.is_known_set("hset"));
+    }
+
+    /// A set the fetch put back is gone from the account, but the next listing can still show it,
+    /// as the provider's listing lags a delete. The fetch leaves a removal mark, so the account
+    /// mirror does not record it as added directly, and none of its films comes into the library
+    /// to go on the designated user's list (the scan gives the pass's new titles to
+    /// `watchlist::assign_direct_adds`).
+    #[tokio::test]
+    async fn a_set_put_back_and_still_listed_is_not_recorded_by_the_mirror() {
+        let st = store();
+        let provider = provider_listing(vec![trilogy("hset", 1), part_two_alone("hsingle")]);
+        let eng = engine_on(
+            provider.clone(),
+            vec![unshown("hset"), single_film("hsingle")],
+            &st,
+        );
+        assert_eq!(
+            eng.acquire(part_two_req()).await,
+            AcquireOutcome::Pending("hsingle".into())
+        );
+        assert_eq!(*provider.deleted.lock().unwrap(), vec!["hset".to_string()]);
+        let still_listed = TI {
+            links: vec![
+                "https://cdn/1".into(),
+                "https://cdn/2".into(),
+                "https://cdn/3".into(),
+            ],
+            ..trilogy("hset", 1)
+        };
+        let part_one = MediaMetadata {
+            title: "Back to the Future".into(),
+            year: Some("1985".into()),
+            media_type: MediaType::Movie,
+            external_id: Some("tmdb:105".into()),
+        };
+        let tmdb = crate::tmdb_client::TmdbClient::offline().await;
+        // Shown to the mirror as if the scan had shown it: the scan itself hides a hash removed
+        // this lately that it does not remember (`tasks::listed_torrent`).
+        let pass = crate::tasks::record_mirror_owned(
+            &st,
+            &tmdb,
+            &prefs(),
+            &crate::tasks::test_support::shown_as_identified(vec![(still_listed, part_one)]),
+            now_secs(),
+            &|| false,
+        )
+        .await;
+        assert!(
+            st.get_torrent("hset".into()).await.is_none(),
+            "not recorded"
+        );
+        assert!(pass.new_titles.is_empty(), "{:?}", pass.new_titles);
     }
 
     #[tokio::test]
@@ -4015,8 +5515,8 @@ mod tests {
     }
 
     /// A provider that, on its first listing, records `rec` as owned under `hash` (another stager
-    /// recording the candidate between `acquire`'s pre-scan and its claim, while a lagging listing
-    /// doesn't show its torrent yet), then delegates to `inner`.
+    /// recording the candidate between `acquire`'s read of the records and its claim, while a
+    /// lagging listing doesn't show its torrent yet), then delegates to `inner`.
     struct RecordsOnListing {
         inner: MockProvider,
         store: Store,
@@ -4062,8 +5562,8 @@ mod tests {
         }
     }
 
-    /// The top candidate is recorded as owned after `acquire`'s pre-scan saw it unowned: by the
-    /// upgrade job, say, whose add a lagging listing doesn't show yet. Adding it would return that
+    /// The top candidate is recorded as owned after `acquire` read the records and saw it unowned:
+    /// by the upgrade job, say, whose add a lagging listing doesn't show yet. Adding it would return that
     /// torrent's id on TorBox and overwrite its record, so `acquire` re-reads the store after its
     /// claim. A record of this title that supplies the request is the answer; one of another title
     /// is skipped, and the next candidate is added. No staging intent is left open either way.
@@ -4444,11 +5944,12 @@ mod tests {
         }
     }
 
-    /// A `Pending` record of the same slot that the listing doesn't show is kept by the reap while
-    /// it is in flight ([`in_flight`]): a lagging TorBox listing may not show its torrent yet, and
-    /// forgetting its record would leave that torrent in the account with no record and no staging
-    /// intent, for the account mirror to adopt unchecked. Once past the dead timeout it is reaped.
-    /// The record is no scraped candidate, so the idempotency pre-scan never sees it.
+    /// A `Pending` record of the same slot that the listing doesn't show is kept while it is in
+    /// flight ([`in_flight`]): a lagging TorBox listing may not show its torrent yet, and forgetting
+    /// its record would leave that torrent in the account with no record and no staging intent, for
+    /// the account mirror to adopt unchecked. `acquire` answers with it and fetches nothing (rule
+    /// 32), and the reap after another add leaves it too. Once past the dead timeout it is lapsed: a
+    /// new release is fetched, and the reap forgets the old record.
     #[tokio::test]
     async fn acquire_keeps_a_young_unlisted_pending_same_slot_record() {
         for (age, kept) in [(0, true), (601, false)] {
@@ -4486,12 +5987,17 @@ mod tests {
                 Arc::new(CannedProber(Ok(vec![]))),
                 st.clone(),
             );
-            assert_eq!(
-                eng.acquire(req()).await,
-                AcquireOutcome::Pending("hNew".into()),
-                "age {age}"
-            );
+            // Rule 32: a copy still coming in holds the title, so nothing is fetched for it.
+            let expected = if kept {
+                AcquireOutcome::Acquired("hold".into())
+            } else {
+                AcquireOutcome::Pending("hNew".into())
+            };
+            assert_eq!(eng.acquire(req()).await, expected, "age {age}");
             if kept {
+                let present = HashSet::from(["other".to_string()]);
+                eng.reap_lapsed_superseded(&req(), "hnew", &present, Duration::from_secs(600))
+                    .await;
                 assert_eq!(
                     record_json(st.get_owned("hOld".into()).await),
                     record_json(Some(old)),
@@ -4511,8 +6017,9 @@ mod tests {
         // Series analogue of the movie reap: after adding a NEW hash hA for the S01E01 request, a
         // DIFFERENT owned record that is a SINGLETON for that EXACT (season, episode) and has lapsed
         // off the provider (absent) is reaped — while records that are NOT an exact-slot supersede are
-        // KEPT: a singleton for a DIFFERENT episode, a PACK covering it plus others, and a
-        // still-PRESENT singleton for the same episode.
+        // KEPT: a singleton for a DIFFERENT episode and a PACK covering it plus others. While a
+        // still-PRESENT singleton for the same episode is recorded, the episode is held and nothing
+        // is fetched or reaped (rule 32).
         let st = store();
         let series_req = AcquireRequest {
             imdb_id: "tt1".into(),
@@ -4572,19 +6079,17 @@ mod tests {
         .await
         .unwrap();
         // hPresent — singleton for the requested (1,1) but STILL PRESENT on the provider → KEPT.
-        st.put_owned(
-            "hPresent".into(),
-            OwnedRecord {
-                request: series_req.clone(),
-                origin: Origin::Fetched,
-                added_at: 1,
-                status: OwnedStatus::Verified,
-                provides: vec![(1, 1)],
-                quality: None,
-            },
-        )
-        .await
-        .unwrap();
+        let present_singleton = OwnedRecord {
+            request: series_req.clone(),
+            origin: Origin::Fetched,
+            added_at: 1,
+            status: OwnedStatus::Verified,
+            provides: vec![(1, 1)],
+            quality: None,
+        };
+        st.put_owned("hPresent".into(), present_singleton.clone())
+            .await
+            .unwrap();
         // Listing is non-empty and contains hPresent (so it reads as still present); hB/hOther/hPack
         // are absent. add/info succeed for the newly-added hA.
         let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
@@ -4602,8 +6107,8 @@ mod tests {
             ..Default::default()
         });
         // hA is 1080p (ranks above the 720p hB), both cached — so hA is added and hB is the lapsed
-        // singleton that must be reaped. hB is also the (owned but absent) candidate that triggers the
-        // pre-scan's present-listing fetch, exactly as in the movie case.
+        // singleton that must be reaped. The records that hold the show have the listing fetched
+        // before the search, exactly as in the movie case.
         let hb_720 = RawCandidate {
             name: "Torrentio\n720p".into(),
             description: "Show.S01E01.720p.x265\nRD+".into(),
@@ -4623,6 +6128,16 @@ mod tests {
         );
         assert_eq!(
             eng.acquire(series_req.clone()).await,
+            AcquireOutcome::Acquired("hpresent".into()),
+        );
+        for kept in ["hB", "hOther", "hPack", "hPresent"] {
+            assert!(st.get_owned(kept.into()).await.is_some(), "{kept}");
+        }
+        assert!(st.get_owned("hA".into()).await.is_none(), "nothing fetched");
+        // The present singleton's record goes (its torrent stays listed): the episode is fetched.
+        st.forget_torrent("hPresent".into()).await.unwrap();
+        assert_eq!(
+            eng.acquire(series_req.clone()).await,
             AcquireOutcome::Pending("hA".into()),
         );
         assert!(
@@ -4638,12 +6153,18 @@ mod tests {
             "a pack covering the episode plus others must be kept"
         );
         assert!(
-            st.get_owned("hPresent".into()).await.is_some(),
-            "a still-present singleton for the same episode must be kept"
-        );
-        assert!(
             st.get_owned("hA".into()).await.is_some(),
             "the newly added hash must be recorded Pending"
+        );
+        st.put_owned("hPresent".into(), present_singleton)
+            .await
+            .unwrap();
+        let present = HashSet::from(["hpresent".to_string()]);
+        eng.reap_lapsed_superseded(&series_req, "hA", &present, Duration::from_secs(600))
+            .await;
+        assert!(
+            st.get_owned("hPresent".into()).await.is_some(),
+            "a still-present singleton for the same episode must be kept"
         );
     }
 
@@ -4762,6 +6283,49 @@ mod tests {
         let (out, added, _) = acquire_e06_with_owned_pack(OwnedStatus::Verified, vec![]).await;
         assert_eq!(out, AcquireOutcome::Acquired("hpack".into()));
         assert!(added.is_empty());
+    }
+
+    /// Rule 42: a torrent whose files sit beside the show, no episode read from any of them, is
+    /// taken to supply whatever episode is asked of it. One whose files are placed on episodes
+    /// supplies those episodes only.
+    #[test]
+    fn a_torrent_whose_files_sit_beside_the_show_supplies_what_is_asked_of_it() {
+        use crate::torrents::fixtures::{added_directly, beside, episode_file, show};
+        let held = show(27205, "Show", "2023");
+        let unread = added_directly(
+            vec![held.clone()],
+            vec![
+                beside(
+                    "/Show - 041 [1080p].mkv",
+                    1_500_000_000,
+                    MediaKind::Series,
+                    27205,
+                ),
+                beside(
+                    "/Show - 042 [1080p].mkv",
+                    1_500_000_000,
+                    MediaKind::Series,
+                    27205,
+                ),
+            ],
+        );
+        for episode in [1, 6, 41] {
+            assert!(
+                supplies_request(&unread, &series_req_for(episode)),
+                "E{episode}"
+            );
+        }
+        let placed = added_directly(
+            vec![held],
+            vec![episode_file(
+                "/Show.S01E01.mkv",
+                1_500_000_000,
+                27205,
+                &[(1, 1)],
+            )],
+        );
+        assert!(supplies_request(&placed, &series_req_for(1)));
+        assert!(!supplies_request(&placed, &series_req_for(2)));
     }
 
     #[tokio::test]

@@ -9,11 +9,11 @@ pub struct RawCandidate {
     pub description: String,
     pub info_hash: String,
     /// The addon-provided `fileIdx` (faithful parse output, asserted in `scraper` tests). It has NO
-    /// production consumer — `release::parse` drops it, and `acquire`/`observe` select the largest
-    /// video so they always agree, and a misleading addon index can't diverge them (see
-    /// `acquire::select_target`). Retained deliberately as a parse-only capture that documents the
-    /// Torrentio resolve-URL structure (guarded by the `hash_idx_from_url` tests), NOT dead flow to
-    /// be wired into selection.
+    /// production consumer — `release::parse` drops it, and a fetch chooses its file from the
+    /// torrent's own file list (`acquire::select_ids_for`, `placing::fetch_target`), so a
+    /// misleading addon index can't send it to another file. Retained deliberately as a parse-only
+    /// capture that documents the Torrentio resolve-URL structure (guarded by the
+    /// `hash_idx_from_url` tests), NOT dead flow to be wired into selection.
     pub file_idx: Option<usize>,
     pub file_name: Option<String>,
 }
@@ -526,6 +526,42 @@ pub fn parse(c: &RawCandidate) -> ReleaseInfo {
         container,
         source,
     }
+}
+
+/// Whether the search result `c` shows that its torrent holds several films (rule 35): it names a
+/// file inside the torrent whose name and the torrent's name clean to different titles.
+///
+/// Torrentio's description starts with the torrent's name. When the file the result plays is only
+/// a part of the torrent, the next line is that file's path, which ends in the file's name
+/// (`behaviorHints.filename`); otherwise the line of seeders and size follows. A result with no
+/// such line names no file inside the torrent and shows no set, whatever its file is called: a
+/// single film's file is often named in another language than its torrent, or shorter. The file's
+/// own name is cleaned, not its folder's or the torrent's, so a numbered film of a collection
+/// (`22 - Quantum of solace.mkv`) is read as itself. A file smaller than a feature
+/// (`acquire::FEATURE_MIN_BYTES`, by the result's `💾` size, which is the file's own on such a
+/// line) is an extra Torrentio lists apart, such as `The Making of …`, and shows nothing.
+pub fn search_result_shows_a_set(c: &RawCandidate) -> bool {
+    let Some(file_name) = c.file_name.as_deref() else {
+        return false;
+    };
+    let mut lines = c.description.lines();
+    let (Some(torrent_name), Some(file_path)) = (lines.next(), lines.next()) else {
+        return false;
+    };
+    if file_path.rsplit('/').next() != Some(file_name) {
+        return false;
+    }
+    if parse(c)
+        .size_bytes
+        .is_some_and(|bytes| bytes < crate::acquire::FEATURE_MIN_BYTES)
+    {
+        return false;
+    }
+    let title_of = |name: &str| {
+        crate::identification::normalize_title(&crate::identification::clean_name(name).0)
+    };
+    let file_title = title_of(file_name);
+    !file_title.is_empty() && file_title != title_of(torrent_name)
 }
 
 /// Language words tagged in a release's name/description (matched separator-bounded via `LANG_RE`).
@@ -1160,6 +1196,52 @@ mod tests {
             info_hash: hash.to_string(),
             file_idx: None,
             file_name: file.map(String::from),
+        }
+    }
+
+    /// Streams of films inside sets, as Torrentio's public search returned them for Back to the
+    /// Future Part II (`tt0096874`, streams 2 and 3) and Quantum of Solace (`tt0830515`, streams 59
+    /// and 464), with only `sources` cut: a flat set named in another language, a set whose film
+    /// sits in a folder, and two numbered films of collections.
+    const SET_STREAMS: &str = r#"{"streams": [
+    {"name": "Torrentio\n4k HDR", "title": "Ritorno.Al.Futuro.The.Ultimate.Trilogy.2160p.UHD.BluRay.x265.10bit.HDR.DTS-MeM\nBack.to.the.Future.Part.II.1989.ITA.ENG.2160p.UHD.BluRay.x265.10bit.HDR.DTS-MeM.mkv\n👤 31 💾 24.14 GB ⚙️ ilCorSaRoNeRo\n🇬🇧 / 🇮🇹", "infoHash": "5bcd58de5b4438e6f6f48700343a6f65970d37cd", "fileIdx": 1, "behaviorHints": {"bingeGroup": "torrentio|4k|BluRay|x265|10bit|HDR", "filename": "Back.to.the.Future.Part.II.1989.ITA.ENG.2160p.UHD.BluRay.x265.10bit.HDR.DTS-MeM.mkv"}},
+    {"name": "Torrentio\n4k HDR10+", "title": "Back to the Future 4K Bluray Collection Remux HDR10Plus Atmos 7.1\nBack to the Future Part II (1989)/Back to the Future Part II (1989) {imdb-tt0096874} [Remux-2160p][HDR10Plus][TrueHD Atmos 7.1][HEVC]-FraMeSToR.mkv\n👤 27 💾 62.24 GB ⚙️ 1337x", "infoHash": "173513e314648a5557cb53eecdc11ec248d6130a", "fileIdx": 5, "behaviorHints": {"bingeGroup": "torrentio|4k|BluRay REMUX|hevc|HDR10+", "filename": "Back to the Future Part II (1989) {imdb-tt0096874} [Remux-2160p][HDR10Plus][TrueHD Atmos 7.1][HEVC]-FraMeSToR.mkv"}},
+    {"name": "Torrentio\n1080p", "title": "Джеймс Бонд. Агент 007: Антология / James Bond: Anthology (1962-2021) BDRip-HEVC 1080p | D\n007-22.Квант.милосердия.Quantum.of.Solace.2008.BDRip-HEVC.1080p.mkv\n👤 18 💾 8.21 GB ⚙️ Rutor\n🇬🇧 / 🇷🇺", "infoHash": "4f16c6a5dc12eb62c9889d38c1b86afd05075c31", "fileIdx": 23, "behaviorHints": {"bingeGroup": "torrentio|1080p|BDRip|hevc", "filename": "007-22.Квант.милосердия.Quantum.of.Solace.2008.BDRip-HEVC.1080p.mkv"}},
+    {"name": "Torrentio", "title": "James Bond Ultimate Collection\n22 - Quantum of solace.mkv\n👤 0 💾 1.37 GB ⚙️ ThePirateBay", "infoHash": "c246ead515e471cea3f805789d315221357fb8d5", "fileIdx": 19, "behaviorHints": {"filename": "22 - Quantum of solace.mkv"}}
+]}"#;
+
+    /// Streams of single films from the same two searches (Quantum of Solace streams 0 and 2, Back
+    /// to the Future Part II streams 45, 0 and 121), with only `sources` cut: a file named in
+    /// Russian only in a torrent named in Russian and English, a file named a little shorter than
+    /// its torrent, a film beside its featurettes, a disc that names no file, and an extra of 21 MB
+    /// that Torrentio lists as a stream of its own.
+    const SINGLE_FILM_STREAMS: &str = r#"{"streams": [
+    {"name": "Torrentio\n4k DV | HDR", "title": "Квант милосердия / Quantum of Solace [2008 UHD BDRemux 2160p HDR10 Dolby Vision] Dub + 3x AVO + 2x Ukr + Original (Eng) + Sub (Rus Ukr Eng)\n👤 58 💾 59.67 GB ⚙️ Rutracker\n🇬🇧 / 🇷🇺 / 🇺🇦", "infoHash": "3cfcb38286623c79914bb9ac50a5347aa6c9d102", "fileIdx": 0, "behaviorHints": {"bingeGroup": "torrentio|4k|BluRay REMUX|10bit|DV|HDR", "filename": "Квант милосердия.2008.UHD.Blu-Ray.Remux.2160p.mkv"}},
+    {"name": "Torrentio\n4k HDR", "title": "Quantum.of.Solace.2008.2160p.UHD.BluRay.X265.10bit.HDR.DTS-HD.MA.5.1-IAMABLE\n👤 46 💾 10.62 GB ⚙️ RARBG", "infoHash": "c5ed1b78af120500762d0e237099ea9d5c565069", "fileIdx": 0, "behaviorHints": {"bingeGroup": "torrentio|4k|BluRay|x265|10bit|HDR", "filename": "Quantum.of.Solace.2008.2160p.UHD.BluRay.X265-IAMABLE.mkv"}},
+    {"name": "Torrentio\n4k", "title": "Back to the Future Part II (1989) Featurettes (2160p BluRay x265 HEVC AI 10bit AAC 5.1 Joy) [UTR]\nBack to the Future Part II (1989)  [2160p x265 10bit S89 Joy].mkv\n👤 14 💾 5.18 GB ⚙️ 1337x", "infoHash": "9766497ba6b1a154d90eb525835d49e321b7e86a", "fileIdx": 0, "behaviorHints": {"bingeGroup": "torrentio|4k|BluRay|hevc|10bit", "filename": "Back to the Future Part II (1989)  [2160p x265 10bit S89 Joy].mkv"}},
+    {"name": "Torrentio\n4k DV | HDR10+ | HDR", "title": "Назад в будущее 2 / Back to the Future 2 [1989 UHD Blu-ray disc 2160p HDR10 HDR10+ Dolby Vision] [EUR] Dub + Sub Rus Eng + Original Eng\n👤 71 💾 84.08 GB ⚙️ Rutracker\n🇬🇧 / 🇷🇺 / 🇫🇷 / 🇮🇳", "infoHash": "0d2d6ca44e9a676b366ec92c86a0c50e08e89dfa", "behaviorHints": {"bingeGroup": "torrentio|4k|BluRay|10bit|DV|HDR10+|HDR"}},
+    {"name": "Torrentio\n1080p", "title": "Back To The Future Part II 1989 30th Anniv (1080p Bluray X265 HEVC 10bit AAC 5.1 Tigole)\nThe Making of Back to the Future Part II.mkv\n👤 3 💾 21.19 MB ⚙️ MagnetDL", "infoHash": "5be4357b3f51f63f2c7a11cd703cc891bc821960", "fileIdx": 8, "behaviorHints": {"bingeGroup": "torrentio|1080p|BluRay|hevc|10bit", "filename": "The Making of Back to the Future Part II.mkv"}}
+]}"#;
+
+    fn streams(json: &str) -> Vec<RawCandidate> {
+        crate::scraper::parse_streams(&serde_json::from_str(json).unwrap())
+    }
+
+    #[test]
+    fn a_search_result_that_names_a_file_of_another_title_than_its_torrent_shows_a_set() {
+        let sets = streams(SET_STREAMS);
+        assert_eq!(sets.len(), 4);
+        for c in &sets {
+            assert!(search_result_shows_a_set(c), "{}", c.info_hash);
+        }
+    }
+
+    #[test]
+    fn a_search_result_of_a_single_film_shows_no_set() {
+        let singles = streams(SINGLE_FILM_STREAMS);
+        assert_eq!(singles.len(), 5);
+        for c in &singles {
+            assert!(!search_result_shows_a_set(c), "{}", c.info_hash);
         }
     }
 
