@@ -934,20 +934,42 @@ struct StepSummary {
 }
 
 /// What a start whose v9→v10 step failed says (ruling 20): the database was not converted, it is
-/// left at the version it held, and where the copy saved before the step is. It names no path,
-/// which can hold what its owner would not share.
+/// left at the version it held (at version 1 to 7 with what the older steps changed), and where the
+/// copy saved before them is. It names no path, which can hold what its owner would not share.
 fn step_failure(version: u64, e: &redb::Error) -> String {
-    let copy = if version > 0 {
-        format!(
-            " The copy saved before the step is beside it, named after it with `.v{version}` \
-             added (the one with the highest number, when there are several)."
+    let (held, copy) = if (1..8).contains(&version) {
+        // At version 1 to 7 the older steps of `run_migrations` have changed rows and committed
+        // before the step, and a later start makes the same changes again. The first start saved
+        // the file before them as `.v<N>`; from the second failed start on, the file they changed
+        // differs from it and is saved as `.v<N>.1` and on, so the highest number is not the copy
+        // from before them.
+        (
+            format!(
+                "It is still at schema v{version}, with the changes of the older migration steps \
+                 that ran before the conversion, which a later start makes again."
+            ),
+            format!(
+                " The copy from before those steps is beside it, named after it with \
+                 `.v{version}` added; a copy with a number after that was saved after them."
+            ),
+        )
+    } else if version > 0 {
+        (
+            format!("It is left at schema v{version}, as it was."),
+            format!(
+                " The copy saved before the step is beside it, named after it with \
+                 `.v{version}` added (the one with the highest number, when there are several)."
+            ),
         )
     } else {
-        String::new()
+        (
+            format!("It is left at schema v{version}, as it was."),
+            String::new(),
+        )
     };
     format!(
         "The database could not be converted from schema v{version} to v{SCHEMA_VERSION} ({e}). \
-         It is left at schema v{version}, as it was.{copy}"
+         {held}{copy}"
     )
 }
 
@@ -991,8 +1013,8 @@ const MAX_COPIES: usize = 1000;
 /// (`<path>.v<version>.1`, then `.2`), so the copy with the highest number is the newest. A file
 /// whose rows are the newest copy's is not saved again. A copy is written as `<name>.tmp`, synced
 /// and then renamed, so a copy under its final name is always whole. A name taken by something
-/// that is not a file fails the save. On `Err` no copy is made, the `.tmp` file is removed, and the
-/// file at `path` is untouched. Nothing deletes a copy.
+/// that is not a file fails the save. On `Err`, whose message names the copy it is about, no copy
+/// is made, the `.tmp` file is removed, and the file at `path` is untouched. Nothing deletes a copy.
 fn save_copy(path: &str, version: u64) -> std::io::Result<()> {
     let base = format!("{path}.v{version}");
     let name = |n: usize| match n {
@@ -1023,7 +1045,9 @@ fn save_copy(path: &str, version: u64) -> std::io::Result<()> {
             MAX_COPIES - 1
         )));
     }
-    write_copy(path, &name(next))
+    let copy = name(next);
+    write_copy(path, &copy)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{copy} could not be written: {e}")))
 }
 
 /// Copy the file at `path` to `copy` through `<copy>.tmp`: copied, synced, renamed, and the
@@ -1050,12 +1074,38 @@ fn write_copy(path: &str, copy: &str) -> std::io::Result<()> {
     saved
 }
 
-/// Whether the redb files at `a` and `b` hold the same tables with the same rows, each read
-/// without writing to it. Their bytes cannot tell: redb rewrites a file's header and allocator
-/// state whenever it opens and closes it, so a file that was only opened since its copy was saved
-/// differs from the copy byte for byte. A file that cannot be opened this way (one not closed
-/// cleanly, or not a database), or a table of a type the store never keeps, reads as different.
-fn same_rows(a: &str, b: &str) -> bool {
+/// Every table of a redb file by its name, with its rows as bytes.
+type TablesOf = std::collections::BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>;
+
+/// Whether the redb file at `path` and its saved copy at `copy` hold the same tables with the same
+/// rows, each read without writing to it. Their bytes cannot tell: redb rewrites a file's header
+/// and allocator state whenever it opens and closes it, so a file that was only opened since its
+/// copy was saved differs from the copy byte for byte. A file that cannot be read this way (one not
+/// closed cleanly, or not a database), or a table of a type the store never keeps, reads as
+/// different.
+///
+/// The whole read of the copy, from its open to its last row, runs inside `catch_unwind`: redb
+/// panics on a copy cut short, as [`Store::open_versioned`] notes, and on one whose pages are
+/// damaged, while its tables are read. Such a copy reads as different, and a warn names it by its
+/// suffix alone. The read of the file at `path` is outside that region, since a panic there is
+/// not the copy's fault.
+fn same_rows(path: &str, copy: &str) -> bool {
+    let saved = std::panic::catch_unwind(|| tables_of(copy)).ok().flatten();
+    let Some(saved) = saved else {
+        let suffix = copy.strip_prefix(path).unwrap_or_default();
+        warn!(
+            "store: the saved copy {suffix} cannot be read as a database, so it counts as \
+             different and the file is saved again beside it"
+        );
+        return false;
+    };
+    tables_of(path).is_some_and(|tables| tables == saved)
+}
+
+/// The tables and rows of the redb file at `path` ([`TablesOf`]), read without writing to it.
+/// `None` when it cannot be opened this way, a read fails, or a table is of a type the store never
+/// keeps.
+fn tables_of(path: &str) -> Option<TablesOf> {
     type Rows = Vec<(Vec<u8>, Vec<u8>)>;
     fn table_rows(txn: &redb::ReadTransaction, name: &str) -> Option<Rows> {
         let json: TableDefinition<&str, &[u8]> = TableDefinition::new(name);
@@ -1083,23 +1133,20 @@ fn same_rows(a: &str, b: &str) -> bool {
             })
             .collect()
     }
-    let read = |path: &str| -> Option<std::collections::BTreeMap<String, Rows>> {
-        let db = redb::ReadOnlyDatabase::open(path).ok()?;
-        let txn = db.begin_read().ok()?;
-        let names: Vec<String> = txn
-            .list_tables()
-            .ok()?
-            .map(|t| t.name().to_string())
-            .collect();
-        names
-            .into_iter()
-            .map(|name| {
-                let rows = table_rows(&txn, &name)?;
-                Some((name, rows))
-            })
-            .collect()
-    };
-    matches!((read(a), read(b)), (Some(x), Some(y)) if x == y)
+    let db = redb::ReadOnlyDatabase::open(path).ok()?;
+    let txn = db.begin_read().ok()?;
+    let names: Vec<String> = txn
+        .list_tables()
+        .ok()?
+        .map(|t| t.name().to_string())
+        .collect();
+    names
+        .into_iter()
+        .map(|name| {
+            let rows = table_rows(&txn, &name)?;
+            Some((name, rows))
+        })
+        .collect()
 }
 
 /// The JSON of a row the v9→v10 step writes. A value that does not encode fails the step, so the
@@ -1399,11 +1446,11 @@ impl Store {
         let (mut db, mut version) = Self::open_versioned(path)?;
         if (1..SCHEMA_VERSION).contains(&version) {
             drop(db);
+            // Each error of `save_copy` names the copy it is about.
             save_copy(path, version).map_err(|e| {
                 OpenFailure::Transient(format!(
-                    "a copy of the schema v{version} file could not be saved as \
-                     {path}.v{version} before it is brought to v{SCHEMA_VERSION} ({e}); the file \
-                     is left as it was"
+                    "a copy of the schema v{version} file could not be saved beside it before it \
+                     is brought to v{SCHEMA_VERSION} ({e}); the file is left as it was"
                 ))
             })?;
             (db, version) = Self::open_versioned(path)?;
@@ -7502,6 +7549,37 @@ mod tests {
             .unwrap());
         assert_eq!(store.get_torrent("unset".into()).await, Some(unset));
         assert_eq!(store.get_torrent("set".into()).await, Some(set));
+
+        // A show identified while its listing shows no video file is carried as a record that is
+        // only shown, settled, with its files unread and no episodes: no episodes are written to it.
+        let fileless_show = TorrentRecord {
+            shown_only: true,
+            status: OwnedStatus::Verified,
+            files: Files::Unread {
+                episodes: Vec::new(),
+                quality: None,
+            },
+            ..added_directly(
+                vec![crate::torrents::fixtures::show(
+                    1396,
+                    "Breaking Bad",
+                    "2008",
+                )],
+                vec![],
+            )
+        };
+        store
+            .put_torrent("fileless".into(), fileless_show.clone())
+            .await
+            .unwrap();
+        assert!(!store
+            .set_provides_if_empty("fileless".into(), vec![(1, 1)])
+            .await
+            .unwrap());
+        assert_eq!(
+            store.get_torrent("fileless".into()).await,
+            Some(fileless_show)
+        );
     }
 
     /// Rule 16: `replace_files` writes what a re-read of the file list gave over what the record
@@ -9469,6 +9547,42 @@ mod tests {
         assert_the_step_failed(&tmp, opened, &before);
     }
 
+    /// Ruling 20: the step's error says what is true of the file. A file at version 9 is left as
+    /// it was; at version 1 to 7 the older steps commit before the step, so the file keeps its
+    /// version but not all of its rows, and the error says so.
+    #[test]
+    fn a_failed_step_says_whether_the_older_steps_changed_the_file() {
+        let message_for = |version: u64| {
+            let tmp = TempDb::new(&format!("step_message_v{version}"));
+            write_small_v9_file(&tmp.path);
+            let db = Database::create(&tmp.path).unwrap();
+            let txn = db.begin_write().unwrap();
+            let vdef: TableDefinition<&str, u64> = TableDefinition::new("meta");
+            txn.open_table(vdef)
+                .unwrap()
+                .insert("schema_version", &version)
+                .unwrap();
+            txn.commit().unwrap();
+            drop(db);
+            let (opened, _) = open_cut_short(&tmp.path, StepCut::Records, cut_by_io);
+            assert_eq!(tables_and_version(&tmp.path).1, version);
+            match opened {
+                Err(AppError::Config(message)) => message,
+                Err(e) => panic!("the start fails as a configuration error: {e}"),
+                Ok(_) => panic!("the start fails"),
+            }
+        };
+
+        let v9 = message_for(9);
+        assert!(v9.contains("left at schema v9, as it was"), "{v9}");
+
+        let v7 = message_for(7);
+        assert!(v7.contains("from schema v7"), "{v7}");
+        assert!(!v7.contains("as it was"), "{v7}");
+        assert!(v7.contains("older migration steps"), "{v7}");
+        assert!(v7.contains(".v7"), "{v7}");
+    }
+
     /// Ruling 20: a version 9 table the step cannot read (here `matches` holds integers) fails the
     /// start, and the file is left at version 9 with its rows.
     #[test]
@@ -9839,6 +9953,147 @@ mod tests {
         assert_eq!(after.0 .1, 9);
         assert!(!std::path::Path::new(&format!("{copy}.tmp")).exists());
         assert!(!std::path::Path::new(&tmp.corrupt_path()).exists());
+    }
+
+    /// Ruling 19: a saved copy cut short, whose header records a layout longer than the file,
+    /// counts as different. redb panics opening such a file; the start does not, the cut-off copy
+    /// is left as it is, the file is saved under the next number and then converted.
+    #[test]
+    fn a_saved_copy_cut_short_counts_as_different() {
+        let tmp = TempDb::new("copy_cut_short");
+        write_small_v9_file(&tmp.path);
+        let copy = format!("{}.v9", tmp.path);
+        std::fs::copy(&tmp.path, &copy).unwrap();
+        let len = std::fs::metadata(&copy).unwrap().len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&copy)
+            .unwrap()
+            .set_len(len / 2)
+            .unwrap();
+
+        let logs = crate::test_log::capture(tracing::Level::WARN, || {
+            Store::open(&tmp.path).unwrap();
+        });
+
+        assert!(
+            logs.contains("the saved copy .v9 cannot be read") && logs.contains("saved again"),
+            "{logs}"
+        );
+        assert!(!logs.contains(&tmp.path), "{logs}");
+        assert_eq!(
+            std::fs::metadata(&copy).unwrap().len(),
+            len / 2,
+            "the cut-off copy is left as it is"
+        );
+        let keys: Vec<String> = raw_rows(&format!("{}.v9.1", tmp.path), "owned_hashes")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(keys, ["film"]);
+        assert_eq!(tables_and_version(&tmp.path).1, 10);
+    }
+
+    /// Ruling 19: a saved copy whose header and length are whole but whose pages are damaged opens,
+    /// and redb panics while its tables are read. It counts as different, as a copy that cannot be
+    /// read: it is left as it is, the file is saved under the next number and then converted.
+    #[test]
+    fn a_saved_copy_that_panics_while_read_counts_as_different() {
+        let tmp = TempDb::new("copy_damaged_pages");
+        write_small_v9_file(&tmp.path);
+        let copy = format!("{}.v9", tmp.path);
+        let mut bytes = std::fs::read(&tmp.path).unwrap();
+        // The page after the header: the copy still opens, and reading its tables panics.
+        bytes[4096..8192].fill(0x5A);
+        std::fs::write(&copy, &bytes).unwrap();
+        assert!(
+            redb::ReadOnlyDatabase::open(&copy).is_ok(),
+            "the damaged copy opens"
+        );
+
+        let logs = crate::test_log::capture(tracing::Level::WARN, || {
+            Store::open(&tmp.path).unwrap();
+        });
+
+        assert!(logs.contains("the saved copy .v9 cannot be read"), "{logs}");
+        assert_eq!(
+            std::fs::read(&copy).unwrap(),
+            bytes,
+            "the copy is only read"
+        );
+        let keys: Vec<String> = raw_rows(&format!("{}.v9.1", tmp.path), "owned_hashes")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(keys, ["film"]);
+        assert_eq!(tables_and_version(&tmp.path).1, 10);
+    }
+
+    /// Ruling 20: at version 1 to 7 the older steps commit before the step, so a second failed
+    /// start saves the file they changed as `.v<N>.1`, the highest number. The error then points
+    /// at `.v<N>`, which holds the rows from before those steps, and not at the highest number.
+    #[test]
+    fn a_second_failed_start_points_at_the_copy_from_before_the_older_steps() {
+        let tmp = TempDb::new("step_v6_twice");
+        write_small_v9_file(&tmp.path);
+        {
+            // Version 6, with a blacklist row the older step for files below version 7 clears.
+            let db = Database::create(&tmp.path).unwrap();
+            let txn = db.begin_write().unwrap();
+            let vdef: TableDefinition<&str, u64> = TableDefinition::new("meta");
+            txn.open_table(vdef)
+                .unwrap()
+                .insert("schema_version", &6u64)
+                .unwrap();
+            txn.open_table(BLACKLIST_TABLE)
+                .unwrap()
+                .insert("m|1|abc", br#"{}"#.as_slice())
+                .unwrap();
+            txn.commit().unwrap();
+        }
+
+        let (first, _) = open_cut_short(&tmp.path, StepCut::Records, cut_by_io);
+        assert!(first.is_err(), "the first start fails");
+        let (second, _) = open_cut_short(&tmp.path, StepCut::Records, cut_by_io);
+
+        assert_eq!(raw_rows(&format!("{}.v6", tmp.path), "blacklist").len(), 1);
+        assert!(raw_rows(&format!("{}.v6.1", tmp.path), "blacklist").is_empty());
+        match second {
+            Err(AppError::Config(message)) => {
+                assert!(message.contains("`.v6` added"), "{message}");
+                assert!(!message.contains("highest number"), "{message}");
+            }
+            Err(e) => panic!("the start fails as a configuration error: {e}"),
+            Ok(_) => panic!("the start fails"),
+        }
+    }
+
+    /// When a numbered copy cannot be written, the start fails and the error names the copy it
+    /// tried, not the first one, which is there.
+    #[test]
+    fn a_numbered_copy_that_cannot_be_written_is_named_in_the_error() {
+        let tmp = TempDb::new("copy_numbered_fails");
+        write_small_v9_file(&tmp.path);
+        std::fs::write(format!("{}.v9", tmp.path), b"an earlier copy").unwrap();
+        let blocked = format!("{}.v9.1.tmp", tmp.path);
+        std::fs::create_dir(&blocked).unwrap();
+
+        let opened = Store::open(&tmp.path);
+
+        let _ = std::fs::remove_dir(&blocked);
+        match opened {
+            Err(AppError::Config(message)) => {
+                assert!(message.contains(&format!("{}.v9.1", tmp.path)), "{message}");
+                assert!(
+                    !message.contains(&format!("saved as {}.v9 ", tmp.path)),
+                    "{message}"
+                );
+            }
+            Err(e) => panic!("the start fails as a configuration error: {e}"),
+            Ok(_) => panic!("the start fails"),
+        }
+        assert!(!std::path::Path::new(&format!("{}.v9.1", tmp.path)).exists());
+        assert_eq!(tables_and_version(&tmp.path).1, 9);
     }
 
     /// A new database is made at version 10 with the new tables, and no copy is saved.

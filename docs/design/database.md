@@ -56,6 +56,8 @@ The step runs inside the write transaction that stamps version 10 (`Store::conve
 After a crash at any point the file opens as version 9 and the step runs again from the start (`a_step_cut_short_leaves_a_version_9_file`).
 A failure inside the step, a row or table it cannot read included, fails start-up and leaves the file at the version it held (ruling 20, `a_table_the_step_cannot_read_fails_the_start_and_keeps_the_file`).
 The error says the database could not be converted, that it is left as it was, and that the saved copy is beside it, and it names no path, since `DB_PATH` can hold what its owner would not share.
+For a file at version 1 to 7 it says instead that the file keeps its version with what the older migration steps changed, since those commit before the step and a later start makes the same changes again (`a_failed_step_says_whether_the_older_steps_changed_the_file`).
+It names the copy with `.v<N>` added as the one from before those steps, and says that a copy with a number after it was saved after them: from the second failed start on, the file the older steps changed differs from that copy and is saved as `.v<N>.1`, the highest number (`a_second_failed_start_points_at_the_copy_from_before_the_older_steps`).
 The step's summary ("the v10 step recorded ... owned torrent(s)") is logged only once the stamp has committed (`a_step_that_fails_once_it_has_run_leaves_the_old_tables`).
 
 Before the step writes anything, `Store::open` closes a file at version 1 to 9, copies it beside itself as `<db_path>.v<N>`, where N is the version the file held, and opens it again (rule 47).
@@ -67,7 +69,10 @@ That covers a start that failed, a return to the version 9 build for a while, an
 The comparison reads the tables and rows of both files, each opened read-only, and not their bytes.
 redb rewrites a file's header whenever it opens and closes it, so a file only opened since its copy was saved differs byte for byte, and a byte comparison would save one more copy at every start that failed, which a restart loop would repeat until the disk is full.
 A file whose rows are the newest copy's is not saved again, and a copy that cannot be read as a database counts as different.
+That includes a copy cut short, on which redb panics as it opens it, and one with damaged pages, on which it panics while the tables are read; the panic is caught, a warn names the copy by its suffix and says the file is saved again beside it, and the copy is only read (`a_saved_copy_cut_short_counts_as_different`, `a_saved_copy_that_panics_while_read_counts_as_different`).
+A panic while the file itself is read is not caught there, since it is not a copy's fault.
 When a copy cannot be made, a name in the way included, start-up fails and the file is left as it was (`when_the_copy_cannot_be_made_the_start_fails_and_the_file_is_untouched`).
+The error names what stopped the copy: the copy it could not write, which is the next numbered one when earlier copies are there (`a_numbered_copy_that_cannot_be_written_is_named_in_the_error`), the name taken by something that is not a file, which can be any copy's name, or the range of names when every one is taken.
 Nothing deletes a copy, and the README says when they can go.
 A new database gets no copy (`a_new_database_starts_at_version_10_with_no_copy`), and neither does one opened through the test-only `Store::from_database` or in memory, which still get the step.
 
