@@ -11,8 +11,9 @@ test('setup can be walked from its first screen to "Finish setup"', async ({ pag
   const problems = await watchPage(page);
   await walkSetup(page, s);
 
-  // Sam's Trakt list holds two of the three films and nobody has started the third, so all three
-  // were suggested for Sam's list; the finished titles screen took the one Sam has watched off it.
+  // Sam, linked to Jellyfin, has watched one of the three films and nobody has started the other
+  // two, so all three were suggested for Sam's list; the finished titles screen took the watched
+  // one off it.
   const summary = page.locator('ul.summary');
   await expect(summary.getByRole('listitem').nth(0)).toHaveText('2 titles go on a list.');
   await expect(summary.getByRole('listitem').nth(1)).toHaveText(

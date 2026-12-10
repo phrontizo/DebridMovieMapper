@@ -52,9 +52,9 @@ const OWNED_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("owned_ha
 /// Authoritative identification override: infohash -> serde_json(MediaMetadata).
 const AUTH_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("authoritative_ids");
 /// Blacklisted (media_type, tmdb_id, hash) triples: "<m|s>|tmdbid|hash" -> serde_json({reason, at}).
-/// The media-type discriminator is required for the same reason as `WANTED_TABLE`'s: TMDB movie and
-/// TV id-spaces are independent, so a hash rejected for the movie with id N must NOT also suppress
-/// the unrelated SHOW with id N (which is a different title that may legitimately want that hash).
+/// The media-type discriminator is required because TMDB movie and TV id-spaces are independent,
+/// so a hash rejected for the movie with id N must NOT also suppress the unrelated SHOW with id N
+/// (which is a different title that may legitimately want that hash).
 const BLACKLIST_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("blacklist");
 
 /// Build a `blacklist` key from (media_type, tmdb_id, hash). The hash is lowercased so the table is
@@ -70,7 +70,7 @@ fn blacklist_key(kind: crate::scraper::MediaKind, tmdb_id: u64, hash: &str) -> S
 }
 
 /// The SINGLE source of truth for the media-type discriminator char used in every key space
-/// (`blacklist_key` over `MediaKind`, `wanted_key`/`title_key` over `MediaType`). Keeping the
+/// (`blacklist_key` over `MediaKind`, `title_key` over `MediaType`). Keeping the
 /// mapping in one place stops the key spaces from silently desyncing (e.g. `set_upgrade_checked`
 /// stamping one char while the prune derives another), which would strand or wrongly prune cursor
 /// rows.
@@ -82,32 +82,16 @@ fn media_type_disc(media_type: &crate::vfs::MediaType) -> char {
 }
 
 /// Map the acquisition/upgrade engines' `MediaKind` onto the `vfs::MediaType` discriminator, so the
-/// blacklist key space (keyed by `MediaKind`) stays in lockstep with `wanted`/`upgrade_checks`
-/// (keyed by `MediaType`). The single place this remap lives.
+/// blacklist key space (keyed by `MediaKind`) stays in lockstep with `upgrade_checks` (keyed by
+/// `MediaType`). The single place this remap lives.
 fn media_kind_to_type(kind: crate::scraper::MediaKind) -> crate::vfs::MediaType {
     match kind {
         crate::scraper::MediaKind::Movie => crate::vfs::MediaType::Movie,
         crate::scraper::MediaKind::Series => crate::vfs::MediaType::Show,
     }
 }
-/// Per-user Trakt OAuth tokens: user_slug -> serde_json(TraktTokens).
-const TRAKT_TOKENS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("trakt_tokens");
-/// Materialised wanted-set: "user|<m|s>|tmdb_id" -> serde_json(WantedRecord). The media-type
-/// discriminator is required because TMDB movie and TV id-spaces are independent — the same numeric
-/// id can be both a movie and a show, and without it the two would collide on one key.
-const WANTED_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("wanted");
-
-/// Build a `wanted` row key from (user, media_type, tmdb_id). See [`WANTED_TABLE`]. The `|` joiner is
-/// delimiter-safe: a user slug contains no `|`, the discriminator is one char, and `tmdb_id` is
-/// decimal (so `all_wanted`'s key parsing is unambiguous). Only the test-only accessors write
-/// `wanted` rows now.
-#[cfg(test)]
-fn wanted_key(user: &str, media_type: &crate::vfs::MediaType, tmdb_id: u64) -> String {
-    format!("{}|{}|{}", user, media_type_disc(media_type), tmdb_id)
-}
-
 /// Key for the `upgrade_checks` round-robin cursor — discriminated by media type so a movie and a
-/// show sharing a numeric TMDB id keep independent cursors (mirrors `wanted_key`'s discriminator).
+/// show sharing a numeric TMDB id keep independent cursors (as `blacklist_key`'s does).
 pub fn title_key(media_type: &crate::vfs::MediaType, tmdb_id: u64) -> String {
     format!("{}|{}", media_type_disc(media_type), tmdb_id)
 }
@@ -727,7 +711,7 @@ fn apply_list_changes_in(
     Ok(taken_off)
 }
 
-// The record types below, from `AcquireRequest` through `WantedRecord`, are stored as JSON rows, as
+// The record types below, from `AcquireRequest` through `OwnedRecord`, are stored as JSON rows, as
 // are the record types of `watchlist.rs`, `users.rs`, `setup.rs`, `watch_state.rs` and `titles.rs`,
 // and the `matches` rows (`rd_client::TorrentInfo` with `vfs::MediaMetadata`). A new enum variant,
 // or a new field without `#[serde(default)]`, in any of them needs a schema version step
@@ -876,83 +860,6 @@ pub struct OwnedRecord {
     pub quality: Option<crate::release::QualitySummary>,
 }
 
-/// A row of the `trakt_tokens` table (key = the user's Trakt slug), written by the retired Trakt
-/// integration. Nothing writes it any more: it stays only so that first-start setup can read the
-/// stored names through `Store::trakt_usernames` and offer the old lists for import. Records
-/// written before `needs_reenrolment` existed decode it as `false`.
-#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct TraktTokens {
-    pub access: String,
-    pub refresh: String,
-    pub expires_at: u64, // unix epoch seconds
-    pub username: String,
-    #[serde(default)]
-    pub needs_reenrolment: bool,
-}
-
-// Manual `Debug` redacting the access/refresh tokens — a stray `{tokens:?}` must never leak them,
-// matching the redaction convention used by `FileLocator` and the provider clients.
-impl std::fmt::Debug for TraktTokens {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TraktTokens")
-            .field("access", &"<redacted>")
-            .field("refresh", &"<redacted>")
-            .field("expires_at", &self.expires_at)
-            .field("username", &self.username)
-            .field("needs_reenrolment", &self.needs_reenrolment)
-            .finish()
-    }
-}
-
-/// Which Trakt sources put a title in a user's wanted-set. Part of a `WantedRecord`, kept only so
-/// old rows decode.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct WantedSources {
-    pub watchlist: bool,
-    pub in_progress: bool,
-}
-
-/// Per-user watched progress snapshot of a `WantedRecord`, as the retired Trakt sync recorded it.
-/// Kept only so old rows decode; setup's import is the one reader.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum WatchedState {
-    Movie {
-        watched: bool,
-    },
-    Show {
-        /// (season, episode) pairs the user has watched.
-        watched_episodes: Vec<(u32, u32)>,
-        /// Whether Trakt's own per-show progress said the user was behind (an unwatched aired
-        /// episode). Rows written before the field existed read as behind.
-        #[serde(default = "legacy_trakt_behind")]
-        trakt_behind: bool,
-    },
-}
-
-/// The `trakt_behind` a show row written before the field existed reads as: behind.
-fn legacy_trakt_behind() -> bool {
-    true
-}
-
-/// One (user, media_type, tmdb_id) row of the `wanted` table, which the retired Trakt sync filled.
-/// Nothing writes it any more: it stays so that first-start setup can read the old rows through
-/// `Store::all_wanted` and import them, after which `Store::commit_setup` empties the table.
-/// Self-describing: it embeds its own `user`+`media_type`+`tmdb_id`, and `media_type` and the
-/// `WatchedState` variant (Movie/Show) agree.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct WantedRecord {
-    pub user: String,
-    pub tmdb_id: u64,
-    pub media_type: crate::vfs::MediaType,
-    pub sources: WantedSources,
-    pub watched_state: WatchedState,
-    pub show_status: Option<crate::tmdb_client::ShowStatus>, // None for movies
-    /// The IMDB id Trakt supplied for this title (`tt…`), if any. `#[serde(default)]` keeps the
-    /// oldest rows (which lack it) readable.
-    #[serde(default)]
-    pub imdb_id: Option<String>,
-}
-
 /// Everything first-start setup writes, in the one transaction of [`Store::commit_setup`].
 #[derive(Clone)]
 pub struct SetupCommit {
@@ -960,8 +867,6 @@ pub struct SetupCommit {
     pub entries: Vec<ListEntry>,
     /// `(user id, update)`, applied to that user's stored state as `Store::merge_watch` applies it.
     pub watch: Vec<(String, WatchUpdate)>,
-    /// A title's IMDB id, set on its title record when the record has none.
-    pub imdb_ids: Vec<(crate::vfs::MediaType, u64, String)>,
     /// Titles whose leaving time starts at `now`.
     pub leaving: Vec<(crate::vfs::MediaType, u64)>,
     /// The user titles added to the library directly go to.
@@ -977,7 +882,6 @@ impl std::fmt::Debug for SetupCommit {
             .field("users", &self.users)
             .field("entries", &self.entries)
             .field("watch", &self.watch)
-            .field("imdb_ids", &self.imdb_ids)
             .field("leaving", &self.leaving)
             .field("direct_add_user", &self.direct_add_user)
             .field("webhook_secret", &"<redacted>")
@@ -993,11 +897,6 @@ pub struct SetupSnapshot {
     pub owned: Vec<(String, OwnedRecord)>,
     /// Every title record, as `all_titles` returns them.
     pub titles: Vec<(crate::vfs::MediaType, u64, TitleRecord)>,
-    /// Every stored Trakt row, as `all_wanted` returns them.
-    pub wanted: Vec<WantedRecord>,
-    /// `(slug, user name)` of every stored Trakt name, sorted by slug, as `trakt_usernames`
-    /// returns them. Never a token.
-    pub trakt_names: Vec<(String, String)>,
 }
 
 /// One of the tables every UI request reads, or the `ui_settings` table start-up reads the
@@ -1016,25 +915,16 @@ pub(crate) enum UiTable {
 pub(crate) enum SetupTable {
     Owned,
     Titles,
-    Wanted,
-    TraktTokens,
 }
 
 #[cfg(test)]
 impl SetupTable {
-    pub(crate) const ALL: [SetupTable; 4] = [
-        SetupTable::Owned,
-        SetupTable::Titles,
-        SetupTable::Wanted,
-        SetupTable::TraktTokens,
-    ];
+    pub(crate) const ALL: [SetupTable; 2] = [SetupTable::Owned, SetupTable::Titles];
 
     fn definition(self) -> BytesTable {
         match self {
             SetupTable::Owned => OWNED_TABLE,
             SetupTable::Titles => TITLES_TABLE,
-            SetupTable::Wanted => WANTED_TABLE,
-            SetupTable::TraktTokens => TRAKT_TOKENS_TABLE,
         }
     }
 }
@@ -1043,7 +933,7 @@ impl SetupTable {
 enum OpenFailure {
     /// The file is genuinely damaged/unreadable (bad magic, truncated, redb repair aborted) — safe
     /// to move aside and recreate. NOT lossless: the old file is kept as `<path>.corrupt`, but the
-    /// recreated DB starts without the stored Trakt accounts, provenance, selections and blacklist
+    /// recreated DB starts without the stored provenance, selections and blacklist
     /// (only the `matches` cache and the `upgrade_checks` cursor regenerate). Forward migrations
     /// bring an older OUR-schema DB up to date instead of discarding it.
     Corrupt(String),
@@ -1318,8 +1208,6 @@ impl Store {
             write_txn.open_table(OWNED_TABLE)?; // create if absent
             write_txn.open_table(AUTH_TABLE)?; // create if absent
             write_txn.open_table(BLACKLIST_TABLE)?; // create if absent
-            write_txn.open_table(TRAKT_TOKENS_TABLE)?; // create if absent
-            write_txn.open_table(WANTED_TABLE)?; // create if absent
             write_txn.open_table(SELECTION_TABLE)?; // create if absent
             write_txn.open_table(UPGRADE_CHECKS_TABLE)?; // create if absent
             write_txn.open_table(STAGING_TABLE)?; // create if absent
@@ -1357,9 +1245,9 @@ impl Store {
 
     /// Apply forward migrations from `from_version` up to `SCHEMA_VERSION`. The v1→v2 and v2→v3
     /// steps are no-ops: the new tables (owned_hashes/authoritative_ids/blacklist for v2;
-    /// trakt_tokens/wanted for v3) are additive and created lazily by `ensure_schema`. Future
-    /// non-additive migrations add steps here, keyed on `from_version`, before the version stamp
-    /// is written.
+    /// trakt_tokens/wanted for v3) are additive, and `ensure_schema` creates the v2 ones lazily.
+    /// Future non-additive migrations add steps here, keyed on `from_version`, before the version
+    /// stamp is written.
     /// v3→v4: additive (selection, upgrade_checks tables; OwnedRecord.provides/quality serde defaults).
     /// v4→v5: the `wanted` row key gained a media-type discriminator. Old `{user}|{tmdb_id}` rows are
     /// unreachable by the new key, so clear the table (the Trakt sync of the time refilled it; nothing does now).
@@ -1387,8 +1275,10 @@ impl Store {
         if (3..5).contains(&from_version) {
             let write_txn = db.begin_write()?;
             {
-                // Opening creates the table if absent; clearing then is a harmless no-op.
-                let mut t = write_txn.open_table(WANTED_TABLE)?;
+                // Opening creates the table if absent; clearing then is a harmless no-op. No
+                // accessor reads `wanted` any more, so the step names it here.
+                let wanted: BytesTable = TableDefinition::new("wanted");
+                let mut t = write_txn.open_table(wanted)?;
                 t.retain(|_, _| false)?;
             }
             write_txn.commit()?;
@@ -4124,17 +4014,15 @@ impl Store {
         Self::flatten_join(result)
     }
 
-    /// One write transaction: the users, entries, watch state, IMDB ids and leaving times, the
-    /// designated user and webhook secret, `setup_finished_at = now`, the draft removed, and the
-    /// Trakt tables emptied. Ok(false) if already finished.
+    /// One write transaction: the users, entries, watch state and leaving times, the designated
+    /// user and webhook secret, `setup_finished_at = now`, and the draft removed. Ok(false) if
+    /// already finished.
     ///
     /// The check that setup is not finished runs inside the transaction, so two confirmations that
     /// arrive together write once. An entry is added as `ListChange::Add` adds it, and a title any
     /// entry lists gets no leaving time, whatever `leaving` says. Watch updates are applied to the
-    /// stored state as `merge_watch` applies them. An IMDB id is written only to a title record that
-    /// has none; a title with no record gets one holding only the id, with `fetched_at = 0`, so the
-    /// next title refresh fills in the rest. A title or watch row that does not decode is written
-    /// over as if absent, and its key is logged at warn, so one bad row cannot block setup.
+    /// stored state as `merge_watch` applies them. A watch row that does not decode is written over
+    /// as if absent, and its key is logged at warn, so one bad row cannot block setup.
     pub async fn commit_setup(&self, commit: SetupCommit) -> Result<bool, AppError> {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || Self::commit_setup_in(&db, commit)).await;
@@ -4222,46 +4110,6 @@ impl Store {
                 }
             }
             {
-                let mut table = txn.open_table(TITLES_TABLE).map_err(db_err)?;
-                for (media_type, tmdb_id, imdb_id) in commit.imdb_ids {
-                    let key = title_key(&media_type, tmdb_id);
-                    let stored = match table.get(key.as_str()).map_err(db_err)? {
-                        Some(v) => serde_json::from_slice::<TitleRecord>(v.value())
-                            .inspect_err(|_| {
-                                warn!("titles row {key} does not decode; setup writes over it")
-                            })
-                            .ok(),
-                        None => None,
-                    };
-                    let rec = match stored {
-                        Some(rec)
-                            if rec.imdb_id.as_deref().is_some_and(|i| !i.trim().is_empty()) =>
-                        {
-                            continue
-                        }
-                        Some(mut rec) => {
-                            rec.imdb_id = Some(imdb_id);
-                            rec
-                        }
-                        None => TitleRecord {
-                            title: String::new(),
-                            year: None,
-                            status: None,
-                            overview: String::new(),
-                            poster_path: None,
-                            imdb_id: Some(imdb_id),
-                            episode_count: None,
-                            fetched_at: 0,
-                            ..Default::default()
-                        },
-                    };
-                    let bytes = serde_json::to_vec(&rec).map_err(json_err)?;
-                    table
-                        .insert(key.as_str(), bytes.as_slice())
-                        .map_err(db_err)?;
-                }
-            }
-            {
                 let mut table = txn.open_table(UI_SETTINGS_TABLE).map_err(db_err)?;
                 for (key, bytes) in &settings {
                     table.insert(*key, bytes.as_slice()).map_err(db_err)?;
@@ -4272,26 +4120,18 @@ impl Store {
                 .map_err(db_err)?
                 .insert(SETUP_FINISHED_KEY, now.max(1))
                 .map_err(db_err)?;
-            txn.open_table(TRAKT_TOKENS_TABLE)
-                .map_err(db_err)?
-                .retain(|_, _| false)
-                .map_err(db_err)?;
-            txn.open_table(WANTED_TABLE)
-                .map_err(db_err)?
-                .retain(|_, _| false)
-                .map_err(db_err)?;
             txn.commit().map_err(db_err)?;
             Ok(true)
         }
     }
 
-    /// What first-start setup plans from: the owned records, the title records, the stored Trakt
-    /// rows and the stored Trakt names, in one read transaction, so they are one view.
+    /// What first-start setup plans from: the owned records and the title records, in one read
+    /// transaction, so they are one view.
     ///
     /// A transaction, table or row read that fails fails the whole call: setup must not plan from
-    /// part of a table, since a title missing from it would look unowned, unfinished or never on a
-    /// Trakt list. A row that is read but does not decode is skipped and logged by its key only, so
-    /// one bad row cannot make setup impossible to finish.
+    /// part of a table, since a title missing from it would look unowned or unfinished. A row that
+    /// is read but does not decode is skipped and logged by its key only, so one bad row cannot
+    /// make setup impossible to finish.
     pub async fn setup_snapshot(&self) -> Result<SetupSnapshot, AppError> {
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || Self::setup_snapshot_in(&db)).await;
@@ -4313,22 +4153,7 @@ impl Store {
                 }
             })
             .collect();
-        let wanted = decoded_rows::<WantedRecord>(&txn, WANTED_TABLE, "wanted")?
-            .into_iter()
-            .map(|(_, rec)| rec)
-            .collect();
-        let mut trakt_names: Vec<(String, String)> =
-            decoded_rows::<TraktTokens>(&txn, TRAKT_TOKENS_TABLE, "trakt_tokens")?
-                .into_iter()
-                .map(|(slug, tokens)| (slug, tokens.username))
-                .collect();
-        trakt_names.sort();
-        Ok(SetupSnapshot {
-            owned,
-            titles,
-            wanted,
-            trakt_names,
-        })
+        Ok(SetupSnapshot { owned, titles })
     }
 
     /// Test helper: replace `table` with one of another value type, so no reader can open it.
@@ -4339,11 +4164,19 @@ impl Store {
         let name = match table {
             SetupTable::Owned => "owned_hashes",
             SetupTable::Titles => "titles",
-            SetupTable::Wanted => "wanted",
-            SetupTable::TraktTokens => "trakt_tokens",
         };
         let other: TableDefinition<&str, u64> = TableDefinition::new(name);
         txn.open_table(other).unwrap().insert("x", 1).unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// Test helper: write `bytes` under `key` in the JSON table named `table`, creating it, for a
+    /// table no accessor opens, such as `trakt_tokens` or `wanted`, which a Trakt setup filled.
+    #[cfg(test)]
+    pub(crate) fn put_raw_row(&self, table: &str, key: &str, bytes: &[u8]) {
+        let txn = self.db.begin_write().unwrap();
+        let def: TableDefinition<&str, &[u8]> = TableDefinition::new(table);
+        txn.open_table(def).unwrap().insert(key, bytes).unwrap();
         txn.commit().unwrap();
     }
 
@@ -4356,98 +4189,6 @@ impl Store {
             .insert(key, bytes)
             .unwrap();
         txn.commit().unwrap();
-    }
-
-    // ── what first-start setup reads from the retired Trakt tables ────────────
-
-    /// The `(slug, username)` of every stored Trakt account, sorted by slug. Setup uses it to offer
-    /// the stored lists for import; the tokens themselves are never returned. A row that does not
-    /// decode is skipped with an error log that does not print it.
-    pub async fn trakt_usernames(&self) -> Vec<(String, String)> {
-        let db = self.db.clone();
-        let r = tokio::task::spawn_blocking(move || Self::usernames_in(&db)).await;
-        Self::join_or_default("trakt_usernames", r)
-    }
-
-    /// The blocking part of [`Self::trakt_usernames`], split out so a test can run it on its own
-    /// thread and capture what it logs.
-    fn usernames_in(db: &Database) -> Vec<(String, String)> {
-        let mut names: Vec<(String, String)> =
-            Self::scan_json::<TraktTokens>(db, TRAKT_TOKENS_TABLE, "trakt_tokens")
-                .into_iter()
-                .map(|(slug, tokens)| (slug, tokens.username))
-                .collect();
-        names.sort();
-        names
-    }
-
-    /// Upsert one `trakt_tokens` row. Test-only: nothing writes Trakt tokens any more.
-    #[cfg(test)]
-    pub(crate) async fn put_trakt_tokens(
-        &self,
-        slug: String,
-        tokens: TraktTokens,
-    ) -> Result<(), AppError> {
-        let bytes = serde_json::to_vec(&tokens).map_err(json_err)?;
-        let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
-            let txn = db.begin_write()?;
-            txn.open_table(TRAKT_TOKENS_TABLE)?
-                .insert(slug.as_str(), bytes.as_slice())?;
-            txn.commit()?;
-            Ok(())
-        })
-        .await;
-        Self::flatten_join(result)
-    }
-
-    // ── wanted accessors ──────────────────────────────────────────────────────
-
-    /// Upsert one `wanted` row. Test-only: nothing writes `wanted` rows any more.
-    #[cfg(test)]
-    pub async fn put_wanted(&self, rec: WantedRecord) -> Result<(), AppError> {
-        let key = wanted_key(&rec.user, &rec.media_type, rec.tmdb_id);
-        self.put_json(WANTED_TABLE, key, &rec, "WantedRecord").await
-    }
-
-    /// Single-key `wanted` lookup. Test-only: production reads the whole set via `all_wanted`.
-    #[cfg(test)]
-    pub async fn get_wanted(
-        &self,
-        user: String,
-        media_type: crate::vfs::MediaType,
-        tmdb_id: u64,
-    ) -> Option<WantedRecord> {
-        let key = wanted_key(&user, &media_type, tmdb_id);
-        self.get_json(WANTED_TABLE, key, "get_wanted").await
-    }
-
-    /// Remove one `wanted` row. Test-only: production empties the table in `commit_setup`.
-    #[cfg(test)]
-    pub async fn remove_wanted(
-        &self,
-        user: String,
-        media_type: crate::vfs::MediaType,
-        tmdb_id: u64,
-    ) -> Result<(), AppError> {
-        let key = wanted_key(&user, &media_type, tmdb_id);
-        self.remove_key(WANTED_TABLE, key).await
-    }
-
-    /// Returns all wanted-set records across all users. Each record is self-keyed (embeds
-    /// `user` and `tmdb_id`), so setup's import can work with a flat list without re-parsing keys.
-    pub async fn all_wanted(&self) -> Vec<WantedRecord> {
-        let db = self.db.clone();
-        // Authoritative table: a swallowed row would silently drop a title from setup's import of
-        // the stored lists.
-        let r = tokio::task::spawn_blocking(move || {
-            Self::scan_json::<WantedRecord>(&db, WANTED_TABLE, "wanted")
-                .into_iter()
-                .map(|(_, rec)| rec)
-                .collect()
-        })
-        .await;
-        Self::join_or_default("all_wanted", r)
     }
 
     // ── selection accessors (SP3) ─────────────────────────────────────────────
@@ -6466,238 +6207,6 @@ mod tests {
         assert!(store.blacklisted_hashes_for(m, 999).await.is_empty());
     }
 
-    // ── trakt_tokens + wanted tests ───────────────────────────────────────────
-
-    use crate::tmdb_client::ShowStatus;
-
-    fn movie_wanted(user: &str, tmdb_id: u64) -> WantedRecord {
-        WantedRecord {
-            user: user.to_string(),
-            tmdb_id,
-            media_type: MediaType::Movie,
-            sources: WantedSources {
-                watchlist: true,
-                in_progress: false,
-            },
-            watched_state: WatchedState::Movie { watched: false },
-            show_status: None,
-            imdb_id: None,
-        }
-    }
-
-    fn show_wanted(user: &str, tmdb_id: u64) -> WantedRecord {
-        WantedRecord {
-            user: user.to_string(),
-            tmdb_id,
-            media_type: MediaType::Show,
-            sources: WantedSources {
-                watchlist: false,
-                in_progress: true,
-            },
-            watched_state: WatchedState::Show {
-                watched_episodes: vec![(1, 1), (1, 2), (2, 1)],
-                trakt_behind: true,
-            },
-            show_status: Some(ShowStatus::Ended),
-            imdb_id: None,
-        }
-    }
-
-    #[test]
-    fn wanted_record_legacy_row_without_imdb_field_reads_back_as_none() {
-        // Backward-compat: rows persisted before the additive `imdb_id` field must still
-        // deserialize (as None) so an existing DB isn't broken. Simulate a legacy row by dropping the
-        // key from the JSON.
-        let rec = movie_wanted("alice", 27205);
-        let mut val = serde_json::to_value(&rec).unwrap();
-        val.as_object_mut().unwrap().remove("imdb_id");
-        let back: WantedRecord = serde_json::from_value(val).expect("legacy row must read back");
-        assert_eq!(back.imdb_id, None);
-        assert_eq!(back, rec);
-    }
-
-    /// Old-shape token JSON (written before `needs_reenrolment` existed) must decode with the
-    /// flag defaulting to `false` — backward-compatible, mirroring the OwnedRecord provenance test.
-    #[test]
-    fn trakt_tokens_old_encoding_defaults_needs_reenrolment_false() {
-        let old = serde_json::json!({
-            "access": "a",
-            "refresh": "r",
-            "expires_at": 1,
-            "username": "u",
-        });
-        let decoded: TraktTokens = serde_json::from_value(old).unwrap();
-        assert!(!decoded.needs_reenrolment);
-    }
-
-    /// The manual `Debug` impl for `TraktTokens` must redact the OAuth `access`/`refresh` tokens —
-    /// a stray `debug!("{tokens:?}")` must never leak credentials. Guards against a future edit
-    /// (e.g. re-adding `#[derive(Debug)]`) silently re-exposing them. Mirrors config.rs's
-    /// `debug_redacts_secrets`.
-    #[test]
-    fn trakt_tokens_debug_redacts_secrets() {
-        let tok = TraktTokens {
-            access: "SECRET_ACCESS_XYZ".to_string(),
-            refresh: "SECRET_REFRESH_XYZ".to_string(),
-            expires_at: 1_234_567_890,
-            username: "alice".to_string(),
-            needs_reenrolment: false,
-        };
-        let dbg = format!("{tok:?}");
-        assert!(
-            !dbg.contains("SECRET_ACCESS_XYZ"),
-            "access token leaked: {dbg}"
-        );
-        assert!(
-            !dbg.contains("SECRET_REFRESH_XYZ"),
-            "refresh token leaked: {dbg}"
-        );
-        assert!(
-            dbg.contains("<redacted>"),
-            "expected redaction marker: {dbg}"
-        );
-        // Non-secret fields stay visible.
-        assert!(dbg.contains("alice"), "username should be visible: {dbg}");
-    }
-
-    #[tokio::test]
-    async fn wanted_round_trip() {
-        let store = Store::in_memory();
-        let movie_rec = movie_wanted("alice", 27205);
-        let show_rec = show_wanted("bob", 1396);
-
-        store.put_wanted(movie_rec.clone()).await.unwrap();
-        store.put_wanted(show_rec.clone()).await.unwrap();
-
-        let got_movie = store
-            .get_wanted("alice".to_string(), MediaType::Movie, 27205)
-            .await
-            .expect("movie present");
-        assert_eq!(got_movie, movie_rec);
-
-        // Upsert: writing a modified record at the same (user, tmdb_id) must overwrite in place.
-        let updated_movie = WantedRecord {
-            sources: WantedSources {
-                watchlist: false,
-                in_progress: true,
-            },
-            ..movie_rec.clone()
-        };
-        store.put_wanted(updated_movie.clone()).await.unwrap();
-        let got_updated = store
-            .get_wanted("alice".to_string(), MediaType::Movie, 27205)
-            .await
-            .expect("updated present");
-        assert_eq!(got_updated, updated_movie);
-
-        let got_show = store
-            .get_wanted("bob".to_string(), MediaType::Show, 1396)
-            .await
-            .expect("show present");
-        assert_eq!(got_show, show_rec);
-        // Verify deep equality on watched_episodes
-        assert_eq!(
-            got_show.watched_state,
-            WatchedState::Show {
-                watched_episodes: vec![(1, 1), (1, 2), (2, 1)],
-                trakt_behind: true,
-            }
-        );
-        assert_eq!(got_show.show_status, Some(ShowStatus::Ended));
-
-        let all = store.all_wanted().await;
-        assert_eq!(all.len(), 2);
-        assert!(all.iter().any(|r| r.user == "alice" && r.tmdb_id == 27205));
-        assert!(all.iter().any(|r| r.user == "bob" && r.tmdb_id == 1396));
-
-        store
-            .remove_wanted("alice".to_string(), MediaType::Movie, 27205)
-            .await
-            .unwrap();
-        assert!(store
-            .get_wanted("alice".to_string(), MediaType::Movie, 27205)
-            .await
-            .is_none());
-        assert_eq!(store.all_wanted().await.len(), 1);
-    }
-
-    /// A show row written before `trakt_behind` existed reads as behind.
-    #[test]
-    fn a_legacy_show_watched_state_reads_as_behind() {
-        let legacy: WatchedState =
-            serde_json::from_str(r#"{"Show":{"watched_episodes":[[1,1]]}}"#).unwrap();
-        assert_eq!(
-            legacy,
-            WatchedState::Show {
-                watched_episodes: vec![(1, 1)],
-                trakt_behind: true,
-            }
-        );
-        // A row the current build writes keeps its explicit value.
-        let row = WatchedState::Show {
-            watched_episodes: vec![],
-            trakt_behind: false,
-        };
-        let back: WatchedState =
-            serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap();
-        assert_eq!(back, row);
-    }
-
-    #[tokio::test]
-    async fn wanted_movie_and_show_with_same_tmdb_id_coexist() {
-        // TMDB movie and TV id-spaces are independent: a movie and a show with the SAME numeric id
-        // must both persist (the key carries a media-type discriminator), not overwrite each other.
-        let store = Store::in_memory();
-        let movie = movie_wanted("alice", 1396);
-        let show = show_wanted("alice", 1396);
-        store.put_wanted(movie.clone()).await.unwrap();
-        store.put_wanted(show.clone()).await.unwrap();
-
-        assert_eq!(store.all_wanted().await.len(), 2, "both must persist");
-        assert_eq!(
-            store
-                .get_wanted("alice".to_string(), MediaType::Movie, 1396)
-                .await,
-            Some(movie)
-        );
-        assert_eq!(
-            store
-                .get_wanted("alice".to_string(), MediaType::Show, 1396)
-                .await,
-            Some(show)
-        );
-        // Removing the movie leaves the show intact.
-        store
-            .remove_wanted("alice".to_string(), MediaType::Movie, 1396)
-            .await
-            .unwrap();
-        assert!(store
-            .get_wanted("alice".to_string(), MediaType::Movie, 1396)
-            .await
-            .is_none());
-        assert!(store
-            .get_wanted("alice".to_string(), MediaType::Show, 1396)
-            .await
-            .is_some());
-    }
-
-    #[tokio::test]
-    async fn all_wanted_aggregates_multi_user_same_tmdb_id() {
-        let store = Store::in_memory();
-        let rec_a = movie_wanted("userA", 123);
-        let rec_b = WantedRecord {
-            user: "userB".to_string(),
-            ..movie_wanted("userB", 123)
-        };
-        store.put_wanted(rec_a).await.unwrap();
-        store.put_wanted(rec_b).await.unwrap();
-
-        let all = store.all_wanted().await;
-        assert_eq!(all.len(), 2);
-        assert!(all.iter().any(|r| r.user == "userA" && r.tmdb_id == 123));
-        assert!(all.iter().any(|r| r.user == "userB" && r.tmdb_id == 123));
-    }
-
     #[tokio::test]
     async fn migrates_v2_db_to_current_preserving_tables() {
         let tmp = TempDb::new("migrate_v2_v3");
@@ -6746,21 +6255,36 @@ mod tests {
             OwnedStatus::Pending
         );
 
-        // the wanted table is usable after migration
-        let wanted_rec = movie_wanted("u", 1);
-        store.put_wanted(wanted_rec.clone()).await.unwrap();
-        assert_eq!(
-            store
-                .get_wanted("u".to_string(), MediaType::Movie, 1)
-                .await
-                .unwrap(),
-            wanted_rec
-        );
-
         assert!(
             !std::path::Path::new(&tmp.corrupt_path()).exists(),
             "valid v2 DB must not be moved aside"
         );
+    }
+
+    /// A `wanted` row as the Trakt build wrote it. No accessor reads the table now.
+    fn wanted_row_bytes(user: &str, tmdb_id: u64) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "user": user,
+            "tmdb_id": tmdb_id,
+            "media_type": "Movie",
+            "sources": {"watchlist": true, "in_progress": false},
+            "watched_state": {"Movie": {"watched": false}},
+            "show_status": null,
+        }))
+        .unwrap()
+    }
+
+    /// The keys of the `wanted` table in the closed database file at `path`.
+    fn wanted_keys(path: &str) -> Vec<String> {
+        let db = Database::create(path).unwrap();
+        let txn = db.begin_read().unwrap();
+        let wdef: TableDefinition<&str, &[u8]> = TableDefinition::new("wanted");
+        let table = txn.open_table(wdef).unwrap();
+        table
+            .iter()
+            .unwrap()
+            .map(|r| r.unwrap().0.value().to_string())
+            .collect()
     }
 
     #[tokio::test]
@@ -6774,12 +6298,8 @@ mod tests {
                 // discriminator). Migration to v5 must clear it (the Trakt sync of the time refilled the table).
                 let wdef: TableDefinition<&str, &[u8]> = TableDefinition::new("wanted");
                 let mut wt = txn.open_table(wdef).unwrap();
-                let legacy = movie_wanted("alice", 27205);
-                wt.insert(
-                    "alice|27205",
-                    serde_json::to_vec(&legacy).unwrap().as_slice(),
-                )
-                .unwrap();
+                let legacy = wanted_row_bytes("alice", 27205);
+                wt.insert("alice|27205", legacy.as_slice()).unwrap();
 
                 // An owned row must SURVIVE (authoritative, not regenerable).
                 let odef: TableDefinition<&str, &[u8]> = TableDefinition::new("owned_hashes");
@@ -6803,10 +6323,6 @@ mod tests {
         }
         let store = Store::open(&tmp.path).unwrap();
 
-        assert!(
-            store.all_wanted().await.is_empty(),
-            "legacy wanted rows must be cleared on the v4→v5 migration"
-        );
         assert_eq!(
             store.get_owned("hash4".to_string()).await.unwrap().status,
             OwnedStatus::Verified,
@@ -6815,6 +6331,11 @@ mod tests {
         assert!(
             !std::path::Path::new(&tmp.corrupt_path()).exists(),
             "valid v4 DB must not be moved aside"
+        );
+        drop(store);
+        assert!(
+            wanted_keys(&tmp.path).is_empty(),
+            "legacy wanted rows must be cleared on the v4→v5 migration"
         );
     }
 
@@ -6829,12 +6350,8 @@ mod tests {
             {
                 let wdef: TableDefinition<&str, &[u8]> = TableDefinition::new("wanted");
                 let mut wt = txn.open_table(wdef).unwrap();
-                let legacy = movie_wanted("alice", 27205);
-                wt.insert(
-                    "alice|27205",
-                    serde_json::to_vec(&legacy).unwrap().as_slice(),
-                )
-                .unwrap();
+                let legacy = wanted_row_bytes("alice", 27205);
+                wt.insert("alice|27205", legacy.as_slice()).unwrap();
 
                 let odef: TableDefinition<&str, &[u8]> = TableDefinition::new("owned_hashes");
                 let mut ot = txn.open_table(odef).unwrap();
@@ -6857,10 +6374,6 @@ mod tests {
         }
         let store = Store::open(&tmp.path).unwrap();
 
-        assert!(
-            store.all_wanted().await.is_empty(),
-            "legacy wanted rows must be cleared on the v3→current migration"
-        );
         assert_eq!(
             store.get_owned("hash3".to_string()).await.unwrap().status,
             OwnedStatus::Verified,
@@ -6869,6 +6382,11 @@ mod tests {
         assert!(
             !std::path::Path::new(&tmp.corrupt_path()).exists(),
             "valid v3 DB must not be moved aside"
+        );
+        drop(store);
+        assert!(
+            wanted_keys(&tmp.path).is_empty(),
+            "legacy wanted rows must be cleared on the v3→current migration"
         );
     }
 
@@ -8488,7 +8006,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v8_db_to_v9_keeping_owned_and_wanted() {
+    async fn migrates_v8_db_to_v9_keeping_owned() {
         let tmp = TempDb::new("migrate_v8_v9");
         {
             let db = Database::create(&tmp.path).unwrap();
@@ -8507,19 +8025,17 @@ mod tests {
                     .unwrap()
                     .insert("h8", serde_json::to_vec(&rec).unwrap().as_slice())
                     .unwrap();
+                // What a Trakt build at v8 held too, which nothing reads now.
                 let wdef: TableDefinition<&str, &[u8]> = TableDefinition::new("wanted");
-                let w = wanted_row("u", 808);
                 txn.open_table(wdef)
                     .unwrap()
-                    .insert("u|m|808", serde_json::to_vec(&w).unwrap().as_slice())
+                    .insert("u|m|808", wanted_row_bytes("u", 808).as_slice())
                     .unwrap();
                 let tdef: TableDefinition<&str, &[u8]> = TableDefinition::new("trakt_tokens");
+                let tokens = br#"{"access":"a","refresh":"r","expires_at":0,"username":"u"}"#;
                 txn.open_table(tdef)
                     .unwrap()
-                    .insert(
-                        "u",
-                        serde_json::to_vec(&tokens_for("u")).unwrap().as_slice(),
-                    )
+                    .insert("u", tokens.as_slice())
                     .unwrap();
                 let vdef: TableDefinition<&str, u64> = TableDefinition::new("meta");
                 txn.open_table(vdef)
@@ -8531,15 +8047,62 @@ mod tests {
         }
         let store = Store::open(&tmp.path).unwrap();
         assert_eq!(store.all_owned().await.len(), 1);
-        assert_eq!(store.all_wanted().await.len(), 1);
-        assert_eq!(
-            store.trakt_usernames().await,
-            vec![("u".to_string(), "u".to_string())]
-        );
         assert!(store.all_users().await.is_empty());
         drop(store);
         let db = Database::create(&tmp.path).unwrap();
         assert_eq!(Store::read_version(&db).unwrap(), 9);
+    }
+
+    /// Rule 53: until the step that drops them, a database stamped 9 that still holds the tables a
+    /// Trakt setup filled opens, and nothing reads, writes or empties them, finishing setup
+    /// included.
+    #[tokio::test]
+    async fn a_database_that_still_holds_the_trakt_tables_opens_and_leaves_them() {
+        let tmp = TempDb::new("trakt_tables_left");
+        let tokens = br#"{"access":"a","refresh":"r","expires_at":0,"username":"sam"}"#;
+        let row = br#"{"user":"sam-trakt","tmdb_id":1,"media_type":"Movie",
+            "sources":{"watchlist":true,"in_progress":false},
+            "watched_state":{"Movie":{"watched":false}},"show_status":null}"#;
+        let tables: [(&str, &str, &[u8]); 2] = [
+            ("trakt_tokens", "sam-trakt", tokens),
+            ("wanted", "sam-trakt|m|1", row),
+        ];
+        {
+            let db = Database::create(&tmp.path).unwrap();
+            let txn = db.begin_write().unwrap();
+            for (name, key, bytes) in tables {
+                let def: TableDefinition<&str, &[u8]> = TableDefinition::new(name);
+                txn.open_table(def).unwrap().insert(key, bytes).unwrap();
+            }
+            let vdef: TableDefinition<&str, u64> = TableDefinition::new("meta");
+            txn.open_table(vdef)
+                .unwrap()
+                .insert("schema_version", &9u64)
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        let store = Store::open(&tmp.path).unwrap();
+        assert!(store
+            .commit_setup(super::setup_commit_tests::commit(1000))
+            .await
+            .unwrap());
+        drop(store);
+        let db = Database::create(&tmp.path).unwrap();
+        assert_eq!(Store::read_version(&db).unwrap(), 9);
+        let txn = db.begin_read().unwrap();
+        for (name, key, bytes) in tables {
+            let def: TableDefinition<&str, &[u8]> = TableDefinition::new(name);
+            let table = txn.open_table(def).unwrap();
+            let rows: Vec<(String, Vec<u8>)> = table
+                .iter()
+                .unwrap()
+                .map(|r| {
+                    let (k, v) = r.unwrap();
+                    (k.value().to_string(), v.value().to_vec())
+                })
+                .collect();
+            assert_eq!(rows, vec![(key.to_string(), bytes.to_vec())], "{name}");
+        }
     }
 
     #[tokio::test]
@@ -8611,13 +8174,11 @@ mod tests {
             let db = Database::create(&tmp.path).unwrap();
             let txn = db.begin_write().unwrap();
             {
-                // New-format key (user|m|tmdb), exactly as `put_wanted` would write.
+                // New-format key (user|m|tmdb), exactly as the Trakt build wrote it.
                 let wdef: TableDefinition<&str, &[u8]> = TableDefinition::new("wanted");
                 let mut wt = txn.open_table(wdef).unwrap();
-                let rec = movie_wanted("alice", 777);
-                let key = wanted_key("alice", &MediaType::Movie, 777);
-                wt.insert(key.as_str(), serde_json::to_vec(&rec).unwrap().as_slice())
-                    .unwrap();
+                let rec = wanted_row_bytes("alice", 777);
+                wt.insert("alice|m|777", rec.as_slice()).unwrap();
 
                 let vdef: TableDefinition<&str, u64> = TableDefinition::new("meta");
                 let mut v = txn.open_table(vdef).unwrap();
@@ -8626,14 +8187,16 @@ mod tests {
             txn.commit().unwrap();
         }
         let store = Store::open(&tmp.path).unwrap();
-        let all = store.all_wanted().await;
-        assert!(
-            all.iter().any(|r| r.user == "alice" && r.tmdb_id == 777),
-            "a new-format wanted row in a v5 DB must survive migration to current, got {all:?}"
-        );
         assert!(
             !std::path::Path::new(&tmp.corrupt_path()).exists(),
             "valid v5 DB must not be moved aside"
+        );
+        drop(store);
+        let all = wanted_keys(&tmp.path);
+        assert_eq!(
+            all,
+            ["alice|m|777"],
+            "a new-format wanted row in a v5 DB must survive migration to current"
         );
     }
 
@@ -8960,83 +8523,6 @@ mod tests {
             "a missing record is never resurrected"
         );
         assert!(store.get_owned("missing".into()).await.is_none());
-    }
-
-    fn wanted_row(user: &str, tmdb_id: u64) -> WantedRecord {
-        WantedRecord {
-            user: user.into(),
-            tmdb_id,
-            media_type: MediaType::Movie,
-            sources: WantedSources {
-                watchlist: true,
-                in_progress: false,
-            },
-            watched_state: WatchedState::Movie { watched: false },
-            show_status: None,
-            imdb_id: None,
-        }
-    }
-
-    fn tokens_for(user: &str) -> TraktTokens {
-        TraktTokens {
-            access: "a".into(),
-            refresh: "r".into(),
-            expires_at: 0,
-            username: user.into(),
-            needs_reenrolment: false,
-        }
-    }
-
-    #[tokio::test]
-    async fn trakt_usernames_lists_names_without_tokens() {
-        let tmp = TempDb::new("trakt_usernames_drop");
-        drop(Store::open(&tmp.path).unwrap());
-        {
-            let db = Database::create(&tmp.path).unwrap();
-            let txn = db.begin_write().unwrap();
-            {
-                let tdef: TableDefinition<&str, &[u8]> = TableDefinition::new("trakt_tokens");
-                let mut t = txn.open_table(tdef).unwrap();
-                let mut sam = tokens_for("Sam");
-                sam.access = "secret-access".into();
-                t.insert("sam-trakt", serde_json::to_vec(&sam).unwrap().as_slice())
-                    .unwrap();
-                t.insert("broken", b"not json".as_slice()).unwrap();
-                let wdef: TableDefinition<&str, &[u8]> = TableDefinition::new("wanted");
-                let mut w = txn.open_table(wdef).unwrap();
-                for (key, id) in [("sam-trakt|m|1", 1), ("sam-trakt|m|2", 2)] {
-                    w.insert(
-                        key,
-                        serde_json::to_vec(&wanted_row("sam-trakt", id))
-                            .unwrap()
-                            .as_slice(),
-                    )
-                    .unwrap();
-                }
-            }
-            txn.commit().unwrap();
-        }
-        let store = Store::open(&tmp.path).unwrap();
-        // The scan runs on a blocking thread, which a capture can't follow, so run it directly.
-        let mut names = Vec::new();
-        let logs = crate::test_log::capture(tracing::Level::ERROR, || {
-            names = Store::usernames_in(&store.db);
-        });
-        assert_eq!(names, vec![("sam-trakt".to_string(), "Sam".to_string())]);
-        assert_eq!(
-            store.trakt_usernames().await,
-            names,
-            "the public reader returns the same list"
-        );
-        assert!(
-            logs.contains("broken"),
-            "the undecodable row is logged by its key: {logs:?}"
-        );
-        assert!(
-            !logs.contains("secret-access") && !logs.contains("not json"),
-            "the log must not carry a token or the row's text: {logs:?}"
-        );
-        assert_eq!(store.all_wanted().await.len(), 2);
     }
 
     /// `replace_quality_if_eq` replaces a `Verified` record's quality only while it still equals the
@@ -9799,7 +9285,6 @@ mod setup_commit_tests {
                     },
                 },
             )],
-            imdb_ids: vec![],
             leaving: vec![(MediaType::Movie, 2)],
             direct_add_user: "a0a0a0a0a0a0a0a0".into(),
             webhook_secret: "s".repeat(64),
@@ -9837,8 +9322,8 @@ mod setup_commit_tests {
 
     // Pre-review fix
     #[tokio::test]
-    async fn the_setup_snapshot_reads_the_four_tables_and_skips_a_row_that_does_not_decode() {
-        use crate::setup::test_support::{own, tokens};
+    async fn the_setup_snapshot_reads_the_two_tables_and_skips_a_row_that_does_not_decode() {
+        use crate::setup::test_support::own;
         let store = Store::in_memory();
         own(&store, MediaType::Movie, 1).await;
         store
@@ -9857,23 +9342,6 @@ mod setup_commit_tests {
                     ..Default::default()
                 },
             )
-            .await
-            .unwrap();
-        let row = WantedRecord {
-            user: "sam-trakt".into(),
-            tmdb_id: 2,
-            media_type: MediaType::Movie,
-            sources: WantedSources {
-                watchlist: true,
-                in_progress: false,
-            },
-            watched_state: WatchedState::Movie { watched: false },
-            show_status: None,
-            imdb_id: None,
-        };
-        store.put_wanted(row.clone()).await.unwrap();
-        store
-            .put_trakt_tokens("sam-trakt".into(), tokens("sam"))
             .await
             .unwrap();
         for table in SetupTable::ALL {
@@ -9900,12 +9368,7 @@ mod setup_commit_tests {
                 .collect::<Vec<_>>(),
             vec![(MediaType::Movie, 1, "One")]
         );
-        assert_eq!(snapshot.wanted, vec![row]);
-        assert_eq!(
-            snapshot.trakt_names,
-            vec![("sam-trakt".to_string(), "sam".to_string())]
-        );
-        assert_eq!(logs.matches("bad-row").count(), 4, "{logs}");
+        assert_eq!(logs.matches("bad-row").count(), 2, "{logs}");
         assert!(
             !logs.contains("secret-text"),
             "a row is logged by its key only: {logs}"
@@ -9927,46 +9390,32 @@ mod setup_commit_tests {
 
     // Fix round 1, finding 6
     #[tokio::test]
-    async fn the_commit_writes_over_a_title_or_watch_row_that_does_not_decode() {
+    async fn the_commit_writes_over_a_watch_row_that_does_not_decode() {
         let store = Store::in_memory();
         {
             let txn = store.db.begin_write().unwrap();
-            txn.open_table(TITLES_TABLE)
-                .unwrap()
-                .insert("m|1", b"not a title".as_slice())
-                .unwrap();
             txn.open_table(WATCH_STATE_TABLE)
                 .unwrap()
                 .insert("a0a0a0a0a0a0a0a0|m|1", b"not a watch".as_slice())
                 .unwrap();
             txn.commit().unwrap();
         }
-        let mut c = commit(1000);
-        c.imdb_ids = vec![(MediaType::Movie, 1, "tt0000001".into())];
+        let c = commit(1000);
         let mut wrote = None;
         let logs = crate::test_log::capture(tracing::Level::WARN, || {
             wrote = Some(Store::commit_setup_in(&store.db, c));
         });
         assert!(wrote.unwrap().unwrap(), "one bad row must not block setup");
-        let title = store.get_title(MediaType::Movie, 1).await.unwrap();
-        assert_eq!(
-            (title.imdb_id.as_deref(), title.fetched_at),
-            (Some("tt0000001"), 0)
-        );
         let watch = store
             .get_watch("a0a0a0a0a0a0a0a0".into(), MediaType::Movie, 1)
             .await
             .unwrap();
         assert_eq!(watch.items.len(), 1);
-        assert!(logs.contains("titles row m|1"), "{logs}");
         assert!(
             logs.contains("watch_state row a0a0a0a0a0a0a0a0|m|1"),
             "{logs}"
         );
-        assert!(
-            !logs.contains("not a title") && !logs.contains("not a watch"),
-            "{logs}"
-        );
+        assert!(!logs.contains("not a watch"), "{logs}");
     }
 
     #[test]

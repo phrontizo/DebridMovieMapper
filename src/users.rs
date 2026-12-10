@@ -48,7 +48,7 @@ pub struct UserRecord {
 }
 
 // Manual `Debug` redacting the password hash, set or not, so a stray `{user:?}` never leaks it
-// (and never reveals whether one exists), as `TraktTokens` does for its tokens.
+// (and never reveals whether one exists).
 impl std::fmt::Debug for UserRecord {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UserRecord")

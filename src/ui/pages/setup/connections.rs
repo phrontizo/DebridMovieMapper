@@ -167,7 +167,6 @@ pub(super) async fn connections_screen(
     // The admin step never shows this screen: the first user comes first.
     let next = match s.step() {
         SetupStep::Admin | SetupStep::Users => "Next: users",
-        SetupStep::Trakt => "Next: Trakt lists",
         SetupStep::Library => "Next: existing library",
         SetupStep::Confirm => {
             let offers = if s.draft.finished_submitted {
@@ -180,7 +179,6 @@ pub(super) async fn connections_screen(
     };
     setup_page(
         status,
-        s,
         Screen::Connections,
         html! {
             h2 { "Connections" }
@@ -561,7 +559,6 @@ fn changes_to_mark(connection: Connection, form: &Form, stored: &Settings) -> Ch
 /// or [`UNMARKED_FORM`] for one that left out a group's fingerprint.
 pub(super) async fn settings_screen(
     ui: &UiService,
-    s: &Setup,
     status: StatusCode,
     problems: Option<&Problems<'_>>,
     stale: Option<&str>,
@@ -584,7 +581,6 @@ pub(super) async fn settings_screen(
     let env = &ui.app.env_moved;
     setup_page(
         status,
-        s,
         Screen::Settings,
         html! {
             h2 { "Settings" }
@@ -657,14 +653,7 @@ pub(super) async fn post_settings(ui: &UiService, mut s: Setup, form: &Form) -> 
                 .flatten()
                 .flatten()
                 .collect();
-        return settings_screen(
-            ui,
-            &s,
-            StatusCode::BAD_REQUEST,
-            Some(&refusal(errors)),
-            None,
-        )
-        .await;
+        return settings_screen(ui, StatusCode::BAD_REQUEST, Some(&refusal(errors)), None).await;
     };
     // The save runs in a task of its own (`AppState::change_settings`), so its change owns what it
     // reads of the form.
@@ -727,27 +716,20 @@ pub(super) async fn post_settings(ui: &UiService, mut s: Setup, form: &Form) -> 
             save(ui, &s.draft).await
         }
         Err(SettingsNotChanged::Refused(GroupRefusal::Fields(errors))) => {
-            settings_screen(
-                ui,
-                &s,
-                StatusCode::BAD_REQUEST,
-                Some(&refusal(errors)),
-                None,
-            )
-            .await
+            settings_screen(ui, StatusCode::BAD_REQUEST, Some(&refusal(errors)), None).await
         }
         Err(SettingsNotChanged::Refused(GroupRefusal::Stale)) => {
             info!(
                 "Setup's settings screen was sent as drawn before another save; nothing was saved"
             );
-            settings_screen(ui, &s, StatusCode::CONFLICT, None, Some(STALE_FORM)).await
+            settings_screen(ui, StatusCode::CONFLICT, None, Some(STALE_FORM)).await
         }
         Err(SettingsNotChanged::Refused(GroupRefusal::Unmarked)) => {
             info!(
                 "Setup's settings screen was sent with a group's fingerprint missing; nothing was \
                  saved"
             );
-            settings_screen(ui, &s, StatusCode::CONFLICT, None, Some(UNMARKED_FORM)).await
+            settings_screen(ui, StatusCode::CONFLICT, None, Some(UNMARKED_FORM)).await
         }
         Err(SettingsNotChanged::Failed(e)) => {
             warn!("Setup could not save the settings: {e}");

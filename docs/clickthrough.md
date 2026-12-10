@@ -15,7 +15,7 @@ Each table is a page and each row a control.
 "Result" says whether the press did what its words promise, by the check the walk makes for it, whether it was refused for a reason the page gives, or whether it failed.
 A link that leaves the pages is listed with where it leads, and not followed.
 
-46 pages, 660 controls on them, 375 presses.
+45 pages, 658 controls on them, 373 presses.
 
 ## signin
 
@@ -292,8 +292,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 9 controls
 | Button "Remove" (On your list since {date}, added here.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/101?did=removed&title=m.101 | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is off your list." | Done: says the title is off the list |
 | Button "Keep forever" (On James's list since {date}, added when they started…) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/m/101?did=kept&title=m.101&user=James | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is kept forever on James's list." | Done: says the title is kept forever |
 | Button "Remove" (On James's list since {date}, added when they started…) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/101?did=removed&title=m.101&user=James | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is off James's list." | Done: says the title is off the list |
-| Button "Keep forever" (On Jo's list since {date}, added from Trakt. Not started.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/m/101?did=kept&title=m.101&user=Jo | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is kept forever on Jo's list." | Done: says the title is kept forever |
-| Button "Remove" (On Jo's list since {date}, added from Trakt. Not started.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/101?did=removed&title=m.101&user=Jo | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is off Jo's list." | Done: says the title is off the list |
+| Button "Keep forever" (On Jo's list since {date}, added when DMM was set up. Not…) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/m/101?did=kept&title=m.101&user=Jo | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is kept forever on Jo's list." | Done: says the title is kept forever |
+| Button "Remove" (On Jo's list since {date}, added when DMM was set up. Not…) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/101?did=removed&title=m.101&user=Jo | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is off Jo's list." | Done: says the title is off the list |
 
 ## title-leaving
 
@@ -663,8 +663,8 @@ Its frame, the navigation with "Sign out" and the footer, is the same 6 controls
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
-| Button "Keep forever" (On your list since {date}, added from Trakt.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/m/101?did=kept&title=m.101 | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is kept forever." | Done: says the title is kept forever |
-| Button "Remove" (On your list since {date}, added from Trakt.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/101?did=removed&title=m.101 | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is off your list." | Done: says the title is off the list |
+| Button "Keep forever" (On your list since {date}, added when DMM was set up.) | POST /ui/list/keep (media_type, tmdb_id, keep, user_id, back) | 303, 200 | /ui/title/m/101?did=kept&title=m.101 | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is kept forever." | Done: says the title is kept forever |
+| Button "Remove" (On your list since {date}, added when DMM was set up.) | POST /ui/list/remove (media_type, tmdb_id, user_id, back) | 303, 200 | /ui/title/m/101?did=removed&title=m.101 | "The Quiet Harbour (2019)"; notice: "The Quiet Harbour is off your list." | Done: says the title is off the list |
 
 ## setup-admin
 
@@ -672,7 +672,7 @@ In the `setup` scenario, with nobody signed in: 1 control, 1 control pressed her
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
-| Button "Next: connections" | POST /ui/setup/admin (name, password); typed: name, password | 303, 200 | /ui/setup | "First-start setup"; step "2 Connections" | Done: goes on to the step it names |
+| Button "Next: connections" | POST /ui/setup/admin (name, password, jellyfin); typed: name, password | 303, 200 | /ui/setup | "First-start setup"; step "2 Connections" | Done: goes on to the step it names |
 
 ## setup-connections
 
@@ -690,18 +690,9 @@ In the `setup` scenario, with nobody signed in: 4 controls, 4 controls pressed h
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
 | Button "Remove" (Robin) | POST /ui/setup/users/remove (id) | 303, 200 | /ui/setup | "First-start setup"; step "3 Users" | Done: shows the user gone |
-| Button "Add user" | POST /ui/setup/users/add (name, role, password); typed: name, password | 303, 200 | /ui/setup | "First-start setup"; step "3 Users" | Done: shows the new user |
-| Button "Next: Trakt lists" | POST /ui/setup/users/done | 303, 200 | /ui/setup | "First-start setup"; step "4 Trakt lists" | Done: goes on to the step it names |
+| Button "Add user" | POST /ui/setup/users/add (name, role, password, jellyfin); typed: name, password | 303, 200 | /ui/setup | "First-start setup"; step "3 Users" | Done: shows the new user |
+| Button "Next: existing library" | POST /ui/setup/users/done | 303, 200 | /ui/setup | "First-start setup"; step "4 Existing library" | Done: goes on to the step it names |
 | Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "1 Admin" | Done: goes back to the step before |
-
-## setup-trakt
-
-In the `setup` scenario, with nobody signed in: 2 controls, 2 controls pressed here.
-
-| Control | Sent | Answer | Ended on | The page there | Result |
-|---|---|---|---|---|---|
-| Button "Next: existing library" (sam) | POST /ui/setup/trakt (trakt.sam-trakt) | 303, 200 | /ui/setup | "First-start setup"; step "5 Existing library" | Done: goes on to the step it names |
-| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "3 Users" | Done: goes back to the step before |
 
 ## setup-library
 
@@ -709,9 +700,9 @@ In the `setup` scenario, with nobody signed in: 3 controls, 3 controls pressed h
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
-| Button "Put everything with no list on mine" | POST /ui/setup/library (action, row, on) | 303, 200 | /ui/setup | "First-start setup"; step "5 Existing library" | Done: puts every title with no list on the admin's |
-| Button "Next: finished titles" | POST /ui/setup/library (row, on, action) | 303, 200 | /ui/setup | "First-start setup"; step "6 Finished titles" | Done: goes on to the step it names |
-| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "4 Trakt lists" | Done: goes back to the step before |
+| Button "Put everything with no list on mine" | POST /ui/setup/library (action, row, on) | 303, 200 | /ui/setup | "First-start setup"; step "4 Existing library" | Done: puts every title with no list on the admin's |
+| Button "Next: finished titles" | POST /ui/setup/library (row, on, action) | 303, 200 | /ui/setup | "First-start setup"; step "5 Finished titles" | Done: goes on to the step it names |
+| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "3 Users" | Done: goes back to the step before |
 
 ## setup-finished
 
@@ -719,8 +710,8 @@ In the `setup` scenario, with nobody signed in: 2 controls, 2 controls pressed h
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
-| Button "Next: settings" | POST /ui/setup/finished (title) | 303, 200 | /ui/setup | "First-start setup"; step "7 Settings" | Done: goes on to the step it names |
-| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "5 Existing library" | Done: goes back to the step before |
+| Button "Next: settings" | POST /ui/setup/finished (title) | 303, 200 | /ui/setup | "First-start setup"; step "6 Settings" | Done: goes on to the step it names |
+| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "4 Existing library" | Done: goes back to the step before |
 
 ## setup-settings
 
@@ -728,8 +719,8 @@ In the `setup` scenario, with nobody signed in: 2 controls, 2 controls pressed h
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
-| Button "Next: confirm" | POST /ui/setup/settings (max_resolution, audio_language, subtitle_language, prefer_hevc, quality_drawn, removal_delay_secs, fetch_budget_per_run, episode_file_names, library_drawn, upgrade_interval_secs, upgrade_budget_per_tick, upgrade_idle_secs, dedup_remove_duplicates, upgrades_drawn, scan_interval_secs, watchlist_sync_interval_secs, episode_check_interval_secs, jellyfin_sync_interval_secs, stall_timeout_secs, acquire_dead_timeout_secs, max_acquire_attempts, cdn_first_read_mb, advanced_drawn) | 303, 200 | /ui/setup | "First-start setup"; step "8 Confirm" | Done: goes on to the step it names |
-| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "5 Existing library" | Done: goes back to the step before |
+| Button "Next: confirm" | POST /ui/setup/settings (max_resolution, audio_language, subtitle_language, prefer_hevc, quality_drawn, removal_delay_secs, fetch_budget_per_run, episode_file_names, library_drawn, upgrade_interval_secs, upgrade_budget_per_tick, upgrade_idle_secs, dedup_remove_duplicates, upgrades_drawn, scan_interval_secs, watchlist_sync_interval_secs, episode_check_interval_secs, jellyfin_sync_interval_secs, stall_timeout_secs, acquire_dead_timeout_secs, max_acquire_attempts, cdn_first_read_mb, advanced_drawn) | 303, 200 | /ui/setup | "First-start setup"; step "7 Confirm" | Done: goes on to the step it names |
+| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "4 Existing library" | Done: goes back to the step before |
 
 ## setup-confirm
 
@@ -738,9 +729,9 @@ In the `setup` scenario, with nobody signed in: 4 controls, 4 controls pressed h
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
 | Link "connections" | GET /ui/setup/connections | 200 | /ui/setup/connections | "First-start setup"; step "2 Connections" | Done: shows the page it names |
-| Link "settings" | GET /ui/setup/settings | 200 | /ui/setup/settings | "First-start setup"; step "7 Settings" | Done: shows the page it names |
+| Link "settings" | GET /ui/setup/settings | 200 | /ui/setup/settings | "First-start setup"; step "6 Settings" | Done: shows the page it names |
 | Button "Finish setup" | POST /ui/setup/confirm (revision) | 303, 303, 200 | /ui/signin?next=/ui/watchlist | "Sign in" | Done: finishes setup |
-| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "5 Existing library" | Done: goes back to the step before |
+| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "4 Existing library" | Done: goes back to the step before |
 
 ## setup-reading
 
@@ -748,4 +739,4 @@ In the `setup-reading` scenario, with nobody signed in: 1 control, 1 control pre
 
 | Control | Sent | Answer | Ended on | The page there | Result |
 |---|---|---|---|---|---|
-| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "4 Trakt lists" | Done: goes back to the step before |
+| Button "Back" | POST /ui/setup/back | 303, 200 | /ui/setup | "First-start setup"; step "3 Users" | Done: goes back to the step before |

@@ -19,7 +19,7 @@ A list add calls it (`ui.md`); the episode monitor's use of `ensure_title` is no
 It also fetches again a record whose `details_version` is below `TITLE_DETAILS_VERSION`, and one whose next episode has aired since the record was fetched (`current_for_page`, comparing dates in UTC).
 A record fetched after that episode's day is kept, so a show TMDB has not moved on costs a single request however often its page is opened.
 The list rules and the other pages use `ensure_title` or `ensure_title_within`, so neither rule costs them a request.
-`says_no_imdb_id` says whether a record tells, as TMDB gave it, that the title has no IMDB id: fetched by this build with its external ids (`details_version` at `TITLE_DETAILS_VERSION`), younger than `TITLE_MAX_AGE_SECS`, and with no IMDB id in it; a search's stub, setup's record of a Trakt row and an older record say nothing of it.
+`says_no_imdb_id` says whether a record tells, as TMDB gave it, that the title has no IMDB id: fetched by this build with its external ids (`details_version` at `TITLE_DETAILS_VERSION`), younger than `TITLE_MAX_AGE_SECS`, and with no IMDB id in it; a search's stub, the record an earlier build's setup wrote for a Trakt row and an older record say nothing of it.
 The library model reads it for every listed title no run has tried, so every card and the title's page say that such a title cannot be fetched, and nothing is written for it (`ui.md`, finding 49 of the follow-up).
 When TMDB returns no IMDB id and the stored record has one, the stored id is kept.
 `refresh_titles` fetches only the titles whose record is absent, at least `TITLE_MAX_AGE_SECS` old, or below `TITLE_DETAILS_VERSION` however young (`refresh_titles_fetches_a_record_from_an_older_build_however_young`), so after an upgrade the watchlist page, which reads the stored record, has the new details from the next daily pass.
@@ -34,5 +34,5 @@ It returns how many records it fetched and the titles it passed over: those TMDB
 The reconcile job's naming pass calls it for the listed titles (`scheduler::TitleNamer`).
 Once setup is finished, each run whose list rules succeed starts a pass, or, while one is still going, has that pass take the lists once more before it ends.
 So while TMDB answers, a listed title has a named record soon after it is listed, not up to a day later; a title TMDB refuses permanently, or answers without a name, is left to the daily pass.
-Setup's commit writes a title from a stored Trakt list a record with its IMDB id and no name, and a card shows "TMDB {id}" until the record is filled.
+An earlier build's setup wrote a title from a stored Trakt list a record with its IMDB id and no name, and a card shows "TMDB {id}" until the record is filled.
 The setup pages call it for the watched shows in the library when they take a watch reading (`setup.md`).

@@ -16,9 +16,11 @@ const SCREENS = [
   {
     name: 'setup-admin',
     step: 'Admin',
-    leave: async (page) => {
+    // The admin is linked to the scenario's Jellyfin account, whose history has a film watched.
+    leave: async (page, s) => {
       await page.getByLabel('Name').fill(SETUP_ADMIN.name);
       await page.getByLabel('Password', { exact: true }).fill(SETUP_ADMIN.password);
+      await page.getByLabel('Jellyfin account (optional)').selectOption({ label: s.jellyfin_account });
       await page.getByRole('button', { name: 'Next: connections' }).click();
     },
   },
@@ -34,21 +36,13 @@ const SCREENS = [
     // Shown with a second user, whose row has a Remove button the first user's has not.
     arrive: async (page) => {
       await page.getByLabel('Name').fill(SETUP_USER.name);
-      // The setup scenario has no Jellyfin, so the field is "Password" alone (finding 37 of the
-      // follow-up).
-      await page.getByLabel('Password', { exact: true }).fill(SETUP_USER.password);
+      // The setup scenario has Jellyfin, so the field is optional with a Jellyfin account
+      // (finding 37 of the follow-up); the new user is linked to none.
+      await page.getByLabel('Password (optional with a Jellyfin account)', { exact: true }).fill(SETUP_USER.password);
       await page.getByRole('button', { name: 'Add user' }).click();
       await expect(page.getByRole('cell', { name: SETUP_USER.name, exact: true })).toBeVisible();
     },
-    leave: (page) => page.getByRole('button', { name: 'Next: Trakt lists' }).click(),
-  },
-  {
-    name: 'setup-trakt',
-    step: 'Trakt lists',
-    leave: async (page, s) => {
-      await page.getByLabel(s.trakt, { exact: true }).selectOption({ label: SETUP_ADMIN.name });
-      await page.getByRole('button', { name: 'Next: existing library' }).click();
-    },
+    leave: (page) => page.getByRole('button', { name: 'Next: existing library' }).click(),
   },
   {
     name: 'setup-library',

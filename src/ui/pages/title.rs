@@ -2892,8 +2892,8 @@ mod tests {
             (
                 3,
                 EntryOrigin::Trakt,
-                "added from Trakt",
-                "added from Trakt",
+                "added when DMM was set up",
+                "added when DMM was set up",
             ),
             (
                 4,

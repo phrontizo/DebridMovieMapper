@@ -109,19 +109,19 @@ A UI service started again over the same store shows the step the draft is on.
 
 `GET /ui/setup` shows the screen the draft is on.
 `GET /ui/setup/connections` shows the connections screen once the draft is past the admin step, and `GET /ui/setup/settings` the settings screen once the draft has reached the confirmation; before then, and for any other setup path, a GET redirects to `/ui/setup`.
-The screens are, in order (rule 24), the admin, the connections, the other users, the stored Trakt lists, the titles already in the library, the finished titles, the settings, and the confirmation.
+The screens are, in order (rule 24), the admin, the connections, the other users, the titles already in the library, the finished titles, the settings, and the confirmation.
 The connections, finished titles and settings screens are no `SetupStep` (`setup.md`): until `connections_done` is set every step after the admin's shows the connections screen, and at `Confirm` the finished titles screen comes first while it is due, then the settings screen until `settings_done` is set.
-The Trakt step is shown only when Trakt names are stored.
+Setup has no Trakt step, also on a database that still holds the lists a Trakt setup stored, and `/ui/setup/trakt` answers a POST with 404 (`the_setup_pages_name_no_trakt_step`).
 The finished titles screen is shown only when it has a title to offer, and the list of steps at the top of every setup page names it either way.
 That list is plain numbered text in a row, with the current step in the strong weight and each finished one ticked; no step is a link, and none has the shape of a filter.
 On each screen the one filled button is the one that takes setup forward, such as "Next: users" or "Finish setup", and "Back", "Add user" and the library step's "Put everything with no list on mine" are plain.
 On every screen that has "Back", it comes after the step's own button in the markup, on a line of its own (`div.actions`), so that the keyboard meets the step's button first; the users step's "Back" stood before its "Next" until finding 44 of the follow-up.
-Every table of setup, the users step's and the Trakt step's as well as the library step's, sits in a box of its own (`.scroll`), so it could never make the page scroll sideways.
+Every table of setup, the users step's as well as the library step's, sits in a box of its own (`.scroll`), so it could never make the page scroll sideways.
 Under 48 rem the users step's table and the library step's table are a box for each user or title (`stack`, under "Page frame" below), so nothing on them hides past the edge of the screen.
 Each cell of a user's box names its column ("Role", "Own password", "Jellyfin account").
-Every setup request reads what setup plans from first (`Store::setup_snapshot`, see `store.md`): the steps, the Trakt names and the Trakt rows come from it, and the library step, the finished titles screen and the confirmation plan from it again.
+Every setup request reads what setup plans from first (`Store::setup_snapshot`, see `store.md`): the shows in the library, whose title records a watch reading fetches, come from it, and the library step, the finished titles screen and the confirmation plan from it again.
 When that read fails, every setup page answers 503 with "The library could not be read, and nothing has been changed." and a link to try again, and no POST writes anything.
-That covers the Trakt, library and confirm steps the read matters most to, and the admin and users steps too, since which step follows depends on the Trakt names.
+That covers the library and confirm steps, which plan from the read, and the admin and users steps too, which use nothing from it now: every setup request loads it the same way (`Setup::load`), and a step that needs none of it still answers 503 when it fails.
 Each POST but the confirmation redirects to `/ui/setup` when it is done, and a POST for a step the draft has not reached redirects there without changing anything.
 No step after the admin's is reached until the connections screen is accepted (`Setup::reached`).
 
@@ -131,16 +131,15 @@ No step after the admin's is reached until the connections screen is accepted (`
 | `POST /ui/setup/connections` | Saves the provider and release search, the TMDB key and Jellyfin, and goes on once the service has a provider and a TMDB key it can use (below). Open once the draft is past the admin step. |
 | `POST /ui/setup/users/add` | Another user, with a role, a password, a link, or both. The draft holds at most 50 users. |
 | `POST /ui/setup/users/remove` | Removes a user other than the first (`SetupDraft::remove_user`). |
-| `POST /ui/setup/users/done` | Goes on to the Trakt step, or to the library step when no Trakt lists are stored. |
-| `POST /ui/setup/trakt` | Gives each stored Trakt name (field `trakt.<slug>`) to a draft user, or skips it. |
+| `POST /ui/setup/users/done` | Goes on to the library step (`SetupStep::next`). |
 | `POST /ui/setup/library` | Stores the admin's choice for each title the table showed, then goes on to the finished titles screen, or to the settings screen when that one has nothing to offer, or stays on the table after the bulk button. Refused while the first read of the library is not done. |
 | `POST /ui/setup/finished` | Sets the row of each ticked title the finished titles screen offers to no list, then goes on to the settings screen, or to the confirmation once the settings are accepted. |
 | `POST /ui/setup/settings` | Saves the quality, library, upgrade and clean-up, and advanced values, and goes on to the confirmation (below). |
 | `POST /ui/setup/confirm` | Finishes setup (`setup::confirm`), when the settings were accepted, the finished titles screen was sent or has nothing to offer, the Jellyfin server the draft's links were made on is still the one in use, and the form's `revision` is the draft's. |
-| `POST /ui/setup/back` | Goes one step back, past an absent Trakt step, and stops at the admin step. From the connections screen it goes to the admin step. |
+| `POST /ui/setup/back` | Goes one step back (`SetupStep::previous`), and stops at the admin step. From the connections screen it goes to the admin step. |
 
 The library form and the finished titles form are read up to `MAX_SETUP_FORM_BYTES`, since each sends a field for every title it shows; the others keep `MAX_FORM_BYTES`.
-Every user id, Trakt name and title a form names is checked against the draft, the stored Trakt names and the library, and an unknown one is dropped.
+Every user id and title a form names is checked against the draft and the library, and an unknown one is dropped.
 
 Each users form checks its user with `users::validate_new` against the users already in the draft, and shows the form again with the name typed, never the password, and the reason.
 The users step labels its password field as the users page does: "Password (optional with a Jellyfin account)" while Jellyfin lists its accounts, and "Password" while it is not configured or cannot be read (`pages::password_label`).
@@ -153,7 +152,7 @@ The id a form posts must be on a list read for that request, and the stored user
 `pages::chosen_link` makes that check, and `pages::jellyfin_field` draws the choice; the users page uses both too.
 When Jellyfin is not configured, or its list cannot be read, the forms offer no link and say why, and a user then needs a password.
 
-The library step's table shows each title with its year and type ("film" or "show"), what is known about it under the heading "What DMM knows" ("On Sam's Trakt list", "Sam is partway through", "Nobody has started it", or "Jo has finished it" for a title everyone who started it has finished, naming those users, whose lists it is suggested for), a tick per draft user, "Keep forever", and "No list: leaves" for a title on no list, in the caution colour that marks leaving everywhere.
+The library step's table shows each title with its year and type ("film" or "show"), what is known about it under the heading "What DMM knows" ("Sam is partway through", "Nobody has started it", or "Jo has finished it" for a title everyone who started it has finished, naming those users, whose lists it is suggested for), a tick per draft user, "Keep forever", and "No list: leaves" for a title on no list, in the caution colour that marks leaving everywhere.
 Each row posts `row=<m|s>.<id>`, each tick `on=<m|s>.<id>.<user id>` and each "Keep forever" `keep=<m|s>.<id>`.
 Each tick sits in a label that fills its cell (`label.cell`) and is named for its title, as the row's first cell names it with its year and kind, and its list, "Evergreen · 2012 · film: on Sam's list" or "Evergreen · 2012 · film: keep forever", since a box for each title shows no column head to say either and two titles of one name would otherwise share a name (`row_name`).
 The label also holds the words "On Sam's list" or "Keep forever" in `span.stacked`, which shows only where the table is a box for each title and which a screen reader skips (`aria-hidden`), since the name already says them.
@@ -187,7 +186,7 @@ A secret field is drawn empty and says "Set" or "Not set", and a stored connecti
 Its fields look as the Settings page's do, since `group_fields` puts them in the same `div.setting-fields` (under "Settings" below): a field 20 rem wide at most, the "Set" badge framed, a caution note in the caution colour, and a refused field outlined in the problem colour; `SETUP_OPEN` and the notes above a group are in the caution colour too.
 On setup's screens a group's fields are 44 rem wide at most, the width of a section of the Settings page, so a hint's lines are about as long as there: 704 pixels against the 670 a section's padding leaves.
 Drawing the screen sends no request, at any step and also when a refused form is drawn again inside the save that holds the draft lock.
-Its button names the screen it goes on to: "Next: users", "Next: Trakt lists" or "Next: existing library" for the step the draft is on.
+Its button names the screen it goes on to: "Next: users" or "Next: existing library" for the step the draft is on.
 At `Confirm`, with the finished titles screen already sent, it is "Next: settings" or "Next: confirm".
 While that screen is due, the label comes from a watch reading already held and still reusable, looked at without waiting for its lock, and from the store (`held_offer`), and reads as `next_at_confirm` gives it.
 With no such reading it is "Save and continue setup", which forecasts nothing.
@@ -253,7 +252,7 @@ The selection repoint, which reads the resolution downgrade switch, is not behin
 
 ### The confirmation
 
-The confirmation page says how many titles go on a list, how many leave and on what date (UTC, as "6 December 2026"), and how many films and episodes will be fetched (`setup::summarise`), as "DMM will start fetching 1 film and 10 episodes of 1 show."
+The confirmation page says how many titles go on a list, how many leave and on what date (UTC, as "6 December 2026"), and how many episodes of the listed shows will be fetched (`setup::summarise`), as "DMM will start fetching 10 episodes of 1 show.", or "Nothing new will be fetched."; it names no film, since every title setup lists is in the library.
 It says "The users, their lists and what they have watched are written only when you finish setup. Afterwards, sign in with the admin's name and password." and "Before you finish, you can look at the connections or the settings again.", which links to `/ui/setup/connections` and `/ui/setup/settings`; either screen, sent again from there, leads back to the confirmation.
 Its form carries the draft's `revision`, which changes on every save of the draft.
 `POST /ui/setup/confirm` holds the Jellyfin gate for reading (`AppState::jellyfin_gate`) from its watch reading to its store write, so a change to another Jellyfin server waits for it.
@@ -268,7 +267,7 @@ A watchlist with nothing on it says "Nothing is on your list yet. Search for a f
 
 ### The watch reading and the draft lock
 
-The library step, the finished titles screen and the confirmation use one watch reading (`setup::read_watch`), held in the `UiService` with the time it was read, the linked users and the Trakt mapping it was read for.
+The library step, the finished titles screen and the confirmation use one watch reading (`setup::read_watch`), held in the `UiService` with the time it was read and the linked users it was read for.
 It is read again when it is five minutes old (`WATCH_MAX_AGE`) or when those have changed.
 A failed reading is not held.
 While it fails, all three answer 503 with "Jellyfin could not be read", a link to try again and a way back, and `POST /ui/setup/confirm`, `POST /ui/setup/finished` and `POST /ui/setup/library` write nothing.
@@ -958,7 +957,8 @@ A viewer who does not list the title gets "Add to my list" under the status line
 The box is headed so on every title, one the library does not hold included (finding 37 of the follow-up).
 Each gives the day the entry was added once, and how it got there (`listed_since` and `origin_text`, in `pages/watchlist.rs`): the viewer's line reads "On your list since 21 Nov, added here.", and another user's "On Jo's list since 21 Nov, added when they started watching it. 3 of 10 watched.", which adds that user's progress (`model::progress_text`).
 The viewer's line leaves out their progress, which has its line under the kind line.
-In place of "added here" a line can end "added when you started watching it", "added from Trakt", "added when DMM was set up" or "because it was added at the debrid service".
+In place of "added here" a line can end "added when you started watching it", "added when DMM was set up" or "because it was added at the debrid service".
+An entry a Trakt setup carried over (`EntryOrigin::Trakt`) was made at setup too, and ends "added when DMM was set up" (rule 59 of the torrent-holds-files design).
 "Added here" names nobody, because an admin can add an entry to another user's list and the entry does not record who added it.
 `origin_text` takes whose entry it is (`Whose`): for another user's entry the page says "added when they started watching it", and every other ending is the same.
 Then comes one line per user whose entry left in the last seven days, newest first.
@@ -1148,7 +1148,7 @@ These forms carry them:
 
 "More results" on the search page, a link and not a form, carries "Searching…" in `data-busy` too, since the page it leads to reads every page of the view from TMDB again, as Search does (finding 45 of the follow-up).
 "Saving…" is true also of a Settings save that tests nothing, such as a save of the release search alone, and of a choice of "Not linked", which reads nothing from Jellyfin.
-No other form carries them, since none of these waits on anything outside DMM: signing out, keeping and removing a list entry, the Settings page's saves of values and its "Dismiss", the users page's role, password, "Clear password", "Give them to" and remove forms, setup's "Back", Trakt step, users step's "Remove" and going on, and settings screen, and the Finished titles page.
+No other form carries them, since none of these waits on anything outside DMM: signing out, keeping and removing a list entry, the Settings page's saves of values and its "Dismiss", the users page's role, password, "Clear password", "Give them to" and remove forms, setup's "Back", users step's "Remove" and going on, and settings screen, and the Finished titles page.
 "Add user" with no Jellyfin, or while its list cannot be read, offers no account, and so waits on nothing.
 
 A waiting button waits for a minute at most (the small fault the follow-up files under finding 6): after 60 seconds with no new page, as when the person stopped the request in the browser, `app.js` puts the form back as a restore from the back-forward cache does, and it can be pressed again.
@@ -1224,7 +1224,7 @@ With every form on one line, the table with the Jellyfin column needs a window o
 The select that links a user to a Jellyfin account (`form.row select[name="jellyfin"]`) is at most 12 rem wide; before it had that greatest width, a select as wide as an earlier thirty-character name, `living-room-television-account`, made the table need 787, past the breakpoint.
 The linked name above it can be drawn 12 pixels wide, a character to a line, so it widens the column no further than the select does.
 Setup's users table needs about 355 pixels and its library table about 310 with two users, and some 50 more for each user after them, so with more than about ten users the library table scrolls inside its box above 48 rem.
-The Finished titles table (about 190 pixels of table) and setup's Trakt table (about 160) fit at 320 and are never blocks.
+The Finished titles table (about 190 pixels of table) fits at 320 and is never blocks.
 So, with the scenarios' users and names, no table scrolls inside its box at any width from 320 to 1024 pixels, and `.scroll` is a plain box with nothing drawn on it, left as a net for a table such as setup's with many users.
 The size of a control keeps its own rule: on a desktop window between 40 and 48 rem wide the boxes hold controls of 32 pixels, and under 40 rem of 44.
 The stylesheet has no gradient and no shadow (`the_stylesheet_has_no_gradient_and_no_shadow`).
@@ -1293,7 +1293,7 @@ Its specs are in `ui-tests/`, and `browser.rs`, a test-only module (`#[cfg(test)
 `browser.rs` holds one ignored test, `the_pages_work_in_real_browsers`, which builds the suite's Docker image and runs Playwright in it against a control endpoint on loopback.
 A spec file asks that endpoint for a fresh scenario before its first test in each worker, with `POST /scenario/household`, `POST /scenario/household-jellyfin`, `POST /scenario/household-moved`, `POST /scenario/setup` or `POST /scenario/setup-reading`, so it starts from a known state whatever ran before it and in whichever browser.
 The answer is JSON that always holds the scenario's address.
-For the household it also holds the users with their ids and passwords, a session for the admin and one for a member, each title's page and name and the names of the users who list it, and the four searches; for the household with Jellyfin also the Jellyfin account each user can be linked to, who is linked, and the longest account name; for setup, the stored Trakt name and the film its finished titles screen offers.
+For the household it also holds the users with their ids and passwords, a session for the admin and one for a member, each title's page and name and the names of the users who list it, and the four searches; for the household with Jellyfin also the Jellyfin account each user can be linked to, who is linked, and the longest account name; for setup, the Jellyfin account the walk links the admin to and the film its finished titles screen offers.
 A scenario lives until the run ends, or until a spec that is done with it sends `POST /end/{port}` with the port of its pages, which closes every port the scenario opened, its stubs' among them, and every connection they accepted, so that what it holds is freed; the walk of finding 12, which starts a scenario for each press, ends each one (`an_ended_scenario_closes_every_port_it_started`).
 Each scenario is the real `UiService` on a loopback port of its own, over an in-memory store built in code with the page tests' helpers, and a state built as the service builds its own: the configuration from the stored settings record, and one set of clients in `Connections` that the pages and the engine share.
 Every outside service is a stub on loopback: TMDB and its image host; the release search, which the stored record names as the release search's address and as its proxy; Jellyfin, which only the household with Jellyfin names; and the debrid service and TMDB that a connection's test reaches.
@@ -1326,8 +1326,11 @@ The `household-jellyfin` scenario is the household with a Jellyfin stub on loopb
 James has a password of his own and is linked to the account whose name, `FamilyLivingRoomTelevision2026`, is thirty characters long, so his row offers "Clear password" and draws that name above his select; Alex and Jo are linked to none.
 The name has no hyphen or space, so a line can break inside it only where the page allows, and its capitals make it wider than the select's greatest width.
 The stub lists an account for each of the three, that one and `guest`, which is no user's name, so a new user can be linked to it; it answers its id and version 10.10.7, refuses every sign-in, and takes a second over each page of an item listing, so a link, which reads two, waits as it waits on a real server.
-The `setup` scenario is a database in which setup has not started: the settings record an environment with the stubs' connections would seed, three films in the library with the first read done, and a stored Trakt name, `sam`, whose lists hold two of the films, one of them watched.
-Walked with its suggestions, setup shows each of its eight screens, and the finished titles screen offers that one film.
+The `setup` scenario is a database in which setup has not started: the settings record an environment with the stubs' connections would seed and a Jellyfin server, as a save of the connection leaves it, and three films in the library with the first read done.
+Its Jellyfin stub, a different one from the household's, lists two accounts, `sam` and `robin`, answers at once, and its item listing has `sam` with the first film, Northern Lights, played.
+The walk links the admin to `sam` on the admin step, since Jellyfin is now the only source of watch history at setup and the finished titles screen offers a title only to someone who has watched it.
+Walked with its suggestions, setup shows each of its seven screens, and the finished titles screen offers that one film.
+With Jellyfin there, the admin step's form and the users step's "Add user" read Jellyfin's accounts and say so while they wait, so the survey sees all sixteen kinds of form that wait.
 The `setup-reading` scenario is the same at the library step while the first read of the library runs, 342 of 1,210 checked.
 `browser.rs` also has ordinary tests, which check in-process that the scenarios hold what the specs rely on.
 
@@ -1351,7 +1354,7 @@ The specs check, in each of the four projects, that:
 - "Link", in the household with Jellyfin, is as wide at rest as without the script, and while it waits shows "Saving…", marked as one that cannot be pressed in a form marked busy, as high as before and no narrower, its left edge moved only leftward and by no more than it grew, nothing in its row on another line, on the two desktops no cell of the users table started anywhere else, at least as high as its target, with words of 4.5 to 1 and an edge of 3 to 1 in light and in dark, and with no violation of the content security policy; a `pageshow` whose `persisted` is false leaves it waiting and one whose `persisted` is true puts its own words and width back; a second press sends nothing; the request carries the account chosen; and back in the history the button reads "Link" and sends again (finding 6);
 - on setup's library step, each of the form's two submit buttons is where a press at its middle lands; the one pressed shows "Saving…" and the other keeps its words, both marked and unmoved, a press of the other sends nothing, and the request carries `action=mine` or `action=next`, whichever was pressed; without the script the same two presses send the form twice, once with each value (finding 6);
 - a press of a title page's add, made before the page's `load`, still shows "Adding…" once the page has loaded and fired its one `pageshow`, whose `persisted` is false, and a second press then sends nothing, made at a point the spec checks lies on the button, where the click lands (finding 6);
-- on every page the survey visits, each form is on one of two lists in the spec, the forms that wait, with their words and whether they can rightly wait minutes, and the forms that wait on nothing; each carries in `data-busy` what its list says, and `data-busy-long` only where its list says so, a form on neither list fails, and the fourteen kinds of form that wait which the survey draws, every one but setup's two that wait only with Jellyfin, are the fourteen the spec names (finding 6);
+- on every page the survey visits, each form is on one of two lists in the spec, the forms that wait, with their words and whether they can rightly wait minutes, and the forms that wait on nothing; each carries in `data-busy` what its list says, and `data-busy-long` only where its list says so, a form on neither list fails, and the sixteen kinds of form that wait which the survey draws, setup's two that wait only with Jellyfin among them since the setup scenario has Jellyfin, are the sixteen the spec names (finding 6);
 - with the clock the suite controls, a search and a title page's "Add to my list" whose sending is cancelled once `app.js` has handled the press, as a stopped request leaves the page, still wait at 59 seconds, read as at rest at 60.5, with no mark and no size of the script's, and a second press sends the form; setup's library step, marked to wait minutes, still waits after two minutes; and a search whose page arrives is left as it arrived two minutes later, with no further navigation (the small fault under finding 6 of the follow-up);
 - "More results", pressed while the browser holds the page it leads to, shows "Searching…", marked busy and as a link that cannot be pressed, at its own height and at least its own width, where it stood, with the heading, the count, its paragraph, the last card and the footer where they were; a `pageshow` whose `persisted` is false leaves it waiting and one whose `persisted` is true puts it back; a second press while the page is held asks for nothing; its words reach 4.5 to 1 in light and in dark, which `search-more-searching.png` shows; back in the history it reads "More results" and is followed; each page is brought to rest, every poster loaded, before the press that leaves it, so no poster is stopped on its way; with the clock the suite controls, stopped on its way, it still waits at 59 seconds, is at rest at 60.5 and is followed when pressed again; and a press with Control held is left to the browser, unprevented, at rest and while the link waits (`busy.spec.js`, finding 45 of the follow-up, and M-1 of fix round 1 of task 13);
 - a title's overview stands 1 em below the row above its area and keeps 1 em under it, and on the phones, where its area ends the title's block, stands 1 em and 1.5 rem above "Who lists it" (`title.spec.js`, finding 50 of the follow-up);

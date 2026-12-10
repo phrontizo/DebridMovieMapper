@@ -133,8 +133,9 @@ pub(crate) fn updates_for(
             continue;
         }
         // An undated report of the state the store already holds is no news: it keeps the stored
-        // time, an empty one included (a play setup imported from Trakt has none). Timed at the
-        // sync, it would count as a play made now. A changed state takes `undated`.
+        // time, an empty one included (a play an earlier build's setup imported from Trakt has
+        // none). Timed at the sync, it would count as a play made now. A changed state takes
+        // `undated`.
         let last_played_at = match item.last_played_at {
             Some(at) => Some(at),
             None if active => match stored
@@ -760,10 +761,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// Setup imports a Trakt play with no time. Jellyfin reporting the same state with no date is
-    /// no news: the item keeps its empty time, so it never counts as a play after an entry's
-    /// `counts_from` or as the user just starting the title. A changed state is still timed at the
-    /// sync.
+    /// An earlier build's setup imported a Trakt play with no time. Jellyfin reporting the same
+    /// state with no date is no news: the item keeps its empty time, so it never counts as a play
+    /// after an entry's `counts_from` or as the user just starting the title. A changed state is
+    /// still timed at the sync.
     #[test]
     fn an_undated_report_of_the_stored_undated_state_keeps_the_time_empty() {
         let played = played_item_without_date(MediaType::Movie, 45745);

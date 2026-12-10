@@ -2149,7 +2149,7 @@ mod tests {
 
     // ── first-start setup ─────────────────────────────────────────────────────
 
-    use crate::setup::test_support::{admin, draft, own, tokens, ADMIN};
+    use crate::setup::test_support::{admin, draft, own, own_show};
 
     #[tokio::test]
     async fn before_setup_every_page_leads_to_setup_and_static_files_still_load() {
@@ -2227,8 +2227,9 @@ mod tests {
         assert!(f.store.all_users().await.is_empty());
     }
 
+    /// Rule 60: from the users step setup goes on to the library step, and back again.
     #[tokio::test]
-    async fn the_trakt_step_is_absent_when_no_trakt_lists_are_stored() {
+    async fn the_users_step_goes_on_to_the_library_step_and_back_again() {
         let f = before_setup(None).await;
         let resp =
             f.ui.handle(post("/ui/setup/admin", "name=Sam&password=password1"))
@@ -2244,28 +2245,8 @@ mod tests {
             body.contains("Existing library") && !body.contains("Trakt"),
             "{body}"
         );
-        // The Trakt step's form is refused, and going back skips it.
-        let before = stored_draft(&f.store).await;
-        let resp = f.ui.handle(post("/ui/setup/trakt", "")).await;
-        assert_eq!(location(&resp), "/ui/setup");
-        assert_eq!(stored_draft(&f.store).await, before);
         f.ui.handle(post("/ui/setup/back", "")).await;
         assert_eq!(stored_draft(&f.store).await.step, SetupStep::Users);
-
-        // With a Trakt list stored, the step is there, after the users.
-        f.store
-            .put_trakt_tokens("sam-trakt".into(), tokens("sam"))
-            .await
-            .unwrap();
-        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
-        assert!(body.contains("Trakt lists"), "{body}");
-        f.ui.handle(post("/ui/setup/users/done", "")).await;
-        assert_eq!(stored_draft(&f.store).await.step, SetupStep::Trakt);
-        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
-        assert!(
-            body.contains("action=\"/ui/setup/trakt\"") && body.contains("sam"),
-            "{body}"
-        );
     }
 
     #[tokio::test]
@@ -2322,34 +2303,8 @@ mod tests {
         for id in [1, 2, 3] {
             own(&f.store, MediaType::Movie, id).await;
         }
-        // Sam's Trakt list has movie 27205 and show 1399 (10 episodes), neither in the library.
-        f.store
-            .put_trakt_tokens("sam-trakt".into(), tokens("sam"))
-            .await
-            .unwrap();
-        for (media_type, id) in [(MediaType::Movie, 27205), (MediaType::Show, 1399)] {
-            f.store
-                .put_wanted(crate::store::WantedRecord {
-                    user: "sam-trakt".into(),
-                    tmdb_id: id,
-                    media_type: media_type.clone(),
-                    sources: crate::store::WantedSources {
-                        watchlist: true,
-                        in_progress: false,
-                    },
-                    watched_state: match media_type {
-                        MediaType::Movie => crate::store::WatchedState::Movie { watched: false },
-                        MediaType::Show => crate::store::WatchedState::Show {
-                            watched_episodes: vec![],
-                            trakt_behind: true,
-                        },
-                    },
-                    show_status: None,
-                    imdb_id: None,
-                })
-                .await
-                .unwrap();
-        }
+        // Show 1399 has 10 episodes, and the library holds a copy that supplies none of them.
+        own_show(&f.store, 1399, vec![]).await;
         f.store
             .put_title(
                 MediaType::Show,
@@ -2369,7 +2324,6 @@ mod tests {
             .await
             .unwrap();
         let mut d = draft(vec![admin()]);
-        d.trakt_map.insert("sam-trakt".into(), Some(ADMIN.into()));
         for id in [2, 3] {
             d.rows.insert(
                 crate::store::title_key(&MediaType::Movie, id),
@@ -2385,7 +2339,7 @@ mod tests {
         let after = crate::now_unix_secs();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = body_text(resp).await;
-        assert!(body.contains("1 title goes on a list."), "{body}");
+        assert!(body.contains("2 titles go on a list."), "{body}");
         let leaves = |at: u64| {
             format!(
                 "2 titles go on no list and leave the library on {}.",
@@ -2397,7 +2351,7 @@ mod tests {
             "{body}"
         );
         assert!(
-            body.contains("DMM will start fetching 1 film and 10 episodes of 1 show."),
+            body.contains("DMM will start fetching 10 episodes of 1 show."),
             "{body}"
         );
         assert!(body.contains("action=\"/ui/setup/confirm\""));

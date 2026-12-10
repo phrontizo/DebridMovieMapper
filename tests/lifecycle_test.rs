@@ -662,7 +662,6 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
                 users: vec![admin],
                 entries: Vec::new(),
                 watch: Vec::new(),
-                imdb_ids: Vec::new(),
                 leaving: Vec::new(),
                 direct_add_user: ADMIN_ID.to_string(),
                 webhook_secret: "lifecycle-test".to_string(),

@@ -90,17 +90,15 @@ const usersNotice = (a, c, w) => (a.heading === 'Users' && fresh(a, w)) || `on "
 const stepName = (text) => (text ?? '').replace(/^\d+ /, '');
 
 /**
- * The step setup's "Back" leads to from each screen, as `Setup::previous` (src/ui/pages/setup.rs)
- * gives it for the setup scenario, whose stored Trakt name makes the Trakt step one of setup's:
- * the connections screen and the users step go back to the admin step, the Trakt step to the
- * users step, the library step, also while it is first read, to the Trakt step, and the finished
- * titles, settings and confirmation screens, which are all of the last step, to the library step.
+ * The step setup's "Back" leads to from each screen, as `SetupStep::previous` (src/setup.rs)
+ * gives it: the connections screen and the users step go back to the admin step, the library
+ * step, also while it is first read, to the users step, and the finished titles, settings and
+ * confirmation screens, which are all of the last step, to the library step.
  */
 const BACK_TO = {
   Connections: 'Admin',
   Users: 'Admin',
-  'Trakt lists': 'Users',
-  'Existing library': 'Trakt lists',
+  'Existing library': 'Users',
   'Finished titles': 'Existing library',
   Settings: 'Existing library',
   Confirm: 'Existing library',

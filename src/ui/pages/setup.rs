@@ -1,17 +1,16 @@
-//! First-start setup: seven screens that need no session, and the confirmation that finishes setup.
+//! First-start setup: six screens that need no session, and the confirmation that finishes setup.
 //!
-//! The screens are the admin, the connections, the other users, the stored Trakt lists (only when
-//! there are any), the titles already in the library, the finished titles (only when the rule
-//! offers any), the settings, and the confirmation (rule 24 of the settings design). Until the
+//! The screens are the admin, the connections, the other users, the titles already in the
+//! library, the finished titles (only when the rule offers any), the settings, and the
+//! confirmation (rule 24 of the settings design). Until the
 //! confirmation, these pages write the draft (`setup::SETUP_DRAFT`), the settings record from the
 //! connections and settings screens, which save as the Settings page saves and can switch to
 //! another debrid account or Jellyfin server, and, with each watch reading they take, the title
 //! records of the watched shows in the library (`titles::refresh_titles`); nothing else. No page of
 //! setup shows a token, a key, a proxy address or a release search address, typed or stored. A
 //! password is hashed before the draft is written, and it is never stored, logged, echoed into a
-//! form or put in a redirect. Every user id, Trakt name, Jellyfin account and title a form names is
-//! checked against the draft, the stored Trakt names, the list Jellyfin returns and the library,
-//! and an unknown one is dropped.
+//! form or put in a redirect. Every user id, Jellyfin account and title a form names is checked
+//! against the draft, the list Jellyfin returns and the library, and an unknown one is dropped.
 
 use super::{
     chosen_link, finished, form_error, jellyfin_field, jellyfin_users, message, password_label,
@@ -25,7 +24,7 @@ use crate::setup::{
     self, DraftUser, Known, LibraryRow, RowChoice, SetupDraft, SetupStep, SetupSummary, SetupWatch,
     SETUP_DRAFT,
 };
-use crate::store::{title_key, Store, WantedRecord};
+use crate::store::{title_key, Store};
 use crate::ui::html::{layout, Nav};
 use crate::ui::http::{
     page, read_form, redirect, title_value, Form, MAX_FORM_BYTES, MAX_SETUP_FORM_BYTES,
@@ -36,7 +35,7 @@ use crate::vfs::MediaType;
 use dav_server::body::Body;
 use hyper::{Method, Request, Response, StatusCode};
 use maud::{html, Markup};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
@@ -95,7 +94,6 @@ pub(crate) struct HeldWatch {
     pub read_at: tokio::time::Instant,
     /// `(user id, Jellyfin id)` of every linked draft user, in draft order.
     pub linked: Vec<(String, String)>,
-    pub trakt_map: BTreeMap<String, Option<String>>,
     pub watch: SetupWatch,
 }
 
@@ -113,11 +111,10 @@ fn linked_users(draft: &SetupDraft) -> Vec<(String, String)> {
 }
 
 /// Whether `held` may be used for `draft` at `now`: read less than [`WATCH_MAX_AGE`] ago, for the
-/// same linked users and the same Trakt mapping.
+/// same linked users.
 pub(crate) fn reusable(held: &HeldWatch, draft: &SetupDraft, now: tokio::time::Instant) -> bool {
     now.saturating_duration_since(held.read_at) < WATCH_MAX_AGE
         && held.linked == linked_users(draft)
-        && held.trakt_map == draft.trakt_map
 }
 
 /// Whether a path is one of the setup pages: `/ui/setup` or anything under `/ui/setup/`.
@@ -146,7 +143,7 @@ async fn watch_reading(ui: &UiService, s: &Setup, now: u64) -> Result<SetupWatch
     }
     *held = None;
     let jellyfin = ui.app.jellyfin_client.get();
-    match setup::read_watch(jellyfin.as_deref(), draft, &s.wanted, now).await {
+    match setup::read_watch(jellyfin.as_deref(), draft, now).await {
         Ok(watch) => {
             // The title records the plan judges watched shows by, fetched once per reading
             // through the scan loop's refresh: a fresh record costs no request, and a TMDB
@@ -158,7 +155,6 @@ async fn watch_reading(ui: &UiService, s: &Setup, now: u64) -> Result<SetupWatch
             *held = Some(HeldWatch {
                 read_at: tokio::time::Instant::now(),
                 linked: linked_users(draft),
-                trakt_map: draft.trakt_map.clone(),
                 watch: watch.clone(),
             });
             Ok(watch)
@@ -188,13 +184,11 @@ async fn load_draft(store: &Store) -> SetupDraft {
     })
 }
 
-/// What a setup request works from: the draft, and the stored Trakt names `(slug, user name)` and
-/// Trakt rows from one read of what setup plans from (`Store::setup_snapshot`), and the
-/// configuration as it was when the request came in.
+/// What a setup request works from: the draft, the shows in the library from one read of what
+/// setup plans from (`Store::setup_snapshot`), and the configuration as it was when the request
+/// came in.
 struct Setup {
     draft: SetupDraft,
-    trakt: Vec<(String, String)>,
-    wanted: Vec<WantedRecord>,
     /// The TMDB ids of the shows in the library.
     library_shows: BTreeSet<u64>,
     /// The request's one reading of the configuration (`ui::Ctx::config` for a signed-in page).
@@ -202,8 +196,8 @@ struct Setup {
 }
 
 impl Setup {
-    /// Fails when the read fails: the steps and the Trakt step's lists depend on what it holds,
-    /// and an empty read would hide the Trakt step.
+    /// Fails when the read fails, so a watch reading never takes the shows in the library from a
+    /// table read as empty.
     async fn load(ui: &UiService, config: Arc<Config>) -> Result<Self, AppError> {
         let snapshot = ui.app.store.setup_snapshot().await?;
         let library_shows = crate::tasks::group_owned(&snapshot.owned)
@@ -213,54 +207,23 @@ impl Setup {
             .collect();
         Ok(Self {
             draft: load_draft(&ui.app.store).await,
-            trakt: snapshot.trakt_names,
-            wanted: snapshot.wanted,
             library_shows,
             config,
         })
     }
 
-    fn has_trakt(&self) -> bool {
-        !self.trakt.is_empty()
-    }
-
-    /// The step the admin is on. A draft with no users is at the admin step, and a Trakt step with
-    /// no Trakt names stored is the library step.
+    /// The step the admin is on. A draft with no users is at the admin step.
     fn step(&self) -> SetupStep {
         if self.draft.users.is_empty() {
             return SetupStep::Admin;
         }
-        match self.draft.step {
-            SetupStep::Trakt if !self.has_trakt() => SetupStep::Library,
-            step => step,
-        }
+        self.draft.step
     }
 
-    /// Whether the draft has reached `step`, which must exist. No step after the admin's is reached
-    /// until the connections screen is sent and accepted (decision 6 of Task 10).
+    /// Whether the draft has reached `step`. No step after the admin's is reached until the
+    /// connections screen is sent and accepted (decision 6 of Task 10).
     fn reached(&self, step: SetupStep) -> bool {
-        (step == SetupStep::Admin || self.draft.connections_done)
-            && (step != SetupStep::Trakt || self.has_trakt())
-            && self.step() >= step
-    }
-
-    fn next(&self, step: SetupStep) -> SetupStep {
-        match step {
-            SetupStep::Admin => SetupStep::Users,
-            SetupStep::Users if self.has_trakt() => SetupStep::Trakt,
-            SetupStep::Users | SetupStep::Trakt => SetupStep::Library,
-            SetupStep::Library | SetupStep::Confirm => SetupStep::Confirm,
-        }
-    }
-
-    fn previous(&self, step: SetupStep) -> SetupStep {
-        match step {
-            SetupStep::Admin | SetupStep::Users => SetupStep::Admin,
-            SetupStep::Trakt => SetupStep::Users,
-            SetupStep::Library if self.has_trakt() => SetupStep::Trakt,
-            SetupStep::Library => SetupStep::Users,
-            SetupStep::Confirm => SetupStep::Library,
-        }
+        (step == SetupStep::Admin || self.draft.connections_done) && self.step() >= step
     }
 
     /// Every draft user other than `except`, as `validate_new` compares them.
@@ -345,7 +308,7 @@ where
                 connections_screen(ui, &s, StatusCode::OK, None).await
             }
             SETTINGS if s.reached(SetupStep::Confirm) => {
-                settings_screen(ui, &s, StatusCode::OK, None, None).await
+                settings_screen(ui, StatusCode::OK, None, None).await
             }
             SETUP => show(ui, &s, now).await,
             _ => redirect(SETUP),
@@ -413,12 +376,11 @@ where
             if !s.reached(SetupStep::Users) {
                 return redirect(SETUP);
             }
-            s.draft.step = s.next(SetupStep::Users);
+            s.draft.step = SetupStep::Users.next();
             // The step is sent, so its line about links taken away has been read.
             s.draft.links_taken = false;
             save(ui, &s.draft).await
         }
-        "/ui/setup/trakt" => post_trakt(ui, s, &form).await,
         "/ui/setup/library" => post_library(ui, s, &form, now).await,
         "/ui/setup/finished" => post_finished(ui, s, &form, now).await,
         "/ui/setup/confirm" => post_confirm(ui, s, &form, now).await,
@@ -426,7 +388,7 @@ where
             // The connections screen, shown at any step until it is accepted, goes back to the
             // admin step.
             let back = if s.draft.connections_done {
-                s.previous(s.step())
+                s.step().previous()
             } else {
                 SetupStep::Admin
             };
@@ -456,7 +418,6 @@ async fn show(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
             admin_page(ui, s, name, None).await
         }
         SetupStep::Users => users_page(ui, s, "", None).await,
-        SetupStep::Trakt => trakt_page(s),
         SetupStep::Library => library_page(ui, s, now).await,
         SetupStep::Confirm => {
             if !s.draft.finished_submitted {
@@ -465,7 +426,7 @@ async fn show(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
                 }
             }
             if !s.draft.settings_done {
-                return settings_screen(ui, s, StatusCode::OK, None, None).await;
+                return settings_screen(ui, StatusCode::OK, None, None).await;
             }
             confirm_page(ui, s, now, None).await
         }
@@ -653,25 +614,6 @@ async fn links_hold(app: &AppState, draft: &SetupDraft) -> Result<bool, ()> {
     }
 }
 
-/// `POST /ui/setup/trakt`: each stored Trakt name given to a draft user, or skipped. A name
-/// given to anyone the draft does not have is skipped.
-async fn post_trakt(ui: &UiService, mut s: Setup, form: &Form) -> Response<Body> {
-    if !s.reached(SetupStep::Trakt) {
-        return redirect(SETUP);
-    }
-    let mut map = BTreeMap::new();
-    for (slug, _) in &s.trakt {
-        let user = form
-            .get(&format!("trakt.{slug}"))
-            .filter(|id| s.draft.user(id).is_some())
-            .map(str::to_string);
-        map.insert(slug.clone(), user);
-    }
-    s.draft.trakt_map = map;
-    s.draft.step = SetupStep::Library;
-    save(ui, &s.draft).await
-}
-
 /// `POST /ui/setup/library`: the admin's choice for each title the table showed. A row that comes
 /// to its suggestion is dropped from the draft, so it keeps following the suggestion. The bulk
 /// button "mine" puts each row the table showed with no list on the admin's list. "next" goes on
@@ -684,7 +626,7 @@ async fn post_library(ui: &UiService, mut s: Setup, form: &Form, now: u64) -> Re
     }
     let watch = match watch_reading(ui, &s, now).await {
         Ok(watch) => watch,
-        Err(_) => return unreadable(&s, Screen::Library),
+        Err(_) => return unreadable(Screen::Library),
     };
     let rows = match setup::library_rows(&ui.app.store, &s.draft, &watch).await {
         Ok(rows) => rows,
@@ -766,7 +708,7 @@ async fn post_finished(ui: &UiService, mut s: Setup, form: &Form, now: u64) -> R
     }
     let watch = match watch_reading(ui, &s, now).await {
         Ok(watch) => watch,
-        Err(_) => return unreadable(&s, Screen::Finished),
+        Err(_) => return unreadable(Screen::Finished),
     };
     let offered = match setup::finished_rows(&ui.app.store, &s.draft, &watch).await {
         Ok(rows) => rows,
@@ -830,7 +772,7 @@ async fn post_confirm(ui: &UiService, mut s: Setup, form: &Form, now: u64) -> Re
     }
     let watch = match watch_reading(ui, &s, now).await {
         Ok(watch) => watch,
-        Err(_) => return unreadable(&s, Screen::Confirm),
+        Err(_) => return unreadable(Screen::Confirm),
     };
     if !s.draft.finished_submitted {
         match setup::finished_rows(&ui.app.store, &s.draft, &watch).await {
@@ -878,35 +820,28 @@ enum Screen {
     Admin,
     Connections,
     Users,
-    Trakt,
     Library,
     Finished,
     Settings,
     Confirm,
 }
 
-const STEPS: [(Screen, &str); 8] = [
+const STEPS: [(Screen, &str); 7] = [
     (Screen::Admin, "Admin"),
     (Screen::Connections, "Connections"),
     (Screen::Users, "Users"),
-    (Screen::Trakt, "Trakt lists"),
     (Screen::Library, "Existing library"),
     (Screen::Finished, "Finished titles"),
     (Screen::Settings, "Settings"),
     (Screen::Confirm, "Confirm"),
 ];
 
-/// The list of steps, the current one marked. The Trakt step is shown only when Trakt names are
-/// stored. The "Finished titles" screen is always listed, also when it is skipped because it has
-/// nothing to offer.
-fn steps(current: Screen, has_trakt: bool) -> Markup {
-    let shown: Vec<&(Screen, &str)> = STEPS
-        .iter()
-        .filter(|(step, _)| *step != Screen::Trakt || has_trakt)
-        .collect();
+/// The list of steps, the current one marked. The "Finished titles" screen is always listed, also
+/// when it is skipped because it has nothing to offer.
+fn steps(current: Screen) -> Markup {
     html! {
         ol.steps {
-            @for (i, (step, label)) in shown.iter().enumerate() {
+            @for (i, (step, label)) in STEPS.iter().enumerate() {
                 @if *step == current {
                     li.current aria-current="step" { (i + 1) " " (label) }
                 } @else if *step < current {
@@ -920,7 +855,7 @@ fn steps(current: Screen, has_trakt: bool) -> Markup {
 }
 
 /// A whole setup page for `step`.
-fn setup_page(status: StatusCode, s: &Setup, step: Screen, body: Markup) -> Response<Body> {
+fn setup_page(status: StatusCode, step: Screen, body: Markup) -> Response<Body> {
     page(
         status,
         layout(
@@ -930,7 +865,7 @@ fn setup_page(status: StatusCode, s: &Setup, step: Screen, body: Markup) -> Resp
             html! {
                 div.setup {
                     h1 { "First-start setup" }
-                    (steps(step, s.has_trakt()))
+                    (steps(step))
                     (body)
                 }
             },
@@ -976,7 +911,6 @@ async fn admin_page(
     let name = problem.as_ref().map_or(name, |(typed, _)| typed);
     setup_page(
         status,
-        s,
         Screen::Admin,
         html! {
             h2 { "The admin" }
@@ -1024,14 +958,8 @@ async fn users_page(
     } else {
         StatusCode::OK
     };
-    let next = if s.has_trakt() {
-        "Next: Trakt lists"
-    } else {
-        "Next: existing library"
-    };
     setup_page(
         status,
-        s,
         Screen::Users,
         html! {
             h2 { "Users" }
@@ -1109,80 +1037,8 @@ async fn users_page(
             // follow-up).
             div.actions {
                 form.inline method="post" action="/ui/setup/users/done" {
-                    button.primary type="submit" { (next) }
+                    button.primary type="submit" { "Next: existing library" }
                 }
-            }
-            div.actions { (back_button()) }
-        },
-    )
-}
-
-/// "81 films, 19 shows".
-fn title_counts(movies: usize, shows: usize) -> String {
-    let part = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-    match (movies, shows) {
-        (0, 0) => "No titles".into(),
-        (m, 0) => part(m, "film", "films"),
-        (0, s) => part(s, "show", "shows"),
-        (m, s) => format!("{}, {}", part(m, "film", "films"), part(s, "show", "shows")),
-    }
-}
-
-/// The Trakt step: each stored Trakt name, how many titles it holds, and whom it goes to.
-fn trakt_page(s: &Setup) -> Response<Body> {
-    let mut counts: HashMap<&str, (usize, usize)> = HashMap::new();
-    for row in &s.wanted {
-        let c = counts.entry(row.user.as_str()).or_default();
-        match row.media_type {
-            MediaType::Movie => c.0 += 1,
-            MediaType::Show => c.1 += 1,
-        }
-    }
-    setup_page(
-        StatusCode::OK,
-        s,
-        Screen::Trakt,
-        html! {
-            h2 { "Bring over the Trakt lists" }
-            p {
-                "Each Trakt name can be given to a user. Its titles go on that user's watchlist, "
-                "and what Trakt knew they had watched comes with them. A name given to nobody is "
-                "skipped. The Trakt lists are deleted when setup is finished."
-            }
-            form method="post" action="/ui/setup/trakt" {
-                // The table scrolls on its own, so a narrow phone does not scroll the page
-                // sideways.
-                div.scroll {
-                    table.list {
-                        thead { tr { th { "Trakt name" } th { "Titles" } th { "Becomes" } } }
-                        tbody {
-                            @for (slug, username) in &s.trakt {
-                                @let (movies, shows) = counts.get(slug.as_str()).copied().unwrap_or_default();
-                                @let chosen = s.draft.trakt_map.get(slug).cloned().flatten();
-                                tr {
-                                    td {
-                                        label for=(format!("trakt.{slug}")) { (username) }
-                                        @if username != slug { " " span.dim { "(" (slug) ")" } }
-                                    }
-                                    td.dim { (title_counts(movies, shows)) }
-                                    td {
-                                        select id=(format!("trakt.{slug}")) name=(format!("trakt.{slug}")) {
-                                            option value="" { "Nobody: skip" }
-                                            @for u in &s.draft.users {
-                                                @if chosen.as_deref() == Some(u.id.as_str()) {
-                                                    option value=(u.id) selected { (u.name) }
-                                                } @else {
-                                                    option value=(u.id) { (u.name) }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                button.primary type="submit" { "Next: existing library" }
             }
             div.actions { (back_button()) }
         },
@@ -1225,11 +1081,6 @@ fn known_text(s: &Setup, row: &LibraryRow) -> String {
         })
         .collect();
     match row.suggestion.known {
-        Known::OnTraktList => {
-            let owners: Vec<String> = names.iter().map(|n| format!("{n}'s")).collect();
-            let lists = if names.len() == 1 { "list" } else { "lists" };
-            format!("On {} Trakt {lists}", and_list(&owners))
-        }
         Known::PartWay => {
             let verb = if names.len() == 1 { "is" } else { "are" };
             format!("{} {verb} partway through", and_list(&names))
@@ -1259,26 +1110,19 @@ fn leaving_text(n: usize, leaving_on: u64) -> String {
     }
 }
 
+/// What the confirmation says DMM will fetch: episodes of the listed shows, since every title setup
+/// lists is in the library.
 fn fetching_text(s: &SetupSummary) -> String {
     let count =
         |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-    let mut parts = Vec::new();
-    if s.movies_to_fetch > 0 {
-        parts.push(count(s.movies_to_fetch, "film", "films"));
-    }
     let shows = count(s.shows_to_fetch, "show", "shows");
     if s.episodes_to_fetch > 0 {
-        parts.push(format!(
-            "{} of {shows}",
-            count(s.episodes_to_fetch, "episode", "episodes")
-        ));
+        let episodes = count(s.episodes_to_fetch, "episode", "episodes");
+        format!("DMM will start fetching {episodes} of {shows}.")
     } else if s.shows_to_fetch > 0 {
-        parts.push(format!("episodes of {shows}"));
-    }
-    if parts.is_empty() {
-        "Nothing new will be fetched.".into()
+        format!("DMM will start fetching episodes of {shows}.")
     } else {
-        format!("DMM will start fetching {}.", parts.join(" and "))
+        "Nothing new will be fetched.".into()
     }
 }
 
@@ -1314,10 +1158,9 @@ fn library_unreadable(e: &AppError) -> Response<Body> {
 
 /// A page saying the watch state could not be read, for the library step, the finished titles
 /// screen and the confirmation.
-fn unreadable(s: &Setup, step: Screen) -> Response<Body> {
+fn unreadable(step: Screen) -> Response<Body> {
     setup_page(
         StatusCode::SERVICE_UNAVAILABLE,
-        s,
         step,
         html! {
             h2 {
@@ -1354,12 +1197,11 @@ fn reading_text(checked: usize, total: usize) -> String {
 /// got, or that the provider could not be read with a link to the connections screen, and no way
 /// to go on. The page asks again by itself every [`READING_REFRESH_SECS`] seconds, through the
 /// `Refresh` header, which a browser follows as it does a meta refresh.
-fn library_waiting(ui: &UiService, s: &Setup) -> Response<Body> {
+fn library_waiting(ui: &UiService) -> Response<Body> {
     let scan = &ui.app.first_scan;
     let (checked, total) = scan.progress();
     let mut resp = setup_page(
         StatusCode::OK,
-        s,
         Screen::Library,
         html! {
             h2 { "Reading the library" }
@@ -1385,11 +1227,11 @@ fn library_waiting(ui: &UiService, s: &Setup) -> Response<Body> {
 /// ([`library_waiting`]).
 async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
     if !ui.app.first_scan.is_done() {
-        return library_waiting(ui, s);
+        return library_waiting(ui);
     }
     let watch = match watch_reading(ui, s, now).await {
         Ok(watch) => watch,
-        Err(_) => return unreadable(s, Screen::Library),
+        Err(_) => return unreadable(Screen::Library),
     };
     // The table and what its button forecasts come from the one reading and the one plan.
     let (rows, offered) =
@@ -1409,7 +1251,6 @@ async fn library_page(ui: &UiService, s: &Setup, now: u64) -> Response<Body> {
     };
     setup_page(
         StatusCode::OK,
-        s,
         Screen::Library,
         html! {
             h2 { (heading) }
@@ -1538,7 +1379,7 @@ async fn held_offer(ui: &UiService, s: &Setup) -> Option<bool> {
 async fn finished_page(ui: &UiService, s: &Setup, now: u64) -> Option<Response<Body>> {
     let watch = match watch_reading(ui, s, now).await {
         Ok(watch) => watch,
-        Err(_) => return Some(unreadable(s, Screen::Finished)),
+        Err(_) => return Some(unreadable(Screen::Finished)),
     };
     let offered = match setup::finished_rows(&ui.app.store, &s.draft, &watch).await {
         Ok(rows) => rows,
@@ -1563,7 +1404,6 @@ async fn finished_page(ui: &UiService, s: &Setup, now: u64) -> Option<Response<B
     let delay = s.config.watchlist.removal_delay_secs;
     Some(setup_page(
         StatusCode::OK,
-        s,
         Screen::Finished,
         html! {
             h2 { "Finished titles" }
@@ -1600,7 +1440,7 @@ async fn confirm_page(
 ) -> Response<Body> {
     let watch = match watch_reading(ui, s, now).await {
         Ok(watch) => watch,
-        Err(_) => return unreadable(s, Screen::Confirm),
+        Err(_) => return unreadable(Screen::Confirm),
     };
     let delay = s.config.watchlist.removal_delay_secs;
     let summary = match setup::summarise(&ui.app.store, &s.draft, &watch, now, delay).await {
@@ -1614,7 +1454,6 @@ async fn confirm_page(
     };
     setup_page(
         status,
-        s,
         Screen::Confirm,
         html! {
             h2 { "Confirm" }
@@ -1649,7 +1488,7 @@ async fn confirm_page(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::setup::test_support::{admin, draft, own, tokens, user, ADMIN};
+    use crate::setup::test_support::{admin, draft, own, user, ADMIN};
     use crate::setup::{RowChoice, SetupStep, SETUP_DRAFT};
     use crate::store::title_key;
     use crate::ui::html::wording::assert_wording;
@@ -1689,8 +1528,8 @@ mod tests {
 
     /// Finding 6: each setup screen's forms that can wait on another service carry the words
     /// their buttons show while they wait ([`setup_words`]), with Jellyfin and without it; going
-    /// back, removing a user, going on from the users step, the Trakt step and the settings screen
-    /// wait on nothing and carry none.
+    /// back, removing a user, going on from the users step and the settings screen wait on nothing
+    /// and carry none.
     #[tokio::test]
     async fn the_setup_forms_that_wait_say_what_they_wait_for() {
         let jellyfin = fake_jellyfin(false).await;
@@ -1700,10 +1539,6 @@ mod tests {
                 .await
                 .unwrap();
             own(&f.store, MediaType::Movie, 1).await;
-            f.store
-                .put_trakt_tokens("sam-trakt".into(), tokens("sam"))
-                .await
-                .unwrap();
             let mut drafts = vec![("/ui/setup/admin", None)];
             let mut d = draft(vec![admin(), user("b1b1b1b1b1b1b1b1", "Jo")]);
             d.step = SetupStep::Users;
@@ -1711,8 +1546,6 @@ mod tests {
             drafts.push(("/ui/setup/connections", Some(d.clone())));
             d.connections_done = true;
             drafts.push(("/ui/setup/users/add", Some(d.clone())));
-            d.step = SetupStep::Trakt;
-            drafts.push(("/ui/setup/trakt", Some(d.clone())));
             d.step = SetupStep::Library;
             drafts.push(("/ui/setup/library", Some(d.clone())));
             d.step = SetupStep::Confirm;
@@ -1825,7 +1658,6 @@ mod tests {
             ),
             ("/ui/setup/users/remove", "id=a0a0a0a0a0a0a0a0"),
             ("/ui/setup/users/done", ""),
-            ("/ui/setup/trakt", ""),
             ("/ui/setup/library", "row=m.1&action=next"),
             ("/ui/setup/confirm", ""),
         ] {
@@ -1849,9 +1681,48 @@ mod tests {
         assert_eq!(f.store.setup_finished_at().await, None);
     }
 
+    /// Rule 60: setup has no Trakt step, also over a database that still holds what a Trakt setup
+    /// stored. No screen names it or sends a form to it, the users step goes on to the library
+    /// step, and the step's address answers 404.
+    #[tokio::test]
+    async fn the_setup_pages_name_no_trakt_step() {
+        let f = before_setup(None).await;
+        crate::settings::save(&f.store, &crate::settings::Settings::default())
+            .await
+            .unwrap();
+        own(&f.store, MediaType::Movie, 1).await;
+        crate::setup::test_support::put_trakt_leftovers(&f.store);
+        let mut d = draft(vec![admin()]);
+        let mut bodies = vec![body_text(f.ui.handle(get(SETUP)).await).await];
+        d.step = SetupStep::Users;
+        d.connections_done = false;
+        put_draft(&f.store, &d).await;
+        bodies.push(body_text(f.ui.handle(get(SETUP)).await).await);
+        d.connections_done = true;
+        for step in [SetupStep::Users, SetupStep::Library, SetupStep::Confirm] {
+            d.step = step;
+            put_draft(&f.store, &d).await;
+            bodies.push(body_text(f.ui.handle(get(SETUP)).await).await);
+        }
+        for body in &bodies {
+            assert!(!body.contains("Trakt"), "{body}");
+            assert!(!body.contains("/ui/setup/trakt"), "{body}");
+        }
+        d.step = SetupStep::Users;
+        put_draft(&f.store, &d).await;
+        f.ui.handle(post("/ui/setup/users/done", "")).await;
+        assert_eq!(stored_draft(&f.store).await.step, SetupStep::Library);
+        let before = stored_draft(&f.store).await;
+        let resp =
+            f.ui.handle(post("/ui/setup/trakt", "trakt.sam-trakt="))
+                .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(stored_draft(&f.store).await, before);
+    }
+
     // Notes ruling 1
     #[tokio::test]
-    async fn back_goes_one_step_back_skipping_an_absent_trakt_step_and_stops_at_the_admin() {
+    async fn back_goes_one_step_back_and_stops_at_the_admin() {
         let f = before_setup(None).await;
         let mut d = draft(vec![admin()]);
         put_draft(&f.store, &d).await;
@@ -1865,14 +1736,12 @@ mod tests {
             f.ui.handle(post("/ui/setup/back", "")).await;
             assert_eq!(step().await, want);
         }
-        f.store
-            .put_trakt_tokens("sam-trakt".into(), tokens("sam"))
-            .await
-            .unwrap();
+        // Rule 60: what a Trakt setup stored adds no step to go back to.
+        crate::setup::test_support::put_trakt_leftovers(&f.store);
         d.step = SetupStep::Library;
         put_draft(&f.store, &d).await;
         f.ui.handle(post("/ui/setup/back", "")).await;
-        assert_eq!(step().await, SetupStep::Trakt);
+        assert_eq!(step().await, SetupStep::Users);
     }
 
     /// B-M3 of the final review: under the draft lock a setup POST checks again that setup is not
@@ -2054,7 +1923,11 @@ mod tests {
         d.step = SetupStep::Library;
         put_draft(&f.store, &d).await;
         let padding = "x".repeat(MAX_FORM_BYTES);
-        for path in ["/ui/setup/admin", "/ui/setup/users/add", "/ui/setup/trakt"] {
+        for path in [
+            "/ui/setup/admin",
+            "/ui/setup/users/add",
+            "/ui/setup/users/done",
+        ] {
             let resp = f.ui.handle(post(path, &format!("pad={padding}"))).await;
             assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
             // It says what went wrong and leads back to setup, where sign-in would lead too.
@@ -2585,46 +2458,6 @@ mod tests {
         assert_eq!(d.step, SetupStep::Library);
     }
 
-    #[tokio::test]
-    async fn the_trakt_step_gives_each_name_to_a_user_and_drops_unknown_values() {
-        let f = before_setup(None).await;
-        for (slug, name) in [("sam-trakt", "sam"), ("jo-trakt", "jo"), ("alexr", "alex")] {
-            f.store
-                .put_trakt_tokens(slug.into(), tokens(name))
-                .await
-                .unwrap();
-        }
-        let mut d = draft(vec![admin(), user("b1b1b1b1b1b1b1b1", "Jo")]);
-        d.step = SetupStep::Trakt;
-        put_draft(&f.store, &d).await;
-        let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
-        assert!(body.contains("name=\"trakt.sam-trakt\""), "{body}");
-        // The table scrolls on its own, so a narrow phone does not scroll the page sideways
-        // (finding 11).
-        assert!(
-            body.contains(
-                r#"<div class="scroll"><table class="list"><thead><tr><th>Trakt name</th>"#
-            ),
-            "{body}"
-        );
-        assert_wording(&body);
-        let form = format!(
-            "trakt.sam-trakt={ADMIN}&trakt.jo-trakt=b1b1b1b1b1b1b1b1&trakt.alexr=ffffffffffffffff\
-             &trakt.unknown={ADMIN}"
-        );
-        f.ui.handle(post("/ui/setup/trakt", &form)).await;
-        let d = stored_draft(&f.store).await;
-        assert_eq!(d.step, SetupStep::Library);
-        assert_eq!(
-            d.trakt_map.into_iter().collect::<Vec<_>>(),
-            vec![
-                ("alexr".to_string(), None),
-                ("jo-trakt".to_string(), Some("b1b1b1b1b1b1b1b1".to_string())),
-                ("sam-trakt".to_string(), Some(ADMIN.to_string())),
-            ]
-        );
-    }
-
     // Notes ruling 7
     #[tokio::test]
     async fn removing_a_user_sends_the_rows_only_they_were_on_back_to_the_suggestion() {
@@ -2637,7 +2470,6 @@ mod tests {
             .insert(title_key(&MediaType::Movie, 1), lists(&[jo], false));
         d.rows
             .insert(title_key(&MediaType::Movie, 2), lists(&[ADMIN, jo], false));
-        d.trakt_map.insert("jo-trakt".into(), Some(jo.into()));
         put_draft(&f.store, &d).await;
         f.ui.handle(post("/ui/setup/users/remove", "id=ffffffffffffffff"))
             .await;
@@ -2655,7 +2487,6 @@ mod tests {
             d.rows.get(&title_key(&MediaType::Movie, 2)),
             Some(&lists(&[ADMIN], false))
         );
-        assert_eq!(d.trakt_map["jo-trakt"], None);
     }
 
     // Notes ruling 5
@@ -2713,7 +2544,6 @@ mod tests {
                 (ADMIN.into(), "jf-sam".into()),
                 ("b1b1b1b1b1b1b1b1".into(), "jf-jo".into()),
             ],
-            trakt_map: d.trakt_map.clone(),
             watch: Default::default(),
         };
         assert!(reusable(
@@ -2722,24 +2552,15 @@ mod tests {
             held.read_at + WATCH_MAX_AGE - Duration::from_secs(1)
         ));
         assert!(!reusable(&held, &d, held.read_at + WATCH_MAX_AGE));
-        let mut mapped = d.clone();
-        mapped
-            .trakt_map
-            .insert("sam-trakt".into(), Some(ADMIN.into()));
-        assert!(!reusable(&held, &mapped, held.read_at));
     }
 
     // Pre-review fix
     #[tokio::test]
-    async fn when_the_library_cannot_be_read_the_trakt_library_and_confirm_steps_say_so_and_write_nothing(
+    async fn when_the_library_cannot_be_read_the_library_and_confirm_steps_say_so_and_write_nothing(
     ) {
-        for step in [SetupStep::Trakt, SetupStep::Library, SetupStep::Confirm] {
+        for step in [SetupStep::Library, SetupStep::Confirm] {
             let f = before_setup(None).await;
             own(&f.store, MediaType::Movie, 1).await;
-            f.store
-                .put_trakt_tokens("sam-trakt".into(), tokens("sam"))
-                .await
-                .unwrap();
             let mut d = draft(vec![admin()]);
             d.step = step;
             put_draft(&f.store, &d).await;
@@ -2757,7 +2578,6 @@ mod tests {
                 "{step:?}: {body}"
             );
             for (path, form) in [
-                ("/ui/setup/trakt", format!("trakt.sam-trakt={ADMIN}")),
                 ("/ui/setup/library", "row=m.1&action=next".to_string()),
                 ("/ui/setup/confirm", String::new()),
             ] {
@@ -2771,7 +2591,6 @@ mod tests {
             }
             assert_eq!(f.store.setup_finished_at().await, None, "{step:?}");
             assert!(f.store.all_users().await.is_empty(), "{step:?}");
-            assert_eq!(f.store.trakt_usernames().await.len(), 1, "{step:?}");
         }
     }
 
@@ -2996,15 +2815,6 @@ mod tests {
         let body = body_text(f.ui.handle(get("/ui/setup")).await).await;
         assert!(body.contains("Title not known yet · film"), "{body}");
         assert_wording(&body);
-    }
-
-    /// The Trakt step counts a name's titles in films and shows.
-    #[test]
-    fn the_trakt_step_counts_films_and_shows() {
-        assert_eq!(title_counts(0, 0), "No titles");
-        assert_eq!(title_counts(1, 0), "1 film");
-        assert_eq!(title_counts(0, 1), "1 show");
-        assert_eq!(title_counts(81, 19), "81 films, 19 shows");
     }
 
     #[test]
@@ -3291,13 +3101,13 @@ mod tests {
     /// corner around it. The current step is in the strong weight, and a finished one is ticked.
     #[test]
     fn a_step_marker_is_plain_text_and_not_a_filter() {
-        let out = steps(Screen::Library, true).into_string();
+        let out = steps(Screen::Library).into_string();
         assert!(out.starts_with(r#"<ol class="steps">"#), "{out}");
         assert!(!out.contains("<a"), "{out}");
         assert!(!out.contains("pill"), "{out}");
         assert!(out.contains(r#"<li class="done">1 Admin ✓</li>"#), "{out}");
-        assert!(out.contains(&current(5, "Existing library")), "{out}");
-        assert!(out.contains("<li>6 Finished titles</li>"), "{out}");
+        assert!(out.contains(&current(4, "Existing library")), "{out}");
+        assert!(out.contains("<li>5 Finished titles</li>"), "{out}");
 
         let rules = crate::ui::test_support::css_rules(crate::ui::APP_CSS);
         let mut seen = 0;

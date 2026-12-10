@@ -31,10 +31,7 @@ use crate::release::QualitySummary;
 use crate::scraper::{MediaKind, Scraper, TorrentioScraper};
 use crate::settings::Settings;
 use crate::setup::SetupStep;
-use crate::store::{
-    movie_slot, AcquireRequest, OwnedRecord, OwnedStatus, Store, WantedRecord, WantedSources,
-    WatchedState,
-};
+use crate::store::{movie_slot, AcquireRequest, OwnedRecord, OwnedStatus, Store};
 use crate::titles::{utc_date, TitleRecord, TITLE_DETAILS_VERSION};
 use crate::tmdb_client::{LastSeason, NextEpisode, ShowStatus, TmdbClient};
 use crate::torrents::Origin;
@@ -689,16 +686,44 @@ const JELLYFIN_ACCOUNTS: [(&str, &str); 5] = [
 /// (the user's items, then the series), so that pressing "Link" waits as it waits on a real server.
 const JELLYFIN_SLOW: std::time::Duration = std::time::Duration::from_millis(1_000);
 
-/// The stub of a Jellyfin server: its accounts ([`JELLYFIN_ACCOUNTS`]), its id and version, and an
-/// item listing that holds nothing and answers slowly ([`JELLYFIN_SLOW`]). It refuses every
-/// sign-in, so no password a spec types is taken for a Jellyfin one.
-async fn jellyfin_stub() -> Stub {
-    Stub::start(|req: Request<Incoming>| async move {
+/// What a Jellyfin stub serves: the accounts it lists, as id and name, the films an account has
+/// played, as the account's id and the film's TMDB id, and how long it takes over each page of an
+/// item listing.
+#[derive(Clone, Copy)]
+struct JellyfinServes {
+    accounts: &'static [(&'static str, &'static str)],
+    played: &'static [(&'static str, u64)],
+    slow: std::time::Duration,
+}
+
+/// The households' Jellyfin server: [`JELLYFIN_ACCOUNTS`], nothing played, and an item listing that
+/// answers slowly ([`JELLYFIN_SLOW`]).
+const HOUSEHOLD_JELLYFIN: JellyfinServes = JellyfinServes {
+    accounts: &JELLYFIN_ACCOUNTS,
+    played: &[],
+    slow: JELLYFIN_SLOW,
+};
+
+/// The [`setup`] scenario's Jellyfin server: Sam's account, which the setup walk links its admin to,
+/// first, and Robin's; Sam has played film 1, Northern Lights; and it answers at once.
+const SETUP_JELLYFIN: JellyfinServes = JellyfinServes {
+    accounts: &[("jf-sam", "sam"), ("jf-robin", "robin")],
+    played: &[("jf-sam", 1)],
+    slow: std::time::Duration::ZERO,
+};
+
+/// The stub of a Jellyfin server that serves `serves`: its accounts, its id and version, and an
+/// item listing in which each account has played its films and nothing else, which takes
+/// `serves.slow` over each page. It refuses every sign-in, so no password a spec types is taken
+/// for a Jellyfin one.
+async fn jellyfin_stub(serves: JellyfinServes) -> Stub {
+    Stub::start(move |req: Request<Incoming>| async move {
         match (req.method().clone(), req.uri().path()) {
             (Method::GET, "/Users") => json_reply(
                 StatusCode::OK,
                 &Value::Array(
-                    JELLYFIN_ACCOUNTS
+                    serves
+                        .accounts
                         .iter()
                         .map(|(id, name)| json!({"Id": id, "Name": name}))
                         .collect(),
@@ -709,8 +734,32 @@ async fn jellyfin_stub() -> Stub {
                 &json!({"Id": JELLYFIN_SERVER, "Version": "10.10.7"}),
             ),
             (Method::GET, "/Items") => {
-                tokio::time::sleep(JELLYFIN_SLOW).await;
-                json_reply(StatusCode::OK, &json!({"Items": [], "TotalRecordCount": 0}))
+                tokio::time::sleep(serves.slow).await;
+                let query = query_of(&req);
+                let has = |k: &str, v: &str| query.iter().any(|(a, b)| a == k && b == v);
+                let items: Vec<Value> = serves
+                    .played
+                    .iter()
+                    .filter(|(account, _)| {
+                        has("userId", account) && has("includeItemTypes", "Movie,Episode")
+                    })
+                    .map(|(_, tmdb_id)| {
+                        json!({
+                            "Id": format!("jf-item-{tmdb_id}"),
+                            "Type": "Movie",
+                            "ProviderIds": {"Tmdb": tmdb_id.to_string()},
+                            "UserData": {
+                                "Played": true,
+                                "PlaybackPositionTicks": 0,
+                                "LastPlayedDate": "2026-11-01T20:00:00Z",
+                            },
+                        })
+                    })
+                    .collect();
+                json_reply(
+                    StatusCode::OK,
+                    &json!({"TotalRecordCount": items.len(), "Items": items}),
+                )
             }
             (Method::POST, "/Users/AuthenticateByName") => {
                 json_reply(StatusCode::UNAUTHORIZED, &json!({}))
@@ -721,10 +770,20 @@ async fn jellyfin_stub() -> Stub {
     .await
 }
 
+/// `settings` with the stubs' Jellyfin server named, as a save of the connection leaves it: its
+/// address, a key, the library folder and the server id.
+fn name_jellyfin(settings: &mut Settings, stubs: &Stubs) {
+    settings.jellyfin.url = Some(stubs.jellyfin.base.clone());
+    settings.jellyfin.api_key = Some("jf".into());
+    settings.jellyfin.rclone_mount_path = Some("/media".into());
+    settings.identity.jellyfin_server = Some(JELLYFIN_SERVER.into());
+}
+
 // ── the app ──────────────────────────────────────────────────────────────────
 
-/// The stubs a scenario's clients send to. Every scenario starts the Jellyfin stub, and only the
-/// household with Jellyfin names it in its settings record.
+/// The stubs a scenario's clients send to. Every scenario starts a Jellyfin stub; the households'
+/// serves [`HOUSEHOLD_JELLYFIN`], and only the household with Jellyfin names it in its settings
+/// record, while the [`setup`] scenario's serves [`SETUP_JELLYFIN`] and is named.
 #[derive(Clone)]
 struct Stubs {
     tmdb: Stub,
@@ -732,16 +791,24 @@ struct Stubs {
     torbox: Stub,
     search: Stub,
     jellyfin: Stub,
+    /// What the Jellyfin stub serves.
+    jellyfin_serves: JellyfinServes,
 }
 
 impl Stubs {
     async fn start() -> Stubs {
+        Stubs::start_with(HOUSEHOLD_JELLYFIN).await
+    }
+
+    /// The stubs, with a Jellyfin stub that serves `jellyfin`.
+    async fn start_with(jellyfin: JellyfinServes) -> Stubs {
         Stubs {
             tmdb: tmdb_stub().await,
             images: image_host().await,
             torbox: torbox_stub().await,
             search: search_stub().await,
-            jellyfin: jellyfin_stub().await,
+            jellyfin: jellyfin_stub(jellyfin).await,
+            jellyfin_serves: jellyfin,
         }
     }
 }
@@ -1102,10 +1169,7 @@ async fn household_of(jellyfin: bool) -> Scenario {
     let mut settings = seeded(&stubs);
     settings.identity.debrid_account = Some(ACCOUNT.to_string());
     if jellyfin {
-        settings.jellyfin.url = Some(stubs.jellyfin.base.clone());
-        settings.jellyfin.api_key = Some("jf".into());
-        settings.jellyfin.rclone_mount_path = Some("/media".into());
-        settings.identity.jellyfin_server = Some(JELLYFIN_SERVER.into());
+        name_jellyfin(&mut settings, &stubs);
     }
     let app = fixture_app(store.clone(), &settings, &stubs).await;
 
@@ -1695,13 +1759,16 @@ async fn household_of(jellyfin: bool) -> Scenario {
 }
 
 /// A database in which setup has not started, so that every setup screen can be walked: the
-/// settings record an environment with the stubs' connections seeds, the first read of the
-/// library done, three films in the library, and a stored Trakt name, `sam`, whose lists hold two
-/// of them, one watched. Walked with its suggestions, the finished titles screen offers that one.
+/// settings record an environment with the stubs' connections seeds, and a Jellyfin server
+/// ([`SETUP_JELLYFIN`]) as a save of the connection leaves it, the first read of the library done,
+/// and three films in the library. The walk links the admin to the Jellyfin account `sam`, whose
+/// history has the first film played, so, walked with its suggestions, the finished titles screen
+/// offers that one.
 async fn setup() -> Scenario {
     let store = Store::in_memory();
-    let stubs = Stubs::start().await;
-    let settings = seeded(&stubs);
+    let stubs = Stubs::start_with(SETUP_JELLYFIN).await;
+    let mut settings = seeded(&stubs);
+    name_jellyfin(&mut settings, &stubs);
     let app = fixture_app(store.clone(), &settings, &stubs).await;
     let now = crate::now_unix_secs();
     for (id, name, year) in [
@@ -1719,36 +1786,15 @@ async fn setup() -> Scenario {
             .await
             .unwrap();
     }
-    store
-        .put_trakt_tokens(
-            "sam-trakt".into(),
-            crate::setup::test_support::tokens("sam"),
-        )
-        .await
-        .unwrap();
-    for (id, watched) in [(1, true), (2, false)] {
-        store
-            .put_wanted(WantedRecord {
-                user: "sam-trakt".into(),
-                tmdb_id: id,
-                media_type: MediaType::Movie,
-                sources: WantedSources {
-                    watchlist: true,
-                    in_progress: false,
-                },
-                watched_state: WatchedState::Movie { watched },
-                show_status: None,
-                imdb_id: Some(imdb_of(id)),
-            })
-            .await
-            .unwrap();
-    }
     Scenario {
         ui: UiService::new(app.clone()),
         app,
         settings,
         stubs,
-        json: json!({"trakt": "sam", "finished": "Northern Lights"}),
+        json: json!({
+            "jellyfin_account": SETUP_JELLYFIN.accounts[0].1,
+            "finished": "Northern Lights",
+        }),
     }
 }
 
@@ -2661,9 +2707,10 @@ mod tests {
         assert_eq!(missing.status(), hyper::StatusCode::NOT_FOUND);
     }
 
-    /// Setup has not started: the first screen is the admin's, the Trakt step is listed, and the
-    /// library holds titles for the library step to show. The reading variant shows the library
-    /// step while the first read runs.
+    /// Setup has not started: the first screen is the admin's, which offers the Jellyfin account
+    /// the walk links the admin to, and the library holds titles for the library step to show.
+    /// Linked to that account, the admin has played the film the finished titles screen offers.
+    /// The reading variant shows the library step while the first read runs.
     #[tokio::test]
     async fn the_setup_scenarios_start_where_the_walk_and_the_reading_screen_need() {
         let s = setup().await;
@@ -2674,8 +2721,20 @@ mod tests {
             body.contains(r#"<li class="current" aria-current="step">1 Admin</li>"#),
             "{body}"
         );
-        assert!(body.contains("Trakt lists"), "{body}");
-        assert_eq!(s.json["trakt"], "sam");
+        assert!(
+            body.contains(r#"<option value="jf-sam">sam</option>"#),
+            "{body}"
+        );
+        assert_eq!(s.json["jellyfin_account"], "sam");
+        let client = s.app.jellyfin_client.get().expect("Jellyfin is set up");
+        let items = client.user_items("jf-sam").await.unwrap();
+        let played: Vec<Option<u64>> = items
+            .iter()
+            .filter(|i| i.played)
+            .map(|i| i.tmdb_id)
+            .collect();
+        assert_eq!(played, [Some(1)]);
+        assert_eq!(s.json["finished"], "Northern Lights");
 
         let s = setup_reading().await;
         let resp = s.ui.handle(get("/ui/setup")).await;
@@ -2803,10 +2862,10 @@ mod tests {
     /// client each save the pages can make without an address typed builds: TMDB and its image
     /// host, the tests of a token and of a key, the provider client a new token builds, for TorBox
     /// or for Real-Debrid, the release search, as stored, rebuilt, or with its address, its proxy
-    /// or both cleared, and, in the household with Jellyfin, the Jellyfin client and the test of
-    /// the Jellyfin connection as stored. Where each would send is read before any request is
-    /// sent, so a scenario that has lost a redirect fails before it sends made-up credentials to a
-    /// real service. A failure names the client, never its address.
+    /// or both cleared, and, in the household with Jellyfin and in setup, the Jellyfin client and
+    /// the test of the Jellyfin connection as stored. Where each would send is read before any
+    /// request is sent, so a scenario that has lost a redirect fails before it sends made-up
+    /// credentials to a real service. A failure names the client, never its address.
     #[tokio::test]
     async fn every_client_of_a_scenario_sends_to_loopback_only() {
         for s in [
@@ -2832,7 +2891,7 @@ mod tests {
                 assert!(on_loopback(address), "TMDB's client is not on loopback");
             }
             // Jellyfin is the one the settings record names, and only the household with Jellyfin
-            // names one.
+            // and setup name one.
             let jellyfin = app.jellyfin_client.get();
             let named = &s.settings.jellyfin;
             assert_eq!(jellyfin.is_some(), named.url.is_some());
@@ -2882,7 +2941,10 @@ mod tests {
                 .seen()
                 .contains(&"/authentication?api_key=k2".to_string()));
             if let Some(client) = &jellyfin {
-                assert_eq!(client.users().await.unwrap().len(), JELLYFIN_ACCOUNTS.len());
+                assert_eq!(
+                    client.users().await.unwrap().len(),
+                    s.stubs.jellyfin_serves.accounts.len()
+                );
                 assert_eq!(s.stubs.jellyfin.seen(), ["/Users"]);
                 // A save of the Jellyfin group that types no address tests the stored one.
                 let info = crate::connections::test_jellyfin(

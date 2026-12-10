@@ -23,6 +23,8 @@ use tracing::{info, warn};
 pub enum EntryOrigin {
     Ui,
     StartedWatching,
+    /// Made at setup from a list a Trakt setup stored, by a build before setup lost its Trakt step.
+    /// Nothing makes one now; it is read as `Setup`.
     Trakt,
     Setup,
     DirectAdd,

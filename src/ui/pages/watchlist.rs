@@ -842,9 +842,10 @@ pub(crate) enum Whose {
 }
 
 /// How an entry got onto its user's list, as the ending of the sentence that gives the day it was
-/// added ([`listed_since`]): "added here", "added when you started watching it", "added from
-/// Trakt", "added when DMM was set up", or "because it was added at the debrid service". An entry
-/// added on these pages may have been added by an admin for its user, so that ending names no one.
+/// added ([`listed_since`]): "added here", "added when you started watching it", "added when DMM
+/// was set up", or "because it was added at the debrid service". An entry a Trakt setup carried
+/// over was made at setup too, and reads so. An entry added on these pages may have been added by
+/// an admin for its user, so that ending names no one.
 pub(crate) fn origin_text(entry: &ListEntry, whose: Whose) -> String {
     let who = match whose {
         Whose::Yours => "you",
@@ -853,8 +854,7 @@ pub(crate) fn origin_text(entry: &ListEntry, whose: Whose) -> String {
     match entry.origin {
         EntryOrigin::Ui => "added here".to_string(),
         EntryOrigin::StartedWatching => format!("added when {who} started watching it"),
-        EntryOrigin::Trakt => "added from Trakt".to_string(),
-        EntryOrigin::Setup => "added when DMM was set up".to_string(),
+        EntryOrigin::Trakt | EntryOrigin::Setup => "added when DMM was set up".to_string(),
         EntryOrigin::DirectAdd => "because it was added at the debrid service".to_string(),
     }
 }
@@ -3379,12 +3379,18 @@ mod tests {
             .contains("color: var(--text)"));
     }
 
+    /// Rule 59: an entry a Trakt setup carried over reads as one made at setup, for its own user
+    /// and for another.
+    #[test]
+    fn an_entry_from_trakt_reads_added_when_dmm_was_set_up() {
+        let e = entry(EntryOrigin::Trakt, NOV_2);
+        for whose in [Whose::Yours, Whose::Theirs] {
+            assert_eq!(origin_text(&e, whose), "added when DMM was set up");
+        }
+    }
+
     #[test]
     fn origin_and_progress_texts() {
-        assert_eq!(
-            origin_text(&entry(EntryOrigin::Trakt, NOV_2), Whose::Yours),
-            "added from Trakt"
-        );
         assert_eq!(
             origin_text(&entry(EntryOrigin::Setup, NOV_2), Whose::Yours),
             "added when DMM was set up"
@@ -3416,7 +3422,11 @@ mod tests {
                 "added when you started watching it",
                 "added when they started watching it",
             ),
-            (EntryOrigin::Trakt, "added from Trakt", "added from Trakt"),
+            (
+                EntryOrigin::Trakt,
+                "added when DMM was set up",
+                "added when DMM was set up",
+            ),
             (
                 EntryOrigin::Setup,
                 "added when DMM was set up",

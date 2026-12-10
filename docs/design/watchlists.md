@@ -14,8 +14,8 @@ A movie and a show can share a numeric id, so every key carries the type.
 
 A watchlist entry (`watchlist::ListEntry`) belongs to one user and one title.
 It records when it was added, how it got there, a "keep forever" mark and an optional `counts_from` time.
-`EntryOrigin` names how it got there: `Ui`, `StartedWatching`, `Trakt` (carried over at setup), `Setup` or `DirectAdd`.
-Nothing but setup writes `EntryOrigin::Trakt`.
+`EntryOrigin` names how it got there: `Ui`, `StartedWatching`, `Trakt` (carried over from a Trakt setup by an earlier build's setup), `Setup` or `DirectAdd`.
+Nothing writes `EntryOrigin::Trakt` now: setup makes `Setup` entries only, and the pages say of a `Trakt` entry what they say of a `Setup` one, "added when DMM was set up".
 The page for a title says "added here" for every `Ui` entry, because an admin can add to another user's list and the entry does not record who added it.
 
 A person who signs in lands on their own list, My watchlist, and so does the admin who has just finished setup.
@@ -165,7 +165,7 @@ A title whose request cannot be built still spends one unit on a run that tries 
 
 The scraper is keyed by IMDB id.
 The id comes from an owned copy of the title when one has it, else from the title's cached record, else from TMDB's external ids.
-Setup carries over the IMDB id stored with each Trakt row, so a title that depends on it stays fetchable.
+An earlier build's setup carried the IMDB id stored with each Trakt row over to the title's record, and a refresh keeps it, so a title that depends on it stays fetchable.
 
 ### Removal
 
@@ -208,7 +208,7 @@ Jellyfin stops reporting an item when its title leaves the library, and the serv
 Only a report about an item Jellyfin still holds changes the stored state, and that includes a user marking it unplayed.
 A reading that repeats what is stored writes nothing (`Store::merge_watch`).
 Without Jellyfin the service learns of no new plays.
-The watch state it holds then is what setup imported from a Trakt setup and what it read from Jellyfin while Jellyfin was configured, which the store keeps when Jellyfin goes.
+The watch state it holds then is what an earlier build's setup imported from a Trakt setup and what it read from Jellyfin while Jellyfin was configured, which the store keeps when Jellyfin goes.
 Nothing goes on a list by being watched, and only that stored history can finish a title.
 Lists still change through the UI, a direct add and the safety net.
 
@@ -325,21 +325,22 @@ The steps are (rule 24 of the settings design):
    Another account starts the first read of the library again and drops the choices made for the old library; another Jellyfin server, or a clear, takes every link to a Jellyfin account away.
    The users step then says how each is linked again: a user is removed and added back with their Jellyfin account, and the admin is sent again from the admin step, reached through Back.
 3. The other users, each with a password, a Jellyfin link or both.
-4. The lists a Trakt setup stored, shown only when the database holds any.
-   Each stored name goes to a user or is skipped, and its titles become that user's entries.
-   The watched movies and episodes stored with those rows become that user's watch state.
-5. The titles already in the library, each with what is known about it, a suggested list and a "keep forever" tick.
+4. The titles already in the library, each with what is known about it, a suggested list and a "keep forever" tick.
    The step needs the library read once (rule 25): until a scan tick has listed the account, tried to identify everything it holds and run the account mirror, the step says how far the read has got and cannot be passed.
-6. The finished titles (see "Finished titles" under the rules): the titles of step 5 that every user the table puts them with has finished, and nobody else is partway through, each ticked to go on no list.
+5. The finished titles (see "Finished titles" under the rules): the titles of step 4 that every user the table puts them with has finished, and nobody else is partway through, each ticked to go on no list.
    It is shown only when it has a title to offer, and the confirmation cannot be reached before it is sent.
-7. The settings: the quality, library, upgrade and clean-up, and advanced values, in one form with one save.
+   What a user has watched comes from Jellyfin alone, so without a Jellyfin link nobody has finished anything and the screen is not shown.
+6. The settings: the quality, library, upgrade and clean-up, and advanced values, in one form with one save.
    Going on stands for the tick that says the admin has read what the upgrade engine and the removal of duplicates delete (rule 27), and the screen says so of each of the two that is on, and nothing when neither is; the resolution downgrade needs its tick when it is turned on.
    The screen ends with the moved environment variables that are set, by name, and says they are no longer needed (rule 28).
    Until the confirmation the setup gate holds back the upgrade pass, dedup's removals and every fetch, whatever these switches say.
    The selection repoint, which reads the resolution downgrade switch, is not behind the gate; it deletes nothing.
-8. The confirmation: how many titles go on a list, how many leave and on what date, and how many movies and episodes the service will start fetching.
+7. The confirmation: how many titles go on a list, how many leave and on what date, and how many episodes of the listed shows the service will start fetching; every title setup lists is in the library, so no film is fetched.
    The users, their lists and their watch state are written only when this step is confirmed, in one transaction (`Store::commit_setup`).
-   Steps 2 and 7 write the settings record as their screens are sent, and a token for another account forgets the old account's records then.
+   Steps 2 and 6 write the settings record as their screens are sent, and a token for another account forgets the old account's records then.
+
+An earlier build had a step between the users and the library that carried over the lists a Trakt setup stored.
+Setup has no such step now and reads nothing a Trakt setup stored (rules 53 and 60 of the torrent-holds-files design); a draft saved at that step resumes at the library step.
 
 Until the connections are accepted every step after the admin's shows the connections screen, and the confirmation cannot be reached before the settings are accepted either.
 A token for another account saved during setup changes which account the library is, and deletes nothing in either account.
@@ -348,7 +349,6 @@ The suggestion for a title in the library (`setup::suggest`) takes the first row
 
 | What is known | Suggested list |
 |---|---|
-| A stored list that step 4 gave to a user has it | that user's |
 | Some user started it and has not finished | those users' |
 | Nobody has started it | the admin's |
 | Everyone who started it has finished it | those users' |
@@ -357,8 +357,7 @@ A finished title thus goes on the lists of the people who finished it, which nee
 Every user who lists it has then finished it, so the finished titles screen offers it, unless it is kept forever.
 A suggestion is never no list.
 
-For a title in the library the table decides who lists it.
-A stored list feeds the suggestion, and becomes an entry in its own right only for a title that is not in the library.
+For a title in the library the table decides who lists it, and setup lists no title the library does not hold.
 If the admin changes nothing, every title goes on the lists suggested for it, and the titles the finished titles screen then offers leave, because that screen shows them ticked.
 A title leaves only when the admin sets its row to no list, in the table or by leaving it ticked on the finished titles screen, which never offers a row marked "Keep forever".
 A title on no list at confirmation starts its delay at that moment.
@@ -369,7 +368,7 @@ For a finished show of which the library holds only some episodes, the service t
 Setup refuses to show the library step or to confirm while Jellyfin cannot be read for a linked user, or while the library cannot be read from the database.
 The confirmation is bound to the summary it was drawn from, and asks the admin to look again when the choices changed in the meantime.
 It holds the Jellyfin gate from its reading of what the linked users have watched to its write, so a change to another Jellyfin server waits for it, and it writes nothing when the users were linked on another server than the one in use.
-After a confirmation, setup removes the stored Trakt accounts and lists.
+The `trakt_tokens` and `wanted` tables a Trakt setup filled are left as they are, before the confirmation and after it, until the schema step that drops them.
 
 ## Tables
 
@@ -384,7 +383,7 @@ After a confirmation, setup removes the stored Trakt accounts and lists.
 | `list_left` | a `LeftRecord` for each entry that left, keyed the same way |
 | `leaving` | the time a title's last entry left, while nobody lists it |
 | `watch_state` | a `TitleWatch` per user and title, keyed the same way |
-| `titles` | the cached `TitleRecord` of a title, from TMDB, with an IMDB id setup imported kept when TMDB has none |
+| `titles` | the cached `TitleRecord` of a title, from TMDB, with a stored IMDB id kept when TMDB has none, such as one an earlier build's setup imported |
 | `fetch_misses` | a `FetchMiss` per movie or episode slot |
 | `removed_hashes` | the time the reconcile job removed each hash, for a day |
 

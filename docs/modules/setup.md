@@ -10,7 +10,9 @@ A title starts leaving only when its row comes to no list, in the library table 
 ## The draft
 
 `SetupDraft` is kept as JSON under the `ui_settings` key `SETUP_DRAFT` (`setup_draft`), so setup survives a restart and resumes at the step it was on.
-It holds the step (`SetupStep`: `Admin`, `Users`, `Trakt`, `Library` or `Confirm`), the users to create, the Trakt mapping and the admin's row choices.
+It holds the step (`SetupStep`: `Admin`, `Users`, `Library` or `Confirm`), the users to create and the admin's row choices.
+`SetupStep::next` gives the step a step's own button leads to, and `SetupStep::previous` the one "Back" leads to: the users step leads on to the library step, and the library step back to the users step.
+A draft stored at the Trakt step, which earlier builds had between the users and the library, reads as the library step (`#[serde(alias = "Trakt")]`), and the Trakt mapping such a draft holds is ignored.
 Its `revision` is a fresh random value on every save, which binds a confirmation to the summary it was sent from (`ui.md`).
 `finished_submitted` says whether the finished titles screen was sent since the library table was last sent and the draft's users last changed; that screen is no `SetupStep`, since a new variant would need a schema version step, so the draft is at `Confirm` while it shows (`ui.md`).
 A draft stored before the field existed reads it as `false`.
@@ -24,11 +26,10 @@ A draft stored before these fields existed reads them as unset.
 A `DraftUser` has a 16-hex-character id, a name, a role, an Argon2id hash when the user has a password, and an optional Jellyfin link as (Jellyfin id, user name).
 Its `Debug` prints the hash as `<redacted>`.
 The first user is the admin.
-`trakt_map` maps a stored Trakt slug to a draft user id, or to `None` to skip it.
 `rows` maps a `title_key` to a `RowChoice`: the users whose lists the title goes on (empty for no list) and whether those entries are kept forever.
 A title with no row takes its suggestion.
 
-`SetupDraft::remove_user` removes any user but the first, takes their id out of every row and sets their Trakt names to `None`.
+`SetupDraft::remove_user` removes any user but the first and takes their id out of every row.
 A row that loses its last user that way is deleted, so its title takes its suggestion again instead of going on no list.
 A row the admin had already set to no list stays as it is.
 A row that names a user the draft does not have is ignored, both in the table and at the confirmation, and its title takes its suggestion.
@@ -46,16 +47,15 @@ A setup POST runs it too, once it holds the draft lock (`ui.md`).
 
 ## Suggestions
 
-`suggest(admin_id, trakt_listers, part_way, finished)` picks the lists like this:
+`suggest(admin_id, part_way, finished)` picks the lists like this:
 
 | What is known (`Known`) | Suggested lists |
 |---|---|
-| `OnTraktList`: a mapped Trakt list has the title | those users' |
 | `PartWay`: some user started it and has not finished | those users' |
 | `AllFinished`: everyone who started it has finished | the lists of the users who finished it |
 | `NobodyStarted`: nobody has started it | the admin's |
 
-The rows are checked in that order, so a Trakt list wins over progress.
+The rows are checked in that order.
 A title only other users finished therefore goes on their lists and not on the admin's, so the finished titles screen can offer it: every user who lists it has finished it.
 The table names them, as "Jo has finished it" or "Jo and Kim have finished it".
 A suggestion never marks a title "keep forever".
@@ -72,47 +72,44 @@ Such a show still reads as partway through, so it stays on its watcher's list.
 ## The watch reading
 
 `SetupWatch` maps a user id to the `TitleWatch` of each title.
-`read_watch` builds one: for every draft user with a Jellyfin link, `JellyfinClient::user_items` folded through `jellyfin_sync::updates_for` with no previous state, then each mapped Trakt row's watched movie or episodes as played items with no time.
+`read_watch` builds one: for every draft user with a Jellyfin link, `JellyfinClient::user_items` folded through `jellyfin_sync::updates_for` with no previous state.
+Jellyfin is the only source of watch history at setup, so without it nobody has started anything and the finished titles screen has nothing to offer.
 A play Jellyfin reports with no date is stamped one second before the reading.
 Stamped at the reading's own time, it would count as watched at the `counts_from` that a confirmation in the same second gives its entry, and the first list maintenance would take the entry off as finished.
-A Trakt item keeps no time, which `TitleWatch::watched` never counts against a `counts_from`.
 `watched_shows` names the library's shows that some user in a reading has watched a regular episode of; the pages fetch those shows' title records when they take a reading (`ui.md`).
-A Trakt item is added only where Jellyfin reported nothing for that item, because Jellyfin's report is the newer one.
 The reading fails as a whole when any linked user's read fails, or when a user is linked and Jellyfin is not configured.
 A failed reading stops the library step, the finished titles screen and the confirmation.
 Reading it as "nothing watched" would give a finished title an entry that the first list maintenance takes off as finished, and the title would then leave although the confirmation said it would stay.
-The plan adds the mapped Trakt rows again the same way, so a reading made without them gives the same result.
 
 ## The plan
 
-`plan` turns a draft, the library, the title records and the stored Trakt rows into what the confirmation writes.
-`library_rows`, `finished_rows`, `summarise` and `confirm` each plan from one read, `Store::setup_snapshot`, which holds the owned records, the title records, the stored Trakt rows and the stored Trakt names from one read transaction (`store.md`).
+`plan` turns a draft, the library and the title records into what the confirmation writes.
+`library_rows`, `finished_rows`, `summarise` and `confirm` each plan from one read, `Store::setup_snapshot`, which holds the owned records and the title records from one read transaction (`store.md`).
 The owned records are grouped into titles by `tasks::group_owned`, the grouping `tasks::group_owned_by_tmdb` uses.
 When that read fails, all four return the error, and nothing is planned or written.
-A table read as empty would make every title look unowned, every finished show look unfinished, or every Trakt list look empty, and a finished show given an entry with no `counts_from` would start leaving after the first list maintenance.
+A table read as empty would make every title look unowned or every finished show look unfinished, and a finished show given an entry with no `counts_from` would start leaving after the first list maintenance.
+Setup reads nothing a Trakt setup stored: the `trakt_tokens` and `wanted` tables, which a database from that build can still hold, are left as they are until the schema step that drops them.
 Because all four go through `plan`, the table, the finished titles screen, the summary and the commit agree.
 
 - A title in the library goes on exactly the lists of its row, or of its suggestion when the draft has no valid row for it.
 - "Keep forever" on a row sets `keep_forever` on every entry that row creates.
 - A title in the library whose row comes to no list starts leaving at the confirmation's `now`, and no title is both listed and leaving.
-- A mapped Trakt row for a title outside the library becomes an entry for its user.
-- An entry has origin `Trakt` when its user's mapped Trakt list has the title, and `Setup` otherwise.
+- Every entry is for a title in the library, and has origin `Setup`.
 - Every entry is made with `new_entry`, so a title its user has already finished counts from `now`.
-- The watch state written is the reading's for each draft user, with the mapped Trakt rows added.
+- The watch state written is the reading's for each draft user.
   No item it writes is timed at or after the confirmation's `now`: a later time is lowered to `now - 1`, so no item counts as watched at an entry's `counts_from = now`.
-- The IMDB id of every stored Trakt row, mapped or skipped, goes to the title record.
 
 `library_rows` returns a `LibraryRow` for each title in the library, sorted by title, with its suggestion and the choice the confirmation would use.
 The title and year come from the title record, else from what the owned copies were identified as, else "Title not known yet" (`titles::UNKNOWN_TITLE`), the name every page gives a title whose name is not known.
 
 `finished_rows` returns a `FinishedRow` for each title in the library that the finished titles screen offers, sorted and named as `library_rows` sorts and names them, with the ids of its listers.
-It applies `watchlist::offered_as_finished` to the entries the plan would make: the listers are the lists the table chose for the title, "keep forever" is its row's mark, and every entry has origin `Setup` or `Trakt`.
-The watch state is the plan's (the reading with the mapped Trakt rows), and the users are the draft's.
+It applies `watchlist::offered_as_finished` to the entries the plan would make: the listers are the lists the table chose for the title, "keep forever" is its row's mark, and every entry has origin `Setup`.
+The watch state is the plan's, and the users are the draft's.
 It fails when the read the plan makes fails, as `library_rows` does.
 `library_and_finished_rows` gives both from one read and one plan, for the library step, whose table and button come from the same reading.
 
 `summarise` returns a `SetupSummary`: how many titles in the library go on a list, how many leave, when those are removed (`now` plus `REMOVAL_DELAY_SECS`), and what will be fetched.
-`movies_to_fetch` counts the listed movies the library does not hold.
+Setup lists only titles in the library, so a listed film has nothing to fetch, and only shows are counted.
 For a listed show with an `episode_count`, the episodes to fetch are that count less the regular episodes the library holds and those every lister has watched (counted from their entry's `counts_from`), never below zero.
 Such a show counts in `shows_to_fetch` when it has episodes to fetch.
 A listed show with no `episode_count` counts in `shows_to_fetch` only.

@@ -96,7 +96,7 @@ The first start writes the record whatever it lacks, so after a start that lacke
 
   All three must be set to enable Jellyfin.
   Without them there are no library notifications, no Jellyfin reading of watch state, no sign-in with Jellyfin credentials and no Jellyfin link on a user.
-  Nothing then goes on a list by being watched, and only watch history already stored (imported at setup from a Trakt setup, or read from Jellyfin while it was configured) can take a title off as finished (`docs/design/watchlists.md`).
+  Nothing then goes on a list by being watched, and only watch history already stored (imported from a Trakt setup by an earlier build's setup, or read from Jellyfin while it was configured) can take a title off as finished (`docs/design/watchlists.md`).
 
 ### Quality
 

@@ -266,9 +266,9 @@ pub struct Naming {
     pub passed_over: Vec<(MediaType, u64)>,
 }
 
-/// Fetch the record of each of `titles` that has none, or one with no name, such as the record
-/// setup's commit writes for a title from a stored Trakt list. A record that has a name is left
-/// alone however old it is, which is [`refresh_titles`]' work. A permanent failure skips that
+/// Fetch the record of each of `titles` that has none, or one with no name, such as the record an
+/// earlier build's setup wrote for a title from a stored Trakt list. A record that has a name is
+/// left alone however old it is, which is [`refresh_titles`]' work. A permanent failure skips that
 /// title, and the first transient one ends the pass, as in [`refresh_titles`].
 pub async fn name_unnamed_titles(
     store: &Store,
@@ -538,8 +538,8 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_titles_fills_a_record_setup_started_and_keeps_its_imdb_id() {
-        // First-start setup writes a record holding only the IMDB id a Trakt row carried, with
-        // `fetched_at = 0`. TMDB has no IMDB id for the title.
+        // An earlier build's first-start setup wrote a record holding only the IMDB id a Trakt
+        // row carried, with `fetched_at = 0`. TMDB has no IMDB id for the title.
         let server = spawn(vec![(
             "/movie/7?api_key=k&append_to_response=external_ids%2Cvideos",
             Reply::json(

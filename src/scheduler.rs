@@ -581,10 +581,10 @@ pub(crate) async fn reconcile_job(app: &AppState, namer: &TitleNamer, now: u64) 
 
 /// The reconcile job's naming of listed titles: after each run whose list rules succeed it fetches
 /// the record of every listed title whose record is missing or has no name
-/// ([`titles::name_unnamed_titles`]), so a card names a title soon after it is listed. Setup's
-/// commit writes a title from a stored Trakt list a record with no name, and the scan loop's daily
-/// pass may not come for a day. A record that has a name is left to that daily pass however old
-/// it is.
+/// ([`titles::name_unnamed_titles`]), so a card names a title soon after it is listed. An earlier
+/// build's setup wrote a title from a stored Trakt list a record with no name, and the scan loop's
+/// daily pass may not come for a day. A record that has a name is left to that daily pass however
+/// old it is.
 ///
 /// A pass runs on its own task, so waiting on a slow or failing TMDB holds up neither the run that
 /// started it nor the next one, and only one pass is in progress at a time. A run that finds one
@@ -2491,13 +2491,12 @@ mod tests {
         format!("/movie/{id}?api_key=k")
     }
 
-    /// An app over `tmdb`, whose first-start setup was confirmed with one stored Trakt list, Sam's,
-    /// given to the admin. The list holds movie 77 (IMDB id `tt0000077`), which the library does
-    /// not hold, so setup's commit wrote it a record with the IMDB id and no name. Returns the app
-    /// and the admin.
-    async fn app_after_a_trakt_setup(tmdb: &str) -> (AppState, crate::users::UserRecord) {
-        use crate::setup::test_support::{admin, draft, tokens, ADMIN};
-        use crate::store::{WantedRecord, WantedSources, WatchedState};
+    /// An app over `tmdb`, whose first-start setup was confirmed with the admin alone, and whose
+    /// admin lists movie 77, which the library does not hold, with a record holding its IMDB id
+    /// (`tt0000077`) and no name, as an earlier build's setup left a title from a stored Trakt
+    /// list. Returns the app and the admin.
+    async fn app_listing_an_unnamed_title(tmdb: &str) -> (AppState, crate::users::UserRecord) {
+        use crate::setup::test_support::{admin, draft, ADMIN};
         use crate::vfs::MediaType;
         let store = crate::store::Store::in_memory();
         let provider: Arc<dyn crate::provider::DebridProvider> =
@@ -2508,42 +2507,33 @@ mod tests {
         app.tmdb_client = Arc::new(
             crate::tmdb_client::TmdbClient::with_base_url("k".into(), tmdb.to_string()).unwrap(),
         );
-        store
-            .put_trakt_tokens("sam-trakt".into(), tokens("sam"))
-            .await
-            .unwrap();
-        store
-            .put_wanted(WantedRecord {
-                user: "sam-trakt".into(),
-                tmdb_id: 77,
-                media_type: MediaType::Movie,
-                sources: WantedSources {
-                    watchlist: true,
-                    in_progress: false,
-                },
-                watched_state: WatchedState::Movie { watched: false },
-                show_status: None,
-                imdb_id: Some("tt0000077".into()),
-            })
-            .await
-            .unwrap();
-        let mut d = draft(vec![admin()]);
-        d.trakt_map.insert("sam-trakt".into(), Some(ADMIN.into()));
-        let confirmed = crate::setup::confirm(
-            &store,
-            &d,
-            &crate::setup::SetupWatch::new(),
-            crate::now_unix_secs(),
-        )
-        .await
-        .unwrap();
+        let now = crate::now_unix_secs();
+        let confirmed =
+            crate::setup::confirm(&store, &draft(vec![admin()]), &Default::default(), now)
+                .await
+                .unwrap();
         assert!(confirmed);
-        let rec = store.get_title(MediaType::Movie, 77).await.unwrap();
-        assert_eq!(
-            (rec.title.as_str(), rec.imdb_id.as_deref(), rec.fetched_at),
-            ("", Some("tt0000077"), 0),
-            "setup's commit writes the IMDB id and no name"
+        let entry = crate::watchlist::new_entry(
+            ADMIN,
+            MediaType::Movie,
+            77,
+            crate::watchlist::EntryOrigin::Setup,
+            now,
+            false,
         );
+        store
+            .apply_list_changes(vec![crate::watchlist::ListChange::Add(entry)], now)
+            .await
+            .unwrap();
+        let unnamed = crate::titles::TitleRecord {
+            imdb_id: Some("tt0000077".into()),
+            fetched_at: 0,
+            ..Default::default()
+        };
+        store
+            .put_title(MediaType::Movie, 77, unnamed)
+            .await
+            .unwrap();
         let admin = store.get_user(ADMIN.into()).await.unwrap();
         (app, admin)
     }
@@ -2571,11 +2561,11 @@ mod tests {
         namer.finished().await;
     }
 
-    /// After setup is confirmed with a title from a stored Trakt list that the library does not
-    /// hold, one run of the reconcile job gives the title its record, and its card on the library
-    /// page shows its name instead of "Title not known yet".
+    /// A listed title the library does not hold, whose record has no name, gets its record at the
+    /// next run of the reconcile job, and its card on the library page shows its name instead of
+    /// "Title not known yet".
     #[tokio::test]
-    async fn a_title_from_a_trakt_list_gets_its_name_at_the_next_reconcile_run() {
+    async fn a_listed_title_whose_record_has_no_name_gets_it_at_the_next_reconcile_run() {
         use crate::test_loopback::routes::{spawn, Reply};
         use crate::vfs::MediaType;
         let tmdb = spawn(vec![
@@ -2583,7 +2573,7 @@ mod tests {
             (details_target(77).as_str(), Reply::json(SEVENTY_SEVEN)),
         ])
         .await;
-        let (app, admin) = app_after_a_trakt_setup(&tmdb.base_url).await;
+        let (app, admin) = app_listing_an_unnamed_title(&tmdb.base_url).await;
         let before = library_page(&app, &admin).await;
         assert!(before.contains("Title not known yet"), "{before}");
 
@@ -2750,7 +2740,7 @@ mod tests {
         use crate::vfs::MediaType;
         let card_9 = "/tv/9?api_key=k&append_to_response=external_ids%2Cvideos";
         let tmdb = spawn(vec![(card_9, Reply::json(r#"{"name":"Nine"}"#))]).await;
-        let (app, _admin) = app_after_a_trakt_setup(&tmdb.base_url).await;
+        let (app, _admin) = app_listing_an_unnamed_title(&tmdb.base_url).await;
         let now = crate::now_unix_secs();
         let entry = crate::watchlist::new_entry(
             "u1",
@@ -2794,7 +2784,7 @@ mod tests {
             Reply::json(SEVENTY_SEVEN),
         )])
         .await;
-        let (app, _admin) = app_after_a_trakt_setup(&tmdb.base_url).await;
+        let (app, _admin) = app_listing_an_unnamed_title(&tmdb.base_url).await;
         let now = crate::now_unix_secs();
         let (_tx, namer) = namer();
 
@@ -2818,7 +2808,7 @@ mod tests {
     async fn a_run_fetches_and_returns_while_tmdb_holds_a_record_request() {
         let release = Arc::new(tokio::sync::Notify::new());
         let (base, seen) = tmdb_holding_records(release.clone()).await;
-        let (app, admin) = app_after_a_trakt_setup(&base).await;
+        let (app, admin) = app_listing_an_unnamed_title(&base).await;
         list_named_movie(&app.store, 88).await;
         let (_tx, namer) = namer();
         let now = crate::now_unix_secs();
@@ -2882,7 +2872,7 @@ mod tests {
         use crate::vfs::MediaType;
         let release = Arc::new(tokio::sync::Notify::new());
         let (base, seen) = tmdb_holding_records(release.clone()).await;
-        let (app, _admin) = app_after_a_trakt_setup(&base).await;
+        let (app, _admin) = app_listing_an_unnamed_title(&base).await;
         let (_tx, namer) = namer();
         let now = crate::now_unix_secs();
         let record_requests_reach = |n: usize| {
@@ -2963,7 +2953,7 @@ mod tests {
     async fn a_naming_pass_stops_at_shutdown() {
         let release = Arc::new(tokio::sync::Notify::new());
         let (base, seen) = tmdb_holding_records(release).await;
-        let (app, _admin) = app_after_a_trakt_setup(&base).await;
+        let (app, _admin) = app_listing_an_unnamed_title(&base).await;
         let (tx, namer) = namer();
 
         reconcile_job(&app, &namer, crate::now_unix_secs()).await;

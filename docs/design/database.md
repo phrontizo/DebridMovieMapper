@@ -28,11 +28,11 @@ Authoritative tables hold what exists nowhere else:
   The settings record holds every setting but the six that stay in the environment, so losing it loses them (`docs/modules/settings.md`).
   It is stored as text, not encrypted (rule 29 of the settings design), so `metadata.db` and every copy or backup of it carry the provider token, the TMDB key, the Jellyfin key, the release search address, which can hold the provider token, and the proxy address, which can hold a user name and a password.
 - `trakt_tokens` and `wanted` hold what a Trakt setup stored.
-  Only first-start setup reads them, and confirming setup empties them.
+  No code reads or writes them, `ensure_schema` no longer creates them, and a database that holds them keeps them as they are.
 
 The rest can be rebuilt.
 `sessions` only costs a re-login, and `fetch_misses` only lets a search that found nothing run again.
-`titles` is fetched again from TMDB, except an IMDB id setup imported from a Trakt row: a refresh keeps a stored IMDB id when TMDB returns none (`titles::fetch_record`), the daily prune keeps a record that holds one, and losing the table loses such an id.
+`titles` is fetched again from TMDB, except an IMDB id an earlier build's setup imported from a Trakt row: a refresh keeps a stored IMDB id when TMDB returns none (`titles::fetch_record`), the daily prune keeps a record that holds one, and losing the table loses such an id.
 `removed_hashes` keeps a day of removals so the account mirror does not adopt a deleted copy from an older listing.
 `matches`, `blacklist`, `upgrade_checks` and `staging` are as `docs/architecture.md` describes.
 

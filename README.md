@@ -292,11 +292,10 @@ The steps are:
 1. The admin: a name and a password, and optionally a Jellyfin account to link.
 2. The connections: the Real-Debrid or TorBox token, the TMDB key and, optionally, Jellyfin. A value set in the environment is filled in, and the token and the key are tested before setup goes on. Until setup is finished, anyone who can reach the page can enter these.
 3. Other users: each needs a password, a Jellyfin account or both. Without Jellyfin the step says each user needs a password of their own, its table has no Jellyfin column, and the password field is "Password". The field is "Password" too while Jellyfin cannot be read, and "Password (optional with a Jellyfin account)" while a Jellyfin account can be chosen, as on the users page.
-4. Lists stored by a Trakt setup, when the database holds any (see [Upgrading from a Trakt setup](#upgrading-from-a-trakt-setup)).
-5. The library: every title already in it, with what DMM knows about the title, a suggested list and a "Keep forever" tick. While the library is read for the first time, the step shows how far the read has got.
-6. Finished titles, shown only when there are any: the titles that every user you put them with has already finished, and nobody else is partway through, each ticked to go on no list.
-7. The settings: quality, the library, upgrades and clean-up, and the advanced values. The screen ends with the environment variables that are set and no longer needed.
-8. The confirmation: how many titles go on a list, how many leave and on what date, and how many films and episodes DMM will start fetching.
+4. The library: every title already in it, with what DMM knows about the title, a suggested list and a "Keep forever" tick. While the library is read for the first time, the step shows how far the read has got.
+5. Finished titles, shown only when there are any: the titles that every user you put them with has already finished, and nobody else is partway through, each ticked to go on no list.
+6. The settings: quality, the library, upgrades and clean-up, and the advanced values. The screen ends with the environment variables that are set and no longer needed.
+7. The confirmation: how many titles go on a list, how many leave and on what date, and how many episodes of the listed shows DMM will start fetching. Every title setup lists is already in the library, so no film is fetched.
 
 On every step after the first, "Back" stands below the step's own button and returns to the step before.
 The connections and the settings are saved when you send their screens, and a token for another account makes DMM forget the copies of the old one. While setup waits, DMM also reads the library and records the titles it finds. The users, their lists and your choices are written only when you confirm, in one step.
@@ -311,12 +310,10 @@ A title leaves only when you set its row to no list, or leave it ticked on the f
 Untick a title there to keep it on its lists.
 "Put everything with no list on mine" puts every row with no list back on yours.
 
-DMM suggests a list for each title.
-Where a stored Trakt list has the title, that user's list is the suggestion.
-Otherwise it is the list of each user who started watching the title and has not finished it.
+DMM suggests a list for each title: the list of each user who started watching the title and has not finished it.
 A title that everyone who started it has finished is suggested for the lists of the users who finished it, which need not include yours, and the finished titles screen then offers it unless it is kept forever.
 A title nobody has started is suggested for the admin's list.
-Watch history comes from Jellyfin, for users linked to a Jellyfin account.
+Watch history comes from Jellyfin, for users linked to a Jellyfin account; without Jellyfin nobody has started anything, so the finished titles screen does not appear.
 A finished title you keep counts only what the user watches from then on, so it stays on their list until they watch it again or remove it.
 For a finished show of which the library holds only some episodes, DMM therefore fetches the rest, and the confirmation page counts them.
 Setup will not show the library step or let you confirm while Jellyfin cannot be read for a linked user, or while the library cannot be read.
@@ -499,7 +496,7 @@ So does an entry made on purpose for a title the user had already finished, such
 Any other show on the list stays, and the next episode check decides whether it is finished.
 The users page then says how many titles came off the list, and how many of them are in the library and now on no list, with the date their removal delay ends.
 One Jellyfin account links to one user, and a user's name may not equal another user's Jellyfin user name.
-Without Jellyfin DMM learns of no new plays, so nothing goes on a list by being watched, and nothing comes off by being finished except on the strength of watch history it already holds: what setup imported from a Trakt setup, or what it read from Jellyfin while Jellyfin was configured.
+Without Jellyfin DMM learns of no new plays, so nothing goes on a list by being watched, and nothing comes off by being finished except on the strength of watch history it already holds: what an earlier build's setup imported from a Trakt setup, or what it read from Jellyfin while Jellyfin was configured.
 Lists still change when you add or remove a title, and when someone adds a title at the debrid service (see above).
 Jellyfin's Webhook plugin makes DMM pick up a change at once, as the [Jellyfin Webhook Plugin](#jellyfin-webhook-plugin) section describes.
 
@@ -545,19 +542,17 @@ Copy `metadata.db` before you upgrade, and keep the copy.
 The first start of this version stamps the file with schema version 9 and logs "Migrated the database from schema v8 to v9" (or from the version your build had).
 A build that used Trakt then can't use the file: one from 11 July 2026 on (late schema v7, and v8) refuses to start on it, and an earlier one (schema v3 to early v7) takes it for a corrupt file, moves it to `metadata.db.corrupt` and starts with an empty database.
 The copy is the only way back to that build.
-Confirming setup also deletes the stored Trakt names, tokens and lists, which the copy keeps.
 
-Your database still holds the Trakt names it stored and the lists and watched episodes that came with them, unless it comes from a build at schema v3 or v4: the upgrade empties those lists, whose rows use a key this version can't read, and keeps only the names.
-Setup reads them and shows an extra step: each stored Trakt name goes to a user you create in setup, or is skipped.
-The titles on a name's lists, including the ones Trakt had as in progress, become entries on that user's list, and the watched films and episodes become that user's watch state, so episodes Trakt knew were watched are not fetched again.
-A title the user had already finished is the exception: its entry counts only what they watch after setup, so DMM fetches the episodes of it that the library does not hold.
+Your database may still hold the Trakt names that build stored, with their tokens, lists and watched episodes.
+This version does not read them, and leaves them in the file as they are.
+Setup has no step for them: the library step's table decides who lists each title the library holds, and a title on a Trakt list that the library does not hold is not listed at all.
+Add such a title on the search page once setup is finished.
+What a user has watched comes from Jellyfin alone, for the users you link to a Jellyfin account.
+A setup you began under an earlier version that stopped at its Trakt step resumes at the library step.
 
-For a title already in the library, the table in the library step decides who lists it, and the Trakt list only feeds the suggestion.
-A stored list becomes an entry of its own only for a title the library does not hold, and DMM then fetches it.
-The IMDB id stored with each Trakt row is kept, so a title that depends on it stays fetchable.
-An entry on the list of a user whose Trakt list had the title says it was "added from Trakt", whether or not the library held it.
+If an earlier v2 build already finished setup and carried a Trakt list over, the entries it made now say they were "added when DMM was set up", where they said "added from Trakt" before.
 
-Until an admin confirms setup, the stored Trakt data drives nothing: no title is fetched, and nothing is removed apart from the two exceptions under [First-start setup](#first-start-setup), which a database from this build can hold.
+Until an admin confirms setup, no title is fetched, and nothing is removed apart from the two exceptions under [First-start setup](#first-start-setup), which a database from that build can hold.
 The removal rules change with the confirmation: a title now leaves when it is on no list, a copy you added yourself is removed with its title like any other copy, and the rules that finished and abandoned titles by Trakt's watch history are gone.
 As in [Upgrading from v1](#upgrading-from-v1), the upgrade engine's first pass after you confirm comes at its next scheduled run, up to `UPGRADE_INTERVAL_SECS` later, or about five minutes after DMM next starts.
 The settings move into the database at the first start as they do for a v1 deployment (see [Settings move into the database](#settings-move-into-the-database)).

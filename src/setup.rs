@@ -13,12 +13,12 @@
 use crate::error::AppError;
 use crate::jellyfin_client::JellyfinClient;
 use crate::jellyfin_sync::updates_for;
-use crate::store::{title_key, SetupCommit, SetupSnapshot, Store, WantedRecord, WatchedState};
+use crate::store::{title_key, SetupCommit, SetupSnapshot, Store};
 use crate::titles::TitleRecord;
 use crate::users::{Role, UserRecord};
 use crate::vfs::MediaType;
 use crate::wanted::is_regular_episode;
-use crate::watch_state::{ItemWatch, TitleWatch, WatchUpdate, MOVIE_ITEM};
+use crate::watch_state::{TitleWatch, WatchUpdate};
 use crate::watchlist::{
     counts_as_finished, has_started, new_entry, offered_as_finished, probably_finished,
     EntryOrigin, ListEntry,
@@ -52,9 +52,30 @@ pub enum SetupStep {
     #[default]
     Admin,
     Users,
-    Trakt,
+    /// A draft stored at the Trakt step, which setup had before, reads as this one.
+    #[serde(alias = "Trakt")]
     Library,
     Confirm,
+}
+
+impl SetupStep {
+    /// The step a step's own button leads to.
+    pub fn next(self) -> SetupStep {
+        match self {
+            SetupStep::Admin => SetupStep::Users,
+            SetupStep::Users => SetupStep::Library,
+            SetupStep::Library | SetupStep::Confirm => SetupStep::Confirm,
+        }
+    }
+
+    /// The step "Back" leads to.
+    pub fn previous(self) -> SetupStep {
+        match self {
+            SetupStep::Admin | SetupStep::Users => SetupStep::Admin,
+            SetupStep::Library => SetupStep::Users,
+            SetupStep::Confirm => SetupStep::Library,
+        }
+    }
 }
 
 /// A user the draft will create. The password, if any, is already hashed.
@@ -100,8 +121,6 @@ pub struct SetupDraft {
     pub step: SetupStep,
     /// The first is the admin.
     pub users: Vec<DraftUser>,
-    /// Trakt slug → user id; `None` skips it.
-    pub trakt_map: BTreeMap<String, Option<String>>,
     /// `title_key` → the admin's choice; absent means the suggestion.
     pub rows: BTreeMap<String, RowChoice>,
     /// A fresh random value on every save, so the confirmation can tell that the draft it commits
@@ -152,7 +171,6 @@ impl std::fmt::Debug for SetupDraft {
         f.debug_struct("SetupDraft")
             .field("step", &self.step)
             .field("users", &self.users)
-            .field("trakt_map", &self.trakt_map)
             .field("rows", &self.rows)
             .field("revision", &self.revision)
             .field("finished_submitted", &self.finished_submitted)
@@ -174,10 +192,10 @@ impl SetupDraft {
         self.users.iter().find(|u| u.id == id)
     }
 
-    /// Take a user other than the first out of the draft, with them every row's and every Trakt
-    /// name's reference to them. A row left with no users is deleted, so its title takes its
-    /// suggestion again rather than going on no list. False, with nothing changed, for the first
-    /// user or an id the draft does not have.
+    /// Take a user other than the first out of the draft, with them every row's reference to them.
+    /// A row left with no users is deleted, so its title takes its suggestion again rather than
+    /// going on no list. False, with nothing changed, for the first user or an id the draft does
+    /// not have.
     pub fn remove_user(&mut self, id: &str) -> bool {
         let Some(at) = self.users.iter().position(|u| u.id == id) else {
             return false;
@@ -191,11 +209,6 @@ impl SetupDraft {
             row.lists.retain(|u| u != id);
             !(had_users && row.lists.is_empty())
         });
-        for user in self.trakt_map.values_mut() {
-            if user.as_deref() == Some(id) {
-                *user = None;
-            }
-        }
         true
     }
 
@@ -303,7 +316,6 @@ pub async fn finish_interrupted_change(store: &Store) {
 /// What is known about a title in the library, which decides its suggestion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Known {
-    OnTraktList,
     PartWay,
     NobodyStarted,
     AllFinished,
@@ -316,20 +328,13 @@ pub struct Suggestion {
     pub lists: Vec<String>,
 }
 
-/// The suggestion for one title. The lists are the users whose mapped Trakt lists have it when
-/// there are any, otherwise the users partway through it, otherwise the users who have finished
-/// it, and the admin's when nobody has started it. A finished title therefore goes on the lists of
-/// the people who finished it, which need not include the admin's, so the finished titles screen
-/// can offer it.
-pub fn suggest(
-    admin_id: &str,
-    trakt_listers: &[String],
-    part_way: &[String],
-    finished: &[String],
-) -> Suggestion {
-    let (known, lists) = if !trakt_listers.is_empty() {
-        (Known::OnTraktList, trakt_listers.to_vec())
-    } else if !part_way.is_empty() {
+/// The suggestion for one title, from what the watch reading says of it. The lists are the users
+/// partway through it when there are any, otherwise the users who have finished it, and the
+/// admin's when nobody has started it. A finished title therefore goes on the lists of the people
+/// who finished it, which need not include the admin's, so the finished titles screen can offer
+/// it.
+pub fn suggest(admin_id: &str, part_way: &[String], finished: &[String]) -> Suggestion {
+    let (known, lists) = if !part_way.is_empty() {
         (Known::PartWay, part_way.to_vec())
     } else if !finished.is_empty() {
         (Known::AllFinished, finished.to_vec())
@@ -363,8 +368,6 @@ pub struct SetupSummary {
     pub leaving: usize,
     /// When those are removed.
     pub leaving_on: u64,
-    /// Listed movies the library does not hold.
-    pub movies_to_fetch: usize,
     /// Listed shows with episodes to fetch, and those whose episode count is unknown.
     pub shows_to_fetch: usize,
     /// Episodes to fetch across the shows whose episode count is known.
@@ -385,7 +388,6 @@ pub(crate) struct LibraryTitle {
 pub(crate) struct SetupInputs {
     pub library: BTreeMap<(MediaType, u64), LibraryTitle>,
     pub titles: HashMap<(MediaType, u64), TitleRecord>,
-    pub wanted: Vec<WantedRecord>,
 }
 
 /// One library title in the plan.
@@ -402,14 +404,13 @@ pub(crate) struct Plan {
     pub rows: Vec<PlannedRow>,
     pub entries: Vec<ListEntry>,
     pub leaving: Vec<(MediaType, u64)>,
-    pub imdb_ids: Vec<(MediaType, u64, String)>,
-    /// The watch state to write: the reading's, plus the mapped Trakt rows', for draft users only.
+    /// The watch state to write: the reading's, for draft users only.
     pub watch: SetupWatch,
 }
 
-/// What the store holds that the plan reads: the library, the title records and the Trakt rows,
-/// from one read ([`Store::setup_snapshot`]). Fails when that read fails, so nothing is planned
-/// from a table read as empty.
+/// What the store holds that the plan reads: the library and the title records, from one read
+/// ([`Store::setup_snapshot`]). Fails when that read fails, so nothing is planned from a table
+/// read as empty.
 pub(crate) async fn gather(store: &Store) -> Result<SetupInputs, AppError> {
     Ok(inputs_from(store.setup_snapshot().await?))
 }
@@ -448,77 +449,16 @@ pub(crate) fn inputs_from(snapshot: SetupSnapshot) -> SetupInputs {
             (title, info)
         })
         .collect();
-    SetupInputs {
-        library,
-        titles,
-        wanted: snapshot.wanted,
-    }
+    SetupInputs { library, titles }
 }
 
-/// The mapped Trakt rows: each row whose Trakt name the draft gives to one of its users, with
-/// that user's id.
-fn mapped_rows<'a>(
-    draft: &'a SetupDraft,
-    wanted: &'a [WantedRecord],
-) -> impl Iterator<Item = (&'a str, &'a WantedRecord)> {
-    wanted.iter().filter_map(move |row| {
-        let user = draft.trakt_map.get(&row.user)?.as_deref()?;
-        draft.user(user).map(|u| (u.id.as_str(), row))
-    })
-}
-
-/// The `(season, episode)` items a Trakt row says were watched. A row whose state does not match
-/// its media type gives none.
-fn trakt_watched(row: &WantedRecord) -> Vec<(u32, u32)> {
-    match (&row.media_type, &row.watched_state) {
-        (MediaType::Movie, WatchedState::Movie { watched: true }) => vec![MOVIE_ITEM],
-        (
-            MediaType::Show,
-            WatchedState::Show {
-                watched_episodes, ..
-            },
-        ) => watched_episodes.clone(),
-        _ => Vec::new(),
-    }
-}
-
-/// `watch` for the draft's users only, with each mapped Trakt row's watched movie or episodes added
-/// as played items with no time. An item the reading already holds is left as it is, since
-/// Jellyfin's report is the newer one.
-fn with_trakt(draft: &SetupDraft, wanted: &[WantedRecord], watch: &SetupWatch) -> SetupWatch {
-    let mut out: SetupWatch = watch
+/// `watch` for the draft's users only.
+fn of_draft_users(draft: &SetupDraft, watch: &SetupWatch) -> SetupWatch {
+    watch
         .iter()
         .filter(|(user, _)| draft.user(user).is_some())
         .map(|(user, titles)| (user.clone(), titles.clone()))
-        .collect();
-    for (user, row) in mapped_rows(draft, wanted) {
-        let items = trakt_watched(row);
-        if items.is_empty() {
-            continue;
-        }
-        let state = out
-            .entry(user.to_string())
-            .or_default()
-            .entry((row.media_type.clone(), row.tmdb_id))
-            .or_default();
-        for (season, episode) in items {
-            if state
-                .items
-                .iter()
-                .any(|i| (i.season, i.episode) == (season, episode))
-            {
-                continue;
-            }
-            state.apply(ItemWatch {
-                season,
-                episode,
-                played: true,
-                position_secs: 0,
-                last_played_at: None,
-            });
-        }
-    }
-    out
+        .collect()
 }
 
 /// `watch` with every time at or after `now` lowered to `now - 1`, so no item the commit writes
@@ -540,32 +480,18 @@ fn before(mut watch: SetupWatch, now: u64) -> SetupWatch {
 /// Turn a draft, the library and a watch reading into what the confirmation writes.
 ///
 /// A title in the library goes on exactly the lists of its row, or of its suggestion when the
-/// draft has no valid row for it, and starts leaving only when that comes to no list. A mapped
-/// Trakt row for a title outside the library becomes an entry for its user. An entry has origin
-/// `Trakt` when its user's mapped Trakt list has the title, and `Setup` otherwise, and counts from
-/// `now` when its user has already finished the title.
+/// draft has no valid row for it, and starts leaving only when that comes to no list. Every entry
+/// has origin `Setup`, and counts from `now` when its user has already finished the title.
 pub(crate) fn plan(draft: &SetupDraft, inputs: &SetupInputs, watch: &SetupWatch, now: u64) -> Plan {
-    let watch = before(with_trakt(draft, &inputs.wanted, watch), now);
+    let watch = before(of_draft_users(draft, watch), now);
     let admin_id = draft.users.first().map_or("", |u| u.id.as_str());
     let state_of =
         |user: &str, title: &(MediaType, u64)| watch.get(user).and_then(|w| w.get(title));
-    let mut trakt_listers: BTreeMap<(MediaType, u64), BTreeSet<&str>> = BTreeMap::new();
-    for (user, row) in mapped_rows(draft, &inputs.wanted) {
-        trakt_listers
-            .entry((row.media_type.clone(), row.tmdb_id))
-            .or_default()
-            .insert(user);
-    }
     let mut entries: BTreeMap<(String, MediaType, u64), ListEntry> = BTreeMap::new();
     let mut add = |user: &str, title: &(MediaType, u64), keep_forever: bool| {
         let (media_type, id) = title.clone();
         let done = counts_as_finished(state_of(user, title), &media_type, inputs.titles.get(title));
-        let origin = if trakt_listers.get(title).is_some_and(|l| l.contains(user)) {
-            EntryOrigin::Trakt
-        } else {
-            EntryOrigin::Setup
-        };
-        let mut entry = new_entry(user, media_type.clone(), id, origin, now, done);
+        let mut entry = new_entry(user, media_type.clone(), id, EntryOrigin::Setup, now, done);
         entry.keep_forever = keep_forever;
         entries
             .entry((user.to_string(), media_type, id))
@@ -576,16 +502,6 @@ pub(crate) fn plan(draft: &SetupDraft, inputs: &SetupInputs, watch: &SetupWatch,
     let mut leaving = Vec::new();
     for title in inputs.library.keys() {
         // In draft order, so the table and the entries do not depend on how ids sort.
-        let listers: Vec<String> = draft
-            .users
-            .iter()
-            .filter(|u| {
-                trakt_listers
-                    .get(title)
-                    .is_some_and(|l| l.contains(u.id.as_str()))
-            })
-            .map(|u| u.id.clone())
-            .collect();
         // Every user who started the title is partway through it or has finished it.
         let mut part_way = Vec::new();
         let mut finished = Vec::new();
@@ -600,7 +516,7 @@ pub(crate) fn plan(draft: &SetupDraft, inputs: &SetupInputs, watch: &SetupWatch,
                 part_way.push(u.id.clone());
             }
         }
-        let suggestion = suggest(admin_id, &listers, &part_way, &finished);
+        let suggestion = suggest(admin_id, &part_way, &finished);
         let choice = match draft.rows.get(&title_key(&title.0, title.1)) {
             Some(row) if draft.row_is_valid(row) => {
                 let mut lists: Vec<String> = Vec::new();
@@ -631,12 +547,6 @@ pub(crate) fn plan(draft: &SetupDraft, inputs: &SetupInputs, watch: &SetupWatch,
             choice,
         });
     }
-    for (user, row) in mapped_rows(draft, &inputs.wanted) {
-        let title = (row.media_type.clone(), row.tmdb_id);
-        if !inputs.library.contains_key(&title) {
-            add(user, &title, false);
-        }
-    }
     let entries: Vec<ListEntry> = entries.into_values().collect();
     let listed: BTreeSet<(MediaType, u64)> = entries
         .iter()
@@ -644,39 +554,20 @@ pub(crate) fn plan(draft: &SetupDraft, inputs: &SetupInputs, watch: &SetupWatch,
         .collect();
     leaving.retain(|t| !listed.contains(t));
 
-    let mut imdb_ids: Vec<(MediaType, u64, String)> = Vec::new();
-    let mut seen = BTreeSet::new();
-    for row in &inputs.wanted {
-        let Some(imdb) = row
-            .imdb_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|i| !i.is_empty())
-        else {
-            continue;
-        };
-        if seen.insert((row.media_type.clone(), row.tmdb_id)) {
-            imdb_ids.push((row.media_type.clone(), row.tmdb_id, imdb.to_string()));
-        }
-    }
-
     Plan {
         rows,
         entries,
         leaving,
-        imdb_ids,
         watch,
     }
 }
 
 /// The watch reading the library step and the confirmation share: for every draft user with a
-/// Jellyfin link, what Jellyfin reports now, plus each mapped Trakt row's watched movie or episodes.
-/// Fails as a whole when any linked user's read fails, or when a user is linked and Jellyfin is not
-/// configured.
+/// Jellyfin link, what Jellyfin reports now. Fails as a whole when any linked user's read fails,
+/// or when a user is linked and Jellyfin is not configured.
 pub async fn read_watch(
     jellyfin: Option<&JellyfinClient>,
     draft: &SetupDraft,
-    wanted: &[WantedRecord],
     now: u64,
 ) -> Result<SetupWatch, AppError> {
     let mut watch = SetupWatch::new();
@@ -704,7 +595,7 @@ pub async fn read_watch(
         }
         titles.retain(|_, w| !w.items.is_empty());
     }
-    Ok(with_trakt(draft, wanted, &watch))
+    Ok(watch)
 }
 
 /// The shows of `library_shows` that some user in `watch` has watched a regular episode of: the
@@ -755,7 +646,7 @@ pub(crate) fn table_order(
     )
 }
 
-/// `watch` is each draft user's state: what Jellyfin reports now, plus the mapped Trakt rows.
+/// `watch` is each draft user's state: what Jellyfin reports now.
 pub async fn library_rows(
     store: &Store,
     draft: &SetupDraft,
@@ -816,8 +707,8 @@ pub struct FinishedRow {
 /// The titles in the library that the "Finished titles" screen offers, sorted as the library table
 /// is: those [`crate::watchlist::offered_as_finished`] passes over the entries the confirmation
 /// would make now. The listers are the lists the table chose for each title, "keep forever" is its
-/// row's mark, every entry is made at setup, the watch state is `watch` with the mapped Trakt rows
-/// as the plan reads it, and the users are the draft's. Fails when the read the plan makes fails.
+/// row's mark, every entry is made at setup, the watch state is `watch` as the plan reads it, and
+/// the users are the draft's. Fails when the read the plan makes fails.
 pub async fn finished_rows(
     store: &Store,
     draft: &SetupDraft,
@@ -885,10 +776,10 @@ pub async fn summarise(
 
 /// Count what a plan lists, leaves and fetches.
 ///
-/// A listed movie the library does not hold is fetched. A listed show is fetched up to its
-/// `episode_count` regular episodes, less those the library holds and those every lister has
-/// watched (counting from their entry's `counts_from`), never below zero; one with episodes to
-/// fetch counts in `shows_to_fetch`, and so does one whose count is unknown.
+/// Every title the plan lists is in the library, so a listed film has nothing to fetch. A listed
+/// show is fetched up to its `episode_count` regular episodes, less those the library holds and
+/// those every lister has watched (counting from their entry's `counts_from`), never below zero;
+/// one with episodes to fetch counts in `shows_to_fetch`, and so does one whose count is unknown.
 fn summary_of(
     plan: &Plan,
     inputs: &SetupInputs,
@@ -910,18 +801,13 @@ fn summary_of(
             .count(),
         leaving: plan.leaving.len(),
         leaving_on: now.saturating_add(removal_delay_secs),
-        movies_to_fetch: 0,
         shows_to_fetch: 0,
         episodes_to_fetch: 0,
     };
     for (title, listers) in &by_title {
         let owned = inputs.library.get(title);
         match title.0 {
-            MediaType::Movie => {
-                if owned.is_none() {
-                    summary.movies_to_fetch += 1;
-                }
-            }
+            MediaType::Movie => {}
             MediaType::Show => {
                 let Some(count) = inputs.titles.get(title).and_then(|r| r.episode_count) else {
                     summary.shows_to_fetch += 1;
@@ -1018,7 +904,6 @@ pub async fn confirm(
         users,
         entries: plan.entries,
         watch: watch_updates,
-        imdb_ids: plan.imdb_ids,
         leaving: plan.leaving,
         direct_add_user: admin.id.clone(),
         webhook_secret: crate::auth::new_token(),
@@ -1041,7 +926,7 @@ pub async fn confirm(
 pub(crate) mod test_support {
     use super::{DraftUser, SetupDraft, SetupStep};
     use crate::scraper::MediaKind;
-    use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Store, TraktTokens};
+    use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Store};
     use crate::torrents::Origin;
     use crate::users::Role;
     use crate::vfs::{MediaMetadata, MediaType};
@@ -1147,15 +1032,15 @@ pub(crate) mod test_support {
             .unwrap();
     }
 
-    /// A stored Trakt name's tokens row.
-    pub(crate) fn tokens(username: &str) -> TraktTokens {
-        TraktTokens {
-            access: "access".into(),
-            refresh: "refresh".into(),
-            expires_at: 0,
-            username: username.into(),
-            needs_reenrolment: false,
-        }
+    /// Write what a Trakt setup left on disk, as it stored it: a Trakt name, `sam`, in
+    /// `trakt_tokens`, and a row of its list, film 27205 watched, in `wanted`.
+    pub(crate) fn put_trakt_leftovers(store: &Store) {
+        let tokens = r#"{"access":"access","refresh":"refresh","expires_at":0,"username":"sam"}"#;
+        store.put_raw_row("trakt_tokens", "sam-trakt", tokens.as_bytes());
+        let row = r#"{"user":"sam-trakt","tmdb_id":27205,"media_type":"Movie",
+            "sources":{"watchlist":true,"in_progress":false},
+            "watched_state":{"Movie":{"watched":true}},"show_status":null,"imdb_id":"tt1375666"}"#;
+        store.put_raw_row("wanted", "sam-trakt|m|27205", row.as_bytes());
     }
 }
 
@@ -1163,7 +1048,6 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::*;
     use super::*;
-    use crate::store::{WantedSources, WatchedState};
     use crate::test_loopback::{serve_fn, Loopback, Reply};
     use crate::tmdb_client::ShowStatus;
     use crate::watch_state::ItemWatch;
@@ -1248,44 +1132,6 @@ mod tests {
             .insert(title, state(items));
     }
 
-    fn wanted_movie(slug: &str, tmdb_id: u64, watched: bool, imdb: Option<&str>) -> WantedRecord {
-        WantedRecord {
-            user: slug.into(),
-            tmdb_id,
-            media_type: MediaType::Movie,
-            sources: WantedSources {
-                watchlist: true,
-                in_progress: false,
-            },
-            watched_state: WatchedState::Movie { watched },
-            show_status: None,
-            imdb_id: imdb.map(str::to_string),
-        }
-    }
-
-    fn wanted_show(
-        slug: &str,
-        tmdb_id: u64,
-        watched: Vec<(u32, u32)>,
-        imdb: Option<&str>,
-    ) -> WantedRecord {
-        WantedRecord {
-            user: slug.into(),
-            tmdb_id,
-            media_type: MediaType::Show,
-            sources: WantedSources {
-                watchlist: false,
-                in_progress: true,
-            },
-            watched_state: WatchedState::Show {
-                watched_episodes: watched,
-                trakt_behind: true,
-            },
-            show_status: Some(ShowStatus::Returning),
-            imdb_id: imdb.map(str::to_string),
-        }
-    }
-
     async fn entry_for(
         store: &Store,
         user: &str,
@@ -1311,32 +1157,23 @@ mod tests {
 
     #[test]
     fn the_suggestion_table() {
-        let s = |trakt: &[&str], part: &[&str], finished: &[&str]| {
-            suggest("admin", &ids(trakt), &ids(part), &ids(finished))
-        };
+        let s = |part: &[&str], finished: &[&str]| suggest("admin", &ids(part), &ids(finished));
         assert_eq!(
-            s(&["u2"], &["u3"], &["u4"]),
-            Suggestion {
-                known: Known::OnTraktList,
-                lists: ids(&["u2"]),
-            }
-        );
-        assert_eq!(
-            s(&[], &["u3"], &["u4"]),
+            s(&["u3"], &["u4"]),
             Suggestion {
                 known: Known::PartWay,
                 lists: ids(&["u3"]),
             }
         );
         assert_eq!(
-            s(&[], &[], &[]),
+            s(&[], &[]),
             Suggestion {
                 known: Known::NobodyStarted,
                 lists: ids(&["admin"]),
             }
         );
         assert_eq!(
-            s(&[], &[], &["u4", "u5"]),
+            s(&[], &["u4", "u5"]),
             Suggestion {
                 known: Known::AllFinished,
                 lists: ids(&["u4", "u5"]),
@@ -1487,25 +1324,23 @@ mod tests {
 
     // Notes ruling 6
     #[test]
-    fn a_library_title_goes_on_exactly_its_rows_lists_and_trakt_marks_only_the_trakt_users_entry() {
+    fn a_library_title_goes_on_exactly_its_rows_lists_and_every_entry_is_made_at_setup() {
         let mut inputs = SetupInputs::default();
         inputs
             .library
             .insert((MediaType::Movie, 1), LibraryTitle::default());
-        inputs.wanted = vec![wanted_movie("jo-trakt", 1, false, None)];
         let mut d = draft(vec![admin(), user("u1", "Jo"), user("u2", "Kim")]);
-        d.trakt_map.insert("jo-trakt".into(), Some("u1".into()));
-        // With no row, the Trakt lister's list is the suggestion.
+        // With no row, the suggestion decides.
         let p = plan(&d, &inputs, &SetupWatch::new(), 1000);
-        assert_eq!(p.rows[0].suggestion.known, Known::OnTraktList);
+        assert_eq!(p.rows[0].suggestion.known, Known::NobodyStarted);
         assert_eq!(
             p.entries
                 .iter()
                 .map(|e| (e.user_id.as_str(), e.origin))
                 .collect::<Vec<_>>(),
-            vec![("u1", EntryOrigin::Trakt)]
+            vec![(ADMIN, EntryOrigin::Setup)]
         );
-        // A row decides, and only the user whose Trakt list has the title gets origin Trakt.
+        // A row decides.
         d.rows
             .insert(key(MediaType::Movie, 1), row(&[ADMIN, "u1"], false));
         let p = plan(&d, &inputs, &SetupWatch::new(), 1000);
@@ -1517,9 +1352,9 @@ mod tests {
         got.sort_by_key(|(u, _)| *u);
         assert_eq!(
             got,
-            vec![(ADMIN, EntryOrigin::Setup), ("u1", EntryOrigin::Trakt)]
+            vec![(ADMIN, EntryOrigin::Setup), ("u1", EntryOrigin::Setup)]
         );
-        // A row without the Trakt user leaves them off.
+        // A row without a user leaves them off.
         d.rows.insert(key(MediaType::Movie, 1), row(&["u2"], false));
         let p = plan(&d, &inputs, &SetupWatch::new(), 1000);
         assert_eq!(
@@ -1559,14 +1394,12 @@ mod tests {
 
     // Notes ruling 7
     #[test]
-    fn removing_a_draft_user_clears_their_rows_and_trakt_names_and_never_the_first_user() {
+    fn removing_a_draft_user_clears_their_rows_and_never_the_first_user() {
         let mut d = draft(vec![admin(), user("u1", "Jo"), user("u2", "Kim")]);
         d.rows.insert(key(MediaType::Movie, 1), row(&["u1"], true));
         d.rows
             .insert(key(MediaType::Movie, 2), row(&[ADMIN, "u1"], false));
         d.rows.insert(key(MediaType::Movie, 3), row(&[], false));
-        d.trakt_map.insert("jo-trakt".into(), Some("u1".into()));
-        d.trakt_map.insert("kim-trakt".into(), Some("u2".into()));
         assert!(!d.remove_user(ADMIN), "the first user stays");
         assert!(!d.remove_user("nobody"));
         assert!(d.remove_user("u1"));
@@ -1583,54 +1416,6 @@ mod tests {
             d.rows[&key(MediaType::Movie, 3)],
             row(&[], false),
             "a row the admin set to no list stays"
-        );
-        assert_eq!(d.trakt_map["jo-trakt"], None);
-        assert_eq!(d.trakt_map["kim-trakt"], Some("u2".into()));
-    }
-
-    #[test]
-    fn a_trakt_row_for_a_title_outside_the_library_becomes_an_entry_and_its_watched_items_state() {
-        let inputs = SetupInputs {
-            wanted: vec![
-                wanted_movie("jo-trakt", 10, true, Some("tt10")),
-                wanted_show("jo-trakt", 11, vec![(1, 1), (1, 2)], None),
-                wanted_movie("skip-trakt", 12, false, Some("tt12")),
-            ],
-            ..Default::default()
-        };
-        let mut d = draft(vec![admin(), user("u1", "Jo")]);
-        d.trakt_map.insert("jo-trakt".into(), Some("u1".into()));
-        d.trakt_map.insert("skip-trakt".into(), None);
-        // Jellyfin already reports episode (1, 2) with a time; the Trakt row does not replace it.
-        let watch = watching("u1", (MediaType::Show, 11), vec![played(1, 2, Some(77))]);
-        let p = plan(&d, &inputs, &watch, 1000);
-        assert_eq!(
-            titles_of(&p.entries),
-            BTreeSet::from([(MediaType::Movie, 10), (MediaType::Show, 11)])
-        );
-        assert!(p
-            .entries
-            .iter()
-            .all(|e| e.origin == EntryOrigin::Trakt && e.user_id == "u1"));
-        let movie = p.entries.iter().find(|e| e.tmdb_id == 10).unwrap();
-        assert_eq!(
-            movie.counts_from,
-            Some(1000),
-            "a watched movie counts from setup"
-        );
-        assert!(p.leaving.is_empty());
-        let jo = &p.watch["u1"];
-        assert_eq!(jo[&(MediaType::Movie, 10)].items, vec![played(0, 0, None)]);
-        assert_eq!(
-            jo[&(MediaType::Show, 11)].items,
-            vec![played(1, 1, None), played(1, 2, Some(77))]
-        );
-        assert_eq!(
-            p.imdb_ids,
-            vec![
-                (MediaType::Movie, 10, "tt10".into()),
-                (MediaType::Movie, 12, "tt12".into())
-            ]
         );
     }
 
@@ -1856,59 +1641,28 @@ mod tests {
         );
     }
 
+    /// Rules 53 and 60: setup imports nothing from what a Trakt setup stored. A confirmation over
+    /// it lists the library's titles only, all made at setup, and writes no watch state and no
+    /// title record from the stored list.
     #[tokio::test]
-    async fn trakt_lists_become_entries_watch_state_and_imdb_ids_and_the_trakt_tables_are_emptied()
-    {
-        // Slug "sam-trakt" → u1: wanted rows for movie 27205 (watchlist, not watched, imdb
-        // tt1375666, not owned) and show 1399 (in progress, watched (1,1)). Slug "alexr" → None,
-        // with one row for movie 9.
+    async fn a_confirmation_over_what_a_trakt_setup_stored_imports_nothing_from_it() {
         let store = Store::in_memory();
-        for (slug, name) in [("sam-trakt", "sam"), ("alexr", "alex")] {
-            store
-                .put_trakt_tokens(slug.into(), tokens(name))
-                .await
-                .unwrap();
-        }
-        for row in [
-            wanted_movie("sam-trakt", 27205, false, Some("tt1375666")),
-            wanted_show("sam-trakt", 1399, vec![(1, 1)], Some("tt0944947")),
-            wanted_movie("alexr", 9, false, None),
-        ] {
-            store.put_wanted(row).await.unwrap();
-        }
-        let mut draft = draft(vec![admin(), user("u1", "Jo")]);
-        draft
-            .trakt_map
-            .insert("sam-trakt".into(), Some("u1".into()));
-        draft.trakt_map.insert("alexr".into(), None);
-        let watch = SetupWatch::new();
-        confirm(&store, &draft, &watch, 1000).await.unwrap();
-        let e = store.all_list_entries().await;
-        assert_eq!(
-            e.iter()
-                .filter(|e| e.origin == EntryOrigin::Trakt && e.user_id == "u1")
-                .count(),
-            2
-        );
-        assert!(!e.iter().any(|e| e.tmdb_id == 9));
-        assert_eq!(
-            store
-                .get_watch("u1".into(), MediaType::Show, 1399)
+        own(&store, MediaType::Movie, 1).await;
+        put_trakt_leftovers(&store);
+        assert!(
+            confirm(&store, &draft(vec![admin()]), &SetupWatch::new(), 1000)
                 .await
                 .unwrap()
-                .watched(None),
-            vec![(1, 1)]
         );
-        assert_eq!(
-            store
-                .get_title(MediaType::Movie, 27205)
-                .await
-                .unwrap()
-                .imdb_id
-                .as_deref(),
-            Some("tt1375666")
-        );
-        assert!(store.trakt_usernames().await.is_empty() && store.all_wanted().await.is_empty());
+        let entries: Vec<_> = store
+            .all_list_entries()
+            .await
+            .into_iter()
+            .map(|e| (e.user_id, e.tmdb_id, e.origin))
+            .collect();
+        assert_eq!(entries, vec![(ADMIN.to_string(), 1, EntryOrigin::Setup)]);
+        assert!(store.all_watch().await.is_empty());
+        assert!(store.get_title(MediaType::Movie, 27205).await.is_none());
     }
 
     #[tokio::test]
@@ -1976,13 +1730,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_summary_counts_what_will_be_fetched() {
-        // Listed: movie 27205 not owned; show 7 with episode_count 20, 8 regular episodes owned, 2
-        // more watched by its only lister; show 8 with no episode_count.
+        // Listed: show 7 with episode_count 20, 8 regular episodes owned, 2 more watched by its
+        // only lister; show 8 with no episode_count.
         let store = Store::in_memory();
-        store
-            .put_wanted(wanted_movie("sam-trakt", 27205, false, None))
-            .await
-            .unwrap();
         own_show(&store, 7, (1..=8).map(|e| (1, e)).chain([(0, 1)]).collect()).await;
         put_title(
             &store,
@@ -1993,10 +1743,7 @@ mod tests {
         )
         .await;
         own(&store, MediaType::Show, 8).await;
-        let mut draft = draft(vec![admin()]);
-        draft
-            .trakt_map
-            .insert("sam-trakt".into(), Some(ADMIN.into()));
+        let draft = draft(vec![admin()]);
         let watch = watching(
             ADMIN,
             (MediaType::Show, 7),
@@ -2009,10 +1756,7 @@ mod tests {
         let s = summarise(&store, &draft, &watch, 1000, 604_800)
             .await
             .unwrap();
-        assert_eq!(
-            (s.movies_to_fetch, s.shows_to_fetch, s.episodes_to_fetch),
-            (1, 2, 10)
-        );
+        assert_eq!((s.shows_to_fetch, s.episodes_to_fetch), (2, 10));
         assert_eq!((s.on_a_list, s.leaving), (2, 0));
     }
 
@@ -2059,24 +1803,12 @@ mod tests {
             own(&store, MediaType::Movie, id).await;
         }
         own(&store, MediaType::Show, 1).await;
-        // Movie 3 is on Jo's Trakt list and in the library; its row sets it to no list.
-        store
-            .put_wanted(wanted_movie("jo-trakt", 3, false, None))
-            .await
-            .unwrap();
-        // Movie 6 is on Jo's Trakt list and not in the library.
-        store
-            .put_wanted(wanted_movie("jo-trakt", 6, false, None))
-            .await
-            .unwrap();
         let mut draft = draft(vec![admin(), user("u1", "Jo")]);
-        draft.trakt_map.insert("jo-trakt".into(), Some("u1".into()));
         draft.rows.insert(key(MediaType::Movie, 1), row(&[], false));
         draft
             .rows
             .insert(key(MediaType::Movie, 2), row(&["u1"], false));
         draft.rows.insert(key(MediaType::Movie, 3), row(&[], true));
-        draft.rows.insert(key(MediaType::Movie, 6), row(&[], false));
         // A row for a title that is not in the library changes nothing.
         draft
             .rows
@@ -2099,12 +1831,11 @@ mod tests {
             listed.is_disjoint(&leaving),
             "listed {listed:?}, leaving {leaving:?}"
         );
-        // Every other title in the library is listed, and movie 6 too.
+        // Every other title in the library is listed.
         for t in [
             (MediaType::Movie, 2),
             (MediaType::Movie, 4),
             (MediaType::Movie, 5),
-            (MediaType::Movie, 6),
             (MediaType::Show, 1),
         ] {
             assert!(listed.contains(&t), "{t:?}");
@@ -2132,9 +1863,7 @@ mod tests {
         let mut sam = admin();
         sam.jellyfin = Some(("jf-sam".into(), "sam".into()));
         let d = draft(vec![sam]);
-        let watch = read_watch(Some(&client(&server)), &d, &[], 1000)
-            .await
-            .unwrap();
+        let watch = read_watch(Some(&client(&server)), &d, 1000).await.unwrap();
         assert!(confirm(&store, &d, &watch, 1000).await.unwrap());
         assert_eq!(
             entry_for(&store, ADMIN, MediaType::Movie, 5)
@@ -2163,16 +1892,7 @@ mod tests {
         for broken in SetupTable::ALL {
             let store = Store::in_memory();
             own(&store, MediaType::Movie, 1).await;
-            store
-                .put_trakt_tokens("sam-trakt".into(), tokens("sam"))
-                .await
-                .unwrap();
-            store
-                .put_wanted(wanted_movie("sam-trakt", 2, false, None))
-                .await
-                .unwrap();
-            let mut d = draft(vec![admin()]);
-            d.trakt_map.insert("sam-trakt".into(), Some(ADMIN.into()));
+            let d = draft(vec![admin()]);
             store
                 .set_ui_setting(SETUP_DRAFT, serde_json::to_string(&d).unwrap())
                 .await
@@ -2187,12 +1907,6 @@ mod tests {
             assert!(store.all_leaving().await.is_empty(), "{broken:?}");
             assert_eq!(store.setup_finished_at().await, None, "{broken:?}");
             assert!(store.ui_setting(SETUP_DRAFT).await.is_some(), "{broken:?}");
-            if !matches!(broken, SetupTable::Wanted) {
-                assert_eq!(store.all_wanted().await.len(), 1, "{broken:?}");
-            }
-            if !matches!(broken, SetupTable::TraktTokens) {
-                assert_eq!(store.trakt_usernames().await.len(), 1, "{broken:?}");
-            }
         }
     }
 
@@ -2278,50 +1992,6 @@ mod tests {
         assert_eq!(secret.len(), 64);
         assert!(store.ui_setting(SETUP_DRAFT).await.is_none());
         assert_eq!(store.setup_finished_at().await, Some(1000));
-    }
-
-    // Notes ruling 10
-    #[tokio::test]
-    async fn an_imdb_id_fills_a_title_record_that_has_none_and_starts_one_that_the_refresh_fills() {
-        let store = Store::in_memory();
-        // Movie 1 has a record without an IMDB id, movie 2 a record with one, movie 3 no record.
-        put_title(&store, MediaType::Movie, 1, None, None).await;
-        put_title(&store, MediaType::Movie, 2, None, None).await;
-        let mut two = store.get_title(MediaType::Movie, 2).await.unwrap();
-        two.imdb_id = Some("tt-kept".into());
-        store.put_title(MediaType::Movie, 2, two).await.unwrap();
-        for (id, imdb) in [(1, "tt1"), (2, "tt2"), (3, "tt3")] {
-            store
-                .put_wanted(wanted_movie("jo-trakt", id, false, Some(imdb)))
-                .await
-                .unwrap();
-        }
-        confirm(&store, &draft(vec![admin()]), &SetupWatch::new(), 1000)
-            .await
-            .unwrap();
-        let imdb = |rec: Option<TitleRecord>| rec.and_then(|r| r.imdb_id);
-        assert_eq!(
-            imdb(store.get_title(MediaType::Movie, 1).await).as_deref(),
-            Some("tt1")
-        );
-        assert_eq!(
-            imdb(store.get_title(MediaType::Movie, 2).await).as_deref(),
-            Some("tt-kept")
-        );
-        let three = store.get_title(MediaType::Movie, 3).await.unwrap();
-        assert_eq!(
-            (three.imdb_id.as_deref(), three.fetched_at),
-            (Some("tt3"), 0)
-        );
-        assert_eq!(
-            store
-                .get_title(MediaType::Movie, 1)
-                .await
-                .unwrap()
-                .fetched_at,
-            5,
-            "the rest of an existing record is kept"
-        );
     }
 
     #[tokio::test]
@@ -2439,19 +2109,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_watch_reading_holds_what_jellyfin_reports_and_the_mapped_trakt_rows() {
+    async fn the_watch_reading_holds_what_jellyfin_reports() {
         let server = jellyfin(false).await;
         let mut sam = admin();
         sam.jellyfin = Some(("jf-sam".into(), "sam".into()));
-        let mut d = draft(vec![sam, user("u1", "Jo")]);
-        d.trakt_map.insert("jo-trakt".into(), Some("u1".into()));
-        let wanted = vec![
-            wanted_movie("jo-trakt", 8, true, None),
-            wanted_movie("other", 9, true, None),
-        ];
-        let watch = read_watch(Some(&client(&server)), &d, &wanted, 1000)
-            .await
-            .unwrap();
+        let d = draft(vec![sam, user("u1", "Jo")]);
+        let watch = read_watch(Some(&client(&server)), &d, 1000).await.unwrap();
         let sam = &watch[ADMIN];
         assert_eq!(
             sam[&(MediaType::Movie, 5)].items,
@@ -2462,14 +2125,8 @@ mod tests {
             !sam.contains_key(&(MediaType::Movie, 7)),
             "an unplayed item is no state"
         );
-        assert_eq!(
-            watch["u1"][&(MediaType::Movie, 8)].items,
-            vec![played(0, 0, None)]
-        );
-        assert!(!watch
-            .values()
-            .any(|w| w.contains_key(&(MediaType::Movie, 9))));
-        // Only linked users are read.
+        // Only linked users are read, and an unlinked one has no state.
+        assert!(!watch.contains_key("u1"), "{watch:?}");
         let asked: Vec<String> = server.heads();
         assert!(asked.iter().all(|h| !h.contains("userId=u1")), "{asked:?}");
     }
@@ -2481,14 +2138,38 @@ mod tests {
         let mut sam = admin();
         sam.jellyfin = Some(("jf-sam".into(), "sam".into()));
         let d = draft(vec![sam.clone()]);
-        assert!(read_watch(Some(&client(&server)), &d, &[], 1000)
-            .await
-            .is_err());
+        assert!(read_watch(Some(&client(&server)), &d, 1000).await.is_err());
         // A linked user and no Jellyfin configured fails too.
-        assert!(read_watch(None, &d, &[], 1000).await.is_err());
+        assert!(read_watch(None, &d, 1000).await.is_err());
         // Nobody linked needs no Jellyfin.
         let d = draft(vec![admin()]);
-        assert!(read_watch(None, &d, &[], 1000).await.unwrap().is_empty());
+        assert!(read_watch(None, &d, 1000).await.unwrap().is_empty());
+    }
+
+    /// Rule 60: setup has no Trakt step, so the library step follows the users step and "Back"
+    /// leads from it to the users step. Every step after the admin's leads on to the confirmation,
+    /// and back no further than the admin's.
+    #[test]
+    fn the_step_after_users_is_the_library() {
+        use SetupStep::{Admin, Confirm, Library, Users};
+        let next: Vec<SetupStep> = [Admin, Users, Library, Confirm].map(SetupStep::next).into();
+        assert_eq!(next, [Users, Library, Confirm, Confirm]);
+        let previous: Vec<SetupStep> = [Admin, Users, Library, Confirm]
+            .map(SetupStep::previous)
+            .into();
+        assert_eq!(previous, [Admin, Admin, Users, Library]);
+    }
+
+    /// Ruling 12: a draft stored at the Trakt step, which setup no longer has, reads as the library
+    /// step, and the Trakt mapping it held is passed over.
+    #[test]
+    fn a_draft_stored_at_the_trakt_step_reads_as_the_library_step() {
+        let mut stored = serde_json::to_value(draft(vec![admin()])).unwrap();
+        stored["step"] = serde_json::json!("Trakt");
+        stored["trakt_map"] = serde_json::json!({ "sam-trakt": ADMIN });
+        let read: SetupDraft = serde_json::from_value(stored).unwrap();
+        assert_eq!(read.step, SetupStep::Library);
+        assert_eq!(read.users, vec![admin()]);
     }
 
     /// A draft at the confirmation, as a save of the connections screen leaves it just before a

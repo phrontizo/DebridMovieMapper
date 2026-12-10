@@ -901,7 +901,7 @@ const WAITS_ON_NOTHING = [
   ['POST', /^\/ui\/finished$/, null, 'reads and changes the store'],
   ['POST', /^\/ui\/setup\/admin$/, (f) => !f.jellyfin, 'no Jellyfin account to read'],
   ['POST', /^\/ui\/setup\/users\/add$/, (f) => !f.jellyfin, 'no Jellyfin account to read'],
-  ['POST', /^\/ui\/setup\/(back|users\/remove|users\/done|trakt|settings)$/, null, 'a change of the draft'],
+  ['POST', /^\/ui\/setup\/(back|users\/remove|users\/done|settings)$/, null, 'a change of the draft'],
 ];
 
 const listed = (list, form) =>
@@ -928,8 +928,8 @@ function formKinds() {
 }
 
 /**
- * The fourteen kinds of form that wait which the survey draws, by address: every one of [`WAITS`]
- * but setup's two that wait only with Jellyfin, which the setup scenario does not have.
+ * The sixteen kinds of form that wait which the survey draws, by address: every one of [`WAITS`],
+ * setup's two that wait only with Jellyfin included, since the setup scenario has Jellyfin.
  */
 const WAITING_SEEN = [
   'GET /ui/search: Searching…',
@@ -942,6 +942,8 @@ const WAITING_SEEN = [
   'POST /ui/settings/confirm: Moving…',
   'POST /ui/users/add: Adding…',
   'POST /ui/users/{id}/link: Saving…',
+  'POST /ui/setup/admin: Saving…',
+  'POST /ui/setup/users/add: Adding…',
   'POST /ui/setup/connections: Testing the connections…',
   'POST /ui/setup/library: Saving…, long',
   'POST /ui/setup/finished: Saving…, long',
