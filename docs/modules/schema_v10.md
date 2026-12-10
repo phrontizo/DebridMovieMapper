@@ -3,7 +3,7 @@
 The rows of a version 9 database read as version 10 records.
 The functions take the stored JSON, and the `TorrentInfo` and `MediaMetadata` of a stored identification, and return what version 10 keeps.
 They touch no table, and only `carry_unowned` reads the clock.
-Nothing calls them yet; the schema step from version 9 to version 10 will.
+The tree reads each stored identification through `placed_as_v9` (`vfs.md`), and the schema step from version 9 to version 10 will call the rest.
 The rule numbers are those of the design `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`.
 
 ## An owned record

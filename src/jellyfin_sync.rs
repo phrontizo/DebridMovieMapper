@@ -639,6 +639,36 @@ pub(crate) mod tests {
         );
     }
 
+    /// Rule 21: each film of a set has a folder of its own in the tree, so a play of its file
+    /// counts for that film.
+    #[test]
+    fn a_play_of_a_film_in_a_set_counts_for_that_film() {
+        use crate::vfs::test_support::{bond_set, dir, QUANTUM, SKYFALL};
+        use crate::vfs::{DebridVfs, EpisodeNames, SelectionMap, VfsNode};
+
+        let vfs = DebridVfs::build_placed(
+            vec![bond_set()],
+            &SelectionMap::new(),
+            EpisodeNames::Original,
+        );
+        for (tmdb_id, path) in [(37724, SKYFALL), (10764, QUANTUM)] {
+            let name = path.rsplit('/').next().unwrap();
+            let folder = dir(&vfs.root, "Movies")
+                .iter()
+                .find_map(|(folder, node)| match node {
+                    VfsNode::Directory { children } if children.contains_key(name) => Some(folder),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no folder holds {name}"));
+            let played = format!("/mnt/media/Movies/{folder}/{name}");
+            assert_eq!(
+                titles_by_path(JellyfinKind::Movie, &played, "/mnt/media"),
+                Some(vec![(MediaType::Movie, tmdb_id, MOVIE_ITEM)]),
+                "{played}"
+            );
+        }
+    }
+
     #[test]
     fn an_item_outside_the_mount_maps_by_its_provider_id() {
         let film = item(
