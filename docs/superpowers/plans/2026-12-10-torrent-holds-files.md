@@ -66,10 +66,11 @@ The plan adds five rulings of its own:
 12. A setup draft stored at the Trakt step reads as the Library step.
 13. A fetched torrent whose files the scan has not placed yet is settled by `observe` with its files still unread, and the scan places them on its next tick.
 
-Two more were made while the plan was built, and they change what Task 4 produces:
+Three more were made while the plan was built. Rulings 14 and 15 change what Task 4 produces, and ruling 16 what Task 6's step carries:
 
 14. A record keeps in `fetched_for` the season and episode its stored request named, whatever its origin. `TorrentRecord::single_title` and `schema_v10::convert_owned` fill it when the origin is `Fetched`, and also whenever the request names a season or an episode; today only an account move writes such a request for a torrent added directly. Whether DMM fetched a torrent is read from `origin` alone, never from `fetched_for` being set.
 15. A show with no file placed on its episodes has the quality of the largest file placed beside it (rule 42). `quality_of` falls back to that file, and placing gives the files beside a show a quality when the torrent places none on an episode of it.
+16. The step (Task 6) does not carry every stored identification that has no owned record. It leaves out one whose torrent lists no emittable video, one whose hash has a removal mark, and one whose hash has an open staging intent: these are the mirror's refusals that rule 7 keeps, and such a torrent gets its record, or none, from the scan and the staging sweep as today. One that is carried and has a TMDB id is `shown_only`, as Task 5 builds it; the scan makes it count when its hash is not blacklisted (Task 9, step 6), and that is when its titles go on a list, as the mirror's adoption did.
 
 ## Review focus
 

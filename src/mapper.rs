@@ -29,6 +29,7 @@ pub mod read_activity;
 pub mod release;
 pub mod repair;
 pub mod scheduler;
+pub mod schema_v10;
 pub mod scraper;
 pub mod selection;
 pub mod settings;
