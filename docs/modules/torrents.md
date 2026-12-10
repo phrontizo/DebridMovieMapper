@@ -16,7 +16,8 @@ Each title is a `HeldTitle` with its name and year (rule 8), its IMDB id and its
 A torrent that counts for nothing (rule 7) has `shown_only` set: the tree shows it, and the per-title view leaves it out.
 
 For a torrent added directly, `fetched_for` holds only the episode a stored request named.
-An account move writes one: it records a pack added directly with the pack's first episode in its request, because `observe` checks a pack by the file of that episode.
+An item an earlier build stored for an account move names one: it noted a pack added directly with the pack's first episode in its request, because `observe` checks such a pack by the file of that episode.
+Otherwise a move writes each torrent's record as it was, and invents no `fetched_for` (`account_move.md`).
 Whether DMM fetched a torrent is read from `origin`, never from `fetched_for`.
 
 Its files are `Files::Unread` until they are read.
@@ -48,6 +49,17 @@ A smaller file of a film, shown beside the film's copy, does not count, and nor 
 `primary` is the title `fetched_for` names when the torrent holds it, and otherwise its first title.
 `placed` gives the titles and files of a record whose files are read, as a `Placed`.
 
+`name_files_as_listed` names a record's read files as a debrid service's listing of the torrent names them (ruling 25), for a torrent a move brought over: Real-Debrid lists a torrent's files without the torrent's own folder and TorBox with it, and the tree matches a placement to a listed file by its exact path.
+Each file is matched by its path, else by its name and size, the exact paths first and each listed file to one recorded file at most.
+Among the pairs of a recorded file and a listed file of one name and size, the closest are paired first: the pair whose paths end in the most of the same folders, then the pair whose paths are nearest in depth, so a file at the torrent's root is not taken for one of the same name in a folder.
+So the episodes of two seasons with one file name and size each keep their own placement, whatever order the record and the listing give them in (`files_of_one_name_and_size_are_told_apart_by_their_folders`, `the_closest_paths_are_paired_first`).
+`listed_file`, which the acquisition engine uses to find one recorded file in a listing, looks for that file alone: the file at its path, else, of the files of its name and size, the closest by the same measure (`closeness`).
+It keeps no account of the files other recorded files took, so two recorded files of one name, size and folders can find the same listed file.
+A matched file takes the listed path and keeps its placement and quality (`a_record_takes_the_paths_the_new_listing_gives_its_files`).
+A file the listing does not hold is dropped with its placement, as a file no longer listed is (rule 16), and a title no file left is placed on or beside goes with it; a listing with no video file changes nothing (`a_recorded_file_the_new_listing_does_not_hold_is_dropped`).
+When the listing holds none of the files, or none of those it holds is placed on or beside a title, they become unread, holding what the copy of the record's one title had, so the scan places the listed files afresh and the record is never left holding no title (`a_record_none_of_whose_files_is_listed_has_them_read_afresh`, `a_record_whose_listed_files_hold_no_title_has_them_read_afresh`).
+It returns whether anything changed.
+
 ## The per-title view
 
 `copy_of` is the torrent as a copy of one title it holds (rule 5), in the shape of an `OwnedRecord`.
@@ -61,7 +73,7 @@ The free function `copies` gives one `(hash, copy)` for each title of each recor
 
 `TorrentRecord::single_title` goes the other way.
 From an `OwnedRecord` it makes the record of a torrent that holds that one title, with `Files::Unread` holding the old record's episodes and quality.
-It fills `fetched_for` from the request when the copy was fetched, and also when the request names a season or an episode, so a moved pack added directly keeps the episode `observe` checks it by.
+It fills `fetched_for` from the request when the copy was fetched, and also when the request names a season or an episode, so a pack added directly that a move of an earlier build noted keeps the episode `observe` checks it by.
 The copy of that title is then the record it was made from, as long as the request's metadata has the request's kind and `tmdb:<id>`, and its episodes are sorted and without repeats.
 
 Tests elsewhere in the crate build records with the helpers in `fixtures`: `film`, `show`, `film_file`, `episode_file`, `beside`, `unplaced`, `added_directly` and `fetched`.

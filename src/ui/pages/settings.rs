@@ -48,9 +48,7 @@ mod connections;
 /// For setup's tests of the sentence above a connection that cannot be used.
 #[cfg(test)]
 pub(crate) use connections::TOKEN_UNUSABLE;
-use connections::{
-    confirm, save_connection, several_films_left_behind, CONFIRM, CONFIRMATION_GONE,
-};
+use connections::{confirm, save_connection, CONFIRM, CONFIRMATION_GONE};
 pub(crate) use connections::{
     connection_outcome, test_stored, unusable, Outcome, PendingChange, PendingMoves, Saver,
     SETUP_LIBRARY_BUSY, SETUP_SYNC_BUSY,
@@ -1409,21 +1407,18 @@ async fn show(
 }
 
 /// The line that says how far a move to another debrid account has got (rule 36): how many
-/// releases were brought over, how many given up and how many still wait, how many copies that
-/// hold several films it left in the old account when there are any, and for a finished move a
-/// button that dismisses the line. `None` for no move, or one dismissed.
+/// releases were brought over, how many given up and how many still wait, and for a finished move
+/// a button that dismisses the line. `None` for no move, or one dismissed.
 fn move_line(state: &MoveState) -> Option<Markup> {
     if !is_shown(state) {
         return None;
     }
     let (brought, given_up, waiting) = (state.brought_over, state.given_up, state.waiting.len());
-    let left_behind = several_films_left_behind(state.several_films_left);
     Some(if waiting > 0 {
         html! {
             p.notice role="status" id="move" {
                 (format!("The library is moving to the new account: {brought} brought over, \
                           {given_up} given up and {waiting} still waiting."))
-                @if let Some(left_behind) = &left_behind { " " (left_behind) }
             }
         }
     } else {
@@ -1432,7 +1427,6 @@ fn move_line(state: &MoveState) -> Option<Markup> {
                 (format!("The library has moved to the new account: {brought} brought over and \
                           {given_up} given up. A listed title whose release was given up is \
                           searched for as any title the library lacks."))
-                @if let Some(left_behind) = &left_behind { " " (left_behind) }
             }
             form.dismiss method="post" action=(MOVE_SEEN) {
                 button type="submit" { "Dismiss" }
@@ -3062,7 +3056,6 @@ mod tests {
             }],
             brought_over: 3,
             given_up: 1,
-            ..MoveState::default()
         };
         save_state(&f.store, &running).await.unwrap();
         let (_, body) = f.get("/ui/settings").await;
@@ -3113,6 +3106,39 @@ mod tests {
 
         let resp = f.post(MOVE_SEEN, "").await;
         assert_eq!(location(&resp), "/ui/settings");
+        let (_, body) = f.get("/ui/settings").await;
+        assert!(!body.contains(r#"id="move""#), "{body}");
+    }
+
+    /// Rule 43: a move leaves no copy in the old account, so its line counts none. A state stored
+    /// by an earlier build, with such a count, reads without it: a move still running gives its
+    /// three counts alone, and a finished move whose only count was of copies left behind draws no
+    /// line.
+    #[tokio::test]
+    async fn the_move_shows_no_count_of_copies_left_behind() {
+        use crate::account_move::MOVE_KEY;
+        let f = fixture().await;
+        let running = r#"{"waiting":[{"hash":"aaaa"}],"brought_over":3,"given_up":1,
+            "several_films_left":2}"#;
+        f.store
+            .set_ui_setting(MOVE_KEY, running.to_string())
+            .await
+            .unwrap();
+        let (_, body) = f.get("/ui/settings").await;
+        assert!(
+            body.contains(
+                "The library is moving to the new account: 3 brought over, 1 given up and 1 \
+                 still waiting.</p>"
+            ),
+            "{body}"
+        );
+        assert!(!body.contains("not brought over"), "{body}");
+        assert!(!body.contains("several films"), "{body}");
+
+        f.store
+            .set_ui_setting(MOVE_KEY, r#"{"several_films_left":2}"#.to_string())
+            .await
+            .unwrap();
         let (_, body) = f.get("/ui/settings").await;
         assert!(!body.contains(r#"id="move""#), "{body}");
     }

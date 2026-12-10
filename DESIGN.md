@@ -93,7 +93,7 @@ No value is GitHub's, Trakt's or any other product's palette.
   It also marks "Cannot be fetched", since that and "Not found yet" both say that a listed title has no copy and DMM is not getting one, and the person may want to remove it (added with the fixes of 6 December 2026; the owner asked for the fix and agreed with it in the follow-up of 7 December 2026).
   And it edges a refused tick's box, as it edges a refused text box, now that the stylesheet draws the box (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
   And it marks "DMM could not check. Try again.", which a title's page puts before the link that checks what can be fetched when that check fails, as a failure to read (added with the fixes of 6 December 2026; the owner asked for the fix and has not seen it in this form).
-- `--caution`, an amber, marks "Leaving", setup's "No list: leaves" and a note of caution beside a setting, on setup's connections screen or on the page that confirms a move: something goes unless someone acts.
+- `--caution`, an amber, marks "Leaving", setup's "No list: leaves" and a note of caution beside a setting or on setup's connections screen: something goes unless someone acts.
 - `--good`, a green, marks "Kept forever" and a notice that says what the person did was done.
 
 Each state has one colour everywhere, so that a family member can learn what a colour means, and on every poster the same ribbon: a title's page carries on its poster the ribbon its card carries, and the status sentence under the name stays in ink, since text in the accent would pass for a link.

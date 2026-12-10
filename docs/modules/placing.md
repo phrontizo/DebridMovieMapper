@@ -85,7 +85,7 @@ Weak files that read their folder's name, as `Bond.Collection/01 - Dr. No (1962)
 
 With `fetched`, the group that holds the file `fetch_target` gives for the request is the requested title, with no search (rule 13), whether or not it is the whole torrent.
 `fetched` is whatever request the caller passes.
-A torrent added directly can have one too, since an account move writes a stored request for it, so `fetched` says nothing about who fetched the torrent.
+A torrent added directly can have one too, since an account move of an earlier build noted a stored request for it, so `fetched` says nothing about who fetched the torrent.
 
 ### Placements
 

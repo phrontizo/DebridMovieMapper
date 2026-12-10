@@ -1,11 +1,13 @@
-//! Moving the library to another debrid account (rules 30 to 36 of the settings design).
+//! Moving the library to another debrid account (rules 30 to 36 of the settings design, and rules
+//! 43 to 45 of the torrent-holds-files design).
 //!
-//! [`start`] notes every copy the library holds ([`plan`]), then forgets the old account's copies
-//! and switches to the new account in one step: one store transaction
+//! [`start`] notes every torrent the library holds that is asked for ([`plan`]), then forgets the
+//! old account's records and switches to the new account in one step: one store transaction
 //! (`Store::begin_account_move`), then the new clients put in place. The old account is never
 //! touched again. [`run_once`] then asks the new account for the noted releases, a few at a time
-//! ([`RELEASES_PER_RUN`], every [`RUN_EVERY`]), through the path a fetched copy takes. The noted
-//! releases wait in a [`MoveState`] stored under [`MOVE_KEY`], so a move goes on after a restart.
+//! ([`RELEASES_PER_RUN`], every [`RUN_EVERY`]), through the path a fetched copy takes, and records
+//! each as its old record was. The noted releases wait in a [`MoveState`] stored under
+//! [`MOVE_KEY`], so a move goes on after a restart.
 //!
 //! The [`RunGate`] keeps a run that read one account from writing records or sending deletes after
 //! the switch to another.
@@ -13,11 +15,12 @@
 use crate::acquire::Added;
 use crate::app_state::AppState;
 use crate::error::AppError;
+use crate::keeping::TitleKey;
 use crate::settings::{DebridSettings, Settings};
 use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Store};
-use crate::torrents::Origin;
+use crate::torrents::{Origin, TorrentRecord};
 use crate::vfs::MediaType;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -119,21 +122,55 @@ impl RunGate {
     }
 }
 
-/// A release the move asks the new account for: the copy's release (its hash), the request it was
-/// fetched for, how it came to the library, the episodes it supplies and its quality, all as its old
-/// record held them; whether its title was on no list when the move noted it; and how many of its
-/// adds have failed, with no refusal from the provider or with a 401 or a 403 counted against it
+/// A release the move asks the new account for: the torrent's release (its hash); the request of
+/// the first title it holds that the move asks for ([`plan`]); the torrent's record as the
+/// old account held it, which its record in the new account repeats (rule 45); how it came to the
+/// library, and the episodes and the quality of that title's copy; whether it was asked for a
+/// title that waited for the designated user when the move noted it; and how many of its adds have
+/// failed, with no refusal from the provider or with a 401 or a 403 counted against it
 /// ([`MAX_FAILED_ADDS`]).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct MoveItem {
     pub hash: String,
     pub request: AcquireRequest,
+    /// `None` in an item an earlier build stored, which is handled as a torrent of the one title
+    /// its request names ([`MoveItem::record_to_write`]).
+    #[serde(default)]
+    pub record: Option<TorrentRecord>,
     pub origin: Origin,
     pub provides: Vec<(u32, u32)>,
     pub quality: Option<crate::release::QualitySummary>,
     pub on_no_list: bool,
     pub failed_adds: u32,
+}
+
+impl MoveItem {
+    /// The record the new account gets for the torrent: the item's own, or, for an item an earlier
+    /// build stored, the record of a torrent of the one title its request names, with the item's
+    /// origin and its files unread, holding the item's episodes and quality
+    /// ([`TorrentRecord::single_title`]). The add records it `Pending` and added at that moment.
+    pub fn record_to_write(&self) -> TorrentRecord {
+        match &self.record {
+            Some(record) => record.clone(),
+            None => TorrentRecord::single_title(&OwnedRecord {
+                request: self.request.clone(),
+                origin: self.origin,
+                added_at: 0,
+                status: OwnedStatus::Pending,
+                provides: self.provides.clone(),
+                quality: self.quality.clone(),
+            }),
+        }
+    }
+
+    /// Every title the torrent holds: those of its record, or the one its request names.
+    fn titles(&self) -> Vec<TitleKey> {
+        match &self.record {
+            Some(record) => record.title_keys(),
+            None => vec![title_of(&self.request)],
+        }
+    }
 }
 
 impl Default for MoveItem {
@@ -157,6 +194,7 @@ impl Default for MoveItem {
                     external_id: None,
                 },
             },
+            record: None,
             origin: Origin::AddedDirectly,
             provides: Vec::new(),
             quality: None,
@@ -167,24 +205,20 @@ impl Default for MoveItem {
 }
 
 /// How far a move has got: the releases that still wait, and how many were brought over and how
-/// many given up. A state with nothing waiting and nothing counted is no move.
+/// many given up. A state with nothing waiting and nothing counted is no move. A state an earlier
+/// build stored with a count of copies left in the old account reads without it (rule 43).
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct MoveState {
     pub waiting: Vec<MoveItem>,
     pub brought_over: u32,
     pub given_up: u32,
-    /// How many copies that hold several films the move left in the old account ([`plan`]).
-    #[serde(default)]
-    pub several_films_left: u32,
 }
 
-/// What [`plan`] makes of the library's copies: the releases a move notes, and how many copies
-/// that hold several films it leaves out.
+/// What [`plan`] makes of the library's torrents: the releases a move notes.
 #[derive(Debug, Default)]
 pub struct Plan {
     pub items: Vec<MoveItem>,
-    pub several_films: u32,
 }
 
 /// The title a request names.
@@ -192,56 +226,82 @@ fn title_of(req: &AcquireRequest) -> (MediaType, u64) {
     (crate::tasks::media_type_of(req.kind), req.tmdb_id)
 }
 
-/// Rule 30: every copy in `owned` as an item with its release (the hash, lowercased), its request,
-/// its origin and the episodes it supplies, in `owned`'s order, except a copy whose title is
-/// `leaving`. A show request that names no episode (an account-mirror season pack's record) names
-/// the first episode the copy supplies instead, since `observe` checks a show's copy by the file of
-/// its requested episode; one that supplies none it knows of keeps its request, and [`run_once`]
-/// gives it up.
+/// Rules 43 and 44: an item for each counting torrent in `records` that holds a title in
+/// `asked_for` (the titles on a list and those that wait for the designated user), in `records`'
+/// order, with its release (the hash, lowercased) and its whole record. A torrent is noted once,
+/// whatever it holds, so a set of 24 films is one release to ask for. One that holds only titles
+/// outside `asked_for` (titles leaving, or that only came along in a torrent DMM fetched for another
+/// title) is not noted.
 ///
-/// A film's copy whose release holds several films (its lowercased hash in `collections`, from
-/// `tasks::multi_feature_hashes`) is left out and counted ([`Plan::several_films`]): the account
-/// mirror records such a copy as one film's, and the new account's check (`observe`) would reject
-/// it as a pack, delete it there and fetch one film in its place. It stays in the old account. A
-/// show's copy is never left out for it, since a season pack holds several feature-sized files by
-/// nature, and one whose title is leaving is left out as a leaving one and not counted.
-pub fn plan(
-    owned: &[(String, OwnedRecord)],
-    leaving: &HashSet<(MediaType, u64)>,
-    collections: &HashSet<String>,
-) -> Plan {
-    let mut several_films = 0;
-    let items = owned
+/// The item's request names the first title the torrent holds that is in `asked_for`: a film, or a
+/// show by the first episode the torrent holds of it. A show of which it holds no known episode
+/// keeps the request its record gives. The item's origin, episodes and quality are those of that
+/// title's copy.
+pub fn plan(records: &[(String, TorrentRecord)], asked_for: &HashSet<TitleKey>) -> Plan {
+    let items = records
         .iter()
-        .filter(|(_, rec)| !leaving.contains(&title_of(&rec.request)))
-        .filter(|(hash, rec)| {
-            let holds_several = rec.request.kind == crate::scraper::MediaKind::Movie
-                && collections.contains(&hash.to_ascii_lowercase());
-            several_films += u32::from(holds_several);
-            !holds_several
-        })
-        .map(|(hash, rec)| {
-            let mut request = rec.request.clone();
-            if crate::acquire::requests_no_episode(&request) {
-                if let Some(&(season, episode)) = rec.provides.iter().min() {
-                    request.season = Some(season);
-                    request.episode = Some(episode);
-                }
+        .filter(|(_, rec)| rec.counts())
+        .filter_map(|(hash, rec)| {
+            let title = rec
+                .titles
+                .iter()
+                .find(|t| asked_for.contains(&(crate::tasks::media_type_of(t.kind), t.tmdb_id)))?;
+            let copy = rec.copy_of(title.kind, title.tmdb_id)?;
+            let mut request = copy.request;
+            if let Some(&(season, episode)) = copy.provides.first() {
+                request.season = Some(season);
+                request.episode = Some(episode);
             }
-            MoveItem {
+            Some(MoveItem {
                 hash: hash.to_ascii_lowercase(),
                 request,
+                record: Some(rec.clone()),
                 origin: rec.origin,
-                provides: rec.provides.clone(),
-                quality: rec.quality.clone(),
+                provides: copy.provides,
+                quality: copy.quality,
                 ..MoveItem::default()
-            }
+            })
         })
         .collect();
-    Plan {
-        items,
-        several_films,
-    }
+    Plan { items }
+}
+
+/// Rule 44's titles that wait for the designated user, judged alike when a move notes the
+/// library's torrents and when a run looks at them again: over the records of the account
+/// (`records`) and of the torrents the move still waits for (`items`), a title that is on no list
+/// (`listed`), has no leaving time (`leaving`), and is held as its own by one of them
+/// (`keeping::waiting_for_the_designated_user`). A torrent the move has not brought over yet holds
+/// its titles as one in the account does.
+fn titles_that_wait(
+    records: &[(String, TorrentRecord)],
+    items: &[MoveItem],
+    listed: &HashSet<TitleKey>,
+    leaving: &HashMap<TitleKey, u64>,
+) -> BTreeSet<TitleKey> {
+    let mut all = records.to_vec();
+    all.extend(
+        items
+            .iter()
+            .map(|item| (item.hash.clone(), item.record_to_write())),
+    );
+    crate::keeping::waiting_for_the_designated_user(&all, listed, leaving)
+}
+
+/// Rule 44 when a run or a second move looks again at `item`, whose torrent's record is `record`:
+/// the torrent holds a title on a list now (`listed`), or it was asked for a title that waited for
+/// the designated user ([`MoveItem::on_no_list`]) and holds a title that still waits (`waits`,
+/// [`titles_that_wait`]). An item noted for titles on a list only is not asked for once they have
+/// all left every list, though a title that left may have lost its leaving time meanwhile.
+fn still_asked_for(
+    item: &MoveItem,
+    record: &TorrentRecord,
+    listed: &HashSet<TitleKey>,
+    waits: &BTreeSet<TitleKey>,
+) -> bool {
+    record
+        .title_keys()
+        .iter()
+        .any(|t| listed.contains(t) || (item.on_no_list && waits.contains(t)))
 }
 
 /// The stored move, or `None` when there is none. A row that is read but does not decode counts as
@@ -270,11 +330,12 @@ pub async fn save_state(store: &Store, state: &MoveState) -> Result<(), AppError
 }
 
 /// The titles whose release still waits for the new account, which the reconcile run and the
-/// episode monitor do not fetch (decision 7). A state that cannot be read is the error.
+/// episode monitor do not fetch (decision 7): every title a waiting torrent holds, since it counts
+/// as a copy coming in for each of them (rule 45). A state that cannot be read is the error.
 pub async fn waiting_titles(store: &Store) -> Result<HashSet<(MediaType, u64)>, AppError> {
     Ok(load_state(store)
         .await?
-        .map(|state| state.waiting.iter().map(|i| title_of(&i.request)).collect())
+        .map(|state| state.waiting.iter().flat_map(MoveItem::titles).collect())
         .unwrap_or_default())
 }
 
@@ -311,58 +372,40 @@ fn names_account(record: &Settings, debrid: &DebridSettings, account: &str) -> b
         && record.identity.debrid_account.as_deref() == Some(account)
 }
 
-/// What a move starts from (rules 30 and 36): every copy the library holds and every release a move
-/// still running waits for, each once, less those of a leaving title, counted afresh. Each item the
-/// library's copies give records whether its title is on no list now (`MoveItem::on_no_list`); a
-/// release carried over keeps what it recorded when it was first noted. A film's copy whose release
-/// holds several films, told by the stored identifications, is left out and counted
-/// (`MoveState::several_films_left`, [`plan`]). Before first-start setup is finished it notes
-/// nothing: no list exists yet, and setup's library step reads the new account. A read that fails
-/// is the error.
+/// What a move starts from (rules 30, 36, 43 and 44): every torrent the library holds that holds a
+/// title on a list or one that waits for the designated user ([`plan`]), and every release a move
+/// still running waits for and still asks for ([`still_asked_for`]), each once, counted afresh.
+/// Each item the library's torrents give records whether it was asked for a title that waits for
+/// the designated user now (`MoveItem::on_no_list`); a release carried over keeps what it recorded
+/// when it was first noted. Before first-start setup is finished it notes nothing: no list exists
+/// yet, and setup's library step reads the new account. A read that fails is the error.
 async fn next_state(store: &Store) -> Result<MoveState, AppError> {
     if store.try_setup_finished_at().await?.is_none() {
         return Ok(MoveState::default());
     }
-    let owned = store.try_all_owned().await?;
+    let records = store.try_all_torrents().await?;
     let lists = store.list_snapshot().await?;
-    let leaving: HashSet<(MediaType, u64)> = lists
-        .leaving
-        .into_iter()
-        .map(|(media_type, tmdb_id, _)| (media_type, tmdb_id))
-        .collect();
-    let listed: HashSet<(MediaType, u64)> = lists
-        .entries
-        .into_iter()
-        .map(|e| (e.media_type, e.tmdb_id))
-        .collect();
-    let matches = store.try_all_matches().await?;
-    let collections = crate::tasks::multi_feature_hashes(matches.iter().map(|(_, (info, _))| info));
-    let Plan {
-        items: mut waiting,
-        several_films,
-    } = plan(&owned, &leaving, &collections);
+    let (listed, leaving) = crate::keeping::listed_and_leaving(&lists);
+    let running = load_state(store)
+        .await?
+        .map(|state| state.waiting)
+        .unwrap_or_default();
+    let waits = titles_that_wait(&records, &running, &listed, &leaving);
+    let asked_for: HashSet<TitleKey> = listed.iter().chain(&waits).cloned().collect();
+    let Plan { items: mut waiting } = plan(&records, &asked_for);
     for item in &mut waiting {
-        item.on_no_list = !listed.contains(&title_of(&item.request));
+        item.on_no_list = item.titles().iter().any(|t| waits.contains(t));
     }
-    if let Some(running) = load_state(store).await? {
-        let mut noted: HashSet<String> = waiting.iter().map(|i| i.hash.clone()).collect();
-        waiting.extend(running.waiting.into_iter().filter(|item| {
-            noted.insert(item.hash.to_ascii_lowercase())
-                && !leaving.contains(&title_of(&item.request))
-        }));
-    }
+    let mut noted: HashSet<String> = waiting.iter().map(|i| i.hash.clone()).collect();
+    waiting.extend(running.into_iter().filter(|item| {
+        noted.insert(item.hash.to_ascii_lowercase())
+            && still_asked_for(item, &item.record_to_write(), &listed, &waits)
+    }));
     Ok(MoveState {
         waiting,
         brought_over: 0,
         given_up: 0,
-        several_films_left: several_films,
     })
-}
-
-/// How many copies that hold several films a move made now would leave in the present account
-/// ([`plan`], through [`next_state`]), for the confirmation page. A read that fails is the error.
-pub async fn several_films_left_out(store: &Store) -> Result<u32, AppError> {
-    Ok(next_state(store).await?.several_films_left)
 }
 
 /// The switch to the account `record` names, under the run gate's write side and the saves lock
@@ -569,13 +612,9 @@ async fn save_in<R>(
 }
 
 /// Whether `state` is a move to show on the Settings page: one with releases waiting, or a finished
-/// one that brought something over, gave something up or left a copy of several films in the old
-/// account, and has not been dismissed.
+/// one that brought something over or gave something up, and has not been dismissed.
 pub fn is_shown(state: &MoveState) -> bool {
-    !state.waiting.is_empty()
-        || state.brought_over > 0
-        || state.given_up > 0
-        || state.several_films_left > 0
+    !state.waiting.is_empty() || state.brought_over > 0 || state.given_up > 0
 }
 
 /// What a dismissal is, for [`in_own_task`] and [`stopped_part_way`].
@@ -641,33 +680,34 @@ struct RefusedHere {
     counted: bool,
 }
 
-/// What a run reads before it handles a release: what the library holds, by lowercased hash; the
-/// titles on a list and those leaving; and the new account's listing, as lowercased hashes.
+/// What a run reads before it handles a release: the records of the new account that give a copy
+/// (they count and hold a title), by lowercased hash; the titles on a list, and those that wait for
+/// the designated user ([`titles_that_wait`]); and the new account's listing, as lowercased hashes.
 struct RunReads {
-    owned: HashMap<String, OwnedRecord>,
-    listed: HashSet<(MediaType, u64)>,
-    leaving: HashSet<(MediaType, u64)>,
+    records: HashMap<String, TorrentRecord>,
+    listed: HashSet<TitleKey>,
+    waits: BTreeSet<TitleKey>,
     present: HashSet<String>,
 }
 
-/// Rules 32 to 34 for one waiting `item`, against what the run read (`reads`). A release whose copy
-/// is `Verified` is brought over, and one still `Pending` waits for its check. With no copy: a
-/// release that names nothing is given up, and so is one on its title's blacklist (a check rejected
-/// it, before the move or as `observe` checked it in the new account). One the new account already
-/// holds is brought over with no add, for the account mirror to adopt (rule 34). A show request
-/// naming no episode cannot be checked and is given up. A release whose title is on no list now is
-/// given up when its title was listed when the move noted it, or has a leaving time now (rule 30 at
-/// the time of the run); one whose title was on no list then and has no leaving time is asked for.
-/// Any other is added through the path a fetched copy takes (`AcquisitionEngine::add_release`) and
-/// recorded `Pending`, with its request, origin, episodes and quality. An add the provider
-/// refuses for the release (a 4xx other than 401, 403, 408 and 429) gives the release up; a 401 or
-/// a 403 is [`Handled::AuthRefused`], for [`run_once`] to decide; one that fails otherwise is
+/// Rules 32 to 34 of the settings design and 43 to 45 of the torrent-holds-files design for one
+/// waiting `item`, against what the run read (`reads`). A release whose record is `Verified` is
+/// brought over, and one still `Pending` waits for its check. With no record: a release that names
+/// nothing is given up, and so is one on the blacklist of a title its torrent holds (a check
+/// rejected it, before the move or as `observe` checked it in the new account). One the new
+/// account already holds is brought over with no add, for the account mirror to adopt (rule 34).
+/// An item an earlier build stored whose show request names no episode is given up, as that build
+/// gave it up. A release no longer asked for ([`still_asked_for`]) is given up. Any other is added
+/// through the path a fetched copy takes (`AcquisitionEngine::add_release`) and recorded `Pending`
+/// as its record says ([`MoveItem::record_to_write`]). An add the provider refuses for the release
+/// (a 4xx other than 401, 403, 408 and 429) gives the release up; a 401 or a 403 is
+/// [`Handled::AuthRefused`], for [`run_once`] to decide; one that fails otherwise is
 /// [`Handled::AddFailed`]. An add the account took whose record could not be written is
 /// [`Handled::Asked`] too, since it cost a request and the account took it. With `may_ask` false,
 /// one that would be asked for waits for the next run ([`Handled::NotAsked`]).
 async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool) -> Handled {
     let hash = item.hash.to_ascii_lowercase();
-    if let Some(rec) = reads.owned.get(&hash) {
+    if let Some(rec) = reads.records.get(&hash) {
         return match rec.status {
             OwnedStatus::Verified => Handled::BroughtOver,
             OwnedStatus::Pending => Handled::NotYet,
@@ -677,13 +717,19 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
     if hash.is_empty() {
         return Handled::GivenUp;
     }
-    let rejected = app
-        .store
-        .blacklisted_hashes_for(item.request.kind, item.request.tmdb_id)
-        .await;
-    if rejected.contains(&hash) {
-        debug!("move: tmdb {}: {hash} failed a check; given up", title.1);
-        return Handled::GivenUp;
+    let record = item.record_to_write();
+    for held in &record.titles {
+        let rejected = app
+            .store
+            .blacklisted_hashes_for(held.kind, held.tmdb_id)
+            .await;
+        if rejected.contains(&hash) {
+            debug!(
+                "move: tmdb {}: {hash} failed a check; given up",
+                held.tmdb_id
+            );
+            return Handled::GivenUp;
+        }
     }
     if reads.present.contains(&hash) {
         debug!(
@@ -692,14 +738,14 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
         );
         return Handled::BroughtOver;
     }
-    if crate::acquire::requests_no_episode(&item.request) {
+    if item.record.is_none() && crate::acquire::requests_no_episode(&item.request) {
         debug!(
             "move: a release of tmdb {} cannot be checked; given up",
             title.1
         );
         return Handled::GivenUp;
     }
-    if !reads.listed.contains(&title) && (!item.on_no_list || reads.leaving.contains(&title)) {
+    if !still_asked_for(item, &record, &reads.listed, &reads.waits) {
         debug!(
             "move: tmdb {} has left every list; {hash} is given up",
             title.1
@@ -709,31 +755,25 @@ async fn handle(app: &AppState, item: &MoveItem, reads: &RunReads, may_ask: bool
     if !may_ask {
         return Handled::NotAsked;
     }
-    let added = app
-        .engine
-        .add_release(
-            &item.request,
-            item.origin,
-            &hash,
-            item.provides.clone(),
-            item.quality.clone(),
-        )
-        .await;
+    // The titles on a list when the run read the lists, before the record is moved into the add.
+    let were_listed: Vec<TitleKey> = record
+        .title_keys()
+        .into_iter()
+        .filter(|t| reads.listed.contains(t))
+        .collect();
+    let added = app.engine.add_release(&item.request, &hash, record).await;
     match added {
         Added::Pending => {
             // As after any fetch, a title whose last entry left while the add ran starts leaving.
-            // A title that was on no list when the move noted it starts none, so the list
-            // maintenance gives it to the designated user.
-            if !item.on_no_list {
+            // A title that waits for the designated user starts none, so the list maintenance
+            // gives it to that user, and nor does one that only came along (rule 27).
+            if !were_listed.is_empty() {
                 if let Err(e) = app
                     .store
-                    .set_leaving_if_unlisted(vec![title.clone()], crate::now_unix_secs())
+                    .set_leaving_if_unlisted(were_listed, crate::now_unix_secs())
                     .await
                 {
-                    warn!(
-                        "move: starting the leaving time of tmdb {} failed: {e}",
-                        title.1
-                    );
+                    warn!("move: starting the leaving time of the titles {hash} holds failed: {e}");
                 }
             }
             Handled::Asked
@@ -821,11 +861,11 @@ fn count_refused(refused: &mut Vec<RefusedHere>, state: &mut MoveState) {
 /// refused in the run, and still waiting, then moves behind the rest of the list in the order it
 /// was refused, so the next run starts with the others.
 ///
-/// It first reads the move's state, the owned records, the lists and the new account's listing;
-/// when one cannot be read, or the listing is a suspect empty one, it handles nothing and the next
-/// run tries again. The state is written back only when the run handled something; a write that
-/// fails leaves the next run to find the same outcomes again in the store, except that a release
-/// the account refused is asked for once more and a failed add is not counted.
+/// It first reads the move's state, the records, the lists and the new account's listing; when one
+/// cannot be read, or the listing is a suspect empty one, it handles nothing and the next run tries
+/// again. The state is written back only when the run handled something; a write that fails leaves
+/// the next run to find the same outcomes again in the store, except that a release the account
+/// refused is asked for once more and a failed add is not counted.
 pub async fn run_once(app: &AppState) -> usize {
     let _run = app.run_gate.run().await;
     let mut state = match load_state(&app.store).await {
@@ -840,34 +880,26 @@ pub async fn run_once(app: &AppState) -> usize {
     if !app.connections.ready_to_run() {
         return 0;
     }
-    let owned: HashMap<String, OwnedRecord> = match app.store.try_all_owned().await {
-        Ok(owned) => owned
-            .into_iter()
-            .map(|(hash, rec)| (hash.to_ascii_lowercase(), rec))
-            .collect(),
+    let all_records = match app.store.try_all_torrents().await {
+        Ok(records) => records,
         Err(e) => {
-            warn!("move: the owned records could not be read ({e}); trying again at the next run");
+            warn!("move: the records could not be read ({e}); trying again at the next run");
             return 0;
         }
     };
     let (listed, leaving) = match app.store.list_snapshot().await {
-        Ok(lists) => (
-            lists
-                .entries
-                .into_iter()
-                .map(|e| (e.media_type, e.tmdb_id))
-                .collect::<HashSet<_>>(),
-            lists
-                .leaving
-                .into_iter()
-                .map(|(media_type, tmdb_id, _)| (media_type, tmdb_id))
-                .collect::<HashSet<_>>(),
-        ),
+        Ok(lists) => crate::keeping::listed_and_leaving(&lists),
         Err(e) => {
             warn!("move: the lists could not be read ({e}); trying again at the next run");
             return 0;
         }
     };
+    let waits = titles_that_wait(&all_records, &state.waiting, &listed, &leaving);
+    let records: HashMap<String, TorrentRecord> = all_records
+        .into_iter()
+        .filter(|(_, rec)| rec.counts() && !rec.titles.is_empty())
+        .map(|(hash, rec)| (hash.to_ascii_lowercase(), rec))
+        .collect();
     let torrents = match app.provider.get_torrents().await {
         Ok(torrents) => torrents,
         Err(e) => {
@@ -880,9 +912,9 @@ pub async fn run_once(app: &AppState) -> usize {
         return 0;
     }
     let reads = RunReads {
-        owned,
+        records,
         listed,
-        leaving,
+        waits,
         present: torrents
             .iter()
             .map(|t| t.hash.to_ascii_lowercase())
@@ -1016,6 +1048,60 @@ mod tests {
     use super::*;
     use crate::scraper::MediaKind;
     use crate::store::OwnedStatus;
+    use crate::torrents::fixtures::{
+        added_directly, beside, episode_file, fetched, film, film_file, show, unplaced,
+    };
+    use crate::torrents::{FetchedFor, FileRecord};
+
+    const GB: u64 = 1_000_000_000;
+
+    /// A checked quality of `resolution` from a source of `source_tier`.
+    fn quality(resolution: u16, source_tier: i64) -> crate::release::QualitySummary {
+        crate::release::QualitySummary {
+            cached: true,
+            source_tier,
+            resolution,
+            score: 100,
+            unverified: false,
+        }
+    }
+
+    /// The listing of the downloaded torrent `hash` (its id is its hash) as a debrid service gives
+    /// it: the read files of `rec` at `paths(path)`, numbered from 1, each selected.
+    fn listing_of(
+        hash: &str,
+        rec: &TorrentRecord,
+        paths: impl Fn(&str) -> String,
+    ) -> crate::rd_client::TorrentInfo {
+        let files = match &rec.files {
+            crate::torrents::Files::Read(files) => files.clone(),
+            crate::torrents::Files::Unread { .. } => Vec::new(),
+        };
+        crate::rd_client::TorrentInfo {
+            id: hash.into(),
+            hash: hash.into(),
+            filename: hash.into(),
+            status: "downloaded".into(),
+            files: (1u32..)
+                .zip(files)
+                .map(|(id, f)| crate::rd_client::TorrentFile {
+                    id,
+                    path: paths(&f.path),
+                    bytes: f.bytes,
+                    selected: 1,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// The records of torrents that each hold the one title of an owned record, files unread.
+    fn single_titles(owned: Vec<(&str, OwnedRecord)>) -> Vec<(String, TorrentRecord)> {
+        owned
+            .into_iter()
+            .map(|(hash, rec)| (hash.to_string(), TorrentRecord::single_title(&rec)))
+            .collect()
+    }
 
     /// An owned record of the `kind` title `tmdb_id`, for the request's `episode` (season 1) when
     /// given, supplying `provides`, `Verified`, listed by Alex.
@@ -1050,11 +1136,11 @@ mod tests {
         }
     }
 
-    /// Rule 30: each copy becomes an item with its release, its title and the episodes it supplies;
-    /// two copies of one title are both kept; a copy of a title that is leaving is left out, and a
-    /// film and a show sharing an id are told apart. A season pack recorded with no episode in its
-    /// request (an account-mirror copy) is asked for by its first episode, so `observe` can check
-    /// it.
+    /// Rules 30 and 44: each torrent that holds a title asked for becomes an item with its release,
+    /// its record, its title and the episodes it supplies; two torrents of one title are both kept;
+    /// a torrent of a title that is not asked for (one leaving) is left out, and a film and a show
+    /// sharing an id are told apart. A season pack recorded with no episode in its request (an
+    /// account-mirror copy) is asked for by its first episode.
     #[test]
     fn every_copy_becomes_an_item_except_those_of_a_leaving_title() {
         let mut mirror_pack = owned(MediaKind::Series, 7, None, &[(2, 1), (1, 2), (1, 1)]);
@@ -1068,19 +1154,21 @@ mod tests {
             quality: Some(quality.clone()),
             ..owned(MediaKind::Movie, 1, None, &[])
         };
-        let owned_records = vec![
-            ("AAAA".to_string(), first),
-            ("bbbb".to_string(), owned(MediaKind::Movie, 1, None, &[])),
-            ("cccc".to_string(), owned(MediaKind::Movie, 2, None, &[])),
-            (
-                "dddd".to_string(),
-                owned(MediaKind::Series, 2, Some(3), &[(1, 3)]),
-            ),
-            ("eeee".to_string(), mirror_pack),
-        ];
-        let leaving: HashSet<(MediaType, u64)> = [(MediaType::Movie, 2)].into();
+        let records = single_titles(vec![
+            ("AAAA", first),
+            ("bbbb", owned(MediaKind::Movie, 1, None, &[])),
+            ("cccc", owned(MediaKind::Movie, 2, None, &[])),
+            ("dddd", owned(MediaKind::Series, 2, Some(3), &[(1, 3)])),
+            ("eeee", mirror_pack),
+        ]);
+        let asked_for: HashSet<TitleKey> = [
+            (MediaType::Movie, 1),
+            (MediaType::Show, 2),
+            (MediaType::Show, 7),
+        ]
+        .into();
 
-        let items = plan(&owned_records, &leaving, &HashSet::new()).items;
+        let items = plan(&records, &asked_for).items;
 
         let hashes: Vec<&str> = items.iter().map(|i| i.hash.as_str()).collect();
         assert_eq!(hashes, ["aaaa", "bbbb", "dddd", "eeee"]);
@@ -1089,6 +1177,7 @@ mod tests {
         assert_eq!(items[0].origin, Origin::Fetched);
         assert!(items[0].provides.is_empty());
         assert_eq!(items[0].quality, Some(quality), "the old record's quality");
+        assert_eq!(items[0].record, Some(records[0].1.clone()));
         assert_eq!(items[1].quality, None);
         let episode = &items[2];
         assert_eq!(episode.request.kind, MediaKind::Series);
@@ -1102,39 +1191,68 @@ mod tests {
             (pack.request.season, pack.request.episode),
             (Some(1), Some(1))
         );
-        assert_eq!(pack.provides, [(2, 1), (1, 2), (1, 1)]);
+        assert_eq!(pack.provides, [(1, 1), (1, 2), (2, 1)]);
         assert_eq!(pack.origin, Origin::AddedDirectly);
+        assert_eq!(pack.record, Some(records[4].1.clone()));
     }
 
-    /// C-I1 of the final review: a film's copy whose release holds several films (`collections`)
-    /// is left out of the plan and counted, since the new account's check would reject it as a
-    /// pack and replace it with one film. A show's pack among `collections` is noted as any copy
-    /// is, and a copy of several films whose title is leaving is left out as a leaving one, not
-    /// counted.
+    /// Rule 43 (in place of the count of copies of several films an earlier build left out): a
+    /// torrent is noted once, whatever it holds. A set of two films is one item, with its whole
+    /// record and the request of the first film it holds that is asked for; a season pack of
+    /// several large files is one item, by its first episode; and a torrent whose files are
+    /// unread is one item too.
     #[test]
-    fn the_plan_leaves_a_copy_of_several_films_out_and_counts_it() {
-        let owned_records = vec![
-            ("COLL".to_string(), owned(MediaKind::Movie, 1, None, &[])),
-            ("film".to_string(), owned(MediaKind::Movie, 2, None, &[])),
-            (
-                "pack".to_string(),
-                owned(MediaKind::Series, 3, None, &[(1, 1), (1, 2)]),
-            ),
-            ("gone".to_string(), owned(MediaKind::Movie, 4, None, &[])),
-        ];
-        let leaving: HashSet<(MediaType, u64)> = [(MediaType::Movie, 4)].into();
-        let collections: HashSet<String> = ["coll", "pack", "gone"].map(String::from).into();
-
-        let planned = plan(&owned_records, &leaving, &collections);
-
-        let hashes: Vec<&str> = planned.items.iter().map(|i| i.hash.as_str()).collect();
-        assert_eq!(hashes, ["film", "pack"]);
-        assert_eq!(planned.several_films, 1);
-        assert_eq!(
-            plan(&owned_records, &leaving, &HashSet::new()).several_films,
-            0,
-            "a library with no copy of several films"
+    fn the_plan_notes_a_set_once_whatever_it_holds() {
+        let set = added_directly(
+            vec![film(1, "One", "2001"), film(2, "Two", "2002")],
+            vec![
+                film_file("Set/One.2001.mkv", 2 * GB, 1),
+                film_file("Set/Two.2002.mkv", 2 * GB, 2),
+            ],
         );
+        let pack = added_directly(
+            vec![show(3, "Three", "2003")],
+            vec![
+                episode_file("Three/S01E02.mkv", GB, 3, &[(1, 2)]),
+                episode_file("Three/S01E01.mkv", GB, 3, &[(1, 1)]),
+            ],
+        );
+        let unread = TorrentRecord::single_title(&owned(MediaKind::Movie, 4, None, &[]));
+        let records = vec![
+            ("SET".to_string(), set.clone()),
+            ("pack".to_string(), pack.clone()),
+            ("unread".to_string(), unread.clone()),
+        ];
+        let every_title: HashSet<TitleKey> = [
+            (MediaType::Movie, 1),
+            (MediaType::Movie, 2),
+            (MediaType::Show, 3),
+            (MediaType::Movie, 4),
+        ]
+        .into();
+
+        let items = plan(&records, &every_title).items;
+
+        let noted: Vec<(&str, u64)> = items
+            .iter()
+            .map(|i| (i.hash.as_str(), i.request.tmdb_id))
+            .collect();
+        assert_eq!(noted, [("set", 1), ("pack", 3), ("unread", 4)]);
+        assert_eq!(items[0].record, Some(set.clone()));
+        assert_eq!(items[1].record, Some(pack));
+        assert_eq!(
+            (items[1].request.season, items[1].request.episode),
+            (Some(1), Some(1))
+        );
+        assert_eq!(items[1].provides, [(1, 1), (1, 2)]);
+        assert_eq!(items[2].record, Some(unread));
+
+        // Asked for its second film alone, the set is noted by that film.
+        let second: HashSet<TitleKey> = [(MediaType::Movie, 2)].into();
+        let items = plan(&records[..1], &second).items;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].request.tmdb_id, 2);
+        assert_eq!(items[0].record, Some(set));
     }
 
     /// A switch waits for the runs in flight, holds off a run that starts while it waits, and gives
@@ -1198,24 +1316,21 @@ mod tests {
             }],
             brought_over: 2,
             given_up: 1,
-            several_films_left: 3,
         };
         save_state(&store, &state).await.unwrap();
         let back = load_state(&store).await.unwrap().unwrap();
         assert_eq!(back.waiting.len(), 1);
         assert_eq!(back.waiting[0].hash, "aaaa");
         assert_eq!((back.brought_over, back.given_up), (2, 1));
-        assert_eq!(back.several_films_left, 3);
 
-        // A state stored before the count of copies of several films reads with none.
         store
             .set_ui_setting(MOVE_KEY, r#"{"waiting":[{}],"given_up":4}"#.into())
             .await
             .unwrap();
         let back = load_state(&store).await.unwrap().unwrap();
         assert_eq!(back.waiting[0].hash, "");
+        assert!(back.waiting[0].record.is_none());
         assert_eq!((back.brought_over, back.given_up), (0, 4));
-        assert_eq!(back.several_films_left, 0);
     }
 
     /// Rule 55: a stored item records its origin under its own name, and reads back with it; one
@@ -1504,12 +1619,13 @@ mod tests {
         }
     }
 
-    /// Rules 30 and 31: a move notes every copy but those of a leaving title, forgets the old
-    /// account's copies and switches to the new account in one step. The record holds the new
-    /// account's values and id, with every other group as it was; the provider holder holds the new
-    /// account's client; the configuration is the new one; the served tree is empty; the account
-    /// counts as changed and the scan loop is woken. The next provider listing is not suspect,
-    /// though every copy the library knew is gone from it. The users' lists are untouched.
+    /// Rules 30, 31 and 44: a move notes every torrent but one that holds only titles that are
+    /// leaving, forgets the old account's copies and switches to the new account in one step. The
+    /// record holds the new account's values and id, with every other group as it was; the
+    /// provider holder holds the new account's client; the configuration is the new one; the
+    /// served tree is empty; the account counts as changed and the scan loop is woken. The next
+    /// provider listing is not suspect, though every copy the library knew is gone from it. The
+    /// users' lists are untouched.
     #[tokio::test]
     async fn a_move_notes_the_copies_forgets_them_and_switches_to_the_new_account() {
         let store = Store::in_memory();
@@ -1922,7 +2038,6 @@ mod tests {
                 ],
                 brought_over: 7,
                 given_up: 2,
-                several_films_left: 4,
             },
         )
         .await
@@ -1944,7 +2059,99 @@ mod tests {
             "a copy of a title on no list is noted so; a release carried over keeps its mark"
         );
         assert_eq!((state.brought_over, state.given_up), (0, 0));
-        assert_eq!(state.several_films_left, 0, "counted afresh");
+    }
+
+    /// Rule 44: a torrent is asked for when it holds a title on a list, though every other title it
+    /// holds is leaving, the one DMM fetched it for among them. Its item names the listed title
+    /// and carries the whole record.
+    #[tokio::test]
+    async fn a_torrent_is_asked_for_when_it_holds_one_listed_title_among_leaving_ones() {
+        let store = Store::in_memory();
+        let app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        listed(&store, MediaKind::Movie, 2).await;
+        store
+            .set_leaving_if_unlisted(vec![(MediaType::Movie, 1), (MediaType::Movie, 3)], 5)
+            .await
+            .unwrap();
+        let one = film(1, "One", "2001");
+        let set = fetched(
+            &one,
+            vec![
+                one.clone(),
+                film(2, "Two", "2002"),
+                film(3, "Three", "2003"),
+            ],
+            vec![
+                film_file("Set/One.2001.mkv", 3 * GB, 1),
+                film_file("Set/Two.2002.mkv", 2 * GB, 2),
+                film_file("Set/Three.2003.mkv", 2 * GB, 3),
+            ],
+        );
+        store.put_torrent("set".into(), set.clone()).await.unwrap();
+
+        start_against_stored(&app, new_debrid(), "acct-new".into())
+            .await
+            .unwrap();
+
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert_eq!(state.waiting.len(), 1);
+        let item = &state.waiting[0];
+        assert_eq!((item.hash.as_str(), item.request.tmdb_id), ("set", 2));
+        assert!(!item.on_no_list);
+        assert_eq!(item.record, Some(set));
+    }
+
+    /// Rule 44: a torrent whose titles are all leaving is not asked for, though they left their
+    /// lists just now and are kept through their removal delay; nor is one DMM fetched for a title
+    /// that left its lists long ago, whose other title only came along: on no list and with no
+    /// leaving time, that title waits for nobody (rule 27). A film on a list is noted beside them.
+    #[tokio::test]
+    async fn a_torrent_that_holds_only_leaving_titles_is_not_asked_for() {
+        let store = Store::in_memory();
+        let app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        listed(&store, MediaKind::Movie, 5).await;
+        store
+            .set_leaving_if_unlisted(
+                vec![(MediaType::Movie, 1), (MediaType::Movie, 2)],
+                crate::now_unix_secs(),
+            )
+            .await
+            .unwrap();
+        store
+            .set_leaving_if_unlisted(vec![(MediaType::Movie, 3)], 5)
+            .await
+            .unwrap();
+        let leaving = added_directly(
+            vec![film(1, "One", "2001"), film(2, "Two", "2002")],
+            vec![
+                film_file("Set/One.2001.mkv", 2 * GB, 1),
+                film_file("Set/Two.2002.mkv", 2 * GB, 2),
+            ],
+        );
+        let three = film(3, "Three", "2003");
+        let came_along = fetched(
+            &three,
+            vec![three.clone(), film(4, "Four", "2004")],
+            vec![
+                film_file("Set/Three.2003.mkv", 2 * GB, 3),
+                film_file("Set/Four.2004.mkv", 2 * GB, 4),
+            ],
+        );
+        store.put_torrent("leaving".into(), leaving).await.unwrap();
+        store
+            .put_torrent("came-along".into(), came_along)
+            .await
+            .unwrap();
+        store
+            .put_owned("listed".into(), owned(MediaKind::Movie, 5, None, &[]))
+            .await
+            .unwrap();
+
+        start_against_stored(&app, new_debrid(), "acct-new".into())
+            .await
+            .unwrap();
+
+        assert_eq!(waiting(&store).await, ["listed"]);
     }
 
     /// The requests `account` has had that start with `head` (such as `POST /torrents/controltorrent`).
@@ -2457,37 +2664,27 @@ mod tests {
             .collect()
     }
 
-    /// C-I1 of the final review, over a whole move: a film's copy whose release holds several
-    /// films is not noted at the switch, and the move's job sends the new account no add for it,
-    /// while a film's copy of one film is asked for. The state counts the copy left out, and its
-    /// title does not wait, so the list rules fetch it as any listed title the library lacks.
+    /// Rule 43 over a whole move (in place of an earlier build's copy of several films, left in the
+    /// old account and counted): a set is noted once at the switch, whatever it holds, every title
+    /// it holds waits in the move, the move's job asks the new account for it with one add, and
+    /// once its copy is settled it counts as one release brought over.
     #[tokio::test]
-    async fn a_move_sends_no_add_for_a_copy_of_several_films_and_counts_it() {
+    async fn a_set_is_asked_for_once_and_counted_once() {
         let store = Store::in_memory();
         let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
-        for id in [1, 2] {
+        for id in [1, 2, 3] {
             listed(&store, MediaKind::Movie, id).await;
         }
-        for (hash, id) in [("coll", 1), ("film", 2)] {
-            store
-                .put_owned(hash.into(), owned(MediaKind::Movie, id, None, &[]))
-                .await
-                .unwrap();
-        }
-        let mut collection = film_info("coll");
-        collection.files.push(TorrentFile {
-            id: 2,
-            path: "/Film.coll.Part.2.2003.1080p.mkv".into(),
-            bytes: 900_000_000,
-            selected: 1,
-        });
-        assert!(crate::tasks::is_multi_feature_collection(&collection));
-        let metadata = |id| owned(MediaKind::Movie, id, None, &[]).request.metadata;
+        let set = added_directly(
+            vec![film(1, "One", "2001"), film(2, "Two", "2003")],
+            vec![
+                film_file("/Set/One.2001.1080p.mkv", 2 * GB, 1),
+                film_file("/Set/Two.2003.1080p.mkv", 2 * GB, 2),
+            ],
+        );
+        store.put_torrent("set".into(), set.clone()).await.unwrap();
         store
-            .put_matches(vec![
-                ("coll".into(), collection, metadata(1)),
-                ("film".into(), film_info("film"), metadata(2)),
-            ])
+            .put_owned("film".into(), owned(MediaKind::Movie, 3, None, &[]))
             .await
             .unwrap();
 
@@ -2495,25 +2692,44 @@ mod tests {
             .await
             .unwrap();
 
-        let state = load_state(&store).await.unwrap().unwrap();
-        assert_eq!(waiting(&store).await, ["film"]);
-        assert_eq!(state.several_films_left, 1);
-        assert!(!waiting_titles(&store)
-            .await
-            .unwrap()
-            .contains(&(MediaType::Movie, 1)));
-        let account = supplying(&["coll", "film"], &[]);
+        assert_eq!(waiting(&store).await, ["film", "set"]);
+        assert_eq!(
+            waiting_titles(&store).await.unwrap(),
+            [
+                (MediaType::Movie, 1),
+                (MediaType::Movie, 2),
+                (MediaType::Movie, 3)
+            ]
+            .into()
+        );
+        let mut account = supplying(&["film"], &[]);
+        account.torrent_info_by_id.insert(
+            "set".into(),
+            listing_of("set", &set, |path| path.to_string()),
+        );
         let added = account.added.clone();
         on_new_account(&mut app, account);
-        assert_eq!(run_once(&app).await, 1);
+        assert_eq!(run_once(&app).await, 2);
         assert_eq!(
             *added.lock().unwrap(),
-            ["film"],
-            "no add for the copy of several films"
+            ["film", "set"],
+            "one add for the set"
         );
+        for hash in ["film", "set"] {
+            store
+                .mark_verified_if_present(hash.into(), None, false)
+                .await
+                .unwrap();
+        }
+        assert_eq!(run_once(&app).await, 2);
         let state = load_state(&store).await.unwrap().unwrap();
-        assert_eq!(state.several_films_left, 1, "the count is kept");
-        assert!(store.get_owned("coll".into()).await.is_none());
+        assert!(state.waiting.is_empty());
+        assert_eq!(
+            (state.brought_over, state.given_up),
+            (2, 0),
+            "the set counts once"
+        );
+        assert_eq!(added.lock().unwrap().len(), 2, "nothing is asked for twice");
     }
 
     /// Minor M3 of the review: the listing is read before the lists. A release the new account
@@ -2544,12 +2760,628 @@ mod tests {
         assert!(state.waiting.is_empty());
     }
 
+    /// Rule 45: the record in the new account is the record the torrent had, `Pending` and added at
+    /// the add: how it arrived, what DMM fetched it for, its titles, and each file with its
+    /// placement and quality, the files placed on nothing included. The new account lists the files
+    /// at the paths the old one did, as within one debrid service, so no path is renamed (ruling
+    /// 25). No title is invented for a torrent added directly to have been fetched for, and no
+    /// staging intent is left.
+    #[tokio::test]
+    async fn the_new_record_keeps_how_it_arrived_its_placements_and_its_qualities() {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        listed(&store, MediaKind::Movie, 1).await;
+        listed(&store, MediaKind::Series, 5).await;
+        let with = |q, file: FileRecord| FileRecord {
+            quality: Some(q),
+            ..file
+        };
+        let set = added_directly(
+            vec![film(1, "One", "2001"), film(2, "Two", "2002")],
+            vec![
+                with(
+                    quality(2160, 8000),
+                    film_file("Set/One.2001.mkv", 9 * GB, 1),
+                ),
+                with(quality(720, 3000), film_file("Set/Two.2002.mkv", 2 * GB, 2)),
+                beside("Set/One.Extras.mkv", GB / 2, MediaKind::Movie, 1),
+                unplaced("Set/Home.Video.mkv", GB / 4),
+            ],
+        );
+        let five = show(5, "Five", "2005");
+        let pack = TorrentRecord {
+            fetched_for: Some(FetchedFor {
+                kind: MediaKind::Series,
+                tmdb_id: 5,
+                season: Some(1),
+                episode: Some(2),
+            }),
+            ..fetched(
+                &five,
+                vec![five.clone()],
+                vec![
+                    with(
+                        quality(1080, 6000),
+                        episode_file("Five/S01E01.mkv", 2 * GB, 5, &[(1, 1)]),
+                    ),
+                    with(
+                        quality(1080, 6000),
+                        episode_file("Five/S01E02.mkv", 2 * GB, 5, &[(1, 2)]),
+                    ),
+                ],
+            )
+        };
+        let records = vec![
+            ("pack".to_string(), pack.clone()),
+            ("set".to_string(), set.clone()),
+        ];
+        let asked_for: HashSet<TitleKey> = [(MediaType::Movie, 1), (MediaType::Show, 5)].into();
+        save_state(
+            &store,
+            &MoveState {
+                waiting: plan(&records, &asked_for).items,
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut account = supplying(&[], &[]);
+        for (hash, rec) in &records {
+            account
+                .torrent_info_by_id
+                .insert(hash.clone(), listing_of(hash, rec, |path| path.to_string()));
+        }
+        let added = account.added.clone();
+        on_new_account(&mut app, account);
+        let before = crate::now_unix_secs();
+
+        assert_eq!(run_once(&app).await, 2);
+
+        assert_eq!(*added.lock().unwrap(), ["pack", "set"]);
+        for (hash, old) in [("pack", pack), ("set", set)] {
+            let new = store.get_torrent(hash.into()).await.expect("recorded");
+            assert!(new.added_at >= before, "{hash}: added at the add");
+            assert_eq!(
+                new,
+                TorrentRecord {
+                    status: OwnedStatus::Pending,
+                    added_at: new.added_at,
+                    ..old
+                },
+                "{hash}"
+            );
+        }
+        assert_eq!(
+            store.get_torrent("set".into()).await.unwrap().fetched_for,
+            None,
+            "fetched for nothing, as it was"
+        );
+        assert!(store.all_staging_intents().await.is_empty());
+    }
+
+    /// Rule 45: while the new account brings a set in, it counts as a copy coming in for every title
+    /// it holds. While it waits in the move, the jobs fetch none of them (`waiting_titles`); once
+    /// it is added, its `Pending` record holds them all, so a fetch for any of them finds it and
+    /// adds nothing.
+    #[tokio::test]
+    async fn while_it_comes_in_it_counts_for_every_title_it_holds() {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        listed(&store, MediaKind::Movie, 1).await;
+        let set = added_directly(
+            vec![
+                film(1, "One", "2001"),
+                film(2, "Two", "2002"),
+                film(3, "Three", "2003"),
+            ],
+            vec![
+                film_file("Set/One.2001.mkv", 2 * GB, 1),
+                film_file("Set/Two.2002.mkv", 2 * GB, 2),
+                film_file("Set/Three.2003.mkv", 2 * GB, 3),
+            ],
+        );
+        save_state(
+            &store,
+            &MoveState {
+                waiting: plan(
+                    &[("set".to_string(), set.clone())],
+                    &[(MediaType::Movie, 1)].into(),
+                )
+                .items,
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            waiting_titles(&store).await.unwrap(),
+            [
+                (MediaType::Movie, 1),
+                (MediaType::Movie, 2),
+                (MediaType::Movie, 3)
+            ]
+            .into()
+        );
+        let mut account = supplying(&[], &[]);
+        account.torrent_info_by_id.insert(
+            "set".into(),
+            listing_of("set", &set, |path| path.to_string()),
+        );
+        let added = account.added.clone();
+        on_new_account(&mut app, account);
+
+        assert_eq!(run_once(&app).await, 1);
+
+        let coming_in: Vec<(String, u64, OwnedStatus)> = store
+            .all_owned()
+            .await
+            .into_iter()
+            .map(|(hash, copy)| (hash, copy.request.tmdb_id, copy.status))
+            .collect();
+        let pending = |id| ("set".to_string(), id, OwnedStatus::Pending);
+        assert_eq!(coming_in, [pending(1), pending(2), pending(3)]);
+        let third = set.request_for(MediaKind::Movie, 3).unwrap();
+        assert_eq!(
+            app.engine.acquire(third).await,
+            crate::acquire::AcquireOutcome::Acquired("set".into())
+        );
+        assert_eq!(*added.lock().unwrap(), ["set"], "nothing else is added");
+    }
+
+    /// Rule 45: a torrent with no copy to check is brought over unchecked, where an earlier build
+    /// gave it up. A season pack added directly whose files all sit beside the show, no episode
+    /// read from any of them (rule 42), is asked for and recorded `Pending` as it was. Once the new
+    /// account holds all of it, `observe` marks it `Verified` with the quality of its copy
+    /// unchecked, its placements as they were, and title-checks and probes nothing. The next run
+    /// counts it brought over.
+    #[tokio::test]
+    async fn a_torrent_with_no_copy_to_check_is_brought_over_unchecked() {
+        /// A title check and a probe that fail the test when they are asked.
+        struct Unasked;
+        #[async_trait::async_trait]
+        impl TitleValidator for Unasked {
+            async fn validate(
+                &self,
+                _file: &str,
+                _torrent: &str,
+                _tmdb_id: u64,
+                _kind: MediaKind,
+                _season: Option<u32>,
+                _episode: Option<u32>,
+            ) -> TitleCheck {
+                panic!("nothing is title-checked")
+            }
+        }
+        #[async_trait::async_trait]
+        impl Prober for Unasked {
+            async fn probe(&self, _url: &str) -> Result<Vec<Track>, ProbeError> {
+                panic!("nothing is probed")
+            }
+        }
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        listed(&store, MediaKind::Series, 5).await;
+        let at_1080 = |file: FileRecord| FileRecord {
+            quality: Some(quality(1080, 6000)),
+            ..file
+        };
+        let pack = added_directly(
+            vec![show(5, "Five", "2005")],
+            vec![
+                at_1080(beside("Five/Pilot.mkv", 2 * GB, MediaKind::Series, 5)),
+                at_1080(beside("Five/Finale.mkv", 2 * GB, MediaKind::Series, 5)),
+            ],
+        );
+        let items = plan(
+            &[("pack".to_string(), pack.clone())],
+            &[(MediaType::Show, 5)].into(),
+        )
+        .items;
+        assert!(crate::acquire::requests_no_episode(&items[0].request));
+        save_state(
+            &store,
+            &MoveState {
+                waiting: items,
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut account = supplying(&[], &[]);
+        let file = |id, path: &str| TorrentFile {
+            id,
+            path: path.into(),
+            bytes: 2 * GB,
+            selected: 1,
+        };
+        account.torrent_info_by_id.insert(
+            "pack".into(),
+            TorrentInfo {
+                id: "pack".into(),
+                filename: "Five.S01".into(),
+                hash: "pack".into(),
+                status: "downloaded".into(),
+                files: vec![file(1, "Five/Pilot.mkv"), file(2, "Five/Finale.mkv")],
+                ..Default::default()
+            },
+        );
+        let added = account.added.clone();
+        app.connections.provider.set(Some(Arc::new(account)));
+        app.engine = Arc::new(crate::acquire::AcquisitionEngine::new(
+            app.provider.clone(),
+            app.scraper.clone(),
+            Arc::new(Unasked),
+            Arc::new(Unasked),
+            app.store.clone(),
+            app.config.clone(),
+        ));
+
+        assert_eq!(run_once(&app).await, 1);
+        assert_eq!(*added.lock().unwrap(), ["pack"]);
+        let recorded = store.get_torrent("pack".into()).await.unwrap();
+        assert_eq!(recorded.status, OwnedStatus::Pending);
+
+        app.engine.observe(&[listing_entry("pack")]).await;
+
+        let settled = store.get_torrent("pack".into()).await.unwrap();
+        assert_eq!(settled.status, OwnedStatus::Verified);
+        let unchecked = crate::release::QualitySummary {
+            unverified: true,
+            ..quality(1080, 6000)
+        };
+        assert_eq!(settled.quality_of(MediaKind::Series, 5), Some(&unchecked));
+        let placements = |rec: &TorrentRecord| {
+            rec.placed()
+                .unwrap()
+                .files
+                .into_iter()
+                .map(|f| (f.path, f.placement))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(placements(&settled), placements(&pack));
+        assert_eq!(run_once(&app).await, 1);
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert!(state.waiting.is_empty());
+        assert_eq!((state.brought_over, state.given_up), (1, 0));
+    }
+
+    /// An item an earlier build stored has no record, and is brought over as a torrent of the one
+    /// title its request names: its record holds that title, with the item's origin, its files
+    /// unread with the item's quality, and names nothing it was fetched for, as a film added
+    /// directly is fetched for nothing. A count of copies left in the old account that such a
+    /// state holds is read past.
+    #[tokio::test]
+    async fn an_item_stored_before_this_build_still_runs() {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        listed(&store, MediaKind::Movie, 1).await;
+        let earlier = MoveItem {
+            origin: Origin::AddedDirectly,
+            quality: Some(quality(1080, 6000)),
+            ..film_item("aaaa", 1)
+        };
+        let mut item = serde_json::to_value(&earlier).unwrap();
+        item.as_object_mut().unwrap().remove("record");
+        let state = serde_json::json!({
+            "waiting": [item],
+            "brought_over": 2,
+            "given_up": 0,
+            "several_films_left": 3,
+        });
+        store
+            .set_ui_setting(MOVE_KEY, state.to_string())
+            .await
+            .unwrap();
+        assert!(load_state(&store).await.unwrap().unwrap().waiting[0]
+            .record
+            .is_none());
+        let account = supplying(&["aaaa"], &[]);
+        let added = account.added.clone();
+        on_new_account(&mut app, account);
+
+        assert_eq!(run_once(&app).await, 1);
+
+        assert_eq!(*added.lock().unwrap(), ["aaaa"]);
+        let recorded = store.get_torrent("aaaa".into()).await.unwrap();
+        assert_eq!(
+            recorded,
+            TorrentRecord::single_title(&OwnedRecord {
+                request: earlier.request.clone(),
+                origin: Origin::AddedDirectly,
+                added_at: recorded.added_at,
+                status: OwnedStatus::Pending,
+                provides: Vec::new(),
+                quality: Some(quality(1080, 6000)),
+            })
+        );
+        assert_eq!(recorded.fetched_for, None);
+        assert_eq!(load_state(&store).await.unwrap().unwrap().brought_over, 2);
+    }
+
+    /// An item an earlier build stored for a season pack names the pack's first episode in its
+    /// request, and it comes over as that build brought it: its record is fetched for that episode,
+    /// and `observe` checks the pack by that episode's file and settles it with the episodes its
+    /// files hold.
+    #[tokio::test]
+    async fn an_item_stored_before_this_build_for_a_pack_is_checked_by_the_episode_it_names() {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        listed(&store, MediaKind::Series, 5).await;
+        let earlier = MoveItem {
+            hash: "pack".into(),
+            request: owned(MediaKind::Series, 5, Some(1), &[]).request,
+            origin: Origin::AddedDirectly,
+            provides: vec![(1, 1), (1, 2)],
+            ..MoveItem::default()
+        };
+        save_state(
+            &store,
+            &MoveState {
+                waiting: vec![earlier],
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut account = supplying(&[], &[]);
+        let episode = |id, path: &str| TorrentFile {
+            id,
+            path: path.into(),
+            bytes: 900_000_000,
+            selected: 1,
+        };
+        account.torrent_info_by_id.insert(
+            "pack".into(),
+            TorrentInfo {
+                id: "pack".into(),
+                filename: "Show.S01.1080p".into(),
+                hash: "pack".into(),
+                status: "downloaded".into(),
+                files: vec![
+                    episode(1, "/Show.S01E01.1080p.mkv"),
+                    episode(2, "/Show.S01E02.1080p.mkv"),
+                ],
+                ..Default::default()
+            },
+        );
+        on_new_account(&mut app, account);
+
+        assert_eq!(run_once(&app).await, 1);
+        let recorded = store.get_torrent("pack".into()).await.unwrap();
+        assert_eq!(
+            recorded.fetched_for,
+            Some(FetchedFor {
+                kind: MediaKind::Series,
+                tmdb_id: 5,
+                season: Some(1),
+                episode: Some(1),
+            })
+        );
+        assert_eq!(recorded.origin, Origin::AddedDirectly);
+
+        app.engine.observe(&[listing_entry("pack")]).await;
+
+        let settled = store.get_owned("pack".into()).await.unwrap();
+        assert_eq!(settled.status, OwnedStatus::Verified);
+        assert_eq!(settled.provides, [(1, 1), (1, 2)]);
+        let slot = store
+            .get_selection(crate::store::episode_slot(5, 1, 1))
+            .await
+            .expect("the first episode's slot");
+        assert_eq!(
+            (slot.hash.as_str(), slot.file_path.as_str()),
+            ("pack", "/Show.S01E01.1080p.mkv")
+        );
+    }
+
+    /// The set of [`a_set_moved_to_the_other_debrid_service_keeps_a_folder_for_each_film`], as
+    /// Real-Debrid lists a torrent's files: without its folder, each with its quality.
+    fn a_set_on_real_debrid() -> TorrentRecord {
+        let with = |q, file: FileRecord| FileRecord {
+            quality: Some(q),
+            ..file
+        };
+        added_directly(
+            vec![film(1, "One", "2001"), film(2, "Two", "2002")],
+            vec![
+                with(
+                    quality(2160, 8000),
+                    film_file("/One.2001.2160p.mkv", 9 * GB, 1),
+                ),
+                with(
+                    quality(720, 3000),
+                    film_file("/Two.2002.720p.mkv", 2 * GB, 2),
+                ),
+            ],
+        )
+    }
+
+    /// The movie folders of the tree the scan builds from `rec`, the record of the torrent `info`
+    /// lists, as it shows a torrent whose files are read (`tasks::listed_torrent`).
+    fn movie_folders(info: &TorrentInfo, rec: &TorrentRecord) -> Vec<String> {
+        let tree = crate::vfs::DebridVfs::build_placed(
+            vec![crate::vfs::ShownTorrent {
+                info: info.clone(),
+                placed: rec.placed().unwrap(),
+                fallback: rec.titles[0].metadata(),
+            }],
+            &crate::vfs::SelectionMap::new(),
+            crate::vfs::EpisodeNames::Original,
+        );
+        crate::vfs::test_support::names_in(&tree, "Movies")
+    }
+
+    /// Ruling 25: a set moved from Real-Debrid, which lists a torrent's files without its folder,
+    /// to TorBox, which lists them under it, has its files named as TorBox lists them when the add
+    /// returns the listing. Each file keeps its placement and its quality, and the tree gives each
+    /// film a folder of its own, as the old account's did.
+    #[tokio::test]
+    async fn a_set_moved_to_the_other_debrid_service_keeps_a_folder_for_each_film() {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        for id in [1, 2] {
+            listed(&store, MediaKind::Movie, id).await;
+        }
+        let set = a_set_on_real_debrid();
+        let both: HashSet<TitleKey> = [(MediaType::Movie, 1), (MediaType::Movie, 2)].into();
+        save_state(
+            &store,
+            &MoveState {
+                waiting: plan(&[("set".to_string(), set.clone())], &both).items,
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+        let torbox = listing_of("set", &set, |path| format!("Set{path}"));
+        let mut account = supplying(&[], &[]);
+        account
+            .torrent_info_by_id
+            .insert("set".into(), torbox.clone());
+        on_new_account(&mut app, account);
+
+        assert_eq!(run_once(&app).await, 1);
+
+        let moved = store.get_torrent("set".into()).await.unwrap();
+        let mut named = set.clone();
+        if let crate::torrents::Files::Read(files) = &mut named.files {
+            for file in files {
+                file.path = format!("Set{}", file.path);
+            }
+        }
+        assert_eq!(moved.files, named.files);
+        assert_eq!(moved.titles, set.titles);
+        assert_eq!(
+            movie_folders(&torbox, &moved),
+            ["One [tmdbid-1]", "Two [tmdbid-2]"]
+        );
+    }
+
+    /// Ruling 25: when the add returns no file list, as for a release the new account must fetch
+    /// first, the files are named as the new account lists them once `observe` has its listing,
+    /// before it checks and settles the torrent, and the tree then gives each film its folder.
+    #[tokio::test]
+    async fn a_moved_set_listed_only_after_the_add_is_named_as_listed_by_observe() {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        for id in [1, 2] {
+            listed(&store, MediaKind::Movie, id).await;
+        }
+        let set = a_set_on_real_debrid();
+        let both: HashSet<TitleKey> = [(MediaType::Movie, 1), (MediaType::Movie, 2)].into();
+        save_state(
+            &store,
+            &MoveState {
+                waiting: plan(&[("set".to_string(), set.clone())], &both).items,
+                ..MoveState::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut account = supplying(&[], &[]);
+        account.torrent_info_by_id.insert(
+            "set".into(),
+            TorrentInfo {
+                id: "set".into(),
+                hash: "set".into(),
+                status: "downloading".into(),
+                ..Default::default()
+            },
+        );
+        on_new_account(&mut app, account);
+        assert_eq!(run_once(&app).await, 1);
+        assert_eq!(
+            store.get_torrent("set".into()).await.unwrap().files,
+            set.files,
+            "no file list yet: nothing is named"
+        );
+
+        // The new account has fetched it and lists its files under the torrent's folder.
+        let torbox = listing_of("set", &set, |path| format!("Set{path}"));
+        let mut fetched_now = supplying(&[], &["set"]);
+        fetched_now
+            .torrent_info_by_id
+            .insert("set".into(), torbox.clone());
+        on_new_account(&mut app, fetched_now);
+        app.engine.observe(&[listing_entry("set")]).await;
+
+        let settled = store.get_torrent("set".into()).await.unwrap();
+        assert_eq!(settled.status, OwnedStatus::Verified);
+        let paths: Vec<String> = settled
+            .placed()
+            .unwrap()
+            .files
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
+        assert_eq!(paths, ["Set/One.2001.2160p.mkv", "Set/Two.2002.720p.mkv"]);
+        assert_eq!(
+            movie_folders(&torbox, &settled),
+            ["One [tmdbid-1]", "Two [tmdbid-2]"]
+        );
+    }
+
+    /// Rule 44, judged alike when the move notes a torrent and when a run looks at it again: a
+    /// torrent DMM fetched for a title that left its lists long ago, which holds a title that only
+    /// came along in it, is asked for while that title waits for the designated user in a torrent
+    /// added directly, and the run asks for it and does not give it up.
+    #[tokio::test]
+    async fn a_torrent_that_holds_a_title_waiting_in_another_is_asked_for_at_the_run() {
+        let store = Store::in_memory();
+        let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
+        store
+            .set_leaving_if_unlisted(vec![(MediaType::Movie, 1)], 5)
+            .await
+            .unwrap();
+        let one = film(1, "One", "2001");
+        let two = film(2, "Two", "2002");
+        let fetched_for_one = fetched(
+            &one,
+            vec![one.clone(), two.clone()],
+            vec![
+                film_file("X/One.2001.mkv", 2 * GB, 1),
+                film_file("X/Two.2002.mkv", 2 * GB, 2),
+            ],
+        );
+        let two_added_directly =
+            added_directly(vec![two], vec![film_file("Y/Two.2002.mkv", 2 * GB, 2)]);
+        let mut account = supplying(&[], &[]);
+        for (hash, rec) in [("x", &fetched_for_one), ("y", &two_added_directly)] {
+            store.put_torrent(hash.into(), rec.clone()).await.unwrap();
+            account
+                .torrent_info_by_id
+                .insert(hash.into(), listing_of(hash, rec, |path| path.to_string()));
+        }
+        start_against_stored(&app, new_debrid(), "acct-new".into())
+            .await
+            .unwrap();
+        let noted: Vec<(String, bool)> = load_state(&store)
+            .await
+            .unwrap()
+            .unwrap()
+            .waiting
+            .into_iter()
+            .map(|i| (i.hash, i.on_no_list))
+            .collect();
+        assert_eq!(noted, [("x".to_string(), true), ("y".to_string(), true)]);
+        let added = account.added.clone();
+        on_new_account(&mut app, account);
+
+        assert_eq!(run_once(&app).await, 2);
+
+        assert_eq!(*added.lock().unwrap(), ["x", "y"]);
+        let state = load_state(&store).await.unwrap().unwrap();
+        assert_eq!(state.given_up, 0);
+        assert_eq!(waiting(&store).await, ["x", "y"]);
+    }
+
     /// Rules 32 to 34. A release the new account supplies is added and recorded `Pending`, as a
     /// fetched copy is, with its title, its origin and the episodes it had; `observe` checks it,
     /// and once settled it counts as brought over. One the account refuses is given up at once, and
     /// one whose check fails is given up once `observe` has rejected it; neither is asked for again.
-    /// One already in the new account counts as brought over with no add. A show pack keeps its
-    /// episodes.
+    /// One already in the new account counts as brought over with no add. A show pack added
+    /// directly keeps its origin, its placements and its episodes (rule 45), and `observe` checks
+    /// it by the copy of its listed show.
     #[tokio::test]
     async fn a_run_brings_over_what_the_new_account_supplies_and_gives_up_the_rest() {
         let store = Store::in_memory();
@@ -2579,15 +3411,23 @@ mod tests {
         account.add_magnet_status.insert("refused".into(), 400);
         let (added, deleted) = (account.added.clone(), account.deleted.clone());
         on_new_account(&mut app, account);
-        let pack_record = owned(MediaKind::Series, 5, None, &[(1, 1), (1, 2)]);
-        let mut pack_item = plan(
+        // A season pack added directly, its files placed on their episodes in the old account.
+        let pack_record = TorrentRecord {
+            files: crate::torrents::Files::Read(vec![
+                episode_file("/Show.S01E01.1080p.mkv", 900_000_000, 5, &[(1, 1)]),
+                episode_file("/Show.S01E02.1080p.mkv", 900_000_000, 5, &[(1, 2)]),
+            ]),
+            ..TorrentRecord::single_title(&OwnedRecord {
+                origin: Origin::AddedDirectly,
+                ..owned(MediaKind::Series, 5, None, &[])
+            })
+        };
+        let pack_item = plan(
             &[("pack".to_string(), pack_record.clone())],
-            &HashSet::new(),
-            &HashSet::new(),
+            &[(MediaType::Show, 5)].into(),
         )
         .items
         .remove(0);
-        pack_item.origin = Origin::AddedDirectly;
         let film_quality = crate::release::QualitySummary {
             resolution: 1080,
             source_tier: 3,
@@ -2639,6 +3479,11 @@ mod tests {
         let recorded_pack = store.get_owned("pack".into()).await.unwrap();
         assert_eq!(recorded_pack.provides, [(1, 1), (1, 2)]);
         assert_eq!(recorded_pack.origin, Origin::AddedDirectly);
+        assert_eq!(
+            store.get_torrent("pack".into()).await.unwrap().files,
+            pack_record.files,
+            "the placements its old record held"
+        );
         assert!(
             store.get_owned("held".into()).await.is_none(),
             "left to the mirror"
@@ -2753,7 +3598,8 @@ mod tests {
 
     /// A busy provider (TorBox at its active-download limit) ends the run with the release still
     /// waiting, neither brought over nor given up; a release whose title is on no list now is given
-    /// up without being asked for, and so is one whose show request names no episode.
+    /// up without being asked for, and so is an item an earlier build stored whose show request
+    /// names no episode.
     #[tokio::test]
     async fn a_busy_account_ends_the_run_and_a_release_no_list_wants_is_given_up() {
         let store = Store::in_memory();
@@ -3490,9 +4336,9 @@ mod tests {
         let mut app = app_on(store.clone(), Arc::new(MockProvider::default()), None).await;
         on_new_account(&mut app, supplying(&["h"], &[]));
         let reads = RunReads {
-            owned: HashMap::new(),
+            records: HashMap::new(),
             listed: HashSet::from([(MediaType::Movie, 1)]),
-            leaving: HashSet::new(),
+            waits: BTreeSet::new(),
             present: HashSet::new(),
         };
         let per_commit = crate::store::fail_writes::syncs_per_commit(&store, &switch).await;

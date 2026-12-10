@@ -55,8 +55,9 @@ pub(crate) const CONFIRMATION_GONE: &str = "That confirmation can no longer be u
 /// Rules 30 to 35, in the order a move does them, for the debrid service whose name is `label`.
 pub(crate) fn account_move_points(label: &str) -> [String; 6] {
     [
-        "DMM notes every copy in the library: its release, its title and the episodes it holds. \
-         A copy of a title that is leaving is not noted, so it is not brought over."
+        "DMM notes each release in the library once, with what it holds, so a set is one release. \
+         It notes a release while a title it holds is on a list or about to go on one; any other \
+         release, such as one whose titles are all leaving, is not brought over."
             .to_string(),
         "It then forgets the copies in the present account and switches to the new one, in one \
          step. From then on the library is what the new account holds, and the present account is \
@@ -64,11 +65,13 @@ pub(crate) fn account_move_points(label: &str) -> [String; 6] {
             .to_string(),
         format!(
             "It asks the new account for each noted release in turn, as fast as {label} allows. \
-             A release the new account supplies is checked like any release that is fetched, and \
-             takes the place the old copy had: the same title and the same episodes."
+             A release the new account supplies takes the place it had, with the same titles, \
+             episodes and quality, and is checked like any release that is fetched. One with \
+             nothing to check it by, such as a season whose file names give no episode, is \
+             brought over without a check."
         ),
-        "A release the new account cannot supply is given up. If its title is on a list, another \
-         release of it is searched for, as for any listed title the library lacks."
+        "A release the new account cannot supply is given up. For each title it held that is on \
+         a list, another release is searched for, as for any listed title the library lacks."
             .to_string(),
         "Whatever the new account already holds joins the library, as a copy added at the debrid \
          service does."
@@ -78,42 +81,6 @@ pub(crate) fn account_move_points(label: &str) -> [String; 6] {
          back."
             .to_string(),
     ]
-}
-
-/// On the confirmation of a move: the `n` copies that hold several films the move leaves in the
-/// present account (`account_move::plan`), and what the admin can do about them. `None` for none.
-pub(crate) fn several_films_to_confirm(n: u32) -> Option<String> {
-    match n {
-        0 => None,
-        1 => Some(
-            "The library holds 1 copy that holds several films. The move does not bring it over: \
-             it stays in the present account, and you can add it to the new account by hand, \
-             where DMM takes it up as it takes up anything already in an account."
-                .to_string(),
-        ),
-        n => Some(format!(
-            "The library holds {n} copies that each hold several films. The move does not bring \
-             them over: they stay in the present account, and you can add them to the new account \
-             by hand, where DMM takes them up as it takes up anything already in an account."
-        )),
-    }
-}
-
-/// On the move's line of the Settings page: the `n` copies that hold several films the move left
-/// in the old account (`MoveState::several_films_left`). `None` for none.
-pub(crate) fn several_films_left_behind(n: u32) -> Option<String> {
-    match n {
-        0 => None,
-        1 => Some(
-            "1 copy that holds several films was not brought over: it stays in the old account, \
-             and you can add it to the new account by hand."
-                .to_string(),
-        ),
-        n => Some(format!(
-            "{n} copies that hold several films were not brought over: they stay in the old \
-             account, and you can add them to the new account by hand."
-        )),
-    }
 }
 
 /// How the service came to call a change a move.
@@ -610,20 +577,7 @@ pub(super) async fn save_connection(
             };
             show(ctx, status, None, Some(refused)).await
         }
-        Outcome::Move(change) => {
-            // A move to another account leaves the copies that hold several films behind, and the
-            // confirmation says how many (`account_move::plan`).
-            let several_films = match change.as_ref() {
-                PendingChange::Account { .. } => {
-                    match crate::account_move::several_films_left_out(&ctx.app.store).await {
-                        Ok(n) => n,
-                        Err(e) => return not_saved(ctx, group, &e),
-                    }
-                }
-                PendingChange::Server { .. } => 0,
-            };
-            confirmation(ctx, *change, several_films)
-        }
+        Outcome::Move(change) => confirmation(ctx, *change),
         Outcome::Failed(e) => not_saved(ctx, group, &e),
     }
 }
@@ -1042,11 +996,9 @@ fn decide_jellyfin(
 }
 
 /// The page that asks the admin to confirm `change`, a move: what it is, what it does (rules 30
-/// to 35 for an account, 37 to 43 for a server), how many copies that hold several films a move to
-/// another account leaves behind (`several_films`) when there are any, a form that sends only the
-/// id the change is held under, and a way back. Nothing has been saved.
-fn confirmation(ctx: &Ctx, change: PendingChange, several_films: u32) -> Response<Body> {
-    let left_behind = several_films_to_confirm(several_films);
+/// to 35 for an account, 37 to 43 for a server), a form that sends only the id the change is held
+/// under, and a way back. Nothing has been saved.
+fn confirmation(ctx: &Ctx, change: PendingChange) -> Response<Body> {
     let (heading, lead, points, go, stay) = match &change {
         PendingChange::Account { kind, basis, .. } => {
             let label = provider_label(*kind);
@@ -1092,9 +1044,6 @@ fn confirmation(ctx: &Ctx, change: PendingChange, several_films: u32) -> Respons
                         @for point in &points {
                             li { (point) }
                         }
-                    }
-                    @if let Some(left_behind) = &left_behind {
-                        p.caution { (left_behind) }
                     }
                     // Confirming can wait on the library or on Jellyfin (finding 6).
                     form method="post" action=(CONFIRM) data-busy="Moving…" {
@@ -1463,14 +1412,24 @@ mod tests {
         let points = account_move_points("TorBox");
         assert_eq!(
             points[0],
-            "DMM notes every copy in the library: its release, its title and the episodes it \
-             holds. A copy of a title that is leaving is not noted, so it is not brought over."
+            "DMM notes each release in the library once, with what it holds, so a set is one \
+             release. It notes a release while a title it holds is on a list or about to go on \
+             one; any other release, such as one whose titles are all leaving, is not brought \
+             over."
         );
         assert_eq!(
             points[2],
             "It asks the new account for each noted release in turn, as fast as TorBox allows. A \
-             release the new account supplies is checked like any release that is fetched, and \
-             takes the place the old copy had: the same title and the same episodes."
+             release the new account supplies takes the place it had, with the same titles, \
+             episodes and quality, and is checked like any release that is fetched. One with \
+             nothing to check it by, such as a season whose file names give no episode, is \
+             brought over without a check."
+        );
+        assert_eq!(
+            points[3],
+            "A release the new account cannot supply is given up. For each title it held that is \
+             on a list, another release is searched for, as for any listed title the library \
+             lacks."
         );
         assert_eq!(
             points[4],
@@ -1643,97 +1602,58 @@ mod tests {
         assert_eq!(f.app.connections.account_changes(), 0);
     }
 
-    /// Identify the copy `hash` as a release that holds two films, each of feature size.
-    async fn holds_several_films(store: &Store, hash: &str) {
-        let video = |id, name: &str| crate::rd_client::TorrentFile {
-            id,
-            path: format!("/{name}.2001.1080p.mkv"),
-            bytes: 900_000_000,
-            selected: 1,
-        };
-        let info = crate::rd_client::TorrentInfo {
-            id: hash.into(),
-            hash: hash.into(),
-            filename: "Films.1-2".into(),
-            status: "downloaded".into(),
-            files: vec![video(1, "Film.One"), video(2, "Film.Two")],
-            ..Default::default()
-        };
-        let metadata = crate::vfs::MediaMetadata {
-            title: "Film".into(),
-            year: Some("2001".into()),
-            media_type: crate::vfs::MediaType::Movie,
-            external_id: Some("tmdb:1".into()),
-        };
-        store
-            .put_matches(vec![(hash.into(), info, metadata)])
-            .await
-            .unwrap();
+    /// A set of two films in the library, added at the debrid service directly, as the record of
+    /// `hash`, with its files placed.
+    async fn holds_a_set(store: &Store, hash: &str) {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let set = added_directly(
+            vec![film(2, "Film Two", "2002"), film(3, "Film Three", "2003")],
+            vec![
+                film_file("/Film.Two.2002.1080p.mkv", 900_000_000, 2),
+                film_file("/Film.Three.2003.1080p.mkv", 900_000_000, 3),
+            ],
+        );
+        store.put_torrent(hash.to_string(), set).await.unwrap();
     }
 
-    /// C-I1 of the final review: the confirmation of a move says how many copies that hold
-    /// several films the move leaves in the present account, and that the admin can add them to
-    /// the new account by hand. Once the move is made, its line on the Settings page gives the
-    /// count, in the singular for one. A library with no such copy hears nothing of them on either
-    /// page. Neither page uses the words the pages avoid.
+    /// Rule 43: a move brings a set over as it brings any torrent, once, so neither its
+    /// confirmation nor its line on the Settings page counts copies left in the present account,
+    /// and the set waits in the move as one release. Neither page uses the words the pages avoid.
     #[tokio::test]
-    async fn a_move_says_how_many_copies_of_several_films_it_leaves_out() {
-        let several = "The library holds 2 copies that each hold several films. The move does not \
-                       bring them over: they stay in the present account, and you can add them to \
-                       the new account by hand, where DMM takes them up as it takes up anything \
-                       already in an account.";
+    async fn a_move_of_a_library_that_holds_a_set_counts_no_copy_left_behind() {
         let f = fixture_with(&connected()).await;
         let _fakes = Fakes::start(&f).await;
-        for hash in ["aaaa", "bbbb"] {
-            own(&f.store, hash).await;
-            holds_several_films(&f.store, hash).await;
-        }
-        own(&f.store, "cccc").await;
+        holds_a_set(&f.store, "aaaa").await;
+        own(&f.store, "bbbb").await;
         let resp = f
             .post("/ui/settings/debrid", "provider=torbox&token=tok-other")
             .await;
         let body = body_text(resp).await;
-        assert!(body.contains(several), "{body}");
+        assert!(
+            body.contains("<h1>Move the library to another account?</h1>"),
+            "{body}"
+        );
+        assert!(!body.contains("several films"), "{body}");
+        assert!(!body.contains("bring it over"), "{body}");
         assert_page_wording(&body);
         let resp = f.post(CONFIRM, &format!("move={}", move_id(&body))).await;
         assert_eq!(location(&resp), "/ui/settings?saved=debrid");
-        let (_, body) = f.get(location(&resp)).await;
-        assert!(
-            body.contains(
-                "2 copies that hold several films were not brought over: they stay in the old \
-                 account, and you can add them to the new account by hand."
-            ),
-            "{body}"
-        );
-        assert_page_wording(&body);
-        let finished = crate::account_move::MoveState {
-            several_films_left: 1,
-            ..Default::default()
-        };
-        crate::account_move::save_state(&f.store, &finished)
+        let state = crate::account_move::load_state(&f.store)
             .await
+            .unwrap()
             .unwrap();
-        let (_, body) = f.get("/ui/settings").await;
+        let waiting: Vec<&str> = state.waiting.iter().map(|i| i.hash.as_str()).collect();
+        assert_eq!(waiting, ["aaaa", "bbbb"], "the set waits once");
+        let (_, body) = f.get(location(&resp)).await;
         assert!(
             body.contains(
-                "1 copy that holds several films was not brought over: it stays in the old \
-                 account, and you can add it to the new account by hand."
+                "The library is moving to the new account: 0 brought over, 0 given up and 2 \
+                 still waiting.</p>"
             ),
             "{body}"
         );
-
-        let f = fixture_with(&connected()).await;
-        let _fakes = Fakes::start(&f).await;
-        own(&f.store, "aaaa").await;
-        let resp = f
-            .post("/ui/settings/debrid", "provider=torbox&token=tok-other")
-            .await;
-        let body = body_text(resp).await;
         assert!(!body.contains("several films"), "{body}");
-        let resp = f.post(CONFIRM, &format!("move={}", move_id(&body))).await;
-        let (_, body) = f.get(location(&resp)).await;
-        assert!(body.contains(r#"id="move""#), "{body}");
-        assert!(!body.contains("several films"), "{body}");
+        assert_page_wording(&body);
     }
 
     /// The id the confirmation on `body` sends.

@@ -1,6 +1,7 @@
 //! The record of a torrent: how it arrived, the titles it holds and what each of its video files
 //! is a copy of, with the view of a torrent as one title's copy (`TorrentRecord::copy_of`).
 
+use crate::rd_client::{TorrentFile, TorrentInfo};
 use crate::release::QualitySummary;
 use crate::scraper::MediaKind;
 use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus};
@@ -43,9 +44,9 @@ pub struct HeldTitle {
 }
 
 /// The title, and for a show the episode, DMM fetched the torrent for (rule 6). For a torrent added
-/// directly, only the episode a stored request named: an account move writes one, so that
-/// `observe` checks a pack by the file of its first episode. Whether DMM fetched a torrent is read
-/// from [`TorrentRecord::origin`], never from this.
+/// directly, only the episode a stored request named: an item an earlier build stored for an
+/// account move names one, so that `observe` checks a pack by the file of its first episode.
+/// Whether DMM fetched a torrent is read from [`TorrentRecord::origin`], never from this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FetchedFor {
     pub kind: MediaKind,
@@ -108,8 +109,8 @@ pub struct TorrentRecord {
     /// `Pending` until `observe` settles the torrent.
     pub status: OwnedStatus,
     /// What DMM fetched the torrent for, kept once it has settled. For a torrent added directly,
-    /// only the episode a stored request named (an account move writes one). Whether DMM fetched
-    /// the torrent is read from `origin`, never from this field.
+    /// only the episode a stored request named (an item an earlier build stored for an account move
+    /// names one). Whether DMM fetched the torrent is read from `origin`, never from this field.
     #[serde(default)]
     pub fetched_for: Option<FetchedFor>,
     /// The torrent is shown and counts for nothing (rule 7): no rule fetches less because of it,
@@ -353,8 +354,8 @@ impl TorrentRecord {
     /// The record of a torrent that holds the one title `rec` names, its files not read yet:
     /// `Unread` holds `rec`'s episodes and quality. The request gives `fetched_for` when the copy
     /// was fetched, and also when it names a season or an episode, so the copy of the title gives
-    /// back the request it was written with (a moved pack added directly is checked by the episode
-    /// its request names).
+    /// back the request it was written with (a pack added directly that an account move of an
+    /// earlier build noted is checked by the episode its request names).
     pub fn single_title(rec: &OwnedRecord) -> TorrentRecord {
         let req = &rec.request;
         let names_an_episode = req.season.is_some() || req.episode.is_some();
@@ -390,6 +391,96 @@ impl TorrentRecord {
         }
     }
 
+    /// Ruling 25: name the read files as `info`, a debrid service's listing of the torrent, lists
+    /// them. Each is matched by its path, else by its name and size, the closest pairs of a recorded
+    /// and a listed file first ([`closeness`]), the exact paths first of all and each listed file
+    /// to one recorded file at most. A matched file takes the listed path and keeps its placement
+    /// and quality; one the listing does not hold is dropped with its placement, as a file no longer
+    /// listed is (rule 16), and a title no file left is placed on or beside goes with it. A listing
+    /// with no video file changes nothing. When the listing holds none of the files, or none of
+    /// those it holds is placed on or beside a title, they become unread, holding what the copy of
+    /// the record's one title had, so the scan places the listed files afresh (rule 9) while the
+    /// record keeps its titles. Returns whether anything changed.
+    pub fn name_files_as_listed(&mut self, info: &TorrentInfo) -> bool {
+        let Files::Read(files) = &self.files else {
+            return false;
+        };
+        if !info
+            .files
+            .iter()
+            .any(|f| crate::vfs::is_video_file(&f.path))
+        {
+            return false;
+        }
+        let mut taken = vec![false; info.files.len()];
+        let mut listed_at: Vec<Option<usize>> = vec![None; files.len()];
+        for (at, file) in listed_at.iter_mut().zip(files) {
+            if let Some(i) = info.files.iter().position(|l| l.path == file.path) {
+                if !taken[i] {
+                    taken[i] = true;
+                    *at = Some(i);
+                }
+            }
+        }
+        // Every pair of a file still unmatched and a listed file still free of one name and size,
+        // the closest paired first, so neither the record's order nor the listing's decides.
+        let mut pairs: Vec<((std::cmp::Reverse<usize>, usize), usize, usize)> = Vec::new();
+        for (k, file) in files.iter().enumerate() {
+            if listed_at[k].is_some() {
+                continue;
+            }
+            for (i, listed) in info.files.iter().enumerate() {
+                if taken[i] || listed.bytes != file.bytes {
+                    continue;
+                }
+                if let Some(key) = closeness(&listed.path, &file.path) {
+                    pairs.push((key, k, i));
+                }
+            }
+        }
+        pairs.sort();
+        for (_, k, i) in pairs {
+            if listed_at[k].is_none() && !taken[i] {
+                taken[i] = true;
+                listed_at[k] = Some(i);
+            }
+        }
+        let named: Vec<FileRecord> = files
+            .iter()
+            .zip(&listed_at)
+            .filter_map(|(file, at)| {
+                at.map(|i| FileRecord {
+                    path: info.files[i].path.clone(),
+                    ..file.clone()
+                })
+            })
+            .collect();
+        if named == *files {
+            return false;
+        }
+        if !named.iter().any(|f| placed_title(&f.placement).is_some()) {
+            let (episodes, quality) = match self.titles.as_slice() {
+                [only] => (
+                    match only.kind {
+                        MediaKind::Series => self.episodes_of(only.tmdb_id),
+                        MediaKind::Movie => Vec::new(),
+                    },
+                    self.quality_of(only.kind, only.tmdb_id).cloned(),
+                ),
+                _ => (Vec::new(), None),
+            };
+            self.files = Files::Unread { episodes, quality };
+            return true;
+        }
+        self.titles.retain(|t| {
+            named
+                .iter()
+                .any(|f| placed_title(&f.placement) == Some((t.kind, t.tmdb_id)))
+        });
+        self.files = Files::Read(named);
+        true
+    }
+
     /// Its read files; none while they are unread.
     fn read_files(&self) -> &[FileRecord] {
         match &self.files {
@@ -403,6 +494,63 @@ impl TorrentRecord {
     fn only_title_is(&self, kind: MediaKind, tmdb_id: u64) -> bool {
         matches!(self.titles.as_slice(), [only] if only.is(kind, tmdb_id))
     }
+}
+
+/// The title a file of this placement is a copy of or belongs beside, as `(kind, TMDB id)`; none
+/// for a file that is a copy of nothing and belongs beside no title.
+fn placed_title(placement: &Placement) -> Option<(MediaKind, u64)> {
+    match placement {
+        Placement::Film { tmdb_id } => Some((MediaKind::Movie, *tmdb_id)),
+        Placement::Episodes { tmdb_id, .. } => Some((MediaKind::Series, *tmdb_id)),
+        Placement::Nothing { beside } => beside.map(|t| (t.kind, t.tmdb_id)),
+    }
+}
+
+/// The file of `info` that is a record's file at `path`, of `bytes` ([`matching_file`]): the one
+/// listed at that path, else one of the same name and size, since another debrid service lists the
+/// same torrent's files under other folders (Real-Debrid without the torrent's own folder, TorBox
+/// with it).
+pub(crate) fn listed_file<'a>(
+    info: &'a TorrentInfo,
+    path: &str,
+    bytes: u64,
+) -> Option<&'a TorrentFile> {
+    matching_file(info, path, bytes).map(|i| &info.files[i])
+}
+
+/// The index of the listed file of `info` that is a record's file at `path`, of `bytes`: the one
+/// listed at that path, else, of the files of that name and size, the closest ([`closeness`]), the
+/// first in the listing's order of those as close. So two episodes of one file name and size in two
+/// seasons' folders are each found under their own folder, whatever order the listing gives them
+/// in, and a file at the torrent's root is not taken for one of its name in a folder.
+fn matching_file(info: &TorrentInfo, path: &str, bytes: u64) -> Option<usize> {
+    if let Some(i) = info.files.iter().position(|f| f.path == path) {
+        return Some(i);
+    }
+    info.files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.bytes == bytes)
+        .filter_map(|(i, f)| closeness(&f.path, path).map(|key| (key, i)))
+        .min()
+        .map(|(_, i)| i)
+}
+
+/// How close the listed path `listed` is to the recorded path `recorded` of a file of the same
+/// size, as a key that sorts the closest first: the trailing path components the two share, the
+/// file's name first, the more the closer; then how many components their depths differ by, the
+/// fewer the closer. `None` when their file names differ.
+fn closeness(listed: &str, recorded: &str) -> Option<(std::cmp::Reverse<usize>, usize)> {
+    let shared = listed
+        .rsplit('/')
+        .zip(recorded.rsplit('/'))
+        .take_while(|(a, b)| a == b)
+        .count();
+    let depth_gap = listed
+        .split('/')
+        .count()
+        .abs_diff(recorded.split('/').count());
+    (shared > 0).then_some((std::cmp::Reverse(shared), depth_gap))
 }
 
 /// Every copy the records give, each with its torrent's hash: a torrent that holds several titles
@@ -750,8 +898,8 @@ mod tests {
             provides: vec![(2, 5)],
             quality: Some(quality(720, 3000)),
         };
-        // A pack added directly that an account move brought over: its request names the pack's
-        // first episode, by which `observe` checks it.
+        // A pack added directly that an account move of an earlier build noted: its request names
+        // the pack's first episode, by which `observe` checks it.
         let moved_pack = OwnedRecord {
             request: AcquireRequest {
                 season: Some(1),
@@ -1003,6 +1151,253 @@ mod tests {
             vec![skyfall_file(), unplaced("Home.Video.mkv", 300)],
         );
         assert!(with_a_home_video.holds_unplaced_file());
+    }
+
+    /// A debrid service's listing of a torrent's `files`, `(path, bytes)`, each selected.
+    fn listing(files: &[(&str, u64)]) -> TorrentInfo {
+        TorrentInfo {
+            files: (1u32..)
+                .zip(files)
+                .map(|(id, (path, bytes))| TorrentFile {
+                    id,
+                    path: path.to_string(),
+                    bytes: *bytes,
+                    selected: 1,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Ruling 25: a record a move brought from Real-Debrid, which lists a torrent's files without
+    /// its folder, takes the paths TorBox lists them under, each file matched by its name and its
+    /// size, with its placement and its quality. Of two files with one name and size, each takes
+    /// a listed file of its own. Listed at the same paths, nothing changes.
+    #[test]
+    fn a_record_takes_the_paths_the_new_listing_gives_its_files() {
+        let with = |q, f: FileRecord| FileRecord {
+            quality: Some(q),
+            ..f
+        };
+        let mut rec = added_directly(
+            vec![
+                film(37724, "Skyfall", "2012"),
+                film(10764, "Quantum of Solace", "2008"),
+            ],
+            vec![
+                with(quality(2160, 8000), film_file("/Skyfall.mkv", 9_000, 37724)),
+                with(quality(720, 3000), film_file("/Quantum.mkv", 7_000, 10764)),
+                beside("/Extras/Clip.mkv", 800, MediaKind::Movie, 37724),
+                beside("/More/Clip.mkv", 800, MediaKind::Movie, 37724),
+            ],
+        );
+        let torbox = listing(&[
+            ("Bond/Quantum.mkv", 7_000),
+            ("Bond/Skyfall.mkv", 9_000),
+            ("Bond/Extras/Clip.mkv", 800),
+            ("Bond/More/Clip.mkv", 800),
+        ]);
+
+        assert!(rec.name_files_as_listed(&torbox));
+
+        let named = added_directly(
+            rec.titles.clone(),
+            vec![
+                with(
+                    quality(2160, 8000),
+                    film_file("Bond/Skyfall.mkv", 9_000, 37724),
+                ),
+                with(
+                    quality(720, 3000),
+                    film_file("Bond/Quantum.mkv", 7_000, 10764),
+                ),
+                beside("Bond/Extras/Clip.mkv", 800, MediaKind::Movie, 37724),
+                beside("Bond/More/Clip.mkv", 800, MediaKind::Movie, 37724),
+            ],
+        );
+        assert_eq!(rec, named);
+        assert!(
+            !rec.name_files_as_listed(&torbox),
+            "named as listed already"
+        );
+        assert_eq!(rec, named);
+    }
+
+    /// Ruling 25 with two files of one name and size in different folders, as the episodes of two
+    /// seasons can be: each is matched to the listed file under the same folders, whatever order
+    /// the new listing gives them in, and keeps its own placement and quality. `listed_file`, which
+    /// finds one file at a time, finds each its own too.
+    #[test]
+    fn files_of_one_name_and_size_are_told_apart_by_their_folders() {
+        let with = |q, f: FileRecord| FileRecord {
+            quality: Some(q),
+            ..f
+        };
+        let mut rec = added_directly(
+            vec![show(1396, "Breaking Bad", "2008")],
+            vec![
+                with(
+                    quality(1080, 6000),
+                    episode_file("/S01/E01.mkv", 2_000, 1396, &[(1, 1)]),
+                ),
+                with(
+                    quality(720, 3000),
+                    episode_file("/S02/E01.mkv", 2_000, 1396, &[(2, 1)]),
+                ),
+            ],
+        );
+        let torbox = listing(&[("Show/S02/E01.mkv", 2_000), ("Show/S01/E01.mkv", 2_000)]);
+        for (recorded, listed) in [
+            ("/S01/E01.mkv", "Show/S01/E01.mkv"),
+            ("/S02/E01.mkv", "Show/S02/E01.mkv"),
+        ] {
+            assert_eq!(
+                listed_file(&torbox, recorded, 2_000).map(|f| f.path.as_str()),
+                Some(listed)
+            );
+        }
+
+        assert!(rec.name_files_as_listed(&torbox));
+
+        assert_eq!(
+            rec.files,
+            Files::Read(vec![
+                with(
+                    quality(1080, 6000),
+                    episode_file("Show/S01/E01.mkv", 2_000, 1396, &[(1, 1)]),
+                ),
+                with(
+                    quality(720, 3000),
+                    episode_file("Show/S02/E01.mkv", 2_000, 1396, &[(2, 1)]),
+                ),
+            ])
+        );
+    }
+
+    /// Ruling 25 with two files of one name and size, one at the torrent's root and one in a
+    /// folder, both sharing only their name with the folder-less path the other service gives the
+    /// root file: the closest paths are paired first, so the file in the folder takes the listed
+    /// file under that folder and the root file the one at the root, whatever order the record and
+    /// the listing give them in. `listed_file` finds each its own too.
+    #[test]
+    fn the_closest_paths_are_paired_first() {
+        let mut rec = added_directly(
+            vec![film(37724, "Skyfall", "2012")],
+            vec![
+                film_file("/Skyfall.mkv", 9_000, 37724),
+                beside("/Extras/Skyfall.mkv", 9_000, MediaKind::Movie, 37724),
+            ],
+        );
+        let torbox = listing(&[
+            ("Bond/Extras/Skyfall.mkv", 9_000),
+            ("Bond/Skyfall.mkv", 9_000),
+        ]);
+        for (recorded, listed) in [
+            ("/Skyfall.mkv", "Bond/Skyfall.mkv"),
+            ("/Extras/Skyfall.mkv", "Bond/Extras/Skyfall.mkv"),
+        ] {
+            assert_eq!(
+                listed_file(&torbox, recorded, 9_000).map(|f| f.path.as_str()),
+                Some(listed)
+            );
+        }
+
+        assert!(rec.name_files_as_listed(&torbox));
+
+        assert_eq!(
+            rec.files,
+            Files::Read(vec![
+                film_file("Bond/Skyfall.mkv", 9_000, 37724),
+                beside("Bond/Extras/Skyfall.mkv", 9_000, MediaKind::Movie, 37724),
+            ])
+        );
+    }
+
+    /// A record whose only files the new listing holds are placed on nothing and beside no title
+    /// would hold no title once the others went: its files become unread instead, and it keeps its
+    /// titles, as when the listing holds none of its files.
+    #[test]
+    fn a_record_whose_listed_files_hold_no_title_has_them_read_afresh() {
+        let skyfall = film(37724, "Skyfall", "2012");
+        let mut rec = added_directly(
+            vec![skyfall.clone()],
+            vec![
+                FileRecord {
+                    quality: Some(quality(1080, 6000)),
+                    ..film_file("/Skyfall.mkv", 9_000, 37724)
+                },
+                unplaced("/Home.Video.mkv", 300),
+            ],
+        );
+
+        assert!(rec.name_files_as_listed(&listing(&[("Bond/Home.Video.mkv", 300)])));
+
+        assert_eq!(rec.titles, vec![skyfall]);
+        assert_eq!(
+            rec.files,
+            Files::Unread {
+                episodes: vec![],
+                quality: Some(quality(1080, 6000)),
+            }
+        );
+    }
+
+    /// Ruling 25: a recorded file the new listing does not hold is dropped with its placement, as a
+    /// file no longer listed is (rule 16), and a title no file left holds goes with it; the other
+    /// files keep theirs. A listing with no video file in it changes nothing.
+    #[test]
+    fn a_recorded_file_the_new_listing_does_not_hold_is_dropped() {
+        let mut rec = added_directly(
+            vec![
+                film(37724, "Skyfall", "2012"),
+                film(10764, "Quantum of Solace", "2008"),
+            ],
+            vec![
+                film_file("/Skyfall.mkv", 9_000, 37724),
+                film_file("/Quantum.mkv", 7_000, 10764),
+            ],
+        );
+        let as_it_was = rec.clone();
+        assert!(!rec.name_files_as_listed(&listing(&[("Bond/Bond.nfo", 1)])));
+        assert_eq!(rec, as_it_was, "a listing with no video changes nothing");
+
+        assert!(rec.name_files_as_listed(&listing(&[("Bond/Skyfall.mkv", 9_000)])));
+
+        assert_eq!(
+            rec,
+            added_directly(
+                vec![film(37724, "Skyfall", "2012")],
+                vec![film_file("Bond/Skyfall.mkv", 9_000, 37724)],
+            )
+        );
+    }
+
+    /// A record none of whose files the new listing holds keeps its titles, and its files become
+    /// unread, so the scan places what is listed afresh (rule 9) and the torrent is never left
+    /// holding nothing; the copy of its one title keeps its episodes and quality meanwhile. A
+    /// record whose files are unread has no paths to name.
+    #[test]
+    fn a_record_none_of_whose_files_is_listed_has_them_read_afresh() {
+        let bb = show(1396, "Breaking Bad", "2008");
+        let mut rec = added_directly(
+            vec![bb.clone()],
+            vec![FileRecord {
+                quality: Some(quality(1080, 6000)),
+                ..episode_file("/BB.S01E01.mkv", 2_000, 1396, &[(1, 1)])
+            }],
+        );
+
+        assert!(rec.name_files_as_listed(&listing(&[("Other/Film.mkv", 5_000)])));
+
+        assert_eq!(rec.titles, vec![bb]);
+        assert_eq!(
+            rec.files,
+            Files::Unread {
+                episodes: vec![(1, 1)],
+                quality: Some(quality(1080, 6000)),
+            }
+        );
+        assert!(!rec.name_files_as_listed(&listing(&[("Other/Film.mkv", 5_000)])));
     }
 
     /// Rule 7: a torrent that counts for nothing is shown and is no title's copy.

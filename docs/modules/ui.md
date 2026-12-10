@@ -536,7 +536,7 @@ A secret's field shows no value whatever `values` gives, so neither a stored nor
 A switch's or a tick's box stands level with the first line of its words, also when they wrap, and the words of a refused one are in the problem colour.
 Since the stylesheet draws the box (finding 35 of the follow-up), a refused box takes the refused control's edge and outline too, as a refused text box does, 5.89 to 1 against the page in light and 6.95 in dark; the words were the one mark while the box was the browser's own and had no edge to mark.
 That outline gives way to the focus ring when the control has the keyboard's focus (`:not(:focus-visible)`), so a refused field the keyboard reaches shows the two-pixel ring in the accent that every control shows, its edge still in the problem colour (finding 9).
-`.caution` gives a note of caution its colour and size wherever it stands: beside a field, above a group, on setup's connections screen and on a confirmation page.
+`.caution` gives a note of caution its colour and size wherever it stands: beside a field, above a group and on setup's connections screen.
 `.settings` draws each group of the Settings page as a box and spaces the list on a confirmation page.
 `sending_each_form_back_as_the_page_drew_it_changes_nothing` reads each form's controls out of the page, sends them back, and finds the stored record unchanged, so the page, the record and the form functions name every field alike; each connection's form then says nothing changed and tests nothing.
 
@@ -605,10 +605,9 @@ The page answers 200 with a page that asks the admin to confirm it: "Move the li
 The sentence says what the service knows where the record names the account or the server: "This token belongs to another account than the one the library is in now, so saving it moves the library to the TorBox account it belongs to." or "This address and key lead to another Jellyfin server than the one DMM uses now, so saving them moves DMM to that server."
 Where the record names none and the service only infers the move, the sentence says what it found instead: "DMM has no record of which account the library is in, and the TorBox account this token belongs to holds half of the library's copies or fewer, so saving it moves the library to that account." or "DMM has no record of which Jellyfin server it uses now, so it cannot tell whether this address and key lead to the same one, and saving them moves DMM to the server they lead to." (`a_confirmation_says_what_the_service_found_where_it_infers_a_move`).
 Each ends "Nothing has been saved yet.", and none shows an id.
-A move to another account leaves in the present account each film's copy whose release holds several films (`account_move::plan`), so when the library holds any, a sentence after the list says how many, for example: "The library holds 2 copies that each hold several films. The move does not bring them over: they stay in the present account, and you can add them to the new account by hand, where DMM takes them up as it takes up anything already in an account." (`account_move::several_films_left_out`; a store read that fails answers as a save that failed does).
-A library with no such copy hears nothing of them (`a_move_says_how_many_copies_of_several_films_it_leaves_out`).
+A move to another account brings a set over as it brings any other copy, once (rule 43 of the torrent-holds-files design), so the page says nothing of copies of several films (`a_move_of_a_library_that_holds_a_set_counts_no_copy_left_behind`).
 Its form sends only an id, `move`, and the page holds neither the token nor the key, nor an account or a server id.
-Its button, "Move the library" or "Move to this server", is the page's one filled button, in the accent, since a move deletes nothing, and its sentence about copies that hold several films is in the caution colour.
+Its button, "Move the library" or "Move to this server", is the page's one filled button, in the accent, since a move deletes nothing.
 `PendingMoves`, on the UI service, holds the change under that id in memory: a random 64-hex-character id (`auth::new_token`), bound to the admin who made it, usable once, gone after ten minutes or a restart, never stored or logged, with a `Debug` that shows no secret and no id (`a_move_waits_for_its_admins_confirmation_once_and_for_ten_minutes`).
 An admin holds one at a time: a new move replaces the one they held.
 Each new move held, and each confirmation sent with an id, first drops every change older than ten minutes, so a typed token or key outlives its ten minutes only until some admin next asks for or confirms a move (`an_expired_move_is_dropped_when_any_confirmation_is_taken`).
@@ -634,7 +633,7 @@ Nothing is written to either server while the move is made.
 While a move to another account runs, the page says how far it has got above the groups (rule 36): "The library is moving to the new account: 3 brought over, 1 given up and 1 still waiting." (`account_move::load_state`).
 Once nothing waits it says "The library has moved to the new account: 4 brought over and 1 given up. A listed title whose release was given up is searched for as any title the library lacks.", with a "Dismiss" button that posts to `/ui/settings/move-seen`.
 Its form (`form.dismiss`) keeps 1.5 rem from the box below it, the space a section keeps from what follows it, so the button does not touch that box (finding 41 of the follow-up).
-While the line is shown, a move that left copies of several films in the old account adds how many, for example "2 copies that hold several films were not brought over: they stay in the old account, and you can add them to the new account by hand." (`MoveState::several_films_left`).
+A move brings a set over as it brings any copy, so the line counts no copies of several films, and a state an earlier build stored with a count of them draws the line without it (`the_move_shows_no_count_of_copies_left_behind`).
 The line stays until an admin dismisses it (`account_move::dismiss_finished`), and a move still running is not dismissed; drawing the page writes nothing (`the_page_says_how_far_a_move_has_got_until_a_finished_one_is_dismissed`).
 A move state that cannot be read draws no line and is logged at warn.
 
@@ -1391,8 +1390,7 @@ The specs check, in each of the four projects, that:
 - a box on the Settings page focused from the keyboard has the 2 pixel ring in the accent, 3 to 1 or more against the page, in light and in dark, and the iphone project keeps a picture of it (`settings-box-focus.png`); and in the chromium project, under emulated forced colours, a box's `appearance` is the browser's own (`focus.spec.js`, finding 35 of the follow-up);
 - the label "Give them to" on the users page has its words level with its select's, within 2 pixels;
 - a ticked box is in the text colour, in light and in dark;
-- every checkbox the survey draws, unticked and ticked, has an edge of 3 to 1 against what is behind it, in light and in dark, read from a screenshot of the box, and every ticked box shows its tick (finding 2's spec, finding 35 of the follow-up);
-- the sentence of the move confirmation about copies of several films is in the caution colour.
+- every checkbox the survey draws, unticked and ticked, has an edge of 3 to 1 against what is behind it, in light and in dark, read from a screenshot of the box, and every ticked box shows its tick (finding 2's spec, finding 35 of the follow-up).
 
 The pages keep the policy they send.
 Playwright's own scripts and axe run through each browser's debugging protocol, which the policy does not govern, so no spec loosens it.

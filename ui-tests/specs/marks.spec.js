@@ -1,8 +1,8 @@
 // The marks the first review of the colour task asked for, as the browser paints them, in light and
 // in dark: the outline of the viewer's own titles is one pixel wide, stands off the poster and is
 // absent from My watchlist; a title's page carries its card's ribbon; a row's text box or select
-// and its button are one height, and a label in a row is level with its control; a ticked box is
-// in ink; and the move confirmation's caution is in the caution colour.
+// and its button are one height, and a label in a row is level with its control; and a ticked box
+// is in ink.
 import { test, expect } from '@playwright/test';
 import { at, scenario, signIn } from '../lib/scenario.js';
 import { theme } from '../lib/survey.js';
@@ -184,21 +184,5 @@ test('a ticked box is in ink, in light and in dark', async ({ page, context }) =
       tick: getComputedStyle(box, '::before').borderBottomColor,
     }));
     expect(look, scheme).toEqual({ fill: ink, edge: ink, tick: paper });
-  }
-});
-
-test("the move confirmation's caution is in the caution colour", async ({ page, context }) => {
-  await signIn(context, s, 'admin');
-  await page.goto(at(s, '/ui/settings'));
-  await page.getByLabel('API token').fill(s.another_account_token);
-  // The stored release search address can hold the old token, so a new token needs it cleared.
-  await page.getByLabel('Clear the release search address').check();
-  await page.getByRole('button', { name: 'Save debrid service and release search' }).click();
-  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Move the library to another account?');
-  const caution = page.locator('.settings > .caution');
-  await expect(caution).toBeVisible();
-  for (const scheme of ['light', 'dark']) {
-    await theme(page, scheme);
-    expect(await caution.evaluate((p) => getComputedStyle(p).color), scheme).toBe(await token(page, '--caution'));
   }
 });

@@ -1196,7 +1196,6 @@ async fn household_moved() -> Scenario {
         waiting: Vec::new(),
         brought_over: 3,
         given_up: 1,
-        several_films_left: 0,
     };
     crate::account_move::save_state(&s.app.store, &finished)
         .await

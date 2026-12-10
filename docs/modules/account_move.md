@@ -18,9 +18,9 @@ It takes these steps in order:
    Otherwise it puts `debrid` and `account` in it.
    When the record already names this provider and this account there is nothing to move, and the values are saved as `AppState::change_settings` saves them (`a_token_for_the_account_the_record_names_saves_the_values_and_moves_nothing`).
 4. It builds the new clients (`AppState::build_settings`); a client that cannot be built changes nothing.
-5. It makes the move's state (`next_state`): every owned record as an item (`plan`), and every release a move still running waits for, each release once, less those of a title that is leaving, counted afresh (rule 36, `a_second_move_starts_from_the_copies_held_then_and_the_releases_still_waiting`).
-   Each item an owned record gives notes whether its title is on no list at that moment (`MoveItem::on_no_list`), and a release carried over from a move still running keeps the note it was given when that move noted it.
-   A film's copy whose release holds several films is left out and counted (`MoveState::several_films_left`), as `plan` below describes; the stored identifications that tell such a release are read here, before the transaction forgets them (`Store::try_all_matches`).
+5. It makes the move's state (`next_state`): an item for each torrent of the library that is asked for (`plan`), and every release a move still running waits for and still asks for, each release once, counted afresh (rule 36, `a_second_move_starts_from_the_copies_held_then_and_the_releases_still_waiting`).
+   A torrent is asked for when it holds a title that is on a list or that waits for the designated user, judged over the library's records and those of the releases a move still running waits for (`titles_that_wait`, which a run uses too), so a torrent that holds only titles that are leaving, or titles that came along in a torrent DMM fetched for another title, is left out (rule 44 of the torrent-holds-files design).
+   Each item notes whether the torrent was asked for a title that waited for the designated user at that moment (`MoveItem::on_no_list`), and a release carried over from a move still running keeps the note it was given when that move noted it.
    Before first-start setup is finished the state notes nothing, since no list exists yet and setup's library step reads the new account; the old account's records are forgotten all the same (`before_setup_a_move_notes_nothing_and_forgets_the_old_account`).
 6. In one store transaction (`Store::begin_account_move`, `store.md`) it stores the state, forgets everything the store keeps for the old account and saves the record; a failure changes nothing (`a_move_that_cannot_build_or_save_changes_nothing`).
 7. It puts the new clients in place and sets the configuration (`AppState::put_built`), counts the account as changed and forgets what the engine and the repair manager keep by the old account's ids (`AppState::account_changed`), empties the served tree (`tasks::empty_vfs`), and nudges the scan loop and the move's job (`AppState::scan_nudge`).
@@ -34,17 +34,10 @@ The task logs through its caller's subscriber, so what a switch logs goes where 
 When the request goes while its switch still waits for the gate, the switch carries on, since the admin asked for it, and is made or given up within the bound; a switch already writing finishes the swap and the rest (`a_caller_dropped_while_its_switch_waits_leaves_the_switch_whole`, `a_caller_dropped_while_the_transaction_commits_leaves_the_switch_whole`).
 A task that panics answers as a save that failed, and the panic is logged at error.
 
-`plan(owned, leaving)` turns each owned record into a `MoveItem`: its hash (lowercased), its request, its origin, the episodes it supplies and its quality, in the order the records are read, leaving out a copy whose title is leaving (rule 30); two copies of one title are both noted.
-A show request that names no episode, as an account-mirror season pack's does, names the first episode the copy supplies instead, since `observe` checks a show's copy by the file of its requested episode (`every_copy_becomes_an_item_except_those_of_a_leaving_title`).
-
-A film's copy whose release holds several films (more than one selected video of feature size, `tasks::multi_feature_hashes` over the stored identifications) is left out of the plan and counted (`Plan::several_films`).
-The account mirror records such a copy as one film's copy, and the upgrade engine keeps it out of the movie path.
-Brought over, it would be added to the new account and checked there as a fetch of the one recorded film, and while a single-film release of that film is untried `observe` would delete it there again and fetch a single film in its place (rule 35), so the other films would leave the library.
-The move therefore adds nothing, deletes nothing, blacklists nothing and fetches nothing for such a copy, and it stays in the old account, which a move never deletes from.
-An admin can add it to the new account by hand, and the account mirror then takes it up as it takes up anything already in an account.
-The film it was recorded for has no copy in the new account and does not wait in the move, so while it is on a list the list rules fetch it as any listed title the library lacks.
-A show's copy is never left out for this, since a season pack holds several feature-sized files by nature, and a copy of several films whose title is leaving is left out as a leaving one and not counted (`the_plan_leaves_a_copy_of_several_films_out_and_counts_it`, `a_move_sends_no_add_for_a_copy_of_several_films_and_counts_it`).
-`several_films_left_out` gives the count a move made now would leave out, for the confirmation page (`ui.md`).
+`plan(records, asked_for)` gives a `MoveItem` for each counting torrent in `records` that holds a title in `asked_for`, in the order the records are read: its hash (lowercased) and its whole record as the old account holds it (`MoveItem::record`).
+A torrent is noted once, whatever it holds, so a set of several films is one release to ask for and one to count (rule 43, `the_plan_notes_a_set_once_whatever_it_holds`, `a_set_is_asked_for_once_and_counted_once`); two torrents of one title are both noted.
+The item's request names the first title the torrent holds that is asked for: a film, or a show by the first episode the torrent holds of it, and the item's origin, episodes and quality are those of that title's copy (`every_copy_becomes_an_item_except_those_of_a_leaving_title`, `a_torrent_is_asked_for_when_it_holds_one_listed_title_among_leaving_ones`, `a_torrent_that_holds_only_leaving_titles_is_not_asked_for`).
+An item stored by an earlier build has no record, and is handled as a torrent of the one title its request names, its files unread with the item's episodes and quality (`MoveItem::record_to_write`, `an_item_stored_before_this_build_still_runs`).
 
 After the switch the record holds the new values and the new account's id, the provider holder holds the new account's client, and the tree holds no file, so a read between the switch and the next scan finds no file of the old account and starts no repair (`a_move_notes_the_copies_forgets_them_and_switches_to_the_new_account`).
 A file that was already open keeps the address it holds.
@@ -101,14 +94,15 @@ When the record then names another provider or account than it did, the save is 
 
 ## Bringing the releases over
 
-The move's state, a `MoveState` of the releases still waiting with how many were brought over, how many given up and how many copies of several films were left in the old account, is one JSON value under the `ui_settings` key `MOVE_KEY` (`load_state`, `save_state`), every field of it and of `MoveItem` read with its default when it is missing.
+The move's state, a `MoveState` of the releases still waiting with how many were brought over and how many given up, is one JSON value under the `ui_settings` key `MOVE_KEY` (`load_state`, `save_state`), every field of it and of `MoveItem` read with its default when it is missing.
+A state an earlier build stored with a count of copies of several films left in the old account reads without it (rule 43).
 A move therefore goes on after a restart: a new `AppState` over the same store goes on with the releases still waiting (rule 36).
 A row that is read but does not decode counts as no move, so it stops neither watchlist job nor the page, and the next move writes over it; each reading logs one error that names no value of it (`a_move_state_that_does_not_decode_counts_as_no_move`).
 A read that fails is still an error, and ends the run that asked.
 
 `run_once(app)` holds the run gate for reading and reads the state.
 While no move waits it returns at once and logs nothing; while no provider or no TMDB key is set it does nothing more, as every job that needs the provider (`Connections::ready_to_run`, `a_run_asks_nothing_while_the_service_is_not_ready`).
-Otherwise it reads the owned records, the lists with the titles leaving, and the new account's listing, and goes through the waiting releases in the order they were noted.
+Otherwise it reads the records, the lists with the titles leaving, and the new account's listing, and goes through the waiting releases in the order they were noted.
 It settles each release whose outcome the store or the listing shows, which costs no request, and asks the new account for at most `RELEASES_PER_RUN` (10) of the rest; it returns how many releases it handled, settled or asked for (`a_run_asks_for_no_more_than_its_limit_and_a_restart_goes_on`).
 When one of the reads fails, or the listing is a suspect empty one (`tasks::listing_is_suspect`), it handles nothing and the next run tries again.
 The scheduler runs it every `RUN_EVERY` (15 minutes), and at once after a switch (`scheduler.md`).
@@ -117,15 +111,29 @@ A move of 500 releases takes 50 runs to ask for them all, the first at the switc
 
 For each waiting release, against what the library holds (rules 32 to 34, `a_run_brings_over_what_the_new_account_supplies_and_gives_up_the_rest`):
 
-- A release whose copy is `Verified` counts as brought over, and one whose copy is still `Pending` waits for its check and is not handled.
+- A release whose torrent has a record that gives a copy counts as brought over when the record is `Verified`, and waits for its check, not handled, while it is `Pending`.
 - A release that names nothing is given up.
-- A release on its title's blacklist is given up: a check rejected it, either before the move or as `observe` checked its copy in the new account, deleted it there and blacklisted it (`acquire.md`), fetching another release for the title unless it is leaving.
+- A release on the blacklist of a title its torrent holds is given up: a check rejected it, either before the move or as `observe` checked it in the new account, deleted it there and blacklisted it (`acquire.md`), fetching another release for the title unless it is leaving.
 - A release the new account already holds counts as brought over with no add, whatever the lists hold now, for the account mirror to adopt like any copy added to the library directly (rule 34, `account-mirror.md`, `a_release_already_in_the_new_account_counts_as_brought_over_off_every_list`).
-- A show request that names no episode cannot be checked and is given up.
-- A release whose title is on no list now is given up when its title was on a list when the move noted it (its last entry has left since) or has a leaving time now.
-  One whose title was on no list when the move noted it, and has no leaving time, is asked for: the list maintenance gives such a title to the designated user (`watchlists.md`), so the library keeps it as it did before the move (`a_title_on_no_list_is_asked_for_only_when_it_was_on_none_when_the_move_started`).
-- Any other release is added through the path a fetched copy takes (`AcquisitionEngine::add_release`): the listing read first, so nothing adds a hash already in the account, a staging intent claimed, and a `Pending` copy recorded with the release's request, origin, episodes and quality, which `observe` checks and settles as any fetched copy (rule 32).
-  As after any fetch, a title whose last entry left while the add ran starts leaving; a title that was on no list when the move noted it starts none.
+- An item an earlier build stored whose show request names no episode is given up, as that build gave it up.
+  A torrent with a record is never given up for that.
+- A release is given up when no title its torrent holds is on a list now, unless it was asked for a title that waited for the designated user and holds a title that still waits (`still_asked_for`).
+  A title waits while it is on no list, has no leaving time, and a torrent holds it as its own: one in the new account or one the move still waits for (`titles_that_wait`).
+  The move notes torrents by the same function, so a torrent noted for a title that only came along in it, while another torrent holds that title as its own, is asked for at the run too (`a_torrent_that_holds_a_title_waiting_in_another_is_asked_for_at_the_run`).
+  Such a release is asked for, and the list maintenance gives the title to the designated user (`watchlists.md`), so the library keeps it as it did before the move (`a_title_on_no_list_is_asked_for_only_when_it_was_on_none_when_the_move_started`).
+  An item noted for titles on a list only is given up once they have all left every list, though a title that left may have lost its leaving time while the library held no copy of it.
+- Any other release is added through the path a fetched copy takes (`AcquisitionEngine::add_release`): the listing read first, so nothing adds a hash already in the account, and a staging intent claimed before the add, so the account mirror does not take the torrent up before its record is written.
+  The record written is the torrent's record as the old account held it, `Pending` and added at that moment (rule 45, `the_new_record_keeps_how_it_arrived_its_placements_and_its_qualities`): how the torrent arrived, what DMM fetched it for, its titles, and each file with its placement and quality.
+  The same hash holds the same files, but Real-Debrid lists a torrent's files without the torrent's own folder and TorBox with it, while the tree matches a placement to a listed file by its exact path.
+  So the record's files are named as the new account lists them (ruling 25, `TorrentRecord::name_files_as_listed`): at the add when it returns the file list, else when `observe` first has it (`a_set_moved_to_the_other_debrid_service_keeps_a_folder_for_each_film`, `a_moved_set_listed_only_after_the_add_is_named_as_listed_by_observe`).
+  Each file is matched by its path, else by its name and size, and keeps its placement and quality under the listed path; a file the new listing does not hold is dropped with its placement, as a file no longer listed is.
+  Within one service the paths are the same, and nothing is renamed.
+  The add selects the files the record holds, so on Real-Debrid the new account holds what the old one did, and `observe` selects the same files when the add's selection did not take.
+  `observe` checks a torrent DMM fetched as any fetched copy, and one added directly by the largest copy of the first title it holds that is on a list (decision 5, `acquire.md`).
+  A torrent the move brought over is never set aside as a set, whether DMM fetched it or not, since the old account had accepted it and it may hold other titles that are kept (ruling 25, `acquire::a_moved_set_dmm_fetched_is_checked_and_kept_while_a_single_is_untried`).
+  A torrent with no copy to check, such as a season pack whose files all sit beside the show, is brought over unchecked: once the new account holds all of it, `observe` marks it `Verified` with the quality of its copy unchecked (`a_torrent_with_no_copy_to_check_is_brought_over_unchecked`).
+  A pack whose files are unread is checked by the first episode its record knows it holds, else by the first its listing names, and is unchecked only when the listing names none (`acquire::observe_checks_a_moved_unread_pack_by_its_first_episode`).
+  As after any fetch, a title that was on a list when the run read the lists and whose last entry left while the add ran starts leaving; a title that waits for the designated user, or that only came along, starts none.
   An add the account refuses for the release, a 4xx other than 401, 403, 408 and 429 (`ConnectionFailure::Refused`), gives the release up at once, and it is not asked for again (rule 33).
   An add that fails with no refusal (a 5xx, a 408, no answer) leaves the release waiting, counts against the run's limit and counts one failed add, as a 401 or a 403 counted against the release does (below); the release's `MAX_FAILED_ADDS`th (3) failed add gives it up (`only_a_refusal_gives_a_release_up_at_once_and_three_failed_adds_give_it_up`).
   An add the provider reports busy or throttled ends the run with the release still waiting.
@@ -155,15 +163,21 @@ What the rule gives:
   Then it waits, as it must for an account whose subscription lapsed.
 
 A release is given up once and leaves the state; its title, if still on a list, is then fetched by the list rules as any listed title the library lacks.
-While a release waits, the reconcile run does not fetch its title and the episode monitor does not fetch its show (`waiting_titles`, `tasks.md`, `the_reconcile_run_fetches_a_given_up_title_and_not_a_waiting_one`).
-The upgrade pass does not visit its title either, since upgrading the copies that have arrived would make the ones still to come redundant (`upgrade.md`, `a_title_whose_release_waits_in_a_move_is_not_visited`).
-A copy is recorded `Pending` with the quality its old record held, since it is the same release with the same files, and `observe` keeps the check's `unverified` mark on it when it records the copy `Verified` (`a_run_brings_over_what_the_new_account_supplies_and_gives_up_the_rest`).
+While a release waits, it counts as a copy coming in for every title its torrent holds (rule 45): the reconcile run fetches none of them and the episode monitor none of its shows (`waiting_titles`, `tasks.md`, `the_reconcile_run_fetches_a_given_up_title_and_not_a_waiting_one`, `while_it_comes_in_it_counts_for_every_title_it_holds`).
+Once it is added, its `Pending` record holds them all, so a fetch for any of them finds it and adds nothing.
+The upgrade pass does not visit those titles either, since upgrading the copies that have arrived would make the ones still to come redundant (`upgrade.md`, `a_title_whose_release_waits_in_a_move_is_not_visited`).
+A copy keeps the quality its old record held, since it is the same release with the same files.
+When `observe` records the torrent `Verified`, the check's `unverified` mark reaches the copy of the record's primary title only: the title DMM fetched it for, else its first title.
+When the title checked is the primary one, as for every torrent DMM fetched and every torrent of one title, that copy is marked cached and takes the check's mark (`a_run_brings_over_what_the_new_account_supplies_and_gives_up_the_rest`).
+When a torrent added directly is checked by another title, the first one on a list, the primary title's copy is marked cached and keeps its own mark, and the checked title's copy keeps the quality it came with, its mark included, so the check's result is written nowhere.
+A torrent settled unchecked has the primary title's copy marked unchecked, and its other copies keep their marks.
+Which title a torrent added directly is checked by depends on the lists when `observe` reaches it: a torrent asked for only because a title it holds waits for the designated user is settled unchecked when `observe` reaches it before the list maintenance has put that title on a list, and checked by that title's copy when it reaches it after.
 The state is written back only when the run handled something.
 A write that fails leaves the next run to find the same outcomes again in the store, except that a release the account refused is asked for once more, and a failed add is not counted.
 
 ## The Settings page
 
-`is_shown` says whether a state is a move to show: one with releases waiting, or a finished one that brought something over, gave something up or left a copy of several films in the old account.
+`is_shown` says whether a state is a move to show: one with releases waiting, or a finished one that brought something over or gave something up.
 `dismiss_finished`, under the saves lock, replaces a finished move with one that shows nothing, and leaves a move still running as it is (`only_a_finished_move_is_dismissed`).
 It takes the lock and hands the hold to a task of its own (`in_own_task`), which reads the move and writes it, so a request the browser drops while the write commits still leaves the move dismissed, and a save or a switch sent meanwhile waits for the write (`a_dismissal_dropped_while_it_commits_is_made_whole_and_a_save_waits_for_it`).
 The page's line and its button are `ui.md`'s.

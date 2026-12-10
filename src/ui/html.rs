@@ -1528,18 +1528,6 @@ mod tests {
         assert!(!crate::ui::APP_CSS.contains("accent-color"));
     }
 
-    /// Round 1, C-M5: the move confirmation's caution takes the caution rule's colour and size,
-    /// and keeps the space of the paragraphs around it, which that rule takes from a note beside
-    /// a field, so it does not sit against the button below it.
-    #[test]
-    fn the_move_confirmations_caution_keeps_a_paragraphs_space() {
-        let rules = css_rules(crate::ui::APP_CSS);
-        assert_eq!(
-            css_rule(&rules, ".settings > .caution").declarations(),
-            [("margin", "var(--space-4) 0")]
-        );
-    }
-
     /// Finding 41 of the follow-up: on the Settings page after a move has finished, the form of
     /// "Dismiss" keeps from the box below it the space a section keeps from what follows it.
     #[test]

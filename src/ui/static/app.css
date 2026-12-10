@@ -938,8 +938,7 @@ code {
 }
 
 /* A note of caution: beside a value DMM takes, with the warning it logs about it; above a
-   connection that is set but cannot be used; on setup's connections screen; and on the page that
-   confirms a move. */
+   connection that is set but cannot be used; and on setup's connections screen. */
 .caution {
   color: var(--caution);
   font-size: var(--size-small);
@@ -947,11 +946,6 @@ code {
 
 .settings section > .caution {
   margin: 0 0 var(--space-2);
-}
-
-/* On the page that confirms a move, the caution is a paragraph among paragraphs. */
-.settings > .caution {
-  margin: var(--space-4) 0;
 }
 
 /* What a move to another account or server does, on the page that asks to confirm it. */

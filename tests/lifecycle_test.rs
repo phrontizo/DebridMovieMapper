@@ -391,7 +391,9 @@ async fn lifecycle_move_brings_sintel_over_torbox() {
 /// one release handled. It never starts a move, so nothing of the account but this release is
 /// touched, and the cleanup deletes only Sintel.
 async fn run_move(kind: ProviderKind, provider_token: String, label: &str) {
-    use debridmoviemapper::account_move::{load_state, run_once, save_state, MoveItem, MoveState};
+    use debridmoviemapper::account_move::{
+        load_state, plan, run_once, save_state, MoveItem, MoveState,
+    };
     let tmdb = common::tmdb_client();
     let (store, dbp) = open_temp_store("move", label);
     let mut settings = debridmoviemapper::settings::Settings::default();
@@ -443,8 +445,9 @@ async fn run_move(kind: ProviderKind, provider_token: String, label: &str) {
         )
         .await
         .expect("apply_list_changes (add)");
-    let item = MoveItem {
-        hash: SINTEL_HASH.to_string(),
+    // The item as `plan` notes it: Sintel's record as the old account held it, a copy DMM fetched
+    // for the film, which the move writes in the new account as it was.
+    let record = TorrentRecord::single_title(&OwnedRecord {
         request: debridmoviemapper::store::AcquireRequest {
             imdb_id: imdb.to_string(),
             tmdb_id,
@@ -461,9 +464,19 @@ async fn run_move(kind: ProviderKind, provider_token: String, label: &str) {
             },
         },
         origin: debridmoviemapper::torrents::Origin::Fetched,
+        added_at: now,
+        status: OwnedStatus::Verified,
         provides: Vec::new(),
-        ..MoveItem::default()
-    };
+        quality: None,
+    });
+    let mut items = plan(
+        &[(SINTEL_HASH.to_string(), record)],
+        &[(MediaType::Movie, tmdb_id)].into(),
+    )
+    .items;
+    assert_eq!(items.len(), 1, "[{label}] the plan notes Sintel");
+    let item: MoveItem = items.remove(0);
+    assert!(item.record.is_some(), "[{label}] with its record");
     save_state(
         &store,
         &MoveState {

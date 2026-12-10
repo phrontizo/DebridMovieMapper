@@ -52,9 +52,12 @@ A mirror copy can also be removed by the duplicate-dedup pass, where it competes
 
 ## A move to another debrid account
 
-A move forgets every owned record, mirror and engine alike, with its authoritative identification and selection slots, together with the stored identifications, the open staging intents and the removal marks, in one transaction (`Store::begin_account_move`, `docs/modules/account_move.md`); nothing in the old account is deleted.
+A move forgets every torrent's record, mirror and engine alike, with its selection slots, together with the cached listings, the open staging intents and the removal marks, in one transaction (`Store::begin_account_move`, `docs/modules/account_move.md`); nothing in the old account is deleted.
 The scans of the new account then mirror whatever it already holds as copies added to the library directly, with `Origin::AddedDirectly` (rule 34).
-A release the move asks the new account for is recorded `Pending` with the origin, the episodes and the quality its old record had, so a copy added directly that is brought over is still recorded as added directly once `observe` settles it.
-A copy whose title was on no list and had no leaving time when the move started is asked for too, and starts no leaving time, so the list maintenance gives the title to the designated user as it would have before the move (`docs/modules/account_move.md`).
-`observe` checks it as any fetched copy (rule 32), which a mirror copy never was, and a release it rejects is deleted in the new account and given up.
-A mirror season pack whose request named no episode is asked for by the first episode it supplied, and one whose episodes were unknown is given up, since `observe` could not check it.
+A torrent the move asks the new account for is recorded `Pending` with the record it had: how it arrived, its titles, and its files with their placements and qualities (rule 45 of the torrent-holds-files design).
+So a torrent added directly that is brought over is still recorded as added directly once `observe` settles it, and a set comes over once, whatever it holds (rule 43).
+Its files are named as the new account lists them, matched by path, else by name and size, since Real-Debrid and TorBox list one torrent's files under different paths (ruling 25).
+A torrent that holds a title waiting for the designated user, on no list and with no leaving time when the move started, is asked for too, and that title starts no leaving time, so the list maintenance gives it to the designated user as it would have before the move (`docs/modules/account_move.md`).
+`observe` checks a torrent added directly by the largest copy of the first title it holds that is on a list (decision 5), which a mirror copy never was, and a release it rejects is deleted in the new account and given up.
+One whose files are read and that has no such copy, such as a season pack whose files name no episode, is brought over unchecked: once the new account holds all of it, `observe` marks it `Verified` with the quality of its copy unchecked.
+While it is `Pending`, dedup never removes it (`tasks::plan_dedup` judges only `Verified` copies), and the absent-record reaper never forgets it (`tasks::absent_mirror_records_to_reap` reaps only `Verified` records), however long the new account's listing lags the add.

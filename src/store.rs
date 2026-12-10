@@ -2151,9 +2151,7 @@ impl Store {
 
     /// Every cached listing with its identification, as [`Store::load_all_matches`] reads them,
     /// except that a read that fails is the error rather than none. A row that does not decode is
-    /// logged by its key and skipped. A move to another debrid account reads it to leave out the
-    /// copies that hold several films (`account_move::plan`), which an unread cache would let
-    /// through.
+    /// logged by its key and skipped.
     pub async fn try_all_matches(
         &self,
     ) -> Result<Vec<(String, (TorrentInfo, MediaMetadata))>, AppError> {
@@ -2810,6 +2808,20 @@ impl Store {
         .await
     }
 
+    /// Ruling 25: name the read files of the record of the torrent `hash` as `info`, the new debrid
+    /// account's listing of it, lists them ([`TorrentRecord::name_files_as_listed`]), in one
+    /// read-modify-write transaction against the record as it is then, so a quality written since
+    /// the caller read it is kept. Returns whether it wrote: `false` when there is no record (none
+    /// is made) or nothing changed.
+    pub async fn name_files_as_listed(
+        &self,
+        hash: String,
+        info: crate::rd_client::TorrentInfo,
+    ) -> Result<bool, AppError> {
+        self.update_torrent(hash, move |rec| rec.name_files_as_listed(&info))
+            .await
+    }
+
     // ── the per-title calls, over the records ─────────────────────────────────
     //
     // A torrent read as one title's copy ([`OwnedRecord`], rule 5), for the modules that still
@@ -3393,7 +3405,7 @@ impl Store {
     /// `authoritative_ids` row did, in the torrent's record (`fetched_for`, rule 13), in one write
     /// transaction. A record that holds the title and names nothing it was fetched for names it,
     /// its origin and its view unchanged: the record of a copy a fetch wrote already names it, and
-    /// one a re-acquire or an account move wrote for a copy added directly gains it. A hash with no
+    /// one written for a copy added directly gains it. A hash with no
     /// record, or with one that holds no title (as `put_matches` carries for an unmatched torrent),
     /// gets one that is only shown (rule 7) and holds the title as fetched for it,
     /// so [`Store::authoritative_meta`] answers as the row did. A record made this way is only shown
@@ -7956,6 +7968,59 @@ mod tests {
             titles,
             vec![(37724, Some(vec!["en".to_string()])), (10764, None)]
         );
+    }
+
+    /// Ruling 25: `name_files_as_listed` names a record's read files as the new account lists them,
+    /// in one read-modify-write transaction against the record as it is then, keeping each file's
+    /// placement and quality. It writes nothing when they are named so already, and makes no record
+    /// for a hash that has none.
+    #[tokio::test]
+    async fn a_moved_records_files_are_named_as_the_new_account_lists_them() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let store = Store::in_memory();
+        let skyfall = |path: &str| FileRecord {
+            quality: Some(quality_at(1080, 6_000)),
+            ..film_file(path, 9 * GB, 37724)
+        };
+        store
+            .put_torrent(
+                "h".into(),
+                added_directly(
+                    vec![film(37724, "Skyfall", "2012")],
+                    vec![skyfall("/Skyfall.2012.mkv")],
+                ),
+            )
+            .await
+            .unwrap();
+        let torbox = TorrentInfo {
+            files: vec![crate::rd_client::TorrentFile {
+                id: 1,
+                path: "Bond/Skyfall.2012.mkv".into(),
+                bytes: 9 * GB,
+                selected: 1,
+            }],
+            ..Default::default()
+        };
+
+        assert!(store
+            .name_files_as_listed("H".into(), torbox.clone())
+            .await
+            .unwrap());
+
+        let rec = store.get_torrent("h".into()).await.unwrap();
+        assert_eq!(
+            rec.files,
+            Files::Read(vec![skyfall("Bond/Skyfall.2012.mkv")])
+        );
+        assert!(!store
+            .name_files_as_listed("h".into(), torbox.clone())
+            .await
+            .unwrap());
+        assert!(!store
+            .name_files_as_listed("none".into(), torbox)
+            .await
+            .unwrap());
+        assert!(store.get_torrent("none".into()).await.is_none());
     }
 
     #[tokio::test]
