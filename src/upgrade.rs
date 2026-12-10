@@ -263,14 +263,6 @@ where
     let groups = crate::tasks::group_owned_by_tmdb(&app.store).await;
     let mut queue = Vec::with_capacity(groups.len());
     for ((mt, tmdb_id), g) in &groups {
-        // Manual adds are never auto-managed (invariant M-1): skip upgrade/consolidation for them.
-        if g.provenance.has_manual_entry() {
-            tracing::debug!(
-                "upgrade: tmdb {} skipped (manual provenance — never auto-managed)",
-                tmdb_id
-            );
-            continue;
-        }
         // Left out before the queue, so a leaving title takes no budget slot, and its cursor is
         // left as it was, so it is visited soon once it is back on a list.
         if leaving.contains(&(mt.clone(), *tmdb_id)) {
@@ -2168,9 +2160,9 @@ async fn prune_owned_hash_in(
 /// (the old mirror copy is pruned by the swap) would read as a copy the service fetched.
 /// Otherwise the merge of the superseded copies' provenance, so a watchlist acquisition keeps
 /// its record of who it was fetched for. Nothing superseded (every copy raced
-/// away) folds to EMPTY as well — a plain mirror, NOT `manual()` (which would permanently mislabel
-/// an engine-staged copy as a protected manual add). NB: it builds `entries: []` explicitly, since
-/// `Provenance::default()` == `manual()`.
+/// away) folds to EMPTY as well — a plain mirror, NOT `manual()` (which would mislabel an
+/// engine-staged copy as one added outside the watchlists). NB: it builds `entries: []` explicitly,
+/// since `Provenance::default()` == `manual()`.
 pub(crate) fn superseded_provenance<'a>(
     superseded: impl IntoIterator<Item = &'a OwnedRecord>,
 ) -> crate::store::Provenance {
@@ -4697,8 +4689,7 @@ mod tests {
     fn superseded_provenance_of_a_vanished_group_is_empty_not_manual() {
         // If every owned copy of a title is concurrently pruned between grouping and staging, the
         // staged upgrade must inherit EMPTY provenance (a plain mirror) — NOT manual(), which would
-        // permanently mislabel an engine-staged copy as a protected manual add (run_upgrade_once
-        // skips a manual group forever, and dedup never auto-removes a manual copy).
+        // mislabel an engine-staged copy as one added outside the watchlists.
         // superseded_provenance over no records folds to empty (it builds `entries: []`, not
         // Provenance::default() == manual()) — the fallback the movie/show upgrade paths rely on.
         let prov = superseded_provenance(std::iter::empty());
@@ -4706,10 +4697,6 @@ mod tests {
             prov.entries.is_empty(),
             "a vanished group must fall back to EMPTY provenance, got {:?}",
             prov.entries
-        );
-        assert!(
-            !prov.has_manual_entry(),
-            "must not mislabel the staged upgrade as a protected manual add"
         );
     }
 
@@ -7246,6 +7233,36 @@ mod tests {
             store.get_upgrade_checked(&MediaType::Movie, 27205).await,
             1_000
         );
+    }
+
+    /// Rule 56 of the torrent-holds-files design: how a copy arrived plays no part in the pass. A
+    /// film whose only copy has `Manual` provenance is searched and upgraded like any other, and the
+    /// copy the swap replaces is deleted.
+    #[tokio::test]
+    async fn the_pass_visits_a_title_whose_copy_has_manual_provenance() {
+        let store = mem_store().await;
+        let old = put_movie_copy(&store, 27205, "tt1", "hold").await;
+        let mut rec = store.get_owned("hold".into()).await.unwrap();
+        rec.provenance = Provenance::manual();
+        store.put_owned("hold".into(), rec).await.unwrap();
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = remux_staging_provider(vec![old], deleted.clone());
+        let scraper = Arc::new(MockScraper {
+            candidates: vec![remux_candidate()],
+            ..Default::default()
+        });
+        let app = app_with(scraper.clone(), provider, store.clone());
+
+        run_upgrade_once(&app).await;
+
+        assert_eq!(scraper.asked(), vec!["tt1".to_string()]);
+        assert_eq!(
+            store.get_selection(movie_slot(27205)).await.unwrap().hash,
+            "hnew"
+        );
+        assert_eq!(*deleted.lock().unwrap(), vec!["t-hold".to_string()]);
+        assert!(store.get_owned("hold".into()).await.is_none());
+        assert!(store.get_upgrade_checked(&MediaType::Movie, 27205).await > 0);
     }
 
     /// A scraper that answers as `inner`, its first search signalling `entered` as it starts and

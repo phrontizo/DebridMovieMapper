@@ -46,7 +46,7 @@ A setup POST runs it too, once it holds the draft lock (`ui.md`).
 
 ## Suggestions
 
-`suggest(admin_id, trakt_listers, part_way, finished, has_manual_copy)` picks the lists like this:
+`suggest(admin_id, trakt_listers, part_way, finished)` picks the lists like this:
 
 | What is known (`Known`) | Suggested lists |
 |---|---|
@@ -58,7 +58,7 @@ A setup POST runs it too, once it holds the draft lock (`ui.md`).
 The rows are checked in that order, so a Trakt list wins over progress.
 A title only other users finished therefore goes on their lists and not on the admin's, so the finished titles screen can offer it: every user who lists it has finished it.
 The table names them, as "Jo has finished it" or "Jo and Kim have finished it".
-`keep_forever` is suggested for a title with a legacy `Manual` copy.
+A suggestion never marks a title "keep forever".
 A suggestion is never no list.
 
 A user started a title when their state in the watch reading holds any item for it (`watchlist::has_started`).

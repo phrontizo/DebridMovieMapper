@@ -2076,9 +2076,9 @@ impl AcquisitionEngine {
     }
 
     /// After adding a NEW hash for `req`, reap a DIFFERENT owned record for this EXACT slot that has
-    /// lapsed off the provider (absent from `present`). The reaped record is any NON-manual record
-    /// for the exact slot — engine-provenance OR an empty-provenance account-mirror copy (the guard
-    /// below is `!has_manual_entry()`, not empty-only). `dedup`/`observe` ignore an absent hash, and
+    /// lapsed off the provider (absent from `present`). The reaped record is any record for the
+    /// exact slot, however it arrived: engine-provenance, an empty-provenance account-mirror copy or
+    /// a legacy `Manual` one. `dedup`/`observe` ignore an absent hash, and
     /// the only other absent-record reaper (`reap_absent_mirror_owned`) is empty-provenance-only and
     /// daily — so an engine-provenance lapse would otherwise linger as a `Verified`-but-absent zombie
     /// until the daily upgrade or the removal of its title once nobody lists it, while a mirror
@@ -2086,7 +2086,7 @@ impl AcquisitionEngine {
     /// on the next daily prune. Store-only — the torrent is already gone, so there is no provider delete and no
     /// stream to interrupt (hence no idle-gate). Conservative to avoid ever reaping a live record:
     /// only an EXACT slot supersede (a same-tmdb movie, or a singleton episode == the requested one)
-    /// and only a NON-manual record (invariant M-1) is reaped; a pack covering other episodes, any
+    /// is reaped; a pack covering other episodes, any
     /// still-present copy, a `Pending` record still in flight ([`in_flight`]: the listing may not
     /// show it yet), and `new_hash` itself are all kept. `present` must be a confirmed, non-empty
     /// listing (the caller guards off an unknown/empty one, like `observe`).
@@ -2103,9 +2103,6 @@ impl AcquisitionEngine {
             }
             if rec.request.tmdb_id != req.tmdb_id || rec.request.kind != req.kind {
                 continue;
-            }
-            if rec.provenance.has_manual_entry() {
-                continue; // never auto-remove manual content (M-1)
             }
             let same_slot = match (req.kind, req.season, req.episode) {
                 (MediaKind::Series, Some(s), Some(e)) => {
@@ -4257,8 +4254,9 @@ mod tests {
             "status must not be reset"
         );
         assert_eq!(rec.added_at, 1, "added_at must not be bumped (no re-add)");
-        assert!(
-            rec.provenance.has_manual_entry(),
+        assert_eq!(
+            rec.provenance,
+            Provenance::manual(),
             "the manual provenance must be preserved"
         );
     }
@@ -4426,6 +4424,47 @@ mod tests {
             st.get_owned("hA".into()).await.is_some(),
             "the newly added hash must be recorded Pending"
         );
+    }
+
+    /// Rule 56 of the torrent-holds-files design: how a copy arrived plays no part in the reap. A
+    /// lapsed record of the slot is forgotten whether it was fetched for a list, is the account's
+    /// own, or has `Manual` provenance.
+    #[tokio::test]
+    async fn a_lapsed_record_is_reaped_whatever_way_it_arrived() {
+        for provenance in [
+            Provenance::manual(),
+            Provenance::watchlist("alice"),
+            Provenance { entries: vec![] },
+        ] {
+            let st = store();
+            st.put_owned(
+                "hold".into(),
+                OwnedRecord {
+                    request: req(),
+                    provenance: provenance.clone(),
+                    added_at: 1,
+                    status: OwnedStatus::Verified,
+                    provides: vec![],
+                    quality: None,
+                },
+            )
+            .await
+            .unwrap();
+            let eng = engine(
+                Arc::new(MockProvider::default()),
+                Arc::new(MockScraper::default()),
+                Arc::new(OkValidator(true)),
+                Arc::new(CannedProber(Ok(vec![]))),
+                st.clone(),
+            );
+            let present: std::collections::HashSet<String> = ["hnew".to_string()].into();
+            eng.reap_lapsed_superseded(&req(), "hnew", &present, Duration::from_secs(600))
+                .await;
+            assert!(
+                st.get_owned("hold".into()).await.is_none(),
+                "{provenance:?}"
+            );
+        }
     }
 
     /// A `Pending` record of the same slot that the listing doesn't show is kept by the reap while
@@ -4827,8 +4866,9 @@ mod tests {
         );
         let rec = st.get_owned("h1".into()).await.expect("record kept");
         assert_eq!(rec.added_at, 7, "no spurious re-add on a listing blip");
-        assert!(
-            rec.provenance.has_manual_entry(),
+        assert_eq!(
+            rec.provenance,
+            Provenance::manual(),
             "the manual provenance must be preserved"
         );
     }

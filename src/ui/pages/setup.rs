@@ -737,7 +737,7 @@ async fn post_library(ui: &UiService, mut s: Setup, form: &Form, now: u64) -> Re
         }
         let suggested = RowChoice {
             lists: row.suggestion.lists.clone(),
-            keep_forever: row.suggestion.keep_forever,
+            keep_forever: false,
         };
         let title = title_key(&row.media_type, row.tmdb_id);
         if choice == suggested {

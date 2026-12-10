@@ -185,9 +185,7 @@ The upgrade pass also fetches nothing while the leaving times cannot be read.
 The reap reads only its own title's leaving time, and when that cannot be read it still replaces the copy of a title some user lists; it fetches nothing for a title nobody lists, or when the lists cannot be read either.
 While a leaving time cannot be read the reconcile job fetches nothing, since its list rules fail first, but the episode monitor, which plans without consulting the leaving times, still fetches a listed show's missing episodes.
 
-A copy with `Manual` provenance (legacy records only) is removed with its title like any other copy.
-Setup suggests "keep forever" for a title that holds one.
-Dedup never removes a `Manual` copy, and the upgrade engine still skips its title (invariant M-1).
+The list rules, dedup, the upgrade engine and setup treat a copy with `Manual` provenance (legacy records only) like any other copy.
 
 ### Titles added to the library directly
 
@@ -356,8 +354,7 @@ The suggestion for a title in the library (`setup::suggest`) takes the first row
 | Everyone who started it has finished it | those users' |
 
 A finished title thus goes on the lists of the people who finished it, which need not include the admin's.
-Every user who lists it has then finished it, so the finished titles screen offers it, unless it is kept forever (as a title with a `Manual` copy is suggested to be).
-A title with a `Manual` copy is also suggested "keep forever".
+Every user who lists it has then finished it, so the finished titles screen offers it, unless it is kept forever.
 A suggestion is never no list.
 
 For a title in the library the table decides who lists it.

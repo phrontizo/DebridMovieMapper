@@ -2699,11 +2699,11 @@ pub(crate) struct DedupPlan {
 /// there.
 /// `MAX_RESOLUTION` plays no part: a copy above it is never ranked down for it, so dedup never
 /// trades resolution down (a corrective downgrade is the upgrade engine's job, under
-/// `ALLOW_RESOLUTION_DOWNGRADE`). A `Manual`-provenance copy is never removed (invariant M-1), and
-/// neither is a movie hash in `collections` (a multi-film collection, [`multi_feature_hashes`]: no
-/// kept copy provides the other films in it); nor does a collection count as the film's keep, so it
-/// never makes a single-film copy redundant. Nor does a copy tagged only with audio languages other
-/// than the title's make a right-language copy redundant: the selection planner's test
+/// `ALLOW_RESOLUTION_DOWNGRADE`). A movie hash in `collections` is never removed (a multi-film
+/// collection, [`multi_feature_hashes`]: no kept copy provides the other films in it); nor does a
+/// collection count as the film's keep, so it never makes a single-film copy redundant. Nor does a
+/// copy tagged only with audio languages other than the title's make a right-language copy
+/// redundant: the selection planner's test
 /// ([`crate::selection::copy_tags_wrong_audio`] on the file a copy serves, under `prefs` with
 /// `AUDIO_LANGUAGE` resolved from any record of the title that records its languages,
 /// [`crate::selection::title_audio_prefs`]). A movie's keep is then its top-priority copy that is no
@@ -2814,12 +2814,6 @@ pub(crate) fn plan_dedup(
                 for (h, r) in &hashes {
                     if collections.contains(h) || kept_single.is_some_and(|(k, _)| k == h) {
                         keep.push(h.clone());
-                    } else if r.provenance.has_manual_entry() {
-                        // A Manual-provenance copy is a protected never-auto-remove class (invariant
-                        // M-1): never dedup-remove it, even when a higher-keep-priority duplicate won
-                        // the keep slot — that would silently drop its never-auto-remove designation
-                        // from the surviving group.
-                        keep.push(h.clone());
                     } else if kept_single.is_some_and(|(k, kr)| {
                         rank_of(kr) >= rank_of(r)
                             && (!dub.contains(k.as_str()) || dub.contains(h.as_str()))
@@ -2895,12 +2889,11 @@ pub(crate) fn plan_dedup(
                         Some((h.as_str(), ranks))
                     })
                     .collect();
-                // Never removed: Manual (M-1), unknown coverage (empty `provides`), and a hash
-                // holding a video file with no episode code (`uncoded`: that file would go with it).
+                // Never removed: unknown coverage (empty `provides`), and a hash holding a video
+                // file with no episode code (`uncoded`: that file would go with it).
                 // A hash whose files aren't known is judged by its record alone.
-                let unremovable = |h: &str, r: &OwnedRecord| {
-                    r.provenance.has_manual_entry() || r.provides.is_empty() || uncoded.contains(h)
-                };
+                let unremovable =
+                    |h: &str, r: &OwnedRecord| r.provides.is_empty() || uncoded.contains(h);
                 // The rank `h` serves `ep` at, and whether that file is a dub: its file's, or its
                 // record's (no dub) when its files aren't known; `None` when its files are known
                 // and none carries the episode.
@@ -6495,7 +6488,6 @@ mod tests {
             .await
             .expect("movie recorded");
         // Empty provenance — owned + upgradeable, NOT a protected manual class.
-        assert!(!m.provenance.has_manual_entry());
         assert!(m.provenance.entries.is_empty());
         assert_eq!(m.status, OwnedStatus::Verified);
         assert_eq!(m.request.tmdb_id, 603);
@@ -6505,7 +6497,7 @@ mod tests {
             .get_owned("packhash".into())
             .await
             .expect("pack recorded");
-        assert!(!p.provenance.has_manual_entry());
+        assert!(p.provenance.entries.is_empty());
         let mut eps = p.provides.clone();
         eps.sort_unstable();
         assert_eq!(
@@ -7694,12 +7686,12 @@ mod tests {
         assert_eq!(plans[0].remove, vec!["aother"]);
     }
 
+    /// Rule 56 of the torrent-holds-files design: how a copy arrived plays no part in dedup. A film
+    /// copy with `Manual` provenance that ranks below the kept copy is removed with the other worse
+    /// duplicate.
     #[test]
-    fn plan_dedup_never_removes_a_manual_copy() {
+    fn dedup_removes_a_worse_duplicate_whatever_way_it_arrived() {
         use crate::scraper::MediaKind;
-        // A Manual copy ("man") plus two mirror duplicates. The `selected`, higher-score mirror
-        // ("mir1") wins the keep slot — but the Manual copy must NOT be dedup-removed (M-1), even
-        // though it loses the keep slot; only the genuinely-redundant mirror is removed.
         let mut man = dedup_rec(MediaKind::Movie, 1, vec![], Some(10));
         man.provenance = Provenance::manual();
         let owned = vec![
@@ -7715,51 +7707,41 @@ mod tests {
         ];
         let plans = plan(&owned, &hset(&["man", "mir1", "mir2"]), &hset(&["mir1"]));
         assert_eq!(plans.len(), 1);
-        assert!(
-            !plans[0].remove.contains(&"man".to_string()),
-            "a Manual copy must never be dedup-removed"
-        );
-        assert_eq!(
-            plans[0].remove,
-            vec!["mir2"],
-            "only the redundant mirror is removed"
-        );
-        assert!(plans[0].keep.contains(&"man".to_string()));
-        assert!(plans[0].keep.contains(&"mir1".to_string()));
+        assert_eq!(plans[0].keep, vec!["mir1"]);
+        let mut rm = plans[0].remove.clone();
+        rm.sort();
+        assert_eq!(rm, vec!["man", "mir2"]);
     }
 
+    /// Rule 56, for a show: a pack with `Manual` provenance that another pack covers in full is
+    /// removed. The greedy pass removes it behind a better pack, and the second sweep removes it
+    /// when it sorted first, ahead of a pack of the same quality that holds one episode more.
     #[test]
-    fn plan_dedup_never_removes_a_manual_show_copy() {
+    fn dedup_removes_a_covered_show_pack_whatever_way_it_arrived() {
         use crate::scraper::MediaKind;
-        // M-1 for the SHOW branch (the Movie branch is covered by
-        // `plan_dedup_never_removes_a_manual_copy`): a Manual show singleton that is FULLY covered by a
-        // higher-priority pack must NEVER be dedup-removed, even though it is redundant — only the
-        // genuinely-redundant NON-manual duplicate is removed. Guards both the greedy pass and the
-        // second sweep (`plan_dedup`'s `unremovable` check, used by both); dropping it would delete
-        // "man" here.
-        let pack = dedup_rec(MediaKind::Series, 1, vec![(1, 1), (1, 2)], Some(999));
-        let mut man = dedup_rec(MediaKind::Series, 1, vec![(1, 1)], Some(10));
-        man.provenance = Provenance::manual();
-        let dup = dedup_rec(MediaKind::Series, 1, vec![(1, 1)], Some(1));
-        let owned = vec![
-            ("pack".to_string(), pack),
-            ("man".to_string(), man),
-            ("dup".to_string(), dup),
-        ];
-        // `pack` is `selected` so it wins the keep slot; `man` and `dup` are both fully covered by it.
-        let plans = plan(&owned, &hset(&["pack", "man", "dup"]), &hset(&["pack"]));
-        assert_eq!(plans.len(), 1);
-        assert!(
-            !plans[0].remove.contains(&"man".to_string()),
-            "a Manual show copy must never be dedup-removed, even when fully covered"
-        );
-        assert_eq!(
-            plans[0].remove,
-            vec!["dup"],
-            "only the redundant non-manual duplicate is removed"
-        );
-        assert!(plans[0].keep.contains(&"pack".to_string()));
-        assert!(plans[0].keep.contains(&"man".to_string()));
+        let manual_pack = |score| {
+            let mut man = dedup_rec(MediaKind::Series, 1, vec![(1, 1), (1, 2)], Some(score));
+            man.provenance = Provenance::manual();
+            man
+        };
+        let wide = |score| {
+            dedup_rec(
+                MediaKind::Series,
+                1,
+                vec![(1, 1), (1, 2), (1, 3)],
+                Some(score),
+            )
+        };
+        for (man_score, wide_score, pass) in [(10, 999, "greedy pass"), (999, 10, "second sweep")] {
+            let owned = vec![
+                ("man".to_string(), manual_pack(man_score)),
+                ("wide".to_string(), wide(wide_score)),
+            ];
+            let plans = plan(&owned, &hset(&["man", "wide"]), &hset(&[]));
+            assert_eq!(plans.len(), 1, "{pass}");
+            assert_eq!(plans[0].keep, vec!["wide"], "{pass}");
+            assert_eq!(plans[0].remove, vec!["man"], "{pass}");
+        }
     }
 
     #[test]

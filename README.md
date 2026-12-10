@@ -556,7 +556,6 @@ For a title already in the library, the table in the library step decides who li
 A stored list becomes an entry of its own only for a title the library does not hold, and DMM then fetches it.
 The IMDB id stored with each Trakt row is kept, so a title that depends on it stays fetchable.
 An entry on the list of a user whose Trakt list had the title says it was "added from Trakt", whether or not the library held it.
-A title that holds a legacy `Manual` copy (one the removed `--acquire` command recorded) is suggested with "Keep forever".
 
 Until an admin confirms setup, the stored Trakt data drives nothing: no title is fetched, and nothing is removed apart from the two exceptions under [First-start setup](#first-start-setup), which a database from this build can hold.
 The removal rules change with the confirmation: a title now leaves when it is on no list, a copy you added yourself is removed with its title like any other copy, and the rules that finished and abandoned titles by Trakt's watch history are gone.

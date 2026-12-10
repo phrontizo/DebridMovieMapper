@@ -796,9 +796,8 @@ pub enum OwnedStatus {
 /// source.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ProvenanceEntry {
-    /// Added outside the watchlists (legacy records only). The reconciler removes such a copy with
-    /// its title like any other; dedup keeps it, the upgrade pass skips its title,
-    /// `reap_lapsed_superseded` keeps its lapsed record, and setup suggests "keep forever".
+    /// Added outside the watchlists (legacy records only). The reconciler, dedup, the upgrade pass,
+    /// `reap_lapsed_superseded` and setup treat such a copy like any other.
     Manual,
     /// A user's watchlist caused the add.
     Watchlist { user: String },
@@ -816,7 +815,7 @@ pub struct Provenance {
 
 impl Default for Provenance {
     /// An owned record with no recorded provenance (e.g. decoded from the pre-provenance
-    /// schema) is treated as a manual add, with what [`ProvenanceEntry::Manual`] still changes.
+    /// schema) reads as a manual add ([`ProvenanceEntry::Manual`]).
     fn default() -> Self {
         Provenance::manual()
     }
@@ -846,16 +845,6 @@ impl Provenance {
                 self.entries.push(e.clone());
             }
         }
-    }
-    /// True if at least one entry is `Manual`: dedup then keeps the copy, the upgrade pass skips
-    /// its title, `reap_lapsed_superseded` keeps its lapsed record, and setup suggests "keep
-    /// forever"; the reconciler still removes it with its title. (The constructors always build a
-    /// non-empty provenance. `entries` is `pub` for multi-entry construction and for the EMPTY
-    /// provenance that marks every account-mirror record.)
-    pub fn has_manual_entry(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|e| matches!(e, ProvenanceEntry::Manual))
     }
 }
 
@@ -9304,7 +9293,8 @@ mod tests {
         // account-mirror record carries an EXPLICITLY-empty provenance that must NOT read as manual.
         // `#[serde(default)]` only fires on an ABSENT key (that path → manual, covered separately),
         // so an explicitly-empty vec must round-trip as empty. A regression (e.g. a custom
-        // (de)serializer) could silently flip empty→manual and wrongly protect mirror content.
+        // (de)serializer) could silently flip empty→manual and hide mirror content from the
+        // mirror's own reapers.
         let store = Store::in_memory();
         let rec = OwnedRecord {
             request: req("tt1", 27205),
@@ -9319,10 +9309,6 @@ mod tests {
         assert!(
             got.provenance.entries.is_empty(),
             "an explicitly-empty provenance must round-trip as empty"
-        );
-        assert!(
-            !got.provenance.has_manual_entry(),
-            "empty provenance must NOT read as a protected manual add"
         );
     }
 
@@ -9644,7 +9630,7 @@ mod tests {
         assert_eq!(store.prune_upgrade_checks_not_owned().await, 0);
     }
 
-    /// `Provenance::merge` unions entries and deduplicates; `has_manual_entry` reports correctly.
+    /// `Provenance::merge` unions entries in order and deduplicates.
     #[test]
     fn provenance_merge_deduplicates() {
         let mut p = Provenance::watchlist("alice");
@@ -9654,35 +9640,29 @@ mod tests {
         // Merging an identical entry must not grow the list.
         p.merge(&Provenance::watchlist("alice"));
         assert_eq!(p.entries.len(), 2, "duplicate entry must not be added");
-
-        assert!(
-            !p.has_manual_entry(),
-            "watchlist+in_progress provenance must not report has_manual_entry"
+        assert_eq!(
+            p.entries,
+            vec![
+                ProvenanceEntry::Watchlist {
+                    user: "alice".into()
+                },
+                ProvenanceEntry::InProgress { user: "bob".into() },
+            ],
+            "a watchlist and an in-progress entry merge to no Manual entry"
         );
-        assert!(
-            Provenance::manual().has_manual_entry(),
-            "Manual provenance must report has_manual_entry"
-        );
 
-        // Critical mixed case: a manually-acquired title that a user later watchlisted
-        // must still be protected from auto-removal (this is what the OLD .all()-based predicate
-        // wrongly returned false for).
+        // A Manual entry merged with a watchlist one keeps both.
         let mut mixed = Provenance::manual();
         mixed.merge(&Provenance::watchlist("alice"));
         assert_eq!(
-            mixed.entries.len(),
-            2,
+            mixed.entries,
+            vec![
+                ProvenanceEntry::Manual,
+                ProvenanceEntry::Watchlist {
+                    user: "alice".into()
+                },
+            ],
             "[Manual, Watchlist] should have 2 entries"
-        );
-        assert!(
-            mixed.has_manual_entry(),
-            "mixed Manual+Watchlist must report has_manual_entry"
-        );
-
-        // A pure watchlist provenance must NOT be considered manual.
-        assert!(
-            !Provenance::watchlist("alice").has_manual_entry(),
-            "pure watchlist must not report has_manual_entry"
         );
     }
 }

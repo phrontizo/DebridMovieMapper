@@ -314,20 +314,18 @@ pub enum Known {
 pub struct Suggestion {
     pub known: Known,
     pub lists: Vec<String>,
-    pub keep_forever: bool,
 }
 
 /// The suggestion for one title. The lists are the users whose mapped Trakt lists have it when
 /// there are any, otherwise the users partway through it, otherwise the users who have finished
 /// it, and the admin's when nobody has started it. A finished title therefore goes on the lists of
 /// the people who finished it, which need not include the admin's, so the finished titles screen
-/// can offer it. `keep_forever` is suggested for a title with a legacy `Manual` copy.
+/// can offer it.
 pub fn suggest(
     admin_id: &str,
     trakt_listers: &[String],
     part_way: &[String],
     finished: &[String],
-    has_manual_copy: bool,
 ) -> Suggestion {
     let (known, lists) = if !trakt_listers.is_empty() {
         (Known::OnTraktList, trakt_listers.to_vec())
@@ -338,11 +336,7 @@ pub fn suggest(
     } else {
         (Known::NobodyStarted, vec![admin_id.to_string()])
     };
-    Suggestion {
-        known,
-        lists,
-        keep_forever: has_manual_copy,
-    }
+    Suggestion { known, lists }
 }
 
 /// One title of the library step's table.
@@ -380,7 +374,6 @@ pub struct SetupSummary {
 /// One title already in the library, as setup sees it.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LibraryTitle {
-    pub has_manual_copy: bool,
     /// The regular `(season, episode)` pairs the library holds.
     pub owned_episodes: BTreeSet<(u32, u32)>,
     /// The title and year the owned records were identified as, for a title with no title record.
@@ -444,7 +437,6 @@ pub(crate) fn inputs_from(snapshot: SetupSnapshot) -> SetupInputs {
         .into_iter()
         .map(|(title, group)| {
             let info = LibraryTitle {
-                has_manual_copy: group.provenance.has_manual_entry(),
                 owned_episodes: group
                     .owned_episodes
                     .iter()
@@ -582,7 +574,7 @@ pub(crate) fn plan(draft: &SetupDraft, inputs: &SetupInputs, watch: &SetupWatch,
 
     let mut rows = Vec::with_capacity(inputs.library.len());
     let mut leaving = Vec::new();
-    for (title, info) in &inputs.library {
+    for title in inputs.library.keys() {
         // In draft order, so the table and the entries do not depend on how ids sort.
         let listers: Vec<String> = draft
             .users
@@ -608,13 +600,7 @@ pub(crate) fn plan(draft: &SetupDraft, inputs: &SetupInputs, watch: &SetupWatch,
                 part_way.push(u.id.clone());
             }
         }
-        let suggestion = suggest(
-            admin_id,
-            &listers,
-            &part_way,
-            &finished,
-            info.has_manual_copy,
-        );
+        let suggestion = suggest(admin_id, &listers, &part_way, &finished);
         let choice = match draft.rows.get(&title_key(&title.0, title.1)) {
             Some(row) if draft.row_is_valid(row) => {
                 let mut lists: Vec<String> = Vec::new();
@@ -630,7 +616,7 @@ pub(crate) fn plan(draft: &SetupDraft, inputs: &SetupInputs, watch: &SetupWatch,
             }
             _ => RowChoice {
                 lists: suggestion.lists.clone(),
-                keep_forever: suggestion.keep_forever,
+                keep_forever: false,
             },
         };
         for user in &choice.lists {
@@ -1328,62 +1314,61 @@ mod tests {
 
     #[test]
     fn the_suggestion_table() {
-        let s = |trakt: &[&str], part: &[&str], finished: &[&str], manual| {
-            suggest("admin", &ids(trakt), &ids(part), &ids(finished), manual)
+        let s = |trakt: &[&str], part: &[&str], finished: &[&str]| {
+            suggest("admin", &ids(trakt), &ids(part), &ids(finished))
         };
         assert_eq!(
-            s(&["u2"], &["u3"], &["u4"], false),
+            s(&["u2"], &["u3"], &["u4"]),
             Suggestion {
                 known: Known::OnTraktList,
                 lists: ids(&["u2"]),
-                keep_forever: false
             }
         );
         assert_eq!(
-            s(&[], &["u3"], &["u4"], false),
+            s(&[], &["u3"], &["u4"]),
             Suggestion {
                 known: Known::PartWay,
                 lists: ids(&["u3"]),
-                keep_forever: false
             }
         );
         assert_eq!(
-            s(&[], &[], &[], false),
+            s(&[], &[], &[]),
             Suggestion {
                 known: Known::NobodyStarted,
                 lists: ids(&["admin"]),
-                keep_forever: false
             }
         );
         assert_eq!(
-            s(&[], &[], &["u4", "u5"], false),
+            s(&[], &[], &["u4", "u5"]),
             Suggestion {
                 known: Known::AllFinished,
                 lists: ids(&["u4", "u5"]),
-                keep_forever: false
             }
         );
-        assert!(s(&[], &[], &[], true).keep_forever);
-        assert!(s(&[], &[], &["u4"], true).keep_forever);
     }
 
     // ── the plan ─────────────────────────────────────────────────────────────
 
-    #[test]
-    fn a_title_with_a_manual_copy_is_suggested_kept_forever_and_the_entry_keeps_it() {
-        let mut inputs = SetupInputs::default();
-        inputs.library.insert(
-            (MediaType::Movie, 1),
-            LibraryTitle {
-                has_manual_copy: true,
-                ..Default::default()
-            },
-        );
+    /// Rule 56 of the torrent-holds-files design: how a copy arrived plays no part in the
+    /// suggestion. A title whose copy has `Manual` provenance is suggested for the admin's list like
+    /// any title nobody has started, and its entry is not kept forever.
+    #[tokio::test]
+    async fn no_title_is_suggested_keep_forever_because_of_how_its_copy_arrived() {
+        let store = Store::in_memory();
+        store
+            .put_owned(
+                "manual".into(),
+                owned(MediaType::Movie, 1, crate::store::Provenance::manual()),
+            )
+            .await
+            .unwrap();
+        let inputs = gather(&store).await.unwrap();
         let p = plan(&draft(vec![admin()]), &inputs, &SetupWatch::new(), 1000);
+        assert_eq!(p.rows.len(), 1);
         assert_eq!(p.rows[0].suggestion.known, Known::NobodyStarted);
-        assert!(p.rows[0].suggestion.keep_forever);
+        assert_eq!(p.rows[0].choice, row(&[ADMIN], false));
         assert_eq!(p.entries.len(), 1);
-        assert!(p.entries[0].keep_forever && p.entries[0].user_id == ADMIN);
+        assert!(!p.entries[0].keep_forever && p.entries[0].user_id == ADMIN);
     }
 
     // Notes ruling 8
