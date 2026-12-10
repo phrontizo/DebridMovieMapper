@@ -2682,8 +2682,8 @@ async fn other_owned_coverage(
 /// mirrored pack, any code-less file whose episode isn't in the record's `provides`). Such a file is
 /// shown by the VFS and held by no other copy, so no show swap prunes the copy: phase (a) and (a2)
 /// keep it after moving its slot, consolidation doesn't supersede it, and pack correction doesn't
-/// replace it (as `tasks::plan_dedup` never removes one). A code-less file acquisition mapped to an
-/// episode the record provides (`vfs::codeless_episode_files`) is accounted for, so an
+/// replace it. A code-less file acquisition mapped to an episode the record provides
+/// (`vfs::codeless_episode_files`) is accounted for, so an
 /// engine-verified absolute-numbered single is pruned like any other. A copy with no persisted
 /// identification is judged by its record alone. Reads the whole cache, so callers ask only when a
 /// prune is at hand.

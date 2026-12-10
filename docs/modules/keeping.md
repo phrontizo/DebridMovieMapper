@@ -1,6 +1,6 @@
 # `keeping.rs`
 
-What keeps a torrent in the library: rules 22 to 27 of the design `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`.
+What keeps a torrent in the library: rules 22 to 27 and 31 of the design `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`.
 Every function is pure, over the torrent records, the lists, the leaving times and the provider listing that the caller reads.
 A title is a `TitleKey`, `(MediaType, TMDB id)`.
 
@@ -27,10 +27,15 @@ A torrent in the account whose files DMM has not read yet is left alone.
 Once that torrent has left the account its record is named, with `in_account` false, and only the record goes.
 Each `ListRemoval` carries the hash, whether the torrent is in the account, and the titles it holds whose delay has run out.
 
+`protected` says whether dedup leaves a torrent alone (rule 31).
+A torrent is protected when it was added directly and holds a file DMM could not place (`TorrentRecord::holds_unplaced_file`): a file placed on nothing, or a show's file that maps to no episode.
+A smaller file of a film beside the film's copy does not protect it, a torrent DMM fetched is never protected, and the list rule still removes a protected torrent.
+
 `holders` gives the hashes of the counting records that hold a title.
 
 A record that is only shown (`TorrentRecord::shown_only`, rule 7) counts for nothing here.
 It keeps no title, makes no title wait for the designated user, is not among a title's holders, and is never named for removal.
 
 `tasks::plan_reconcile_ops` plans the reconcile job's removals with `kept_titles` and `list_rule_removals`, and `tasks::still_due_for_removal` asks them again just before each torrent's deletes.
+`tasks::dedup_owned` gives dedup the titles `kept_titles` names, and `tasks::plan_dedup` leaves out a torrent `protected` names.
 `watchlist::maintain_lists` reads `waiting_for_the_designated_user`, and `setup::gather` reads `only_came_along`.

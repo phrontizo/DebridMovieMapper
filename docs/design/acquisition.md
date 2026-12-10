@@ -53,6 +53,20 @@ A pass holds the run gate from before its listing to its end, and ends at its ne
 **Full-season consolidation (unchanged, layered after the per-episode passes):** the same engine finds a CACHED full-season pack covering all aired episodes at same-or-better quality and consolidates scattered per-episode torrents into it, idle-gated; consolidation itself never regresses quality and is not part of the downgrade path.
 No show swap deletes a copy holding a video file with no episode code that its record doesn't account for (an OVA, an anime absolute number in a mirrored pack), since `provides` leaves that file out and no other copy holds it: the slot moves and the old copy stays.
 
+## Dedup
+
+Each scan tick removes the torrents that only duplicate others (`tasks::dedup_owned`; `docs/modules/tasks.md` has the detail).
+The rule numbers below are those of the torrent-holds-files design.
+A torrent is removed only whole (rule 22), and only when it holds a duplicate and none of its copies is needed (rule 30).
+Copies are compared per film and per episode by quality, score, which is served and whether a copy is a dub (rule 28), each at the rank of the file placed on that film or episode, so a film's copy inside a set competes with a single-film copy like any other.
+A copy is needed when its title is kept and no copy in another torrent that stays serves that film or episode at least as well (rule 29, `tasks::needed_torrents`).
+A torrent that holds a kept show only through files beside it, with no episode read, supplies the show at unknown coverage (rule 42), so it is needed while the show is kept.
+So a single-film copy goes when a set serves its film at least as well, and the set goes once no kept title needs any of its copies.
+Whether a copy is needed is judged against the torrents that remain: of two torrents that duplicate each other exactly one goes, and two sets that each hold the only copy of a kept film both stay.
+A torrent added directly that holds a file DMM could not place is never removed by dedup, though the list rule still removes it (rule 31, `keeping::protected`).
+Nor is a torrent whose files DMM has not read (rule 25).
+Dedup removes nothing before first-start setup is finished, on a suspect listing, while the library is being read, or while `DEDUP_REMOVE_DUPLICATES` is off.
+
 ## Fetch budget and back-off
 
 The reconcile job and the episode monitor start the searches that feed `acquire`, and `fetch_pacing.rs` limits them (`docs/design/watchlists.md` gives the reasons).

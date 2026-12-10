@@ -1,6 +1,7 @@
 //! What keeps a torrent in the library: which titles are kept, which torrents the list rule
-//! removes, and which titles wait to go on the designated user's list. The rule numbers are those of
-//! the design `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`.
+//! removes, which titles wait to go on the designated user's list, and which torrents dedup leaves
+//! alone. The rule numbers are those of the design
+//! `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`.
 //!
 //! Every function here is pure: the callers read the records, the lists and the provider listing.
 
@@ -171,6 +172,14 @@ pub fn list_rule_removals(
             })
         })
         .collect()
+}
+
+/// Rule 31: whether the torrent is protected: it was added directly and holds a file DMM could not
+/// place ([`TorrentRecord::holds_unplaced_file`]). Dedup never removes a protected torrent
+/// (`tasks::plan_dedup`), and the list rule still does ([`list_rule_removals`]). A torrent
+/// DMM fetched is never protected.
+pub fn protected(rec: &TorrentRecord) -> bool {
+    rec.origin == Origin::AddedDirectly && rec.holds_unplaced_file()
 }
 
 /// The hashes of the counting records that hold the title `key` (rule 5), in the order of
@@ -480,6 +489,79 @@ mod tests {
             list_rule_removals(&records, &HashSet::new(), &due, &HashSet::new()),
             vec![removal("unread", false, &[movie(SKYFALL)])]
         );
+    }
+
+    /// Rule 31: a torrent added directly is protected while it holds a file placed on nothing, or a
+    /// show's file that maps to no episode. A smaller file of a film beside the film's copy does not
+    /// protect it, and a torrent DMM fetched is never protected.
+    #[test]
+    fn a_torrent_added_directly_that_holds_a_file_dmm_could_not_place_is_protected() {
+        use crate::scraper::MediaKind;
+        use crate::torrents::fixtures::{beside, episode_file, unplaced};
+        let skyfall_file = || film_file("Skyfall.mkv", 8 * GB, SKYFALL);
+        let home_video = || unplaced("Home.Video.mkv", GB);
+        let bb = show(BREAKING_BAD, "Breaking Bad", "2008");
+        let pack_files = || {
+            vec![
+                episode_file("BB/S01E01.mkv", GB, BREAKING_BAD, &[(1, 1)]),
+                beside("BB/Special.mkv", GB, MediaKind::Series, BREAKING_BAD),
+            ]
+        };
+
+        assert!(protected(&added_directly(
+            vec![skyfall()],
+            vec![skyfall_file(), home_video()]
+        )));
+        assert!(protected(&added_directly(vec![bb.clone()], pack_files())));
+        assert!(!protected(&added_directly(
+            vec![skyfall()],
+            vec![
+                skyfall_file(),
+                beside("Skyfall.Alternate.Cut.mkv", GB, MediaKind::Movie, SKYFALL),
+            ]
+        )));
+        assert!(!protected(&added_directly(
+            vec![skyfall()],
+            vec![skyfall_file()]
+        )));
+        assert!(!protected(&fetched(
+            &skyfall(),
+            vec![skyfall()],
+            vec![skyfall_file(), home_video()]
+        )));
+        assert!(!protected(&fetched(&bb, vec![bb.clone()], pack_files())));
+    }
+
+    /// Ruling 14: whether DMM fetched a torrent is read from `origin` alone. A pack added directly
+    /// that an account move brought over carries the episode it is checked by in `fetched_for`, and
+    /// is still protected; a fetched pack that names nothing in `fetched_for` is still not.
+    #[test]
+    fn protected_reads_how_a_torrent_arrived_from_origin_alone() {
+        use crate::scraper::MediaKind;
+        use crate::torrents::fixtures::{beside, episode_file};
+        use crate::torrents::FetchedFor;
+        let bb = show(BREAKING_BAD, "Breaking Bad", "2008");
+        let pack_files = || {
+            vec![
+                episode_file("BB/S01E01.mkv", GB, BREAKING_BAD, &[(1, 1)]),
+                beside("BB/Special.mkv", GB, MediaKind::Series, BREAKING_BAD),
+            ]
+        };
+        let moved = TorrentRecord {
+            fetched_for: Some(FetchedFor {
+                kind: MediaKind::Series,
+                tmdb_id: BREAKING_BAD,
+                season: Some(1),
+                episode: Some(1),
+            }),
+            ..added_directly(vec![bb.clone()], pack_files())
+        };
+        assert!(protected(&moved));
+        let fetched_naming_nothing = TorrentRecord {
+            fetched_for: None,
+            ..fetched(&bb, vec![bb.clone()], pack_files())
+        };
+        assert!(!protected(&fetched_naming_nothing));
     }
 
     #[test]

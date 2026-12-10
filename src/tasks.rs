@@ -244,8 +244,8 @@ enum Read {
     Hidden,
 }
 
-/// The hashes DMM removed (the reconcile job, a fetch that deletes its add again, or `observe`) at
-/// or after `listing_at`, the time a scan tick asked for its listing, or at most
+/// The hashes DMM removed (the reconcile job, a fetch that deletes its add again, dedup, or
+/// `observe`) at or after `listing_at`, the time a scan tick asked for its listing, or at most
 /// [`MIRROR_REMOVAL_LAG_SECS`] before it (`Store::removed_hashes`): that
 /// listing may predate the delete, or lag it (TorBox's lags by tens of seconds), so a torrent it
 /// shows may already be gone.
@@ -1482,7 +1482,6 @@ async fn scan_tick(
         &config,
         &torrents,
         &hidden_ids,
-        &multi_feature_hashes(current_data.iter().map(|shown| &shown.info)),
         &shown_listings,
         config.dedup_remove_duplicates && setup_finished,
     )
@@ -2176,10 +2175,10 @@ pub(crate) fn is_multi_feature_collection(info: &crate::rd_client::TorrentInfo) 
 /// carries no episode code (`vfs::parse_se_all` reads nothing in its basename: an OVA or special
 /// named without one, a `Season 02/E01 - Title.mkv`, an anime absolute number) and that the copy's
 /// own record, providing `provides`, doesn't account for. Such a file is shown by the VFS (in the
-/// season its folder or name gives), yet no other copy's coverage accounts for it, so
-/// [`plan_dedup`] never removes a show hash holding one, and the upgrade engine never prunes one in
-/// a show swap. A code-less file is accounted for when the acquisition engine maps it to an episode
-/// in `provides` ([`crate::vfs::codeless_episode_files`]), as `observe` records an engine copy
+/// season its folder or name gives), yet no other copy's coverage accounts for it, so the upgrade
+/// engine never prunes a show hash holding one in a show swap. A code-less file is accounted for
+/// when the acquisition engine maps it to an episode in `provides`
+/// ([`crate::vfs::codeless_episode_files`]), as `observe` records an engine copy
 /// of an absolute-numbered single or a code-less pack: that file is the episode's copy like any
 /// coded one. An account-mirror record never lists such an episode (its `provides` comes from
 /// episode codes alone), so the user's own code-less copies stay protected.
@@ -2199,8 +2198,7 @@ pub(crate) fn holds_codeless_video(
 /// The code-less video files of `info` that a record providing `provides` accounts for, each with
 /// its episode: those the acquisition engine maps to an episode in `provides`
 /// ([`crate::vfs::codeless_episode_files`]). Empty for an account-mirror record, whose
-/// `provides` comes from episode codes alone. Shared by [`holds_codeless_video`] and
-/// [`plan_dedup`]'s coverage check, so a file that accounts for its copy also covers its episode.
+/// `provides` comes from episode codes alone.
 fn accounted_codeless_files(
     info: &crate::rd_client::TorrentInfo,
     provides: &[(u32, u32)],
@@ -2216,8 +2214,8 @@ fn accounted_codeless_files(
 }
 
 /// The (lowercased) hashes of the multi-film collections among `infos`
-/// ([`is_multi_feature_collection`]). The destructive passes that treat a movie hash as ONE film —
-/// [`plan_dedup`]'s movie branch and the upgrade engine's movie swap — never remove one.
+/// ([`is_multi_feature_collection`]). The upgrade engine's movie swap, which treats a movie hash
+/// as ONE film, never removes one.
 pub(crate) fn multi_feature_hashes<'a>(
     infos: impl IntoIterator<Item = &'a crate::rd_client::TorrentInfo>,
 ) -> std::collections::HashSet<String> {
@@ -2854,372 +2852,480 @@ pub(crate) fn group_owned(
     owned_by
 }
 
-/// One title's deduplication decision: keep these owned hashes, remove these redundant ones.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What one dedup pass removes: the lowercased hashes of whole torrents, each once (rule 22).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DedupPlan {
-    pub media_type: MediaType,
-    pub tmdb_id: u64,
-    pub keep: Vec<String>,
     pub remove: Vec<String>,
 }
 
-/// PURE duplicate planner. Within each `(media_type, tmdb_id)` group of **present** owned hashes,
-/// choose a minimal keep-set that still covers all owned content and mark redundant duplicates for
-/// removal — a copy is only ever removed in favour of copies of the SAME OR BETTER quality:
-/// - **Movie**: every hash is the same film → keep the top-priority single-film hash, remove the
-///   rest. A multi-film collection is always kept and never makes another copy redundant (see
-///   `collections` below).
-/// - **Show**: a greedy set-cover over the episodes each hash `provides`, best first — a hash whose
-///   every episode is already provided by a kept hash of same-or-better quality is redundant →
-///   remove; otherwise keep it. Complementary packs/episodes are therefore all kept. A show hash with
-///   **empty `provides`** (unknown coverage) is **always kept**, never removed on a guess. So is one
-///   whose files (from `files`) include an emittable video file with no episode code in its name
-///   (an OVA, a `Season 02/E01 - Title.mkv`, an anime absolute number) that its record's `provides`
-///   doesn't account for ([`holds_codeless_video`]): the VFS shows that file, so no other copy's
-///   coverage accounts for it. An engine copy whose code-less file `observe` mapped to an episode it
-///   provides is judged like any other: it may be removed, and that file covers the episode at its
-///   own quality, so a worse copy of the episode is redundant beside it.
+/// PURE duplicate planner (rules 22, 25 and 28 to 31): the whole torrents to remove, each because
+/// it holds a duplicate and none of its copies is needed.
 ///
-/// Keep-priority (highest kept first): QUALITY first — [`crate::release::quality_rank`]:
-/// resolution, then source tier, then checked before `unverified` (an untagged axis is 0, so an
-/// unknown copy is the lowest at its resolution, yet a known resolution stays a floor: a 1080p copy
-/// with an untagged source outranks a 720p one; a `None` quality is below everything) — then
-/// `quality.score`, then currently-served (`selected`), then more episodes provided, then
-/// lexicographically-smallest hash (deterministic). A show copy's coverage of an EPISODE is judged
-/// at the quality of the file it would serve for it ([`crate::selection::served_rank`] of its
-/// largest video file carrying that episode, from `files`, keyed by lowercased hash): a record
-/// holds one quality for the whole torrent (an account-mirror record's comes from its largest
-/// file), so a mixed-quality pack whose file for an episode is a 480p `.avi` never makes a better
-/// copy of that episode redundant. A copy whose files are known but carry no file for an episode
-/// doesn't cover it; one missing from `files` is judged by its record. Provenance is NOT a keep
-/// axis: a pre-existing account-mirror copy (empty provenance) competes on quality like any engine
-/// copy ("the whole point is to upgrade everything"). The watchlist lifecycle removes a torrent
-/// whether DMM fetched it or it was added directly, so how a copy arrived changes nothing there.
-/// `MAX_RESOLUTION` plays no part: a copy above it is never ranked down for it, so dedup never
-/// trades resolution down (a corrective downgrade is the upgrade engine's job, under
-/// `ALLOW_RESOLUTION_DOWNGRADE`). A movie hash in `collections` is never removed (a multi-film
-/// collection, [`multi_feature_hashes`]: no kept copy provides the other films in it); nor does a
-/// collection count as the film's keep, so it never makes a single-film copy redundant. Nor does a
-/// copy tagged only with audio languages other than the title's make a right-language copy
-/// redundant: the selection planner's test
-/// ([`crate::selection::copy_tags_wrong_audio`] on the file a copy serves, under `prefs` with
-/// `AUDIO_LANGUAGE` resolved from any record of the title that records its languages,
-/// [`crate::selection::title_audio_prefs`]). A movie's keep is then its top-priority copy that is no
-/// such dub, and a dub ranked above it is kept beside it; a show copy covers an episode for another
-/// copy only when it doesn't serve it as a dub, or that copy does too. Under the default
-/// `AUDIO_LANGUAGE=original` a title with no recorded language has no dub, as for acquisition.
-/// Only groups with at least one removal are returned.
-/// Absent (not-`present`) hashes are ignored entirely — they're already gone, never a removal
-/// target or coverage source — and so are unsettled (`Pending`) ones: only `Verified` copies are
-/// ranked, kept, removed or count as coverage, so a still-downloading or not-yet-checked
-/// acquisition never displaces a playable copy (and is judged once `observe` settles it).
+/// Copies are compared per film and per episode (rule 28), each at the rank of the file the torrent
+/// serves it from ([`CopyTable`]), at that file's own quality (rule 4): a film's copy at its
+/// [`crate::release::quality_rank`], and an episode at the [`crate::selection::served_rank`] of the
+/// largest file placed on it, so a mixed-quality pack whose file for an episode is a 480p `.avi`
+/// never makes a better copy of that episode redundant. The
+/// rank is resolution, then source tier, then checked before `unverified`: an untagged axis is 0,
+/// so an unknown copy is the lowest at its resolution, yet a known resolution stays a floor, and a
+/// `None` quality is below everything. One copy serves a film or an episode at least as well as
+/// another when its rank is the same or better (score ignored) and it is no dub unless the other is
+/// one too. A dub is a file tagged only with audio languages other than the title's
+/// ([`crate::selection::copy_tags_wrong_audio`] under `prefs` with `AUDIO_LANGUAGE` resolved from any
+/// record of the title that records its languages, [`crate::selection::title_audio_prefs`]), so a dub
+/// never makes a right-language copy redundant; under the default `AUDIO_LANGUAGE=original` a title
+/// with no recorded language has no dub, as for acquisition. `MAX_RESOLUTION` plays no part: a copy
+/// above it is never ranked down for it, so dedup never trades resolution down (a corrective
+/// downgrade is the upgrade engine's job, under `ALLOW_RESOLUTION_DOWNGRADE`).
+///
+/// A torrent serves its copies when its record counts, is settled (`Verified`), has its files read
+/// (rule 25), and its torrent is in `present` and `files`. Only such a torrent is a candidate, so a
+/// still-downloading, unchecked, absent or unread copy is never removed, nor ever displaces a
+/// playable one. A candidate must also not be [`crate::keeping::protected`] (rule 31), and must hold
+/// a duplicate: a copy another serving torrent serves at least as well. Candidates are taken worst
+/// first in the keep-priority: the rank, then the score, of the best title the torrent holds a copy
+/// of; then whether a `selection` slot serves it; then how many copies it holds; then the larger
+/// hash goes first. One is removed when it still holds a duplicate among the torrents not marked
+/// yet, and no copy it holds is needed with the marked ones left out ([`CopyTable::needed`], as
+/// [`needed_torrents`] judges it, rule 29). So whether a copy is needed is judged against the
+/// torrents that remain: of two torrents that duplicate each other exactly one goes, and two that
+/// each hold the only copy of a kept title both stay. A copy of a title not in `kept` is never
+/// needed. A torrent that holds a kept title it has no copy of, such as a show whose files all sit
+/// beside it with no episode read (rule 42), is always needed, whatever serves its other copies.
+/// How a torrent arrived plays no other part: a copy added directly competes on quality like
+/// one DMM fetched. `present` and `files` are keyed by lowercased hash, and the plan lists
+/// lowercased hashes.
 pub(crate) fn plan_dedup(
-    owned: &[(String, OwnedRecord)],
+    records: &[(String, crate::torrents::TorrentRecord)],
+    kept: &std::collections::HashSet<crate::keeping::TitleKey>,
     present: &std::collections::HashSet<String>,
-    selected: &std::collections::HashSet<String>,
-    collections: &std::collections::HashSet<String>,
+    selection: &[(String, crate::store::SelectionEntry)],
     files: &HashMap<String, &crate::rd_client::TorrentInfo>,
     prefs: &crate::config::QualityPrefs,
-) -> Vec<DedupPlan> {
-    use crate::release::{quality_rank, QualityRank};
-    use std::collections::{BTreeMap, HashMap, HashSet};
-    let mut groups: BTreeMap<(MediaType, u64), Vec<(String, &OwnedRecord)>> = BTreeMap::new();
-    for (hash, rec) in owned {
-        let h = hash.to_ascii_lowercase();
-        if !present.contains(&h) {
-            continue;
-        }
-        // Only SETTLED copies take part. A `Pending` record is an acquisition `observe` hasn't
-        // resolved yet — still downloading (its acquire-time quality says `cached: false`), or not
-        // yet probed / title-checked — and quality ranking ignores both. Letting it win a keep slot
-        // (or cover a Verified copy's episodes) would delete a playable copy in favour of one that
-        // may yet stall, die or fail a check (observe then deletes it too: no copy left). It is not
-        // removed either: observe owns it until it settles, and dedup judges it then.
-        if rec.status != OwnedStatus::Verified {
-            continue;
-        }
-        let mt = media_type_of(rec.request.kind);
-        groups
-            .entry((mt, rec.request.tmdb_id))
-            .or_default()
-            .push((h, rec));
-    }
-    let rank_of = |r: &OwnedRecord| quality_rank(r.quality.as_ref());
-    let title_langs = crate::selection::title_language_requests(owned);
-
-    let mut plans = Vec::new();
-    for ((media_type, tmdb_id), mut hashes) in groups {
-        if hashes.len() < 2 {
-            continue; // no possible duplicate
-        }
-        // The title's audio requirement, resolved as the selection planner resolves it, and
-        // whether `h`'s file `path` is tagged only with other audio languages: such a copy never
-        // makes a right-language copy redundant (and its files must be known to tell).
-        let audio = crate::selection::title_audio_prefs(
-            prefs,
-            &hashes[0].1.request,
-            title_langs
-                .get(&(media_type == MediaType::Movie, tmdb_id))
-                .copied(),
-        );
-        let wrong_language = |h: &str, path: &str| {
-            files
-                .get(h)
-                .is_some_and(|info| crate::selection::copy_tags_wrong_audio(info, path, &audio))
-        };
-        // Sort by keep-priority DESC; deterministic tie-break on hash ASC.
-        hashes.sort_by(|(ha, ra), (hb, rb)| {
-            let key = |h: &str, r: &OwnedRecord| {
-                (
-                    rank_of(r),
-                    r.quality.as_ref().map(|q| q.score).unwrap_or(i64::MIN),
-                    selected.contains(h),
-                    r.provides.len(),
-                )
-            };
-            key(hb, rb).cmp(&key(ha, ra)).then_with(|| ha.cmp(hb))
-        });
-
-        let mut keep = Vec::new();
-        let mut remove = Vec::new();
-        match media_type {
-            MediaType::Movie => {
-                // The keep is the top-priority SINGLE-film copy. A multi-film collection
-                // (`collections`) is always kept, since it holds other films no kept copy provides,
-                // and it never makes another copy redundant either: its record's quality is its
-                // largest file's, which may be another film's, so its file for THIS film can be worse
-                // than a single copy it outranks. A collection only ever adds to what is kept.
-                // A single copy whose largest video file (the one it serves) is tagged only with
-                // other audio languages is a dub: the keep is the top-priority copy that isn't
-                // one (the top single when every one is), and a dub that ranks above that keep is
-                // kept too, so a right-language copy is never removed in a dub's favour.
-                let dub: HashSet<&str> = hashes
-                    .iter()
-                    .filter(|(h, _)| {
-                        files.get(h.as_str()).is_some_and(|info| {
-                            crate::vfs::emittable_video_files(info)
-                                .into_iter()
-                                .max_by_key(|f| f.bytes)
-                                .is_some_and(|f| wrong_language(h, &f.path))
-                        })
-                    })
-                    .map(|(h, _)| h.as_str())
-                    .collect();
-                let singles = || hashes.iter().filter(|(h, _)| !collections.contains(h));
-                let kept_single = singles()
-                    .find(|(h, _)| !dub.contains(h.as_str()))
-                    .or_else(|| singles().next());
-                for (h, r) in &hashes {
-                    if collections.contains(h) || kept_single.is_some_and(|(k, _)| k == h) {
-                        keep.push(h.clone());
-                    } else if kept_single.is_some_and(|(k, kr)| {
-                        rank_of(kr) >= rank_of(r)
-                            && (!dub.contains(k.as_str()) || dub.contains(h.as_str()))
-                    }) {
-                        remove.push(h.clone());
-                    } else {
-                        // A dub that outranks the right-language keep.
-                        keep.push(h.clone());
-                    }
-                }
-            }
-            MediaType::Show => {
-                // Per-hash episode SETS (a complete-series pack provides hundreds of episodes), so
-                // the coverage checks below are O(1) per episode.
-                let provides_of: HashMap<&str, HashSet<(u32, u32)>> = hashes
-                    .iter()
-                    .map(|(h, r)| (h.as_str(), r.provides.iter().copied().collect()))
-                    .collect();
-                let rank_by_hash: HashMap<&str, QualityRank> = hashes
-                    .iter()
-                    .map(|(h, r)| (h.as_str(), rank_of(r)))
-                    .collect();
-                // Hashes whose files are known and include an emittable video file with no
-                // episode code that their record doesn't account for ([`holds_codeless_video`]).
-                let uncoded: HashSet<&str> = hashes
-                    .iter()
-                    .filter(|(h, r)| {
-                        files
-                            .get(h.as_str())
-                            .is_some_and(|info| holds_codeless_video(info, &r.provides))
-                    })
-                    .map(|(h, _)| h.as_str())
-                    .collect();
-                // Per hash whose files are known: the served rank of the file it would serve for
-                // each episode (its largest emittable video file carrying the episode code — every
-                // code of a multi-episode file, which the VFS keeps visible for each of them — or a
-                // code-less file its record accounts for by that episode, `accounted_codeless_files`,
-                // as `observe` slots it), and whether that file is tagged only with other audio
-                // languages (`wrong_language`).
-                type ServedFile = (QualityRank, bool);
-                let served: HashMap<&str, HashMap<(u32, u32), ServedFile>> = hashes
-                    .iter()
-                    .filter_map(|(h, r)| {
-                        let info = files.get(h.as_str())?;
-                        let accounted = accounted_codeless_files(info, &r.provides);
-                        let mut largest: HashMap<(u32, u32), &crate::rd_client::TorrentFile> =
-                            HashMap::new();
-                        for f in crate::vfs::emittable_video_files(info) {
-                            let base = f.path.rsplit('/').next().unwrap_or(&f.path);
-                            let mut eps = crate::vfs::parse_se_all(base);
-                            if eps.is_empty() {
-                                eps.extend(accounted.get(&f.path).copied());
-                            }
-                            for ep in eps {
-                                let held = largest.entry(ep).or_insert(f);
-                                if f.bytes > held.bytes {
-                                    *held = f;
-                                }
-                            }
-                        }
-                        let ranks = largest
-                            .into_iter()
-                            .map(|(ep, f)| {
-                                (
-                                    ep,
-                                    (
-                                        crate::selection::served_rank(r.quality.as_ref(), &f.path),
-                                        wrong_language(h, &f.path),
-                                    ),
-                                )
-                            })
-                            .collect();
-                        Some((h.as_str(), ranks))
-                    })
-                    .collect();
-                // Never removed: unknown coverage (empty `provides`), and a hash holding a video
-                // file with no episode code (`uncoded`: that file would go with it).
-                // A hash whose files aren't known is judged by its record alone.
-                let unremovable =
-                    |h: &str, r: &OwnedRecord| r.provides.is_empty() || uncoded.contains(h);
-                // The rank `h` serves `ep` at, and whether that file is a dub: its file's, or its
-                // record's (no dub) when its files aren't known; `None` when its files are known
-                // and none carries the episode.
-                let served_for = |h: &str, ep: &(u32, u32)| match served.get(h) {
-                    None => Some((rank_by_hash[h], false)),
-                    Some(by_ep) => by_ep.get(ep).copied(),
-                };
-                // Every episode `h` provides is also provided by a hash in `by` (other than `h`)
-                // that serves it at a quality rank at least `h`'s, and not as a dub unless `h`
-                // serves it as one too — the only coverage that may make `h` redundant (score
-                // ignored: same rank = same quality).
-                let covered_by_same_or_better = |h: &str, by: &[String]| {
-                    provides_of[h].iter().all(|ep| {
-                        let (mine, mine_dub) =
-                            served_for(h, ep).unwrap_or((rank_by_hash[h], false));
-                        by.iter().any(|k| {
-                            k.as_str() != h
-                                && provides_of[k.as_str()].contains(ep)
-                                && served_for(k, ep)
-                                    .is_some_and(|(rank, dub)| rank >= mine && (!dub || mine_dub))
-                        })
-                    })
-                };
-                // Greedy pass, best first: every hash kept so far ranks at least as high, so this
-                // keeps a hash exactly when it adds an episode no kept hash provides yet (at its
-                // quality, and in its language when the kept copy serves it as a dub).
-                for (h, r) in &hashes {
-                    if !unremovable(h, r) && covered_by_same_or_better(h, &keep) {
-                        remove.push(h.clone());
-                    } else {
-                        keep.push(h.clone());
-                    }
-                }
-                // Second sweep — reclaim a kept hash the greedy pass missed because it sorted BEFORE
-                // the copy that also covers it (e.g. a higher-score/served singleton kept ahead of an
-                // equal-quality pack covering it). Remove a kept, removable hash only when EVERY
-                // episode it provides is provided by ANOTHER still-kept hash of the same or better
-                // quality rank: a better copy is never removed because a worse one covers it.
-                // Processed lowest-keep-priority first (keep is priority-DESC, so iterate in reverse)
-                // and re-checked against the CURRENT kept set after each removal — so a
-                // mutually-covering cycle (A⊆B∪C, B⊆A∪C, C⊆A∪B) drops only the redundant ones and
-                // never breaks total coverage.
-                let removable: HashMap<&str, bool> = hashes
-                    .iter()
-                    .map(|(h, r)| (h.as_str(), !unremovable(h, r)))
-                    .collect();
-                let mut i = keep.len();
-                while i > 0 {
-                    i -= 1;
-                    let h = keep[i].clone();
-                    if removable[h.as_str()] && covered_by_same_or_better(&h, &keep) {
-                        keep.remove(i);
-                        remove.push(h);
-                    }
-                }
-            }
-        }
-        if !remove.is_empty() {
-            plans.push(DedupPlan {
-                media_type,
-                tmdb_id,
-                keep,
-                remove,
-            });
+) -> DedupPlan {
+    let servable: HashMap<String, &crate::rd_client::TorrentInfo> = files
+        .iter()
+        .filter(|(hash, _)| present.contains(hash.as_str()))
+        .map(|(hash, info)| (hash.clone(), *info))
+        .collect();
+    let table = CopyTable::of(records, &servable, prefs);
+    let served: std::collections::HashSet<String> = selection
+        .iter()
+        .map(|(_, entry)| entry.hash.to_ascii_lowercase())
+        .collect();
+    let mut marked = std::collections::HashSet::new();
+    let mut candidates: Vec<usize> = (0..table.torrents.len())
+        .filter(|&i| {
+            let torrent = &table.torrents[i];
+            torrent.serves
+                && !crate::keeping::protected(torrent.rec)
+                && table.holds_a_duplicate(i, &marked)
+        })
+        .collect();
+    candidates.sort_by(|&a, &b| {
+        table
+            .priority(a, &served)
+            .cmp(&table.priority(b, &served))
+            .then_with(|| table.torrents[b].hash.cmp(&table.torrents[a].hash))
+    });
+    let mut remove = Vec::new();
+    for i in candidates {
+        if table.holds_a_duplicate(i, &marked) && !table.needed(i, kept, &marked) {
+            let hash = table.torrents[i].hash.clone();
+            marked.insert(hash.clone());
+            remove.push(hash);
         }
     }
-    plans
+    DedupPlan { remove }
 }
 
-/// Groups `(media_type, tmdb_id)` that have an owned record added within `idle_secs` of `now`. Such a
-/// group may have an upgrade swap in flight (the staged hash is recorded owned before the selection
-/// is repointed and the copies it replaces pruned), so dedup SKIPS it: for an ordinary upgrade the
-/// better new copy wins dedup anyway, but where dedup prefers the OLD copy it would delete the
-/// just-staged one while the swap then prunes the old one, losing both — a corrective downgrade
-/// (`ALLOW_RESOLUTION_DOWNGRADE`), an over-ceiling pack correction, and a consolidation pack of
-/// equal quality rank but a lower score than the singles covering it. Time-bounded by
+/// Rule 29: the torrents that hold a copy of a title in `kept` which no torrent outside `without`
+/// serves at least as well, as [`plan_dedup`] compares copies. A torrent serves its copies when its
+/// record counts, is settled (`Verified`) and has its files read, and its torrent is in `files`, the
+/// torrents the caller can serve with their file lists, by lowercased hash. A torrent that cannot
+/// serve, such as one no longer in the account, is left out of `files` or put in `without`. A
+/// torrent in `without` is still judged, so a caller that removes several torrents passes them all
+/// and asks of each whether it is needed. A counting record whose files are unread holds copies
+/// nothing can be compared with (rule 25): it serves nothing, and it is needed while it holds a
+/// kept title. So is a torrent that holds a kept title it has no copy of, such as a show whose files
+/// all sit beside it with no episode read (rule 42). The hashes are lowercased.
+pub(crate) fn needed_torrents(
+    records: &[(String, crate::torrents::TorrentRecord)],
+    kept: &std::collections::HashSet<crate::keeping::TitleKey>,
+    without: &std::collections::HashSet<String>,
+    files: &HashMap<String, &crate::rd_client::TorrentInfo>,
+    prefs: &crate::config::QualityPrefs,
+) -> std::collections::HashSet<String> {
+    let without: std::collections::HashSet<String> =
+        without.iter().map(|h| h.to_ascii_lowercase()).collect();
+    let table = CopyTable::of(records, files, prefs);
+    let mut needed: std::collections::HashSet<String> = (0..table.torrents.len())
+        .filter(|&i| table.needed(i, kept, &without))
+        .map(|i| table.torrents[i].hash.clone())
+        .collect();
+    needed.extend(
+        table
+            .unread
+            .iter()
+            .filter(|(_, rec)| rec.title_keys().iter().any(|t| kept.contains(t)))
+            .map(|(hash, _)| hash.clone()),
+    );
+    needed
+}
+
+/// A film, or one episode of a show: what a copy is a copy of (rule 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CopyOf {
+    Film(u64),
+    Episode {
+        show: u64,
+        season: u32,
+        episode: u32,
+    },
+}
+
+impl CopyOf {
+    /// The kind and TMDB id of the title the film or the episode belongs to.
+    fn kind_and_id(self) -> (MediaKind, u64) {
+        match self {
+            CopyOf::Film(tmdb_id) => (MediaKind::Movie, tmdb_id),
+            CopyOf::Episode { show, .. } => (MediaKind::Series, show),
+        }
+    }
+
+    /// The title the film or the episode belongs to.
+    fn title(self) -> crate::keeping::TitleKey {
+        let (kind, tmdb_id) = self.kind_and_id();
+        (media_type_of(kind), tmdb_id)
+    }
+}
+
+/// A counting torrent whose files are read, as [`CopyTable`] holds it.
+struct WeighedTorrent<'a> {
+    /// Lowercased.
+    hash: String,
+    rec: &'a crate::torrents::TorrentRecord,
+    /// It serves its copies: it is settled (`Verified`), and its torrent is among those the caller
+    /// can serve.
+    serves: bool,
+    /// The films and episodes it holds a copy of.
+    copies: Vec<CopyOf>,
+    /// The titles it holds but has no copy of: a show whose files all sit beside it with no
+    /// episode read, a copy of unknown coverage (rule 42). Nothing can be compared with what it
+    /// supplies of such a title. This also takes in a film the torrent holds only beside (its
+    /// copy dropped by a re-read, rule 16) and a title the record names with no file on or beside
+    /// it, though rules 11 and 31 give a file beside a film no weight: such a torrent is kept while
+    /// that title is kept, which is the safe direction.
+    uncopied: Vec<crate::keeping::TitleKey>,
+}
+
+/// One torrent's copy of a film or an episode.
+struct WeighedCopy {
+    /// The torrent's index in [`CopyTable::torrents`].
+    torrent: usize,
+    /// The rank of the file the torrent serves the film or the episode from.
+    rank: crate::release::QualityRank,
+    /// That file is tagged only with audio languages other than the title's.
+    dub: bool,
+}
+
+/// The copies of films and episodes in the counting torrents whose files are read, by film and
+/// episode, and the counting torrents whose files are unread. Dedup ([`plan_dedup`]) and
+/// [`needed_torrents`] judge them.
+struct CopyTable<'a> {
+    torrents: Vec<WeighedTorrent<'a>>,
+    by_copy: HashMap<CopyOf, Vec<WeighedCopy>>,
+    unread: Vec<(String, &'a crate::torrents::TorrentRecord)>,
+}
+
+impl<'a> CopyTable<'a> {
+    /// The table of `records`, with `files` the torrents that can serve, by lowercased hash. Only a
+    /// film or an episode two torrents hold is compared, so only those files are ranked and read
+    /// for their language tags; a copy held once gets the lowest rank, which nothing reads.
+    fn of(
+        records: &'a [(String, crate::torrents::TorrentRecord)],
+        files: &HashMap<String, &crate::rd_client::TorrentInfo>,
+        prefs: &crate::config::QualityPrefs,
+    ) -> CopyTable<'a> {
+        use crate::release::quality_rank;
+        use crate::selection::{copy_tags_wrong_audio, served_rank, title_audio_prefs};
+        let mut torrents = Vec::new();
+        let mut unread = Vec::new();
+        let mut holders: HashMap<CopyOf, Vec<(usize, &'a crate::torrents::FileRecord)>> =
+            HashMap::new();
+        for (hash, rec) in records {
+            if !rec.counts() {
+                continue;
+            }
+            let hash = hash.to_ascii_lowercase();
+            if !rec.files_read() {
+                unread.push((hash, rec));
+                continue;
+            }
+            let index = torrents.len();
+            let copies: Vec<CopyOf> = copies_in(rec)
+                .into_iter()
+                .map(|(copy, file)| {
+                    holders.entry(copy).or_default().push((index, file));
+                    copy
+                })
+                .collect();
+            let copied: std::collections::HashSet<crate::keeping::TitleKey> =
+                copies.iter().map(|copy| copy.title()).collect();
+            let uncopied = rec
+                .title_keys()
+                .into_iter()
+                .filter(|title| !copied.contains(title))
+                .collect();
+            let serves = rec.status == OwnedStatus::Verified && files.contains_key(&hash);
+            torrents.push(WeighedTorrent {
+                hash,
+                rec,
+                serves,
+                copies,
+                uncopied,
+            });
+        }
+
+        let compared = holders.values().any(|held| held.len() > 1);
+        let views = if compared {
+            crate::torrents::copies(records)
+        } else {
+            Vec::new()
+        };
+        let languages = crate::selection::title_language_requests(&views);
+        let mut audio: HashMap<crate::keeping::TitleKey, crate::config::QualityPrefs> =
+            HashMap::new();
+        let mut by_copy = HashMap::new();
+        for (copy, held) in holders {
+            let (kind, tmdb_id) = copy.kind_and_id();
+            let mut weighed = Vec::new();
+            for &(torrent, file) in &held {
+                if held.len() < 2 {
+                    weighed.push(WeighedCopy {
+                        torrent,
+                        rank: quality_rank(None),
+                        dub: false,
+                    });
+                    continue;
+                }
+                let audio = audio.entry(copy.title()).or_insert_with(|| {
+                    match torrents[held[0].0].rec.copy_of(kind, tmdb_id) {
+                        Some(view) => title_audio_prefs(
+                            prefs,
+                            &view.request,
+                            languages.get(&(kind == MediaKind::Movie, tmdb_id)).copied(),
+                        ),
+                        None => prefs.clone(),
+                    }
+                });
+                // Each copy at its own file's quality (rule 4): a film's copy as it is, and an
+                // episode's file capped by what its name or folders tag, as the tree serves it.
+                let rank = match copy {
+                    CopyOf::Film(_) => quality_rank(file.quality.as_ref()),
+                    CopyOf::Episode { .. } => served_rank(file.quality.as_ref(), &file.path),
+                };
+                let dub = files
+                    .get(&torrents[torrent].hash)
+                    .is_some_and(|info| copy_tags_wrong_audio(info, &file.path, audio));
+                weighed.push(WeighedCopy { torrent, rank, dub });
+            }
+            by_copy.insert(copy, weighed);
+        }
+        CopyTable {
+            torrents,
+            by_copy,
+            unread,
+        }
+    }
+
+    /// Whether a torrent other than `i` that serves, and that `remains` keeps, serves `copy` at
+    /// least as well as `i` does: at the same or a better rank, and not as a dub unless `i` serves
+    /// it as one too.
+    fn served_as_well_elsewhere(
+        &self,
+        i: usize,
+        copy: CopyOf,
+        remains: impl Fn(&WeighedTorrent) -> bool,
+    ) -> bool {
+        let held = &self.by_copy[&copy];
+        let Some(mine) = held.iter().find(|c| c.torrent == i) else {
+            return false;
+        };
+        held.iter().any(|other| {
+            let torrent = &self.torrents[other.torrent];
+            other.torrent != i
+                && torrent.serves
+                && remains(torrent)
+                && other.rank >= mine.rank
+                && (!other.dub || mine.dub)
+        })
+    }
+
+    /// Whether torrent `i` holds a duplicate: a copy that a serving torrent outside `marked` serves
+    /// at least as well.
+    fn holds_a_duplicate(&self, i: usize, marked: &std::collections::HashSet<String>) -> bool {
+        self.torrents[i].copies.iter().any(|&copy| {
+            self.served_as_well_elsewhere(i, copy, |t: &WeighedTorrent| !marked.contains(&t.hash))
+        })
+    }
+
+    /// Rule 29: whether torrent `i` holds a copy of a title in `kept` that no serving torrent
+    /// outside `without` serves at least as well, or holds a title in `kept` it has no copy of
+    /// (rule 42: what it supplies of that title cannot be compared with any other copy).
+    fn needed(
+        &self,
+        i: usize,
+        kept: &std::collections::HashSet<crate::keeping::TitleKey>,
+        without: &std::collections::HashSet<String>,
+    ) -> bool {
+        let torrent = &self.torrents[i];
+        torrent.uncopied.iter().any(|title| kept.contains(title))
+            || torrent.copies.iter().any(|&copy| {
+                kept.contains(&copy.title())
+                    && !self.served_as_well_elsewhere(i, copy, |t: &WeighedTorrent| {
+                        !without.contains(&t.hash)
+                    })
+            })
+    }
+
+    /// Torrent `i`'s keep-priority, the highest kept first: the rank, then the score, of the best
+    /// copy of a title it holds ([`crate::torrents::TorrentRecord::quality_of`]); then whether a
+    /// `selection` slot serves it (`served`); then how many copies it holds.
+    fn priority(
+        &self,
+        i: usize,
+        served: &std::collections::HashSet<String>,
+    ) -> (crate::release::QualityRank, i64, bool, usize) {
+        let torrent = &self.torrents[i];
+        let mut titles = std::collections::HashSet::new();
+        let (rank, score) = torrent
+            .copies
+            .iter()
+            .filter(|copy| titles.insert(copy.title()))
+            .map(|copy| {
+                let (kind, tmdb_id) = copy.kind_and_id();
+                let quality = torrent.rec.quality_of(kind, tmdb_id);
+                (
+                    crate::release::quality_rank(quality),
+                    quality.map_or(i64::MIN, |q| q.score),
+                )
+            })
+            .max()
+            .unwrap_or((crate::release::quality_rank(None), i64::MIN));
+        (
+            rank,
+            score,
+            served.contains(&torrent.hash),
+            torrent.copies.len(),
+        )
+    }
+}
+
+/// The films and episodes `rec` holds a copy of, each with the file it serves it from: a film's
+/// copy (rule 11), and for an episode the largest file placed on it, the first of equal size.
+fn copies_in(rec: &crate::torrents::TorrentRecord) -> Vec<(CopyOf, &crate::torrents::FileRecord)> {
+    let mut out = Vec::new();
+    let mut titles = std::collections::HashSet::new();
+    for title in &rec.titles {
+        if !titles.insert((media_type_of(title.kind), title.tmdb_id)) {
+            continue;
+        }
+        match title.kind {
+            MediaKind::Movie => out.extend(
+                rec.film_copy(title.tmdb_id)
+                    .map(|file| (CopyOf::Film(title.tmdb_id), file)),
+            ),
+            MediaKind::Series => {
+                let mut largest: std::collections::BTreeMap<
+                    (u32, u32),
+                    &crate::torrents::FileRecord,
+                > = std::collections::BTreeMap::new();
+                for (season, episode, file) in rec.episode_files(title.tmdb_id) {
+                    let held = largest.entry((season, episode)).or_insert(file);
+                    if file.bytes > held.bytes {
+                        *held = file;
+                    }
+                }
+                out.extend(largest.into_iter().map(|((season, episode), file)| {
+                    let show = title.tmdb_id;
+                    (
+                        CopyOf::Episode {
+                            show,
+                            season,
+                            episode,
+                        },
+                        file,
+                    )
+                }));
+            }
+        }
+    }
+    out
+}
+
+/// The titles a counting record added within `idle_secs` of `now` holds. Such a title may have an
+/// upgrade swap in flight (the staged hash is recorded owned before the selection is repointed and
+/// the copies it replaces pruned), so dedup removes no torrent that holds it: for an ordinary
+/// upgrade the better new copy wins dedup anyway, but where dedup prefers the OLD copy it would
+/// delete the just-staged one while the swap then prunes the old one, losing both — a corrective
+/// downgrade (`ALLOW_RESOLUTION_DOWNGRADE`), an over-ceiling pack correction, and a consolidation
+/// pack of equal quality rank but a lower score than the singles covering it. Time-bounded by
 /// `UPGRADE_IDLE_SECS`; the swap itself re-checks the staged copy is still owned before it prunes.
 /// Pure, for testability.
 pub(crate) fn fresh_dedup_groups(
-    owned: &[(String, OwnedRecord)],
+    records: &[(String, crate::torrents::TorrentRecord)],
     now: u64,
     idle_secs: u64,
-) -> std::collections::HashSet<(MediaType, u64)> {
-    owned
+) -> std::collections::HashSet<crate::keeping::TitleKey> {
+    records
         .iter()
-        .filter(|(_, r)| now.saturating_sub(r.added_at) < idle_secs)
-        .map(|(_, r)| (media_type_of(r.request.kind), r.request.tmdb_id))
+        .filter(|(_, r)| r.counts() && now.saturating_sub(r.added_at) < idle_secs)
+        .flat_map(|(_, r)| r.title_keys())
         .collect()
 }
 
-/// Run the duplicate-dedup pass over the current owned set + provider listing, under `config`, the
-/// scan tick's configuration. Computes a [`plan_dedup`] and either logs it (dry-run) or executes
-/// removals. Destructive removal needs
+/// Run the duplicate-dedup pass over the torrent records and the provider listing, under `config`,
+/// the scan tick's configuration. Computes a [`plan_dedup`] and either logs it (dry-run) or
+/// executes removals. Destructive removal needs
 /// `removing` (the scan tick passes `DEDUP_REMOVE_DUPLICATES`, which the settings record defaults
 /// to `true`; `false` is a dry run that only logs the plan; and only once first-start setup is
 /// finished) AND an idle library
 /// (`upgrade.idle_secs`), so a removal never interrupts an active
 /// stream — a redundant torrent being read is left until the next idle pass. Execution: delete each
-/// redundant torrent from the provider, drop its owned record and authoritative identification,
-/// and clear any `selection` slot that pointed at it (the VFS re-derives the slot from the kept
-/// covering hash on the next scan).
+/// redundant torrent from the provider, then mark its hash removed (ruling 9), drop its record and
+/// clear any `selection` slot that pointed at it (the VFS re-derives the slot from the kept copy on
+/// the next scan), in one write (`Store::mark_removed_and_forget`).
 ///
 /// Takes the provider listing already fetched by the scan tick (rather than re-fetching it) so the
 /// scan loop makes one `get_torrents` call per tick, not two; `current` (the tick's identified
-/// torrents with their files) lets [`plan_dedup`] rank a show copy by the file it serves for each
-/// episode.
+/// torrents with their files) gives [`plan_dedup`] the torrent names and file paths its
+/// audio-language test reads.
+///
+/// Which titles are kept comes from one read of the lists ([`Store::list_snapshot`]) and of the
+/// records ([`Store::try_all_torrents`]), through [`crate::keeping::kept_titles`]. When either read
+/// fails the pass plans nothing, since a title read as kept by no list could lose its only copy.
+/// Before it deletes, it asks [`needed_torrents`] once more with every planned removal left out,
+/// and keeps any torrent that still holds a needed copy.
 ///
 /// Only copies the VFS can serve take part ([`plan_dedup`]'s `present`): a hash with at least one
 /// listed `downloaded` torrent that the instant repair doesn't hide (`hidden_ids`,
 /// `RepairManager::hidden_torrent_ids`: `Broken`/`Failed`) and that this tick identified with an
 /// emittable video file (`current`). A copy left only as a hidden or not-yet-downloaded torrent, or
 /// one the tick has no files for (its cached info lists no video file, or its info lookup failed),
-/// is skipped like a `Pending` one — never ranked, kept, removed or counted as coverage — until a
-/// later tick can serve and judge it, so a playable copy is never deleted in favour of one nobody
-/// can play, and a copy is never judged without its files (a multi-film collection read as one
-/// film). The removal still deletes every listed torrent id of a removed hash.
+/// is skipped like a `Pending` one — never ranked, removed or counted as serving its film or
+/// episode — until a later tick can serve and judge it, so a playable copy is never deleted in
+/// favour of one nobody can play. The removal still deletes every listed torrent id of a removed
+/// hash.
 pub(crate) async fn dedup_owned(
     app: &AppState,
     config: &crate::config::Config,
     torrents: &[Torrent],
     hidden_ids: &std::collections::HashSet<String>,
-    collections: &std::collections::HashSet<String>,
     current: &[(crate::rd_client::TorrentInfo, MediaMetadata)],
     removing: bool,
 ) {
-    // The hashes this tick identified with an emittable video file: the copies the VFS serves, and
-    // the only ones whose files `plan_dedup` can judge (a multi-film collection, a code-less file,
-    // the file each episode is served from).
+    // The hashes this tick identified with an emittable video file: the copies the VFS serves.
     let servable: std::collections::HashSet<String> = current
         .iter()
         .filter(|(info, _)| !crate::vfs::emittable_video_files(info).is_empty())
@@ -3243,45 +3349,102 @@ pub(crate) async fn dedup_owned(
             .or_default()
             .push(t.id.clone());
     }
-    let owned = app.store.all_owned().await;
-    let selected: std::collections::HashSet<String> = app
-        .store
-        .all_selection()
-        .await
-        .iter()
-        .map(|(_, e)| e.hash.to_ascii_lowercase())
-        .collect();
+    let records = match app.store.try_all_torrents().await {
+        Ok(records) => records,
+        Err(e) => {
+            warn!(
+                "dedup: the torrent records could not be read ({e}); nothing is planned this pass"
+            );
+            return;
+        }
+    };
+    let lists = match app.store.list_snapshot().await {
+        Ok(lists) => lists,
+        Err(e) => {
+            warn!("dedup: the lists could not be read ({e}); nothing is planned this pass");
+            return;
+        }
+    };
+    let now = crate::now_unix_secs();
+    let (listed, leaving) = crate::keeping::listed_and_leaving(&lists);
+    let kept = crate::keeping::kept_titles(
+        &records,
+        &listed,
+        &leaving,
+        now,
+        config.watchlist.removal_delay_secs,
+    );
+    let selection = app.store.all_selection().await;
 
     let files: HashMap<String, &crate::rd_client::TorrentInfo> = current
         .iter()
         .map(|(info, _)| (info.hash.to_ascii_lowercase(), info))
         .collect();
-    let mut plans = plan_dedup(
-        &owned,
+    let mut plan = plan_dedup(
+        &records,
+        &kept,
         &present,
-        &selected,
-        collections,
+        &selection,
         &files,
         &config.acquisition.prefs,
     );
-    // Don't dedup a title with a FRESHLY-staged copy. The upgrade engine records a staged hash owned
-    // BEFORE it repoints the selection and prunes the copies it replaces. For an ordinary upgrade
-    // the better new copy wins dedup, but a concurrent dedup tick (separate task) that preferred the
-    // OLD copy would delete the just-staged one while the swap then prunes the old one, losing BOTH
-    // (permanent for a pure-mirror title): a corrective downgrade, an over-ceiling pack correction,
-    // or a consolidation pack of equal quality rank but a lower score than the singles covering it
-    // ([`fresh_dedup_groups`]). Skipping any group touched within the idle window lets an in-flight
-    // swap finish; a genuine duplicate is reclaimed on a later pass once the stage settles.
-    let fresh = fresh_dedup_groups(&owned, crate::now_unix_secs(), config.upgrade.idle_secs);
-    plans.retain(|p| !fresh.contains(&(p.media_type.clone(), p.tmdb_id)));
-    if plans.is_empty() {
+    // Don't remove a torrent that holds a title with a FRESHLY-staged copy. The upgrade engine
+    // records a staged hash owned BEFORE it repoints the selection and prunes the copies it
+    // replaces. For an ordinary upgrade the better new copy wins dedup, but a concurrent dedup tick
+    // (separate task) that preferred the OLD copy would delete the just-staged one while the swap
+    // then prunes the old one, losing BOTH (permanent for a pure-mirror title): a corrective
+    // downgrade, an over-ceiling pack correction, or a consolidation pack of equal quality rank but
+    // a lower score than the singles covering it ([`fresh_dedup_groups`]). Leaving every torrent
+    // that holds such a title lets an in-flight swap finish; a genuine duplicate is reclaimed on a
+    // later pass once the stage settles. Removing fewer torrents than planned is always safe: each
+    // planned removal's copies are served by torrents the plan keeps.
+    let fresh = fresh_dedup_groups(&records, now, config.upgrade.idle_secs);
+    let titles_of: HashMap<String, Vec<crate::keeping::TitleKey>> = records
+        .iter()
+        .map(|(h, r)| (h.to_ascii_lowercase(), r.title_keys()))
+        .collect();
+    plan.remove.retain(|h| {
+        !titles_of
+            .get(h)
+            .is_some_and(|titles| titles.iter().any(|t| fresh.contains(t)))
+    });
+    if plan.remove.is_empty() {
         return;
     }
-    let total: usize = plans.iter().map(|p| p.remove.len()).sum();
+    // The last check before anything is deleted from the account: with every torrent left in the
+    // plan gone, none of them may hold a copy that is still needed (rule 29). The planner marks a
+    // torrent only when the torrents it leaves serve its needed copies, so this drops nothing; it
+    // keeps a fault in the order of the marking from deleting the only copy of a kept title. It
+    // judges with the planner's own table, so it cannot catch a fault in how copies are compared.
+    let servable: HashMap<String, &crate::rd_client::TorrentInfo> = files
+        .iter()
+        .filter(|(hash, _)| present.contains(hash.as_str()))
+        .map(|(hash, info)| (hash.clone(), *info))
+        .collect();
+    let planned: std::collections::HashSet<String> = plan.remove.iter().cloned().collect();
+    let needed = needed_torrents(
+        &records,
+        &kept,
+        &planned,
+        &servable,
+        &config.acquisition.prefs,
+    );
+    plan.remove.retain(|h| {
+        let keep_it = needed.contains(h);
+        if keep_it {
+            warn!(
+                "dedup: {} still holds a needed copy once the plan's other removals are gone; keeping it",
+                h.get(..8).unwrap_or(h)
+            );
+        }
+        !keep_it
+    });
+    if plan.remove.is_empty() {
+        return;
+    }
     info!(
-        "dedup: {} title(s) with duplicates, {} redundant torrent(s) — {}",
-        plans.len(),
-        total,
+        "dedup: {} redundant torrent(s) — {}",
+        plan.remove.len(),
         if removing {
             // NOT "REMOVING": removal is still idle-gated below, so it may be deferred this tick. The
             // "dedup: removed N" line at the end reports what was actually deleted.
@@ -3293,21 +3456,11 @@ pub(crate) async fn dedup_owned(
         }
     );
     let short = |h: &str| h.get(..8).unwrap_or(h).to_string();
-    for plan in &plans {
+    for h in &plan.remove {
         debug!(
-            "dedup: tmdb {} ({:?}) keep [{}] remove [{}]",
-            plan.tmdb_id,
-            plan.media_type,
-            plan.keep
-                .iter()
-                .map(|h| short(h))
-                .collect::<Vec<_>>()
-                .join(","),
-            plan.remove
-                .iter()
-                .map(|h| short(h))
-                .collect::<Vec<_>>()
-                .join(",")
+            "dedup: remove {} (holds {:?})",
+            short(h),
+            titles_of.get(h).map(Vec::as_slice).unwrap_or_default()
         );
     }
     if !removing {
@@ -3320,45 +3473,44 @@ pub(crate) async fn dedup_owned(
         return;
     }
     let mut removed = 0usize;
-    for plan in &plans {
-        for h in &plan.remove {
-            // Delete every listed id; keep the record when any delete fails (retried next pass).
-            let mut delete_failed = false;
-            for id in id_by_hash
-                .get(&h.to_ascii_lowercase())
-                .into_iter()
-                .flatten()
-            {
-                if let Err(e) = app.provider.delete_torrent(id).await {
-                    warn!(
-                        "dedup: delete torrent {} for {} failed: {} — skipping",
-                        id,
-                        short(h),
-                        e
-                    );
-                    delete_failed = true;
-                }
-            }
-            if delete_failed {
-                continue;
-            }
-            // The torrent is already gone from the provider: drop its owned record, authoritative
-            // identification and every selection slot that still names it (the VFS re-derives such
-            // a slot from the kept covering hash on the next scan), in one transaction. The slots
-            // are matched in that transaction, so a slot a concurrent upgrade swap moved to another
-            // copy after the snapshot above is kept. If it fails, the stale record would never be
-            // reclaimed (plan_dedup only considers PRESENT hashes), so log it and DON'T count the
-            // hash as removed — mirrors `execute_remove`'s discipline.
-            if let Err(e) = app.store.forget_owned(h.clone()).await {
+    for h in &plan.remove {
+        // Delete every listed id; keep the record when any delete fails (retried next pass).
+        let mut delete_failed = false;
+        for id in id_by_hash.get(h).into_iter().flatten() {
+            if let Err(e) = app.provider.delete_torrent(id).await {
                 warn!(
-                    "dedup: dropping the owned record of {} failed after delete: {} — record left stale",
+                    "dedup: delete torrent {} for {} failed: {} — skipping",
+                    id,
                     short(h),
                     e
                 );
-                continue;
+                delete_failed = true;
             }
-            removed += 1;
         }
+        if delete_failed {
+            continue;
+        }
+        // The torrent is already gone from the provider: mark its hash removed, so a listing that
+        // still shows it for a moment neither has it placed afresh nor adopted by the mirror
+        // (ruling 9), and drop its record and every selection slot that still names it (the VFS
+        // re-derives such a slot from the kept copy on the next scan), in one transaction. The
+        // slots are matched in that transaction, so a slot a concurrent upgrade swap moved to
+        // another copy after the snapshot above is kept. If it fails, the stale record would never
+        // be reclaimed (plan_dedup only considers PRESENT hashes), so log it and DON'T count the
+        // hash as removed — mirrors `execute_remove`'s discipline.
+        if let Err(e) = app
+            .store
+            .mark_removed_and_forget(h.clone(), crate::now_unix_secs())
+            .await
+        {
+            warn!(
+                "dedup: dropping the record of {} failed after delete: {} — record left stale",
+                short(h),
+                e
+            );
+            continue;
+        }
+        removed += 1;
     }
     info!("dedup: removed {} redundant torrent(s)", removed);
 }
@@ -6901,6 +7053,26 @@ mod tests {
         }
     }
 
+    const GB: u64 = 1_000_000_000;
+
+    /// A settled torrent added directly that holds the one title `tmdb`, as [`qrec`] builds it,
+    /// with a KNOWN quality (1080p WEB) differing only in score, so these tests exercise the
+    /// score / selected / episode-count / hash axes; `None` is unknown (the lowest).
+    fn dedup_torrent(
+        kind: crate::scraper::MediaKind,
+        tmdb: u64,
+        provides: Vec<(u32, u32)>,
+        score: Option<i64>,
+    ) -> crate::torrents::TorrentRecord {
+        qrec(
+            kind,
+            tmdb,
+            provides,
+            score.map(|s| qs(1080, 3_000, s)),
+            Origin::AddedDirectly,
+        )
+    }
+
     fn hset(items: &[&str]) -> std::collections::HashSet<String> {
         items.iter().map(|s| s.to_string()).collect()
     }
@@ -6916,20 +7088,89 @@ mod tests {
         }
     }
 
-    /// `plan_dedup` (it never consults `MAX_RESOLUTION`).
+    /// `plan_dedup` with every title the records hold kept, a slot on each hash in `selected`, and
+    /// the listing's torrent of every record ([`listing_of`]). It never consults `MAX_RESOLUTION`.
     fn plan(
-        owned: &[(String, OwnedRecord)],
+        records: &[(String, crate::torrents::TorrentRecord)],
         present: &std::collections::HashSet<String>,
         selected: &std::collections::HashSet<String>,
-    ) -> Vec<DedupPlan> {
+    ) -> DedupPlan {
+        let listing = listing_of(records);
         plan_dedup(
-            owned,
+            records,
+            &every_title(records),
             present,
-            selected,
-            &std::collections::HashSet::new(),
-            &HashMap::new(),
+            &slots_on(selected),
+            &files_of(&listing),
             &default_prefs(),
         )
+    }
+
+    /// Every title the records hold. With each of them kept, a copy that no other torrent serves at
+    /// least as well is needed.
+    fn every_title(
+        records: &[(String, crate::torrents::TorrentRecord)],
+    ) -> std::collections::HashSet<crate::keeping::TitleKey> {
+        records.iter().flat_map(|(_, r)| r.title_keys()).collect()
+    }
+
+    /// A slot on each hash in `served`. Which copy is served only orders dedup's candidates, so
+    /// the slots' keys and files play no part.
+    fn slots_on(
+        served: &std::collections::HashSet<String>,
+    ) -> Vec<(String, crate::store::SelectionEntry)> {
+        let mut hashes: Vec<&String> = served.iter().collect();
+        hashes.sort();
+        hashes
+            .into_iter()
+            .enumerate()
+            .map(|(i, hash)| {
+                (
+                    format!("m|{i}"),
+                    crate::store::SelectionEntry {
+                        hash: hash.clone(),
+                        file_path: String::new(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// The listing's torrent of each record, unnamed, with the record's read files.
+    fn listing_of(
+        records: &[(String, crate::torrents::TorrentRecord)],
+    ) -> Vec<crate::rd_client::TorrentInfo> {
+        records
+            .iter()
+            .map(|(hash, rec)| crate::rd_client::TorrentInfo {
+                hash: hash.clone(),
+                status: "downloaded".into(),
+                files: rec
+                    .placed()
+                    .map(|p| p.files)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, f)| crate::rd_client::TorrentFile {
+                        id: i as u32,
+                        path: f.path,
+                        bytes: f.bytes,
+                        selected: 1,
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// `listing` by lowercased hash, as `plan_dedup` takes it.
+    fn files_of(
+        listing: &[crate::rd_client::TorrentInfo],
+    ) -> HashMap<String, &crate::rd_client::TorrentInfo> {
+        listing
+            .iter()
+            .map(|info| (info.hash.to_ascii_lowercase(), info))
+            .collect()
     }
 
     /// The default acquisition prefs (`AUDIO_LANGUAGE=original`, resolved per title).
@@ -6937,19 +7178,51 @@ mod tests {
         crate::config::AcquisitionConfig::default().prefs
     }
 
-    /// A dedup fixture record with an explicit quality and origin.
+    /// A settled torrent that holds the one title `tmdb`, arrived by `origin` (fetched for that
+    /// title), its files read: a film's one file, or a file for each episode in `provides`, each
+    /// with `quality` and named with nothing but its episode code. A show that supplies no episode
+    /// holds one file beside it, a copy of unknown coverage (rule 42).
     fn qrec(
         kind: crate::scraper::MediaKind,
         tmdb: u64,
         provides: Vec<(u32, u32)>,
         quality: Option<crate::release::QualitySummary>,
         origin: Origin,
-    ) -> OwnedRecord {
-        OwnedRecord {
-            quality,
-            origin,
-            ..dedup_rec(kind, tmdb, provides, None)
-        }
+    ) -> crate::torrents::TorrentRecord {
+        use crate::scraper::MediaKind;
+        use crate::torrents::fixtures::{added_directly, beside, episode_file, fetched, film_file};
+        use crate::torrents::{FileRecord, HeldTitle};
+        let title = HeldTitle {
+            kind,
+            tmdb_id: tmdb,
+            title: "T".into(),
+            year: None,
+            imdb_id: String::new(),
+            original_language: None,
+            spoken_languages: Some(vec![]),
+        };
+        let rated = |file: FileRecord| FileRecord {
+            quality: quality.clone(),
+            ..file
+        };
+        let files = match kind {
+            MediaKind::Movie => vec![rated(film_file("T.mkv", GB, tmdb))],
+            MediaKind::Series if provides.is_empty() => {
+                vec![rated(beside("T/Special.mkv", GB, kind, tmdb))]
+            }
+            MediaKind::Series => provides
+                .iter()
+                .map(|&(s, e)| {
+                    let path = format!("T.S{s:02}E{e:02}.mkv");
+                    rated(episode_file(&path, GB, tmdb, &[(s, e)]))
+                })
+                .collect(),
+        };
+        let rec = match origin {
+            Origin::Fetched => fetched(&title, vec![title.clone()], files),
+            Origin::AddedDirectly => added_directly(vec![title], files),
+        };
+        crate::torrents::TorrentRecord { added_at: 0, ..rec }
     }
 
     /// Every episode of `season` from `first` to `last` inclusive.
@@ -6957,194 +7230,603 @@ mod tests {
         (first..=last).map(|e| (season, e)).collect()
     }
 
-    /// The removal set of the plan for `tmdb` (empty when the planner proposes nothing for it).
-    fn removed_for(plans: &[DedupPlan], tmdb: u64) -> Vec<String> {
-        let mut rm: Vec<String> = plans
-            .iter()
-            .filter(|p| p.tmdb_id == tmdb)
-            .flat_map(|p| p.remove.clone())
-            .collect();
+    /// The hashes `plan` removes, sorted.
+    fn removed(plan: &DedupPlan) -> Vec<String> {
+        let mut rm = plan.remove.clone();
         rm.sort();
         rm
     }
 
-    /// A mirrored multi-film collection is recorded as ONE film's copy, but the VFS shows every
-    /// film in it: a better single copy of that one film must never get it deduped (it would take
-    /// the other films with it). A single-film copy is still removed as before.
-    #[test]
-    fn plan_dedup_never_removes_a_multi_film_collection() {
-        use crate::scraper::MediaKind;
-        let owned = vec![
-            (
-                "single".to_string(),
-                qrec(
-                    MediaKind::Movie,
-                    1,
-                    vec![],
-                    Some(qs(1080, 8_000, 9)),
-                    Origin::AddedDirectly,
-                ),
-            ),
-            (
-                "trilogy".to_string(),
-                qrec(
-                    MediaKind::Movie,
-                    1,
-                    vec![],
-                    Some(qs(720, 3_000, 1)),
-                    Origin::AddedDirectly,
-                ),
-            ),
-        ];
-        let present = hset(&["single", "trilogy"]);
-        assert!(
-            plan_dedup(
-                &owned,
-                &present,
-                &hset(&[]),
-                &hset(&["trilogy"]),
-                &HashMap::new(),
-                &default_prefs(),
-            )
-            .is_empty(),
-            "the collection is kept, so nothing is planned"
-        );
-        assert_eq!(
-            removed_for(&plan(&owned, &present, &hset(&[])), 1),
-            vec!["trilogy".to_string()],
-            "control: a single-film copy is still deduped"
-        );
+    const SKYFALL: u64 = 37724;
+    const QUANTUM: u64 = 10764;
+    const SPECTRE: u64 = 206647;
+    const BREAKING_BAD: u64 = 1396;
 
-        // The reverse: the collection ranks ABOVE the single (its record's quality is its largest
-        // file's, which may be another film). It never makes a single redundant; only a worse
-        // single of the same film is.
-        let mirror = || Origin::AddedDirectly;
-        let owned = vec![
-            (
-                "trilogy".to_string(),
-                qrec(
-                    MediaKind::Movie,
-                    1,
-                    vec![],
-                    Some(qs(2160, 8_000, 50)),
-                    mirror(),
-                ),
-            ),
-            (
-                "single".to_string(),
-                qrec(
-                    MediaKind::Movie,
-                    1,
-                    vec![],
-                    Some(qs(1080, 8_000, 9)),
-                    mirror(),
-                ),
-            ),
-            (
-                "worse".to_string(),
-                qrec(
-                    MediaKind::Movie,
-                    1,
-                    vec![],
-                    Some(qs(720, 3_000, 1)),
-                    mirror(),
-                ),
-            ),
-        ];
-        let collections = hset(&["trilogy"]);
-        let plans = plan_dedup(
-            &owned,
-            &hset(&["trilogy", "single"]),
-            &hset(&[]),
-            &collections,
-            &HashMap::new(),
-            &default_prefs(),
-        );
-        assert!(plans.is_empty(), "{plans:?}");
-        let plans = plan_dedup(
-            &owned,
-            &hset(&["trilogy", "single", "worse"]),
-            &hset(&[]),
-            &collections,
-            &HashMap::new(),
-            &default_prefs(),
-        );
-        assert_eq!(removed_for(&plans, 1), vec!["worse".to_string()]);
-        let mut kept = plans[0].keep.clone();
-        kept.sort();
-        assert_eq!(kept, vec!["single".to_string(), "trilogy".to_string()]);
+    fn movie(tmdb: u64) -> crate::keeping::TitleKey {
+        (MediaType::Movie, tmdb)
     }
 
-    /// A show copy covers an episode at the quality of the file it serves for it, not its record's:
-    /// a mirror pack whose record reflects its best file (1080p BluRay) but whose S01E01 is a 480p
-    /// DVDRip `.avi` never makes a 1080p WEB single of S01E01 redundant — the selection repoint
-    /// that runs next ranks the same way, so with removal enabled the better single would be lost.
+    /// The film `tmdb` as a torrent holds it.
+    fn film_title(tmdb: u64) -> crate::torrents::HeldTitle {
+        use crate::torrents::fixtures::film;
+        match tmdb {
+            SKYFALL => film(SKYFALL, "Skyfall", "2012"),
+            QUANTUM => film(QUANTUM, "Quantum of Solace", "2008"),
+            SPECTRE => film(SPECTRE, "Spectre", "2015"),
+            other => film(other, "Film", "2000"),
+        }
+    }
+
+    /// `file` with `quality`.
+    fn with_quality(
+        file: crate::torrents::FileRecord,
+        quality: crate::release::QualitySummary,
+    ) -> crate::torrents::FileRecord {
+        crate::torrents::FileRecord {
+            quality: Some(quality),
+            ..file
+        }
+    }
+
+    /// A settled torrent of the films in `copies`, each film's one file placed on it with its
+    /// quality: added directly, or fetched for the first film. Of several films it is a set.
+    fn films(
+        origin: Origin,
+        copies: &[(u64, crate::release::QualitySummary)],
+    ) -> crate::torrents::TorrentRecord {
+        use crate::torrents::fixtures::{added_directly, fetched, film_file};
+        let titles: Vec<_> = copies.iter().map(|(id, _)| film_title(*id)).collect();
+        let files = copies
+            .iter()
+            .zip(&titles)
+            .map(|((id, quality), title)| {
+                let path = format!("{}.mkv", title.title);
+                with_quality(film_file(&path, 4 * GB, *id), quality.clone())
+            })
+            .collect();
+        match origin {
+            Origin::Fetched => fetched(&titles[0], titles.clone(), files),
+            Origin::AddedDirectly => added_directly(titles, files),
+        }
+    }
+
+    /// The records, each under its hash.
+    fn recs(
+        of: Vec<(&str, crate::torrents::TorrentRecord)>,
+    ) -> Vec<(String, crate::torrents::TorrentRecord)> {
+        of.into_iter().map(|(h, r)| (h.to_string(), r)).collect()
+    }
+
+    /// The hashes `plan_dedup` removes, sorted, with `kept` the titles kept, the torrents in
+    /// `present` in the account, and a slot on each torrent in `served`.
+    fn dedup_in(
+        records: &[(String, crate::torrents::TorrentRecord)],
+        kept: &[crate::keeping::TitleKey],
+        present: &[&str],
+        served: &[&str],
+    ) -> Vec<String> {
+        let listing = listing_of(records);
+        removed(&plan_dedup(
+            records,
+            &kept.iter().cloned().collect(),
+            &hset(present),
+            &slots_on(&hset(served)),
+            &files_of(&listing),
+            &default_prefs(),
+        ))
+    }
+
+    /// [`dedup_in`] with every torrent of `records` in the account.
+    fn dedup(
+        records: &[(String, crate::torrents::TorrentRecord)],
+        kept: &[crate::keeping::TitleKey],
+        served: &[&str],
+    ) -> Vec<String> {
+        let all: Vec<&str> = records.iter().map(|(h, _)| h.as_str()).collect();
+        dedup_in(records, kept, &all, served)
+    }
+
+    /// The torrents `needed_torrents` names, sorted, with `kept` the titles kept, judged against
+    /// every torrent of `records` outside `without`.
+    fn needed(
+        records: &[(String, crate::torrents::TorrentRecord)],
+        kept: &[crate::keeping::TitleKey],
+        without: &[&str],
+    ) -> Vec<String> {
+        let listing = listing_of(records);
+        let mut needed: Vec<String> = needed_torrents(
+            records,
+            &kept.iter().cloned().collect(),
+            &hset(without),
+            &files_of(&listing),
+            &default_prefs(),
+        )
+        .into_iter()
+        .collect();
+        needed.sort();
+        needed
+    }
+
+    /// Rules 28 and 30: a film's copy inside a set competes with a single-film copy like any other.
+    /// The single goes when the set serves its film at least as well, by rank, even when the
+    /// single has the higher score and is the copy served. The set holds the only copy of another
+    /// kept film, so it stays.
+    #[test]
+    fn a_single_film_copy_goes_when_a_set_serves_its_film_at_least_as_well() {
+        let kept = [movie(SKYFALL), movie(QUANTUM)];
+        for (single, served) in [
+            (qs(1080, 3_000, 9), &[][..]),
+            (qs(1080, 6_000, 1), &[][..]),
+            (qs(1080, 6_000, 9), &["sky"][..]),
+        ] {
+            let records = recs(vec![
+                (
+                    "bond",
+                    films(
+                        Origin::AddedDirectly,
+                        &[(SKYFALL, qs(1080, 6_000, 5)), (QUANTUM, qs(1080, 6_000, 5))],
+                    ),
+                ),
+                (
+                    "sky",
+                    films(Origin::AddedDirectly, &[(SKYFALL, single.clone())]),
+                ),
+            ]);
+            assert_eq!(
+                dedup(&records, &kept, served),
+                vec!["sky"],
+                "a single copy of {single:?}, served: {served:?}"
+            );
+        }
+    }
+
+    /// Rule 28: a better single copy of a film is never removed for a set's copy of it, even while
+    /// the set's copy is the one served. The set stays while it holds the only copy of another kept
+    /// film, and goes once that film is not kept; the single is then the copy left to serve the
+    /// film, and the only one needed.
+    #[test]
+    fn a_better_single_copy_stays_and_is_served() {
+        let records = recs(vec![
+            (
+                "bond",
+                films(
+                    Origin::AddedDirectly,
+                    &[(SKYFALL, qs(720, 3_000, 9)), (QUANTUM, qs(1080, 6_000, 9))],
+                ),
+            ),
+            (
+                "sky",
+                films(Origin::AddedDirectly, &[(SKYFALL, qs(2160, 8_000, 1))]),
+            ),
+        ]);
+        assert!(dedup(&records, &[movie(SKYFALL), movie(QUANTUM)], &["bond"]).is_empty());
+        assert_eq!(
+            dedup(&records, &[movie(SKYFALL)], &["bond"]),
+            vec!["bond"],
+            "the set's copy of Skyfall is the worse one, and nothing else it holds is kept"
+        );
+        assert_eq!(needed(&records, &[movie(SKYFALL)], &[]), vec!["sky"]);
+    }
+
+    /// Rule 30: a set goes once every kept film it holds is served at least as well by another
+    /// torrent, and also once the films it alone holds are not kept.
+    #[test]
+    fn a_set_goes_once_no_kept_title_needs_any_of_its_copies() {
+        let bond = || {
+            films(
+                Origin::AddedDirectly,
+                &[(SKYFALL, qs(1080, 6_000, 9)), (QUANTUM, qs(1080, 6_000, 9))],
+            )
+        };
+        let sky = || films(Origin::AddedDirectly, &[(SKYFALL, qs(2160, 8_000, 1))]);
+        let qos = || films(Origin::AddedDirectly, &[(QUANTUM, qs(1080, 8_000, 1))]);
+        assert_eq!(
+            dedup(
+                &recs(vec![("bond", bond()), ("sky", sky()), ("qos", qos())]),
+                &[movie(SKYFALL), movie(QUANTUM)],
+                &["bond"]
+            ),
+            vec!["bond"],
+            "each of its films has a better single copy"
+        );
+        assert_eq!(
+            dedup(
+                &recs(vec![("bond", bond()), ("sky", sky())]),
+                &[movie(SKYFALL)],
+                &["bond"]
+            ),
+            vec!["bond"],
+            "Quantum of Solace, which only the set holds, is not kept"
+        );
+    }
+
+    /// Rule 29: a set that holds the only copy of a kept film stays, however much better another
+    /// torrent serves its other films. A copy elsewhere counts only while it can serve: a worse
+    /// one does not, and nor does a better one that is not in the account, not settled, or only
+    /// shown. A worse single of that film goes in the set's favour.
+    #[test]
+    fn a_set_stays_while_one_kept_film_has_no_other_copy() {
+        use crate::torrents::TorrentRecord;
+        let bond = || {
+            films(
+                Origin::AddedDirectly,
+                &[(SKYFALL, qs(1080, 6_000, 9)), (QUANTUM, qs(720, 3_000, 9))],
+            )
+        };
+        let sky = || films(Origin::AddedDirectly, &[(SKYFALL, qs(2160, 8_000, 1))]);
+        let qos = |quality| films(Origin::AddedDirectly, &[(QUANTUM, quality)]);
+        let both = [movie(SKYFALL), movie(QUANTUM)];
+
+        assert!(dedup(&recs(vec![("bond", bond()), ("sky", sky())]), &both, &[]).is_empty());
+        assert_eq!(
+            dedup(
+                &recs(vec![
+                    ("bond", bond()),
+                    ("sky", sky()),
+                    ("qos", qos(qs(480, 0, 1)))
+                ]),
+                &both,
+                &[]
+            ),
+            vec!["qos"]
+        );
+
+        let better = || qos(qs(2160, 8_000, 1));
+        let cases = [
+            ("not in the account", better(), false),
+            (
+                "unsettled",
+                TorrentRecord {
+                    status: OwnedStatus::Pending,
+                    ..better()
+                },
+                true,
+            ),
+            (
+                "only shown",
+                TorrentRecord {
+                    shown_only: true,
+                    ..better()
+                },
+                true,
+            ),
+        ];
+        for (case, qos, in_account) in cases {
+            let records = recs(vec![("bond", bond()), ("sky", sky()), ("qos", qos)]);
+            let present: &[&str] = if in_account {
+                &["bond", "sky", "qos"]
+            } else {
+                &["bond", "sky"]
+            };
+            assert!(
+                dedup_in(&records, &both, present, &[]).is_empty(),
+                "a better copy of Quantum of Solace {case}"
+            );
+        }
+        assert_eq!(
+            dedup(
+                &recs(vec![("bond", bond()), ("sky", sky()), ("qos", better())]),
+                &both,
+                &[]
+            ),
+            vec!["bond"],
+            "control: the better copy is in the account and settled"
+        );
+    }
+
+    /// Review focus 3: two sets that share a film and each hold the only copy of another kept film
+    /// both stay, and each is needed. Once one of those films is not kept, its set goes, and the
+    /// other stays for the film only it holds.
+    #[test]
+    fn two_sets_that_each_hold_the_only_copy_of_a_kept_film_both_stay() {
+        let q = || qs(1080, 6_000, 9);
+        let bond1 = || films(Origin::AddedDirectly, &[(SKYFALL, q()), (QUANTUM, q())]);
+        let bond2 = || films(Origin::AddedDirectly, &[(SKYFALL, q()), (SPECTRE, q())]);
+        let all = [movie(SKYFALL), movie(QUANTUM), movie(SPECTRE)];
+
+        let records = recs(vec![("bond1", bond1()), ("bond2", bond2())]);
+        assert!(dedup(&records, &all, &[]).is_empty());
+        assert_eq!(needed(&records, &all, &[]), vec!["bond1", "bond2"]);
+
+        let with_a_better_single = recs(vec![
+            ("bond1", bond1()),
+            ("bond2", bond2()),
+            (
+                "sky",
+                films(Origin::AddedDirectly, &[(SKYFALL, qs(2160, 8_000, 1))]),
+            ),
+        ]);
+        assert!(
+            dedup(&with_a_better_single, &all, &[]).is_empty(),
+            "a better copy of the film they share changes nothing"
+        );
+
+        assert_eq!(
+            dedup(&records, &[movie(SKYFALL), movie(SPECTRE)], &["bond1"]),
+            vec!["bond1"],
+            "Quantum of Solace is not kept, so the set that alone holds it goes, served or not"
+        );
+    }
+
+    /// Review focus 3: of two sets that duplicate each other, exactly one goes, as of three, two
+    /// go: whether a copy is needed is judged against the torrents that remain, never against one
+    /// the pass has already marked. The one served stays, else the first by hash. Exactly one goes
+    /// even when nothing they hold is kept: a torrent goes only while it still holds a duplicate
+    /// among the torrents that remain, and once one of the two is marked the other holds none. A
+    /// torrent in `without` is still judged.
+    #[test]
+    fn of_two_sets_that_duplicate_each_other_exactly_one_goes() {
+        let set = || {
+            films(
+                Origin::AddedDirectly,
+                &[(SKYFALL, qs(1080, 6_000, 9)), (QUANTUM, qs(1080, 6_000, 9))],
+            )
+        };
+        let both = [movie(SKYFALL), movie(QUANTUM)];
+        let two = recs(vec![("bond1", set()), ("bond2", set())]);
+        assert_eq!(dedup(&two, &both, &[]), vec!["bond2"]);
+        assert_eq!(dedup(&two, &both, &["bond2"]), vec!["bond1"]);
+        assert_eq!(dedup(&two, &[], &[]), vec!["bond2"], "nothing is kept");
+
+        let three = recs(vec![("bond1", set()), ("bond2", set()), ("bond3", set())]);
+        assert_eq!(dedup(&three, &both, &["bond2"]), vec!["bond1", "bond3"]);
+
+        assert!(
+            needed(&two, &both, &[]).is_empty(),
+            "each serves the other's copies as well"
+        );
+        assert_eq!(needed(&two, &both, &["bond2"]), vec!["bond1"]);
+        assert_eq!(
+            needed(&two, &both, &["bond1", "bond2"]),
+            vec!["bond1", "bond2"],
+            "with both left out, neither has another torrent to serve its copies"
+        );
+    }
+
+    /// `needed_torrents` reads the hashes in `without` in any letter case, as the records' hashes
+    /// are read.
+    #[test]
+    fn needed_torrents_reads_without_in_any_letter_case() {
+        let set = || {
+            films(
+                Origin::AddedDirectly,
+                &[(SKYFALL, qs(1080, 6_000, 9)), (QUANTUM, qs(1080, 6_000, 9))],
+            )
+        };
+        let two = recs(vec![("bond1", set()), ("bond2", set())]);
+        assert_eq!(
+            needed(&two, &[movie(SKYFALL), movie(QUANTUM)], &["BOND2"]),
+            vec!["bond1"]
+        );
+    }
+
+    /// Rule 29: a copy of a title nobody keeps is never needed. A set DMM fetched for Skyfall holds
+    /// the only copy of Quantum of Solace, which came along, and goes for a better single of
+    /// Skyfall. A torrent that holds only such a title and no duplicate is not removed: it holds
+    /// nothing another torrent serves.
+    #[test]
+    fn a_copy_of_a_title_nobody_keeps_is_never_needed() {
+        let records = recs(vec![
+            (
+                "bond",
+                films(
+                    Origin::Fetched,
+                    &[(SKYFALL, qs(1080, 6_000, 9)), (QUANTUM, qs(1080, 6_000, 9))],
+                ),
+            ),
+            (
+                "sky",
+                films(Origin::AddedDirectly, &[(SKYFALL, qs(2160, 8_000, 1))]),
+            ),
+        ]);
+        let skyfall = [movie(SKYFALL)];
+        assert_eq!(needed(&records, &skyfall, &[]), vec!["sky"]);
+        assert_eq!(dedup(&records, &skyfall, &[]), vec!["bond"]);
+
+        let both = [movie(SKYFALL), movie(QUANTUM)];
+        assert_eq!(needed(&records, &both, &[]), vec!["bond", "sky"]);
+        assert!(dedup(&records, &both, &[]).is_empty());
+
+        let alone = recs(vec![(
+            "drno",
+            films(Origin::AddedDirectly, &[(646, qs(1080, 6_000, 1))]),
+        )]);
+        assert!(needed(&alone, &[], &[]).is_empty());
+        assert!(dedup(&alone, &[], &[]).is_empty());
+    }
+
+    /// A torrent DMM fetched for Skyfall that holds a 720p copy of it and a file beside Breaking
+    /// Bad with no episode read ("mixed"), and a 2160p single of Skyfall ("sky").
+    fn a_film_beside_a_show_with_no_episode_read() -> Vec<(String, crate::torrents::TorrentRecord)>
+    {
+        use crate::scraper::MediaKind;
+        use crate::torrents::fixtures::{beside, fetched, film_file, show};
+        let skyfall = film_title(SKYFALL);
+        let mixed = fetched(
+            &skyfall,
+            vec![skyfall.clone(), show(BREAKING_BAD, "Breaking Bad", "2008")],
+            vec![
+                with_quality(
+                    film_file("Skyfall.720p.mkv", 4 * GB, SKYFALL),
+                    qs(720, 3_000, 1),
+                ),
+                beside(
+                    "Breaking.Bad.Special.mkv",
+                    GB,
+                    MediaKind::Series,
+                    BREAKING_BAD,
+                ),
+            ],
+        );
+        recs(vec![
+            ("mixed", mixed),
+            (
+                "sky",
+                films(Origin::AddedDirectly, &[(SKYFALL, qs(2160, 8_000, 1))]),
+            ),
+        ])
+    }
+
+    /// Rules 29 and 42: a torrent whose files beside a show give it no episode of the show still
+    /// holds the show, as a copy of unknown coverage, and no other torrent can be said to serve
+    /// that at least as well. So while the show is kept the torrent is needed: a fetched torrent
+    /// that is a duplicate for a film and the only torrent holding a listed show stays. Once
+    /// nobody keeps the show, it goes for the better copy of the film like any other.
+    #[test]
+    fn a_torrent_that_holds_a_kept_show_only_beside_it_stays() {
+        let records = a_film_beside_a_show_with_no_episode_read();
+        assert!(dedup(
+            &records,
+            &[movie(SKYFALL), (MediaType::Show, BREAKING_BAD)],
+            &[]
+        )
+        .is_empty());
+        assert_eq!(dedup(&records, &[movie(SKYFALL)], &[]), vec!["mixed"]);
+    }
+
+    /// The same through `needed_torrents`: a torrent is needed while it holds a kept title it has no
+    /// copy of, whatever serves its other copies, and also when it is itself left out.
+    #[test]
+    fn needed_torrents_counts_a_kept_title_a_torrent_holds_no_copy_of() {
+        let records = a_film_beside_a_show_with_no_episode_read();
+        let both = [movie(SKYFALL), (MediaType::Show, BREAKING_BAD)];
+        assert_eq!(needed(&records, &both, &[]), vec!["mixed", "sky"]);
+        assert_eq!(needed(&records, &both, &["mixed"]), vec!["mixed", "sky"]);
+        assert_eq!(needed(&records, &[movie(SKYFALL)], &[]), vec!["sky"]);
+    }
+
+    /// A torrent that holds a film only beside, its copy dropped by a re-read (rule 16), is kept
+    /// while that film is kept, even though a single serves the film better and rules 11 and 31
+    /// give a file beside a film no weight: the safe direction. Once nobody keeps the film it goes.
+    #[test]
+    fn a_film_held_only_beside_keeps_its_torrent_while_kept() {
+        use crate::scraper::MediaKind;
+        use crate::torrents::fixtures::{added_directly, beside, film_file};
+        let left = added_directly(
+            vec![film_title(SKYFALL), film_title(QUANTUM)],
+            vec![
+                with_quality(
+                    film_file("Skyfall.720p.mkv", 4 * GB, SKYFALL),
+                    qs(720, 3_000, 1),
+                ),
+                beside(
+                    "Quantum.of.Solace.Extras.mkv",
+                    GB,
+                    MediaKind::Movie,
+                    QUANTUM,
+                ),
+            ],
+        );
+        let records = recs(vec![
+            ("left", left),
+            (
+                "sky",
+                films(Origin::AddedDirectly, &[(SKYFALL, qs(2160, 8_000, 1))]),
+            ),
+            (
+                "qos",
+                films(Origin::AddedDirectly, &[(QUANTUM, qs(2160, 8_000, 1))]),
+            ),
+        ]);
+        assert!(dedup(&records, &[movie(SKYFALL), movie(QUANTUM)], &[]).is_empty());
+        assert_eq!(dedup(&records, &[movie(SKYFALL)], &[]), vec!["left"]);
+    }
+
+    /// A torrent whose record names a title with no file on or beside it is kept while that title
+    /// is kept, the safe direction, and goes once nobody keeps it.
+    #[test]
+    fn a_title_named_with_no_file_keeps_its_torrent_while_kept() {
+        use crate::torrents::fixtures::{added_directly, film_file};
+        let named = added_directly(
+            vec![film_title(SKYFALL), film_title(SPECTRE)],
+            vec![with_quality(
+                film_file("Skyfall.720p.mkv", 4 * GB, SKYFALL),
+                qs(720, 3_000, 1),
+            )],
+        );
+        let records = recs(vec![
+            ("named", named),
+            (
+                "sky",
+                films(Origin::AddedDirectly, &[(SKYFALL, qs(2160, 8_000, 1))]),
+            ),
+        ]);
+        assert!(dedup(&records, &[movie(SKYFALL), movie(SPECTRE)], &[]).is_empty());
+        assert_eq!(dedup(&records, &[movie(SKYFALL)], &[]), vec!["named"]);
+    }
+
+    /// Rule 7: a record that is only shown counts for nothing, so it is never a candidate, however
+    /// much better another copy of its title is, and never needed.
+    #[test]
+    fn a_record_that_is_only_shown_is_never_a_candidate() {
+        let shown = crate::torrents::TorrentRecord {
+            shown_only: true,
+            ..films(Origin::AddedDirectly, &[(SKYFALL, qs(720, 3_000, 1))])
+        };
+        let records = recs(vec![
+            ("shown", shown),
+            (
+                "sky",
+                films(Origin::AddedDirectly, &[(SKYFALL, qs(2160, 8_000, 1))]),
+            ),
+        ]);
+        assert!(dedup(&records, &[movie(SKYFALL)], &[]).is_empty());
+        assert_eq!(needed(&records, &[movie(SKYFALL)], &[]), vec!["sky"]);
+    }
+
+    /// A show copy covers an episode at the rank of the file it serves for it, capped by what the
+    /// file's name tags: a pack whose files all carry its best file's quality (1080p BluRay) but
+    /// whose S01E01 is a 480p DVDRip `.avi` never makes a 1080p WEB single of S01E01 redundant.
+    /// The selection repoint that runs next ranks each file the same way, at its own quality capped
+    /// by its name (`selection::served_rank`), so it would serve that single, and removing it would
+    /// lose the better copy.
     #[test]
     fn plan_dedup_ranks_a_mixed_quality_pack_by_the_file_it_would_serve() {
-        use crate::scraper::MediaKind;
-        let info = |hash: &str, files: &[(&str, u64)]| crate::rd_client::TorrentInfo {
-            hash: hash.into(),
-            status: "downloaded".into(),
-            files: files
-                .iter()
-                .enumerate()
-                .map(|(i, (path, bytes))| crate::rd_client::TorrentFile {
-                    id: i as u32,
-                    path: (*path).into(),
-                    bytes: *bytes,
-                    selected: 1,
-                })
-                .collect(),
-            ..Default::default()
-        };
-        let mirror = || Origin::AddedDirectly;
-        let run = |pack_files: &[(&str, u64)],
-                   pack_provides: Vec<(u32, u32)>,
+        use crate::torrents::fixtures::{added_directly, episode_file, show};
+        // A file of the pack: its path, its size and the episodes it is placed on.
+        type PackFile<'a> = (&'a str, u64, &'a [(u32, u32)]);
+        let run = |pack_files: &[PackFile],
                    pack_q: crate::release::QualitySummary,
                    single_ep: (u32, u32),
                    single_file: &str| {
-            let owned = vec![
-                (
-                    "pack".to_string(),
-                    qrec(MediaKind::Series, 7, pack_provides, Some(pack_q), mirror()),
-                ),
-                (
-                    "single".to_string(),
-                    qrec(
-                        MediaKind::Series,
-                        7,
-                        vec![single_ep],
-                        Some(qs(1080, 3_000, 1)),
-                        mirror(),
-                    ),
-                ),
-            ];
-            let pack = info("pack", pack_files);
-            let single = info("single", &[(single_file, 3_000_000_000)]);
-            let files: HashMap<String, &crate::rd_client::TorrentInfo> =
-                [("pack".to_string(), &pack), ("single".to_string(), &single)]
-                    .into_iter()
-                    .collect();
-            removed_for(
-                &plan_dedup(
-                    &owned,
-                    &hset(&["pack", "single"]),
-                    &hset(&["single"]),
-                    &std::collections::HashSet::new(),
-                    &files,
-                    &default_prefs(),
-                ),
-                7,
-            )
+            let title = show(7, "Show", "2010");
+            let pack = added_directly(
+                vec![title.clone()],
+                pack_files
+                    .iter()
+                    .map(|(path, bytes, episodes)| {
+                        with_quality(episode_file(path, *bytes, 7, episodes), pack_q.clone())
+                    })
+                    .collect(),
+            );
+            let single = added_directly(
+                vec![title],
+                vec![with_quality(
+                    episode_file(single_file, 3_000_000_000, 7, &[single_ep]),
+                    qs(1080, 3_000, 1),
+                )],
+            );
+            removed(&plan(
+                &recs(vec![("pack", pack), ("single", single)]),
+                &hset(&["pack", "single"]),
+                &hset(&["single"]),
+            ))
         };
         let bluray = qs(1080, 6_000, 9);
         assert!(
             run(
                 &[
-                    ("Pack/Show.S05E10.1080p.BluRay.mkv", 9_000_000_000),
-                    ("Pack/Show.S01E01.480p.DVDRip.XviD.avi", 700_000_000),
+                    (
+                        "Pack/Show.S05E10.1080p.BluRay.mkv",
+                        9_000_000_000,
+                        &[(5, 10)]
+                    ),
+                    (
+                        "Pack/Show.S01E01.480p.DVDRip.XviD.avi",
+                        700_000_000,
+                        &[(1, 1)]
+                    ),
                 ],
-                vec![(1, 1), (5, 10)],
                 bluray.clone(),
                 (1, 1),
                 "Show.S01E01.1080p.WEB-DL.mkv",
@@ -7156,10 +7838,17 @@ mod tests {
         assert_eq!(
             run(
                 &[
-                    ("Pack/Show.S05E10.1080p.BluRay.mkv", 9_000_000_000),
-                    ("Pack/Show.S01E01.1080p.BluRay.mkv", 4_000_000_000),
+                    (
+                        "Pack/Show.S05E10.1080p.BluRay.mkv",
+                        9_000_000_000,
+                        &[(5, 10)]
+                    ),
+                    (
+                        "Pack/Show.S01E01.1080p.BluRay.mkv",
+                        4_000_000_000,
+                        &[(1, 1)]
+                    ),
                 ],
-                vec![(1, 1), (5, 10)],
                 bluray,
                 (1, 1),
                 "Show.S01E01.1080p.WEB-DL.mkv",
@@ -7169,8 +7858,11 @@ mod tests {
         // A multi-episode file covers each of its episodes.
         assert_eq!(
             run(
-                &[("Pack/Show.S01E01E02.1080p.WEB-DL.mkv", 6_000_000_000)],
-                vec![(1, 1), (1, 2)],
+                &[(
+                    "Pack/Show.S01E01E02.1080p.WEB-DL.mkv",
+                    6_000_000_000,
+                    &[(1, 1), (1, 2)]
+                )],
                 qs(1080, 3_000, 5),
                 (1, 2),
                 "Show.S01E02.1080p.WEB-DL.mkv",
@@ -7179,232 +7871,344 @@ mod tests {
         );
     }
 
-    /// A show pack's `provides` lists only the files whose names carry an episode code, yet the VFS
-    /// shows every one of its video files (a code-less file lands in the season its folder names).
-    /// A pack holding such a file is therefore never removed, even when every coded episode is
-    /// covered by a better (greedy pass) or equal (second sweep) copy: that file would go with it.
-    #[test]
-    fn plan_dedup_never_removes_a_show_pack_holding_a_file_with_no_episode_code() {
-        use crate::scraper::MediaKind;
-        let info = |hash: &str, paths: &[&str]| crate::rd_client::TorrentInfo {
-            hash: hash.into(),
-            status: "downloaded".into(),
-            files: paths
+    /// A torrent of Breaking Bad added directly, with one file on each episode in `episodes`, each
+    /// `(season, episode, bytes, quality)`, named with nothing but its episode code.
+    fn bb_files(
+        episodes: &[(u32, u32, u64, crate::release::QualitySummary)],
+    ) -> crate::torrents::TorrentRecord {
+        use crate::torrents::fixtures::{added_directly, episode_file, show};
+        added_directly(
+            vec![show(BREAKING_BAD, "Breaking Bad", "2008")],
+            episodes
                 .iter()
-                .enumerate()
-                .map(|(i, path)| crate::rd_client::TorrentFile {
-                    id: i as u32,
-                    path: (*path).into(),
-                    bytes: 2_000_000_000,
-                    selected: 1,
+                .map(|(s, e, bytes, quality)| {
+                    let path = format!("BB/Breaking.Bad.S{s:02}E{e:02}.mkv");
+                    with_quality(
+                        episode_file(&path, *bytes, BREAKING_BAD, &[(*s, *e)]),
+                        quality.clone(),
+                    )
                 })
                 .collect(),
-            ..Default::default()
-        };
-        let mirror = || Origin::AddedDirectly;
-        // `pack_files` is pack A's file list, `(a_q, b_q)` the two copies' qualities, `b_eps` the
-        // episodes B provides (its files are `Show.S01Exx.1080p.BluRay.mkv`).
-        let run = |pack_files: &[&str],
-                   a_q: crate::release::QualitySummary,
-                   b_q: crate::release::QualitySummary,
-                   b_eps: Vec<(u32, u32)>| {
-            let owned = vec![
-                (
-                    "a".to_string(),
-                    qrec(MediaKind::Series, 7, eps(1, 1, 2), Some(a_q), mirror()),
-                ),
-                (
-                    "b".to_string(),
-                    qrec(MediaKind::Series, 7, b_eps.clone(), Some(b_q), mirror()),
-                ),
-            ];
-            let b_paths: Vec<String> = b_eps
-                .iter()
-                .map(|(s, e)| format!("Show.S{s:02}E{e:02}.1080p.BluRay.mkv"))
-                .collect();
-            let a = info("a", pack_files);
-            let b = info("b", &b_paths.iter().map(String::as_str).collect::<Vec<_>>());
-            let files: HashMap<String, &crate::rd_client::TorrentInfo> =
-                [("a".to_string(), &a), ("b".to_string(), &b)]
-                    .into_iter()
-                    .collect();
-            removed_for(
-                &plan_dedup(
-                    &owned,
-                    &hset(&["a", "b"]),
-                    &hset(&[]),
-                    &std::collections::HashSet::new(),
-                    &files,
-                    &default_prefs(),
-                ),
-                7,
-            )
-        };
-        let with_codeless = [
-            "Pack/Season 01/Show.S01E01.720p.WEB.mkv",
-            "Pack/Season 01/Show.S01E02.720p.WEB.mkv",
-            "Pack/Season 02/E01 - Title.mkv",
-        ];
-        let coded_only = &with_codeless[..2];
-
-        // Greedy pass: B (1080p BluRay) outranks A (720p WEB) and covers both coded episodes.
-        assert!(
-            run(
-                &with_codeless,
-                qs(720, 3_000, 1),
-                qs(1080, 6_000, 1),
-                eps(1, 1, 2)
-            )
-            .is_empty(),
-            "the pack holding a code-less file is kept"
-        );
-        assert_eq!(
-            run(
-                coded_only,
-                qs(720, 3_000, 1),
-                qs(1080, 6_000, 1),
-                eps(1, 1, 2)
-            ),
-            vec!["a".to_string()],
-            "control: without the code-less file the covered pack is removed"
-        );
-
-        // Second sweep: A outranks B on score at an equal rank, so the greedy pass keeps A; B adds
-        // S01E03, so it is kept too, and the sweep then finds A covered by B.
-        let a_q = qs(1080, 6_000, 9);
-        let b_q = qs(1080, 6_000, 1);
-        let with_codeless_1080 = [
-            "Pack/Season 01/Show.S01E01.1080p.BluRay.mkv",
-            "Pack/Season 01/Show.S01E02.1080p.BluRay.mkv",
-            "Pack/Season 02/E01 - Title.mkv",
-        ];
-        assert!(
-            run(&with_codeless_1080, a_q.clone(), b_q.clone(), eps(1, 1, 3)).is_empty(),
-            "the second sweep keeps the pack holding a code-less file"
-        );
-        assert_eq!(
-            run(&with_codeless_1080[..2], a_q, b_q, eps(1, 1, 3)),
-            vec!["a".to_string()],
-            "control: the second sweep removes the equal-rank pack B covers"
-        );
+        )
     }
 
-    /// An engine copy of an absolute-numbered single (`[Group] Show - 12 (720p).mkv`, which
-    /// `observe` recorded as providing S01E12) accounts for its code-less file, so a better coded
-    /// copy of S01E12 makes it redundant. The user's own copy of the same torrent (an account-mirror
-    /// record, whose `provides` comes from episode codes alone and is empty) is kept.
+    /// Rule 4: an episode is ranked at the quality of the file placed on it, not at that of the
+    /// show's largest file. A pack whose S01E02 file is 720p WEB beside a 1080p BluRay S01E01 does
+    /// not make a 1080p WEB single of S01E02 redundant; with its S01E02 file 1080p BluRay too, it
+    /// does.
     #[test]
-    fn plan_dedup_removes_an_engine_codeless_single_but_keeps_a_mirror_one() {
-        use crate::scraper::MediaKind;
-        let info = |hash: &str, path: &str| crate::rd_client::TorrentInfo {
-            hash: hash.into(),
-            status: "downloaded".into(),
-            files: vec![crate::rd_client::TorrentFile {
-                id: 0,
-                path: path.into(),
-                bytes: 2_000_000_000,
-                selected: 1,
-            }],
-            ..Default::default()
-        };
-        for (origin, provides, removed) in [
-            (Origin::Fetched, vec![(1, 12)], vec!["a".to_string()]),
-            (Origin::AddedDirectly, vec![], vec![]),
-        ] {
-            let owned = vec![
-                (
-                    "a".to_string(),
-                    qrec(
-                        MediaKind::Series,
-                        7,
-                        provides.clone(),
-                        Some(qs(720, 3_000, 1)),
-                        origin,
-                    ),
-                ),
-                (
-                    "b".to_string(),
-                    qrec(
-                        MediaKind::Series,
-                        7,
-                        vec![(1, 12)],
-                        Some(qs(1080, 6_000, 1)),
-                        Origin::AddedDirectly,
-                    ),
-                ),
-            ];
-            let a = info("a", "[Group] Show - 12 (720p) [ABCD1234].mkv");
-            let b = info("b", "Show.S01E12.1080p.BluRay.mkv");
-            let files: HashMap<String, &crate::rd_client::TorrentInfo> =
-                [("a".to_string(), &a), ("b".to_string(), &b)]
-                    .into_iter()
-                    .collect();
-            let plans = plan_dedup(
-                &owned,
-                &hset(&["a", "b"]),
-                &hset(&[]),
-                &std::collections::HashSet::new(),
-                &files,
-                &default_prefs(),
-            );
-            assert_eq!(removed_for(&plans, 7), removed, "provides {provides:?}");
+    fn an_episode_is_ranked_at_the_quality_of_its_own_file() {
+        let bb = [(MediaType::Show, BREAKING_BAD)];
+        let single = || bb_files(&[(1, 2, 3 * GB, qs(1080, 3_000, 1))]);
+        let pack = |e02| bb_files(&[(1, 1, 4 * GB, qs(1080, 6_000, 1)), (1, 2, 2 * GB, e02)]);
+        let records = recs(vec![
+            ("pack", pack(qs(720, 3_000, 1))),
+            ("single", single()),
+        ]);
+        assert!(dedup(&records, &bb, &[]).is_empty());
+        let records = recs(vec![
+            ("pack", pack(qs(1080, 6_000, 1))),
+            ("single", single()),
+        ]);
+        assert_eq!(dedup(&records, &bb, &[]), vec!["single"]);
+    }
+
+    /// Of two packs of the same episodes, each better on a different episode, neither goes: each
+    /// holds the best copy of one episode.
+    #[test]
+    fn two_packs_each_better_on_different_episodes_both_stay() {
+        let better = qs(1080, 6_000, 1);
+        let worse = qs(720, 3_000, 1);
+        let records = recs(vec![
+            (
+                "p1",
+                bb_files(&[
+                    (1, 1, 4 * GB, better.clone()),
+                    (1, 2, 2 * GB, worse.clone()),
+                ]),
+            ),
+            (
+                "p2",
+                bb_files(&[(1, 1, 2 * GB, worse), (1, 2, 4 * GB, better)]),
+            ),
+        ]);
+        let bb = [(MediaType::Show, BREAKING_BAD)];
+        assert!(dedup(&records, &bb, &[]).is_empty());
+        assert_eq!(needed(&records, &bb, &[]), vec!["p1", "p2"]);
+    }
+
+    /// A settled torrent of the show `BREAKING_BAD`, arrived by `origin` (fetched for the show),
+    /// with a file placed on each episode in `episodes` at `quality`, and the files in `extra`.
+    fn bb_pack(
+        origin: Origin,
+        episodes: Vec<(u32, u32)>,
+        quality: crate::release::QualitySummary,
+        extra: Vec<crate::torrents::FileRecord>,
+    ) -> crate::torrents::TorrentRecord {
+        use crate::torrents::fixtures::{added_directly, episode_file, fetched, show};
+        let bb = show(BREAKING_BAD, "Breaking Bad", "2008");
+        let mut files: Vec<_> = episodes
+            .iter()
+            .map(|&(s, e)| {
+                let path = format!("BB/Breaking.Bad.S{s:02}E{e:02}.mkv");
+                with_quality(
+                    episode_file(&path, GB, BREAKING_BAD, &[(s, e)]),
+                    quality.clone(),
+                )
+            })
+            .collect();
+        files.extend(extra);
+        match origin {
+            Origin::Fetched => fetched(&bb, vec![bb.clone()], files),
+            Origin::AddedDirectly => added_directly(vec![bb], files),
         }
     }
 
-    /// The other way round: an engine copy whose code-less file `observe` mapped to S01E12 covers
-    /// that episode at its file's quality, so a worse coded copy of it is redundant (it was kept
-    /// for good, since the code-less file served no episode in the coverage check).
+    /// Rule 31: a torrent added directly that holds a file DMM could not place is never removed by
+    /// dedup, however much better another torrent serves every copy it holds: a film's torrent
+    /// with a home video placed on nothing, and a show's pack with a special that maps to no
+    /// episode. Without that file each goes.
+    #[test]
+    fn a_hand_added_torrent_with_a_file_dmm_could_not_place_is_never_removed() {
+        use crate::scraper::MediaKind;
+        use crate::torrents::fixtures::{added_directly, beside, film_file, unplaced};
+        let hand = |extra: Vec<crate::torrents::FileRecord>| {
+            let mut files = vec![with_quality(
+                film_file("Skyfall.720p.mkv", 4 * GB, SKYFALL),
+                qs(720, 3_000, 1),
+            )];
+            files.extend(extra);
+            added_directly(vec![film_title(SKYFALL)], files)
+        };
+        let sky = || films(Origin::AddedDirectly, &[(SKYFALL, qs(2160, 8_000, 1))]);
+        let skyfall = [movie(SKYFALL)];
+        let home_video = || vec![unplaced("Home.Video.mkv", GB)];
+        assert!(dedup(
+            &recs(vec![("hand", hand(home_video())), ("sky", sky())]),
+            &skyfall,
+            &[]
+        )
+        .is_empty());
+        assert_eq!(
+            dedup(
+                &recs(vec![("hand", hand(vec![])), ("sky", sky())]),
+                &skyfall,
+                &[]
+            ),
+            vec!["hand"],
+            "control: without the home video"
+        );
+
+        let bb = [(MediaType::Show, BREAKING_BAD)];
+        let better = || {
+            bb_pack(
+                Origin::AddedDirectly,
+                eps(1, 1, 2),
+                qs(1080, 6_000, 1),
+                vec![],
+            )
+        };
+        let special = || {
+            vec![beside(
+                "BB/Special.mkv",
+                GB,
+                MediaKind::Series,
+                BREAKING_BAD,
+            )]
+        };
+        let pack = |extra| {
+            bb_pack(
+                Origin::AddedDirectly,
+                eps(1, 1, 2),
+                qs(720, 3_000, 1),
+                extra,
+            )
+        };
+        assert!(dedup(
+            &recs(vec![("pack", pack(special())), ("better", better())]),
+            &bb,
+            &[]
+        )
+        .is_empty());
+        assert_eq!(
+            dedup(
+                &recs(vec![("pack", pack(vec![])), ("better", better())]),
+                &bb,
+                &[]
+            ),
+            vec!["pack"],
+            "control: without the special"
+        );
+    }
+
+    /// Rule 31: a smaller file of a film beside the film's copy is not a file DMM could not place,
+    /// so a hand-added torrent that holds the film twice goes for a better copy.
+    #[test]
+    fn one_that_holds_the_same_film_twice_can_be() {
+        use crate::scraper::MediaKind;
+        use crate::torrents::fixtures::{added_directly, beside, film_file};
+        let hand = added_directly(
+            vec![film_title(SKYFALL)],
+            vec![
+                with_quality(
+                    film_file("Skyfall.720p.mkv", 4 * GB, SKYFALL),
+                    qs(720, 3_000, 1),
+                ),
+                with_quality(
+                    beside(
+                        "Skyfall.Alternate.Cut.720p.mkv",
+                        3 * GB,
+                        MediaKind::Movie,
+                        SKYFALL,
+                    ),
+                    qs(720, 3_000, 1),
+                ),
+            ],
+        );
+        assert!(!crate::keeping::protected(&hand));
+        let records = recs(vec![
+            ("hand", hand),
+            (
+                "sky",
+                films(Origin::AddedDirectly, &[(SKYFALL, qs(2160, 8_000, 1))]),
+            ),
+        ]);
+        assert_eq!(dedup(&records, &[movie(SKYFALL)], &[]), vec!["hand"]);
+    }
+
+    /// Rule 31: a torrent DMM fetched has no such protection. A fetched pack with a special that
+    /// maps to no episode goes for a better pack of its episodes, and a fetched film with a file
+    /// placed on nothing goes for a better copy of the film.
+    #[test]
+    fn a_fetched_pack_with_an_unplaced_file_can_be() {
+        use crate::scraper::MediaKind;
+        use crate::torrents::fixtures::{beside, fetched, film_file, unplaced};
+        let special = vec![beside(
+            "BB/Special.mkv",
+            GB,
+            MediaKind::Series,
+            BREAKING_BAD,
+        )];
+        let pack = bb_pack(Origin::Fetched, eps(1, 1, 2), qs(720, 3_000, 1), special);
+        assert!(!crate::keeping::protected(&pack));
+        let records = recs(vec![
+            ("pack", pack),
+            (
+                "better",
+                bb_pack(
+                    Origin::AddedDirectly,
+                    eps(1, 1, 2),
+                    qs(1080, 6_000, 1),
+                    vec![],
+                ),
+            ),
+        ]);
+        assert_eq!(
+            dedup(&records, &[(MediaType::Show, BREAKING_BAD)], &[]),
+            vec!["pack"]
+        );
+
+        let skyfall = film_title(SKYFALL);
+        let film = fetched(
+            &skyfall,
+            vec![skyfall.clone()],
+            vec![
+                with_quality(
+                    film_file("Skyfall.720p.mkv", 4 * GB, SKYFALL),
+                    qs(720, 3_000, 1),
+                ),
+                unplaced("Home.Video.mkv", GB),
+            ],
+        );
+        let records = recs(vec![
+            ("film", film),
+            (
+                "sky",
+                films(Origin::AddedDirectly, &[(SKYFALL, qs(2160, 8_000, 1))]),
+            ),
+        ]);
+        assert_eq!(dedup(&records, &[movie(SKYFALL)], &[]), vec!["film"]);
+    }
+
+    /// Rules 12, 30 and 31: a file whose name carries no episode code counts by where it is placed.
+    /// Placed on its episode (an absolute-numbered single, `[Group] Show - 12 (720p).mkv`, mapped
+    /// to S01E12), it is that episode's copy, and its torrent goes for a better copy of the episode
+    /// however it arrived. Placed beside the show, it is no episode's copy: such a torrent holds no
+    /// duplicate, and added directly it is protected as well.
+    #[test]
+    fn a_file_with_no_episode_code_counts_by_where_it_is_placed() {
+        use crate::scraper::MediaKind;
+        use crate::torrents::fixtures::{beside, episode_file};
+        const NAME: &str = "[Group] Show - 12 (720p) [ABCD1234].mkv";
+        let better = || {
+            bb_pack(
+                Origin::AddedDirectly,
+                vec![(1, 12)],
+                qs(1080, 6_000, 1),
+                vec![],
+            )
+        };
+        let bb = [(MediaType::Show, BREAKING_BAD)];
+        for origin in [Origin::Fetched, Origin::AddedDirectly] {
+            let on_its_episode = with_quality(
+                episode_file(NAME, GB, BREAKING_BAD, &[(1, 12)]),
+                qs(720, 3_000, 1),
+            );
+            let records = recs(vec![
+                (
+                    "single",
+                    bb_pack(origin, vec![], qs(720, 3_000, 1), vec![on_its_episode]),
+                ),
+                ("better", better()),
+            ]);
+            assert_eq!(dedup(&records, &bb, &[]), vec!["single"], "{origin:?}");
+
+            let beside_the_show = with_quality(
+                beside(NAME, GB, MediaKind::Series, BREAKING_BAD),
+                qs(720, 3_000, 1),
+            );
+            let records = recs(vec![
+                (
+                    "single",
+                    bb_pack(origin, vec![], qs(720, 3_000, 1), vec![beside_the_show]),
+                ),
+                ("better", better()),
+            ]);
+            assert!(dedup(&records, &bb, &[]).is_empty(), "{origin:?}");
+        }
+    }
+
+    /// The other way round: a copy whose code-less file is placed on S01E12 covers that episode at
+    /// its file's quality, so a worse coded copy of it is redundant.
     #[test]
     fn plan_dedup_counts_an_engine_codeless_single_as_coverage() {
-        use crate::scraper::MediaKind;
-        let info = |hash: &str, path: &str| crate::rd_client::TorrentInfo {
-            hash: hash.into(),
-            status: "downloaded".into(),
-            files: vec![crate::rd_client::TorrentFile {
-                id: 0,
-                path: path.into(),
-                bytes: 2_000_000_000,
-                selected: 1,
-            }],
-            ..Default::default()
+        use crate::torrents::fixtures::episode_file;
+        let single = |origin, name: &str, quality| {
+            let file = with_quality(episode_file(name, GB, BREAKING_BAD, &[(1, 12)]), quality);
+            bb_pack(origin, vec![], qs(0, 0, 0), vec![file])
         };
-        let owned = vec![
+        let records = recs(vec![
             (
-                "a".to_string(),
-                qrec(
-                    MediaKind::Series,
-                    7,
-                    vec![(1, 12)],
-                    Some(qs(1080, 6_000, 1)),
+                "a",
+                single(
                     Origin::Fetched,
+                    "[Group] Show - 12 (1080p) [ABCD1234].mkv",
+                    qs(1080, 6_000, 1),
                 ),
             ),
             (
-                "b".to_string(),
-                qrec(
-                    MediaKind::Series,
-                    7,
-                    vec![(1, 12)],
-                    Some(qs(720, 3_000, 1)),
+                "b",
+                single(
                     Origin::AddedDirectly,
+                    "Show.S01E12.720p.WEB.mkv",
+                    qs(720, 3_000, 1),
                 ),
             ),
-        ];
-        let a = info("a", "[Group] Show - 12 (1080p) [ABCD1234].mkv");
-        let b = info("b", "Show.S01E12.720p.WEB.mkv");
-        let files: HashMap<String, &crate::rd_client::TorrentInfo> =
-            [("a".to_string(), &a), ("b".to_string(), &b)]
-                .into_iter()
-                .collect();
-        let plans = plan_dedup(
-            &owned,
-            &hset(&["a", "b"]),
-            &hset(&[]),
-            &std::collections::HashSet::new(),
-            &files,
-            &default_prefs(),
+        ]);
+        assert_eq!(
+            removed(&plan(&records, &hset(&["a", "b"]), &hset(&[]))),
+            vec!["b".to_string()]
         );
-        assert_eq!(removed_for(&plans, 7), vec!["b".to_string()]);
     }
 
     /// A copy whose torrent and file name carry `name`, as `plan_dedup` reads it from `files`.
@@ -7436,17 +8240,17 @@ mod tests {
     /// before.
     #[test]
     fn plan_dedup_never_removes_a_right_language_movie_copy_for_a_dub() {
-        use crate::scraper::MediaKind;
-        let record = |quality, original_language: Option<&str>| {
-            let mut r = qrec(
-                MediaKind::Movie,
-                1,
-                vec![],
-                Some(quality),
-                Origin::AddedDirectly,
-            );
-            r.request.original_language = original_language.map(str::to_string);
-            r
+        use crate::torrents::fixtures::{added_directly, film_file};
+        let record = |path: &str, quality, original_language: Option<&str>| {
+            let title = crate::torrents::HeldTitle {
+                original_language: original_language.map(str::to_string),
+                spoken_languages: Some(vec![]),
+                ..film_title(1)
+            };
+            added_directly(
+                vec![title],
+                vec![with_quality(film_file(path, 2 * GB, 1), quality)],
+            )
         };
         let eng = named_copy(
             "eng",
@@ -7463,24 +8267,28 @@ mod tests {
                 .into_iter()
                 .collect();
         let plan = |dub_quality, original_language| {
-            let owned = vec![
+            let records = recs(vec![
                 (
-                    "eng".to_string(),
-                    record(qs(1080, 3_000, 1), original_language),
+                    "eng",
+                    record(
+                        "Movie.2020.1080p.WEB-DL.mkv",
+                        qs(1080, 3_000, 1),
+                        original_language,
+                    ),
                 ),
-                ("rus".to_string(), record(dub_quality, None)),
-            ];
-            removed_for(
-                &plan_dedup(
-                    &owned,
-                    &hset(&["eng", "rus"]),
-                    &hset(&[]),
-                    &std::collections::HashSet::new(),
-                    &files,
-                    &default_prefs(),
+                (
+                    "rus",
+                    record("Movie.2020.2160p.BluRay.RUS.mkv", dub_quality, None),
                 ),
-                1,
-            )
+            ]);
+            removed(&plan_dedup(
+                &records,
+                &every_title(&records),
+                &hset(&["eng", "rus"]),
+                &[],
+                &files,
+                &default_prefs(),
+            ))
         };
         assert!(
             plan(qs(2160, 6_000, 9), Some("en")).is_empty(),
@@ -7502,67 +8310,124 @@ mod tests {
     /// single redundant, however it ranks; the same pack with no language tag does.
     #[test]
     fn plan_dedup_never_lets_a_dub_pack_make_a_right_language_single_redundant() {
-        use crate::scraper::MediaKind;
-        let mut single = qrec(
-            MediaKind::Series,
-            7,
-            vec![(1, 1)],
-            Some(qs(720, 3_000, 1)),
-            Origin::Fetched,
+        use crate::torrents::fixtures::{added_directly, episode_file, fetched, show};
+        let english = crate::torrents::HeldTitle {
+            spoken_languages: Some(vec![]),
+            ..show(7, "Show", "2010")
+        };
+        let untold = crate::torrents::HeldTitle {
+            original_language: None,
+            ..english.clone()
+        };
+        let single_record = fetched(
+            &english,
+            vec![english.clone()],
+            vec![with_quality(
+                episode_file("Show.S01E01.720p.WEB.mkv", 2 * GB, 7, &[(1, 1)]),
+                qs(720, 3_000, 1),
+            )],
         );
-        single.request.original_language = Some("en".into());
-        let owned = vec![
-            ("single".to_string(), single),
-            (
-                "pack".to_string(),
-                qrec(
-                    MediaKind::Series,
-                    7,
-                    vec![(1, 1), (1, 2)],
-                    Some(qs(1080, 6_000, 9)),
-                    Origin::AddedDirectly,
-                ),
-            ),
-        ];
         let single = named_copy(
             "single",
             "Show.S01E01.720p.WEB",
             &["Show.S01E01.720p.WEB.mkv"],
         );
-        let removed = |pack_name: &str| {
+        let removed_beside = |pack_name: &str| {
+            let paths = [
+                format!("{pack_name}/Show.S01E01.1080p.BluRay.mkv"),
+                format!("{pack_name}/Show.S01E02.1080p.BluRay.mkv"),
+            ];
+            let pack_record = added_directly(
+                vec![untold.clone()],
+                paths
+                    .iter()
+                    .zip([(1, 1), (1, 2)])
+                    .map(|(path, ep)| {
+                        with_quality(episode_file(path, 2 * GB, 7, &[ep]), qs(1080, 6_000, 9))
+                    })
+                    .collect(),
+            );
             let pack = named_copy(
                 "pack",
                 pack_name,
-                &[
-                    &format!("{pack_name}/Show.S01E01.1080p.BluRay.mkv"),
-                    &format!("{pack_name}/Show.S01E02.1080p.BluRay.mkv"),
-                ],
+                &paths.iter().map(String::as_str).collect::<Vec<_>>(),
             );
             let files: HashMap<String, &crate::rd_client::TorrentInfo> =
                 [("pack".to_string(), &pack), ("single".to_string(), &single)]
                     .into_iter()
                     .collect();
-            removed_for(
-                &plan_dedup(
-                    &owned,
-                    &hset(&["pack", "single"]),
-                    &hset(&["single"]),
-                    &std::collections::HashSet::new(),
-                    &files,
-                    &default_prefs(),
-                ),
-                7,
-            )
+            let records = recs(vec![
+                ("single", single_record.clone()),
+                ("pack", pack_record),
+            ]);
+            removed(&plan_dedup(
+                &records,
+                &every_title(&records),
+                &hset(&["pack", "single"]),
+                &slots_on(&hset(&["single"])),
+                &files,
+                &default_prefs(),
+            ))
         };
         assert!(
-            removed("Show.S01.1080p.BluRay.RUS").is_empty(),
+            removed_beside("Show.S01.1080p.BluRay.RUS").is_empty(),
             "a Russian-only pack never makes the English single redundant"
         );
         assert_eq!(
-            removed("Show.S01.1080p.BluRay"),
+            removed_beside("Show.S01.1080p.BluRay"),
             vec!["single".to_string()],
             "control: an untagged pack covers the single at a better rank"
         );
+    }
+
+    /// Of two equal dubs that both outrank the right-language copy, one goes: each serves the
+    /// film as well as the other, dub for dub. The right-language copy stays beside the other.
+    #[test]
+    fn of_two_equal_dubs_beside_the_original_one_goes() {
+        use crate::torrents::fixtures::{added_directly, film_file};
+        let record = |path: &str, quality, original_language: Option<&str>| {
+            let title = crate::torrents::HeldTitle {
+                original_language: original_language.map(str::to_string),
+                spoken_languages: Some(vec![]),
+                ..film_title(1)
+            };
+            added_directly(
+                vec![title],
+                vec![with_quality(film_file(path, 2 * GB, 1), quality)],
+            )
+        };
+        const RUS: &str = "Movie.2020.2160p.BluRay.RUS.mkv";
+        let eng = named_copy(
+            "eng",
+            "Movie.2020.720p.WEB-DL",
+            &["Movie.2020.720p.WEB-DL.mkv"],
+        );
+        let rus1 = named_copy("rus1", "Movie.2020.2160p.BluRay.RUS", &[RUS]);
+        let rus2 = named_copy("rus2", "Movie.2020.2160p.BluRay.RUS", &[RUS]);
+        let files: HashMap<String, &crate::rd_client::TorrentInfo> = [
+            ("eng".to_string(), &eng),
+            ("rus1".to_string(), &rus1),
+            ("rus2".to_string(), &rus2),
+        ]
+        .into_iter()
+        .collect();
+        let records = recs(vec![
+            (
+                "eng",
+                record("Movie.2020.720p.WEB-DL.mkv", qs(720, 3_000, 1), Some("en")),
+            ),
+            ("rus1", record(RUS, qs(2160, 6_000, 9), None)),
+            ("rus2", record(RUS, qs(2160, 6_000, 9), None)),
+        ]);
+        let plan = plan_dedup(
+            &records,
+            &every_title(&records),
+            &hset(&["eng", "rus1", "rus2"]),
+            &[],
+            &files,
+            &default_prefs(),
+        );
+        assert_eq!(removed(&plan), vec!["rus2"]);
     }
 
     /// Only SELECTED feature-sized videos count: a collection with one film selected is a
@@ -7617,23 +8482,23 @@ mod tests {
         let owned = vec![
             (
                 "a".to_string(),
-                dedup_rec(MediaKind::Movie, 1, vec![], Some(100)),
+                dedup_torrent(MediaKind::Movie, 1, vec![], Some(100)),
             ),
             (
                 "b".to_string(),
-                dedup_rec(MediaKind::Movie, 1, vec![], None),
+                dedup_torrent(MediaKind::Movie, 1, vec![], None),
             ),
             (
                 "c".to_string(),
-                dedup_rec(MediaKind::Movie, 1, vec![], Some(50)),
+                dedup_torrent(MediaKind::Movie, 1, vec![], Some(50)),
             ),
         ];
-        let plans = plan(&owned, &hset(&["a", "b", "c"]), &hset(&[]));
-        assert_eq!(plans.len(), 1);
-        assert_eq!(plans[0].keep, vec!["a"], "the highest-score hash is kept");
-        let mut rm = plans[0].remove.clone();
-        rm.sort();
-        assert_eq!(rm, vec!["b", "c"]);
+        let plan = plan(&owned, &hset(&["a", "b", "c"]), &hset(&[]));
+        assert_eq!(
+            removed(&plan),
+            vec!["b", "c"],
+            "the highest-score hash, a, is kept"
+        );
     }
 
     #[test]
@@ -7644,32 +8509,29 @@ mod tests {
         let owned = vec![
             (
                 "served".to_string(),
-                dedup_rec(MediaKind::Movie, 1, vec![], Some(10)),
+                dedup_torrent(MediaKind::Movie, 1, vec![], Some(10)),
             ),
             (
                 "better".to_string(),
-                dedup_rec(MediaKind::Movie, 1, vec![], Some(99)),
+                dedup_torrent(MediaKind::Movie, 1, vec![], Some(99)),
             ),
         ];
-        let plans = plan(&owned, &hset(&["served", "better"]), &hset(&["served"]));
-        assert_eq!(plans.len(), 1);
-        assert_eq!(plans[0].keep, vec!["better"], "quality first");
-        assert_eq!(plans[0].remove, vec!["served"]);
+        let plan_ = plan(&owned, &hset(&["served", "better"]), &hset(&["served"]));
+        assert_eq!(removed(&plan_), vec!["served"], "quality first");
         // …while between EQUAL-quality copies the served one is kept (no needless playback churn),
         // even though the other sorts first by hash.
         let owned = vec![
             (
                 "aother".to_string(),
-                dedup_rec(MediaKind::Movie, 1, vec![], Some(10)),
+                dedup_torrent(MediaKind::Movie, 1, vec![], Some(10)),
             ),
             (
                 "zserved".to_string(),
-                dedup_rec(MediaKind::Movie, 1, vec![], Some(10)),
+                dedup_torrent(MediaKind::Movie, 1, vec![], Some(10)),
             ),
         ];
-        let plans = plan(&owned, &hset(&["aother", "zserved"]), &hset(&["zserved"]));
-        assert_eq!(plans[0].keep, vec!["zserved"]);
-        assert_eq!(plans[0].remove, vec!["aother"]);
+        let plan_ = plan(&owned, &hset(&["aother", "zserved"]), &hset(&["zserved"]));
+        assert_eq!(removed(&plan_), vec!["aother"]);
     }
 
     /// Rule 56 of the torrent-holds-files design: how a copy arrived plays no part in dedup. A film
@@ -7678,44 +8540,40 @@ mod tests {
     #[test]
     fn dedup_removes_a_worse_duplicate_whatever_way_it_arrived() {
         use crate::scraper::MediaKind;
-        let mut fetched = dedup_rec(MediaKind::Movie, 1, vec![], Some(10));
+        let mut fetched = dedup_torrent(MediaKind::Movie, 1, vec![], Some(10));
         fetched.origin = Origin::Fetched;
         let owned = vec![
             ("fetched".to_string(), fetched),
             (
                 "mir1".to_string(),
-                dedup_rec(MediaKind::Movie, 1, vec![], Some(999)),
+                dedup_torrent(MediaKind::Movie, 1, vec![], Some(999)),
             ),
             (
                 "mir2".to_string(),
-                dedup_rec(MediaKind::Movie, 1, vec![], Some(1)),
+                dedup_torrent(MediaKind::Movie, 1, vec![], Some(1)),
             ),
         ];
-        let plans = plan(
+        let plan = plan(
             &owned,
             &hset(&["fetched", "mir1", "mir2"]),
             &hset(&["mir1"]),
         );
-        assert_eq!(plans.len(), 1);
-        assert_eq!(plans[0].keep, vec!["mir1"]);
-        let mut rm = plans[0].remove.clone();
-        rm.sort();
-        assert_eq!(rm, vec!["fetched", "mir2"]);
+        assert_eq!(removed(&plan), vec!["fetched", "mir2"]);
     }
 
     /// Rule 56, for a show: a pack DMM fetched that another pack covers in full is
-    /// removed. The greedy pass removes it behind a better pack, and the second sweep removes it
-    /// when it sorted first, ahead of a pack of the same quality that holds one episode more.
+    /// removed: behind a pack that sorts before it, and also when its score sorts it first, ahead
+    /// of a pack of the same quality that holds one episode more.
     #[test]
     fn dedup_removes_a_covered_show_pack_whatever_way_it_arrived() {
         use crate::scraper::MediaKind;
         let fetched_pack = |score| {
-            let mut pack = dedup_rec(MediaKind::Series, 1, vec![(1, 1), (1, 2)], Some(score));
+            let mut pack = dedup_torrent(MediaKind::Series, 1, vec![(1, 1), (1, 2)], Some(score));
             pack.origin = Origin::Fetched;
             pack
         };
         let wide = |score| {
-            dedup_rec(
+            dedup_torrent(
                 MediaKind::Series,
                 1,
                 vec![(1, 1), (1, 2), (1, 3)],
@@ -7723,16 +8581,14 @@ mod tests {
             )
         };
         for (fetched_score, wide_score, pass) in
-            [(10, 999, "greedy pass"), (999, 10, "second sweep")]
+            [(10, 999, "sorted after"), (999, 10, "sorted first")]
         {
             let owned = vec![
                 ("fetched".to_string(), fetched_pack(fetched_score)),
                 ("wide".to_string(), wide(wide_score)),
             ];
-            let plans = plan(&owned, &hset(&["fetched", "wide"]), &hset(&[]));
-            assert_eq!(plans.len(), 1, "{pass}");
-            assert_eq!(plans[0].keep, vec!["wide"], "{pass}");
-            assert_eq!(plans[0].remove, vec!["fetched"], "{pass}");
+            let plan = plan(&owned, &hset(&["fetched", "wide"]), &hset(&[]));
+            assert_eq!(removed(&plan), vec!["fetched"], "{pass}");
         }
     }
 
@@ -7742,18 +8598,16 @@ mod tests {
         let owned = vec![
             (
                 "pack".to_string(),
-                dedup_rec(MediaKind::Series, 2, vec![(1, 1), (1, 2), (1, 3)], Some(10)),
+                dedup_torrent(MediaKind::Series, 2, vec![(1, 1), (1, 2), (1, 3)], Some(10)),
             ),
             (
                 "single".to_string(),
-                dedup_rec(MediaKind::Series, 2, vec![(1, 1)], Some(5)),
+                dedup_torrent(MediaKind::Series, 2, vec![(1, 1)], Some(5)),
             ),
         ];
-        let plans = plan(&owned, &hset(&["pack", "single"]), &hset(&[]));
-        assert_eq!(plans.len(), 1);
-        assert_eq!(plans[0].keep, vec!["pack"]);
+        let plan = plan(&owned, &hset(&["pack", "single"]), &hset(&[]));
         assert_eq!(
-            plans[0].remove,
+            removed(&plan),
             vec!["single"],
             "the single is fully covered by the pack → redundant"
         );
@@ -7762,24 +8616,22 @@ mod tests {
     #[test]
     fn plan_dedup_show_reclaims_a_higher_priority_subset_covered_by_a_lower_priority_pack() {
         use crate::scraper::MediaKind;
-        // Regression guard: a higher-SCORE single sorts BEFORE its lower-score covering pack, so the
-        // greedy pass keeps BOTH. The second redundancy sweep must reclaim the single (fully covered
-        // by the pack) rather than leaving it as a permanent missed dedup.
+        // Regression guard: a higher-SCORE single sorts BEFORE its lower-score covering pack. The
+        // single (fully covered by the pack) must still go rather than stay as a permanent missed
+        // dedup, and the pack, the only copy of E2, stays.
         let owned = vec![
             (
                 "single".to_string(),
-                dedup_rec(MediaKind::Series, 7, vec![(1, 1)], Some(100)),
+                dedup_torrent(MediaKind::Series, 7, vec![(1, 1)], Some(100)),
             ),
             (
                 "pack".to_string(),
-                dedup_rec(MediaKind::Series, 7, vec![(1, 1), (1, 2)], Some(50)),
+                dedup_torrent(MediaKind::Series, 7, vec![(1, 1), (1, 2)], Some(50)),
             ),
         ];
-        let plans = plan(&owned, &hset(&["single", "pack"]), &hset(&[]));
-        assert_eq!(plans.len(), 1);
-        assert_eq!(plans[0].keep, vec!["pack"], "the covering pack is kept");
+        let plan = plan(&owned, &hset(&["single", "pack"]), &hset(&[]));
         assert_eq!(
-            plans[0].remove,
+            removed(&plan),
             vec!["single"],
             "the higher-priority subset single is reclaimed (order-independent redundancy)"
         );
@@ -7788,62 +8640,90 @@ mod tests {
     #[test]
     fn plan_dedup_show_keeps_a_mutually_covering_cycle_minus_the_redundant() {
         use crate::scraper::MediaKind;
-        // A⊆B∪C, B⊆A∪C, C⊆A∪B — the second sweep must NOT strip all three (that would lose coverage);
-        // it drops only the lowest-priority redundant one and keeps a covering set.
+        // A⊆B∪C, B⊆A∪C, C⊆A∪B — dedup must NOT strip all three (that would lose coverage); it
+        // drops only the lowest-priority redundant one and keeps a covering set.
         let owned = vec![
             (
                 "a".to_string(),
-                dedup_rec(MediaKind::Series, 8, vec![(1, 1), (1, 2)], Some(30)),
+                dedup_torrent(MediaKind::Series, 8, vec![(1, 1), (1, 2)], Some(30)),
             ),
             (
                 "b".to_string(),
-                dedup_rec(MediaKind::Series, 8, vec![(1, 2), (1, 3)], Some(20)),
+                dedup_torrent(MediaKind::Series, 8, vec![(1, 2), (1, 3)], Some(20)),
             ),
             (
                 "c".to_string(),
-                dedup_rec(MediaKind::Series, 8, vec![(1, 1), (1, 3)], Some(10)),
+                dedup_torrent(MediaKind::Series, 8, vec![(1, 1), (1, 3)], Some(10)),
             ),
         ];
-        let plans = plan(&owned, &hset(&["a", "b", "c"]), &hset(&[]));
+        let plan = plan(&owned, &hset(&["a", "b", "c"]), &hset(&[]));
         // Coverage of the KEPT set must remain {(1,1),(1,2),(1,3)} — never lose an episode.
-        let kept: std::collections::HashSet<&str> = plans
-            .first()
-            .map(|p| p.keep.iter().map(|s| s.as_str()).collect())
-            .unwrap_or_else(|| ["a", "b", "c"].into_iter().collect());
+        let kept: std::collections::HashSet<&str> = owned
+            .iter()
+            .map(|(h, _)| h.as_str())
+            .filter(|h| !plan.remove.iter().any(|r| r == h))
+            .collect();
         let mut covered = std::collections::HashSet::new();
         for (h, r) in &owned {
             if kept.contains(h.as_str()) {
-                covered.extend(r.provides.iter().copied());
+                covered.extend(r.episodes_of(8));
             }
         }
         assert!(
             [(1, 1), (1, 2), (1, 3)].iter().all(|e| covered.contains(e)),
             "the kept set must still cover every episode, got kept {kept:?}"
         );
+        assert_eq!(
+            removed(&plan),
+            vec!["c"],
+            "only the lowest-priority one goes"
+        );
     }
 
+    /// Rules 30 and 31: complementary episode sets are NOT duplicates, so both packs stay. So does a
+    /// pack whose files all sit beside the show with no episode read (rule 42), even when a better
+    /// pack holds every episode: it holds no copy of an episode, so no duplicate, and when it was
+    /// added directly its files are ones DMM could not place.
     #[test]
-    fn plan_dedup_show_keeps_complementary_and_empty_provides() {
+    fn plan_dedup_show_keeps_complementary_packs_and_one_with_no_episode_read() {
         use crate::scraper::MediaKind;
-        // Complementary episode sets are NOT duplicates; an empty-provides hash is never removed.
+        let unknown = |origin| qrec(MediaKind::Series, 3, vec![], None, origin);
         let owned = vec![
             (
                 "a".to_string(),
-                dedup_rec(MediaKind::Series, 3, vec![(1, 1), (1, 2)], Some(10)),
+                dedup_torrent(MediaKind::Series, 3, vec![(1, 1), (1, 2)], Some(10)),
             ),
             (
                 "b".to_string(),
-                dedup_rec(MediaKind::Series, 3, vec![(1, 3), (1, 4)], Some(10)),
+                dedup_torrent(MediaKind::Series, 3, vec![(1, 3), (1, 4)], Some(10)),
             ),
-            (
-                "unknown".to_string(),
-                dedup_rec(MediaKind::Series, 3, vec![], None),
-            ),
+            ("hand".to_string(), unknown(Origin::AddedDirectly)),
+            ("fetched".to_string(), unknown(Origin::Fetched)),
         ];
-        let plans = plan(&owned, &hset(&["a", "b", "unknown"]), &hset(&[]));
+        let all = hset(&["a", "b", "hand", "fetched"]);
         assert!(
-            plans.is_empty(),
-            "complementary packs + an unknown-coverage hash yield no removals"
+            plan(&owned, &all, &hset(&[])).remove.is_empty(),
+            "complementary packs + unknown-coverage packs yield no removals"
+        );
+
+        let mut with_a_full_pack = owned.clone();
+        with_a_full_pack.push((
+            "full".to_string(),
+            qrec(
+                MediaKind::Series,
+                3,
+                eps(1, 1, 4),
+                Some(qs(1080, 8_000, 1)),
+                Origin::AddedDirectly,
+            ),
+        ));
+        assert_eq!(
+            removed(&plan(
+                &with_a_full_pack,
+                &hset(&["a", "b", "hand", "fetched", "full"]),
+                &hset(&[])
+            )),
+            vec!["a", "b"]
         );
     }
 
@@ -7852,11 +8732,23 @@ mod tests {
         use crate::scraper::MediaKind;
         // A title with a record added "now" is fresh (an upgrade stage may be in flight → skip dedup);
         // a title whose records are all older than the idle window is not.
-        let mut staged = dedup_rec(MediaKind::Movie, 100, vec![], Some(10));
+        let mut staged = dedup_torrent(MediaKind::Movie, 100, vec![], Some(10));
         staged.added_at = 10_000; // "now"
-        let mut old = dedup_rec(MediaKind::Movie, 200, vec![], Some(10));
+        let mut old = dedup_torrent(MediaKind::Movie, 200, vec![], Some(10));
         old.added_at = 1; // long ago
-        let owned = vec![("a".to_string(), staged), ("b".to_string(), old)];
+                          // A set recorded "now": every title it holds is fresh.
+        let set = crate::torrents::TorrentRecord {
+            added_at: 10_000,
+            ..films(
+                Origin::AddedDirectly,
+                &[(300, qs(1080, 6_000, 1)), (400, qs(1080, 6_000, 1))],
+            )
+        };
+        let owned = vec![
+            ("a".to_string(), staged),
+            ("b".to_string(), old),
+            ("c".to_string(), set),
+        ];
         let fresh = fresh_dedup_groups(&owned, /*now*/ 10_100, /*idle_secs*/ 300);
         assert!(
             fresh.contains(&(MediaType::Movie, 100)),
@@ -7865,6 +8757,9 @@ mod tests {
         assert!(
             !fresh.contains(&(MediaType::Movie, 200)),
             "a title untouched for longer than the idle window is not fresh"
+        );
+        assert!(
+            fresh.contains(&(MediaType::Movie, 300)) && fresh.contains(&(MediaType::Movie, 400))
         );
     }
 
@@ -7887,9 +8782,8 @@ mod tests {
                 engine(Some(qs(1080, 8_000, 1_118_000))),
             ),
         ];
-        let plans = plan(&owned, &both, &hset(&["mirror"]));
-        assert_eq!(plans[0].keep, vec!["engine"]);
-        assert_eq!(plans[0].remove, vec!["mirror"]);
+        let plan_ = plan(&owned, &both, &hset(&["mirror"]));
+        assert_eq!(removed(&plan_), vec!["mirror"]);
         // …and a pre-existing REMUX beats a worse engine WEB copy.
         let owned = vec![
             (
@@ -7901,9 +8795,8 @@ mod tests {
                 engine(Some(qs(1080, 3_000, 1_113_000))),
             ),
         ];
-        let plans = plan(&owned, &both, &hset(&["engine"]));
-        assert_eq!(plans[0].keep, vec!["mirror"]);
-        assert_eq!(plans[0].remove, vec!["engine"]);
+        let plan_ = plan(&owned, &both, &hset(&["engine"]));
+        assert_eq!(removed(&plan_), vec!["engine"]);
         // A pre-existing copy with NO recorded quality is unknown — below any known quality, even a
         // lower resolution.
         let owned = vec![
@@ -7913,9 +8806,8 @@ mod tests {
                 engine(Some(qs(720, 3_000, 1_075_000))),
             ),
         ];
-        let plans = plan(&owned, &both, &hset(&["mirror"]));
-        assert_eq!(plans[0].keep, vec!["engine"], "known before unknown");
-        assert_eq!(plans[0].remove, vec!["mirror"]);
+        let plan_ = plan(&owned, &both, &hset(&["mirror"]));
+        assert_eq!(removed(&plan_), vec!["mirror"], "known before unknown");
     }
 
     #[test]
@@ -7928,9 +8820,8 @@ mod tests {
             ("served".to_string(), pack(Some(qs(1080, 3_000, 1_113_000)))),
             ("better".to_string(), pack(Some(qs(1080, 6_000, 1_116_000)))),
         ];
-        let plans = plan(&owned, &hset(&["served", "better"]), &hset(&["served"]));
-        assert_eq!(plans[0].keep, vec!["better"]);
-        assert_eq!(plans[0].remove, vec!["served"]);
+        let plan_ = plan(&owned, &hset(&["served", "better"]), &hset(&["served"]));
+        assert_eq!(removed(&plan_), vec!["served"]);
         // Equal quality (same rank AND score): the served pack is kept.
         let owned = vec![
             ("aother".to_string(), pack(Some(qs(1080, 6_000, 1_116_000)))),
@@ -7939,46 +8830,40 @@ mod tests {
                 pack(Some(qs(1080, 6_000, 1_116_000))),
             ),
         ];
-        let plans = plan(&owned, &hset(&["aother", "zserved"]), &hset(&["zserved"]));
-        assert_eq!(plans[0].keep, vec!["zserved"]);
-        assert_eq!(plans[0].remove, vec!["aother"]);
+        let plan_ = plan(&owned, &hset(&["aother", "zserved"]), &hset(&["zserved"]));
+        assert_eq!(removed(&plan_), vec!["aother"]);
     }
 
     #[test]
     fn plan_dedup_show_episode_count_tiebreak_keeps_larger_pack() {
         use crate::scraper::MediaKind;
-        // `provides.len()` (episode count) is the keep-priority axis BELOW quality rank, score and
-        // currently-served, and ABOVE the lexicographic hash tie-break. Three packs equal on all of
-        // those: "aaa" (E1, E2), "bbb" (E2, E3) and "zzz" (E1-E3). The greedy pass keeps whatever sorts
-        // first. With the episode-count axis "zzz" sorts first and covers both smaller packs, so they
-        // go. Without it the hash order puts "aaa" and "bbb" first: they are kept (between them they
-        // cover E1-E3), "zzz" adds nothing and goes, and neither small pack covers the other, so the
-        // second sweep keeps both. The two outcomes differ, so this isolates the axis.
+        // The number of copies a torrent holds (for a pack, its episodes) is the keep-priority axis
+        // BELOW quality rank, score and currently-served, and ABOVE the lexicographic hash
+        // tie-break. Three packs equal on all of those: "aaa" (E1, E2), "bbb" (E2, E3) and "zzz"
+        // (E1-E3). The lowest priority goes first. With the episode-count axis that is "bbb", then
+        // "aaa", each covered by "zzz", which then holds the only copies left. Without it the hash
+        // order takes "zzz" first, covered between the other two, and they then each hold an
+        // episode no other pack left serves. The two outcomes differ, so this isolates the axis.
         let owned = vec![
             (
                 "aaa".to_string(),
-                dedup_rec(MediaKind::Series, 7, vec![(1, 1), (1, 2)], Some(10)),
+                dedup_torrent(MediaKind::Series, 7, vec![(1, 1), (1, 2)], Some(10)),
             ),
             (
                 "bbb".to_string(),
-                dedup_rec(MediaKind::Series, 7, vec![(1, 2), (1, 3)], Some(10)),
+                dedup_torrent(MediaKind::Series, 7, vec![(1, 2), (1, 3)], Some(10)),
             ),
             (
                 "zzz".to_string(),
-                dedup_rec(MediaKind::Series, 7, vec![(1, 1), (1, 2), (1, 3)], Some(10)),
+                dedup_torrent(MediaKind::Series, 7, vec![(1, 1), (1, 2), (1, 3)], Some(10)),
             ),
         ];
-        let plans = plan(&owned, &hset(&["aaa", "bbb", "zzz"]), &hset(&[]));
-        assert_eq!(plans.len(), 1);
+        let plan = plan(&owned, &hset(&["aaa", "bbb", "zzz"]), &hset(&[]));
         assert_eq!(
-            plans[0].keep,
-            vec!["zzz"],
-            "the pack with the most episodes is kept (episode-count tie-break beats the hash order)"
-        );
-        assert_eq!(
-            removed_for(&plans, 7),
+            removed(&plan),
             vec!["aaa".to_string(), "bbb".to_string()],
-            "the smaller packs, both covered by it at equal quality, are removed"
+            "the pack with the most episodes is kept (episode-count tie-break beats the hash \
+             order); the smaller packs, both covered by it at equal quality, are removed"
         );
     }
 
@@ -7988,24 +8873,24 @@ mod tests {
         let owned = vec![
             (
                 "a".to_string(),
-                dedup_rec(MediaKind::Movie, 1, vec![], Some(10)),
+                dedup_torrent(MediaKind::Movie, 1, vec![], Some(10)),
             ),
             (
                 "b".to_string(),
-                dedup_rec(MediaKind::Movie, 1, vec![], Some(5)),
+                dedup_torrent(MediaKind::Movie, 1, vec![], Some(5)),
             ),
         ];
         // Only `a` is present → no duplicate to act on (`b` is already gone from the provider).
-        let plans = plan(&owned, &hset(&["a"]), &hset(&[]));
-        assert!(plans.is_empty());
+        let plan = plan(&owned, &hset(&["a"]), &hset(&[]));
+        assert!(plan.remove.is_empty());
     }
 
     /// Replay of the 2026-11-11 incident: five titles where the old planner's second sweep deleted a
     /// BETTER copy because a worse one covered its episodes (the per-title data — origin,
     /// `provides`, recorded quality, served slots — is the live library's at the time, but the
     /// titles, TMDB ids and 8-char hash prefixes are made up, in the same relative order). Under
-    /// the quality-first keep-priority and the same-or-better second sweep none of those removals
-    /// happens.
+    /// the quality-first keep-priority, removing a copy only where another serves every film or
+    /// episode of it at the same or better quality, none of those removals happens.
     #[test]
     fn plan_dedup_incident_replay_keeps_every_better_copy() {
         use crate::scraper::MediaKind::Series;
@@ -8024,7 +8909,7 @@ mod tests {
             .collect();
         let mut show_c_s1_web = eps(1, 1, 17);
         show_c_s1_web.extend(eps(1, 19, 22));
-        let owned: Vec<(String, OwnedRecord)> = vec![
+        let owned: Vec<(String, crate::torrents::TorrentRecord)> = vec![
             // Show A (tmdb 900500): English 1080p WEB singles E01–E03 + the Russian SD .avi pack E01–E04.
             (
                 "0c000000",
@@ -8216,27 +9101,26 @@ mod tests {
             .filter(|(_, r)| r.origin == Origin::Fetched)
             .map(|(h, _)| h.clone())
             .collect();
-        let plans = plan(&owned, &present, &selected);
+        let rm = removed(&plan(&owned, &present, &selected));
         // What the old planner deleted, per title.
-        for (title, tmdb, deleted) in [
-            ("Show A", 900500, &["c0000000", "30000000", "b4000000"][..]),
-            ("Show B", 900200, &["cc000000"][..]),
-            ("Show C", 900100, &["e4000000"][..]),
-            ("Show D", 900400, &["48000000"][..]),
-            ("Show E", 900300, &["a8000000", "9c000000"][..]),
+        for (title, deleted) in [
+            ("Show A", &["c0000000", "30000000", "b4000000"][..]),
+            ("Show B", &["cc000000"][..]),
+            ("Show C", &["e4000000"][..]),
+            ("Show D", &["48000000"][..]),
+            ("Show E", &["a8000000", "9c000000"][..]),
         ] {
-            let rm = removed_for(&plans, tmdb);
             for h in deleted {
                 assert!(
                     !rm.contains(&h.to_string()),
                     "{title}: {h} must be kept, plan removes {rm:?}"
                 );
             }
-            assert!(
-                rm.is_empty(),
-                "{title}: nothing is redundant at same-or-better quality, got {rm:?}"
-            );
         }
+        assert!(
+            rm.is_empty(),
+            "nothing is redundant at same-or-better quality, got {rm:?}"
+        );
     }
 
     /// A long-running show's library: a complete-series pack plus season packs inside it. A season
@@ -8249,7 +9133,7 @@ mod tests {
         let complete: Vec<(u32, u32)> = (1..=3).flat_map(|s| eps(s, 1, 10)).collect();
         let engine = || Origin::Fetched;
         let mirror = || Origin::AddedDirectly;
-        let owned: Vec<(String, OwnedRecord)> = vec![
+        let owned: Vec<(String, crate::torrents::TorrentRecord)> = vec![
             (
                 "complete",
                 qrec(
@@ -8310,20 +9194,18 @@ mod tests {
         .collect();
         let all: std::collections::HashSet<String> = owned.iter().map(|(h, _)| h.clone()).collect();
         // The season packs are the ones being served.
-        let plans = plan(&owned, &all, &hset(&["s1pack", "s2pack", "s3web"]));
+        let plan = plan(&owned, &all, &hset(&["s1pack", "s2pack", "s3web"]));
         assert_eq!(
-            removed_for(&plans, 900610),
-            vec!["s1pack", "s2pack", "s3web"]
+            removed(&plan),
+            vec!["s1pack", "s2pack", "s3web"],
+            "complete, s2remux and s4single are kept"
         );
-        let mut keep = plans[0].keep.clone();
-        keep.sort();
-        assert_eq!(keep, vec!["complete", "s2remux", "s4single"]);
     }
 
-    /// The second sweep removes a kept copy only when EVERY one of its episodes is provided by another
-    /// kept copy of the same-or-better quality (rank: known, resolution, tier — score ignored).
+    /// Dedup removes a copy only when EVERY one of its episodes is provided by another kept copy of
+    /// the same-or-better quality (rank: known, resolution, tier — score ignored).
     #[test]
-    fn plan_dedup_second_sweep_needs_same_or_better_coverage() {
+    fn plan_dedup_removes_a_copy_only_for_same_or_better_coverage() {
         use crate::scraper::MediaKind::Series;
         let p = || Origin::Fetched;
         let all = hset(&["single", "pack"]);
@@ -8339,7 +9221,7 @@ mod tests {
             ),
         ];
         assert!(
-            plan(&owned, &all, &hset(&[])).is_empty(),
+            plan(&owned, &all, &hset(&[])).remove.is_empty(),
             "a worse cover never removes it"
         );
         // …and so is a known single covered only by an unknown-quality pack, whatever its score…
@@ -8354,7 +9236,7 @@ mod tests {
             ),
         ];
         assert!(
-            plan(&owned, &all, &hset(&[])).is_empty(),
+            plan(&owned, &all, &hset(&[])).remove.is_empty(),
             "unknown is below any known quality"
         );
         // …while an equal-rank pack reclaims it even with a LOWER score (score is ignored).
@@ -8368,8 +9250,8 @@ mod tests {
                 qrec(Series, 9, eps(1, 1, 2), Some(qs(1080, 6_000, 1)), p()),
             ),
         ];
-        let plans = plan(&owned, &all, &hset(&["single"]));
-        assert_eq!(removed_for(&plans, 9), vec!["single"]);
+        let plan_ = plan(&owned, &all, &hset(&["single"]));
+        assert_eq!(removed(&plan_), vec!["single"]);
         // Coverage split across two kept copies: each episode needs a same-or-better provider.
         // E1 is covered by an equal pack, E2 only by a worse one → the single is kept.
         let owned = vec![
@@ -8398,11 +9280,8 @@ mod tests {
                 ),
             ),
         ];
-        let plans = plan(&owned, &hset(&["single", "eq", "worse"]), &hset(&[]));
-        assert!(
-            removed_for(&plans, 9).is_empty(),
-            "E2's only other provider is worse"
-        );
+        let plan_ = plan(&owned, &hset(&["single", "eq", "worse"]), &hset(&[]));
+        assert!(plan_.remove.is_empty(), "E2's only other provider is worse");
     }
 
     /// Dedup never ranks by `MAX_RESOLUTION`: a copy above the ceiling is not ranked down for it (the
@@ -8423,10 +9302,10 @@ mod tests {
                     qrec(Movie, 5, vec![], Some(qs(1080, 8_000, 1_118_000)), p()),
                 ),
             ];
-            let plans = plan(&owned, &hset(&["uhd", "remux"]), &hset(&["remux"]));
+            let plan_ = plan(&owned, &hset(&["uhd", "remux"]), &hset(&["remux"]));
             assert_eq!(
-                plans[0].keep,
-                vec!["uhd"],
+                removed(&plan_),
+                vec!["remux"],
                 "{over:?} outranks a 1080p REMUX"
             );
             // A show pack above the ceiling, covered by within-ceiling REMUX packs, is kept too.
@@ -8444,9 +9323,9 @@ mod tests {
                     qrec(Series, 6, eps(1, 3, 4), Some(qs(1080, 8_000, 1)), p()),
                 ),
             ];
-            let plans = plan(&owned, &hset(&["uhd", "r1", "r2"]), &hset(&[]));
+            let plan_ = plan(&owned, &hset(&["uhd", "r1", "r2"]), &hset(&[]));
             assert!(
-                !removed_for(&plans, 6).contains(&"uhd".to_string()),
+                !removed(&plan_).contains(&"uhd".to_string()),
                 "{over:?} pack must not be removed in favour of 1080p packs"
             );
         }
@@ -8476,10 +9355,10 @@ mod tests {
             ),
         ];
         let all = hset(&["none", "res0", "tier0", "known720", "known1080"]);
-        let plans = plan(&owned, &all, &hset(&["none", "res0", "known720"]));
+        let plan_ = plan(&owned, &all, &hset(&["none", "res0", "known720"]));
         assert_eq!(
-            plans[0].keep,
-            vec!["tier0"],
+            removed(&plan_),
+            vec!["known720", "none", "res0"],
             "a known resolution is a floor: 1080p with an untagged source beats a 720p BluRay"
         );
         let mut with_known_1080 = owned.clone();
@@ -8487,10 +9366,10 @@ mod tests {
             "known1080".to_string(),
             qrec(Movie, 7, vec![], Some(qs(1080, 1_000, 1)), p()),
         ));
-        let plans = plan(&with_known_1080, &all, &hset(&["tier0"]));
+        let plan_ = plan(&with_known_1080, &all, &hset(&["tier0"]));
         assert_eq!(
-            plans[0].keep,
-            vec!["known1080"],
+            removed(&plan_),
+            vec!["known720", "none", "res0", "tier0"],
             "at the same resolution a known source beats an untagged one, even served"
         );
         let low: Vec<_> = owned
@@ -8498,10 +9377,10 @@ mod tests {
             .filter(|(h, _)| h == "none" || h == "res0" || h == "known720")
             .cloned()
             .collect();
-        let plans = plan(&low, &all, &hset(&["none", "res0"]));
+        let plan_ = plan(&low, &all, &hset(&["none", "res0"]));
         assert_eq!(
-            plans[0].keep,
-            vec!["known720"],
+            removed(&plan_),
+            vec!["none", "res0"],
             "an untagged resolution is the lowest, whatever its tier"
         );
         let only: Vec<_> = owned
@@ -8509,10 +9388,10 @@ mod tests {
             .filter(|(h, _)| h == "none" || h == "res0")
             .cloned()
             .collect();
-        let plans = plan(&only, &all, &hset(&["none"]));
+        let plan_ = plan(&only, &all, &hset(&["none"]));
         assert_eq!(
-            plans[0].keep,
-            vec!["res0"],
+            removed(&plan_),
+            vec!["none"],
             "a recorded tier beats no quality at all"
         );
     }
@@ -8533,9 +9412,9 @@ mod tests {
                 qrec(Series, 8, eps(1, 1, 3), Some(qs(720, 3_000, 9)), p()),
             ),
         ];
-        let plans = plan(&owned, &hset(&["single1080", "pack720"]), &hset(&[]));
+        let plan_ = plan(&owned, &hset(&["single1080", "pack720"]), &hset(&[]));
         assert!(
-            removed_for(&plans, 8).is_empty(),
+            plan_.remove.is_empty(),
             "the 1080p single stays (better resolution) and the pack stays (sole holder of E2, E3)"
         );
     }
@@ -8561,16 +9440,16 @@ mod tests {
                 qrec(Series, 9, vec![(1, 1)], Some(qs(1080, 3_000, 9)), p()),
             ),
         ];
-        let plans = plan(&owned, &hset(&["apack", "zsingle"]), &hset(&["zsingle"]));
+        let plan_ = plan(&owned, &hset(&["apack", "zsingle"]), &hset(&["zsingle"]));
         assert!(
-            removed_for(&plans, 9).is_empty(),
+            plan_.remove.is_empty(),
             "the checked single is kept; the unchecked pack is the sole holder of E2, E3"
         );
         // A verified pack of the same quality still makes the single redundant.
         let mut checked = owned.clone();
-        checked[0].1.quality.as_mut().unwrap().unverified = false;
-        let plans = plan(&checked, &hset(&["apack", "zsingle"]), &hset(&[]));
-        assert_eq!(removed_for(&plans, 9), vec!["zsingle".to_string()]);
+        checked[0].1 = qrec(Series, 9, eps(1, 1, 3), Some(qs(1080, 3_000, 9)), p());
+        let plan_ = plan(&checked, &hset(&["apack", "zsingle"]), &hset(&[]));
+        assert_eq!(removed(&plan_), vec!["zsingle".to_string()]);
     }
 
     /// Only SETTLED (`Verified`) copies take part in dedup. A `Pending` acquisition — still
@@ -8585,7 +9464,7 @@ mod tests {
         use crate::release::QualitySummary;
         use crate::scraper::MediaKind::{Movie, Series};
         let p = || Origin::AddedDirectly;
-        let pending = |rec: OwnedRecord| OwnedRecord {
+        let pending = |rec: crate::torrents::TorrentRecord| crate::torrents::TorrentRecord {
             status: OwnedStatus::Pending,
             ..rec
         };
@@ -8605,14 +9484,14 @@ mod tests {
                 pending(qrec(Movie, 1, vec![], Some(uncached_remux.clone()), p())),
             ),
         ];
-        let plans = plan(
+        let plan_ = plan(
             &owned,
             &hset(&["verified", "pending"]),
             &hset(&["verified"]),
         );
         assert!(
-            removed_for(&plans, 1).is_empty(),
-            "an unsettled copy never displaces a settled one: {plans:?}"
+            plan_.remove.is_empty(),
+            "an unsettled copy never displaces a settled one: {plan_:?}"
         );
 
         // …and a Pending copy is never removed in favour of a better Verified one either; only the
@@ -8631,8 +9510,8 @@ mod tests {
                 pending(qrec(Movie, 2, vec![], Some(qs(720, 1_000, 1)), p())),
             ),
         ];
-        let plans = plan(&owned, &hset(&["best", "worse", "pending"]), &hset(&[]));
-        assert_eq!(removed_for(&plans, 2), vec!["worse"]);
+        let plan_ = plan(&owned, &hset(&["best", "worse", "pending"]), &hset(&[]));
+        assert_eq!(removed(&plan_), vec!["worse"]);
 
         // Show: a Pending REMUX season pack neither covers the Verified WEB singles (not removed)…
         let owned = vec![
@@ -8649,8 +9528,8 @@ mod tests {
                 pending(qrec(Series, 3, eps(1, 1, 2), Some(uncached_remux), p())),
             ),
         ];
-        let plans = plan(&owned, &hset(&["e1", "e2", "pack"]), &hset(&["e1", "e2"]));
-        assert!(removed_for(&plans, 3).is_empty(), "{plans:?}");
+        let plan_ = plan(&owned, &hset(&["e1", "e2", "pack"]), &hset(&["e1", "e2"]));
+        assert!(plan_.remove.is_empty(), "{plan_:?}");
 
         // …nor is a Pending single removed while a better Verified pack covers it.
         let owned = vec![
@@ -8663,8 +9542,44 @@ mod tests {
                 pending(qrec(Series, 4, vec![(1, 1)], Some(qs(720, 3_000, 1)), p())),
             ),
         ];
-        let plans = plan(&owned, &hset(&["pack", "e1"]), &hset(&["pack"]));
-        assert!(removed_for(&plans, 4).is_empty(), "{plans:?}");
+        let plan_ = plan(&owned, &hset(&["pack", "e1"]), &hset(&["pack"]));
+        assert!(plan_.remove.is_empty(), "{plan_:?}");
+    }
+
+    /// Rule 25: a torrent whose files DMM has not read is not judged. It is not removed, however
+    /// much better another copy of its title is, and it serves nothing: a worse read copy of the
+    /// title beside it stays. While it holds a kept title it is needed, since what it holds cannot
+    /// be compared.
+    #[test]
+    fn a_torrent_with_unread_files_is_not_judged() {
+        use crate::torrents::{Files, TorrentRecord};
+        let unread = |quality: crate::release::QualitySummary| TorrentRecord {
+            files: Files::Unread {
+                episodes: Vec::new(),
+                quality: Some(quality.clone()),
+            },
+            ..films(Origin::AddedDirectly, &[(SKYFALL, quality)])
+        };
+        let sky = |quality| films(Origin::AddedDirectly, &[(SKYFALL, quality)]);
+        let skyfall = [movie(SKYFALL)];
+
+        let records = recs(vec![
+            ("unread", unread(qs(720, 3_000, 1))),
+            ("sky", sky(qs(2160, 8_000, 1))),
+        ]);
+        assert!(dedup(&records, &skyfall, &[]).is_empty());
+        assert_eq!(needed(&records, &skyfall, &[]), vec!["sky", "unread"]);
+
+        let records = recs(vec![
+            ("unread", unread(qs(2160, 8_000, 1))),
+            ("sky", sky(qs(720, 3_000, 1))),
+        ]);
+        assert!(dedup(&records, &skyfall, &[]).is_empty());
+        assert_eq!(needed(&records, &skyfall, &[]), vec!["sky", "unread"]);
+        assert!(
+            needed(&records, &[], &[]).is_empty(),
+            "nothing it holds is kept"
+        );
     }
 }
 
@@ -13720,6 +14635,23 @@ mod dedup_owned_tests {
         }
     }
 
+    /// The record of a torrent that holds `owned`'s one film, its files read as the scan reads
+    /// them: the one file [`servable`] lists, placed on the film with `owned`'s quality.
+    fn read(owned: OwnedRecord) -> crate::torrents::TorrentRecord {
+        use crate::torrents::{FileRecord, Files, Placement, TorrentRecord};
+        TorrentRecord {
+            files: Files::Read(vec![FileRecord {
+                path: "Film.2010.1080p.mkv".into(),
+                bytes: 2_000_000_000,
+                placement: Placement::Film {
+                    tmdb_id: owned.request.tmdb_id,
+                },
+                quality: owned.quality.clone(),
+            }]),
+            ..TorrentRecord::single_title(&owned)
+        }
+    }
+
     fn torrent(id: &str, hash: &str) -> Torrent {
         Torrent {
             id: id.into(),
@@ -13761,9 +14693,9 @@ mod dedup_owned_tests {
     /// Only copies this tick identified with a video file take part, as only those are served: a
     /// better copy whose cached info lists no video file (first seen with `files: null`), or that the
     /// tick has no identification for (its info lookup failed), never wins the keep slot and gets
-    /// the playable copy deleted. Nor is a copy the tick has no files for removed: without them a
-    /// multi-film collection can't be told from a single film. The control (both identified with a
-    /// video file) deletes the worse copy.
+    /// the playable copy deleted. Nor is a copy the tick has no files for removed: the tick cannot
+    /// serve it, so nothing shows it is a duplicate. The control (both identified with a video
+    /// file) deletes the worse copy.
     #[tokio::test]
     async fn dedup_judges_only_copies_identified_this_tick_with_a_video_file() {
         for case in [
@@ -13792,7 +14724,6 @@ mod dedup_owned_tests {
                 &app.config.get(),
                 &torrents,
                 &std::collections::HashSet::new(),
-                &multi_feature_hashes(current.iter().map(|(i, _)| i)),
                 &current,
                 app.config.get().dedup_remove_duplicates,
             )
@@ -13820,11 +14751,11 @@ mod dedup_owned_tests {
     ) {
         let store = mem_store();
         store
-            .put_owned("better".into(), movie_owned(27205, 100))
+            .put_torrent("better".into(), read(movie_owned(27205, 100)))
             .await
             .unwrap();
         store
-            .put_owned("worse".into(), movie_owned(27205, 50))
+            .put_torrent("worse".into(), read(movie_owned(27205, 50)))
             .await
             .unwrap();
         store
@@ -13869,7 +14800,6 @@ mod dedup_owned_tests {
             &app,
             &app.config.get(),
             &torrents,
-            &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
             &servable(&torrents),
             app.config.get().dedup_remove_duplicates,
@@ -13990,7 +14920,6 @@ mod dedup_owned_tests {
             &app.config.get(),
             &torrents,
             &std::collections::HashSet::new(),
-            &std::collections::HashSet::new(),
             &servable(&torrents),
             app.config.get().dedup_remove_duplicates,
         )
@@ -14048,7 +14977,6 @@ mod dedup_owned_tests {
             &app.config.get(),
             &torrents,
             &std::collections::HashSet::new(),
-            &std::collections::HashSet::new(),
             &servable(&torrents),
             app.config.get().dedup_remove_duplicates,
         )
@@ -14058,6 +14986,27 @@ mod dedup_owned_tests {
         assert_eq!(ids, vec!["t_worse".to_string(), "t_worse2".to_string()]);
         assert!(store.get_owned("worse".into()).await.is_none());
         assert!(store.get_owned("better".into()).await.is_some());
+    }
+
+    /// Ruling 9: dedup writes the removal mark with the record's removal, so a listing that still
+    /// shows the deleted torrent for a moment does not have it placed and recorded afresh. The
+    /// kept copy gets no mark.
+    #[tokio::test]
+    async fn a_torrent_dedup_removes_is_marked_removed() {
+        let (store, deleted, torrents, provider) = fixture().await;
+        let app = build_app(store.clone(), provider, true).await;
+        dedup_owned(
+            &app,
+            &app.config.get(),
+            &torrents,
+            &std::collections::HashSet::new(),
+            &servable(&torrents),
+            app.config.get().dedup_remove_duplicates,
+        )
+        .await;
+        assert_eq!(*deleted.lock().unwrap(), vec!["t_worse".to_string()]);
+        let marked: Vec<String> = store.removed_hashes().await.into_keys().collect();
+        assert_eq!(marked, vec!["worse".to_string()]);
     }
 
     /// A failed delete keeps the owned record, so a later pass retries it.
@@ -14080,7 +15029,6 @@ mod dedup_owned_tests {
             &app,
             &app.config.get(),
             &torrents,
-            &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
             &servable(&torrents),
             app.config.get().dedup_remove_duplicates,
@@ -14124,7 +15072,6 @@ mod dedup_owned_tests {
                 &app.config.get(),
                 &torrents,
                 &hidden,
-                &std::collections::HashSet::new(),
                 &servable(&torrents),
                 app.config.get().dedup_remove_duplicates,
             )
@@ -14153,7 +15100,6 @@ mod dedup_owned_tests {
             &app.config.get(),
             &torrents,
             &std::collections::HashSet::new(),
-            &std::collections::HashSet::new(),
             &servable(&torrents),
             app.config.get().dedup_remove_duplicates,
         )
@@ -14181,7 +15127,6 @@ mod dedup_owned_tests {
             &app.config.get(),
             &torrents,
             &std::collections::HashSet::new(),
-            &std::collections::HashSet::new(),
             &servable(&torrents),
             app.config.get().dedup_remove_duplicates,
         )
@@ -14201,7 +15146,6 @@ mod dedup_owned_tests {
             &app,
             &app.config.get(),
             &torrents,
-            &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
             &servable(&torrents),
             app.config.get().dedup_remove_duplicates,
@@ -14234,8 +15178,8 @@ mod dedup_owned_tests {
             if fresh {
                 new.added_at = crate::now_unix_secs();
             }
-            store.put_owned("old".into(), old).await.unwrap();
-            store.put_owned("new".into(), new).await.unwrap();
+            store.put_torrent("old".into(), read(old)).await.unwrap();
+            store.put_torrent("new".into(), read(new)).await.unwrap();
             let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
             let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
                 torrents: vec![torrent("t_old", "old"), torrent("t_new", "new")],
@@ -14249,7 +15193,6 @@ mod dedup_owned_tests {
                 &app.config.get(),
                 &torrents,
                 &std::collections::HashSet::new(),
-                &std::collections::HashSet::new(),
                 &servable(&torrents),
                 app.config.get().dedup_remove_duplicates,
             )
@@ -14262,6 +15205,99 @@ mod dedup_owned_tests {
                 assert!(store.get_owned("new".into()).await.is_none());
             }
             assert!(store.get_owned("old".into()).await.is_some());
+        }
+    }
+
+    /// The skip reads every title a planned torrent holds: a set worse than a single of each of its
+    /// two films is left alone while a copy of its second film is freshly staged. The control (no
+    /// fresh copy) removes the set.
+    #[tokio::test]
+    async fn skips_a_set_whose_second_title_has_a_freshly_staged_copy() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        use crate::torrents::{FileRecord, TorrentRecord};
+        let copy = |tmdb: u64, resolution: u16| FileRecord {
+            quality: Some(crate::release::QualitySummary {
+                cached: true,
+                source_tier: 0,
+                resolution,
+                score: 1,
+                unverified: false,
+            }),
+            ..film_file(&format!("Film.{tmdb}.mkv"), 2_000_000_000, tmdb)
+        };
+        let one = || film(1, "One", "2001");
+        let two = || film(2, "Two", "2002");
+        for fresh in [true, false] {
+            let store = mem_store();
+            let records = [
+                (
+                    "set",
+                    added_directly(vec![one(), two()], vec![copy(1, 720), copy(2, 720)]),
+                    0,
+                ),
+                ("one", added_directly(vec![one()], vec![copy(1, 2160)]), 0),
+                (
+                    "two",
+                    added_directly(vec![two()], vec![copy(2, 2160)]),
+                    if fresh { crate::now_unix_secs() } else { 0 },
+                ),
+            ];
+            for (hash, rec, added_at) in records {
+                let rec = TorrentRecord { added_at, ..rec };
+                store.put_torrent(hash.into(), rec).await.unwrap();
+            }
+            let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+                torrents: vec![
+                    torrent("t_set", "set"),
+                    torrent("t_one", "one"),
+                    torrent("t_two", "two"),
+                ],
+                deleted: deleted.clone(),
+                ..Default::default()
+            });
+            let torrents = provider.get_torrents().await.unwrap();
+            let app = build_app(store.clone(), provider, true).await;
+            dedup_owned(
+                &app,
+                &app.config.get(),
+                &torrents,
+                &std::collections::HashSet::new(),
+                &servable(&torrents),
+                app.config.get().dedup_remove_duplicates,
+            )
+            .await;
+            if fresh {
+                assert!(deleted.lock().unwrap().is_empty(), "nothing is deleted");
+                assert!(store.get_torrent("set".into()).await.is_some());
+            } else {
+                assert_eq!(*deleted.lock().unwrap(), vec!["t_set".to_string()]);
+            }
+        }
+    }
+
+    /// When the lists or the torrent records cannot be read, dedup plans nothing and deletes
+    /// nothing, rather than plan on lists read as empty, under which a title kept only by a list is
+    /// kept by nothing.
+    #[tokio::test]
+    async fn a_failed_read_of_the_lists_or_the_records_removes_nothing() {
+        for unreadable in ["lists", "records"] {
+            let (store, deleted, torrents, provider) = fixture().await;
+            let app = build_app(store.clone(), provider, true).await;
+            match unreadable {
+                "lists" => store.put_undecodable_list_row(crate::store::ListTable::Entries),
+                _ => store.make_setup_table_unreadable(crate::store::SetupTable::Owned),
+            }
+            dedup_owned(
+                &app,
+                &app.config.get(),
+                &torrents,
+                &std::collections::HashSet::new(),
+                &servable(&torrents),
+                app.config.get().dedup_remove_duplicates,
+            )
+            .await;
+            assert!(deleted.lock().unwrap().is_empty(), "{unreadable}");
         }
     }
 }
@@ -14630,6 +15666,36 @@ mod scan_tick_tests {
                 score: 1,
                 unverified: false,
             }),
+        }
+    }
+
+    /// The record of a torrent added directly that holds the films `copies`, as the scan writes it
+    /// once it has read the files: each `(film, resolution, path)` a file placed on that film, with
+    /// `movie_record`'s quality at that resolution.
+    fn read_films(copies: &[(u64, u16, &str)]) -> crate::torrents::TorrentRecord {
+        use crate::torrents::{FileRecord, Files, HeldTitle, Placement, TorrentRecord};
+        let views: Vec<OwnedRecord> = copies
+            .iter()
+            .map(|&(tmdb, resolution, _)| movie_record(tmdb, OwnedStatus::Verified, resolution))
+            .collect();
+        TorrentRecord {
+            titles: views
+                .iter()
+                .map(|v| HeldTitle::from_request(&v.request))
+                .collect(),
+            files: Files::Read(
+                copies
+                    .iter()
+                    .zip(&views)
+                    .map(|(&(tmdb, _, path), view)| FileRecord {
+                        path: path.into(),
+                        bytes: crate::acquire::FEATURE_MIN_BYTES,
+                        placement: Placement::Film { tmdb_id: tmdb },
+                        quality: view.quality.clone(),
+                    })
+                    .collect(),
+            ),
+            ..TorrentRecord::single_title(&views[0])
         }
     }
 
@@ -16166,62 +17232,64 @@ mod scan_tick_tests {
         assert!(state.tmdb_retry.contains_key("t1"), "retried again later");
     }
 
-    /// The tick hands dedup the multi-film collections among its identified torrents: a mirrored
-    /// collection recorded as one film's copy is never deduped in favour of a better single copy of
-    /// that film (the VFS shows every film it holds). A single-film copy is.
+    /// Rule 30 through a tick: dedup reads the torrent records. A single copy of film 1 goes when a
+    /// set serves film 1 better, and the set, the only copy of film 2, stays. When the single is
+    /// the better copy nothing goes: the set is still needed for film 2.
     #[tokio::test]
-    async fn dedup_is_given_the_ticks_multi_film_collections() {
+    async fn a_scan_tick_removes_a_single_a_set_serves_better_and_keeps_the_set() {
         let (_tx, mut shutdown) = tokio::sync::watch::channel(false);
         let feature = crate::acquire::FEATURE_MIN_BYTES;
-        for collection in [true, false] {
+        for single_is_better in [false, true] {
             let store = Store::in_memory();
-            store
-                .put_owned(
-                    "hsingle".into(),
-                    movie_record(1, OwnedStatus::Verified, 2160),
-                )
-                .await
-                .unwrap();
-            store
-                .put_owned("hother".into(), movie_record(1, OwnedStatus::Verified, 720))
-                .await
-                .unwrap();
-            let other_files: Vec<(&str, u64)> = if collection {
-                vec![
-                    ("Trilogy/Film.One.mkv", feature),
-                    ("Trilogy/Film.Two.mkv", feature),
-                    ("Trilogy/Film.Three.mkv", feature),
-                ]
+            let single = if single_is_better {
+                (1, 2160, "Film.One.2160p.mkv")
             } else {
-                vec![("Film.One.720p.mkv", feature)]
+                (1, 720, "Film.One.720p.mkv")
             };
+            store
+                .put_torrent("hsingle".into(), read_films(&[single]))
+                .await
+                .unwrap();
+            let set = [
+                (1, 1080, "Set/Film.One.1080p.mkv"),
+                (2, 1080, "Set/Film.Two.1080p.mkv"),
+            ];
+            store
+                .put_torrent("hset".into(), read_films(&set))
+                .await
+                .unwrap();
             let seen = HashMap::from([
                 (
                     "tsingle".to_string(),
                     (
-                        info("tsingle", "hsingle", &[("Film.One.2160p.mkv", feature)]),
+                        info("tsingle", "hsingle", &[(single.2, feature)]),
                         movie_meta(1),
                     ),
                 ),
                 (
-                    "tother".to_string(),
-                    (info("tother", "hother", &other_files), movie_meta(1)),
+                    "tset".to_string(),
+                    (
+                        info("tset", "hset", &[(set[0].2, feature), (set[1].2, feature)]),
+                        movie_meta(1),
+                    ),
                 ),
             ]);
             let deleted = Arc::new(Mutex::new(Vec::new()));
             let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
-                torrents: vec![listed("tsingle", "hsingle"), listed("tother", "hother")],
+                torrents: vec![listed("tsingle", "hsingle"), listed("tset", "hset")],
                 deleted: deleted.clone(),
                 ..Default::default()
             });
             let app = app(store.clone(), provider, None, true).await;
             let mut state = state_knowing(seen);
             done(scan_tick(&app, &mut state, &mut shutdown).await);
-            if collection {
-                assert!(deleted.lock().unwrap().is_empty(), "the collection is kept");
-                assert!(store.get_owned("hother".into()).await.is_some());
+            assert!(store.get_torrent("hset".into()).await.is_some());
+            if single_is_better {
+                assert!(deleted.lock().unwrap().is_empty(), "the set holds film 2");
+                assert!(store.get_torrent("hsingle".into()).await.is_some());
             } else {
-                assert_eq!(*deleted.lock().unwrap(), vec!["tother".to_string()]);
+                assert_eq!(*deleted.lock().unwrap(), vec!["tsingle".to_string()]);
+                assert!(store.get_torrent("hsingle".into()).await.is_none());
             }
         }
     }
@@ -17130,13 +18198,16 @@ mod scan_tick_tests {
         store: &Store,
     ) -> (Arc<dyn DebridProvider>, Arc<Mutex<Vec<String>>>, ScanState) {
         let feature = crate::acquire::FEATURE_MIN_BYTES;
-        for (hash, tmdb, resolution) in [("hdead", 5, 1080), ("hbest", 1, 2160), ("hworse", 1, 720)]
-        {
+        store
+            .put_owned("hdead".into(), movie_record(5, OwnedStatus::Verified, 1080))
+            .await
+            .unwrap();
+        for (hash, resolution, path) in [
+            ("hbest", 2160, "Film.One.2160p.mkv"),
+            ("hworse", 720, "Film.One.720p.mkv"),
+        ] {
             store
-                .put_owned(
-                    hash.into(),
-                    movie_record(tmdb, OwnedStatus::Verified, resolution),
-                )
+                .put_torrent(hash.into(), read_films(&[(1, resolution, path)]))
                 .await
                 .unwrap();
         }

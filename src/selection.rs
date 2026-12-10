@@ -53,13 +53,13 @@ pub struct SlotRepoint {
 /// ([`TorrentRecord::film_copy`]), inside a set of several films too (rule 41), and the slot then
 /// names that file, never the torrent's largest, which in a set can be another film's. Either file
 /// must be one the listing shows (`vfs::emittable_video_files`). Both are ranked per served file
-/// (`served_rank`): the quality of the title's copy ([`TorrentRecord::quality_of`]: a film's own
-/// file's, a show's largest episode file's) as [`crate::release::quality_rank`] reads it
-/// (resolution, then source tier, then checked before unverified; score ignored, so equal-quality
-/// copies never churn a slot), capped by the resolution and source tier the file's own name tags,
-/// else its nearest directory that tags one, and counted checked only for an MKV/MP4 file, so a
-/// mixed-quality pack whose quality reflects its best file never takes a slot with a worse one,
-/// whether the file's name or its season folder shows that. A movie slot is ranked by the film's
+/// (`served_rank`): that file's own quality (rule 4, as dedup ranks it, `tasks::plan_dedup`) as
+/// [`crate::release::quality_rank`] reads it (resolution, then source tier, then checked before
+/// unverified; score ignored, so equal-quality copies never churn a slot), capped by the
+/// resolution and source tier the file's own name tags, else its nearest directory that tags one,
+/// and counted checked only for an MKV/MP4 file, so a pack whose files all carry the quality it was
+/// fetched at never takes a slot with a worse file, whether the file's name or its season folder
+/// shows that. A movie slot is ranked by the film's
 /// copy in the slot's torrent, which the VFS serves whatever file the slot names, and an episode
 /// slot by the file it names. Among several better copies the highest rank wins, then score, then
 /// the smallest hash. A slot whose served copy is absent, unsettled, unowned or unread is left
@@ -116,16 +116,21 @@ pub fn plan_selection_repoints(
             continue;
         }
         // What the slot serves: a film's copy in the slot's torrent, which the VFS serves whatever
-        // file the slot names, or the episode file the slot names.
-        let served = if is_movie {
+        // file the slot names, or the episode file the slot names, each at its own quality (rule
+        // 4). A slot naming a file the record does not place on the show reads the copy's.
+        let (served, served_quality) = if is_movie {
             match cur.record.film_copy(tmdb) {
-                Some(copy) => copy.path.as_str(),
+                Some(copy) => (copy.path.as_str(), copy.quality.as_ref()),
                 None => continue,
             }
         } else {
-            entry.file_path.as_str()
+            let quality = match cur.episode_file_at(&entry.file_path) {
+                Some(file) => file.quality.as_ref(),
+                None => cur.copy.quality.as_ref(),
+            };
+            (entry.file_path.as_str(), quality)
         };
-        let cur_rank = served_rank(cur.copy.quality.as_ref(), served);
+        let cur_rank = served_rank(served_quality, served);
         // The title's audio requirement, resolved as acquisition resolves it: from the served
         // copy's languages, else from any copy of the title that has them.
         let audio = title_audio_prefs(
@@ -143,15 +148,13 @@ pub fn plan_selection_repoints(
         };
         let best = group
             .iter()
-            // The quality-rank test is exact and cheap, so it runs before the file lookup and the
-            // parse: `served_rank` only ever lowers a quality's axes, so a copy whose quality does
-            // not outrank the served file can't serve a file that does.
-            .filter(|c| {
-                c.hash != current
-                    && crate::release::quality_rank(c.copy.quality.as_ref()) > cur_rank
-            })
+            .filter(|c| c.hash != current)
             .filter_map(|c| c.files().file_for(episode).map(|file| (c, file)))
-            .map(|(c, file)| (c, served_rank(c.copy.quality.as_ref(), &file.path), file))
+            // The quality-rank test is exact and cheap, so it runs before the parse:
+            // `served_rank` only ever lowers a quality's axes, so a file whose own quality does not
+            // outrank the served file can't serve better.
+            .filter(|(_, file)| crate::release::quality_rank(file.quality.as_ref()) > cur_rank)
+            .map(|(c, file)| (c, served_rank(file.quality.as_ref(), &file.path), file))
             .filter(|(c, rank, file)| {
                 *rank > cur_rank
                     && allowed(*rank)
@@ -204,6 +207,15 @@ impl<'a> ServableCopy<'a> {
     /// Its quality's score, the lowest when it has no quality.
     fn score(&self) -> i64 {
         self.copy.quality.as_ref().map_or(i64::MIN, |q| q.score)
+    }
+
+    /// The file at `path` its record places on an episode of the show, if any.
+    fn episode_file_at(&self, path: &str) -> Option<&'a FileRecord> {
+        self.record
+            .episode_files(self.title.1)
+            .into_iter()
+            .map(|(_, _, file)| file)
+            .find(|file| file.path == path)
     }
 }
 
@@ -325,7 +337,7 @@ pub fn plan_missing_episode_slots(
             }
             let best = candidates
                 .into_iter()
-                .map(|(c, file)| (c, served_rank(c.copy.quality.as_ref(), &file.path), file))
+                .map(|(c, file)| (c, served_rank(file.quality.as_ref(), &file.path), file))
                 .filter(|(c, rank, file)| {
                     !(rules.allow_resolution_downgrade && rank.resolution > rules.max_resolution)
                         && !copy_tags_wrong_audio(c.torrent, &file.path, &audio)
@@ -491,10 +503,9 @@ impl<'a> FileIndex<'a> {
 }
 
 /// The [`QualityRank`](crate::release::QualityRank) of the file a copy serves for a slot: the
-/// [`crate::release::quality_rank`] of the copy's quality (`record`), lowered on each axis to what
-/// the file's name, or failing that its folders, show. A show's copy holds ONE quality for all its episodes (that of
-/// its largest episode file, `TorrentRecord::quality_of`, and an account-mirror record's comes
-/// from its largest file, `tasks::mirror_quality`), so a
+/// [`crate::release::quality_rank`] of the file's quality (`record`), lowered on each axis to what
+/// the file's name, or failing that its folders, show. A file's quality can be its whole release's:
+/// every file of a pack DMM fetched carries the quality the release was fetched at, so a
 /// mixed-quality pack — a "complete series" with 1080p BluRay MKVs and a 480p DVDRip `.avi` — would
 /// otherwise serve every episode at its best file's rank. A resolution or source tier the file name
 /// tags caps the record's. An axis the file name leaves untagged is taken from the nearest
@@ -928,8 +939,8 @@ mod tests {
         FileRecord { quality, ..file }
     }
 
-    /// The planner's cheap pre-filter (a copy whose quality's rank doesn't beat the served file's
-    /// is skipped before its file is looked up and parsed) is exact only because a file's served
+    /// The planner's cheap pre-filter (a candidate file whose quality's rank doesn't beat the
+    /// served file's is skipped before its path is parsed) is exact only because a file's served
     /// rank never exceeds the rank of the quality it is given.
     #[test]
     fn served_rank_never_exceeds_the_record_rank() {
@@ -2488,7 +2499,7 @@ mod tests {
     }
 
     fn dedup_keeps_the_single_beside(s05e01: &str) {
-        let owned = vec![
+        let owned = [
             (
                 "single".to_string(),
                 rec(MediaKind::Series, 7, vec![(5, 1)], q(720, 3_000, 1)),
@@ -2512,19 +2523,110 @@ mod tests {
             [("pack".to_string(), &pack), ("single".to_string(), &single)]
                 .into_iter()
                 .collect();
+        // Each record with its files placed as the scan reads them, every copy with its quality.
+        let records: Vec<(String, crate::torrents::TorrentRecord)> = owned
+            .iter()
+            .map(|(hash, rec)| {
+                let title = crate::torrents::HeldTitle::from_request(&rec.request);
+                let placed = crate::schema_v10::place_by_v9_reading(
+                    files[hash],
+                    &title,
+                    rec.quality.as_ref(),
+                );
+                let record = crate::torrents::TorrentRecord {
+                    files: crate::torrents::Files::Read(placed),
+                    ..crate::torrents::TorrentRecord::single_title(rec)
+                };
+                (hash.clone(), record)
+            })
+            .collect();
         let present: HashSet<String> = ["pack".to_string(), "single".to_string()].into();
-        let plans = crate::tasks::plan_dedup(
-            &owned,
-            &present,
-            &["single".to_string()].into(),
-            &HashSet::new(),
-            &files,
-            &prefs(),
-        );
+        let kept = records.iter().flat_map(|(_, r)| r.title_keys()).collect();
+        let selection = vec![(
+            crate::store::episode_slot(7, 5, 1),
+            SelectionEntry {
+                hash: "single".into(),
+                file_path: "Show.S05E01.720p.WEB.mkv".into(),
+            },
+        )];
+        let plan =
+            crate::tasks::plan_dedup(&records, &kept, &present, &selection, &files, &prefs());
         assert!(
-            plans.iter().all(|p| p.remove.is_empty()),
-            "the 720p single is kept beside {s05e01}: {plans:?}"
+            plan.remove.is_empty(),
+            "the 720p single is kept beside {s05e01}: {plan:?}"
         );
+    }
+
+    /// Rule 4: the repoint ranks an episode by its own file's quality, as dedup does
+    /// (`tasks::plan_dedup`), so the two agree on a pack whose files differ in quality while their
+    /// names tag nothing. The pack's S01E01 is 1080p BluRay and its smaller S01E02 720p WEB, and a
+    /// 1080p WEB single serves S01E02: the slot stays on the single, and dedup keeps the single.
+    /// With the pack's S01E02 at 1080p BluRay too, the slot moves onto the pack, and dedup removes
+    /// the single.
+    #[test]
+    fn the_repoint_ranks_an_episode_by_its_own_file_as_dedup_does() {
+        let show_7 = show(7, "Show", "2010");
+        let single = read_torrent(
+            "single",
+            vec![show_7.clone()],
+            vec![rated(
+                episode_file("Show.S01E02.mkv", 3_000, 7, &[(1, 2)]),
+                q(1080, 3_000, 1),
+            )],
+        );
+        let pack = |e02| {
+            read_torrent(
+                "pack",
+                vec![show_7.clone()],
+                vec![
+                    rated(
+                        episode_file("Pack/Show.S01E01.mkv", 4_000, 7, &[(1, 1)]),
+                        q(1080, 6_000, 1),
+                    ),
+                    rated(
+                        episode_file("Pack/Show.S01E02.mkv", 2_000, 7, &[(1, 2)]),
+                        e02,
+                    ),
+                ],
+            )
+        };
+        let selection = vec![(episode_slot(7, 1, 2), sel("single", "Show.S01E02.mkv"))];
+        for (e02, moves) in [(q(720, 3_000, 1), false), (q(1080, 6_000, 1), true)] {
+            let (single_record, single_info) = single.clone();
+            let (pack_record, pack_info) = pack(e02);
+            let records = vec![single_record, pack_record];
+            let repoints = plan_selection_repoints(
+                &records,
+                &selection,
+                &[&single_info, &pack_info],
+                OFF,
+                &prefs(),
+            );
+            let files: HashMap<String, &TorrentInfo> = [
+                ("single".to_string(), &single_info),
+                ("pack".to_string(), &pack_info),
+            ]
+            .into();
+            let kept = records.iter().flat_map(|(_, r)| r.title_keys()).collect();
+            let present: HashSet<String> = ["single".to_string(), "pack".to_string()].into();
+            let removed =
+                crate::tasks::plan_dedup(&records, &kept, &present, &selection, &files, &prefs())
+                    .remove;
+            if moves {
+                assert_eq!(
+                    repoints,
+                    vec![SlotRepoint {
+                        slot: episode_slot(7, 1, 2),
+                        from: sel("single", "Show.S01E02.mkv"),
+                        to: sel("pack", "Pack/Show.S01E02.mkv"),
+                    }]
+                );
+                assert_eq!(removed, vec!["single".to_string()]);
+            } else {
+                assert!(repoints.is_empty(), "{repoints:?}");
+                assert!(removed.is_empty(), "{removed:?}");
+            }
+        }
     }
 
     /// A feature-sized video, as a set of several films holds several of.

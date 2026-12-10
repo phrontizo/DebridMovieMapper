@@ -2207,8 +2207,18 @@ mod tests {
                 .put_authoritative(hash.clone(), rec.request.metadata.clone())
                 .await
                 .unwrap();
-            store.put_owned(hash.clone(), rec).await.unwrap();
             let file = format!("Owned.1.2001.{resolution}p.BluRay.mkv");
+            // With its file read and placed on the film, as dedup judges a copy (rule 25).
+            let record = crate::torrents::TorrentRecord {
+                files: crate::torrents::Files::Read(vec![crate::torrents::FileRecord {
+                    path: format!("/{file}"),
+                    bytes: 4_000_000_000,
+                    placement: crate::torrents::Placement::Film { tmdb_id: 1 },
+                    quality: rec.quality.clone(),
+                }]),
+                ..crate::torrents::TorrentRecord::single_title(&rec)
+            };
+            store.put_torrent(hash.clone(), record).await.unwrap();
             files.insert(
                 id.clone(),
                 TorrentInfo {

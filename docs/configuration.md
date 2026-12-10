@@ -154,9 +154,10 @@ The first start writes the record whatever it lacks, so after a start that lacke
   The default was `false` until the settings moved into the database; the record of an environment that leaves the variable unset or blank now holds `true`, and one that sets it keeps the value set (`settings::Settings::seed`).
   A value that is set and is no boolean word seeds `false`, the dry run the builds before fell back to, with a warning that says so; for this variable alone the fallback is not the default.
   Removal is additionally idle-gated (`UPGRADE_IDLE_SECS`, incl. its start-up grace) so it never interrupts an active stream.
-  A copy is only ever removed in favour of copies of the **same or better quality** (quality first — resolution, then source tier, then checked before unchecked, an untagged axis counting as the lowest; see `docs/modules/tasks.md`); pre-existing account-mirror copies get no protection.
-  Only settled (`Verified`) copies take part — a `Pending` acquisition is neither removed nor allowed to displace one.
-  A title with an owned record added within `UPGRADE_IDLE_SECS` (`tasks::fresh_dedup_groups`, e.g. an upgrade stage in flight) is left out of the plan, dry-run log included, until the window passes.
+  A torrent is removed whole, and only when every film or episode of a kept title that it holds is also served by another torrent at the **same or better quality** (quality first: resolution, then source tier, then checked before unchecked, an untagged axis counting as the lowest; see `docs/modules/tasks.md`).
+  A copy added directly gets no protection, unless its torrent holds a file DMM could not place (rule 31 of the torrent-holds-files design).
+  Only settled (`Verified`) copies whose files DMM has read take part: a `Pending` acquisition is neither removed nor allowed to displace one.
+  A torrent that holds a title with a record added within `UPGRADE_IDLE_SECS` (`tasks::fresh_dedup_groups`, e.g. an upgrade stage in flight) is left out of the plan, dry-run log included, until the window passes.
   This flag doesn't govern the scan loop's same-hash duplicate deletion, which is always on (see `docs/modules/tasks.md`).
   Nor does the dry run keep several copies of a film: an adopted movie upgrade prunes every within-ceiling owned copy of the film (`upgrade::supersede_hashes`), editions and dubs under the same TMDB id included, whatever this flag says.
   Only `UPGRADE_INTERVAL_SECS=0` stops that.
