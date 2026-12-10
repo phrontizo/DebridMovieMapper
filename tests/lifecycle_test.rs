@@ -30,9 +30,9 @@ use debridmoviemapper::scraper::{MediaKind, Scraper, TorrentioScraper};
 use debridmoviemapper::store::{OwnedRecord, OwnedStatus, SetupCommit, Store};
 use debridmoviemapper::tasks::{reconcile_wanted, WatchlistRun};
 use debridmoviemapper::tmdb_client::TmdbClient;
-use debridmoviemapper::torrents::{Files, Placed, Placement};
+use debridmoviemapper::torrents::{Files, HeldTitle, Placed, Placement, TorrentRecord};
 use debridmoviemapper::users::{Role, UserRecord};
-use debridmoviemapper::vfs::{DebridVfs, MediaType, VfsNode};
+use debridmoviemapper::vfs::{DebridVfs, MediaMetadata, MediaType, VfsNode};
 use debridmoviemapper::watchlist::{new_entry, EntryOrigin, LeftReason, ListChange};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -323,7 +323,7 @@ async fn run_acquire(kind: ProviderKind, provider_token: String, label: &str) {
                 .get_torrent_info(&t.id)
                 .await
                 .expect("get_torrent_info for the acquired torrent");
-            let meta = match store.authoritative_meta(hash.to_ascii_lowercase()).await {
+            let meta = match fetched_title(&store, &hash).await {
                 Some(m) => m,
                 None => identify_torrent(&info, &tmdb).await,
             };
@@ -344,8 +344,7 @@ async fn run_acquire(kind: ProviderKind, provider_token: String, label: &str) {
     // Cleanup, also after a failed assertion: delete the owned torrents the body saw listed by id,
     // then every torrent the engine recorded as owned by hash, then the temp store.
     let cleanup = async {
-        let owned: Vec<String> = store
-            .all_owned()
+        let owned: Vec<String> = counted_records(&store)
             .await
             .into_iter()
             .map(|(h, _)| h)
@@ -492,15 +491,16 @@ async fn run_move(kind: ProviderKind, provider_token: String, label: &str) {
         );
         assert!(recorder.refused().is_empty(), "[{label}] nothing refused");
         let rec = store
-            .get_owned(SINTEL_HASH.to_string())
+            .get_torrent(SINTEL_HASH.to_string())
             .await
+            .filter(TorrentRecord::counts)
             .unwrap_or_else(|| panic!("[{label}] the brought-over release is recorded"));
         assert_eq!(
             rec.status,
             OwnedStatus::Pending,
             "[{label}] still being checked"
         );
-        assert_eq!(rec.request.tmdb_id, tmdb_id);
+        assert_eq!(rec.primary().map(|t| t.tmdb_id), Some(tmdb_id));
         assert!(store.all_staging_intents().await.is_empty());
         let state = load_state(&store).await.expect("load_state").unwrap();
         assert_eq!(state.waiting.len(), 1, "[{label}] it waits for its check");
@@ -596,7 +596,7 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
     // Checked before the cleanup is armed: the cleanup sweeps the hashes of the store's Sintel
     // records, so it must never run over a store this test did not start empty.
     assert!(
-        store.all_owned().await.is_empty() && store.setup_finished_at().await.is_none(),
+        counted_records(&store).await.is_empty() && store.setup_finished_at().await.is_none(),
         "[{label}] the test's store must start empty"
     );
     let engine = acquisition_engine(&provider, &scraper, &tmdb, &store);
@@ -705,13 +705,9 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
             .await
             .expect("get_torrents after the fetch");
         record_owned_ids(&store, &listing, &added, tmdb_id).await;
-        let owned = store.all_owned().await;
+        let owned = counted_records(&store).await;
         let hash = match owned.as_slice() {
-            [(hash, rec)]
-                if rec.request.tmdb_id == tmdb_id && rec.request.kind == MediaKind::Movie =>
-            {
-                hash.clone()
-            }
+            [(hash, rec)] if holds_only_the_film(rec, tmdb_id) => hash.clone(),
             _ => panic!(
                 "[{label}] the first reconcile run should record one owned copy, of Sintel (tmdb \
                  {tmdb_id}); the store holds {}",
@@ -752,10 +748,16 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
             .unwrap_or_else(|e| panic!("[{label}] get_torrent_info({id}) failed: {e}"));
             infos.push(info);
         }
-        let request = store
-            .get_owned(hash.clone())
+        let rec = store
+            .get_torrent(hash.clone())
             .await
-            .unwrap_or_else(|| panic!("[{label}] Sintel's copy {hash} should have a record"))
+            .unwrap_or_else(|| panic!("[{label}] Sintel's copy {hash} should have a record"));
+        let request = rec
+            .fetched_for
+            .and_then(|f| rec.copy_of(f.kind, f.tmdb_id))
+            .unwrap_or_else(|| {
+                panic!("[{label}] Sintel's copy {hash} should hold the film it was fetched for")
+            })
             .request;
         let unread = Placed {
             titles: Vec::new(),
@@ -830,7 +832,10 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
         )
         .await;
         assert!(
-            store.get_owned(hash.clone()).await.is_some(),
+            store
+                .get_torrent(hash.clone())
+                .await
+                .is_some_and(|rec| rec.counts()),
             "[{label}] a run with a removal delay of 86400 s should keep Sintel's owned record"
         );
         let ids = common::poll_until_listed(
@@ -859,14 +864,12 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
         // so it is reached only while the store holds exactly the Sintel copy the first run
         // fetched, listed under ids this run's adds returned. A failure here panics before it, and
         // the cleanup still runs.
-        let owned = store.all_owned().await;
+        let owned = counted_records(&store).await;
         let recorded = fetched.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert!(
             matches!(
                 owned.as_slice(),
-                [(h, rec)] if Some(h) == recorded.as_ref()
-                    && rec.request.tmdb_id == tmdb_id
-                    && rec.request.kind == MediaKind::Movie
+                [(h, rec)] if Some(h) == recorded.as_ref() && holds_only_the_film(rec, tmdb_id)
             ),
             "[{label}] refusing the removing run: the store must hold exactly the Sintel copy \
              {recorded:?} the first run fetched, but holds {}",
@@ -915,7 +918,7 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
         {
             panic!("[{label}] Sintel's copy {hash} should leave the listing once deleted: {why}");
         }
-        let owned = store.all_owned().await;
+        let owned = counted_records(&store).await;
         assert!(
             owned.is_empty(),
             "[{label}] the removing run should drop Sintel's owned record; the store holds {}",
@@ -939,7 +942,7 @@ async fn run_watchlist(kind: ProviderKind, provider_token: String, label: &str) 
     // first run fetched, then the temp store. A record for any other title is left alone: the guard
     // would not let the removing run touch it, so neither does the cleanup.
     let cleanup = async {
-        let mut hashes = movie_hashes(&store.all_owned().await, tmdb_id);
+        let mut hashes = movie_hashes(&counted_records(&store).await, tmdb_id);
         let recorded = fetched.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(h) = recorded {
             if !hashes.contains(&h) {
@@ -1010,9 +1013,10 @@ fn test_config() -> debridmoviemapper::config::ConfigHandle {
     )
 }
 
-/// Drive `observe` over a fresh listing every 2 s, for up to 20 listings, until the store records
-/// the copy with `hash` as `Verified`. Each listing's ids of the torrents of the store's records for
-/// the movie `tmdb_id` go into `added`, and the ids of torrents `observe` deleted come out of it.
+/// Drive `observe` over a fresh listing every 2 s, for up to 20 listings, until it has settled the
+/// record of the torrent `hash` as `Verified`. Each listing's ids of the torrents of the store's
+/// records for the movie `tmdb_id` go into `added`, and the ids of torrents `observe` deleted come
+/// out of it.
 /// Sintel is a small, widely-cached torrent, so it should verify within a few listings. Returns
 /// whether it verified.
 async fn observe_until_verified(
@@ -1029,7 +1033,7 @@ async fn observe_until_verified(
         let deleted = engine.observe(&torrents).await;
         forget_deleted_ids(&torrents, &deleted, added);
         if matches!(
-            store.get_owned(hash.to_string()).await.map(|r| r.status),
+            store.get_torrent(hash.to_string()).await.map(|r| r.status),
             Some(OwnedStatus::Verified)
         ) {
             return true;
@@ -1039,23 +1043,52 @@ async fn observe_until_verified(
     false
 }
 
-/// The store's owned records as `hash (tmdb id, status)`, for a failure message.
-fn describe_owned(owned: &[(String, OwnedRecord)]) -> String {
+/// The records of the torrents the store counts as part of the library, one per torrent.
+async fn counted_records(store: &Store) -> Vec<(String, TorrentRecord)> {
+    store
+        .all_torrents()
+        .await
+        .into_iter()
+        .filter(|(_, rec)| rec.counts())
+        .collect()
+}
+
+/// The title the torrent `hash` was fetched for, as the tree names it: the held title its record's
+/// `fetched_for` names.
+async fn fetched_title(store: &Store, hash: &str) -> Option<MediaMetadata> {
+    let rec = store.get_torrent(hash.to_string()).await?;
+    let fetched_for = rec.fetched_for?;
+    rec.titles
+        .iter()
+        .find(|t| t.kind == fetched_for.kind && t.tmdb_id == fetched_for.tmdb_id)
+        .map(HeldTitle::metadata)
+}
+
+/// Whether `rec` holds the movie `tmdb_id` and nothing else, as one copy of it.
+fn holds_only_the_film(rec: &TorrentRecord, tmdb_id: u64) -> bool {
+    matches!(rec.titles.as_slice(), [t] if t.kind == MediaKind::Movie && t.tmdb_id == tmdb_id)
+}
+
+/// The store's records as `hash (tmdb ids, status)`, for a failure message.
+fn describe_owned(owned: &[(String, TorrentRecord)]) -> String {
     if owned.is_empty() {
         return "no owned record".to_string();
     }
     owned
         .iter()
-        .map(|(hash, rec)| format!("{hash} (tmdb {}, {:?})", rec.request.tmdb_id, rec.status))
+        .map(|(hash, rec)| {
+            let ids: Vec<u64> = rec.titles.iter().map(|t| t.tmdb_id).collect();
+            format!("{hash} (tmdb {ids:?}, {:?})", rec.status)
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-/// The hashes of the records in `owned` whose request is the movie `tmdb_id`, in `owned`'s order.
-fn movie_hashes(owned: &[(String, OwnedRecord)], tmdb_id: u64) -> Vec<String> {
+/// The hashes of the records in `owned` that hold the movie `tmdb_id`, in `owned`'s order.
+fn movie_hashes(owned: &[(String, TorrentRecord)], tmdb_id: u64) -> Vec<String> {
     owned
         .iter()
-        .filter(|(_, rec)| rec.request.tmdb_id == tmdb_id && rec.request.kind == MediaKind::Movie)
+        .filter(|(_, rec)| rec.holds(MediaKind::Movie, tmdb_id))
         .map(|(hash, _)| hash.clone())
         .collect()
 }
@@ -1068,7 +1101,7 @@ async fn record_owned_ids(
     added: &AddedIds,
     tmdb_id: u64,
 ) {
-    let hashes = movie_hashes(&store.all_owned().await, tmdb_id);
+    let hashes = movie_hashes(&counted_records(store).await, tmdb_id);
     for t in torrents
         .iter()
         .filter(|t| hashes.iter().any(|h| t.hash.eq_ignore_ascii_case(h)))
@@ -1575,12 +1608,13 @@ async fn own_adds_only_records_nothing_for_a_failed_add() {
 
 // --- Offline check of `movie_hashes` (what the watchlist test's cleanup sweeps) ---
 
-fn owned_movie(tmdb_id: u64, kind: MediaKind) -> OwnedRecord {
+/// The record of a torrent added directly that holds the one title `tmdb_id` of `kind`.
+fn owned_movie(tmdb_id: u64, kind: MediaKind) -> TorrentRecord {
     let media_type = match kind {
         MediaKind::Movie => MediaType::Movie,
         MediaKind::Series => MediaType::Show,
     };
-    OwnedRecord {
+    TorrentRecord::single_title(&OwnedRecord {
         request: debridmoviemapper::store::AcquireRequest {
             imdb_id: "tt0000001".to_string(),
             tmdb_id,
@@ -1601,7 +1635,7 @@ fn owned_movie(tmdb_id: u64, kind: MediaKind) -> OwnedRecord {
         status: OwnedStatus::Verified,
         provides: Vec::new(),
         quality: None,
-    }
+    })
 }
 
 #[test]

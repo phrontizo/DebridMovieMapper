@@ -244,8 +244,9 @@ enum Read {
     Hidden,
 }
 
-/// The hashes the reconcile job removed at or after `listing_at`, the time a scan tick asked for
-/// its listing, or at most [`MIRROR_REMOVAL_LAG_SECS`] before it (`Store::removed_hashes`): that
+/// The hashes DMM removed (the reconcile job, a fetch that deletes its add again, or `observe`) at
+/// or after `listing_at`, the time a scan tick asked for its listing, or at most
+/// [`MIRROR_REMOVAL_LAG_SECS`] before it (`Store::removed_hashes`): that
 /// listing may predate the delete, or lag it (TorBox's lags by tens of seconds), so a torrent it
 /// shows may already be gone.
 async fn removed_since(store: &Store, listing_at: u64) -> std::collections::HashSet<String> {
@@ -2270,7 +2271,7 @@ pub(crate) fn multi_feature_hashes<'a>(
 /// would otherwise cost every new title a full retry budget, inline in the scan loop); the records
 /// it skips get an empty id, filled by the daily [`backfill_missing_imdb_ids`].
 ///
-/// Nor does it record, or make count, a hash the reconcile job removed at or after `listing_at`,
+/// Nor does it record, or make count, a hash DMM removed at or after `listing_at`,
 /// the time the scan tick asked for the listing behind `current_data`, or at most
 /// [`MIRROR_REMOVAL_LAG_SECS`] before it ([`removed_since`]): that listing may predate the delete,
 /// or lag it.
@@ -11268,6 +11269,112 @@ mod reconcile_wanted_tests {
 
         assert!(store.get_owned("deadhash".into()).await.is_none());
         assert_eq!(scraper.asked(), vec!["tt0000001".to_string()]);
+    }
+
+    /// Rule 38: a settled set fetched for film 1 also held films 2 and 3, and the debrid service
+    /// reports it dead. `observe` fetches film 1 again at once and wakes the reconcile job, whose
+    /// run fetches film 2, which a user lists. Film 3, which nobody lists, is never searched for.
+    #[tokio::test]
+    async fn nothing_is_fetched_for_a_title_nobody_lists() {
+        use crate::torrents::fixtures::{fetched, film, film_file};
+        let store = mem_store();
+        list_movie(&store, 1, EntryOrigin::Ui, 10).await;
+        list_movie(&store, 2, EntryOrigin::Ui, 20).await;
+        let (one, two, three) = (
+            film(1, "One", "2001"),
+            film(2, "Two", "2002"),
+            film(3, "Three", "2003"),
+        );
+        store
+            .put_torrent(
+                "hset".into(),
+                fetched(
+                    &one,
+                    vec![one.clone(), two, three],
+                    vec![
+                        film_file("One.2001.mkv", 2_000_000_000, 1),
+                        film_file("Two.2002.mkv", 2_000_000_000, 2),
+                        film_file("Three.2003.mkv", 2_000_000_000, 3),
+                    ],
+                ),
+            )
+            .await
+            .unwrap();
+        let listing = vec![Torrent {
+            id: "tset".into(),
+            hash: "hset".into(),
+            status: "dead".into(),
+            ..Default::default()
+        }];
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: listing.clone(),
+            ..Default::default()
+        });
+        let rig = ReconcileRig::new(&store, provider, &[1, 2, 3]).await;
+        let nudged = rig.engine.reconcile_nudge().subscribe();
+
+        rig.engine.observe(&listing).await;
+        rig.run(&store, 1000, 60).await;
+
+        let mut asked = rig.scraper.asked();
+        asked.sort();
+        asked.dedup();
+        assert_eq!(
+            asked,
+            vec!["tt0000001".to_string(), "tt0000002".to_string()]
+        );
+        assert!(nudged.has_changed().unwrap(), "the reap woke the job");
+    }
+
+    /// Rule 38 for torrents added directly: three hand-added films are found dead, film 1 on a
+    /// list, film 2 leaving and film 3 on no list. `observe` searches for none of them at once and
+    /// wakes the reconcile job, whose run fetches film 1 alone.
+    #[tokio::test]
+    async fn a_dead_torrent_added_directly_is_fetched_again_only_for_a_listed_title() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let store = mem_store();
+        list_movie(&store, 1, EntryOrigin::Ui, 10).await;
+        store
+            .set_leaving_if_unlisted(vec![(MediaType::Movie, 2)], 50)
+            .await
+            .unwrap();
+        let mut listing = Vec::new();
+        for (id, name, year) in [(1, "One", "2001"), (2, "Two", "2002"), (3, "Three", "2003")] {
+            let hash = format!("h{id}");
+            store
+                .put_torrent(
+                    hash.clone(),
+                    added_directly(
+                        vec![film(id, name, year)],
+                        vec![film_file(&format!("{name}.{year}.mkv"), 2_000_000_000, id)],
+                    ),
+                )
+                .await
+                .unwrap();
+            listing.push(Torrent {
+                id: format!("t{id}"),
+                hash,
+                status: "dead".into(),
+                ..Default::default()
+            });
+        }
+        let provider: Arc<dyn DebridProvider> = Arc::new(MockProvider {
+            torrents: listing.clone(),
+            ..Default::default()
+        });
+        let rig = ReconcileRig::new(&store, provider, &[1, 2, 3]).await;
+        let nudged = rig.engine.reconcile_nudge().subscribe();
+
+        rig.engine.observe(&listing).await;
+        assert_eq!(
+            rig.scraper.call_count(),
+            0,
+            "nothing is searched for at once"
+        );
+        assert!(nudged.has_changed().unwrap(), "the reap woke the job");
+        rig.run(&store, 1000, 60).await;
+
+        assert_eq!(rig.scraper.asked(), vec!["tt0000001".to_string()]);
     }
 
     /// A title that has a leaving time and no owned record left loses both its leaving time and

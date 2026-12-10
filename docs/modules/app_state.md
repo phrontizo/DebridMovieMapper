@@ -5,6 +5,8 @@
 `connections` holds the four connections (`connections.md`), and `provider`, `tmdb_client`, `scraper` and `jellyfin_client` are its holders: `provider` is the `SwitchProvider` and `scraper` the `SwitchScraper`, under the types they always had, `tmdb_client` is its one TMDB client, and `jellyfin_client` is the `JellyfinHolder`, whose `get` gives the client at that moment.
 `env` is the `EnvOnly` the state was built with, holding no password reset.
 `reconcile_nudge` is the `watch::Sender<u64>` that runs the reconcile job and the episode monitor early; a nudge is `send_modify(|n| *n = n.wrapping_add(1))`.
+`AppState::build` takes it from the engine (`AcquisitionEngine::reconcile_nudge`, a clone that shares the channel), so a nudge `observe` sends when it removes a torrent reaches the jobs the scheduler runs (`a_nudge_the_engine_sends_wakes_the_reconcile_job`).
+A test `AppState` built by hand makes a channel of its own, so a test that wants `observe`'s nudge subscribes to the engine's.
 `scan_nudge` is one of the same kind that runs the scan loop's next tick and the account move's next run at once; a switch to another debrid account nudges it (`account_move.md`).
 `run_gate` is the `account_move::RunGate` every run that reads the debrid account and then writes records or deletes holds for reading, and a switch to another account takes for writing.
 `jellyfin_gate` is a second `RunGate`, for the Jellyfin server: every run that reads the server and then writes the store, or reads the store and then writes the server, holds it for reading, and a move to another server takes it for writing (`jellyfin_move.md`).

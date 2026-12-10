@@ -39,7 +39,7 @@ A show request that names no episode, as an account-mirror season pack's does, n
 
 A film's copy whose release holds several films (more than one selected video of feature size, `tasks::multi_feature_hashes` over the stored identifications) is left out of the plan and counted (`Plan::several_films`).
 The account mirror records such a copy as one film's copy, and the upgrade engine keeps it out of the movie path.
-Brought over, it would be added to the new account and checked there, and `observe` would reject it as a pack of several films, delete it there, blacklist it for the one recorded film and fetch a single film in its place, so the other films would leave the library.
+Brought over, it would be added to the new account and checked there as a fetch of the one recorded film, and while a single-film release of that film is untried `observe` would delete it there again and fetch a single film in its place (rule 35), so the other films would leave the library.
 The move therefore adds nothing, deletes nothing, blacklists nothing and fetches nothing for such a copy, and it stays in the old account, which a move never deletes from.
 An admin can add it to the new account by hand, and the account mirror then takes it up as it takes up anything already in an account.
 The film it was recorded for has no copy in the new account and does not wait in the move, so while it is on a list the list rules fetch it as any listed title the library lacks.

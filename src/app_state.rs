@@ -116,7 +116,9 @@ pub struct AppState {
     /// `execute_remove`, the scan loop's same-hash duplicate deletion and selection repoints).
     pub read_activity: Arc<crate::read_activity::ReadActivity>,
     /// Runs the reconcile job and the episode monitor early (`scheduler::periodic_or_nudged`).
-    /// Each job subscribes; a nudge is `send_modify(|n| *n = n.wrapping_add(1))`.
+    /// Each job subscribes; a nudge is `send_modify(|n| *n = n.wrapping_add(1))`. [`Self::build`]
+    /// takes it from the engine (`AcquisitionEngine::reconcile_nudge`), so the nudge `observe`
+    /// sends reaches the jobs; a test `AppState` built by hand has a channel of its own.
     pub reconcile_nudge: tokio::sync::watch::Sender<u64>,
     /// Runs the scan loop's next tick at once, and the account move's next run, as
     /// `reconcile_nudge` runs the watchlist jobs. A switch to another debrid account nudges it.
@@ -193,6 +195,8 @@ impl AppState {
             config.clone(),
         ));
         let run_gate = Arc::new(crate::account_move::RunGate::default());
+        // The engine's own sender, so the reconcile job `observe` wakes is the one the scheduler runs.
+        let reconcile_nudge = engine.reconcile_nudge().clone();
         Ok(AppState {
             provider: provider.clone(),
             tmdb_client: connections.tmdb.clone(),
@@ -207,7 +211,7 @@ impl AppState {
             scraper,
             engine,
             read_activity: Arc::new(crate::read_activity::ReadActivity::new()),
-            reconcile_nudge: tokio::sync::watch::channel(0).0,
+            reconcile_nudge,
             scan_nudge: tokio::sync::watch::channel(0).0,
             run_gate,
             jellyfin_gate: Arc::new(crate::account_move::RunGate::default()),
@@ -912,6 +916,18 @@ mod tests {
         assert!(!scan.is_done());
         assert_eq!(scan.progress(), (0, 0));
         assert!(!scan.has_failed());
+    }
+
+    /// Rule 38: the nudge `observe` sends once it removes a torrent that held a title it does not
+    /// fetch again reaches the jobs the scheduler wakes on `reconcile_nudge`.
+    #[tokio::test]
+    async fn a_nudge_the_engine_sends_wakes_the_reconcile_job() {
+        let app = AppState::build(Store::in_memory(), &settings("tok1", None), env()).unwrap();
+        let woken = app.reconcile_nudge.subscribe();
+        app.engine
+            .reconcile_nudge()
+            .send_modify(|n| *n = n.wrapping_add(1));
+        assert!(woken.has_changed().unwrap());
     }
 
     /// A stored token no provider client can be built from (one with a line break, which no

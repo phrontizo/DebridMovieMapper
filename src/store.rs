@@ -2863,6 +2863,75 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
+    /// Settle the record of the torrent `hash` that `observe` has checked: mark it `Verified`, as
+    /// one read-modify-write transaction. While its files are unread its episodes become
+    /// `episodes` and its quality is settled, and the scan places the files later (ruling 13);
+    /// once they are read, the quality of each file that gives the copy of the title the torrent
+    /// was fetched for ([`TorrentRecord::primary`]) its quality ([`TorrentRecord::quality_files`])
+    /// is settled, and the placements and the other copies stay as they are. A quality is settled as the record holds it when this writes, so one written
+    /// while `observe` probed is kept: a stored one is marked cached and takes the `unverified`
+    /// flag of `quality` (keeping its own when `quality` is `None`), and a copy with none stored
+    /// takes `quality`. Returns whether it wrote: `false` for no record, so a record removed while
+    /// `observe` probed is never written back, for one that is only shown, which counts for
+    /// nothing, and for one that no longer holds the title it was fetched for, which is never
+    /// settled through another title (`observe` rejects it on its next tick). A record that does
+    /// not decode is an `Err`, left as it is.
+    pub async fn settle_fetched(
+        &self,
+        hash: String,
+        episodes: Vec<(u32, u32)>,
+        quality: Option<crate::release::QualitySummary>,
+    ) -> Result<bool, AppError> {
+        let hash = hash.to_ascii_lowercase(); // case-normalised key (see put_torrent)
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
+            let outcome = Self::update_json::<TorrentRecord>(
+                &db,
+                TORRENTS_TABLE,
+                &hash,
+                "settle_fetched",
+                |rec| {
+                    let lost_its_title = rec
+                        .fetched_for
+                        .is_some_and(|f| !rec.holds(f.kind, f.tmdb_id));
+                    if !rec.counts() || lost_its_title {
+                        return false;
+                    }
+                    rec.status = OwnedStatus::Verified;
+                    let copies = primary_quality_files(rec);
+                    let settle = |stored: &mut Option<crate::release::QualitySummary>| match stored
+                    {
+                        Some(q) => {
+                            q.mark_cached();
+                            if let Some(handed) = &quality {
+                                q.unverified = handed.unverified;
+                            }
+                        }
+                        None => *stored = quality.clone(),
+                    };
+                    match &mut rec.files {
+                        Files::Unread {
+                            episodes: unread_episodes,
+                            quality: unread_quality,
+                        } => {
+                            *unread_episodes = episodes;
+                            settle(unread_quality);
+                        }
+                        Files::Read(files) => {
+                            for i in copies {
+                                settle(&mut files[i].quality);
+                            }
+                        }
+                    }
+                    true
+                },
+            )?;
+            Ok(outcome == Some(true))
+        })
+        .await;
+        Self::flatten_join_app(result)
+    }
+
     /// Fill the TMDB language fields of the primary title the record of the torrent `hash` holds
     /// that are still unset, as one read-modify-write transaction that touches no other field:
     /// `spoken_languages = Some(spoken)` only if it is `None` (never fetched), and
@@ -12051,6 +12120,210 @@ mod tests {
             None
         );
         assert!(store.get_owned("h1".into()).await.is_none());
+    }
+
+    /// `settle_fetched` settles the record of a fetched torrent in one transaction. While its files
+    /// are unread it takes the episodes it is given and its quality is settled; once they are read,
+    /// the quality of the copy of the title the torrent was fetched for is settled, and every
+    /// placement and the other copies stay as they were (ruling 13). A stored quality is settled by
+    /// marking it cached with the handed quality's `unverified` flag. It never writes back a record
+    /// removed meanwhile, and leaves one that is only shown.
+    #[tokio::test]
+    async fn settle_fetched_settles_the_title_it_was_fetched_for_and_never_resurrects_a_record() {
+        use crate::torrents::fixtures::{beside, fetched, film, film_file};
+        let store = Store::in_memory();
+        let unsettled = crate::release::QualitySummary {
+            cached: false,
+            ..quality_at(720, 3000)
+        };
+        let settled = crate::release::QualitySummary {
+            unverified: true,
+            ..quality_at(1080, 5000)
+        };
+        let mut marked = unsettled.clone();
+        marked.mark_cached();
+        marked.unverified = true;
+        let pack = OwnedRecord {
+            request: AcquireRequest {
+                season: Some(1),
+                episode: Some(1),
+                ..request_for(MediaKind::Series, 1396, "Breaking Bad")
+            },
+            origin: Origin::Fetched,
+            added_at: 100,
+            status: OwnedStatus::Pending,
+            provides: vec![(1, 1)],
+            quality: Some(unsettled.clone()),
+        };
+        store.put_owned("PACK".into(), pack.clone()).await.unwrap();
+        assert!(store
+            .settle_fetched("pack".into(), vec![(1, 1), (1, 2)], Some(settled.clone()))
+            .await
+            .unwrap());
+        assert_eq!(
+            store.get_torrent("pack".into()).await,
+            Some(TorrentRecord {
+                status: OwnedStatus::Verified,
+                files: Files::Unread {
+                    episodes: vec![(1, 1), (1, 2)],
+                    quality: Some(marked.clone()),
+                },
+                ..TorrentRecord::single_title(&pack)
+            })
+        );
+
+        let part_one = film(105, "Back to the Future", "1985");
+        let part_two = film(165, "Back to the Future Part II", "1989");
+        let with_q = |f: FileRecord| FileRecord {
+            quality: Some(unsettled.clone()),
+            ..f
+        };
+        let set = TorrentRecord {
+            status: OwnedStatus::Pending,
+            ..fetched(
+                &part_two,
+                vec![part_one, part_two.clone()],
+                vec![
+                    with_q(film_file("I.mkv", 30 * GB, 105)),
+                    with_q(film_file("II.mkv", 28 * GB, 165)),
+                    with_q(beside("II.Extras.mkv", GB, MediaKind::Movie, 165)),
+                ],
+            )
+        };
+        store.put_torrent("set".into(), set.clone()).await.unwrap();
+        assert!(store
+            .settle_fetched("set".into(), vec![(9, 9)], Some(settled.clone()))
+            .await
+            .unwrap());
+        assert_eq!(
+            store.get_torrent("set".into()).await,
+            Some(TorrentRecord {
+                status: OwnedStatus::Verified,
+                files: Files::Read(vec![
+                    with_q(film_file("I.mkv", 30 * GB, 105)),
+                    FileRecord {
+                        quality: Some(marked.clone()),
+                        ..film_file("II.mkv", 28 * GB, 165)
+                    },
+                    with_q(beside("II.Extras.mkv", GB, MediaKind::Movie, 165)),
+                ]),
+                ..set.clone()
+            })
+        );
+
+        // Removed between `observe`'s read and its write: nothing comes back.
+        store.remove_owned("pack".into()).await.unwrap();
+        assert!(!store
+            .settle_fetched("pack".into(), vec![(1, 1)], Some(settled.clone()))
+            .await
+            .unwrap());
+        assert_eq!(store.get_torrent("pack".into()).await, None);
+
+        // Only shown: it counts for nothing, so nothing settles it.
+        let shown = TorrentRecord {
+            shown_only: true,
+            ..set
+        };
+        store
+            .put_torrent("shown".into(), shown.clone())
+            .await
+            .unwrap();
+        assert!(!store
+            .settle_fetched("shown".into(), vec![], Some(settled))
+            .await
+            .unwrap());
+        assert_eq!(store.get_torrent("shown".into()).await, Some(shown));
+    }
+
+    /// `settle_fetched` settles the quality the record holds when it writes, so a quality written
+    /// while `observe` probed is kept: a stored one is marked cached and takes the `unverified`
+    /// flag of the handed one, a copy with none stored takes the handed one, and with none handed
+    /// the stored one is only marked cached.
+    #[tokio::test]
+    async fn settle_fetched_marks_the_quality_stored_when_it_writes() {
+        let store = Store::in_memory();
+        let stored = crate::release::QualitySummary {
+            cached: false,
+            ..quality_at(720, 3000)
+        };
+        let handed = crate::release::QualitySummary {
+            unverified: true,
+            ..quality_at(1080, 5000)
+        };
+        let mut marked = stored.clone();
+        marked.mark_cached();
+        let film = |quality| OwnedRecord {
+            request: request_for(MediaKind::Movie, 37724, "Skyfall"),
+            origin: Origin::Fetched,
+            added_at: 100,
+            status: OwnedStatus::Pending,
+            provides: vec![],
+            quality,
+        };
+        let quality_of = |rec: Option<TorrentRecord>| {
+            rec.and_then(|r| r.quality_of(MediaKind::Movie, 37724).cloned())
+        };
+        for (hash, stored, handed, expected) in [
+            (
+                "a",
+                Some(stored.clone()),
+                Some(handed.clone()),
+                crate::release::QualitySummary {
+                    unverified: true,
+                    ..marked.clone()
+                },
+            ),
+            ("b", None, Some(handed.clone()), handed.clone()),
+            ("c", Some(stored.clone()), None, marked.clone()),
+        ] {
+            store.put_owned(hash.into(), film(stored)).await.unwrap();
+            assert!(store
+                .settle_fetched(hash.into(), vec![], handed)
+                .await
+                .unwrap());
+            assert_eq!(
+                quality_of(store.get_torrent(hash.into()).await),
+                Some(expected),
+                "{hash}"
+            );
+        }
+    }
+
+    /// `settle_fetched` never settles a record through another title: one whose files the scan
+    /// placed without the title it was fetched for is left as it is and answers `false`, so
+    /// `observe` rejects it for that title on its next tick.
+    #[tokio::test]
+    async fn settle_fetched_leaves_a_record_that_no_longer_holds_the_title_it_was_fetched_for() {
+        use crate::torrents::fixtures::{fetched, film, film_file};
+        let store = Store::in_memory();
+        let unsettled = crate::release::QualitySummary {
+            cached: false,
+            ..quality_at(1080, 6000)
+        };
+        let with_q = |f: FileRecord| FileRecord {
+            quality: Some(unsettled.clone()),
+            ..f
+        };
+        let set = TorrentRecord {
+            status: OwnedStatus::Pending,
+            ..fetched(
+                &film(165, "Back to the Future Part II", "1989"),
+                vec![
+                    film(238, "The Godfather", "1972"),
+                    film(240, "The Godfather Part II", "1974"),
+                ],
+                vec![
+                    with_q(film_file("Godfather.mkv", 20 * GB, 238)),
+                    with_q(film_file("Godfather.II.mkv", 22 * GB, 240)),
+                ],
+            )
+        };
+        store.put_torrent("set".into(), set.clone()).await.unwrap();
+        assert!(!store
+            .settle_fetched("set".into(), vec![], Some(unsettled.clone()))
+            .await
+            .unwrap());
+        assert_eq!(store.get_torrent("set".into()).await, Some(set));
     }
 
     /// An old owned row (no `provides`/`quality` keys) is read by the step with empty/None

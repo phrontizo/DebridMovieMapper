@@ -157,12 +157,13 @@ Do not commit if any test fails.
   If a cleanup WARNING appears, delete the named torrent by hand; that deployment's mirror reaper then drops its record on its next daily prune.
   A torrent that is also named in an `own-adds-only test provider: refused` line was not added by the test, so leave it in the account.
   Better still, run the gate against a separate test account. libtest captures a passing test's stderr, so these WARNINGs show only with `--show-output` (which the gate passes) or `--nocapture`.
-  Each `lifecycle_acquire_sintel_by_imdb_*` test builds its VFS from the acquired torrent alone and asserts that torrent is under `Movies/`; with a provider token set, a missing `TMDB_API_KEY` or a TMDB failure fails it.
+  Each `lifecycle_acquire_sintel_by_imdb_*` test drives `observe` until it has settled the acquired torrent's record (`Store::get_torrent`) as `Verified`, and asserts that a selection slot names that torrent.
+  It then builds its VFS from the acquired torrent alone and asserts that torrent is under `Movies/`; with a provider token set, a missing `TMDB_API_KEY` or a TMDB failure fails it.
   Right after an add, TorBox's backend can be briefly inconsistent: the listing may leave out a torrent whose own lookup already reports `downloaded` (the same lag behind its spurious `mylist?id=` 404s).
   So the "appears in get_torrents()" step polls the listing every 2 s for up to 30 s (`common::poll_until_listed`), and its failure message says whether the listings errored or left the torrent out; `find_ids_by_hash` returns the listing error instead of reading it as no torrent.
   `lifecycle_watchlist_sintel_real_debrid` / `lifecycle_watchlist_sintel_torbox` (sharing `run_watchlist`) test the watchlist path against each live provider.
   Each finishes setup with one admin in a new, empty temporary store, puts Sintel on the admin's list, and runs `tasks::reconcile_wanted`, which adds one Sintel release to the account.
-  It drives `observe` until that copy is `Verified` and takes the entry off the list.
+  It drives `observe` until that torrent's record is `Verified` and takes the entry off the list.
   A run with a removal delay of 86,400 s then has to keep the copy: it stays owned and listed, and nothing is deleted.
   A last run with a removal delay of 0 (the `REMOVAL_DELAY_SECS` of `WatchlistRun::config`) deletes the copy.
   A removing run deletes every listed torrent whose record holds a title due for removal and no title that is kept, so the test never mirrors the account into its store and runs no scan tick, account mirror, dedup, upgrade or selection pass.

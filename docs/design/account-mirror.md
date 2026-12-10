@@ -9,7 +9,7 @@ A show's episodes are the ones its files are placed on.
 Each copy has the quality of its own file (rule 4, `mirror_quality` → `QualitySummary::of_owned`), read from the file's name with any axis it leaves untagged filled from the torrent name, and `cached: true` since the torrent is present, so the copy is comparable on the dedup, upgrade and consolidation paths.
 A show none of whose files is placed on an episode takes the quality of the largest file placed beside it.
 An axis neither name tags is recorded as 0 (**unknown, the lowest quality** at its resolution, so a known cached release at or above that resolution that passes the probe may replace it), and a file **above the resolution ceiling keeps its real resolution** (never unknown-lowest; replacing it is a gated corrective downgrade).
-The mirror records nothing for a hash with an open staging intent (an upgrade candidate or an acquisition being added, or cut off mid-add), or for a hash the reconcile job removed after the listing was fetched or at most 10 minutes before it (`listing_at <= removed_at + MIRROR_REMOVAL_LAG_SECS`, since the provider's listing can lag a delete).
+The mirror records nothing for a hash with an open staging intent (an upgrade candidate or an acquisition being added, or cut off mid-add), or for a hash the reconcile job, a fetch or `observe` removed after the listing was fetched or at most 10 minutes before it (`listing_at <= removed_at + MIRROR_REMOVAL_LAG_SECS`, since the provider's listing can lag a delete).
 The scan does not place such a removed torrent afresh either: it is shown only while the scan remembers its placements.
 Nor does the mirror record a torrent whose cached info lists no emittable video file (a lapsed TorBox entry, one listed with `files: null`, an archive-only torrent), which it records once the files are back and placed, or a torrent whose placing a TMDB outage cut short, which it records once the files are placed.
 A hash the engine has blacklisted for ANY title (hash-wide, `all_blacklisted_hashes`) is recorded as only shown (`shown_only`, rule 7): the tree shows it, and it counts for nothing, so no rule fetches less because of it and none removes it.
@@ -27,7 +27,8 @@ It is idempotent and non-destructive — an engine-owned or already-mirrored has
 It trusts the placing: a file placed on the wrong title is recorded as a copy of that title, with its TMDB and IMDB ids, so the upgrade engine replaces and prunes it as that title (`supersede_hashes` never looks at what a copy holds) and dedup groups it with real copies, and nothing places a placed file again (rule 16).
 README warns operators to check a new deployment's library with `UPGRADE_INTERVAL_SECS=0` first.
 A real guard needs a stored identification confidence or a per-title override; re-running `validate_title` on the owned file name would only repeat the wrong match.
-`observe`'s dead-torrent re-acquire skips only records with **no IMDB id** (can't re-scrape → leave for on-read repair), not by how the copy arrived.
+`observe`'s dead-torrent reap leaves in place only a torrent nothing of which could be searched for again, for want of an **IMDB id** (can't re-scrape → leave for on-read repair): for a mirror copy, one none of whose titles has one.
+It fetches nothing at once for a settled mirror copy it reaps, since that was fetched for no title; it wakes the reconcile job and the episode monitor, which fetch the titles the copy held that are on a list (rule 38).
 Every title a torrent the mirror records brings into the library goes on one user's list (rule 26), so a hand-added set of 24 films makes 24 entries.
 `watchlist::assign_direct_adds` gives each to the designated user, chosen on the users page and by default the first admin, with origin `DirectAdd`, unless the title is already on a list or is leaving.
 Another copy of a title already in the library changes no list.
@@ -41,7 +42,7 @@ Every title a hand-added torrent holds goes on the designated user's list, so a 
 A torrent in the account whose files DMM has not read yet is not removed.
 A copy version 9 recorded with `Manual` provenance became one added directly at the step to schema v10, so it is removed with its title as well, and dedup, the upgrade engine and setup treat it like any other copy.
 `docs/design/watchlists.md` has the rules.
-A mirror copy can also be removed by the duplicate-dedup pass, where it competes on quality like any engine copy, by the upgrade engine superseding it with a better release, and by `observe`'s dead-status reap (`fail_and_reacquire`, Real-Debrid statuses only, not idle-gated since the torrent can't be streamed; a movie is replaced, a mirror show record is not).
+A mirror copy can also be removed by the duplicate-dedup pass, where it competes on quality like any engine copy, by the upgrade engine superseding it with a better release, and by `observe`'s dead-status reap (`fail_and_reacquire`, Real-Debrid statuses only, not idle-gated since the torrent can't be streamed; nothing is fetched at once for a mirror copy, and the jobs the reap wakes fetch its listed titles).
 
 ## A move to another debrid account
 
