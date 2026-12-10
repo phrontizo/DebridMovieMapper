@@ -1393,7 +1393,7 @@ mod tests {
     use super::*;
     use crate::settings::{JELLYFIN_CHANGE_REFUSED, SETTINGS_KEY};
     use crate::store::Store;
-    use crate::test_loopback::{serve, serve_fn, Loopback, Reply, Step};
+    use crate::test_loopback::{closed_port, serve, serve_fn, Loopback, Reply, Step};
     use crate::ui::test_support::*;
     use crate::users::Role;
     use hyper::StatusCode;
@@ -2079,7 +2079,7 @@ mod tests {
         let unreachable = "TorBox could not be reached, so the token could not be tested and \
                            nothing was saved. Try again later.";
         let down = serve(Vec::new(), Some(Step::json(503, "{}"))).await;
-        let closed = serve(Vec::new(), None).await;
+        let closed = closed_port();
         for provider in [down, closed] {
             let _fakes = Fakes::with_provider(&f, provider).await;
             let resp = f
@@ -3210,7 +3210,7 @@ mod tests {
         assert_eq!(stored.jellyfin.url.as_deref(), Some(a_again.base.as_str()));
         assert!(stored.identity.jellyfin_server.is_some());
 
-        let gone = serve(Vec::new(), None).await;
+        let gone = closed_port();
         let b = fake_jellyfin_server("srv-b").await;
         let f = fixture_with(&with_jellyfin(&gone, None)).await;
         f.app
@@ -3487,7 +3487,7 @@ mod tests {
             "{body}"
         );
 
-        let gone = serve(Vec::new(), None).await;
+        let gone = closed_port();
         let b = fake_jellyfin_server("srv-b").await;
         let f = fixture_with(&with_jellyfin(&gone, None)).await;
         f.app

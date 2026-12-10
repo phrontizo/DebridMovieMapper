@@ -6,6 +6,7 @@
 //! they accept, record each request they read, and wake a test waiting for it
 //! ([`Loopback::requests_reach`]). Every reply carries `Connection: close`, so each
 //! request the client sends arrives on a connection of its own and takes the next step.
+//! [`closed_port`] stands for a server nothing listens for.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -66,7 +67,7 @@ impl Step {
     }
 }
 
-/// A server started by [`serve`] or [`serve_fn`].
+/// A server started by [`serve`] or [`serve_fn`], or the one [`closed_port`] stands for.
 pub(crate) struct Loopback {
     /// `http://<addr>`, with no trailing slash.
     pub base: String,
@@ -118,8 +119,9 @@ async fn bind() -> (TcpListener, Loopback) {
 }
 
 /// Serve `steps` to successive connections, one step per connection, in order. Once they are used
-/// up, every later connection gets `then`; with `None` the server stops accepting, so a later
-/// connect is refused.
+/// up, every later connection gets `then`; with `None` the server stops accepting and frees its
+/// port, so a later connect is refused until a bind of port 0 elsewhere is given that port.
+/// [`closed_port`] is an address no server can be given.
 pub(crate) async fn serve(steps: Vec<Step>, then: Option<Step>) -> Loopback {
     let (listener, server) = bind().await;
     let (count, log) = (server.connections.clone(), server.requests.clone());
@@ -194,6 +196,19 @@ pub(crate) async fn serve_fn_or_hold(
         }
     });
     server
+}
+
+/// A server nothing listens for: loopback's port 9, where every connection is refused. A bind of
+/// port 0 is only ever given a port from the ephemeral range, so no server a test starts can be
+/// given this one and answer there, as one can be given the port of a server that has stopped. It
+/// counts and records nothing, since no connection reaches it.
+pub(crate) fn closed_port() -> Loopback {
+    Loopback {
+        base: "http://127.0.0.1:9".to_string(),
+        connections: Arc::default(),
+        requests: Arc::default(),
+        arrived: Arc::default(),
+    }
 }
 
 /// Read one request from `sock`: its head and as much body as its `Content-Length` declares (an

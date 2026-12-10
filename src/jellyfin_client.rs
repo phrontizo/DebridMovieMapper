@@ -969,7 +969,7 @@ impl JellyfinClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_loopback::{serve, serve_fn, Loopback, Reply, Step};
+    use crate::test_loopback::{closed_port, serve, serve_fn, Loopback, Reply, Step};
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
 
@@ -1455,11 +1455,8 @@ mod tests {
         assert!(e.is_timeout(), "{e:?}");
         assert!(e.is_request(), "a timeout is a request error: {e:?}");
 
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = closed.local_addr().unwrap();
-        drop(closed);
         let e = http
-            .post(format!("http://{addr}"))
+            .post(closed_port().base)
             .send()
             .await
             .expect_err("nothing listens");
@@ -1475,9 +1472,7 @@ mod tests {
     /// connect". The give-up line names the last cause too.
     #[tokio::test(start_paused = true)]
     async fn notify_changes_logs_the_cause_of_a_transient_send_error() {
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", closed.local_addr().unwrap());
-        drop(closed);
+        let url = closed_port().base;
         // The innermost cause reqwest reports when nothing listens (e.g. "Connection refused (os
         // error 111)"), read from reqwest itself so the test doesn't depend on the OS's wording.
         let probe = reqwest::Client::new()
@@ -2438,11 +2433,10 @@ mod tests {
         );
         assert!(!logs.contains("s3cret-k3y"), "{logs}");
 
-        let gone = serve(Vec::new(), None).await;
+        let gone = closed_port();
         let address = gone.base.trim_start_matches("http://").to_string();
         let client =
             JellyfinClient::new(gone.base.clone(), "s3cret-k3y".into(), "/media".into()).unwrap();
-        drop(gone);
         // What a log line shows of it: its Display. (A connect error's `Debug` names the socket
         // address, as every read's does, so no log line formats one that way.)
         let err = client

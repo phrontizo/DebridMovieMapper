@@ -1536,7 +1536,7 @@ mod tests {
         assert_eq!(provider.refused_calls(), 1);
     }
 
-    use crate::test_loopback::{serve, serve_fn, Reply, Step};
+    use crate::test_loopback::{closed_port, serve, serve_fn, Reply, Step};
 
     /// A token the account tests send.
     const TOKEN: &str = "test-token-a91f";
@@ -1552,12 +1552,6 @@ mod tests {
                     "data":{{"id":{id},"email":"someone@example.com"}}}}"#
             ),
         }
-    }
-
-    /// A base address nothing answers on: a server with no steps, which stops accepting at once.
-    async fn closed_base() -> String {
-        let server = serve(Vec::new(), None).await;
-        server.base
     }
 
     /// Rule 12: the provider token's test reads the account and gives its id; a
@@ -1589,7 +1583,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                test_debrid_at(kind, TOKEN, &closed_base().await).await,
+                test_debrid_at(kind, TOKEN, &closed_port().base).await,
                 Err(ConnectionFailure::Unreachable),
                 "{kind:?}: nothing listening"
             );
@@ -1708,9 +1702,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_jellyfin_tells_an_unreachable_server_and_ends_within_the_bound() {
         let down = serve(Vec::new(), Some(Step::status(502))).await;
-        let closed = closed_base().await;
+        let closed = closed_port();
         let hang = serve(Vec::new(), Some(Step::HangUntilClosed)).await;
-        for base in [down.base.clone(), closed, hang.base.clone()] {
+        for base in [down.base.clone(), closed.base, hang.base.clone()] {
             let started = tokio::time::Instant::now();
             assert_eq!(
                 test_jellyfin(&base, "jf-key", "/media").await,
@@ -1900,7 +1894,7 @@ mod tests {
             matches!(e, AppError::Connection(ConnectionFailure::Refused)),
             "{e:?}"
         );
-        let e = library_in_at(&store, kind, TOKEN, &closed_base().await)
+        let e = library_in_at(&store, kind, TOKEN, &closed_port().base)
             .await
             .unwrap_err();
         assert!(

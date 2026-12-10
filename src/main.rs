@@ -686,14 +686,9 @@ mod tests {
         );
         let _ = h.join();
 
-        // Nothing listening → unhealthy.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let dead_port = listener.local_addr().unwrap().port();
-        drop(listener);
-        assert!(
-            !healthcheck(dead_port),
-            "a closed port must report unhealthy"
-        );
+        // Nothing listening → unhealthy. Nothing listens on port 9, and a bind of port 0 is never
+        // given it, so no server another test starts can answer there.
+        assert!(!healthcheck(9), "a closed port must report unhealthy");
     }
 
     #[test]

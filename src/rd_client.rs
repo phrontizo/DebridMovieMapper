@@ -1565,17 +1565,13 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_url_maps_transport_failure_to_unavailable() {
-        // Bind a port then drop the listener so connecting is refused (a transport-level failure with
-        // no HTTP status). The synchronous resolve must map this to `Unavailable` (→ instant repair),
+        // A port nothing listens on, so connecting is refused (a transport-level failure with no
+        // HTTP status). The synchronous resolve must map this to `Unavailable` (→ instant repair),
         // not a hard `Http` error, and must do so within the small bounded budget.
         use crate::provider::DebridProvider as _;
-        let dead = {
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            l.local_addr().unwrap()
-        }; // listener dropped here → port refuses connections
         let client = RealDebridClient::new("fake".to_string())
             .unwrap()
-            .with_base_url(format!("http://{}", dead));
+            .with_base_url(crate::test_loopback::closed_port().base);
         let loc = crate::provider::FileLocator {
             hash: "h".to_string(),
             torrent_id: "t".to_string(),

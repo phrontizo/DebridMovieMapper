@@ -322,6 +322,7 @@ docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD":/w dmm-ui-te
 Every browser of the suite sends what is not for 127.0.0.1 or localhost to a proxy on port 9 of loopback, where nothing listens (`use.proxy` in `playwright.config.js`), so a request to an outside address fails at once and never leaves the machine, in every spec.
 `specs/loopback.spec.js` asks for 192.0.2.1, an address kept for documentation, and fails in any engine that does not answer with its own words for a proxy it cannot reach; `docs/modules/ui.md` gives those words.
 If something on the machine listens on port 9, the suite's requests off loopback go to it instead.
+The unit suite needs port 9 free as well: `test_loopback::closed_port()` and the tests that send to `http://127.0.0.1:9` use it as an address nothing answers on, so with a listener there those connection tests fail together.
 
 To run part of the suite while working, put Playwright's arguments in `UI_TESTS_ARGS`.
 The value is split at spaces and no quotes are read, so each argument must hold no space.

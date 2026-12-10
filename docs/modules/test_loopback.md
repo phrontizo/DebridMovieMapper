@@ -2,6 +2,10 @@
 
 `#[cfg(test)]` scripted loopback HTTP/1.1 server shared by the HTTP clients' tests (Jellyfin, TorBox, Real-Debrid), like `test_log`.
 `serve(steps, then)` runs one `Step` per accepted connection (`Reply`, `DropAfterRead`, `HangUntilClosed`; the last waits on a read rather than a sleep, so a paused test clock can't end it), then gives every later connection `then`, or stops accepting when it is `None`.
+A server that stopped accepting has freed its port, and a bind of port 0 in another test, or in another process, can be given that port and answer there.
+`closed_port()` is an address nothing answers on: port 9 of loopback, which a bind of port 0 is never given.
+It is a `Loopback`, so it can stand where a fixture takes a server, and it counts and records nothing.
+Like the browser suite's proxy (`docs/development.md`), it assumes nothing on the machine listens on port 9.
 `serve_fn(respond)` answers each request with a reply built from its text.
 `serve_fn_or_hold(respond)` serves each connection in a task of its own and answers it with the reply `respond` builds, or, where it builds none, holds it unanswered until the client closes it, while the connections after it are answered; the search page's tests use it for a TMDB that answers some pages and not others.
 All three count connections and record each request, head and body (`Loopback::heads` returns the heads only).
