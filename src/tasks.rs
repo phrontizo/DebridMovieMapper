@@ -1506,10 +1506,10 @@ async fn scan_tick(
     )
     .await;
 
-    // Daily: reap dangling account-mirror owned records whose hash has left the provider
-    // listing entirely. Without this, a `Verified` empty-provenance mirror record for a
-    // deleted/lapsed torrent is never cleaned (dedup and observe ignore an absent mirror record,
-    // and the lifecycle removes only a title nobody lists), so the `owned` table grows unbounded
+    // Daily: reap dangling account-mirror records whose hash has left the provider listing
+    // entirely. Without this, a `Verified` record of a deleted/lapsed torrent added directly is
+    // never cleaned (dedup and observe ignore an absent mirror record, and the lifecycle removes
+    // only a title nobody lists), so the `torrents` table grows unbounded
     // over the deployment's lifetime — slowing every O(all_owned) hot path (same rationale as the
     // blacklist / upgrade-cursor prunes above). Store-only cleanup: the torrent is already gone, so
     // there is nothing to delete and no active stream to interrupt. The first trusted listing on
@@ -1820,11 +1820,11 @@ pub(crate) fn media_type_of(kind: MediaKind) -> MediaType {
 
 /// The quality of `file`, a video file of `info`, as a copy that has no scraped release to snapshot
 /// (rule 4): a copy the scan places in a torrent added directly, a copy new to a torrent's record,
-/// and the backfill of older records that have none ([`largest_file_quality`]). It is read from the
-/// file's name, with every axis the name leaves untagged filled from the TORRENT name (an axis the
-/// file name tags wins). Every axis neither name tags is recorded as 0 — UNKNOWN, the lowest at its
-/// resolution (see [`crate::release::is_unknown_quality`]), so a known cached release may replace
-/// it. A file ABOVE the resolution ceiling keeps its real resolution
+/// and a copy the backfill gives a quality or heals ([`backfill_owned_quality`]). It is
+/// read from the file's name, with every axis the name leaves untagged filled from the TORRENT name
+/// (an axis the file name tags wins). Every axis neither name tags is recorded as 0 — UNKNOWN, the
+/// lowest at its resolution (see [`crate::release::is_unknown_quality`]), so a known cached
+/// release may replace it. A file ABOVE the resolution ceiling keeps its real resolution
 /// ([`QualitySummary::of_owned`]): recording it as `None` would make it read as unknown-lowest,
 /// whereas it must stay under the corrective-downgrade rules (`ALLOW_RESOLUTION_DOWNGRADE`).
 ///
@@ -1889,11 +1889,12 @@ fn mirror_quality(
 
 /// The quality of the largest video file of `info` the VFS serves
 /// ([`crate::vfs::emittable_video_files`]: selected, with a link where Real-Debrid pairs them), as
-/// [`mirror_quality`] reads it: what [`backfill_owned_quality`] derives an older record's quality
-/// from. An unselected file (a Real-Debrid multi-version torrent can list a bigger 2160p/REMUX file
-/// it never selected) is never shown, so its quality must not stand for the copy. `None` when there
-/// is no such video file: an older record whose file names are unknown stays unknown-lowest, so a
-/// playable copy is never removed in its favour.
+/// [`mirror_quality`] reads it: what [`backfill_owned_quality`] reads the quality of a record whose
+/// files are unread from, as no file of it is placed yet. An unselected file (a Real-Debrid
+/// multi-version torrent can list a bigger 2160p/REMUX file it never selected) is never shown, so
+/// its quality must not stand for the copy. `None` when there is no such video file: a record
+/// whose file names are unknown stays unknown-lowest, so a playable copy is never removed in its
+/// favour.
 fn largest_file_quality(
     info: &crate::rd_client::TorrentInfo,
     prefs: &crate::config::QualityPrefs,
@@ -1904,114 +1905,170 @@ fn largest_file_quality(
     Some(mirror_quality(info, file, prefs))
 }
 
-/// Re-derive the quality of owned records that have NONE (`quality: None` — account-mirror copies
-/// recorded before their quality was captured, or recorded `None` for sitting above the ceiling)
-/// from their torrent's largest file ([`largest_file_quality`]), for every record whose torrent is
-/// in `infos`. Without it such a copy reads as unknown-lowest — and an over-ceiling one would be
-/// treated as unknown instead of staying under the corrective-downgrade rules. Only `Verified`
-/// records are touched (a `Pending` one gets its quality from `observe`), and only where the store
-/// still has no quality ([`Store::set_quality_if_unset`] — atomic, never overwrites).
+/// Give each copy of a `Verified` torrent that counts and whose listing is in `infos` the quality
+/// its file names show, where it has none or, for a torrent added directly, where it leaves an
+/// axis untagged that the names now tag (ruling 24). A record whose files are read is read one
+/// file at a time (rule 4): each file [`TorrentRecord::quality_files`] names for a title the
+/// torrent holds, from its own name ([`mirror_quality`]); a file beside a film, or one placed on
+/// nothing, is no copy and is left alone. A record whose files are unread is read from its
+/// torrent's largest video file ([`largest_file_quality`]), and the reading goes to its unread
+/// quality, which [`Store::place_unread`] gives to the title's copy once the scan places the files.
 ///
-/// It also heals a `Verified` record that was added directly (an account-mirror copy) whose
-/// recorded quality leaves an axis untagged (a resolution or source tier of 0) that its file
-/// names now tag: older builds read no resolution glued in by underscores
-/// (`Movie_2019_2160p_UHD_BluRay`), so such a 2160p copy was recorded as unknown-lowest, and the
-/// upgrade engine would have replaced it with a cached 1080p
-/// release and deleted it with no `ALLOW_RESOLUTION_DOWNGRADE`. The re-derived quality is written
-/// only when it tags an axis the stored one left at 0 and untags none, through
-/// [`Store::replace_quality_if_eq`] (a compare-and-set against the stored value, so a concurrent
-/// `observe` or upgrade write wins). It keeps the stored `unverified` flag (`observe` sets it on a
-/// copy whose tracks or audio it could not check), so a healed unchecked copy is still replaced by
-/// a checked one. A copy DMM fetched keeps its scraped release's quality.
+/// A copy with NO quality, whatever its torrent's origin, takes the reading: one version 9 recorded
+/// before quality capture or as `None` for sitting above the ceiling, a fetched row the step to
+/// version 10 carried with a null quality, or a record waiting for TMDB to place its files.
+/// Without one it reads as unknown-lowest, and the upgrade engine would treat an over-ceiling copy
+/// as unknown instead of keeping it under the corrective-downgrade rules.
+///
+/// A copy of a torrent added directly whose quality leaves an axis untagged (a resolution or source
+/// tier of 0) that its file name now tags is healed: older builds read no resolution glued in by
+/// underscores (`Movie_2019_2160p_UHD_BluRay`), so such a 2160p copy was recorded as
+/// unknown-lowest, and the upgrade engine would have replaced it with a cached 1080p release and
+/// deleted it with no `ALLOW_RESOLUTION_DOWNGRADE`. The new reading is written only when it tags an
+/// axis the stored one left at 0 and untags none, and it keeps the stored `unverified` flag
+/// (`observe` sets it on a copy whose tracks or audio it could not check), so a healed unchecked
+/// copy is still replaced by a checked one. A copy DMM fetched, the replacement of one added
+/// directly among them, keeps the quality of the release it fetched, and a `Pending` one gets its
+/// quality from `observe`.
+///
+/// Each write is a compare-and-set on the one file ([`Store::set_copy_quality_if`]) or on the
+/// unread quality ([`Store::set_unread_quality_if`]), so a quality `observe` or an upgrade wrote
+/// meanwhile wins, and a record forgotten meanwhile is never written back. The other films of a
+/// set keep theirs.
 ///
 /// Run by the scan loop's account-mirror pass (so the dedup pass right after it sees the result)
-/// and at the start of every upgrade tick (from the persisted identification cache). Returns how
-/// many were filled or healed.
+/// and at the start of every upgrade tick (from the persisted listings). Returns how many
+/// qualities it wrote.
 pub(crate) async fn backfill_owned_quality(
     store: &Store,
     prefs: &crate::config::QualityPrefs,
-    owned: &[(String, OwnedRecord)],
+    records: &[(String, TorrentRecord)],
     infos: &[&crate::rd_client::TorrentInfo],
 ) -> usize {
-    let missing: std::collections::HashSet<String> = owned
-        .iter()
-        .filter(|(_, r)| r.quality.is_none() && r.status == OwnedStatus::Verified)
-        .map(|(h, _)| h.to_ascii_lowercase())
-        .collect();
-    let untagged: HashMap<String, &crate::release::QualitySummary> = owned
-        .iter()
-        .filter(|(_, r)| r.status == OwnedStatus::Verified && r.origin == Origin::AddedDirectly)
-        .filter_map(|(h, r)| {
-            let q = r.quality.as_ref()?;
-            (q.resolution == 0 || q.source_tier == 0).then(|| (h.to_ascii_lowercase(), q))
-        })
-        .collect();
-    if missing.is_empty() && untagged.is_empty() {
-        return 0;
+    // The first listing of each hash, as a torrent listed twice is one torrent.
+    let mut listed: HashMap<String, &crate::rd_client::TorrentInfo> = HashMap::new();
+    for info in infos {
+        listed
+            .entry(info.hash.to_ascii_lowercase())
+            .or_insert(*info);
     }
     let mut filled = 0usize;
-    let mut seen = std::collections::HashSet::new();
-    for info in infos {
-        let hash = info.hash.to_ascii_lowercase();
-        let stored = untagged.get(&hash).copied();
-        if !(missing.contains(&hash) || stored.is_some()) || !seen.insert(hash.clone()) {
+    for (hash, rec) in records {
+        if rec.status != OwnedStatus::Verified || !rec.counts() {
             continue;
         }
-        let Some(q) = largest_file_quality(info, prefs) else {
-            continue; // no video file → nothing to derive
+        let Some(info) = listed.get(&hash.to_ascii_lowercase()) else {
+            continue;
         };
-        let written = match stored {
-            None => store.set_quality_if_unset(hash.clone(), q).await,
-            // Only a re-derivation that tags an axis the stored quality left at 0, and loses none.
-            Some(old) => {
-                let tags_more = (old.resolution == 0 && q.resolution != 0)
-                    || (old.source_tier == 0 && q.source_tier != 0);
-                let loses_none = (old.resolution == 0 || q.resolution != 0)
-                    && (old.source_tier == 0 || q.source_tier != 0);
-                if !(tags_more && loses_none) {
-                    continue;
+        let heals = rec.origin == Origin::AddedDirectly;
+        // Each quality to write, with the file it goes to (`None`: the unread quality) and the
+        // quality the store must still hold.
+        let mut writes = Vec::new();
+        match &rec.files {
+            Files::Unread { quality, .. } => {
+                if may_backfill(quality.as_ref(), heals) {
+                    if let Some(new) = largest_file_quality(info, prefs)
+                        .and_then(|reading| backfilled_quality(quality.as_ref(), reading, heals))
+                    {
+                        writes.push((None, quality.clone(), new));
+                    }
                 }
-                // `observe` may have flagged the copy `unverified` (its audio could not be
-                // checked). The heal fixes the axes, never that flag.
-                let healed = crate::release::QualitySummary {
-                    unverified: q.unverified || old.unverified,
-                    ..q
-                };
-                store
-                    .replace_quality_if_eq(hash.clone(), old.clone(), healed)
-                    .await
             }
-        };
-        match written {
-            Ok(true) => filled += 1,
-            Ok(false) => {}
-            Err(e) => warn!("quality backfill for {} failed: {}", hash, e),
+            Files::Read(files) => {
+                let copies: std::collections::BTreeSet<usize> = rec
+                    .titles
+                    .iter()
+                    .flat_map(|t| rec.quality_files(t.kind, t.tmdb_id))
+                    .collect();
+                for file in copies.into_iter().map(|i| &files[i]) {
+                    if !may_backfill(file.quality.as_ref(), heals) {
+                        continue;
+                    }
+                    let Some(listed_file) = info.files.iter().find(|f| f.path == file.path) else {
+                        continue;
+                    };
+                    let reading = mirror_quality(info, listed_file, prefs);
+                    if let Some(new) = backfilled_quality(file.quality.as_ref(), reading, heals) {
+                        writes.push((Some(file.path.clone()), file.quality.clone(), new));
+                    }
+                }
+            }
+        }
+        for (path, expected, new) in writes {
+            let written = match path {
+                Some(path) => {
+                    store
+                        .set_copy_quality_if(hash.clone(), path, expected, new)
+                        .await
+                }
+                None => {
+                    store
+                        .set_unread_quality_if(hash.clone(), expected, new)
+                        .await
+                }
+            };
+            match written {
+                Ok(true) => filled += 1,
+                Ok(false) => {}
+                Err(e) => warn!("quality backfill for {} failed: {}", hash, e),
+            }
         }
     }
     if filled > 0 {
         info!(
-            "quality: derived the quality of {} owned record(s) from their file names",
+            "quality: wrote {} quality reading(s) taken from file names",
             filled
         );
     }
     filled
 }
 
-/// Owned-record hashes whose torrent looks gone from the provider: a `Verified`, EMPTY-provenance
-/// (account-mirror) record whose lowercased hash is absent from `present` (the current provider
-/// listing). Engine/provenance-bearing records are left to the acquire/reconcile lifecycle. Returns
+/// Whether [`backfill_owned_quality`] reads a copy whose quality is `stored` at all: one with
+/// none, whatever its torrent's origin, and, in a torrent added directly (`heals`), one whose
+/// resolution or source tier is untagged. A quality that tags both axes is never read again.
+fn may_backfill(stored: Option<&crate::release::QualitySummary>, heals: bool) -> bool {
+    stored.is_none_or(|q| heals && (q.resolution == 0 || q.source_tier == 0))
+}
+
+/// What [`backfill_owned_quality`] writes over `stored` from a copy's `reading`, or `None` when
+/// it writes nothing: the reading where there is no quality; in a torrent added directly
+/// (`heals`), a reading that tags an axis the stored quality left at 0 and untags none, keeping
+/// the stored `unverified` flag (`observe` sets it on a copy whose audio it could not check, and
+/// the heal fixes the axes, never that flag).
+fn backfilled_quality(
+    stored: Option<&crate::release::QualitySummary>,
+    reading: crate::release::QualitySummary,
+    heals: bool,
+) -> Option<crate::release::QualitySummary> {
+    let Some(old) = stored else {
+        return Some(reading);
+    };
+    let tags_more = (old.resolution == 0 && reading.resolution != 0)
+        || (old.source_tier == 0 && reading.source_tier != 0);
+    let loses_none = (old.resolution == 0 || reading.resolution != 0)
+        && (old.source_tier == 0 || reading.source_tier != 0);
+    (heals && tags_more && loses_none).then_some(crate::release::QualitySummary {
+        unverified: reading.unverified || old.unverified,
+        ..reading
+    })
+}
+
+/// The hashes of the records whose torrent looks gone from the provider: a `Verified` record of a
+/// torrent added directly (the account mirror's), whatever it holds (several titles, none, or
+/// nothing that counts, rule 7), whose lowercased hash is absent from `present` (the current
+/// provider listing). A torrent DMM fetched is left to the acquire/reconcile lifecycle. Returns
 /// empty when `listing_empty` — a wholesale-empty listing is an untrustworthy reap signal (same
 /// guard as `observe`). The reaper acts on a hash only once two trusted listings in a row lack it
 /// ([`reap_absent_mirror_owned`]).
 fn absent_mirror_records_to_reap(
-    owned: &[(String, OwnedRecord)],
+    records: &[(String, TorrentRecord)],
     present: &std::collections::HashSet<String>,
     listing_empty: bool,
 ) -> Vec<String> {
     if listing_empty {
         return Vec::new();
     }
-    owned
+    records
         .iter()
         .filter(|(hash, rec)| {
             rec.status == OwnedStatus::Verified
@@ -2022,28 +2079,28 @@ fn absent_mirror_records_to_reap(
         .collect()
 }
 
-/// [`absent_mirror_records_to_reap`] over the store's owned records, lowercased: what the daily
+/// [`absent_mirror_records_to_reap`] over the store's records, lowercased: what the daily
 /// maintenance notes for the reaper to confirm on the next trusted listing.
 async fn absent_mirror_hashes(
     store: &Store,
     present: &std::collections::HashSet<String>,
     listing_empty: bool,
 ) -> std::collections::HashSet<String> {
-    absent_mirror_records_to_reap(&store.all_owned().await, present, listing_empty)
+    absent_mirror_records_to_reap(&store.all_torrents().await, present, listing_empty)
         .into_iter()
         .map(|h| h.to_ascii_lowercase())
         .collect()
 }
 
-/// Reap the dangling account-mirror owned records identified by [`absent_mirror_records_to_reap`]
-/// that the previous trusted listing lacked too (`confirmed`, lowercased), cleaning up each owned
-/// record plus its authoritative-id and selection entries (mirrors the blacklisted-phantom reaper in
-/// `record_mirror_owned`). Store-only — the torrent is already absent from the provider, so there is
-/// nothing to delete and no stream to interrupt (no idle-gate needed). Requiring two listings keeps
-/// one that misses a present torrent (a page shift from a delete made outside this process) from
-/// reaping it. A wrongful reap is not free: `record_mirror_owned` re-mirrors the hash next tick, but
-/// only as a bare record (quality from its file names, no TMDB languages, and an empty IMDB id while
-/// TMDB fails), and its selection slots and authoritative id are lost. Returns the number of records
+/// Reap the dangling account-mirror records identified by [`absent_mirror_records_to_reap`] that
+/// the previous trusted listing lacked too (`confirmed`, lowercased): each record goes whole, once,
+/// with the selection slots that name its torrent (as the blacklisted-phantom reaper in
+/// `record_mirror_owned` does). Store-only — the torrent is already absent from the provider, so
+/// there is nothing to delete and no stream to interrupt (no idle-gate needed). Requiring two
+/// listings keeps one that misses a present torrent (a page shift from a delete made outside this
+/// process) from reaping it. A wrongful reap is not free: `record_mirror_owned` re-mirrors the hash
+/// next tick, but only as a bare record (quality from its file names, no TMDB languages, and an
+/// empty IMDB id while TMDB fails), and its selection slots are lost. Returns the number of records
 /// reaped.
 async fn reap_absent_mirror_owned(
     store: &Store,
@@ -2054,8 +2111,8 @@ async fn reap_absent_mirror_owned(
     if confirmed.is_empty() {
         return 0;
     }
-    let owned = store.all_owned().await;
-    let to_reap: Vec<String> = absent_mirror_records_to_reap(&owned, present, listing_empty)
+    let records = store.all_torrents().await;
+    let to_reap: Vec<String> = absent_mirror_records_to_reap(&records, present, listing_empty)
         .into_iter()
         .filter(|h| confirmed.contains(&h.to_ascii_lowercase()))
         .collect();
@@ -2066,9 +2123,9 @@ async fn reap_absent_mirror_owned(
     for h in &to_reap {
         // Only count a record as reaped once it is ACTUALLY gone — log (don't swallow via `let _`) a
         // transient store error so a reported reap count can't overstate what happened.
-        // `forget_owned` drops the record, its authoritative id and its slots in one transaction, so
-        // a failure leaves all of them: the next daily prune tick notes the record again, and the
-        // trusted listing after that confirms it.
+        // `forget_owned` drops the record and its slots in one transaction, so a failure leaves
+        // both: the next daily prune tick notes the record again, and the trusted listing after
+        // that confirms it.
         match store.forget_owned(h.clone()).await {
             Ok(_) => reaped += 1,
             Err(e) => warn!(
@@ -2080,74 +2137,71 @@ async fn reap_absent_mirror_owned(
     reaped
 }
 
-/// Fill the empty IMDB id of every present `Verified` owned record (via TMDB `external_ids`). The
-/// account mirror writes an empty id when that lookup fails transiently, and never revisits a hash it
-/// already owns, so without this such a copy stays un-upgradeable (the upgrade engine scrapes by IMDB
-/// id) and is never re-acquired once it lapses — for as long as the torrent stays in the account.
-/// Run on the scan loop's daily prune tick. One lookup per title per pass; a definitive answer
-/// (an id, "no IMDB id", or a 4xx such as an unknown TMDB id) is reused for the title's other records,
-/// and only an id is written ([`Store::set_imdb_id_if_empty`] — atomic, never overwrites). A
-/// TRANSIENT failure (a TMDB outage) ends the pass, so an outage costs one retry budget a day rather
-/// than one per record; everything left is retried on the next daily tick. `stop` is asked before
-/// each title's lookup and ends the pass when it holds (a switch to another debrid account waits
-/// for the scan tick). A `Pending` record is `observe`'s, and an absent hash has nothing to upgrade
-/// or re-acquire from. Returns how many records were filled.
+/// Fill the empty IMDB id of every title a present, `Verified` record that counts holds (via TMDB
+/// `external_ids`), each title of a set among them. The account mirror writes an empty id when
+/// that lookup fails transiently, and never revisits a hash it already holds, and a title a re-read
+/// file list brings into a record has none either; without this such a copy stays un-upgradeable
+/// (the upgrade engine scrapes by IMDB id) and is never re-acquired once it lapses — for as long as
+/// the torrent stays in the account. Run on the scan loop's daily prune tick. One lookup per title
+/// per pass, and an id it finds goes to every record that holds the title with an empty one
+/// ([`Store::set_title_imdb_id_if_empty`] — atomic, never overwrites); a definitive "no IMDB id"
+/// or a 4xx such as an unknown TMDB id writes nothing. A TRANSIENT failure (a TMDB outage) ends the
+/// pass, so an outage costs one retry budget a day rather than one per title; everything left is
+/// retried on the next daily tick. `stop` is asked before each title's lookup and ends the pass
+/// when it holds (a switch to another debrid account waits for the scan tick). A title that only a
+/// `Pending` record (`observe`'s), an absent hash (nothing to upgrade or re-acquire from) or a
+/// record that is only shown holds is not looked up. Returns how many ids it wrote, one per title
+/// of each record it filled.
 pub(crate) async fn backfill_missing_imdb_ids(
     store: &Store,
     tmdb: &TmdbClient,
     present: &std::collections::HashSet<String>,
     stop: impl Fn() -> bool,
 ) -> usize {
-    let candidates: Vec<(String, MediaType, u64)> = store
-        .all_owned()
+    // Each title to look up once, in the order of the records.
+    let mut seen: std::collections::HashSet<(MediaType, u64)> = std::collections::HashSet::new();
+    let titles: Vec<(MediaKind, u64)> = store
+        .all_torrents()
         .await
         .into_iter()
         .filter(|(h, r)| {
             r.status == OwnedStatus::Verified
-                && r.request.imdb_id.is_empty()
+                && r.counts()
                 && present.contains(&h.to_ascii_lowercase())
         })
-        .map(|(h, r)| (h, media_type_of(r.request.kind), r.request.tmdb_id))
+        .flat_map(|(_, r)| r.titles)
+        .filter(|t| t.imdb_id.is_empty() && seen.insert((media_type_of(t.kind), t.tmdb_id)))
+        .map(|t| (t.kind, t.tmdb_id))
         .collect();
-    let mut answers: HashMap<(MediaType, u64), Option<String>> = HashMap::new();
     let mut filled = 0usize;
-    for (hash, media_type, tmdb_id) in candidates {
-        let key = (media_type.clone(), tmdb_id);
-        let imdb = match answers.get(&key) {
-            Some(answer) => answer.clone(),
-            None => {
-                // Before each title's lookup: what is left waits for the next pass.
-                if stop() {
-                    break;
-                }
-                let answer = match tmdb.external_imdb_id(tmdb_id, media_type).await {
-                    Ok(answer) => answer,
-                    Err(e) if crate::tmdb_client::error_is_permanent(&e) => {
-                        debug!("imdb backfill: TMDB has no IMDB id for tmdb {tmdb_id} ({e})");
-                        None
-                    }
-                    Err(e) => {
-                        debug!(
-                            "imdb backfill: TMDB lookup for tmdb {tmdb_id} failed ({e}); retrying on the next daily tick"
-                        );
-                        break;
-                    }
-                };
-                answers.insert(key, answer.clone());
-                answer
+    for (kind, tmdb_id) in titles {
+        // Before each title's lookup: what is left waits for the next pass.
+        if stop() {
+            break;
+        }
+        let imdb = match tmdb.external_imdb_id(tmdb_id, media_type_of(kind)).await {
+            Ok(answer) => answer,
+            Err(e) if crate::tmdb_client::error_is_permanent(&e) => {
+                debug!("imdb backfill: TMDB has no IMDB id for tmdb {tmdb_id} ({e})");
+                None
+            }
+            Err(e) => {
+                debug!(
+                    "imdb backfill: TMDB lookup for tmdb {tmdb_id} failed ({e}); retrying on the next daily tick"
+                );
+                break;
             }
         };
         let Some(imdb) = imdb else {
             continue;
         };
-        match store.set_imdb_id_if_empty(hash.clone(), imdb).await {
-            Ok(true) => filled += 1,
-            Ok(false) => {}
-            Err(e) => warn!("imdb backfill for {} failed: {}", hash, e),
+        match store.set_title_imdb_id_if_empty(kind, tmdb_id, imdb).await {
+            Ok(written) => filled += written,
+            Err(e) => warn!("imdb backfill for tmdb {} failed: {}", tmdb_id, e),
         }
     }
     if filled > 0 {
-        info!("mirror: filled the missing IMDB id of {filled} owned record(s)");
+        info!("mirror: filled {filled} missing IMDB id(s)");
     }
     filled
 }
@@ -2246,25 +2300,27 @@ pub(crate) fn multi_feature_hashes<'a>(
 ///
 /// Never overwrites a record that counts (`Store::put_torrent_if_absent`): a hash the engine
 /// already owns (or a previously-recorded mirror hash) is left untouched, so an in-flight `Pending`
-/// acquisition or a fetched record's origin and placements are never clobbered. A record with NO
-/// quality gets it from its file names, and a `Verified` record added directly whose quality leaves
-/// a resolution or source tier untagged that its file names now tag has that quality healed, by
-/// compare-and-set and keeping its `unverified` flag (both [`backfill_owned_quality`]).
+/// acquisition or a fetched record's origin and placements are never clobbered. Each copy of a
+/// `Verified` torrent with NO quality gets one from its file names, whatever the torrent's origin,
+/// and a copy added directly whose quality leaves a resolution or source tier untagged that the
+/// names now tag has that quality healed, by compare-and-set and keeping its `unverified` flag
+/// (both [`backfill_owned_quality`]).
 /// A hash the engine has blacklisted (for any title) is recorded as only shown (rule 7): shown,
 /// counting for nothing, with no IMDB lookup. A record only shown, whose files are read, starts to
 /// count while its hash is not blacklisted (one whose blacklisting has lapsed, and one never
 /// blacklisted, which the schema step carried or `Store::put_authoritative` wrote), and its titles
 /// are looked up and reported as the mirror's new records are (step 6 of the scan). It never records, nor makes count, a hash with an
 /// open staging intent (an upgrade candidate or an acquisition being added, or cut off mid-add,
-/// before it was checked or recorded). It does remove records: a phantom — a `Verified`
-/// empty-provenance record adopted no later than its hash's newest non-"Dead" blacklist entry — is
-/// reaped together with its authoritative id and selection slots. Nor does it record a torrent
-/// whose cached info lists no emittable video file (a lapsed TorBox entry, or one first seen with
-/// `files: null`): nothing could be played from it, yet its record would count its titles as owned
-/// and available. Such a record an earlier build wrote (`Verified`, empty provenance, no quality, no
-/// `provides`) is dropped, and the torrent is recorded once its files are back and placed. A
-/// torrent with no record whose files a TMDB outage left unplaced shows nothing placed, and is
-/// recorded once they are placed.
+/// before it was checked or recorded). It does remove records: a phantom — a `Verified` record of
+/// a torrent added directly that counts, whatever titles it holds, adopted no later than its
+/// hash's newest non-"Dead" blacklist entry — is reaped together with its selection slots. Nor
+/// does it record a torrent whose cached info lists no emittable video file (a lapsed TorBox
+/// entry, or one first seen with `files: null`): nothing could be played from it, yet its record
+/// would count its titles as owned and available. Such a record an earlier build wrote, which
+/// version 10 holds with its files unread (`Verified`, added directly, no episodes and no
+/// quality), is dropped, and the torrent is recorded once its files are back and placed; a record
+/// whose files are read keeps its placements (rule 16). A torrent with no record whose files a
+/// TMDB outage left unplaced shows nothing placed, and is recorded once they are placed.
 /// The IMDB lookup stops for the rest of a pass at the first transient TMDB failure (a TMDB outage
 /// would otherwise cost every new title a full retry budget, inline in the scan loop); the records
 /// it skips get an empty id, filled by the daily [`backfill_missing_imdb_ids`].
@@ -2335,8 +2391,9 @@ pub(crate) async fn record_mirror_owned(
     // Hashes the engine has REJECTED (wrong title / bad audio / corrupt / multi-pack / dead). Never
     // re-adopt one as a mirror copy: a torrent that `observe`/upgrade-staging rejected (and
     // blacklisted) but couldn't immediately delete — or that a concurrent scan caught mid-staging —
-    // must not be resurrected as a `Verified` empty-provenance record of a release the engine
-    // rejected. Loaded once per tick; hash-scoped so it catches a wrong-title re-identification too.
+    // must not come back as a `Verified` record added directly that counts, of a release the
+    // engine rejected; it is recorded only shown (rule 7). Loaded once per tick; hash-scoped so it
+    // catches a wrong-title re-identification too.
     let blacklisted: std::collections::HashSet<String> = store.all_blacklisted_hashes().await;
     // Consistency reaper for a narrow race: a scan adopting a torrent that upgrade staging then
     // rejects, deletes and blacklists (the blacklisting gates: WrongTitle / MoviePack /
@@ -2345,23 +2402,25 @@ pub(crate) async fn record_mirror_owned(
     // whole staging that opens its intent after the `staging_before` read and closes it (once the
     // delete succeeded, before the blacklist write) ahead of the sweep, and so of the intents
     // snapshot above, with the blacklist landing after this pass read it. It leaves a Verified
-    // empty-provenance record for a now-absent (or rejected) hash that nothing else cleans
+    // record added directly for a now-absent (or rejected) hash that nothing else cleans
     // (dedup/observe ignore absent/mirror records). Reap it (store-only — no provider handle here;
-    // a still-present blacklisted torrent simply stays un-adopted via the skip below). The race
-    // adopts the record BEFORE staging blacklists the hash, so only a `Verified` empty-provenance
-    // record no newer than its hash's newest blacklist entry is a phantom. Left alone: an engine
-    // record (non-empty provenance) or a `Pending` one, whose lifecycle `observe` owns; a record
-    // staged or acquired for this title AFTER another title blacklisted the hash (the engine
-    // filters candidates by the per-title blacklist only). A "Dead" entry doesn't count either.
-    // `fail_and_reacquire` blacklists a hash only once every delete of it has succeeded, so a
-    // record it keeps for a delete retry carries no entry, and this reaper can't drop it (mirror
-    // records included).
+    // the next pass records a still-present blacklisted torrent as only shown, as the loop below
+    // records one). The race adopts the record BEFORE staging blacklists the hash, so only a
+    // `Verified` record added directly that counts, no newer than its hash's newest blacklist
+    // entry, is a phantom, whatever titles it holds (several, or none). Left alone: a record DMM
+    // fetched or a `Pending` one, whose lifecycle `observe` owns; a record that is only shown,
+    // which is what this pass records for a blacklisted hash, and which a blacklisting in the
+    // second it was recorded must not undo; a record staged or acquired for this title AFTER
+    // another title blacklisted the hash (the engine filters candidates by the per-title blacklist
+    // only). A "Dead" entry doesn't count either. `fail_and_reacquire` blacklists a hash only once
+    // every delete of it has succeeded, so a record it keeps for a delete retry carries no entry,
+    // and this reaper can't drop it (mirror records included).
     // A NON-blacklisting staging rejection (unverifiable Accept, probe Defer, not cached, a partial
-    // or multi-season pack, ...) whose torrent a concurrent scan mirrored leaves an absent
-    // empty-provenance record behind. Until the daily `reap_absent_mirror_owned` drops it, its hash
-    // counts as owned for the title: it is not re-staged, and it sits in the title's upgrade
-    // baseline. Once it is reaped, a later upgrade pass can stage the candidate again.
-    let newest_rejection = if all_owned
+    // or multi-season pack, ...) whose torrent a concurrent scan mirrored leaves an absent record
+    // added directly behind. Until the daily `reap_absent_mirror_owned` drops it, its hash counts
+    // as owned for its titles: it is not re-staged, and it sits in their upgrade baseline. Once it
+    // is reaped, a later upgrade pass can stage the candidate again.
+    let newest_rejection = if records
         .iter()
         .any(|(h, _)| blacklisted.contains(&h.to_ascii_lowercase()))
     {
@@ -2369,25 +2428,26 @@ pub(crate) async fn record_mirror_owned(
     } else {
         HashMap::new()
     };
-    let phantoms: Vec<String> = all_owned
+    let phantoms: Vec<&str> = records
         .iter()
         .filter(|(h, rec)| {
             rec.origin == Origin::AddedDirectly
                 && rec.status == OwnedStatus::Verified
+                && rec.counts()
                 && newest_rejection
                     .get(&h.to_ascii_lowercase())
                     .is_some_and(|at| rec.added_at <= *at)
         })
-        .map(|(h, _)| h.clone())
+        .map(|(h, _)| h.as_str())
         .collect();
     if !phantoms.is_empty() {
         let mut reaped = 0;
         for h in &phantoms {
             // Count only records ACTUALLY removed; log (don't swallow) a transient store error so the
             // reaped count can't overstate what happened (retried next tick). `forget_owned` drops the
-            // record, its authoritative id and its slots in one transaction, so a failure leaves no
-            // slot serving the blacklisted torrent with no record behind it.
-            match store.forget_owned(h.clone()).await {
+            // record and its slots in one transaction, so a failure leaves no slot serving the
+            // blacklisted torrent with no record behind it.
+            match store.forget_owned(h.to_string()).await {
                 Ok(_) => reaped += 1,
                 Err(e) => warn!(
                     "mirror: failed to reap phantom owned record {} ({}); will retry",
@@ -2405,19 +2465,25 @@ pub(crate) async fn record_mirror_owned(
     // reconciler never re-acquired a listed movie, and `acquire` answered every episode of a listed
     // show with it (`monitor_episodes` then stopped asking). Earlier builds adopted such a torrent
     // (a lapsed TorBox entry, or one first seen with `files: null`); the loop below no longer does,
-    // and adopts it with real `provides` and quality once its files are back. Only a record that
-    // torrent alone explains: `Verified`, empty provenance, no quality and no `provides` (an engine
-    // record, or one that holds anything, is left alone).
+    // and adopts it with its files placed and each copy's quality once its files are back. Only a
+    // record that torrent alone explains: `Verified`, added directly, its files unread with no
+    // episodes and no quality, as the step to version 10 carried such a record over. A record DMM
+    // fetched, one with episodes or a quality, and one whose files are read are left alone: a list
+    // that comes back empty changes no placement (rule 16), so a lapsed TorBox entry keeps its
+    // record.
     let fileless: std::collections::HashSet<String> = current_data
         .iter()
         .filter(|shown| crate::vfs::emittable_video_files(&shown.info).is_empty())
         .map(|shown| shown.info.hash.to_ascii_lowercase())
         .collect();
-    for (h, rec) in &all_owned {
+    for (h, rec) in &records {
+        let unread_and_empty = matches!(
+            &rec.files,
+            Files::Unread { episodes, quality: None } if episodes.is_empty()
+        );
         if rec.status == OwnedStatus::Verified
             && rec.origin == Origin::AddedDirectly
-            && rec.quality.is_none()
-            && rec.provides.is_empty()
+            && unread_and_empty
             && fileless.contains(&h.to_ascii_lowercase())
         {
             match store.forget_owned(h.clone()).await {
@@ -2432,12 +2498,13 @@ pub(crate) async fn record_mirror_owned(
             }
         }
     }
-    // Records already owned with NO quality (mirrored before quality capture existed, or recorded
-    // `None` for being above the ceiling) get it re-derived from their file names, so the dedup pass
-    // that follows this one in the scan tick ranks them by what they really are.
+    // Copies with NO quality (mirrored before quality capture existed, recorded `None` for being
+    // above the ceiling, or carried by the step with none), and copies added directly with an axis
+    // an older parser left untagged, get their quality read from their file names, so the dedup
+    // pass that follows this one in the scan tick ranks them by what they really are.
     let infos: Vec<&crate::rd_client::TorrentInfo> =
         current_data.iter().map(|shown| &shown.info).collect();
-    backfill_owned_quality(store, prefs, &all_owned, &infos).await;
+    backfill_owned_quality(store, prefs, &records, &infos).await;
     let (mut recorded, mut recorded_shown_only, mut counting) = (0usize, 0usize, 0usize);
     'torrents: for shown in current_data {
         let info = &shown.info;
@@ -5476,6 +5543,23 @@ mod tests {
         );
     }
 
+    /// A settled film `tmdb_id` added directly, whose one file `path` is the film's copy and holds
+    /// `quality`.
+    fn film_added_directly(
+        tmdb_id: u64,
+        path: &str,
+        quality: Option<crate::release::QualitySummary>,
+    ) -> TorrentRecord {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        added_directly(
+            vec![film(tmdb_id, "Film", "2019")],
+            vec![crate::torrents::FileRecord {
+                quality,
+                ..film_file(path, 2_000_000_000, tmdb_id)
+            }],
+        )
+    }
+
     /// Before the parser read a resolution glued in by underscores (`_2160p_`), a mirror copy of
     /// `Movie_2019_2160p_UHD_BluRay_x265.mkv` was recorded at resolution 0 (unknown, the lowest) with
     /// its source tier read, and nothing re-derived a recorded quality: the upgrade engine would then
@@ -5487,48 +5571,29 @@ mod tests {
     /// flag through the heal, so the upgrade pass still replaces it.
     #[tokio::test]
     async fn backfill_owned_quality_heals_a_mirror_quality_left_untagged_by_an_older_parser() {
-        use crate::scraper::MediaKind;
         let store = Store::in_memory();
         let legacy = qs(0, 6_000, 1);
         let name = "Movie_2019_2160p_UHD_BluRay_x265.mkv";
-        let movie = |origin: Origin| OwnedRecord {
-            origin,
-            ..dedup_rec(MediaKind::Movie, 603, vec![], None)
+        let unchecked = crate::release::QualitySummary {
+            unverified: true,
+            ..legacy.clone()
         };
+        let mirror = film_added_directly(603, name, Some(legacy.clone()));
+        let engine = crate::torrents::fixtures::fetched(
+            &mirror.titles[0],
+            mirror.titles.clone(),
+            mirror.placed().unwrap().files,
+        );
         for (hash, rec) in [
-            (
-                "mir",
-                OwnedRecord {
-                    quality: Some(legacy.clone()),
-                    ..movie(Origin::AddedDirectly)
-                },
-            ),
-            (
-                "unchecked",
-                OwnedRecord {
-                    quality: Some(crate::release::QualitySummary {
-                        unverified: true,
-                        ..legacy.clone()
-                    }),
-                    ..movie(Origin::AddedDirectly)
-                },
-            ),
-            (
-                "eng",
-                OwnedRecord {
-                    quality: Some(legacy.clone()),
-                    ..movie(Origin::Fetched)
-                },
-            ),
+            ("mir", mirror.clone()),
+            ("unchecked", film_added_directly(603, name, Some(unchecked))),
+            ("eng", engine),
             (
                 "bare",
-                OwnedRecord {
-                    quality: Some(qs(0, 0, 1)),
-                    ..movie(Origin::AddedDirectly)
-                },
+                film_added_directly(603, "Some_Film.mkv", Some(qs(0, 0, 1))),
             ),
         ] {
-            store.put_owned(hash.into(), rec).await.unwrap();
+            store.put_torrent(hash.into(), rec).await.unwrap();
         }
         let info = |hash: &str, path: &str| crate::rd_client::TorrentInfo {
             hash: hash.into(),
@@ -5548,10 +5613,10 @@ mod tests {
             info("bare", "Some_Film.mkv"),
         ];
         let prefs = crate::config::AcquisitionConfig::default().prefs;
-        let owned = store.all_owned().await;
+        let records = store.all_torrents().await;
         let infos: Vec<&crate::rd_client::TorrentInfo> = infos.iter().collect();
         assert_eq!(
-            backfill_owned_quality(&store, &prefs, &owned, &infos).await,
+            backfill_owned_quality(&store, &prefs, &records, &infos).await,
             2
         );
         let unchecked = store
@@ -5591,33 +5656,26 @@ mod tests {
 
     /// Existing `quality: None` records (account-mirror copies recorded before their quality was
     /// derived, or recorded `None` for being above the ceiling) get their quality re-derived from
-    /// their torrent's representative file — so an over-ceiling copy is recognised as such instead
-    /// of reading as unknown-lowest. Only `Verified` records with no quality are filled (the heal of
-    /// an untagged mirror quality has its own test).
+    /// their copy's own file — so an over-ceiling copy is recognised as such instead of reading as
+    /// unknown-lowest. Only `Verified` records with no quality are filled (the heal of an untagged
+    /// mirror quality has its own test).
     #[tokio::test]
     async fn backfill_owned_quality_re_derives_missing_qualities_from_file_names() {
-        use crate::scraper::MediaKind;
         let store = Store::in_memory();
-        let base = dedup_rec(MediaKind::Movie, 1, vec![], None);
         let known = qs(720, 3_000, 5);
-        for (h, quality, status) in [
-            ("uhd", None, OwnedStatus::Verified),
-            ("web", None, OwnedStatus::Verified),
-            ("kept", Some(known.clone()), OwnedStatus::Verified),
-            ("pending", None, OwnedStatus::Pending),
-            ("nofile", None, OwnedStatus::Verified),
+        let (uhd, web) = ("Movie.2160p.BluRay.REMUX.mkv", "Movie.1080p.WEB-DL.mkv");
+        for (h, path, quality, status) in [
+            ("uhd", uhd, None, OwnedStatus::Verified),
+            ("web", web, None, OwnedStatus::Verified),
+            ("kept", uhd, Some(known.clone()), OwnedStatus::Verified),
+            ("pending", web, None, OwnedStatus::Pending),
+            ("nofile", web, None, OwnedStatus::Verified),
         ] {
-            store
-                .put_owned(
-                    h.into(),
-                    OwnedRecord {
-                        quality,
-                        status,
-                        ..base.clone()
-                    },
-                )
-                .await
-                .unwrap();
+            let rec = TorrentRecord {
+                status,
+                ..film_added_directly(1, path, quality)
+            };
+            store.put_torrent(h.into(), rec).await.unwrap();
         }
         let info = |hash: &str, path: &str| crate::rd_client::TorrentInfo {
             hash: hash.to_ascii_uppercase(),
@@ -5630,16 +5688,16 @@ mod tests {
             ..Default::default()
         };
         let infos = [
-            info("uhd", "Movie.2160p.BluRay.REMUX.mkv"),
-            info("web", "Movie.1080p.WEB-DL.mkv"),
-            info("kept", "Movie.2160p.BluRay.REMUX.mkv"),
-            info("pending", "Movie.1080p.WEB-DL.mkv"),
+            info("uhd", uhd),
+            info("web", web),
+            info("kept", uhd),
+            info("pending", web),
             // "nofile" has no listing entry → nothing known about it → left None.
         ];
         let prefs = crate::config::AcquisitionConfig::default().prefs;
-        let owned = store.all_owned().await;
+        let records = store.all_torrents().await;
         let infos: Vec<&crate::rd_client::TorrentInfo> = infos.iter().collect();
-        let n = backfill_owned_quality(&store, &prefs, &owned, &infos).await;
+        let n = backfill_owned_quality(&store, &prefs, &records, &infos).await;
         assert_eq!(n, 2);
         let q = |h: &str| {
             let store = store.clone();
@@ -5661,6 +5719,418 @@ mod tests {
             "a Pending record gets its quality from observe"
         );
         assert_eq!(q("nofile").await, None);
+    }
+
+    /// A listing of the torrent `hash` named `name` that holds `files`, each a path with its size,
+    /// every one selected.
+    fn listing_with(
+        hash: &str,
+        name: &str,
+        files: &[(&str, u64)],
+    ) -> crate::rd_client::TorrentInfo {
+        crate::rd_client::TorrentInfo {
+            hash: hash.into(),
+            filename: name.into(),
+            files: files
+                .iter()
+                .zip(0..)
+                .map(|(&(path, bytes), id)| crate::rd_client::TorrentFile {
+                    id,
+                    path: path.into(),
+                    bytes,
+                    selected: 1,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// The torrent listed as `info` as the scan shows it once `record` holds its files placed.
+    fn shown_as_recorded(
+        info: crate::rd_client::TorrentInfo,
+        record: &TorrentRecord,
+    ) -> ShownTorrent {
+        ShownTorrent {
+            placed: record.placed().expect("its files are read"),
+            fallback: crate::identification::fallback_metadata(&info),
+            info,
+        }
+    }
+
+    /// The quality `rec`, whose files are read, holds for its file `path`.
+    fn file_quality_of(rec: &TorrentRecord, path: &str) -> Option<crate::release::QualitySummary> {
+        let Files::Read(files) = &rec.files else {
+            panic!("its files stay read");
+        };
+        files
+            .iter()
+            .find(|f| f.path == path)
+            .unwrap_or_else(|| panic!("it holds {path}"))
+            .quality
+            .clone()
+    }
+
+    /// The quality the record of `hash` holds for its file `path`.
+    async fn file_quality(
+        store: &Store,
+        hash: &str,
+        path: &str,
+    ) -> Option<crate::release::QualitySummary> {
+        let rec = store.get_torrent(hash.into()).await.expect("recorded");
+        file_quality_of(&rec, path)
+    }
+
+    /// Rule 4: the backfill reads each copy of a torrent added directly from its own file, one file
+    /// at a time. In a hand-added set, a film with no quality takes the quality its own file name
+    /// gives, not that of the set's largest file, and a film whose quality left an axis untagged
+    /// that its own file name tags is healed. Another film's quality, and a file beside a film,
+    /// which is no copy, are left as they are.
+    #[tokio::test]
+    async fn a_copys_quality_is_healed_without_touching_the_other_films() {
+        use crate::torrents::fixtures::{added_directly, beside, film, film_file};
+        use crate::torrents::FileRecord;
+        let store = mirror_test_store();
+        let prefs = crate::config::AcquisitionConfig::default().prefs;
+        let quantum = "Bond/Quantum.of.Solace.2008.720p.WEB-DL.mkv";
+        let skyfall = "Bond/Skyfall_2012_2160p_UHD_BluRay_x265.mkv";
+        let dr_no = "Bond/Dr.No.1962.1080p.BluRay.x264.mkv";
+        let extras = "Bond/Skyfall.Extras.1080p.BluRay.mkv";
+        // Skyfall's quality as an older parser read it, and Dr. No's as `observe` recorded it,
+        // which its file name does not repeat.
+        let untagged = qs(0, 8_000, 1);
+        let recorded = qs(720, 3_000, 7);
+        let record = added_directly(
+            vec![
+                film(10764, "Quantum of Solace", "2008"),
+                film(37724, "Skyfall", "2012"),
+                film(646, "Dr. No", "1962"),
+            ],
+            vec![
+                film_file(quantum, 2_000_000_000, 10764),
+                FileRecord {
+                    quality: Some(untagged.clone()),
+                    ..film_file(skyfall, 60_000_000_000, 37724)
+                },
+                FileRecord {
+                    quality: Some(recorded.clone()),
+                    ..film_file(dr_no, 8_000_000_000, 646)
+                },
+                beside(extras, 1_000_000_000, MediaKind::Movie, 37724),
+            ],
+        );
+        store
+            .put_torrent("hset".into(), record.clone())
+            .await
+            .unwrap();
+        let info = listing_with(
+            "HSET",
+            "Bond Collection",
+            &[
+                (quantum, 2_000_000_000),
+                (skyfall, 60_000_000_000),
+                (dr_no, 8_000_000_000),
+                (extras, 1_000_000_000),
+            ],
+        );
+        let own = |i: usize| mirror_quality(&info, &info.files[i], &prefs);
+
+        mirror_pass(
+            &store,
+            &shown_as_recorded(info.clone(), &record),
+            crate::now_unix_secs(),
+        )
+        .await;
+
+        let filled = file_quality(&store, "hset", quantum)
+            .await
+            .expect("filled from its own file");
+        assert_eq!(filled, own(0));
+        assert_eq!(filled.resolution, 720, "not the set's largest file");
+        let healed = file_quality(&store, "hset", skyfall).await.expect("healed");
+        assert_eq!(healed, own(1));
+        assert_eq!(healed.resolution, 2160);
+        assert_eq!(
+            file_quality(&store, "hset", dr_no).await,
+            Some(recorded),
+            "a quality that tags both axes is never read again"
+        );
+        assert_eq!(
+            file_quality(&store, "hset", extras).await,
+            None,
+            "a file beside a film is no copy"
+        );
+    }
+
+    /// Rule 2 and ruling 24: a torrent DMM fetched, the replacement of a copy added directly among
+    /// them, holds the quality of the release it fetched, so the backfill never heals one of its
+    /// copies from its file name: one with an untagged axis keeps it. A copy of it with no quality
+    /// at all takes its own file's reading, as any copy with none does.
+    #[tokio::test]
+    async fn a_fetched_torrents_copies_are_never_healed_from_names() {
+        use crate::torrents::fixtures::{fetched, film, film_file};
+        use crate::torrents::FileRecord;
+        let store = mirror_test_store();
+        let prefs = crate::config::AcquisitionConfig::default().prefs;
+        let quantum = "Bond/Quantum.of.Solace.2008.720p.WEB-DL.mkv";
+        let skyfall = "Bond/Skyfall_2012_2160p_UHD_BluRay_x265.mkv";
+        let untagged = qs(0, 8_000, 1);
+        let quantum_title = film(10764, "Quantum of Solace", "2008");
+        let record = fetched(
+            &quantum_title,
+            vec![quantum_title.clone(), film(37724, "Skyfall", "2012")],
+            vec![
+                film_file(quantum, 2_000_000_000, 10764),
+                FileRecord {
+                    quality: Some(untagged.clone()),
+                    ..film_file(skyfall, 60_000_000_000, 37724)
+                },
+            ],
+        );
+        store
+            .put_torrent("hfetched".into(), record.clone())
+            .await
+            .unwrap();
+        let info = listing_with(
+            "hfetched",
+            "Bond Collection",
+            &[(quantum, 2_000_000_000), (skyfall, 60_000_000_000)],
+        );
+        let own = mirror_quality(&info, &info.files[0], &prefs);
+
+        mirror_pass(
+            &store,
+            &shown_as_recorded(info, &record),
+            crate::now_unix_secs(),
+        )
+        .await;
+
+        assert_eq!(
+            file_quality(&store, "hfetched", quantum).await,
+            Some(own),
+            "a copy with no quality takes its own file's reading"
+        );
+        assert_eq!(
+            file_quality(&store, "hfetched", skyfall).await,
+            Some(untagged)
+        );
+    }
+
+    /// Ruling 24: the step to version 10 places a fetched row's files with the row's quality, so a
+    /// row with a null quality gives a fetched copy whose files are read and hold none. The
+    /// backfill gives it its file's reading, so the upgrade engine does not take it for a copy of
+    /// unknown quality.
+    #[tokio::test]
+    async fn a_fetched_read_copy_with_no_quality_takes_its_files_reading() {
+        let store = mirror_test_store();
+        let prefs = crate::config::AcquisitionConfig::default().prefs;
+        let path = "Skyfall.2012.2160p.UHD.BluRay.x265/Skyfall.2012.2160p.UHD.BluRay.x265.mkv";
+        let info = listing_with(
+            "hrow",
+            "Skyfall.2012.2160p.UHD.BluRay.x265",
+            &[(path, 60_000_000_000)],
+        );
+        let request = AcquireRequest {
+            imdb_id: "tt1074638".into(),
+            tmdb_id: 37724,
+            kind: MediaKind::Movie,
+            season: None,
+            episode: None,
+            original_language: Some("en".into()),
+            spoken_languages: None,
+            metadata: MediaMetadata {
+                title: "Skyfall".into(),
+                year: Some("2012".into()),
+                media_type: MediaType::Movie,
+                external_id: Some("tmdb:37724".into()),
+            },
+        };
+        let row = serde_json::json!({
+            "request": request,
+            "provenance": {"entries": [{"Watchlist": {}}]},
+            "added_at": 1,
+            "status": "Verified",
+            "provides": [],
+            "quality": null,
+        });
+        let record = crate::schema_v10::convert_owned(&row, false, Some(&info)).expect("a record");
+        assert_eq!(record.origin, Origin::Fetched);
+        assert_eq!(file_quality_of(&record, path), None);
+        store
+            .put_torrent("hrow".into(), record.clone())
+            .await
+            .unwrap();
+
+        mirror_pass(
+            &store,
+            &shown_as_recorded(info.clone(), &record),
+            crate::now_unix_secs(),
+        )
+        .await;
+
+        let filled = file_quality(&store, "hrow", path)
+            .await
+            .expect("its file's reading");
+        assert_eq!(filled, mirror_quality(&info, &info.files[0], &prefs));
+        assert_eq!(filled.resolution, 2160);
+    }
+
+    /// Ruling 24: a fetched record whose files are unread and that has no quality, as the step
+    /// carries a version 9 row with no stored file list and a null quality, takes the reading of
+    /// its torrent's largest video file. Its untagged quality is never healed: only a torrent added
+    /// directly is.
+    #[tokio::test]
+    async fn a_fetched_unread_record_with_no_quality_is_filled_from_its_largest_file() {
+        use crate::torrents::fixtures::{fetched, film};
+        let store = mirror_test_store();
+        let prefs = crate::config::AcquisitionConfig::default().prefs;
+        let skyfall = film(37724, "Skyfall", "2012");
+        let unread = |quality: Option<crate::release::QualitySummary>| TorrentRecord {
+            files: Files::Unread {
+                episodes: Vec::new(),
+                quality,
+            },
+            ..fetched(&skyfall, vec![skyfall.clone()], vec![])
+        };
+        let untagged = qs(0, 8_000, 1);
+        store
+            .put_torrent("hnone".into(), unread(None))
+            .await
+            .unwrap();
+        store
+            .put_torrent("huntagged".into(), unread(Some(untagged.clone())))
+            .await
+            .unwrap();
+        let files = [
+            ("Skyfall_2012_2160p_UHD_BluRay_x265.mkv", 60_000_000_000),
+            ("Skyfall.Extras.720p.mkv", 1_000_000_000),
+        ];
+        let none_info = listing_with("hnone", "Skyfall", &files);
+        let untagged_info = listing_with("huntagged", "Skyfall", &files);
+        let tmdb = TmdbClient::offline().await;
+        let shown = [&none_info, &untagged_info].map(|info| ShownTorrent {
+            info: info.clone(),
+            placed: nothing_placed(),
+            fallback: crate::identification::fallback_metadata(info),
+        });
+
+        record_mirror_owned(
+            &store,
+            &tmdb,
+            &prefs,
+            &shown,
+            crate::now_unix_secs(),
+            &|| false,
+        )
+        .await;
+
+        let unread_quality = |rec: TorrentRecord| match rec.files {
+            Files::Unread { quality, .. } => quality,
+            Files::Read(_) => panic!("its files stay unread"),
+        };
+        let filled = unread_quality(store.get_torrent("hnone".into()).await.unwrap())
+            .expect("filled from the largest file");
+        assert_eq!(
+            filled,
+            mirror_quality(&none_info, &none_info.files[0], &prefs)
+        );
+        assert_eq!(filled.resolution, 2160);
+        assert_eq!(
+            unread_quality(store.get_torrent("huntagged".into()).await.unwrap()),
+            Some(untagged),
+            "a fetched quality is never healed"
+        );
+    }
+
+    /// Ruling 15 in the backfill: each file of a show's copy is read from its own name. In a show
+    /// added directly, an episode's file with no quality takes its reading, one whose quality an
+    /// older parser left untagged is healed, and one whose quality tags both axes is left alone,
+    /// as is a special beside the show while files of it sit on episodes. In a show none of whose
+    /// files is on an episode, here one DMM fetched, the files beside it are its copy, and each
+    /// with no quality takes its own reading.
+    #[tokio::test]
+    async fn each_file_of_a_show_copy_is_read_from_its_own_name() {
+        use crate::torrents::fixtures::{added_directly, beside, episode_file, fetched, show};
+        use crate::torrents::FileRecord;
+        let store = mirror_test_store();
+        let prefs = crate::config::AcquisitionConfig::default().prefs;
+        let (e01, e02, e03, special) = (
+            "BB/Breaking.Bad.S01E01.720p.WEB-DL.mkv",
+            "BB/Breaking_Bad_S01E02_2160p_UHD_BluRay.mkv",
+            "BB/Breaking.Bad.S01E03.1080p.BluRay.mkv",
+            "BB/Breaking.Bad.Special.1080p.BluRay.mkv",
+        );
+        let recorded = qs(480, 3_000, 2);
+        let pack = added_directly(
+            vec![show(1396, "Breaking Bad", "2008")],
+            vec![
+                episode_file(e01, 2_000_000_000, 1396, &[(1, 1)]),
+                FileRecord {
+                    quality: Some(qs(0, 8_000, 1)),
+                    ..episode_file(e02, 9_000_000_000, 1396, &[(1, 2)])
+                },
+                FileRecord {
+                    quality: Some(recorded.clone()),
+                    ..episode_file(e03, 3_000_000_000, 1396, &[(1, 3)])
+                },
+                beside(special, 1_000_000_000, MediaKind::Series, 1396),
+            ],
+        );
+        let (planet, mountains) = (
+            "PE2/Planet.Earth.II.Islands.1080p.BluRay.mkv",
+            "PE2/Planet.Earth.II.Mountains.2160p.WEB-DL.mkv",
+        );
+        let planet_earth = show(68595, "Planet Earth II", "2016");
+        let documentary = fetched(
+            &planet_earth,
+            vec![planet_earth.clone()],
+            vec![
+                beside(planet, 3_000_000_000, MediaKind::Series, 68595),
+                beside(mountains, 2_000_000_000, MediaKind::Series, 68595),
+            ],
+        );
+        store
+            .put_torrent("hpack".into(), pack.clone())
+            .await
+            .unwrap();
+        store
+            .put_torrent("hdoc".into(), documentary.clone())
+            .await
+            .unwrap();
+        let pack_info = listing_with(
+            "hpack",
+            "Breaking Bad S01",
+            &[
+                (e01, 2_000_000_000),
+                (e02, 9_000_000_000),
+                (e03, 3_000_000_000),
+                (special, 1_000_000_000),
+            ],
+        );
+        let doc_info = listing_with(
+            "hdoc",
+            "Planet Earth II",
+            &[(planet, 3_000_000_000), (mountains, 2_000_000_000)],
+        );
+        let records = store.all_torrents().await;
+
+        backfill_owned_quality(&store, &prefs, &records, &[&pack_info, &doc_info]).await;
+
+        let own = |info: &crate::rd_client::TorrentInfo, i: usize| {
+            Some(mirror_quality(info, &info.files[i], &prefs))
+        };
+        assert_eq!(file_quality(&store, "hpack", e01).await, own(&pack_info, 0));
+        let healed = file_quality(&store, "hpack", e02).await.expect("healed");
+        assert_eq!(Some(healed.clone()), own(&pack_info, 1));
+        assert_eq!(healed.resolution, 2160);
+        assert_eq!(file_quality(&store, "hpack", e03).await, Some(recorded));
+        assert_eq!(
+            file_quality(&store, "hpack", special).await,
+            None,
+            "a special beside a show that has episode files is no copy"
+        );
+        for (i, path) in [planet, mountains].into_iter().enumerate() {
+            assert_eq!(file_quality(&store, "hdoc", path).await, own(&doc_info, i));
+        }
     }
 
     /// The scan loop's account-mirror pass runs the backfill over the identified torrents, so an
@@ -5705,37 +6175,74 @@ mod tests {
         assert!(!crate::release::is_unknown_quality(&q, 1080));
     }
 
+    /// The same for a mirror record whose files are read: its film's copy, which has no quality,
+    /// gets its file's reading in the mirror pass.
+    #[tokio::test]
+    async fn record_mirror_owned_backfills_a_read_mirror_record_without_quality() {
+        let store = Store::in_memory();
+        let path = "The.Matrix.1999.2160p.UHD.BluRay.REMUX.mkv";
+        let record = film_added_directly(603, path, None);
+        store
+            .put_torrent("mir".into(), record.clone())
+            .await
+            .unwrap();
+        let info = listing_with("MIR", "", &[(path, 60_000_000_000)]);
+        mirror_pass(
+            &store,
+            &shown_as_recorded(info, &record),
+            crate::now_unix_secs(),
+        )
+        .await;
+        let q = store
+            .get_owned("mir".into())
+            .await
+            .unwrap()
+            .quality
+            .expect("backfilled");
+        assert_eq!(q.resolution, 2160);
+        assert!(!crate::release::is_unknown_quality(&q, 1080));
+    }
+
     /// A listed torrent whose cached info lists no video file (a lapsed TorBox entry, or one first
     /// seen with `files: null`) is never mirrored: nothing can be played from it, yet its record
     /// counted its title as owned and available, so a listed movie was never re-acquired and every
-    /// episode of a listed show was answered with it. Such a record an earlier build wrote is
-    /// dropped; an engine record of a fileless torrent, and a mirror record holding anything, are
-    /// left alone.
+    /// episode of a listed show was answered with it. Such a record an earlier build wrote, which
+    /// the step to version 10 carried over with its files unread, is dropped; an engine record of a
+    /// fileless torrent, a mirror record holding anything, and one whose files are read, which a
+    /// list that comes back empty leaves as it is (rule 16), are left alone.
     #[tokio::test]
     async fn record_mirror_owned_never_records_a_torrent_with_no_video_file() {
-        use crate::scraper::MediaKind;
+        use crate::torrents::fixtures::{added_directly, fetched, film};
         let store = Store::in_memory();
-        // An earlier build's mirror record of a fileless torrent.
-        store
-            .put_owned("old".into(), dedup_rec(MediaKind::Movie, 604, vec![], None))
-            .await
-            .unwrap();
-        // An engine record, and a mirror record with a quality, of fileless torrents.
-        store
-            .put_owned(
-                "eng".into(),
-                OwnedRecord {
-                    origin: Origin::Fetched,
-                    ..dedup_rec(MediaKind::Movie, 605, vec![], None)
+        let unread =
+            |rec: TorrentRecord, quality: Option<crate::release::QualitySummary>| TorrentRecord {
+                files: Files::Unread {
+                    episodes: Vec::new(),
+                    quality,
                 },
-            )
+                ..rec
+            };
+        // An earlier build's mirror record of a fileless torrent.
+        let old = added_directly(vec![film(604, "T", "2004")], vec![]);
+        store
+            .put_torrent("old".into(), unread(old, None))
+            .await
+            .unwrap();
+        // An engine record, a mirror record with a quality, and a mirror record whose files are
+        // read, of fileless torrents.
+        let title = film(605, "T", "2005");
+        let eng = fetched(&title, vec![title.clone()], vec![]);
+        store
+            .put_torrent("eng".into(), unread(eng, None))
+            .await
+            .unwrap();
+        let known = added_directly(vec![film(606, "T", "2006")], vec![]);
+        store
+            .put_torrent("known".into(), unread(known, Some(qs(1080, 3_000, 10))))
             .await
             .unwrap();
         store
-            .put_owned(
-                "known".into(),
-                dedup_rec(MediaKind::Movie, 606, vec![], Some(10)),
-            )
+            .put_torrent("read".into(), film_added_directly(607, "T.mkv", None))
             .await
             .unwrap();
         let fileless = |hash: &str, tmdb: u64, media_type: MediaType| {
@@ -5760,6 +6267,7 @@ mod tests {
             fileless("old", 604, MediaType::Movie),
             fileless("eng", 605, MediaType::Movie),
             fileless("known", 606, MediaType::Movie),
+            fileless("read", 607, MediaType::Movie),
         ];
         let tmdb = TmdbClient::offline().await;
         let prefs = crate::config::AcquisitionConfig::default().prefs;
@@ -5770,7 +6278,7 @@ mod tests {
                 "{h} has no record"
             );
         }
-        for h in ["eng", "known"] {
+        for h in ["eng", "known", "read"] {
             assert!(store.get_owned(h.into()).await.is_some(), "{h} is kept");
         }
         // So a listed film whose only copy in the listing is that torrent is acquired.
@@ -6213,36 +6721,42 @@ mod tests {
         }
     }
 
-    fn imdb_backfill_record(tmdb_id: u64, imdb: &str, status: OwnedStatus) -> OwnedRecord {
-        OwnedRecord {
-            request: AcquireRequest {
-                imdb_id: imdb.into(),
-                tmdb_id,
-                kind: MediaKind::Movie,
-                season: None,
-                episode: None,
-                original_language: None,
-                spoken_languages: None,
-                metadata: mirror_movie("x", tmdb_id).1,
-            },
-            origin: Origin::AddedDirectly,
-            added_at: 1,
+    /// A film `tmdb_id` added directly, its file read, whose IMDB id is `imdb` (empty: unknown).
+    fn imdb_backfill_record(tmdb_id: u64, imdb: &str, status: OwnedStatus) -> TorrentRecord {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        TorrentRecord {
             status,
-            provides: vec![],
-            quality: None,
+            ..added_directly(
+                vec![HeldTitle {
+                    imdb_id: imdb.into(),
+                    ..film(tmdb_id, "Film", "1999")
+                }],
+                vec![film_file("Film (1999).mkv", 100, tmdb_id)],
+            )
         }
     }
 
     /// The daily backfill fills the empty IMDB id of a present `Verified` record (one lookup per
-    /// title), leaves a recorded id, an absent hash and a `Pending` record alone, skips a title TMDB
-    /// definitively doesn't know (a 4xx) and carries on past it.
+    /// title), leaves a recorded id alone, looks up no title that only an absent hash or a
+    /// `Pending` record holds, skips a title TMDB definitively doesn't know (a 4xx) and carries on
+    /// past it.
     #[tokio::test]
     async fn backfill_missing_imdb_ids_fills_present_verified_records() {
         use crate::test_loopback::routes::{spawn, Reply};
-        let server = spawn(vec![(
-            "/movie/603/external_ids?api_key=k",
-            Reply::json(r#"{"imdb_id":"tt0133093"}"#),
-        )])
+        let server = spawn(vec![
+            (
+                "/movie/603/external_ids?api_key=k",
+                Reply::json(r#"{"imdb_id":"tt0133093"}"#),
+            ),
+            (
+                "/movie/604/external_ids?api_key=k",
+                Reply::json(r#"{"imdb_id":"tt0000604"}"#),
+            ),
+            (
+                "/movie/605/external_ids?api_key=k",
+                Reply::json(r#"{"imdb_id":"tt0000605"}"#),
+            ),
+        ])
         .await; // tmdb 700 has no route: a 404, i.e. permanent
         let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
         let store = mirror_test_store();
@@ -6250,12 +6764,12 @@ mod tests {
             ("a404", 700, "", OwnedStatus::Verified),
             ("bmirror", 603, "", OwnedStatus::Verified),
             ("cmirror", 603, "", OwnedStatus::Verified),
-            ("dabsent", 603, "", OwnedStatus::Verified),
-            ("epending", 603, "", OwnedStatus::Pending),
+            ("dabsent", 604, "", OwnedStatus::Verified),
+            ("epending", 605, "", OwnedStatus::Pending),
             ("fknown", 603, "tt5", OwnedStatus::Verified),
         ] {
             store
-                .put_owned(h.into(), imdb_backfill_record(tmdb_id, imdb, status))
+                .put_torrent(h.into(), imdb_backfill_record(tmdb_id, imdb, status))
                 .await
                 .unwrap();
         }
@@ -6275,6 +6789,8 @@ mod tests {
             1,
             "one lookup per title"
         );
+        assert_eq!(server.hits("/movie/604/external_ids"), 0);
+        assert_eq!(server.hits("/movie/605/external_ids"), 0);
         let imdb = |h: &str| {
             let store = store.clone();
             let h = h.to_string();
@@ -6315,14 +6831,14 @@ mod tests {
         let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
         let store = mirror_test_store();
         store
-            .put_owned(
+            .put_torrent(
                 "aoutage".into(),
                 imdb_backfill_record(800, "", OwnedStatus::Verified),
             )
             .await
             .unwrap();
         store
-            .put_owned(
+            .put_torrent(
                 "blater".into(),
                 imdb_backfill_record(603, "", OwnedStatus::Verified),
             )
@@ -6374,7 +6890,7 @@ mod tests {
         let store = mirror_test_store();
         for (hash, tmdb_id) in [("afirst", 603), ("bsecond", 604)] {
             store
-                .put_owned(
+                .put_torrent(
                     hash.into(),
                     imdb_backfill_record(tmdb_id, "", OwnedStatus::Verified),
                 )
@@ -6401,6 +6917,131 @@ mod tests {
                 .imdb_id,
             ""
         );
+    }
+
+    /// The daily backfill fills the empty IMDB id of every title a set holds, not only its first,
+    /// with one lookup per title: an id it finds goes to every torrent that holds the title. A
+    /// title whose id is known is not looked up.
+    #[tokio::test]
+    async fn a_missing_imdb_id_is_filled_for_each_title_of_a_set() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let server = spawn(vec![
+            (
+                "/movie/37724/external_ids?api_key=k",
+                Reply::json(r#"{"imdb_id":"tt1074638"}"#),
+            ),
+            (
+                "/movie/10764/external_ids?api_key=k",
+                Reply::json(r#"{"imdb_id":"tt0830515"}"#),
+            ),
+        ])
+        .await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let store = mirror_test_store();
+        let unknown = |tmdb_id: u64, title: &str, year: &str| HeldTitle {
+            imdb_id: String::new(),
+            ..film(tmdb_id, title, year)
+        };
+        let set = added_directly(
+            vec![
+                unknown(37724, "Skyfall", "2012"),
+                unknown(10764, "Quantum of Solace", "2008"),
+                film(646, "Dr. No", "1962"),
+            ],
+            vec![
+                film_file("Bond/Skyfall.mkv", 9_000_000_000, 37724),
+                film_file("Bond/Quantum.of.Solace.mkv", 7_000_000_000, 10764),
+                film_file("Bond/Dr.No.mkv", 5_000_000_000, 646),
+            ],
+        );
+        let single = added_directly(
+            vec![unknown(10764, "Quantum of Solace", "2008")],
+            vec![film_file("Quantum.of.Solace.mkv", 7_000_000_000, 10764)],
+        );
+        store.put_torrent("hset".into(), set).await.unwrap();
+        store.put_torrent("hsingle".into(), single).await.unwrap();
+        let present: std::collections::HashSet<String> =
+            ["hset".to_string(), "hsingle".to_string()].into();
+
+        assert_eq!(
+            backfill_missing_imdb_ids(&store, &tmdb, &present, || false).await,
+            3,
+            "two titles of the set, and the single copy"
+        );
+
+        assert_eq!(server.hits("/movie/37724/external_ids"), 1);
+        assert_eq!(server.hits("/movie/10764/external_ids"), 1);
+        assert_eq!(server.hits("/movie/646/external_ids"), 0);
+        let imdb_ids = |rec: TorrentRecord| -> Vec<(u64, String)> {
+            rec.titles
+                .into_iter()
+                .map(|t| (t.tmdb_id, t.imdb_id))
+                .collect()
+        };
+        assert_eq!(
+            imdb_ids(store.get_torrent("hset".into()).await.unwrap()),
+            [
+                (37724, "tt1074638".to_string()),
+                (10764, "tt0830515".to_string()),
+                (646, "tt0000646".to_string()),
+            ]
+        );
+        assert_eq!(
+            imdb_ids(store.get_torrent("hsingle".into()).await.unwrap()),
+            [(10764, "tt0830515".to_string())]
+        );
+    }
+
+    /// An IMDB id the daily backfill finds goes to every record that holds the title with an empty
+    /// one. A record whose torrent has left the listing, a `Pending` one and one that is only
+    /// shown get it too, though none of them has the title looked up.
+    #[tokio::test]
+    async fn an_imdb_id_found_goes_to_every_record_that_holds_the_title() {
+        use crate::test_loopback::routes::{spawn, Reply};
+        let server = spawn(vec![(
+            "/movie/603/external_ids?api_key=k",
+            Reply::json(r#"{"imdb_id":"tt0133093"}"#),
+        )])
+        .await;
+        let tmdb = TmdbClient::with_base_url("k".into(), server.base_url.clone()).unwrap();
+        let store = mirror_test_store();
+        let shown_only = TorrentRecord {
+            shown_only: true,
+            ..imdb_backfill_record(603, "", OwnedStatus::Verified)
+        };
+        for (hash, rec) in [
+            (
+                "alisted",
+                imdb_backfill_record(603, "", OwnedStatus::Verified),
+            ),
+            (
+                "babsent",
+                imdb_backfill_record(603, "", OwnedStatus::Verified),
+            ),
+            (
+                "cpending",
+                imdb_backfill_record(603, "", OwnedStatus::Pending),
+            ),
+            ("dshown", shown_only),
+        ] {
+            store.put_torrent(hash.into(), rec).await.unwrap();
+        }
+        let present: std::collections::HashSet<String> = ["alisted", "cpending", "dshown"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        assert_eq!(
+            backfill_missing_imdb_ids(&store, &tmdb, &present, || false).await,
+            4
+        );
+
+        assert_eq!(server.hits("/movie/603/external_ids"), 1);
+        for hash in ["alisted", "babsent", "cpending", "dshown"] {
+            let rec = store.get_torrent(hash.into()).await.unwrap();
+            assert_eq!(rec.titles[0].imdb_id, "tt0133093", "{hash}");
+        }
     }
 
     #[tokio::test]
@@ -6580,59 +7221,63 @@ mod tests {
 
     #[tokio::test]
     async fn record_mirror_owned_reaps_blacklisted_phantom_mirror_records() {
-        use crate::scraper::MediaKind;
-        use crate::store::{AcquireRequest, OwnedRecord, OwnedStatus, Store};
-        use crate::vfs::{MediaMetadata, MediaType};
+        use crate::torrents::fixtures::{added_directly, fetched, unplaced};
         let store = Store::in_memory();
         let tmdb = TmdbClient::offline().await;
-        let rec = |origin: Origin| OwnedRecord {
-            request: AcquireRequest {
-                imdb_id: String::new(),
-                tmdb_id: 603,
-                kind: MediaKind::Movie,
-                season: None,
-                episode: None,
-                original_language: None,
-                spoken_languages: Some(vec![]),
-                metadata: MediaMetadata {
-                    title: "Movie".into(),
-                    year: None,
-                    media_type: MediaType::Movie,
-                    external_id: Some("tmdb:603".into()),
-                },
-            },
-            origin,
-            added_at: 1,
-            status: OwnedStatus::Verified,
-            provides: vec![],
-            quality: None,
-        };
-        // A phantom: a MIRROR (empty-provenance) owned record whose hash is blacklisted (e.g. left by
-        // a staging-reject race). Must be reaped.
+        let adopted_at_1 = |rec: TorrentRecord| TorrentRecord { added_at: 1, ..rec };
+        // A phantom: a MIRROR record (added directly) whose hash is blacklisted (e.g. left by a
+        // staging-reject race), here a set. Must be reaped, as must one that holds no title.
         store
-            .put_owned("phantom".into(), rec(Origin::AddedDirectly))
+            .put_torrent("phantom".into(), adopted_at_1(bond_set_added_directly()))
             .await
             .unwrap();
         store
-            .blacklist_add(
-                crate::scraper::MediaKind::Movie,
-                999,
-                "phantom".into(),
-                "WrongTitle",
-                1,
+            .put_torrent(
+                "unplaced".into(),
+                adopted_at_1(added_directly(
+                    vec![],
+                    vec![unplaced("Home.Video.mkv", 300)],
+                )),
             )
             .await
             .unwrap();
-        // An ENGINE record (non-empty provenance) that is also blacklisted must NOT be reaped — its
-        // lifecycle belongs to `fail_and_reacquire` (which may keep it for a delete-retry).
+        // A record that is only shown is what the mirror records for a blacklisted hash: kept,
+        // even when it was recorded in the second of the blacklisting.
+        let shown_only = TorrentRecord {
+            shown_only: true,
+            ..adopted_at_1(bond_set_added_directly())
+        };
         store
-            .put_owned("engine".into(), rec(Origin::Fetched))
+            .put_torrent("shown".into(), shown_only.clone())
+            .await
+            .unwrap();
+        for hash in ["phantom", "unplaced", "shown"] {
+            store
+                .blacklist_add(
+                    crate::scraper::MediaKind::Movie,
+                    999,
+                    hash.into(),
+                    "WrongTitle",
+                    1,
+                )
+                .await
+                .unwrap();
+        }
+        // An ENGINE record (fetched) that is also blacklisted must NOT be reaped — its lifecycle
+        // belongs to `fail_and_reacquire` (which may keep it for a delete-retry).
+        let set = bond_set_added_directly().placed().unwrap();
+        let skyfall = set.titles[0].clone();
+        store
+            .put_torrent(
+                "engine".into(),
+                adopted_at_1(fetched(&skyfall, set.titles, set.files)),
+            )
             .await
             .unwrap();
         store
             .blacklist_add(
                 crate::scraper::MediaKind::Movie,
-                603,
+                37724,
                 "engine".into(),
                 "BadAudio",
                 1,
@@ -6641,21 +7286,25 @@ mod tests {
             .unwrap();
 
         let prefs = crate::config::AcquisitionConfig::default().prefs;
-        // No present torrents — the reaper runs over the owned table regardless of current_data.
+        // No present torrents — the reaper runs over the records regardless of current_data.
         mirror_pass_new_titles(&store, &tmdb, &prefs, &[], crate::now_unix_secs()).await;
 
         assert!(
             store.get_owned("phantom".into()).await.is_none(),
-            "a blacklisted mirror (empty-provenance) phantom record must be reaped"
+            "a blacklisted mirror phantom record (added directly) must be reaped"
         );
+        for hash in ["phantom", "unplaced"] {
+            assert_eq!(store.get_torrent(hash.into()).await, None, "{hash}");
+        }
         assert!(
             store.get_owned("engine".into()).await.is_some(),
             "a blacklisted ENGINE record must be left for fail_and_reacquire to manage"
         );
+        assert_eq!(store.get_torrent("shown".into()).await, Some(shown_only));
     }
 
     /// The phantom reaper only undoes the staging race it exists for (the mirror adopting a torrent
-    /// that staging then blacklists): an empty-provenance record written AFTER its hash was
+    /// that staging then blacklists): a record added directly written AFTER its hash was
     /// blacklisted elsewhere, a `Pending` one, and one whose hash has only a "Dead" entry (newer
     /// than the record) are all left alone. (A dead copy `observe` keeps for a delete retry has no
     /// entry at all: `a_dead_mirror_copy_kept_for_a_delete_retry_survives_the_mirror_pass`.)
@@ -6663,30 +7312,32 @@ mod tests {
     async fn record_mirror_owned_reaps_only_records_adopted_before_their_blacklisting() {
         let store = Store::in_memory();
         let tmdb = TmdbClient::offline().await;
-        let mirror = || Origin::AddedDirectly;
-        // Staged for this title (added_at 100) long after another title blacklisted the hash (50).
-        let staged = OwnedRecord {
-            added_at: 100,
-            ..reaper_rec(603, mirror())
+        let adopted_at = |added_at: u64, tmdb_id: u64| TorrentRecord {
+            added_at,
+            ..film_added_directly(tmdb_id, "Movie.mkv", None)
         };
-        store.put_owned("staged".into(), staged).await.unwrap();
+        // Staged for this title (added_at 100) long after another title blacklisted the hash (50).
+        store
+            .put_torrent("staged".into(), adopted_at(100, 603))
+            .await
+            .unwrap();
         store
             .blacklist_add(MediaKind::Movie, 999, "staged".into(), "WrongTitle", 50)
             .await
             .unwrap();
         // A Pending re-acquisition (observe settles it), its hash blacklisted after it was added.
-        let pending = OwnedRecord {
+        let pending = TorrentRecord {
             status: OwnedStatus::Pending,
-            ..reaper_rec(604, mirror())
+            ..adopted_at(1, 604)
         };
-        store.put_owned("pending".into(), pending).await.unwrap();
+        store.put_torrent("pending".into(), pending).await.unwrap();
         store
             .blacklist_add(MediaKind::Movie, 999, "pending".into(), "WrongTitle", 5)
             .await
             .unwrap();
         // The race itself: adopted (added_at 1), then blacklisted by staging (at 1). Reaped.
         store
-            .put_owned("phantom".into(), reaper_rec(605, mirror()))
+            .put_torrent("phantom".into(), adopted_at(1, 605))
             .await
             .unwrap();
         store
@@ -6695,7 +7346,7 @@ mod tests {
             .unwrap();
         // A "Dead" entry newer than the record doesn't count: kept.
         store
-            .put_owned("dead".into(), reaper_rec(606, mirror()))
+            .put_torrent("dead".into(), adopted_at(1, 606))
             .await
             .unwrap();
         store
@@ -6940,38 +7591,59 @@ mod tests {
         }
     }
 
+    /// A settled film `tmdb` whose file is read, of `origin`, for the reaper tests.
+    fn reaper_record(tmdb: u64, origin: Origin) -> TorrentRecord {
+        let rec = film_added_directly(tmdb, "Movie.mkv", None);
+        match origin {
+            Origin::AddedDirectly => rec,
+            Origin::Fetched => crate::torrents::fixtures::fetched(
+                &rec.titles[0],
+                rec.titles.clone(),
+                rec.placed().unwrap().files,
+            ),
+        }
+    }
+
     #[test]
     fn absent_mirror_records_to_reap_only_reaps_verified_empty_provenance_absent() {
-        let mirror_absent = reaper_rec(1, Origin::AddedDirectly);
-        let mirror_present = reaper_rec(2, Origin::AddedDirectly);
-        let mut mirror_pending = reaper_rec(3, Origin::AddedDirectly);
-        mirror_pending.status = OwnedStatus::Pending; // observe owns absent Pending records
-        let engine_absent = reaper_rec(4, Origin::Fetched); // provenance → not a mirror
-        let owned = vec![
+        let mirror_absent = reaper_record(1, Origin::AddedDirectly);
+        let mirror_present = reaper_record(2, Origin::AddedDirectly);
+        let mut mirror_pending = reaper_record(3, Origin::AddedDirectly);
+        // `observe` owns absent Pending records.
+        mirror_pending.status = OwnedStatus::Pending;
+        // Fetched: not a mirror record.
+        let engine_absent = reaper_record(4, Origin::Fetched);
+        // A record added directly of which nothing could be placed holds no title (rule 7).
+        let nothing_absent = crate::torrents::fixtures::added_directly(
+            vec![],
+            vec![crate::torrents::fixtures::unplaced("Home.Video.mkv", 300)],
+        );
+        let records = vec![
             ("aaa".to_string(), mirror_absent),
             ("BBB".to_string(), mirror_present),
             ("ccc".to_string(), mirror_pending),
             ("ddd".to_string(), engine_absent),
+            ("eee".to_string(), nothing_absent),
         ];
         let present: std::collections::HashSet<String> = ["bbb".to_string()].into_iter().collect();
-        let reap = absent_mirror_records_to_reap(&owned, &present, false);
+        let reap = absent_mirror_records_to_reap(&records, &present, false);
         assert_eq!(
             reap,
-            vec!["aaa".to_string()],
-            "only a Verified empty-provenance record absent from the listing is reaped \
-             (present mirror, Pending mirror, and engine records are all kept)"
+            vec!["aaa".to_string(), "eee".to_string()],
+            "only a Verified record added directly absent from the listing is reaped \
+             (present mirror, Pending mirror, and engine records are all kept), whatever it holds"
         );
         // A wholesale-empty listing is untrustworthy: reap nothing.
-        assert!(absent_mirror_records_to_reap(&owned, &Default::default(), true).is_empty());
+        assert!(absent_mirror_records_to_reap(&records, &Default::default(), true).is_empty());
     }
 
     #[tokio::test]
     async fn reap_absent_mirror_owned_drops_dangling_records_and_cleans_selection() {
         use crate::store::{SelectionEntry, Store};
         let store = Store::in_memory();
-        // An absent mirror record (empty provenance) with a selection entry → fully reaped.
+        // An absent mirror record (added directly) with a selection entry → fully reaped.
         store
-            .put_owned("gone".into(), reaper_rec(10, Origin::AddedDirectly))
+            .put_torrent("gone".into(), reaper_record(10, Origin::AddedDirectly))
             .await
             .unwrap();
         store
@@ -6986,11 +7658,11 @@ mod tests {
             .unwrap();
         // A present mirror record and an absent ENGINE record must both be kept.
         store
-            .put_owned("here".into(), reaper_rec(11, Origin::AddedDirectly))
+            .put_torrent("here".into(), reaper_record(11, Origin::AddedDirectly))
             .await
             .unwrap();
         store
-            .put_owned("eng".into(), reaper_rec(12, Origin::Fetched))
+            .put_torrent("eng".into(), reaper_record(12, Origin::Fetched))
             .await
             .unwrap();
 
@@ -7016,6 +7688,109 @@ mod tests {
         );
         assert!(store.get_owned("here".into()).await.is_some());
         assert!(store.get_owned("eng".into()).await.is_some());
+    }
+
+    /// Bond's two films as a set added directly, each film's file placed.
+    fn bond_set_added_directly() -> TorrentRecord {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        added_directly(
+            vec![
+                film(37724, "Skyfall", "2012"),
+                film(10764, "Quantum of Solace", "2008"),
+            ],
+            vec![
+                film_file("Bond/Skyfall.mkv", 9_000_000_000, 37724),
+                film_file("Bond/Quantum.of.Solace.mkv", 7_000_000_000, 10764),
+            ],
+        )
+    }
+
+    /// The absent-record reaper forgets a hand-added set that has left the listing as one record,
+    /// once, with the slot of each film it served; a set still listed, and one DMM fetched, stay.
+    #[tokio::test]
+    async fn an_absent_hand_added_set_is_reaped_whole() {
+        use crate::store::SelectionEntry;
+        let store = mirror_test_store();
+        store
+            .put_torrent("hgone".into(), bond_set_added_directly())
+            .await
+            .unwrap();
+        for (tmdb_id, path) in [
+            (37724, "Bond/Skyfall.mkv"),
+            (10764, "Bond/Quantum.of.Solace.mkv"),
+        ] {
+            store
+                .put_selection(
+                    crate::store::movie_slot(tmdb_id),
+                    SelectionEntry {
+                        hash: "hgone".into(),
+                        file_path: path.into(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .put_torrent("hhere".into(), bond_set_added_directly())
+            .await
+            .unwrap();
+        let set = bond_set_added_directly().placed().unwrap();
+        let skyfall = set.titles[0].clone();
+        let fetched = crate::torrents::fixtures::fetched(&skyfall, set.titles, set.files);
+        store.put_torrent("hfetched".into(), fetched).await.unwrap();
+        let present: std::collections::HashSet<String> = ["hhere".to_string()].into();
+
+        let confirmed = absent_mirror_hashes(&store, &present, false).await;
+        assert_eq!(confirmed, ["hgone".to_string()].into());
+        assert_eq!(
+            reap_absent_mirror_owned(&store, &present, false, &confirmed).await,
+            1,
+            "one torrent, one record"
+        );
+
+        assert_eq!(store.get_torrent("hgone".into()).await, None);
+        for tmdb_id in [37724, 10764] {
+            assert_eq!(
+                store.get_selection(crate::store::movie_slot(tmdb_id)).await,
+                None,
+                "{tmdb_id}"
+            );
+        }
+        assert!(store.get_torrent("hhere".into()).await.is_some());
+        assert!(store.get_torrent("hfetched".into()).await.is_some());
+    }
+
+    /// A record that is only shown (rule 7) counts for nothing, yet it is a record of the torrent:
+    /// the absent-record reaper forgets it once two trusted listings in a row lack its torrent. A
+    /// listing that still shows the torrent, or a wholesale-empty one, notes nothing.
+    #[tokio::test]
+    async fn a_record_that_is_only_shown_goes_when_its_torrent_does() {
+        let store = mirror_test_store();
+        let shown_only = TorrentRecord {
+            shown_only: true,
+            ..bond_set_added_directly()
+        };
+        store
+            .put_torrent("hshown".into(), shown_only)
+            .await
+            .unwrap();
+        let listed: std::collections::HashSet<String> = ["hshown".to_string()].into();
+        let gone = std::collections::HashSet::new();
+
+        assert!(absent_mirror_hashes(&store, &listed, false)
+            .await
+            .is_empty());
+        assert!(
+            absent_mirror_hashes(&store, &gone, true).await.is_empty(),
+            "a wholesale-empty listing notes nothing"
+        );
+        let confirmed = absent_mirror_hashes(&store, &gone, false).await;
+        assert_eq!(confirmed, ["hshown".to_string()].into());
+        assert_eq!(
+            reap_absent_mirror_owned(&store, &gone, false, &confirmed).await,
+            1
+        );
+        assert_eq!(store.get_torrent("hshown".into()).await, None);
     }
 
     // ── plan_dedup (pure) ─────────────────────────────────────────────────────

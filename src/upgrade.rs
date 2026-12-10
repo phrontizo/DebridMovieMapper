@@ -161,30 +161,32 @@ where
     let budget = app.config.upgrade.budget_per_tick.map(|b| b as usize);
     let idle_window = Duration::from_secs(app.config.upgrade.idle_secs);
 
-    // Re-derive the quality of owned records that have NONE from their file names (the persisted
-    // identifications) BEFORE ranking anything. A record without a quality is unknown — the lowest —
-    // and is upgraded as such; but a copy whose file name shows a resolution above the ceiling must
-    // never be mistaken for unknown (it stays under the corrective-downgrade rules), so its quality
-    // has to be known first. The same backfill heals an account-mirror record (empty provenance)
-    // whose recorded quality leaves a resolution or source tier untagged that its file names now
-    // tag, so a 2160p copy an older parser recorded at resolution 0 isn't replaced as unknown-lowest.
+    // Re-derive the quality of copies that have NONE from their file names (the persisted
+    // listings), whatever their origin and whether or not their files are read, BEFORE ranking
+    // anything. A copy without a quality is unknown — the lowest — and is upgraded as such; but a
+    // copy whose file name shows a resolution above the ceiling must never be mistaken for unknown
+    // (it stays under the corrective-downgrade rules), so its quality has to be known first. The
+    // same backfill heals a copy added directly whose recorded quality leaves a resolution or
+    // source tier untagged that its file names now tag, so a 2160p copy an older parser recorded
+    // at resolution 0 isn't replaced as unknown-lowest.
     // The scan loop's account-mirror pass does the same each scan; this covers an upgrade tick that
-    // runs before it (e.g. at start-up). It returns at once when nothing is missing or untagged.
+    // runs before it (e.g. at start-up). It writes nothing when nothing is missing or untagged.
     // Only a record whose torrent's file names are unknown, or list no video file, stays `None`
-    // here (and is then unknown-lowest); the scan loop's mirror pass drops a mirror record of the
-    // latter kind (no quality, no `provides`) and records it again once its files are back.
+    // here (and is then unknown-lowest); the scan loop's mirror pass drops a record added directly
+    // of the latter kind (files unread, no episodes, no quality) and records it again once its
+    // files are back.
     //
     // The same persisted identifications name the multi-film collections (more than one selected
     // feature-sized video): a mirrored collection is recorded as ONE film's copy, so the movie path
     // must never prune it (see `try_upgrade_movie`).
     let collections = {
-        let owned = app.store.all_owned().await;
+        let records = app.store.all_torrents().await;
         let matches = app.store.load_all_matches().await;
         let infos: Vec<&crate::rd_client::TorrentInfo> = matches.values().map(|(i, _)| i).collect();
         crate::tasks::backfill_owned_quality(
             &app.store,
             &app.config.acquisition.prefs,
-            &owned,
+            &records,
             &infos,
         )
         .await;
@@ -7472,6 +7474,22 @@ mod tests {
             .collect()
     }
 
+    /// The record of a torrent that holds the one film `rec` names, its one file `path` read and
+    /// placed as the film's copy with `rec`'s quality.
+    fn with_film_file_read(rec: &OwnedRecord, path: &str) -> crate::torrents::TorrentRecord {
+        crate::torrents::TorrentRecord {
+            files: crate::torrents::Files::Read(vec![crate::torrents::FileRecord {
+                path: path.into(),
+                bytes: 30_000_000_000,
+                placement: crate::torrents::Placement::Film {
+                    tmdb_id: rec.request.tmdb_id,
+                },
+                quality: rec.quality.clone(),
+            }]),
+            ..crate::torrents::TorrentRecord::single_title(rec)
+        }
+    }
+
     /// The upgrade tick heals an account-mirror record whose recorded quality leaves an axis
     /// untagged that its file name now tags (`tasks::backfill_owned_quality`), even when no owned
     /// record lacks a quality: the heal must not wait for an unrelated `quality: None` record.
@@ -7496,6 +7514,68 @@ mod tests {
                     files: vec![TorrentFile {
                         id: 0,
                         path: "M.2020.1080p.BluRay.x264.mkv".into(),
+                        bytes: 30_000_000_000,
+                        selected: 1,
+                    }],
+                    ..Default::default()
+                },
+                movie_meta(),
+            )])
+            .await
+            .unwrap();
+        let app = app_with(
+            Arc::new(MockScraper::default()),
+            Arc::new(MockProvider {
+                torrents: vec![copy],
+                ..Default::default()
+            }),
+            store.clone(),
+        );
+        run_upgrade_once_with(
+            &app,
+            |_, _| async { panic!("no language backfill: every record has its languages") },
+            |_| async { panic!("no aired lookup for a film") },
+        )
+        .await;
+        let healed = store
+            .get_owned("hmir".into())
+            .await
+            .unwrap()
+            .quality
+            .unwrap();
+        assert_ne!(
+            healed.source_tier, 0,
+            "the source tier is healed: {healed:?}"
+        );
+        assert_eq!(healed.resolution, 1080);
+    }
+
+    /// The same heal for a mirror copy whose files are read: the file's own quality is healed.
+    #[tokio::test]
+    async fn upgrade_tick_heals_an_untagged_quality_of_a_read_mirror_copy() {
+        let store = mem_store().await;
+        let copy = put_movie_copy(&store, 27205, "tt1", "hmir").await;
+        let mut rec = store.get_owned("hmir".into()).await.unwrap();
+        rec.origin = mirror();
+        rec.quality = Some(QualitySummary {
+            source_tier: 0,
+            ..q1080_web_scored(10)
+        });
+        let path = "M.2020.1080p.BluRay.x264.mkv";
+        store
+            .put_torrent("hmir".into(), with_film_file_read(&rec, path))
+            .await
+            .unwrap();
+        store
+            .put_matches(vec![(
+                copy.id.clone(),
+                TorrentInfo {
+                    id: copy.id.clone(),
+                    hash: "hmir".into(),
+                    status: "downloaded".into(),
+                    files: vec![TorrentFile {
+                        id: 0,
+                        path: path.into(),
                         bytes: 30_000_000_000,
                         selected: 1,
                     }],
@@ -9473,6 +9553,75 @@ mod tests {
                     .expect("the over-ceiling copy is kept")
                     .quality
                     .expect("its quality was re-derived from the file name");
+                assert_eq!(q.resolution, 2160);
+                assert!(!release::is_unknown_quality(&q, 1080));
+            }
+        }
+    }
+
+    /// The same hard constraint for a copy whose files are read and whose file has no quality: the
+    /// tick reads the file's own quality first.
+    #[tokio::test]
+    async fn a_read_over_ceiling_movie_without_quality_stays_under_corrective_downgrade_rules() {
+        let path = "M (2020)/M.2020.2160p.UHD.BluRay.REMUX.mkv";
+        for allow_downgrade in [false, true] {
+            let store = mem_store().await;
+            let hold = OwnedRecord {
+                request: movie_req(),
+                origin: Origin::AddedDirectly,
+                added_at: 1,
+                status: OwnedStatus::Verified,
+                provides: vec![],
+                quality: None,
+            };
+            store
+                .put_torrent("hold".into(), with_film_file_read(&hold, path))
+                .await
+                .unwrap();
+            store
+                .put_matches(vec![(
+                    "told".into(),
+                    TorrentInfo {
+                        id: "told".into(),
+                        hash: "HOLD".into(),
+                        status: "downloaded".into(),
+                        files: vec![TorrentFile {
+                            id: 0,
+                            path: path.into(),
+                            bytes: 60_000_000_000,
+                            selected: 1,
+                        }],
+                        ..Default::default()
+                    },
+                    movie_meta(),
+                )])
+                .await
+                .unwrap();
+            let (app, added, deleted) = unknown_movie_app(&store, vec![remux_candidate()]);
+            let mut cfg = (*app.config.get()).clone();
+            cfg.allow_resolution_downgrade = allow_downgrade;
+            app.config.set(cfg);
+
+            run_upgrade_once(&app).await;
+
+            if allow_downgrade {
+                assert!(
+                    store.get_owned("hnew".into()).await.is_some(),
+                    "flag on: corrected to the within-ceiling REMUX"
+                );
+                assert!(store.get_owned("hold".into()).await.is_none());
+            } else {
+                assert!(added.lock().unwrap().is_empty(), "flag off: nothing staged");
+                assert!(
+                    deleted.lock().unwrap().is_empty(),
+                    "flag off: nothing deleted"
+                );
+                let q = store
+                    .get_owned("hold".into())
+                    .await
+                    .expect("the over-ceiling copy is kept")
+                    .quality
+                    .expect("its quality was read from the file name");
                 assert_eq!(q.resolution, 2160);
                 assert!(!release::is_unknown_quality(&q, 1080));
             }

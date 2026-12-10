@@ -16,11 +16,17 @@ A hash the engine has blacklisted for ANY title (hash-wide, `all_blacklisted_has
 Once its blacklisting has lapsed the mirror makes it count, and its titles go on a list as a new record's do.
 A record that is only shown never starts to count while its hash has an open staging intent or a removal mark within the listing's lag, so the staging sweep can still delete a torrent being staged.
 One that DMM fetched starts to count as it is, still `Pending` for `observe` to check, and its titles go on no list (rule 27).
-An existing `Verified` mirror record is reaped as a phantom, store-only, with its authoritative id + selection slots, only when it is no newer than its hash's newest non-"Dead" blacklist entry: see `docs/modules/tasks.md`.
-Older mirror records stored `None` for the first two cases; `backfill_owned_quality` re-derives their quality from their file names (scan loop + every upgrade tick): a still-`None` record, or a mirror record whose untagged resolution or source tier its file names now tag (`Store::replace_quality_if_eq`, a compare-and-set).
-An older record of a torrent that lists no video file (no quality, no `provides`) is dropped by the mirror pass instead.
+A record added directly that is only shown is forgotten, store-only, once its torrent has left the listing, as any record added directly is (the daily absent-record reaper, `docs/modules/tasks.md`).
+An existing `Verified` mirror record that counts is reaped as a phantom, store-only, with its selection slots, whatever titles it holds, only when it is no newer than its hash's newest non-"Dead" blacklist entry: see `docs/modules/tasks.md`.
+Older mirror records stored `None` for the first two cases.
+`backfill_owned_quality` reads such a copy's quality again from its file names on every scan and every upgrade tick: a copy still at `None`, or one whose untagged resolution or source tier its file name now tags (`Store::set_copy_quality_if`, a compare-and-set on the one file).
+A record whose files are read is read file by file, each copy from its own file, so the other films of a set keep their qualities; one whose files are unread is read from its torrent's largest video file (`Store::set_unread_quality_if`).
+It fills a copy with no quality whatever its torrent's origin, and heals only a copy added directly: a copy DMM fetched keeps the quality of its release.
+An older record of a torrent that lists no video file, which the step to schema v10 carried over with its files unread and with no episodes and no quality, is dropped by the mirror pass instead.
+A record whose files are read keeps its placements when its list comes back with no video file (rule 16).
 A recorded quality is flagged `unverified` iff its file isn't `.mkv`/`.mp4` (a mirrored MKV/MP4 was never probed either but is assumed fine — flagging it would churn the whole library) — set when the mirror record (or a backfilled quality) is created, so it covers mirror copies recorded from schema v8 on; a pre-existing mirror copy that already had a quality is **not** flagged retroactively (it has no `selection` entry for the v8 migration to find, and `record_mirror_owned` only fills a missing quality or heals an axis it left untagged, never otherwise rewrites one).
 Each title's IMDB id is resolved from TMDB `external_ids`, cached per title and best-effort; an id lost to a transient failure is filled by the daily `backfill_missing_imdb_ids`.
+That backfill looks each title up once and writes the id to every record that holds the title, so each film of a set gets its own.
 This makes the reconciler/episode-monitor aware of the user's **pre-existing library**, so a title on a user's list that is already present is **not re-acquired as a duplicate**, and a pre-existing season pack reports its episodes as owned (no per-episode `monitor_episodes` churn).
 A record added directly is owned **exactly like an engine-acquired title**, and it is eligible for the daily quality-upgrade and consolidation path (the replacement of an upgraded mirror copy is recorded as fetched).
 It is idempotent and non-destructive — an engine-owned or already-mirrored hash is never clobbered.

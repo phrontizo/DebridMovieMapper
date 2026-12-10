@@ -810,9 +810,9 @@ pub struct OwnedRecord {
     /// on account-mirror records written before quality capture or for an over-ceiling file (both
     /// re-derived by `tasks::backfill_owned_quality`). Earlier builds also wrote `None` for a mirror
     /// record whose torrent listed no video file; `tasks::record_mirror_owned` now drops such a
-    /// record (`Verified`, added directly, no `provides`) and doesn't mirror the torrent until its
-    /// files are back. A record left `None` because its torrent has no video file to re-derive from
-    /// (e.g. an older show record with `provides`) ranks unknown-lowest.
+    /// record (`Verified`, added directly, its files unread with no episodes) and doesn't mirror the
+    /// torrent until its files are back. A record left `None` because its torrent has no video file
+    /// to re-derive from (e.g. an older show record with `provides`) ranks unknown-lowest.
     #[serde(default)]
     pub quality: Option<crate::release::QualitySummary>,
 }
@@ -3010,10 +3010,10 @@ impl Store {
 
     /// Set the quality of the copy the record of the torrent `hash` holds of its primary title
     /// ONLY where it has none (`None`): the unread quality, or that of every file placed as a copy
-    /// of the title. One read-modify-write transaction that touches no other field — so the quality
-    /// backfill (which re-derives a missing quality from the torrent's file name) can never
-    /// overwrite a recorded quality or clobber a concurrent `observe`/upgrade write to another
-    /// field. Returns `true` if it wrote; `false` when a quality was already recorded, or the
+    /// of the title. One read-modify-write transaction that touches no other field — so a caller
+    /// that re-derives a missing quality from the torrent's file name can never overwrite a
+    /// recorded quality or clobber a concurrent `observe`/upgrade write to another field. Returns
+    /// `true` if it wrote; `false` when a quality was already recorded, or the
     /// record is missing (never resurrected) or only shown.
     pub async fn set_quality_if_unset(
         &self,
@@ -3029,9 +3029,9 @@ impl Store {
     /// Replace the quality of the copy the `Verified` record of the torrent `hash` holds of its
     /// primary title with `quality` ONLY where it still equals `expected` (the unread quality, or
     /// that of each file placed as a copy of the title), as one read-modify-write transaction that
-    /// touches no other field: a compare-and-set, so the quality backfill's re-derivation of an
-    /// older record's untagged axes never clobbers a quality `observe`, an upgrade swap or another
-    /// backfill wrote meanwhile. Returns `true` if it wrote; `false` when the record is missing
+    /// touches no other field: a compare-and-set, so a re-derivation of an older record's untagged
+    /// axes never clobbers a quality `observe`, an upgrade swap or another backfill wrote
+    /// meanwhile. Returns `true` if it wrote; `false` when the record is missing
     /// (never resurrected), only shown, not `Verified`, or holds another quality.
     pub async fn replace_quality_if_eq(
         &self,
@@ -3090,6 +3090,59 @@ impl Store {
         Self::flatten_join_app(result)
     }
 
+    /// Write `new` as the quality of the file `path` of the torrent `hash`, whose files are read,
+    /// ONLY while that file still holds `expected` (`None`: no quality), in one read-modify-write
+    /// transaction that touches no other file or field. A compare-and-set, so the quality backfill's
+    /// reading of a copy's file name never overwrites a quality `observe`, an upgrade or another
+    /// backfill wrote meanwhile. Returns `true` if it wrote; `false` when there is no record (none
+    /// is made), its files are unread, it holds no file at `path`, or the file holds another
+    /// quality.
+    pub async fn set_copy_quality_if(
+        &self,
+        hash: String,
+        path: String,
+        expected: Option<crate::release::QualitySummary>,
+        new: crate::release::QualitySummary,
+    ) -> Result<bool, AppError> {
+        self.update_torrent(hash, move |rec| {
+            let Files::Read(files) = &mut rec.files else {
+                return false;
+            };
+            match files.iter_mut().find(|f| f.path == path) {
+                Some(file) if file.quality == expected => {
+                    file.quality = Some(new);
+                    true
+                }
+                _ => false,
+            }
+        })
+        .await
+    }
+
+    /// Write `new` as the quality the record of the torrent `hash`, whose files are unread, holds
+    /// for its one title (`Files::Unread`), ONLY while it still holds `expected` (`None`: no
+    /// quality), in one read-modify-write transaction that touches no other field: the
+    /// compare-and-set [`Store::set_copy_quality_if`] is for one file. The quality backfill reads
+    /// such a record from its torrent's largest video file, and [`Store::place_unread`] gives the
+    /// quality to the title's copy once the scan places the files. Returns `true` if it wrote;
+    /// `false` when there is no record (none is made), its files are read, or it holds another
+    /// quality.
+    pub async fn set_unread_quality_if(
+        &self,
+        hash: String,
+        expected: Option<crate::release::QualitySummary>,
+        new: crate::release::QualitySummary,
+    ) -> Result<bool, AppError> {
+        self.update_torrent(hash, move |rec| match &mut rec.files {
+            Files::Unread { quality, .. } if *quality == expected => {
+                *quality = Some(new);
+                true
+            }
+            _ => false,
+        })
+        .await
+    }
+
     /// Set the IMDB id of the primary title the record of the torrent `hash` holds ONLY while it is
     /// empty, as one read-modify-write transaction that touches no other field. The account mirror
     /// writes an empty id when TMDB's `external_ids` lookup fails transiently, and nothing else
@@ -3111,6 +3164,53 @@ impl Store {
             }
         })
         .await
+    }
+
+    /// Set the IMDB id of the title `kind` `tmdb_id` to `imdb_id` in every record that holds the
+    /// title with an empty one, in one write transaction that touches no other title or field: the
+    /// daily IMDB backfill looks a title up once and fills every torrent that holds it, whichever
+    /// of its titles that is. A record that holds the title with an id keeps it. Returns how many
+    /// records it wrote. A row that does not decode is left as it is.
+    pub async fn set_title_imdb_id_if_empty(
+        &self,
+        kind: crate::scraper::MediaKind,
+        tmdb_id: u64,
+        imdb_id: String,
+    ) -> Result<usize, AppError> {
+        let db = self.db.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<usize, AppError> {
+            let txn = db.begin_write().map_err(db_err)?;
+            let written = {
+                let mut table = txn.open_table(TORRENTS_TABLE).map_err(db_err)?;
+                let mut filled: Vec<(String, Vec<u8>)> = Vec::new();
+                for row in table.iter().map_err(db_err)? {
+                    let (key, raw) = row.map_err(db_err)?;
+                    let Ok(mut rec) = serde_json::from_slice::<TorrentRecord>(raw.value()) else {
+                        continue;
+                    };
+                    let Some(title) = rec
+                        .titles
+                        .iter_mut()
+                        .find(|t| t.kind == kind && t.tmdb_id == tmdb_id && t.imdb_id.is_empty())
+                    else {
+                        continue;
+                    };
+                    title.imdb_id = imdb_id.clone();
+                    let bytes = serde_json::to_vec(&rec).map_err(json_err)?;
+                    filled.push((key.value().to_string(), bytes));
+                }
+                for (key, bytes) in &filled {
+                    table
+                        .insert(key.as_str(), bytes.as_slice())
+                        .map_err(db_err)?;
+                }
+                filled.len()
+            };
+            txn.commit().map_err(db_err)?;
+            Ok(written)
+        })
+        .await;
+        Self::flatten_join_app(result)
     }
 
     /// One read-modify-write transaction on the record of the torrent `hash`: `f` changes the
@@ -7396,6 +7496,142 @@ mod tests {
         }
     }
 
+    /// `set_copy_quality_if` writes the quality of one file while it still holds the expected one,
+    /// none or a quality, and touches no other file. A stale expectation, a path the record does
+    /// not hold, files that are unread and a missing record write nothing.
+    #[tokio::test]
+    async fn set_copy_quality_if_writes_one_file_while_it_holds_the_expected_quality() {
+        use crate::torrents::fixtures::{added_directly, film, film_file};
+        let store = Store::in_memory();
+        let (old, new) = (quality_at(0, 6000), quality_at(2160, 6000));
+        let (skyfall, quantum) = ("Bond/Skyfall.mkv", "Bond/Quantum.mkv");
+        let set = added_directly(
+            vec![
+                film(37724, "Skyfall", "2012"),
+                film(10764, "Quantum of Solace", "2008"),
+            ],
+            vec![
+                FileRecord {
+                    quality: Some(old.clone()),
+                    ..film_file(skyfall, 9 * GB, 37724)
+                },
+                film_file(quantum, 4 * GB, 10764),
+            ],
+        );
+        store.put_torrent("h".into(), set.clone()).await.unwrap();
+        let write = |hash: &str, path: &str, expected: Option<&crate::release::QualitySummary>| {
+            let store = store.clone();
+            let (hash, path, expected) = (hash.to_string(), path.to_string(), expected.cloned());
+            let new = new.clone();
+            async move {
+                store
+                    .set_copy_quality_if(hash, path, expected, new)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        assert!(!write("h", skyfall, None).await);
+        assert!(!write("h", quantum, Some(&old)).await);
+        assert!(!write("h", "Bond/Dr.No.mkv", None).await);
+        assert_eq!(store.get_torrent("h".into()).await, Some(set.clone()));
+
+        assert!(write("H", skyfall, Some(&old)).await);
+        assert_eq!(
+            file_qualities(&store.get_torrent("h".into()).await.unwrap()),
+            vec![Some(new.clone()), None]
+        );
+        assert!(write("h", quantum, None).await);
+        assert_eq!(
+            file_qualities(&store.get_torrent("h".into()).await.unwrap()),
+            vec![Some(new.clone()), Some(new.clone())]
+        );
+
+        let unread = TorrentRecord {
+            files: Files::Unread {
+                episodes: Vec::new(),
+                quality: None,
+            },
+            ..set
+        };
+        store
+            .put_torrent("unread".into(), unread.clone())
+            .await
+            .unwrap();
+        assert!(!write("unread", skyfall, None).await);
+        assert_eq!(store.get_torrent("unread".into()).await, Some(unread));
+        assert!(!write("missing", skyfall, None).await);
+        assert_eq!(store.get_torrent("missing".into()).await, None);
+    }
+
+    /// `set_unread_quality_if` writes the quality of a record whose files are unread while it
+    /// still holds the expected one, none or a quality, and changes nothing else. A stale
+    /// expectation, files that are read and a missing record write nothing. Once the scan places
+    /// the files, `place_unread` gives the quality written to the title's copy, and to no file
+    /// beside it.
+    #[tokio::test]
+    async fn set_unread_quality_if_writes_while_the_record_holds_the_expected_quality() {
+        use crate::torrents::fixtures::{added_directly, beside, film, film_file};
+        let store = Store::in_memory();
+        let (old, new) = (quality_at(0, 6000), quality_at(2160, 6000));
+        let unread_with = |quality: Option<crate::release::QualitySummary>| TorrentRecord {
+            files: Files::Unread {
+                episodes: Vec::new(),
+                quality,
+            },
+            ..added_directly(vec![film(37724, "Skyfall", "2012")], vec![])
+        };
+        store
+            .put_torrent("h".into(), unread_with(None))
+            .await
+            .unwrap();
+        let write = |hash: &str,
+                     expected: Option<&crate::release::QualitySummary>,
+                     quality: &crate::release::QualitySummary| {
+            let store = store.clone();
+            let (hash, expected, quality) = (hash.to_string(), expected.cloned(), quality.clone());
+            async move {
+                store
+                    .set_unread_quality_if(hash, expected, quality)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        assert!(!write("h", Some(&old), &new).await);
+        assert_eq!(store.get_torrent("h".into()).await, Some(unread_with(None)));
+        assert!(write("H", None, &old).await);
+        assert_eq!(
+            store.get_torrent("h".into()).await,
+            Some(unread_with(Some(old.clone())))
+        );
+        assert!(!write("h", None, &new).await);
+        assert!(write("h", Some(&old), &new).await);
+        assert_eq!(
+            store.get_torrent("h".into()).await,
+            Some(unread_with(Some(new.clone())))
+        );
+
+        let placed = crate::torrents::Placed {
+            titles: unread_with(None).titles,
+            files: vec![
+                FileRecord {
+                    quality: Some(quality_at(720, 3000)),
+                    ..film_file("Skyfall.mkv", 9 * GB, 37724)
+                },
+                beside("Skyfall.Extra.mkv", GB, MediaKind::Movie, 37724),
+            ],
+        };
+        assert!(store.place_unread("h".into(), placed).await.unwrap());
+        let rec = store.get_torrent("h".into()).await.unwrap();
+        assert_eq!(file_qualities(&rec), vec![Some(new.clone()), None]);
+
+        assert!(!write("h", Some(&new), &old).await);
+        assert_eq!(store.get_torrent("h".into()).await, Some(rec));
+        assert!(!write("missing", None, &new).await);
+        assert_eq!(store.get_torrent("missing".into()).await, None);
+    }
+
     /// On read files, `mark_verified_if_present` settles the record and marks the quality of every
     /// file that is the title's copy, and of no other; the episodes it is given do not change the
     /// files', and it returns the quality the view reads.
@@ -7470,6 +7706,75 @@ mod tests {
                 .await
                 .unwrap());
         }
+    }
+
+    /// `set_title_imdb_id_if_empty` fills the empty IMDB id of one title in every record that
+    /// holds it, a set's second title among them, and says how many records it wrote. Another
+    /// title, a show with the same TMDB id among them, and an id already recorded stay as they
+    /// are; a second call writes nothing.
+    #[tokio::test]
+    async fn set_title_imdb_id_if_empty_fills_the_title_in_every_record_that_holds_it() {
+        use crate::torrents::fixtures::{added_directly, film, film_file, show};
+        let store = Store::in_memory();
+        let unknown = |title: HeldTitle| HeldTitle {
+            imdb_id: String::new(),
+            ..title
+        };
+        let skyfall = || unknown(film(37724, "Skyfall", "2012"));
+        let quantum = || film(10764, "Quantum of Solace", "2008");
+        let files = || vec![film_file("Bond/Quantum.mkv", 4 * GB, 10764)];
+        let records = [
+            (
+                "set",
+                added_directly(vec![skyfall(), unknown(quantum())], files()),
+            ),
+            ("single", added_directly(vec![unknown(quantum())], files())),
+            ("known", added_directly(vec![quantum()], files())),
+            (
+                "show",
+                added_directly(
+                    vec![unknown(show(10764, "Same Number", "2001"))],
+                    Vec::new(),
+                ),
+            ),
+        ];
+        for (hash, rec) in &records {
+            store
+                .put_torrent(hash.to_string(), rec.clone())
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            store
+                .set_title_imdb_id_if_empty(MediaKind::Movie, 10764, "tt0830515".into())
+                .await
+                .unwrap(),
+            2
+        );
+
+        let imdb_ids = |rec: TorrentRecord| -> Vec<String> {
+            rec.titles.into_iter().map(|t| t.imdb_id).collect()
+        };
+        for (hash, want) in [
+            ("set", vec!["", "tt0830515"]),
+            ("single", vec!["tt0830515"]),
+            ("known", vec!["tt0010764"]),
+            ("show", vec![""]),
+        ] {
+            assert_eq!(
+                imdb_ids(store.get_torrent(hash.into()).await.unwrap()),
+                want,
+                "{hash}"
+            );
+        }
+        assert_eq!(
+            store
+                .set_title_imdb_id_if_empty(MediaKind::Movie, 10764, "tt9999999".into())
+                .await
+                .unwrap(),
+            0
+        );
     }
 
     /// On a read record, `backfill_title_languages_if_unset` fills the unset languages of the
