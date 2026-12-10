@@ -404,7 +404,10 @@ fn select_ids_for(kind: MediaKind, info: &TorrentInfo) -> Vec<u32> {
 
 /// The file of `info` that supplies the episode a show request names ([`show_episode_files`]): the
 /// first selected video file carrying its code, else a code-less file naming it.
-fn requested_episode_file(info: &TorrentInfo, req: &AcquireRequest) -> Option<(u32, u32, String)> {
+pub(crate) fn requested_episode_file(
+    info: &TorrentInfo,
+    req: &AcquireRequest,
+) -> Option<(u32, u32, String)> {
     show_episode_files(info)
         .into_iter()
         .find(|(s, e, _)| Some(*s) == req.season && Some(*e) == req.episode)

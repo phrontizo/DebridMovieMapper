@@ -35,6 +35,7 @@ Each module has a page under `docs/modules/`, named after it.
 | `torbox_client.rs` | TorBox client |
 | `ratelimit.rs` | `AdaptiveRateLimiter` |
 | `identification.rs` | File-name cleaning and TMDB scoring that identify a torrent |
+| `placing.rs` | Placing each video file of a torrent on a film, on episodes or on nothing, one TMDB search per group of names; `fetch_target`, the file a fetch checks |
 | `tmdb_client.rs` | TMDB search, details, show status, air dates |
 | `vfs.rs` | In-memory `Movies/` and `Shows/` tree, built from each video file's placement; episode names, `parse_se_all` |
 | `dav_fs.rs` | WebDAV view of the VFS; proxies CDN bytes; triggers repair |

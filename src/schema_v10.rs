@@ -112,7 +112,7 @@ pub fn place_by_v9_reading(
 /// The placement of each of a film's `videos`: the largest is the copy, the last of equally large
 /// ones as the selection repoint and the account mirror take the largest, and the others sit
 /// beside the film.
-fn film_placements(videos: &[&TorrentFile], tmdb_id: u64) -> Vec<Placement> {
+pub(crate) fn film_placements(videos: &[&TorrentFile], tmdb_id: u64) -> Vec<Placement> {
     let copy = videos
         .iter()
         .enumerate()
@@ -131,7 +131,11 @@ fn film_placements(videos: &[&TorrentFile], tmdb_id: u64) -> Vec<Placement> {
 
 /// The placement of each of a show's `videos`, from the episode codes of its base name, else the
 /// episode the code-less mapping of `info` gives it.
-fn show_placements(info: &TorrentInfo, videos: &[&TorrentFile], tmdb_id: u64) -> Vec<Placement> {
+pub(crate) fn show_placements(
+    info: &TorrentInfo,
+    videos: &[&TorrentFile],
+    tmdb_id: u64,
+) -> Vec<Placement> {
     let codeless: HashMap<String, (u32, u32)> = vfs::codeless_episode_files(info)
         .into_iter()
         .map(|(season, episode, path)| (path, (season, episode)))

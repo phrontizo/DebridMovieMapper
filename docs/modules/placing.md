@@ -1,0 +1,109 @@
+# `placing.rs`
+
+The placing of a torrent's video files, each on a film, on episodes of a show or on nothing, and the file a fetch checks.
+Nothing calls it yet; the scan and the fetch will.
+The rule numbers are those of the design `docs/superpowers/specs/2026-12-08-torrent-holds-files-design.md`, and the rulings those of the plan's header.
+
+## Placing a torrent's files
+
+`place_torrent` takes the torrent's listing and what its record holds (`known`, a whole `Placed`), and returns a whole `Placed` (rule 9).
+It gives `Placing::Done` with every file and its placement and every title a file is placed on or beside, or `Placing::TmdbUnavailable` when a TMDB search failed (rule 15).
+A search that fails anywhere places nothing, so the caller records nothing and tries the torrent again later.
+The caller reads that from the result.
+A torrent that is one group is searched inside a `tmdb_client::track_search_failures` scope of placing's own, so a scope the caller has open does not see that failure.
+
+### What is kept
+
+A known file keeps its record whole, placement and quality, while the listing names its path, and TMDB is not asked about it again (rule 16).
+That holds whether or not the debrid service can serve the file at that moment: a Real-Debrid listing names every file of the torrent, selected or not, and one that names files with no selected video changes nothing.
+A known file goes only when the listing has files and no longer names it.
+A listing with no file at all, as a lapsed TorBox entry gives, returns `known` unchanged.
+The other video files `vfs::emittable_video_files` lists are placed, so a torrent whose files are all known asks TMDB nothing.
+
+The result lists the files in the order the debrid service lists them.
+Its titles are those a returned file is placed on or beside: a title of `known` keeps the name, year, IMDB id and languages the record stores (rule 8), and a title no returned file names any more is left out.
+
+### Groups
+
+`name_groups` groups the video files by the title their names point to (rule 10 and ruling 17).
+A file's name is `identification::identification_name`: its own name when that names a title, else its nearest titled folder, else the torrent's name.
+
+Its key is the title `clean_name` reads from that name, normalised by `normalize_title`, with the name's year.
+An episode code `clean_name` leaves in the title, one that runs on into a second episode or a version (`S01E02E03`, `S01E04v2`, `1x05v2`, `E01E02`, `E01v2`, `Ep01v2`), is cut from it, so a double episode falls in its pack's group.
+No number is cut out of a title.
+In a name with an episode code (`vfs::episode_code_span`, the forms `vfs::parse_se_all` reads), only a year that stands before the code counts: `Doctor Who (2005) S01E01` is dated 2005, and `Show - S01E05 - 1984`, whose episode is titled `1984`, has no year.
+A year inside a title counts as a year: `1917.mkv` is dated 1917, and an iTunes episode named `21 1969.m4v` reads as `21` of 1969.
+
+A name is weak when it gives neither a year nor an episode code.
+The files whose names are not weak are grouped by key, and the number of those groups, the torrent's keys, decides the rest.
+A name that is not weak but gives nothing to search, such as a generic word with a year, counts with the weak ones.
+
+With one group or none, the whole torrent is one group, every weak file with it.
+That is how a film with its undated extras, a coded pack with an uncoded special or one whose episode title reads as a year, an anime batch (`[Group] Some Show 01 [1080p].mkv`), a pack numbered `Some.Show.101`, a pack named by episode titles (`Some Show/Season 1/01 Pilot.m4v`), the streams of a Blu-ray folder (`00001.m2ts`) and a set of undated films are read.
+The weak files are then placed as the title's own rules place them: beside a film, or by rule 12 for a show.
+
+With two groups or more, those groups stay apart, and each weak file is a group of its own.
+One of at least `acquire::FEATURE_MIN_BYTES` is searched by its own name, and a smaller one is placed on nothing without a search.
+Dated films stay apart however their titles begin: `Ocean's 11 (2001)` and `Ocean's 12 (2004)`, and also `Infernal Affairs 2 (2003)` and `Infernal Affairs 3 (2003)`.
+
+### What is not told apart, and what it costs
+
+Films whose names carry no year are not told apart in a torrent of no key: `Toy.Story.2.mkv` and `Toy.Story.3.mkv` alone in a torrent are one group, placed on the title today's identification gives the torrent, with the largest file as its copy and the other beside it.
+
+An undated film in a torrent of exactly one key is not told apart from that title either, as today.
+The torrent is read as the title its largest file names, so `Alien 3.mkv` beside a larger `Alien (1979).mkv` sits beside Alien, and beside a coded show it sits beside the show.
+When the undated film is the larger file, it names the title and the dated film sits beside it.
+
+Only a second key splits a torrent: a second dated film, a coded show beside a dated film, or a second coded show.
+In a torrent of two keys or more, size alone tells an undated film from an extra:
+
+- An undated file of 700 MB or more (`acquire::FEATURE_MIN_BYTES`) is searched by its own name.
+  An extra that large, such as a 1080p `Behind the Scenes.mkv` loose beside the films, is placed on whatever film its name finds.
+- A codeless pack of episodes that large (`[Group] Some Show 01 [1080p].mkv`, or one named by episode titles) is searched once per episode, each with only its own file for the show guess.
+  This is the one exception to "one TMDB search per season pack".
+  A pack numbered with a dash (`[Group] Some Show - 01`) reads one name for every episode and is searched once.
+- An undated film under 700 MB, such as a small x265 encode, is placed on nothing without a search.
+
+One title is counted as two keys when its names differ in more than an episode marker: a show dated on some names only (`Doctor.Who.2005.S01E01` beside `Doctor.Who.S11E01`), or an edition word before the year (`Skyfall.Directors.Cut.2012` beside `Skyfall.2012`).
+Each key is searched, which costs a search, and the result is right when both find the same title, since the files of one title are placed together.
+When one of them finds another title or nothing, its files land there, and the torrent's name is no fallback for them.
+
+### Searching a group
+
+When the whole torrent is one group, it is identified by `identification::identify_torrent` itself, exactly as today: the largest file's name, then the torrent's name, then the largest file's bare name, with the whole torrent's files for the show guess.
+No weak file is searched on its own; the largest file's name is searched, as today, weak or not.
+
+With several groups, each group that holds a file to place is searched with its own files for the show guess, so a torrent of two films is not taken for a show.
+A group of names that are not weak is searched by its key's name, the title and year read from its largest file.
+A weak file of feature length is searched by its own name, its `identification_name`, and a smaller one is not searched.
+On no match, only the bare name of the group's largest file is tried.
+The torrent's name is no fallback then, since it would place the group on whatever the whole torrent is called, though `identification_name` gives it as the own name of a weak file whose name and folders name no title.
+Within one torrent a name is searched once with one show guess: a name that reads the same as one searched already, for this group or another, takes that search's answer.
+Weak files that read their folder's name, as `Bond.Collection/01 - Dr. No (1962).mkv` does, therefore share one search.
+
+With `fetched`, the group that holds the file `fetch_target` gives for the request is the requested title, with no search (rule 13), whether or not it is the whole torrent.
+`fetched` is whatever request the caller passes.
+A torrent added directly can have one too, since an account move writes a stored request for it, so `fetched` says nothing about who fetched the torrent.
+
+### Placements
+
+The new files of every group identified as the same film are placed together (rule 11).
+The largest is the film's copy and the others sit beside the film; of equally large files the last one listed is the copy, as in `schema_v10::film_placements`.
+In the group that holds the file a fetch checked, that file is the film's copy whatever its size, and the other files sit beside the film (rule 13).
+When the torrent already holds a copy of the film, every new file of it sits beside the film, however large (rule 16), so a torrent has one copy of each film.
+
+The files of a show are placed by `schema_v10::show_placements`, the code that also places the files of a version 9 record (rule 12).
+A file with episode codes is a copy of those episodes, a file with none is a copy of the episode `vfs::codeless_episode_files` maps it to, and any other sits beside the show.
+The files of a group identified as nothing are copies of nothing, beside no title (rule 14).
+
+A title a search found has no IMDB id or languages, and the title `fetched` names takes the request's.
+A newly placed file has no quality, and the caller gives it one.
+The caller also owes a quality to the files beside a show none of whose files is placed on an episode: such a torrent is a copy of unknown coverage (rule 42), and those files take the copy's quality.
+
+## The file a fetch checks
+
+`fetch_target` gives the file of a torrent that a fetch for a request checks (rule 34).
+For a show it is the file of the requested episode (`acquire::requested_episode_file`), as today.
+For a film it is the largest video while the torrent holds at most one video of feature length (`acquire::count_feature_videos`), whatever its name, as today.
+In a torrent of several such videos it is the feature-length video whose name gives the requested title, and its year when the name and the request both give one.
+Of several such videos it is the largest, and it is none when no name gives the title.

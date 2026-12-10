@@ -23,3 +23,28 @@ A torrent left unidentified because a TMDB search FAILED (`tmdb_client::track_se
 Within one scan tick, the first file-less refresh or identification that TMDB leaves unidentified trips a circuit breaker (`resolve_metadata_unless_tmdb_down`, shared by `refresh_fileless_infos` and `identify_new_torrent`): the rest of the tick's refreshes and the batch skip TMDB (an authoritative identification still resolves).
 A skipped torrent of the batch is shown under its previous fallback (or `identification::fallback_metadata`, the title a TMDB no-match yields, so the folder isn't renamed when TMDB answers), a skipped refresh stays out of the VFS, and both are retried after 15 min, so an outage costs one TMDB retry budget per tick, not one per due retry.
 A due retry keeps its fallback in the VFS until its new result replaces it in place.
+
+## Identifying the files of one torrent
+
+`placing::place_torrent` places each video file of a torrent on a film, on episodes of a show or on nothing (`docs/modules/placing.md`); nothing calls it yet.
+A file's key is the title `clean_name` reads from its `identification_name`, cut before an episode code `clean_name` leaves in (a run-on code such as `S01E02E03`), with the name's year; no number is cut out of a title.
+In a name with an episode code, only a year before the code counts, and a year inside a title counts as a year (`1917`).
+A name that gives neither a year nor an episode code is weak.
+The files whose names are not weak are grouped by key, and those groups are the torrent's keys.
+With one key or none, the whole torrent is one group, weak files included, and is identified by `identify_torrent` itself, exactly as above: a film with its extras, an anime batch, a season pack with an uncoded special and a Blu-ray folder are each identified once, and no weak file is searched on its own.
+With two or more, each key is searched by its name; a weak file of feature length (`acquire::FEATURE_MIN_BYTES`) is searched by its own name, and a smaller one is placed on nothing.
+A group falls back only to its largest file's bare name, the show guess reads only the group's files, and one name with one show guess is searched once per torrent.
+The torrent's name is no fallback there, though `identification_name` gives it as the own name of a weak file whose name and folders name no title.
+
+What is not told apart, and what it costs:
+
+- Films whose names carry no year, in a torrent of no key, are one group, placed on the title today's identification gives the torrent.
+- An undated film in a torrent of exactly one key is taken for an extra of the title its largest file names, as today.
+- In a torrent of two keys or more, size alone tells an undated film from an extra.
+  An undated file of 700 MB or more is searched by its own name, so a large extra can land on a film its name finds.
+  A codeless pack of episodes that large is searched once per episode, the one exception to "one TMDB search per season pack".
+  An undated film under 700 MB is placed on nothing.
+- One title is counted as two keys when its names differ in more than an episode marker: a show dated on some names only, or an edition word before the year.
+  That costs a search, and the result is right when both keys find the same title, since the files of one title are placed together.
+
+A group that matches nothing is placed on nothing, and a search that fails places none of the torrent's files.

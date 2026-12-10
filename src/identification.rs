@@ -1165,7 +1165,7 @@ pub fn normalize_title(s: &str) -> String {
 /// Searched with the year, the short-title rule ([`is_short_title`]) accepts only an exact title
 /// released that year. Only the name as a whole gets this: the fallback stages never search a
 /// number on its own (a sequel digit the leading-word strip leaves).
-fn is_generic_title_given_year(s: &str, year: &Option<String>) -> bool {
+pub(crate) fn is_generic_title_given_year(s: &str, year: &Option<String>) -> bool {
     if year.is_some() && s.len() < 5 && s.chars().all(|c| c.is_ascii_digit()) {
         return false;
     }

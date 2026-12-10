@@ -1807,7 +1807,7 @@ static RELEASE_YEAR_RE: LazyLock<Regex> =
 /// `Sample/show.s01e01…`). Returned as `(start, end)`, `end` being where the code's `SxxEyy` match
 /// (its `E` continuations included), `NxM` match or dash code's three digits end; a keyword after
 /// it is judged by `keyword_after_code_is_descriptor`.
-fn episode_code_span(name: &str) -> Option<(usize, usize)> {
+pub(crate) fn episode_code_span(name: &str) -> Option<(usize, usize)> {
     let sxxeyy = SXXEYY_RE.find(name).map(|m| (m.start(), m.end()));
     let nxm = find_nxm(name).and_then(|c| Some((c.get(1)?.start(), c.get(3)?.end())));
     sxxeyy
